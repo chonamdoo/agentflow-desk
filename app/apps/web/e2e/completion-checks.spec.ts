@@ -306,7 +306,7 @@ test("the New session checks switch is sent both off and on to the real server",
       const started = page.waitForResponse(
         (r) => r.request().method() === "POST" && r.url() === `${server.url}/api/sessions`,
       );
-      const input = draft.locator("textarea").first();
+      const input = draft.locator("[data-composer-editor]").first();
       await input.fill(`checks switch ${untilChecksPass}`);
       await input.press("Enter");
       const response = await started;

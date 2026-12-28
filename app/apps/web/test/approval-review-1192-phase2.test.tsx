@@ -15,6 +15,7 @@ import { SessionPage } from "@/routes/session";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
+import { readComposerSelection, readComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 function makeTestProject(baseSnap: Snapshot, id: string, name: string): Project {
@@ -366,7 +367,7 @@ describe("#1192 Web Phase 2: routes/inbox & routes/home wiring", () => {
     renderWithClient(<SessionPage sessionId={session.id} />, client, { withRouter: true });
 
     const card = await screen.findByTestId("approval-card-req-inline-1");
-    const composer = (await screen.findByRole("combobox")) as HTMLTextAreaElement;
+    const composer = await screen.findByRole("combobox");
     fireEvent.change(within(card).getByTestId("approval-revision-input"), {
       target: { value: "인라인 수정 요청" },
     });
@@ -375,9 +376,10 @@ describe("#1192 Web Phase 2: routes/inbox & routes/home wiring", () => {
     await waitFor(() => {
       expect(document.activeElement).toBe(composer);
     });
-    expect(composer.value).toContain("[수정 요청 · req-inline-1] 인라인 수정 요청");
-    expect(composer.selectionStart).toBe(composer.value.length);
-    expect(composer.selectionEnd).toBe(composer.value.length);
+    const composerText = readComposerText(composer);
+    expect(composerText).toContain("[수정 요청 · req-inline-1] 인라인 수정 요청");
+    expect(readComposerSelection(composer).start).toBe(composerText.length);
+    expect(readComposerSelection(composer).end).toBe(composerText.length);
     expect(useComposerStore.getState().pendingFocus).toBeNull();
   });
 });

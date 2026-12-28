@@ -3,6 +3,7 @@ import {
   isSideChatSession,
   type MaterialRef,
   type Session,
+  type UpdateSessionRequest,
   type UserInputInit,
 } from "@codeden/contracts";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -27,11 +28,7 @@ import { Button } from "@/components/ui/button";
 import { usageKeys } from "@/components/usage/api";
 import { type SendMode, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import {
-  createClientMessageId,
-  draftSendFingerprint,
-  shouldPreserveClientMessageIdOnError,
-} from "@/lib/client-message-id";
+import { createClientMessageId, draftSendFingerprint, shouldPreserveClientMessageIdOnError } from "@/lib/client-message-id";
 import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
@@ -76,8 +73,20 @@ import {
   isSendKey,
 } from "./composer-box";
 import { ComposerSubmitButton } from "./composer-frame";
+import {
+  canCycleEffort,
+  createEffortCycleGuard,
+  detectEffortOverlayOwner,
+  isExactShiftArrowUp,
+  nextEffortLevel,
+} from "./effort-shortcut";
 import { type FollowupControl, FollowupSuggestionRow } from "./followup-suggestion";
-import { useAccountRecovery } from "./session-account";
+import {
+  effectiveEffort,
+  resolveModel,
+  resolvedEfforts,
+} from "./model-picker/logic";
+import { applySession, useAccountRecovery } from "./session-account";
 import { SessionOptions } from "./session-options";
 import { parseSideChatDraft } from "./side-chat-command";
 import { SideChatMenuItem } from "./side-chat-item";
@@ -116,6 +125,7 @@ export function Composer({
   stopping = false,
   canSteer = false,
   sending,
+  effortCycle,
   onSend,
   onStop,
 }: {
@@ -136,13 +146,23 @@ export function Composer({
   stopping?: boolean;
   canSteer?: boolean;
   sending: boolean;
+  effortCycle?: {
+    enabled: boolean;
+    onCycle: () => void;
+    onKeyUp?: () => void;
+    onBlur?: () => void;
+  };
   onSend: (input: UserInputInit, mode: SendMode) => void;
   onStop?: () => void;
 }) {
   const { t } = useI18n();
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   const [mode, setMode] = useState<Exclude<SendMode, "send">>("queue");
-  const { ref, setCaret, suggestions, pick } = useComposerSuggestions(draftKey, draft.text, source);
+  const [pendingAttachmentCount, setPendingAttachmentCount] = useState(0);
+  const { ref, setCaret, suggestions, pick } = useComposerSuggestions(draftKey, draft.text, source, {
+    segments: draft.segments,
+    attachments: draft.attachments,
+  });
   const listId = useId();
   const activeItem = suggestions.items[suggestions.active];
   const followupBlocked = useConnectionStore(
@@ -186,8 +206,8 @@ export function Composer({
     onSend(draftInput(draft), override ?? (running ? (canSteer ? mode : "queue") : "send"));
   };
 
-  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+  const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229 || e.key === "Process") return;
     const unmodified = !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
     if (suggestions.open && e.key === "Escape") {
       e.preventDefault();
@@ -204,7 +224,7 @@ export function Composer({
       e.preventDefault();
       return;
     }
-    if (suggestions.open && suggestions.items.length > 0) {
+    if (suggestions.open && suggestions.items.length > 0 && unmodified) {
       const n = suggestions.items.length;
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -216,7 +236,7 @@ export function Composer({
         suggestions.setActive((suggestions.active - 1 + n) % n);
         return;
       }
-      if ((e.key === "Enter" || e.key === "Tab") && unmodified) {
+      if (e.key === "Enter" || e.key === "Tab") {
         e.preventDefault();
         const s = suggestions.items[suggestions.active];
         if (s && !s.disabledReason) pick(s.insert);
@@ -246,6 +266,21 @@ export function Composer({
         return;
       }
     }
+    if (
+      effortCycle?.enabled &&
+      !activeFollowup &&
+      isExactShiftArrowUp(e.nativeEvent) &&
+      detectEffortOverlayOwner(suggestions.open) === "none" &&
+      (typeof document === "undefined" || document.activeElement === ref.current) &&
+      draft.text.length === 0 &&
+      draft.attachments.length === 0 &&
+      pendingAttachmentCount === 0 &&
+      (typeof window === "undefined" || window.getSelection()?.isCollapsed !== false)
+    ) {
+      e.preventDefault();
+      effortCycle.onCycle();
+      return;
+    }
     if (matchesCombo(e.nativeEvent, shortcut("stop").combo) && (running || stoppable) && onStop) {
       e.preventDefault();
       if (!e.repeat && !stopping) onStop();
@@ -267,6 +302,15 @@ export function Composer({
       draftKey={draftKey}
       placeholder={placeholder}
       onKeyDown={onKeyDown}
+      onKeyUp={
+        effortCycle
+          ? (e) => {
+              if (e.key === "ArrowUp" || e.key === "Shift") effortCycle.onKeyUp?.();
+            }
+          : undefined
+      }
+      onEditorBlur={effortCycle?.onBlur}
+      onPendingAttachmentsChange={setPendingAttachmentCount}
       onCaret={setCaret}
       onOpenSuggestions={suggestions.reopen}
       onPrefetchSuggestions={suggestions.prefetch}
@@ -564,6 +608,28 @@ export function SessionComposer({
   const inFlightStopSessionsRef = useRef<Set<string>>(new Set());
   const providerId = normalizeSlashCommandProvider(session.provider, descriptors);
   const provider = providers.find((p) => p.id === providerId);
+  const effortTargetKey = `${session.id}|${session.accountId ?? ""}|${session.model ?? ""}`;
+  const currentEffortTargetKeyRef = useRef(effortTargetKey);
+  currentEffortTargetKeyRef.current = effortTargetKey;
+  const effortGuardRef = useRef(createEffortCycleGuard(effortTargetKey));
+  effortGuardRef.current.syncTarget(effortTargetKey);
+  const [pendingEffortKey, setPendingEffortKey] = useState<string | null>(null);
+  const effortCyclePending = pendingEffortKey === effortTargetKey;
+  const updateEffort = useMutation({
+    scope: { id: `session-options-${session.id}` },
+    mutationKey: ["session-options", session.id],
+    mutationFn: (patch: UpdateSessionRequest) => client.updateSession(session.id, patch),
+  });
+  const resolvedModel = resolveModel(provider, session.model);
+  const { levels: sessionEffortLevels, defaultEffort: sessionDefaultEffort } = resolvedEfforts(
+    provider,
+    resolvedModel,
+  );
+  const currentSessionEffort = effectiveEffort(
+    sessionEffortLevels,
+    session.effort,
+    sessionDefaultEffort,
+  );
   const sideChatDisabledReason =
     allowSideChat === false || isSideChatSession(session)
       ? t("composer.sideChatNested")
@@ -744,6 +810,49 @@ export function SessionComposer({
     interceptedSend.isPending ||
     interceptSending ||
     updatingOptions;
+
+  const sessionEffortCycleReady = canCycleEffort({
+    focused: true,
+    overlayOwner: "none",
+    imeComposing: false,
+    locked: Boolean(running || sending || accountLocked || sendLocked || updatingOptions),
+    rawTextLength: 0,
+    attachmentCount: 0,
+    pendingAttachmentCount: 0,
+    selectionCollapsed: true,
+    pendingChange: effortCyclePending || updateEffort.isPending || updatingOptions,
+    levels: sessionEffortLevels,
+    currentEffort: currentSessionEffort,
+  });
+  const cycleSessionEffort = () => {
+    const next = nextEffortLevel(sessionEffortLevels, currentSessionEffort);
+    if (!next) return;
+    effortGuardRef.current.syncTarget(effortTargetKey);
+    const token = effortGuardRef.current.beginPress();
+    if (!token) return;
+    const capturedTargetKey = effortTargetKey;
+    setPendingEffortKey(capturedTargetKey);
+    void updateEffort
+      .mutateAsync({ effort: next })
+      .then((updated) => {
+        if (!effortGuardRef.current.isCurrent(token, currentEffortTargetKeyRef.current)) return;
+        applySession(queryClient, updated);
+      })
+      .catch(() => {
+        if (!effortGuardRef.current.isCurrent(token, currentEffortTargetKeyRef.current)) return;
+        toast.error(
+          lang === "ko"
+            ? "생각하는 정도를 바꾸지 못했어요"
+            : "Couldn't change reasoning effort",
+        );
+      })
+      .finally(() => {
+        effortGuardRef.current.settle(token);
+        if (mountedRef.current) {
+          setPendingEffortKey((prev) => (prev === capturedTargetKey ? null : prev));
+        }
+      });
+  };
 
   const submitSessionInput = async (input: UserInputInit, sendMode: SendMode) => {
     const targetSession = session;
@@ -1082,6 +1191,12 @@ export function SessionComposer({
         stopping={stop.isPending}
         canSteer={provider?.capabilities.steer ?? false}
         sending={accountLocked || sending || sendLocked}
+        effortCycle={{
+          enabled: sessionEffortCycleReady,
+          onCycle: cycleSessionEffort,
+          onKeyUp: () => effortGuardRef.current.releaseKey(),
+          onBlur: () => effortGuardRef.current.blur(),
+        }}
         followup={followup}
         onSend={(input, sendMode) => void submitSessionInput(input, sendMode)}
         onStop={handleStop}

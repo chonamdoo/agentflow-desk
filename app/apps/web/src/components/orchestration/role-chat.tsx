@@ -11,8 +11,21 @@ import {
   isSendKey,
 } from "@/components/composer/composer-box";
 import { ComposerSubmitButton } from "@/components/composer/composer-frame";
+import {
+  canCycleEffort,
+  createEffortCycleGuard,
+  detectEffortOverlayOwner,
+  getEffortShortcutLabel,
+  isExactShiftArrowUp,
+  nextEffortLevel,
+} from "@/components/composer/effort-shortcut";
 import { PickerFooterAction, PickerFooterChoice } from "@/components/composer/model-picker/footer";
-import type { ModelChoice } from "@/components/composer/model-picker/logic";
+import {
+  effectiveEffort,
+  type ModelChoice,
+  resolvedEfforts,
+  resolveModel,
+} from "@/components/composer/model-picker/logic";
 import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { parseSideChatDraft } from "@/components/composer/side-chat-command";
 import { clearSubmittedDraft } from "@/components/composer/submitted-draft";
@@ -235,15 +248,37 @@ export function StartComposer({
   })();
   const enabledProviders = useEnabledProviders(selectedModel?.provider ?? undefined);
   const provider = selectedModel?.provider ?? enabledProviders[0]?.id ?? defaultProvider;
+  const providerInfo = enabledProviders.find((p) => p.id === provider);
+  const startResolvedModel = resolveModel(providerInfo, selectedModel?.model ?? null);
+  const { levels: startEffortLevels, defaultEffort: startDefaultEffort } = resolvedEfforts(
+    providerInfo,
+    startResolvedModel,
+  );
+  const currentStartEffort = effectiveEffort(
+    startEffortLevels,
+    selectedModel?.effort ?? null,
+    startDefaultEffort,
+  );
+  const startEffortTargetKey = `${key}|${provider ?? ""}|${selectedModel?.model ?? ""}`;
+  const startEffortGuardRef = useRef(createEffortCycleGuard(startEffortTargetKey));
+  const [pendingAttachmentCount, setPendingAttachmentCount] = useState(0);
   const sideChatDisabledReason = t("composer.sideChatNeedsReply");
-  const { ref, setCaret, suggestions, pick } = useComposerSuggestions(key, draft.text, {
-    kind: "role",
-    role,
-    projectId: effectiveProjectId,
-    provider,
-    allowBots: isGeneralProject(project, snapshot?.capabilities),
-    sideChatDisabledReason,
-  });
+  const { ref, setCaret, suggestions, pick } = useComposerSuggestions(
+    key,
+    draft.text,
+    {
+      kind: "role",
+      role,
+      projectId: effectiveProjectId,
+      provider,
+      allowBots: isGeneralProject(project, snapshot?.capabilities),
+      sideChatDisabledReason,
+    },
+    {
+      segments: draft.segments,
+      attachments: draft.attachments,
+    },
+  );
   const activeItem = suggestions.items[suggestions.active];
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const send = useMutation({
@@ -543,7 +578,7 @@ export function StartComposer({
       clientMessageId,
     });
   };
-  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+  const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     const unmodified = !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
     if (suggestions.open && e.key === "Escape") {
@@ -561,7 +596,7 @@ export function StartComposer({
       e.preventDefault();
       return;
     }
-    if (suggestions.open && suggestions.items.length > 0) {
+    if (suggestions.open && suggestions.items.length > 0 && unmodified) {
       const n = suggestions.items.length;
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -579,6 +614,39 @@ export function StartComposer({
         if (s && !s.disabledReason) pick(s.insert);
         return;
       }
+    }
+    if (
+      isExactShiftArrowUp(e.nativeEvent) &&
+      canCycleEffort({
+        focused: typeof document === "undefined" || document.activeElement === ref.current,
+        overlayOwner: detectEffortOverlayOwner(suggestions.open),
+        imeComposing: Boolean(e.nativeEvent.isComposing),
+        locked: modelLocked,
+        rawTextLength: draft.text.length,
+        attachmentCount: draft.attachments.length,
+        pendingAttachmentCount,
+        selectionCollapsed:
+          typeof window === "undefined" || window.getSelection()?.isCollapsed !== false,
+        pendingChange: savingModel,
+        levels: startEffortLevels,
+        currentEffort: currentStartEffort,
+      })
+    ) {
+      e.preventDefault();
+      const next = nextEffortLevel(startEffortLevels, currentStartEffort);
+      if (next && provider) {
+        startEffortGuardRef.current.syncTarget(startEffortTargetKey);
+        const token = startEffortGuardRef.current.beginPress();
+        if (token) {
+          handleModelChange({
+            provider,
+            model: selectedModel?.model ?? null,
+            effort: next,
+          });
+          startEffortGuardRef.current.settle(token);
+        }
+      }
+      return;
     }
     if (!isSendKey(e)) return;
     e.preventDefault();
@@ -622,6 +690,13 @@ export function StartComposer({
               : composerPlaceholderKeys[role],
         )}
         onKeyDown={onKeyDown}
+        onKeyUp={(e) => {
+          if (e.key === "ArrowUp" || e.key === "Shift") {
+            startEffortGuardRef.current.releaseKey();
+          }
+        }}
+        onEditorBlur={() => startEffortGuardRef.current.blur()}
+        onPendingAttachmentsChange={setPendingAttachmentCount}
         onCaret={setCaret}
         onOpenSuggestions={suggestions.reopen}
         onPrefetchSuggestions={suggestions.prefetch}
@@ -675,6 +750,7 @@ export function StartComposer({
               placeholder={lang === "ko" ? "기본 모델" : "Auto"}
               value={selectedModel}
               shortcut
+              effortShortcutLabel={modelLocked ? null : getEffortShortcutLabel()}
               onChange={handleModelChange}
               footer={(close) => (
                 <div className="flex w-full flex-col gap-1">

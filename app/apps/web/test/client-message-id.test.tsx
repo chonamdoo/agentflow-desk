@@ -18,6 +18,7 @@ import { clearScopedComposerDraftStorage } from "@/stores/composer-draft-storage
 import { type DraftScope, useConnectionStore } from "@/stores/connection";
 import { sessionComments, useDiffReviewStore } from "@/stores/diff-review";
 import { useLocaleStore } from "@/stores/locale";
+import { setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const scope: DraftScope = {
@@ -147,10 +148,10 @@ describe("clientMessageId on web message sends", () => {
     const view = renderWithClient(<SessionComposer session={session} running={false} />, client, {
       withRouter: true,
     });
-    const textarea = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+    const textarea = await screen.findByLabelText("Message");
     const sendButton = () => screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
 
-    fireEvent.change(textarea, { target: { value: "deploy check" } });
+    setComposerText(textarea, "deploy check");
     fireEvent.click(sendButton());
     await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(1));
     await waitFor(() => {
@@ -178,7 +179,7 @@ describe("clientMessageId on web message sends", () => {
     expect(afterConflictId).not.toBe(firstId);
     await waitFor(() => expect(getDraft(useComposerStore.getState(), session.id).text).toBe(""));
 
-    fireEvent.change(textarea, { target: { value: "deploy check" } });
+    setComposerText(textarea, "deploy check");
     fireEvent.click(sendButton());
     await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(4));
     const afterSuccessId = sendMessage.mock.calls[3]?.[3]?.clientMessageId;
@@ -188,8 +189,8 @@ describe("clientMessageId on web message sends", () => {
       expect(sendButton().disabled).toBe(false);
     });
 
-    fireEvent.change(textarea, { target: { value: "deploy check edited" } });
-    fireEvent.change(textarea, { target: { value: "deploy check" } });
+    setComposerText(textarea, "deploy check edited");
+    setComposerText(textarea, "deploy check");
     fireEvent.click(sendButton());
     await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(5));
     const afterEditId = sendMessage.mock.calls[4]?.[3]?.clientMessageId;
@@ -212,8 +213,8 @@ describe("clientMessageId on web message sends", () => {
       { ...base, sendMessage: sendWith401 },
       { withRouter: true },
     );
-    const authBox = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
-    fireEvent.change(authBox, { target: { value: "keep draft on 401" } });
+    const authBox = await screen.findByLabelText("Message");
+    setComposerText(authBox, "keep draft on 401");
     fireEvent.click(sendButton());
     await waitFor(() => expect(sendWith401).toHaveBeenCalledTimes(1));
     await waitFor(() => {

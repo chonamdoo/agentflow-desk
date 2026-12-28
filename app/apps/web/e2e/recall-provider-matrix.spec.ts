@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Locator, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { RECALL_PROVIDERS, readMarkerCalls, recallMarkerBin } from "./support/recall-marker-probe";
 import { type E2eServer, startE2eServer } from "./support/server";
 
@@ -101,7 +102,7 @@ for (const surface of ["wide", "touch"] as const) {
             if (request.method() === "POST" && path === "/api/sessions") starts.push(path);
           });
           const draftHeld = async (text: string, startsBefore: number) => {
-            await expect(input).toHaveValue(text);
+            await expectComposerValue(input, text);
             await expect(page).toHaveURL(new RegExp(`/projects/${project.id}/new`));
             expect(starts).toHaveLength(startsBefore);
             expect(readMarkerCalls(log)).toHaveLength(expected.length);

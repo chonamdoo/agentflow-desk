@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { readComposerValue } from "./support/composer";
 import { makeTempRepo, startE2eServer } from "./support/server";
 import { openSidebarActions } from "./support/sidebar-actions";
 
@@ -584,7 +585,7 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
       narrowEditCard.getByTestId("approval-file-body-docs/approval-guide.md"),
     ).toContainText('const status = "verified";');
 
-    const composer = narrowPage.locator(".message-box textarea.message-body");
+    const composer = narrowPage.locator(".message-box .message-body");
     const original = "    원본 들여쓰기  \n마지막 줄  \n\n";
     await composer.fill(original);
     await narrowPage
@@ -602,7 +603,7 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     await narrowEditCard.getByTestId("approval-revision-fill-btn").tap();
     await expect(narrowEditCard.getByTestId("approval-revision-handoff-notice")).toBeVisible();
     await expect(composer).toBeFocused();
-    const narrowComposerDraft = await composer.inputValue();
+    const narrowComposerDraft = await readComposerValue(composer);
     await expect(narrowPage.locator(".message-box").getByText("수정전.txt")).toBeVisible();
     expect(narrowComposerDraft).toBe(
       `${original}[수정 요청 · ${editRec.requestId}] 문서 범위만 먼저 반영해 주세요`,

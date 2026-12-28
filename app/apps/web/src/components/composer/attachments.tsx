@@ -6,8 +6,10 @@ import {
   MAX_TOTAL_ATTACHMENT_BYTES,
 } from "@codeden/contracts";
 import { FileArchive, FileText, Film, ImageIcon, Music, X } from "lucide-react";
-import { useId } from "react";
+import { useId, useRef, useState } from "react";
+import { useI18n } from "@/lib/i18n";
 import type { ComposerAttachment } from "@/stores/composer";
+import { imageRankMap, isNumberableImage } from "./composer-document";
 
 let n = 0;
 const nextId = () => `att-${Date.now().toString(36)}-${n++}`;
@@ -203,17 +205,11 @@ export async function filesToAttachments(
     (sum, item) => sum + (item.data ? base64DecodedBytes(item.data) : 0),
     0,
   );
-  let countLimitReported = false;
+  let countLimitRejected = 0;
   for (const file of files) {
     const name = file.name || "attachment";
     if (acceptedCount >= MAX_ATTACHMENTS_PER_MESSAGE) {
-      if (!countLimitReported) {
-        pushIssue(
-          "max_count",
-          `첨부 파일은 최대 ${MAX_ATTACHMENTS_PER_MESSAGE}개까지 추가할 수 있습니다.`,
-        );
-        countLimitReported = true;
-      }
+      countLimitRejected += 1;
       continue;
     }
     if (file.size === 0) {
@@ -264,6 +260,12 @@ export async function filesToAttachments(
     acceptedCount += 1;
     totalBytes += file.size;
   }
+  if (countLimitRejected > 0) {
+    pushIssue(
+      "max_count",
+      `파일은 ${MAX_ATTACHMENTS_PER_MESSAGE}개까지 붙일 수 있어요. ${countLimitRejected}개는 붙이지 못했어요.`,
+    );
+  }
   return { attachments, tooLarge, errors, issues };
 }
 
@@ -282,29 +284,123 @@ export function AttachmentStrip({
   items: readonly ComposerAttachment[];
   onRemove: (id: string) => void;
 }) {
+  const { lang } = useI18n();
   const previewGroup = useId();
+  const [failedPreviews, setFailedPreviews] = useState<ReadonlySet<string>>(() => new Set());
+  const previewRefs = useRef<Map<string, HTMLElement>>(new Map());
   if (items.length === 0) return null;
+  const ranks = imageRankMap(items);
   return (
-    <div className="composer-files" data-testid="composer-attachments">
+    <div
+      className="composer-files"
+      data-testid="composer-attachments"
+      data-attachment-count={items.length}
+    >
       {items.map((a) => {
+        const numberable = isNumberableImage(a);
+        const rank = numberable ? ranks.get(a.id) : undefined;
         const Icon = a.type === "image" ? ImageIcon : ATTACHMENT_ICONS[attachmentIconKind(a)];
-        const file = (
-          <>
-            <Icon aria-hidden="true" />
-            <span title={a.name}>{a.name}</span>
-          </>
-        );
-        return (
-          <div key={a.id} className="composer-file">
-            {a.type === "image" ? (
-              <details name={previewGroup}>
-                <summary>{file}</summary>
-                <img src={a.previewUrl} alt={a.name} />
+        const previewFailed = failedPreviews.has(a.id);
+        if (numberable && rank !== undefined && a.type === "image") {
+          return (
+            <div
+              key={a.id}
+              className="composer-file composer-file-image"
+              data-attachment-id={a.id}
+              data-image-rank={rank}
+            >
+              <details
+                name={previewGroup}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.currentTarget.open = false;
+                    previewRefs.current.get(a.id)?.focus();
+                  }
+                }}
+              >
+                <summary
+                  ref={(node) => {
+                    if (node) previewRefs.current.set(a.id, node);
+                    else previewRefs.current.delete(a.id);
+                  }}
+                  aria-label={
+                    lang === "ko" ? `이미지 ${rank}, ${a.name}` : `Image ${rank}, ${a.name}`
+                  }
+                  className="composer-file-preview nara-focus-inset"
+                >
+                  <span className="composer-file-thumb">
+                    {!previewFailed && a.previewUrl ? (
+                      <img
+                        src={a.previewUrl}
+                        alt={a.name}
+                        className="composer-file-thumb-img"
+                        onError={() =>
+                          setFailedPreviews((prev) => {
+                            const next = new Set(prev);
+                            next.add(a.id);
+                            return next;
+                          })
+                        }
+                      />
+                    ) : (
+                      <ImageIcon aria-hidden="true" className="size-[var(--sz-icon-md)]" />
+                    )}
+                  </span>
+                  <span className="composer-file-meta">
+                    <span
+                      className="composer-file-rank"
+                      data-testid="attachment-rank-badge"
+                    >
+                      {`#${rank}`}
+                    </span>
+                    <span className="composer-file-name" title={a.name}>
+                      {a.name}
+                    </span>
+                  </span>
+                </summary>
+                {!previewFailed && a.previewUrl ? (
+                  <img
+                    src={a.previewUrl}
+                    alt={a.name}
+                    className="composer-file-lightbox"
+                  />
+                ) : null}
               </details>
-            ) : (
-              file
-            )}
-            <button type="button" aria-label={`${a.name} 제거`} onClick={() => onRemove(a.id)}>
+              <button
+                type="button"
+                className="composer-file-remove nara-focus-inset"
+                aria-label={
+                  lang === "ko"
+                    ? `이미지 ${rank}, ${a.name} 빼기`
+                    : `Remove image ${rank}, ${a.name}`
+                }
+                onClick={() => onRemove(a.id)}
+              >
+                <X aria-hidden="true" />
+              </button>
+            </div>
+          );
+        }
+        return (
+          <div
+            key={a.id}
+            className="composer-file composer-file-generic"
+            data-attachment-id={a.id}
+          >
+            <span className="composer-file-preview">
+              <span className="composer-file-thumb">
+                <Icon aria-hidden="true" />
+              </span>
+              <span className="composer-file-name" title={a.name}>
+                {a.name}
+              </span>
+            </span>
+            <button
+              type="button"
+              className="composer-file-remove nara-focus-inset"
+              aria-label={lang === "ko" ? `${a.name} 제거` : `Remove ${a.name}`}
+              onClick={() => onRemove(a.id)}
+            >
               <X aria-hidden="true" />
             </button>
           </div>

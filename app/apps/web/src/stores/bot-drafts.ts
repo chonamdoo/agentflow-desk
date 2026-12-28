@@ -1,5 +1,9 @@
 import { create } from "zustand";
 import type { BotModelSelection } from "@/components/bots/bots-api";
+import {
+  type ComposerSegment,
+  syncSegmentsWithAttachments,
+} from "@/components/composer/composer-document";
 import { serverOrigin } from "@/lib/api";
 import { isViewOnlyReason } from "@/lib/view-only";
 import { useBotConversationSendStore } from "./bot-conversation-send";
@@ -19,6 +23,7 @@ export interface BotDraftEntry {
   readonly caret: number;
   readonly wasFocused: boolean;
   readonly attachments: readonly ComposerAttachment[];
+  readonly segments?: readonly ComposerSegment[];
   readonly generation: number;
   readonly failedSend?: BotDraftFailedSend;
 }
@@ -36,12 +41,23 @@ export interface BotDraftSubmitToken {
   readonly text: string;
   readonly caret: number;
   readonly attachments: readonly ComposerAttachment[];
+  readonly segments?: readonly ComposerSegment[];
 }
 
 interface ComposingSlot {
   readonly handle: BotDraftHandle;
   readonly text: string;
   readonly caret: number;
+  readonly segments?: readonly ComposerSegment[];
+}
+
+function normalizedChipSegments(
+  segments: readonly ComposerSegment[] | undefined,
+  attachments: readonly ComposerAttachment[],
+): readonly ComposerSegment[] | undefined {
+  if (segments === undefined) return undefined;
+  const synced = syncSegmentsWithAttachments(segments, attachments);
+  return synced.some((seg) => seg.kind === "chip") ? synced : undefined;
 }
 
 const EMPTY_ATTACHMENTS: readonly ComposerAttachment[] = Object.freeze([]);
@@ -106,6 +122,7 @@ interface BotDraftStoreState {
     text: string,
     caret?: number,
     attachments?: readonly ComposerAttachment[],
+    segments?: readonly ComposerSegment[],
   ) => number;
   writeAttachments: (
     handle: BotDraftHandle | null,
@@ -114,9 +131,24 @@ interface BotDraftStoreState {
   writeCaret: (handle: BotDraftHandle | null, caret: number) => void;
   writeFocus: (handle: BotDraftHandle | null, wasFocused: boolean) => void;
   clearDraftWithHandle: (handle: BotDraftHandle | null) => number;
-  beginComposition: (handle: BotDraftHandle | null, text: string, caret: number) => boolean;
-  updateComposition: (handle: BotDraftHandle | null, text: string, caret: number) => boolean;
-  endComposition: (handle: BotDraftHandle | null, text: string, caret: number) => boolean;
+  beginComposition: (
+    handle: BotDraftHandle | null,
+    text: string,
+    caret: number,
+    segments?: readonly ComposerSegment[],
+  ) => boolean;
+  updateComposition: (
+    handle: BotDraftHandle | null,
+    text: string,
+    caret: number,
+    segments?: readonly ComposerSegment[],
+  ) => boolean;
+  endComposition: (
+    handle: BotDraftHandle | null,
+    text: string,
+    caret: number,
+    segments?: readonly ComposerSegment[],
+  ) => boolean;
   discardComposition: (handle: BotDraftHandle) => void;
   flushComposition: (handle: BotDraftHandle | null) => boolean;
   beginSubmit: (handle: BotDraftHandle | null) => BotDraftSubmitToken | null;
@@ -170,7 +202,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
     if (!key) return undefined;
     return state.entries[key];
   },
-  writeDraft: (handle, text, caret, attachments) => {
+  writeDraft: (handle, text, caret, attachments, segments) => {
     const state = get();
     const key = resolveValidHandleKey(handle, state, true);
     if (!key || !handle || isBotSendLocked(handle.botId)) return 0;
@@ -181,16 +213,22 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
     const nextGeneration = (prev?.generation ?? 0) + 1;
     const nextCaret = caret ?? prev?.caret ?? text.length;
     const nextAttachments = attachments ?? prev?.attachments ?? EMPTY_ATTACHMENTS;
+    const nextSegments = normalizedChipSegments(segments, nextAttachments);
+    const maxCaret = nextSegments
+      ? nextSegments.reduce((sum, seg) => sum + (seg.kind === "chip" ? 1 : seg.text.length), 0)
+      : text.length;
+    const entry: BotDraftEntry = {
+      text,
+      caret: Math.min(Math.max(0, nextCaret), maxCaret),
+      wasFocused: prev ? prev.wasFocused : focusedHandle === handle,
+      attachments: nextAttachments,
+      ...(nextSegments ? { segments: nextSegments } : {}),
+      generation: nextGeneration,
+    };
     set((current) => ({
       entries: {
         ...current.entries,
-        [key]: {
-          text,
-          caret: Math.min(Math.max(0, nextCaret), text.length),
-          wasFocused: prev ? prev.wasFocused : focusedHandle === handle,
-          attachments: nextAttachments,
-          generation: nextGeneration,
-        },
+        [key]: entry,
       },
     }));
     return nextGeneration;
@@ -200,6 +238,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
     if (!key || !handle || isBotSendLocked(handle.botId)) return;
     set(({ entries }) => {
       const prev = entries[key];
+      const nextSegments = normalizedChipSegments(prev?.segments, attachments);
       return {
         entries: {
           ...entries,
@@ -209,6 +248,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
             wasFocused: prev?.wasFocused ?? focusedHandle === handle,
             generation: (prev?.generation ?? 0) + 1,
             attachments,
+            ...(nextSegments ? { segments: nextSegments } : {}),
           },
         },
       };
@@ -220,7 +260,10 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
     if (!key) return;
     const prev = state.entries[key];
     if (!prev) return;
-    const clamped = Math.min(Math.max(0, caret), prev.text.length);
+    const maxCaret = prev.segments
+      ? prev.segments.reduce((sum, seg) => sum + (seg.kind === "chip" ? 1 : seg.text.length), 0)
+      : prev.text.length;
+    const clamped = Math.min(Math.max(0, caret), maxCaret);
     if (prev.caret === clamped) return;
     set((current) => ({
       entries: {
@@ -271,27 +314,35 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
     }));
     return nextGeneration;
   },
-  beginComposition: (handle, text, caret) => {
+  beginComposition: (handle, text, caret, segments) => {
     const key = resolveValidHandleKey(handle, get(), true);
     if (!key || !handle || isBotSendLocked(handle.botId)) return false;
+    const maxCaret = segments
+      ? segments.reduce((sum, seg) => sum + (seg.kind === "chip" ? 1 : seg.text.length), 0)
+      : text.length;
     composingSlot = {
       handle,
       text,
-      caret: Math.min(Math.max(0, caret), text.length),
+      caret: Math.min(Math.max(0, caret), maxCaret),
+      ...(segments ? { segments } : {}),
     };
     return true;
   },
-  updateComposition: (handle, text, caret) => {
+  updateComposition: (handle, text, caret, segments) => {
     const key = resolveValidHandleKey(handle, get(), true);
     if (!key || !handle || isBotSendLocked(handle.botId)) return false;
+    const maxCaret = segments
+      ? segments.reduce((sum, seg) => sum + (seg.kind === "chip" ? 1 : seg.text.length), 0)
+      : text.length;
     composingSlot = {
       handle,
       text,
-      caret: Math.min(Math.max(0, caret), text.length),
+      caret: Math.min(Math.max(0, caret), maxCaret),
+      ...(segments ? { segments } : {}),
     };
     return true;
   },
-  endComposition: (handle, text, caret) => {
+  endComposition: (handle, text, caret, segments) => {
     const state = get();
     const key = resolveValidHandleKey(handle, state, true);
     if (!key || !handle || isBotSendLocked(handle.botId)) {
@@ -304,15 +355,21 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
       composingSlot = null;
     }
     const prev = state.entries[key];
+    const attachments = prev?.attachments ?? EMPTY_ATTACHMENTS;
+    const nextSegments = normalizedChipSegments(segments, attachments);
+    const maxCaret = nextSegments
+      ? nextSegments.reduce((sum, seg) => sum + (seg.kind === "chip" ? 1 : seg.text.length), 0)
+      : text.length;
     const nextGeneration = (prev?.generation ?? 0) + 1;
     set((current) => ({
       entries: {
         ...current.entries,
         [key]: {
           text,
-          caret: Math.min(Math.max(0, caret), text.length),
+          caret: Math.min(Math.max(0, caret), maxCaret),
           wasFocused: prev ? prev.wasFocused : focusedHandle === handle,
-          attachments: prev?.attachments ?? EMPTY_ATTACHMENTS,
+          attachments,
+          ...(nextSegments ? { segments: nextSegments } : {}),
           generation: nextGeneration,
         },
       },
@@ -330,15 +387,21 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
     const key = resolveValidHandleKey(handle, state, true);
     if (!key || isBotSendLocked(handle.botId)) return false;
     const prev = state.entries[key];
+    const attachments = prev?.attachments ?? EMPTY_ATTACHMENTS;
+    const nextSegments = normalizedChipSegments(pending.segments, attachments);
+    const maxCaret = nextSegments
+      ? nextSegments.reduce((sum, seg) => sum + (seg.kind === "chip" ? 1 : seg.text.length), 0)
+      : pending.text.length;
     const nextGeneration = (prev?.generation ?? 0) + 1;
     set((current) => ({
       entries: {
         ...current.entries,
         [key]: {
           text: pending.text,
-          caret: Math.min(Math.max(0, pending.caret), pending.text.length),
+          caret: Math.min(Math.max(0, pending.caret), maxCaret),
           wasFocused: prev ? prev.wasFocused : focusedHandle === handle,
-          attachments: prev?.attachments ?? EMPTY_ATTACHMENTS,
+          attachments,
+          ...(nextSegments ? { segments: nextSegments } : {}),
           generation: nextGeneration,
         },
       },
@@ -356,6 +419,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
     const text = prev?.text ?? "";
     const caret = prev?.caret ?? text.length;
     const attachments = prev?.attachments ?? EMPTY_ATTACHMENTS;
+    const segments = normalizedChipSegments(prev?.segments, attachments);
     const nextGeneration = (prev?.generation ?? 0) + 1;
     set((current) => ({
       entries: {
@@ -375,6 +439,7 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
       text,
       caret,
       attachments,
+      ...(segments ? { segments } : {}),
     };
   },
   restoreFailedSubmit: (token, failedSend) => {
@@ -385,15 +450,20 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
     const current = state.entries[key];
     if (!current || current.generation !== token.generation) return false;
     if (current.text.length > 0 || current.attachments.length > 0) return false;
+    const nextSegments = normalizedChipSegments(token.segments, token.attachments);
+    const maxCaret = nextSegments
+      ? nextSegments.reduce((sum, seg) => sum + (seg.kind === "chip" ? 1 : seg.text.length), 0)
+      : token.text.length;
     const restoredGeneration = current.generation + 1;
     set((latest) => ({
       entries: {
         ...latest.entries,
         [key]: {
           text: token.text,
-          caret: Math.min(Math.max(0, token.caret), token.text.length),
+          caret: Math.min(Math.max(0, token.caret), maxCaret),
           wasFocused: current.wasFocused,
           attachments: token.attachments,
+          ...(nextSegments ? { segments: nextSegments } : {}),
           generation: restoredGeneration,
           failedSend,
         },

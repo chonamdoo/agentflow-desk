@@ -7,6 +7,15 @@ import { EmptyState } from "@/components/common/bits";
 import { Composer } from "@/components/composer/composer";
 import { canSendDraft } from "@/components/composer/composer-box";
 import { DraftOptions } from "@/components/composer/draft-options";
+import {
+  canCycleEffort,
+  createEffortCycleGuard,
+  nextEffortLevel,
+} from "@/components/composer/effort-shortcut";
+import {
+  effectiveEffort,
+  resolvedEfforts,
+} from "@/components/composer/model-picker/logic";
 import { resolveModel, speedTierLabel, speedTiers } from "@/components/composer/model-picker/logic";
 import { NaraOverviewCard, NaraRightStack } from "@/components/nara";
 import { NewSessionStarters } from "@/components/new-session-starters";
@@ -115,6 +124,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const showRightHost = !phone && viewportWidth >= 1180;
   const starterCopy = useMemo(() => getStarterCopy(lang), [lang]);
   const draftKey = newSessionDraftKey(projectId);
+  const draftEffortGuardRef = useRef(createEffortCycleGuard(draftKey));
   const auth = useConnectionStore((s) => s.auth);
   const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
   const draftEpoch = useComposerDraftAuthEpoch();
@@ -216,6 +226,17 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     permissionGenerationRef.current += 1;
   }
 
+  const draftResolvedModel = resolveModel(resolved.provider, resolved.model);
+  const { levels: draftEffortLevels, defaultEffort: draftDefaultEffort } = resolvedEfforts(
+    resolved.provider,
+    draftResolvedModel,
+  );
+  const currentDraftEffort = effectiveEffort(
+    draftEffortLevels,
+    resolved.effort,
+    draftDefaultEffort,
+  );
+  const draftEffortTargetKey = `new:${projectId}|${resolved.provider?.id ?? ""}|${resolved.model ?? ""}`;
   const blockKind = project
     ? resolveStarterBlockKind({
         policyMessage: policy.message,
@@ -475,6 +496,32 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           placeholder={t("newSession.placeholder")}
           newConversation
           focusOnMount={!drawerNav}
+          effortCycle={{
+            enabled: canCycleEffort({
+              focused: true,
+              overlayOwner: "none",
+              imeComposing: false,
+              locked: Boolean(start.sending || blockKind !== null),
+              rawTextLength: 0,
+              attachmentCount: 0,
+              pendingAttachmentCount: 0,
+              selectionCollapsed: true,
+              pendingChange: false,
+              levels: draftEffortLevels,
+              currentEffort: currentDraftEffort,
+            }),
+            onCycle: () => {
+              const next = nextEffortLevel(draftEffortLevels, currentDraftEffort);
+              if (!next) return;
+              draftEffortGuardRef.current.syncTarget(draftEffortTargetKey);
+              const token = draftEffortGuardRef.current.beginPress();
+              if (!token) return;
+              setChoice(projectId, { ...liveChoice, effort: next });
+              draftEffortGuardRef.current.settle(token);
+            },
+            onKeyUp: () => draftEffortGuardRef.current.releaseKey(),
+            onBlur: () => draftEffortGuardRef.current.blur(),
+          }}
           options={
             <DraftOptions
               providers={providers}
@@ -483,6 +530,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
               resolved={resolved}
               checks={checks}
               projectPath={project.path}
+              sending={start.sending || blockKind !== null}
               onChange={(choice) => {
                 const prevProvider = liveChoice.provider ?? resolved.provider?.id ?? null;
                 const nextProvider = choice.provider ?? resolved.provider?.id ?? null;

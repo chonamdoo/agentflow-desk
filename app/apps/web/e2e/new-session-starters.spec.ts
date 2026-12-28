@@ -3,6 +3,12 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import {
+  COMPOSER_EDITOR_SELECTOR,
+  expectComposerValue,
+  readComposerSelection,
+  readComposerValue,
+} from "./support/composer";
 import { makeTempRepo, startE2eServer } from "./support/server";
 
 const env = (name: string) => {
@@ -187,7 +193,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
       expect(box?.height ?? 0, id).toBeGreaterThanOrEqual(43.5);
     }
 
-    const input = root.locator("textarea").first();
+    const input = root.locator(COMPOSER_EDITOR_SELECTOR).first();
     const inputBox = await input.boundingBox();
     expect(inputBox).not.toBeNull();
     expect((inputBox?.y ?? 0) + (inputBox?.height ?? 0)).toBeLessThanOrEqual(900);
@@ -210,15 +216,12 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
 
     const runCard = page.getByTestId("starter-card-run_project");
     await runCard.dblclick();
-    const filledText = await input.inputValue();
+    const caretPos = await readComposerSelection(input);
+    expect(caretPos).not.toBeNull();
+    const filledText = caretPos!.value;
     expect(filledText.length).toBeGreaterThan(20);
-    const caretPos = await input.evaluate((el) => ({
-      start: (el as HTMLTextAreaElement).selectionStart,
-      end: (el as HTMLTextAreaElement).selectionEnd,
-      len: (el as HTMLTextAreaElement).value.length,
-    }));
-    expect(caretPos.start).toBe(caretPos.len);
-    expect(caretPos.end).toBe(caretPos.len);
+    expect(caretPos!.start).toBe(caretPos!.len);
+    expect(caretPos!.end).toBe(caretPos!.len);
     await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
     expect(mutations).toEqual([]);
     expect(sessionPosts).toEqual([]);
@@ -226,28 +229,28 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
 
     await page.reload();
     await expect(page.getByTestId("new-session")).toBeVisible();
-    await expect(input).toHaveValue(filledText);
+    await expectComposerValue(input, filledText);
     await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
 
     await page.getByTestId("starter-reopen").click();
     await page.getByTestId("starter-card-plan_change").click();
     const overwriteDialog = page.getByTestId("starter-overwrite-dialog");
     await expect(overwriteDialog).toBeVisible();
-    await expect(input).toHaveValue(filledText);
+    await expectComposerValue(input, filledText);
     await page.getByTestId("starter-overwrite-append").click();
-    const appendedText = await input.inputValue();
+    const appendedText = await readComposerValue(input);
     expect(appendedText).toContain(filledText);
     expect(appendedText.length).toBeGreaterThan(filledText.length);
 
     await page.getByTestId("starter-undo-replace").click();
-    await expect(input).toHaveValue(filledText);
+    await expectComposerValue(input, filledText);
     await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
 
     await page.getByTestId("starter-reopen").click();
     await page.getByTestId("starter-card-plan_change").click();
     await page.getByTestId("starter-overwrite-replace").click();
     await expect(page.getByTestId("starter-undo-replace")).toBeVisible();
-    await input.fill(`${await input.inputValue()} edited`);
+    await input.fill(`${await readComposerValue(input)} edited`);
     await expect(page.getByTestId("starter-undo-replace")).toBeHidden();
 
     const snapBeforePolicy = await api<{
@@ -586,7 +589,7 @@ process.exit(1);
                 sessionPosts.push(req.url());
               }
             });
-            const ta = page.locator("textarea").first();
+            const ta = page.locator(COMPOSER_EDITOR_SELECTOR).first();
             await ta.fill("실패 대화 이동 전 유지 초안");
             await page
               .locator('input[type="file"]')
@@ -613,7 +616,8 @@ process.exit(1);
             await page.goto(`${server.url}/projects/${projectA.id}/new`, {
               waitUntil: "networkidle",
             });
-            await expect(page.locator("textarea").first()).toHaveValue(
+            await expectComposerValue(
+              page.locator(COMPOSER_EDITOR_SELECTOR).first(),
               "실패 대화 이동 전 유지 초안",
             );
             await expect(page.getByRole("button", { name: "draft-keep.txt 제거" })).toBeVisible();
@@ -747,7 +751,7 @@ test("github-kind project suppresses starter issues on code -> manuscript materi
     await expect(page.getByTestId("starter-issue-status")).toBeVisible();
     await expect(page.getByTestId("new-session-materials")).toBeVisible();
 
-    const ta = page.locator("textarea").first();
+    const ta = page.locator(COMPOSER_EDITOR_SELECTOR).first();
     await page.getByTestId(`new-session-materials-select-${codeMat?.materialId}`).click();
     await page.getByTestId("starter-reopen").click();
     await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
@@ -782,12 +786,12 @@ test("github-kind project suppresses starter issues on code -> manuscript materi
     await dialog.getByTestId("starter-overwrite-append").click();
     await expect(dialog).toBeHidden();
 
-    const appended = await ta.inputValue();
+    const appended = await readComposerValue(ta);
     expect(appended.startsWith("원고 초안 메모   \n")).toBe(true);
     await expect(page.getByRole("button", { name: "notes.txt 제거" })).toBeVisible();
 
     await page.getByTestId("starter-undo-replace").click();
-    await expect(ta).toHaveValue("원고 초안 메모   ");
+    await expectComposerValue(ta, "원고 초안 메모   ");
     await expect(page.getByRole("button", { name: "notes.txt 제거" })).toBeVisible();
 
     await ta.fill("");

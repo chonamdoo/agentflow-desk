@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Locator, test } from "@playwright/test";
+import { COMPOSER_EDITOR_SELECTOR, expectComposerValue } from "./support/composer";
 import { enPages } from "../src/lib/i18n/messages/en-pages";
 import { koPages } from "../src/lib/i18n/messages/ko-pages";
 import { openOrchestratorChat } from "./support/orchestrator-chat";
@@ -56,7 +57,7 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
     const headers = { authorization: `Bearer ${server.token}` };
-    const textarea = page.locator("fieldset textarea").first();
+    const textarea = page.locator(`fieldset ${COMPOSER_EDITOR_SELECTOR}`).first();
     const newSessionSurface = (projectId: string) =>
       page.locator(`main [data-testid="new-session"][data-project-id="${projectId}"]`);
     const activeSessionSurface = () => page.locator('main [data-composer-surface="session"]');
@@ -66,7 +67,7 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
       await expect(composer).toHaveCount(1);
       await expect(composer).toBeVisible();
       await expect(composer).toBeEnabled();
-      const composerTextarea = composer.locator("textarea");
+      const composerTextarea = composer.locator(COMPOSER_EDITOR_SELECTOR);
       await expect(composerTextarea).toBeEnabled();
       const attachTrigger = composer.locator("button.message-attach");
       await expect(attachTrigger).toHaveCount(1);
@@ -99,10 +100,10 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
       await targetTextarea.click();
       await page.keyboard.type("@");
       await page.getByRole("listbox").getByRole("option").filter({ hasText: file }).first().click();
-      await expect(targetTextarea).toHaveValue(`@${file} `);
+      await expectComposerValue(targetTextarea, `@${file} `);
       await expect(targetTextarea).toBeFocused();
       await page.keyboard.type(suffix, { delay: 0 });
-      await expect(targetTextarea).toHaveValue(`@${file} ${suffix}`);
+      await expectComposerValue(targetTextarea, `@${file} ${suffix}`);
       await expect(page.locator('[role="menu"]')).toHaveCount(0);
       await expect(targetTextarea).toBeFocused();
     };
@@ -155,12 +156,12 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     const target = page.getByTestId("home-project-target-select");
     await expect(target).toBeVisible();
     await target.selectOption(projectA.id);
-    await expect(textarea).toHaveValue("");
+    await expectComposerValue(textarea, "");
     await textarea.fill("Only for the first project's PM");
     await page.reload({ waitUntil: "networkidle" });
     await expect(page.getByTestId("home-project-target-picker")).toBeVisible();
     await expect(target).toHaveValue(projectA.id);
-    await expect(textarea).toHaveValue("Only for the first project's PM");
+    await expectComposerValue(textarea, "Only for the first project's PM");
     await textarea.fill("");
     await page.getByTestId("home-project-target-clear").click();
     await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
@@ -190,9 +191,9 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
 
     await page.reload({ waitUntil: "networkidle" });
     await expect(page.locator("main")).toContainText("u07-new-session.txt");
-    await expect(textarea).toHaveValue(newDraftText);
+    await expectComposerValue(textarea, newDraftText);
     expect(createSessionPosts).toBe(0);
-    await page.locator("fieldset textarea").first().focus();
+    await page.locator(`fieldset ${COMPOSER_EDITOR_SELECTOR}`).first().focus();
     await page.keyboard.press("Enter");
     await page.keyboard.press("Enter");
     await page.waitForURL(/\/sessions\/[^/?#]+/, { timeout: 20_000 });
@@ -236,19 +237,22 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     await expect(page).toHaveURL(/\/inbox$/);
     await page.goBack();
     await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
-    await expect(page.locator("fieldset textarea").first()).toHaveValue(sessionDraftText);
+    await expectComposerValue(
+      page.locator(`fieldset ${COMPOSER_EDITOR_SELECTOR}`).first(),
+      sessionDraftText,
+    );
     await expect(page.locator("main")).toContainText("u07-existing-session.txt");
 
     const secondTab = await context.newPage();
     await secondTab.goto(`${server.url}/sessions/${sessionId}`);
     await secondTab.waitForLoadState("networkidle");
-    await expect(secondTab.locator("fieldset textarea").first()).toHaveValue("");
+    await expectComposerValue(secondTab.locator(`fieldset ${COMPOSER_EDITOR_SELECTOR}`).first(), "");
     await expect(secondTab.locator("main")).not.toContainText("u07-existing-session.txt");
     await secondTab.close();
 
     await page.reload({ waitUntil: "networkidle" });
     await expect(page.locator("main")).toContainText("u07-existing-session.txt");
-    await expect(textarea).toHaveValue(sessionDraftText);
+    await expectComposerValue(textarea, sessionDraftText);
     expect(sendMsgPosts).toBe(0);
     expect(await persistedInputs(sessionId)).toEqual([firstInput]);
     try {
@@ -256,16 +260,16 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
       await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
       await textarea.press("Enter");
       expect(sendMsgPosts).toBe(0);
-      await expect(textarea).toHaveValue(sessionDraftText);
+      await expectComposerValue(textarea, sessionDraftText);
       await expect(page.locator("main")).toContainText("u07-existing-session.txt");
     } finally {
       await context.setOffline(false);
     }
     await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(true);
     await expect(textarea).toBeEnabled();
-    await expect(textarea).toHaveValue(sessionDraftText);
+    await expectComposerValue(textarea, sessionDraftText);
     expect(sendMsgPosts).toBe(0);
-    await page.locator("fieldset textarea").first().focus();
+    await page.locator(`fieldset ${COMPOSER_EDITOR_SELECTOR}`).first().focus();
     await page.keyboard.press("Enter");
     await page.keyboard.press("Enter");
     await expect.poll(() => sendMsgPosts, { timeout: 10_000 }).toBe(1);
@@ -315,13 +319,13 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
       }),
     ]);
     await peer.waitForLoadState("networkidle");
-    const peerDraft = peer.locator("fieldset textarea").first();
-    await expect(peerDraft).toHaveValue("");
+    const peerDraft = peer.locator(`fieldset ${COMPOSER_EDITOR_SELECTOR}`).first();
+    await expectComposerValue(peerDraft, "");
     await expect(peer.locator("main")).not.toContainText("u07-new-session.txt");
     await peerDraft.fill("Independent second tab");
     await peer.reload({ waitUntil: "networkidle" });
-    await expect(peerDraft).toHaveValue("Independent second tab");
-    await expect(textarea).toHaveValue("@README.md before 401 purge");
+    await expectComposerValue(peerDraft, "Independent second tab");
+    await expectComposerValue(textarea, "@README.md before 401 purge");
 
     const observed401Urls: string[] = [];
     let postsDuring401 = 0;
@@ -338,7 +342,7 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     page.on("response", on401Response);
     page.on("request", on401Request);
     await context.clearCookies();
-    await page.locator("fieldset textarea").first().focus();
+    await page.locator(`fieldset ${COMPOSER_EDITOR_SELECTOR}`).first().focus();
     await page.keyboard.press("Enter");
     await expect.poll(() => observed401Urls.length, { timeout: 10_000 }).toBeGreaterThan(0);
     await expect(page.getByTestId("unauthorized")).toBeVisible({ timeout: 10_000 });
@@ -384,7 +388,7 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     );
     expect(otherHostStorage).toBeNull();
     await expect(page.locator("main")).not.toContainText("u07-new-session.txt");
-    await expect(page.locator("fieldset textarea").first()).toHaveValue("");
+    await expectComposerValue(page.locator(`fieldset ${COMPOSER_EDITOR_SELECTOR}`).first(), "");
 
     let reauthAutoPosts = 0;
     const onReauthAutoPost = (req: { method(): string; url(): string }) => {
@@ -401,7 +405,7 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
     page.off("request", onReauthAutoPost);
     expect(reauthAutoPosts).toBe(0);
     await expect(page.locator("main")).not.toContainText("u07-new-session.txt");
-    await expect(page.locator("fieldset textarea").first()).toHaveValue("");
+    await expectComposerValue(page.locator(`fieldset ${COMPOSER_EDITOR_SELECTOR}`).first(), "");
 
     const manualRetryText = "@README.md U08 manual retry after re-auth";
     let manualRetryPosts = 0;
@@ -471,7 +475,7 @@ test.describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, goBack, a
       "u07-quota-guard.txt",
     );
     await expect(page.locator("main")).toContainText("u07-quota-guard.txt");
-    await expect(page.locator("fieldset textarea").first()).toHaveValue(quotaText);
+    await expectComposerValue(page.locator(`fieldset ${COMPOSER_EDITOR_SELECTOR}`).first(), quotaText);
     expect(quotaCreatePosts).toBe(0);
 
     await quotaComposer.textarea.focus();

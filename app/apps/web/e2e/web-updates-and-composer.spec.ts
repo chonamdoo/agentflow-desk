@@ -1,6 +1,7 @@
 import { createServer, type Server } from "node:http";
 import { CODEDEN_VERSION } from "@codeden/contracts";
 import { expect, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type E2eServer, startE2eServer } from "./support/server";
 
@@ -185,7 +186,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     const botPromptInput = page.getByTestId("bot-run-prompt-input");
     await expect(botPromptInput).toBeVisible({ timeout: 15_000 });
     await botPromptInput.fill("  \n  ");
-    await expect(botPromptInput).toHaveValue("  \n  ");
+    await expectComposerValue(botPromptInput, "  \n  ");
 
     await page.getByTestId("sidebar-update-notice").click();
     await expect(page.getByTestId("web-update-card")).toBeVisible();
@@ -202,7 +203,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
 
     await page.getByTestId("settings-exit-btn").click();
     await page.locator('a[href="/bots/update-draft-bot"]').first().click();
-    await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("  \n  ");
+    await expectComposerValue(page.getByTestId("bot-run-prompt-input"), "  \n  ");
 
     await page.locator(`a[href="/projects/${projectJson.project.id}"]`).first().click();
     await page.waitForSelector(".message-box, [data-testid='new-session-btn']", {
@@ -217,7 +218,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     const composerBox = page.locator(".message-box").first();
     await expect(composerBox).toBeVisible();
 
-    const textarea = composerBox.locator("textarea.message-body");
+    const textarea = composerBox.locator(".message-body");
     await textarea.focus();
     await expect(composerBox).toHaveCSS("outline-style", "solid");
     await expect(textarea).toHaveCSS("outline-style", "none");
@@ -286,15 +287,16 @@ test.describe("Web update flow and reply composer (#1045)", () => {
 
     await page.getByTestId("settings-exit-btn").click();
     await expect(page.getByTestId("sidebar-update-notice")).toBeVisible();
-    await expect(page.locator(".message-box textarea.message-body").first()).toHaveValue(
+    await expectComposerValue(
+      page.locator(".message-box .message-body").first(),
       "첫째 줄 초안\n둘째 줄 초안\n셋째 줄 초안   ",
     );
     await expect(page.locator(".message-box").getByText("login.ts", { exact: true })).toBeVisible();
     await expect(page.locator(".message-box").getByText("점검.txt", { exact: true })).toBeVisible();
-    await page.locator(".message-box textarea.message-body").first().fill("");
+    await page.locator(".message-box .message-body").first().fill("");
 
     await page.locator('a[href="/bots/update-draft-bot"]').first().click();
-    await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("  \n  ");
+    await expectComposerValue(page.getByTestId("bot-run-prompt-input"), "  \n  ");
     await page.getByTestId("bot-run-prompt-input").fill("");
 
     await page.getByTestId("sidebar-update-notice").click();

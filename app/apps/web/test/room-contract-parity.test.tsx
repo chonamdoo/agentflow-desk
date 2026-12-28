@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClientProvider } from "@/lib/api";
+import { readComposerText, setComposerText } from "./composer-test-helpers";
 import { createMockClient } from "@/lib/api/mock";
 import {
   type BotRosterItem,
@@ -108,7 +109,7 @@ describe("Web Group Room wire contract parity", () => {
         </ClientProvider>,
       );
       const input = screen.getByTestId("room-composer-input");
-      fireEvent.change(input, { target: { value: "보관할 초안" } });
+      setComposerText(input, "보관할 초안");
       fireEvent.keyDown(input, { key: "Enter" });
       fireEvent.submit(screen.getByTestId("room-composer-form"));
       expect(onSendRoomMessage).not.toHaveBeenCalled();
@@ -116,7 +117,7 @@ describe("Web Group Room wire contract parity", () => {
       expect((screen.getByTestId("room-composer-submit-btn") as HTMLButtonElement).disabled).toBe(
         true,
       );
-      expect((input as HTMLTextAreaElement).value).toBe("보관할 초안");
+      expect(readComposerText(input)).toBe("보관할 초안");
     },
   );
 });

@@ -12,6 +12,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { NewSessionPage } from "@/routes/new-session";
 import { useComposerStore } from "@/stores/composer";
 import { useNewSessionStore } from "@/stores/new-session";
+import { readComposerText, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const PROJECT = "p-storefront";
@@ -130,21 +131,21 @@ describe("a New session conflict while the draft is still editable (#169)", () =
   it("starts what the draft says now when Wait is clicked after an edit", async () => {
     const server = fakeServer();
     const box = await openDraft(server.client);
-    fireEvent.change(box, { target: { value: "First wording" } });
+    setComposerText(box, "First wording");
     fireEvent.keyDown(box, { key: "Enter" });
     const card = await screen.findByTestId("conflict-card");
 
     // The composer stays usable under the card: edit the text and paste a screenshot.
-    fireEvent.change(box, { target: { value: "Better wording, see the screenshot" } });
+    setComposerText(box, "Better wording, see the screenshot");
     pasteImage(box);
-    await screen.findByRole("button", { name: "image.png 제거" });
+    await screen.findByRole("button", { name: "Remove image 1, image.png" });
     // The card names what Wait would start: the draft as it is now.
     expect(card.textContent).toContain("Better wording, see the screenshot");
 
     fireEvent.click(within(card).getByRole("button", { name: "Wait" }));
     await waitFor(() => expect(server.started).toHaveLength(1));
     const edited = {
-      text: "Better wording, see the screenshot",
+      text: "Better wording, see the screenshot[Image #1]",
       attachments: [{ type: "image", name: "image.png" }],
     };
     expect(server.started[0]?.input).toMatchObject(edited);
@@ -159,11 +160,11 @@ describe("a New session conflict while the draft is still editable (#169)", () =
   it("replaces the open conflict when the draft is sent again while the card is up", async () => {
     const server = fakeServer();
     const box = await openDraft(server.client);
-    fireEvent.change(box, { target: { value: "First wording" } });
+    setComposerText(box, "First wording");
     fireEvent.keyDown(box, { key: "Enter" });
     await screen.findByTestId("conflict-card");
 
-    fireEvent.change(box, { target: { value: "Second wording" } });
+    setComposerText(box, "Second wording");
     fireEvent.keyDown(box, { key: "Enter" });
     // The new send names the conflict it replaces, so the server closes it with the new one;
     // nothing depends on a separate inbox call (which fails here).
@@ -185,15 +186,15 @@ describe("a New session conflict while the draft is still editable (#169)", () =
   it("starts nothing from a draft whose text and image were removed", async () => {
     const server = fakeServer();
     const box = await openDraft(server.client);
-    fireEvent.change(box, { target: { value: "First wording" } });
+    setComposerText(box, "First wording");
     pasteImage(box);
-    await screen.findByRole("button", { name: "image.png 제거" });
+    await screen.findByRole("button", { name: "Remove image 1, image.png" });
     fireEvent.keyDown(box, { key: "Enter" });
     const card = await screen.findByTestId("conflict-card");
 
     // Empty the composer: the message that was sent must not come back.
-    fireEvent.change(box, { target: { value: "" } });
-    fireEvent.click(screen.getByRole("button", { name: "image.png 제거" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove image 1, image.png" }));
+    setComposerText(box, "");
     await waitFor(() => expect(buttons(card).every((b) => b.disabled)).toBe(true));
     expect(card.textContent).toContain("The composer is empty");
     fireEvent.click(within(card).getByRole("button", { name: "Wait" }));
@@ -204,7 +205,7 @@ describe("a New session conflict while the draft is still editable (#169)", () =
     );
 
     // With a task again, Wait starts exactly what the composer holds.
-    fireEvent.change(box, { target: { value: "Only text now" } });
+    setComposerText(box, "Only text now");
     await waitFor(() => expect(buttons(card)[0]?.disabled).toBe(false));
     fireEvent.click(within(card).getByRole("button", { name: "Wait" }));
     await waitFor(() => expect(server.started).toHaveLength(1));
@@ -217,12 +218,12 @@ describe("the work key a New session conflict decision starts under (#187)", () 
     useNewSessionStore.getState().setWorkKey(PROJECT, "");
     const server = fakeServer();
     const box = await openDraft(server.client);
-    fireEvent.change(box, { target: { value: "Fix the login bug" } });
+    setComposerText(box, "Fix the login bug");
     fireEvent.keyDown(box, { key: "Enter" });
     const card = await screen.findByTestId("conflict-card");
     expect(server.requests[0]?.workKey).toBeUndefined();
 
-    fireEvent.change(box, { target: { value: "Fix the login bug, see the Safari console" } });
+    setComposerText(box, "Fix the login bug, see the Safari console");
     fireEvent.click(within(card).getByRole("button", { name: "Wait" }));
     await waitFor(() => expect(server.started).toHaveLength(1));
     expect(server.started[0]).toMatchObject({
@@ -235,7 +236,7 @@ describe("the work key a New session conflict decision starts under (#187)", () 
   it("checks a changed typed work key again instead of deciding", async () => {
     const server = fakeServer();
     const box = await openDraft(server.client);
-    fireEvent.change(box, { target: { value: "First wording" } });
+    setComposerText(box, "First wording");
     fireEvent.keyDown(box, { key: "Enter" });
     const card = await screen.findByTestId("conflict-card");
 
@@ -262,12 +263,12 @@ describe("the work key a New session conflict decision starts under (#187)", () 
       },
     };
     const box = await openDraft(client);
-    fireEvent.change(box, { target: { value: "Task with stale headroom" } });
+    setComposerText(box, "Task with stale headroom");
     fireEvent.keyDown(box, { key: "Enter" });
 
     const notice = await screen.findByTestId("new-session-start-notice");
     expect(notice.getAttribute("data-notice-kind")).toBe("headroom_changed");
     expect(screen.queryByTestId("conflict-card")).toBeNull();
-    expect(box.value).toBe("Task with stale headroom");
+    expect(readComposerText(box)).toBe("Task with stale headroom");
   });
 });

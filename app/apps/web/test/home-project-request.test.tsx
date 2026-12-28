@@ -13,6 +13,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
+import { readComposerText, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 beforeEach(() => {
@@ -21,10 +22,16 @@ beforeEach(() => {
 });
 
 async function openHomeTargetSelect(
-  box: HTMLTextAreaElement,
+  box: HTMLElement,
   command: "/pm" | "/project" = "/pm",
 ): Promise<HTMLSelectElement> {
-  fireEvent.change(box, { target: { value: command } });
+  const chips = Array.from(box.querySelectorAll("[data-composer-chip]"));
+  if (chips.length > 0 && box.hasAttribute("data-composer-editor")) {
+    box.replaceChildren(document.createTextNode(command), ...chips);
+    fireEvent.input(box);
+  } else {
+    setComposerText(box, command);
+  }
   return (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
 }
 
@@ -251,7 +258,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     const box = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
     const select = await openHomeTargetSelect(box);
     fireEvent.change(select, { target: { value: "p-storefront" } });
-    expect(box.value).toBe("");
+    expect(readComposerText(box)).toBe("");
 
     const key = roleDraftKey("orchestrator", null);
     act(() => {
@@ -276,7 +283,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     expect(sendOrchestrator).not.toHaveBeenCalled();
 
     const keptDraft = getDraft(useComposerStore.getState(), key);
-    expect(keptDraft.text).toBe("Inspect attached screenshot");
+    expect(keptDraft.text).toBe("Inspect attached screenshot[Image #1]");
     expect(keptDraft.attachments).toHaveLength(1);
   });
 
@@ -301,10 +308,8 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     const firstInput = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
     const picker = await openHomeTargetSelect(firstInput);
     fireEvent.change(picker, { target: { value: "p-storefront" } });
-    expect(firstInput.value).toBe("");
-    fireEvent.change(firstInput, {
-      target: { value: "Check this release" },
-    });
+    expect(readComposerText(firstInput)).toBe("");
+    setComposerText(firstInput, "Check this release");
     first.unmount();
     const second = renderWithClient(view, {
       ...client,
@@ -334,7 +339,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     );
     expect(send).not.toHaveBeenCalled();
     expect(sendHomeProjectRequest).not.toHaveBeenCalled();
-    expect((input as HTMLTextAreaElement).value).toBe("Check this release");
+    expect(readComposerText(input)).toBe("Check this release");
   });
 
   it("ignores late confirmCandidate resolution when bindingId no longer matches active state", async () => {
@@ -434,8 +439,8 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     const select = await openHomeTargetSelect(box);
     const sameQuestion = "현재 상태 브리핑해줘";
     fireEvent.change(select, { target: { value: "p-storefront" } });
-    expect(box.value).toBe("");
-    fireEvent.change(box, { target: { value: sameQuestion } });
+    expect(readComposerText(box)).toBe("");
+    setComposerText(box, sameQuestion);
     fireEvent.keyDown(box, { key: "Enter" });
 
     await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1));
@@ -469,7 +474,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       ),
     ).toBe("/projects/p-storefront/pm");
 
-    fireEvent.change(box, { target: { value: sameQuestion } });
+    setComposerText(box, sameQuestion);
     fireEvent.keyDown(box, { key: "Enter" });
 
     await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(2));
@@ -529,10 +534,10 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     const box = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
     const select = await openHomeTargetSelect(box);
     fireEvent.change(select, { target: { value: "p-storefront" } });
-    expect(box.value).toBe("");
+    expect(readComposerText(box)).toBe("");
 
     useConnectionStore.setState({ disconnected: true });
-    fireEvent.change(box, { target: { value: "오프라인 테스트" } });
+    setComposerText(box, "오프라인 테스트");
     fireEvent.keyDown(box, { key: "Enter" });
 
     const offlineErr = await screen.findByTestId("home-project-request-error");
@@ -565,7 +570,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     expect(sendHomeProjectRequest.mock.calls[1]?.[0]?.homeMessageId).toBe(firstHomeMsgId);
     expect(await screen.findByTestId("home-project-request-delivered")).toBeTruthy();
 
-    fireEvent.change(box, { target: { value: "읽기 전용 테스트" } });
+    setComposerText(box, "읽기 전용 테스트");
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(3));
     const readonlyErr = await screen.findByTestId("home-project-request-error");
@@ -706,8 +711,8 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     const box = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
     const select = await openHomeTargetSelect(box);
     fireEvent.change(select, { target: { value: "p-storefront" } });
-    expect(box.value).toBe("");
-    fireEvent.change(box, { target: { value: "정지 해제 후 실행 요청" } });
+    expect(readComposerText(box)).toBe("");
+    setComposerText(box, "정지 해제 후 실행 요청");
     fireEvent.keyDown(box, { key: "Enter" });
 
     await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1));
@@ -771,8 +776,8 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     const box = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
     const select = await openHomeTargetSelect(box);
     fireEvent.change(select, { target: { value: "p-storefront" } });
-    expect(box.value).toBe("");
-    fireEvent.change(box, { target: { value: "인증 만료 확인" } });
+    expect(readComposerText(box)).toBe("");
+    setComposerText(box, "인증 만료 확인");
     fireEvent.keyDown(box, { key: "Enter" });
 
     await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1));
@@ -784,7 +789,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     );
 
     fireEvent.change(select, { target: { value: "p-storefront" } });
-    fireEvent.change(box, { target: { value: "재인증 후 확인" } });
+    setComposerText(box, "재인증 후 확인");
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(2));
     expect(await screen.findByTestId("home-project-request-delivered")).toBeTruthy();
@@ -832,8 +837,8 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     const box = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
     const select = await openHomeTargetSelect(box);
     fireEvent.change(select, { target: { value: "p-storefront" } });
-    expect(box.value).toBe("");
-    fireEvent.change(box, { target: { value: "멱등성 재시도 확인" } });
+    expect(readComposerText(box)).toBe("");
+    setComposerText(box, "멱등성 재시도 확인");
     fireEvent.keyDown(box, { key: "Enter" });
 
     await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1));
@@ -897,6 +902,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       ) as HTMLTextAreaElement;
 
       act(() => {
+        useComposerStore.getState().setText(draftKey, "/pm");
         useComposerStore.getState().addAttachments(draftKey, [
           {
             id: "att-keep-1",
@@ -908,18 +914,18 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
           },
         ]);
       });
-      const select = await openHomeTargetSelect(box, "/pm");
+      const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
       fireEvent.change(select, { target: { value: "p-storefront" } });
-      expect(box.value).toBe("");
+      expect(readComposerText(box)).toBe("[Image #1]");
       expect(getDraft(useComposerStore.getState(), draftKey).attachments).toHaveLength(1);
       expect(getDraft(useComposerStore.getState(), draftKey).recipient?.id).toBe("p-storefront");
 
       act(() => {
         useComposerStore.getState().removeAttachment(draftKey, "att-keep-1");
       });
-      fireEvent.change(box, { target: { value: "Keep this draft text" } });
+      setComposerText(box, "Keep this draft text");
       fireEvent.change(select, { target: { value: "p-billing" } });
-      expect(box.value).toBe("Keep this draft text");
+      expect(readComposerText(box)).toBe("Keep this draft text");
       expect(select.value).toBe("p-billing");
       expect(getDraft(useComposerStore.getState(), draftKey).recipient?.id).toBe("p-billing");
 
@@ -943,11 +949,11 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
       expect(restoredPicker.getAttribute("data-selected")).toBe("true");
       expect(restoredSelect.value).toBe("p-billing");
       expect(screen.getByTestId("home-project-target-label").textContent).toBe("Billing API");
-      expect(restoredBox.value).toBe("Keep this draft text");
+      expect(readComposerText(restoredBox)).toBe("Keep this draft text");
 
       fireEvent.click(screen.getByTestId("home-project-target-clear"));
       expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
-      expect(restoredBox.value).toBe("Keep this draft text");
+      expect(readComposerText(restoredBox)).toBe("Keep this draft text");
 
       await openHomeTargetSelect(restoredBox, "/project");
       expect(screen.getByTestId("home-project-target-picker")).toBeTruthy();
@@ -1122,7 +1128,7 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
     renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
 
     const box = await screen.findByRole("textbox", { name: "Message" });
-    fireEvent.change(box, { target: { value: "/pm SharedApp 배포 상태 확인" } });
+    setComposerText(box, "/pm SharedApp 배포 상태 확인");
     fireEvent.keyDown(box, { key: "Enter" });
 
     const card = await screen.findByTestId("home-project-ambiguity-card");
@@ -1160,7 +1166,7 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
     expect(delivered.getAttribute("data-project-id")).toBe("p-dup-b");
     expect(screen.queryByTestId("home-project-ambiguity-card")).toBeNull();
 
-    fireEvent.change(box, { target: { value: "전체 프로젝트 요약 알려줘" } });
+    setComposerText(box, "전체 프로젝트 요약 알려줘");
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(sendOrchestrator).toHaveBeenCalledTimes(1));
     expect(confirmCalls).toHaveLength(1);
@@ -1231,13 +1237,13 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
 
     const box = await screen.findByRole("textbox", { name: "Message" });
 
-    fireEvent.change(box, { target: { value: "/pm old Legacy request" } });
+    setComposerText(box, "/pm old Legacy request");
     fireEvent.keyDown(box, { key: "Enter" });
     const legacyCard = await screen.findByTestId("home-project-ambiguity-card");
     expect(legacyCard.querySelector('[data-genui-kind="choice_list"]')).toBeNull();
     expect(screen.getByTestId("home-project-candidate-p-storefront")).toBeTruthy();
 
-    fireEvent.change(box, { target: { value: "/pm bad Malformed surface" } });
+    setComposerText(box, "/pm bad Malformed surface");
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2));
     await waitFor(() => {
@@ -1250,7 +1256,7 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
       expect(document.querySelector('[data-slot="genui-choice-confirm"]')).toBeNull();
     });
 
-    fireEvent.change(box, { target: { value: "/pm unmapped Invalid option keys" } });
+    setComposerText(box, "/pm unmapped Invalid option keys");
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(3));
     await waitFor(() => {
@@ -1317,7 +1323,7 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
     renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
 
     const box = await screen.findByRole("textbox", { name: "Message" });
-    fireEvent.change(box, { target: { value: "/pm SharedApp 취소할 프로젝트 요청" } });
+    setComposerText(box, "/pm SharedApp 취소할 프로젝트 요청");
     fireEvent.keyDown(box, { key: "Enter" });
 
     const card = await screen.findByTestId("home-project-ambiguity-card");
@@ -1339,7 +1345,7 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
     expect(projectRequestCalls).toHaveLength(1);
     expect(sendOrchestrator).not.toHaveBeenCalled();
 
-    fireEvent.change(box, { target: { value: "취소 후 일반 홈 질문" } });
+    setComposerText(box, "취소 후 일반 홈 질문");
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(sendOrchestrator).toHaveBeenCalledTimes(1));
     expect(confirmCalls).toHaveLength(0);
@@ -1384,7 +1390,7 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
     renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
 
     const box = await screen.findByRole("textbox", { name: "Message" });
-    fireEvent.change(box, { target: { value: "/pm dup 권한 확인" } });
+    setComposerText(box, "/pm dup 권한 확인");
     fireEvent.keyDown(box, { key: "Enter" });
 
     const card = await screen.findByTestId("home-project-ambiguity-card");
@@ -1532,7 +1538,7 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
     renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
 
     const box = await screen.findByRole("textbox", { name: "Message" });
-    fireEvent.change(box, { target: { value: "/pm dup 중복 클릭 테스트" } });
+    setComposerText(box, "/pm dup 중복 클릭 테스트");
     fireEvent.keyDown(box, { key: "Enter" });
 
     const card = await screen.findByTestId("home-project-ambiguity-card");
@@ -1622,7 +1628,7 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
     renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
 
     const box = await screen.findByRole("textbox", { name: "Message" });
-    fireEvent.change(box, { target: { value: "/pm old 첫 번째 요청" } });
+    setComposerText(box, "/pm old 첫 번째 요청");
     fireEvent.keyDown(box, { key: "Enter" });
 
     const firstCard = await screen.findByTestId("home-project-ambiguity-card");
@@ -1632,7 +1638,7 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
     fireEvent.click(firstOpt);
     expect(firstOpt.getAttribute("aria-pressed")).toBe("true");
 
-    fireEvent.change(box, { target: { value: "/pm new 두 번째 요청" } });
+    setComposerText(box, "/pm new 두 번째 요청");
     fireEvent.keyDown(box, { key: "Enter" });
 
     await waitFor(() => {
@@ -1712,7 +1718,7 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
     renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
 
     const box = await screen.findByRole("textbox", { name: "Message" });
-    fireEvent.change(box, { target: { value: "/pm Storefront 재생성 검증" } });
+    setComposerText(box, "/pm Storefront 재생성 검증");
     fireEvent.keyDown(box, { key: "Enter" });
 
     const card = await screen.findByTestId("home-project-ambiguity-card");
@@ -1787,7 +1793,7 @@ describe("Home ambiguous_project_target A2UI Express CoreChoiceSurface (#2244)",
     renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, client);
 
     const box = await screen.findByRole("textbox", { name: "Message" });
-    fireEvent.change(box, { target: { value: "/pm dup 만료 요청 검증" } });
+    setComposerText(box, "/pm dup 만료 요청 검증");
     fireEvent.keyDown(box, { key: "Enter" });
 
     const card = await screen.findByTestId("home-project-ambiguity-card");

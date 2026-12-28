@@ -83,6 +83,7 @@ export interface ModelPickerProps {
   switchHint?: string;
   /** Offer effort levels beside the list (default true). */
   effort?: boolean;
+  effortShortcutLabel?: string | null;
   showServiceTier?: boolean;
   disabled?: boolean;
   placeholder?: string;
@@ -233,6 +234,7 @@ function StandaloneModelPicker({
   onChange,
   lockedProvider,
   effort: offerEffort = true,
+  effortShortcutLabel,
   showServiceTier = false,
   disabled,
   placeholder = "모델 선택",
@@ -292,6 +294,7 @@ function StandaloneModelPicker({
       modelId={value?.model ?? null}
       effort={offerEffort ? effort : null}
       levels={offerEffort ? levels : []}
+      effortShortcutLabel={offerEffort ? effortShortcutLabel : null}
       serviceTier={serviceTier}
       serviceTiers={tiers}
       placeholder={placeholder}
@@ -423,6 +426,7 @@ function ConnectedModelPicker({
   handoff,
   switchHint,
   effort: offerEffort = true,
+  effortShortcutLabel,
   showServiceTier = false,
   disabled,
   placeholder = "모델 선택",
@@ -715,6 +719,7 @@ function ConnectedModelPicker({
       modelId={shown?.model ?? null}
       effort={offerEffort ? effort : null}
       levels={offerEffort ? levels : []}
+      effortShortcutLabel={offerEffort ? effortShortcutLabel : null}
       serviceTier={serviceTier}
       serviceTiers={tiers}
       placeholder={placeholder}

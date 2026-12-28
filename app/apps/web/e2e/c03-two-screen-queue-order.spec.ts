@@ -11,6 +11,7 @@ import {
   type WebSocket as PageSocket,
   test,
 } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { type LoopbackProxy, startLoopbackProxy } from "./support/loopback-proxy";
 import { type E2eServer, startE2eServer } from "./support/server";
 
@@ -413,11 +414,11 @@ test("C03 #822 two screens on one session: a dropped stream sends nothing, each 
     await test.step("screen A loses its stream: Enter sends nothing, and recovery sends nothing", async () => {
       await dropStream(a);
       await submitOffline(a.page, "q822-t1 from screen A");
-      await expect(composer(a.page)).toHaveValue("q822-t1 from screen A");
+      await expectComposerValue(composer(a.page), "q822-t1 from screen A");
       await restoreStream(a);
       expect(a.sends).toHaveLength(0);
       expect(b.sends).toHaveLength(0);
-      await expect(composer(a.page)).toHaveValue("q822-t1 from screen A");
+      await expectComposerValue(composer(a.page), "q822-t1 from screen A");
       await expect(b.page.getByText("q822-t1 from screen A")).toHaveCount(0);
       expect(await serverTurns(request, server, sessionId)).toEqual([
         { text: "q822-t0-hold first turn", status: "running" },
@@ -591,7 +592,7 @@ test("C03 #822 queue order after a dropped stream and cancel: cancelled queued t
       await submitOffline(a.page, "q822-b3-hold retry after cancel");
       await restoreStream(a);
       expect(a.sends).toHaveLength(2);
-      await expect(composer(a.page)).toHaveValue("q822-b3-hold retry after cancel");
+      await expectComposerValue(composer(a.page), "q822-b3-hold retry after cancel");
       expect(providerLog(stub)).toEqual(["q822-b0-hold"]);
     });
 

@@ -188,7 +188,7 @@ async function attachFailureDiagnostics(
       }
       return {
         pathname: window.location.pathname,
-        hasTextarea: Boolean(document.querySelector("textarea")),
+        hasTextarea: Boolean(document.querySelector("[data-composer-editor]")),
         hasUnauthorized: Boolean(document.querySelector('[data-testid="unauthorized"]')),
         hasContextReading: Boolean(
           document.querySelector('[data-testid="context-window-reading"]'),
@@ -255,7 +255,7 @@ async function authenticateAndVerifyHydration(
 
 async function openSessionDetailsOnce(page: Page): Promise<void> {
   await expect(page.getByTestId("unauthorized")).toHaveCount(0);
-  await expect(page.locator("textarea").first()).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator("[data-composer-editor]").first()).toBeVisible({ timeout: 15_000 });
   const reading = page.getByTestId("context-window-reading");
   if (await reading.isVisible().catch(() => false)) {
     return;

@@ -148,6 +148,10 @@ export {
   parseRoomOwnerCardDecision,
   validateFileLinePath,
 } from "@/components/ui/decision-card";
+export {
+  ComposerDropCaret,
+  ComposerEffortKeycap,
+} from "@/components/ui/composer-inline-chip";
 export { DsIcon, type DsIconName, type DsIconProps } from "@/components/ui/ds-icon";
 export {
   type EmptySuggestion,

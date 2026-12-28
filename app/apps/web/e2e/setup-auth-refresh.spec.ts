@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 let server: E2eServer;
@@ -253,7 +254,7 @@ test.describe("provider login status after OAuth 401", () => {
     await dialog.getByRole("button", { name: "완료, 다시 확인" }).click();
     await expect(retry).toBeVisible();
     await expect(login).toHaveCount(0);
-    await expect(draft).toHaveValue("다음 요청은 초안으로 보존");
+    await expectComposerValue(draft, "다음 요청은 초안으로 보존");
     expect(sends).toEqual([]);
     await page.screenshot({ path: test.info().outputPath("signed-in.png") });
     await retry.click();
@@ -278,7 +279,7 @@ test.describe("provider login status after OAuth 401", () => {
       .toEqual(["failed", "completed"]);
     await expect(page.getByText("resumed", { exact: true })).toBeVisible();
     expect(sends).toEqual([`/api/sessions/${created.sessionId}/messages`]);
-    await expect(draft).toHaveValue("다음 요청은 초안으로 보존");
+    await expectComposerValue(draft, "다음 요청은 초안으로 보존");
     await expect(retry).toHaveCount(0);
   });
 });

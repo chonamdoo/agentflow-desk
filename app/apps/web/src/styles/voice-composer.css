@@ -41,57 +41,193 @@ form .voice-composer {
   align-items: center;
   gap: var(--s2u);
   min-width: 0;
+  height: var(--s8u);
   margin-bottom: var(--s3u);
   overflow-x: auto;
+  overflow-y: hidden;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
 }
-.composer-file,
-.composer-file summary {
+.composer-file {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) calc(var(--sz-control-lg) + var(--s0_5u));
+  align-items: center;
+  flex: none;
+  height: var(--s8u);
+  border-radius: var(--r-md);
+  background: var(--s2);
+  color: var(--fg2);
+  overflow: hidden;
+}
+.composer-file-image {
+  width: calc(2 * var(--s9u));
+}
+.composer-file-generic {
+  max-width: min(240px, 80%);
+  min-width: calc(2 * var(--s9u));
+}
+.composer-file details {
+  display: contents;
+}
+.composer-file-preview {
   display: flex;
   align-items: center;
-  gap: var(--voice-gap);
+  gap: var(--s1_5u);
   min-width: 0;
+  height: var(--s8u);
+  padding: var(--s0_5u) var(--s0_5u) var(--s0_5u) var(--s0_5u);
+  cursor: pointer;
+  list-style: none;
 }
-.composer-file {
+.composer-file-preview::-webkit-details-marker {
+  display: none;
+}
+.composer-file-thumb {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--sz-control-lg);
+  height: var(--sz-control-lg);
   flex: none;
-  max-width: min(240px, 80%);
-  height: var(--voice-hit);
-  padding-left: var(--s3u);
-  font-size: var(--t-voice-caption);
-  font-weight: 520;
-  background: var(--voice-chip);
-  border-radius: var(--s3u);
+  border-radius: var(--r-sm);
+  background: var(--s3);
+  color: var(--fg2);
+  overflow: hidden;
 }
-.composer-file span {
+.composer-file-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.composer-file-meta {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: var(--s0_5u);
+  min-width: 0;
+  width: var(--sz-control-lg);
+  height: var(--sz-control-lg);
+  padding-block: var(--s0_5u);
+}
+.composer-file-rank {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--s6u);
+  height: var(--s5u);
+  flex: none;
+  border-radius: var(--r-xs);
+  background: var(--s3);
+  color: var(--fg);
+  font-size: var(--t-2xs);
+  line-height: var(--lh-2xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.composer-file-name {
+  display: block;
+  min-width: 0;
+  height: var(--lh-2xs);
+  font-size: var(--t-2xs);
+  line-height: var(--lh-2xs);
+  color: var(--fg2);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.composer-file details {
-  min-width: 0;
-}
-.composer-file summary {
-  cursor: pointer;
-  height: var(--voice-hit);
-}
-.composer-file summary::-webkit-details-marker {
-  display: none;
-}
-.composer-file img {
-  position: absolute;
-  z-index: 1;
-  bottom: 100%;
+.composer-file-lightbox {
+  position: fixed;
+  z-index: 50;
+  bottom: 96px;
   inset-inline: 0;
   margin-inline: auto;
-  width: min(240px, 48vw);
+  width: min(320px, 64vw);
   max-width: none;
-  max-height: 25vh;
+  max-height: 40vh;
   object-fit: contain;
-  border-radius: var(--s2u);
-  background: var(--voice-panel);
+  border-radius: var(--r-md);
+  background: var(--lift);
+  box-shadow: var(--lift-3);
 }
-.voice-composer :is(.composer-file, .voice-toolbar) svg {
+.composer-file-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--sz-control-lg);
+  height: var(--sz-control-lg);
+  margin: var(--s0_5u) var(--s0_5u) var(--s0_5u) 0;
+  padding: 0;
+  border-radius: var(--r-sm);
+  color: var(--fg2);
+  cursor: pointer;
+}
+.composer-file-remove:hover {
+  background: var(--hov);
+}
+.composer-file-remove svg {
+  width: var(--sz-icon-md);
+  height: var(--sz-icon-md);
+}
+.composer-inline-editor {
+  min-height: var(--sz-control-lg);
+  outline: none;
+  cursor: text;
+}
+.composer-inline-editor[data-empty="true"]::before {
+  content: attr(data-placeholder);
+  color: var(--fg4);
+  pointer-events: none;
+  position: absolute;
+}
+.composer-inline-editor[aria-disabled="true"] {
+  opacity: var(--op-muted);
+  cursor: not-allowed;
+}
+.composer-inline-chip {
+  display: inline-flex;
+  align-items: center;
+  height: var(--s5u);
+  margin-inline: var(--s0_5u);
+  padding-inline: var(--s1_5u);
+  border-radius: var(--r-sm);
+  background: var(--s3);
+  color: var(--fg);
+  font-size: var(--t-2xs);
+  line-height: var(--lh-2xs);
+  font-weight: 500;
+  vertical-align: middle;
+  white-space: nowrap;
+  user-select: none;
+  box-sizing: border-box;
+}
+.composer-drop-caret {
+  position: absolute;
+  z-index: 10;
+  width: var(--border-thick);
+  border-radius: var(--r-pill);
+  background: var(--fg);
+  pointer-events: none;
+}
+.composer-effort-keycap {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  height: var(--s5u);
+  margin-left: var(--s1_5u);
+  padding-inline: var(--s1u);
+  border-radius: var(--r-xs);
+  background: var(--s2);
+  color: var(--fg2);
+  font-family: inherit;
+  font-size: var(--t-2xs);
+  line-height: var(--lh-2xs);
+  font-weight: 500;
+  box-sizing: border-box;
+}
+.voice-composer .voice-toolbar svg {
   width: var(--voice-icon);
   height: var(--voice-icon);
   fill: none;
@@ -101,18 +237,25 @@ form .voice-composer {
   stroke-linejoin: round;
   flex-shrink: 0;
 }
-.voice-composer .composer-file svg {
-  width: var(--s4u);
+.voice-composer .composer-file-thumb svg {
+  width: var(--sz-icon-md);
+  height: var(--sz-icon-md);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex-shrink: 0;
 }
-.composer-file button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: var(--voice-hit);
-  padding: 0;
-  border-radius: 50%;
-  flex: 0 0 40px;
-  color: var(--voice-sub);
+.voice-composer .composer-file-remove svg {
+  width: var(--sz-icon-md);
+  height: var(--sz-icon-md);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex-shrink: 0;
 }
 .voice-toolbar {
   min-height: var(--voice-hit);
@@ -196,12 +339,8 @@ form .voice-composer {
   .voice-toolbar {
     gap: var(--s1u);
   }
-  .voice-composer .composer-file {
-    padding-left: var(--s2u);
-  }
-  .voice-composer .composer-file,
-  .voice-composer .composer-file summary {
-    gap: var(--voice-tick);
+  .voice-composer .composer-file-remove {
+    width: var(--sz-control-lg);
   }
   .voice-composer [data-voice-task] {
     padding: 0 var(--s2u);
@@ -245,9 +384,9 @@ form .voice-composer {
   color: var(--voice-sub);
 }
 .voice-composer
-  :is(.composer-file button, .composer-file summary, .voice-toolbar button):focus-visible {
-  outline: var(--border-thick) solid var(--ring);
-  outline-offset: calc(-1 * var(--border-thick));
+  :is(.composer-file-remove, .composer-file-preview, .voice-toolbar button):focus-visible {
+  outline: var(--border-focus) solid var(--ring);
+  outline-offset: calc(-1 * var(--border-focus));
 }
 @container writing (width <= 556px) {
   .voice-composer .message-tools {

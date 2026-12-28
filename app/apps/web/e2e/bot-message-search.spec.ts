@@ -1,6 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { startE2eServer } from "./support/server";
 
@@ -158,7 +159,7 @@ test("find loaded messages only in this bot, without posting or changing the dra
         await expect(results).toHaveText("0건");
         await input.press("Escape");
         await expect(input).toHaveCount(0);
-        await expect(composer).toHaveValue("유지할 초안");
+        await expectComposerValue(composer, "유지할 초안");
       }
     }
     await trigger.click();

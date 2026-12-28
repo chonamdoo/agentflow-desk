@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 
 type Box = { x: number; y: number; width: number; height: number };
 
@@ -79,25 +80,29 @@ test("Option A handle-owned 1:1 bot draft survives 768->767->768 resize, /bots->
   await botPrompt.click();
   await botPrompt.fill("초안 @src/app.tsx ");
   await botPrompt.evaluate((el) => {
-    const textarea = el as HTMLTextAreaElement;
-    textarea.dispatchEvent(new CompositionEvent("compositionstart", { data: "" }));
-    const nextValue = `${textarea.value}한글조합`;
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-    setter?.call(textarea, nextValue);
-    textarea.setSelectionRange(nextValue.length, nextValue.length);
-    textarea.dispatchEvent(new CompositionEvent("compositionupdate", { data: "한글조합" }));
-    textarea.dispatchEvent(new CompositionEvent("compositionend", { data: "한글조합" }));
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    const editor = el as HTMLElement;
+    editor.dispatchEvent(new CompositionEvent("compositionstart", { data: "" }));
+    const nextValue = `${editor.textContent ?? ""}한글조합`;
+    editor.textContent = nextValue;
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    editor.dispatchEvent(new CompositionEvent("compositionupdate", { data: "한글조합" }));
+    editor.dispatchEvent(new CompositionEvent("compositionend", { data: "한글조합" }));
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  await expect(botPrompt).toHaveValue("초안 @src/app.tsx 한글조합");
+  await expectComposerValue(botPrompt, "초안 @src/app.tsx 한글조합");
 
   await page.setViewportSize({ width: 767, height: 844 });
   await expect(page.getByTestId("bot-run-prompt-input")).toBeVisible();
-  await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("초안 @src/app.tsx 한글조합");
+  await expectComposerValue(page.getByTestId("bot-run-prompt-input"), "초안 @src/app.tsx 한글조합");
 
   await page.setViewportSize({ width: 768, height: 844 });
   await expect(page.getByTestId("bot-run-prompt-input")).toBeVisible();
-  await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("초안 @src/app.tsx 한글조합");
+  await expectComposerValue(page.getByTestId("bot-run-prompt-input"), "초안 @src/app.tsx 한글조합");
   const focusedAfterResize = await page.evaluate(
     () => document.activeElement?.getAttribute("data-testid") ?? null,
   );
@@ -115,7 +120,7 @@ test("Option A handle-owned 1:1 bot draft survives 768->767->768 resize, /bots->
 
   await expect(page).toHaveURL(new RegExp(`/bots/${activeBotId}$`));
   await expect(page.getByTestId("mobile-bottom-nav")).toHaveCount(0);
-  await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("초안 @src/app.tsx 한글조합");
+  await expectComposerValue(page.getByTestId("bot-run-prompt-input"), "초안 @src/app.tsx 한글조합");
   const focusedInDetail = await page.evaluate(
     () => document.activeElement?.getAttribute("data-testid") ?? null,
   );
@@ -124,18 +129,21 @@ test("Option A handle-owned 1:1 bot draft survives 768->767->768 resize, /bots->
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.getByTestId("bot-run-prompt-input").evaluate((el) => {
-    const textarea = el as HTMLTextAreaElement & { __botDomMarker?: string };
-    textarea.__botDomMarker = "botA";
-    (window as unknown as { __staleBotATextarea?: HTMLTextAreaElement }).__staleBotATextarea =
-      textarea;
-    textarea.dispatchEvent(
+    const editor = el as HTMLElement & { __botDomMarker?: string };
+    editor.__botDomMarker = "botA";
+    (window as unknown as { __staleBotATextarea?: HTMLElement }).__staleBotATextarea = editor;
+    editor.dispatchEvent(
       new CompositionEvent("compositionstart", { bubbles: true, cancelable: true, data: "" }),
     );
-    const nextValue = `${textarea.value}미확정IME`;
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-    setter?.call(textarea, nextValue);
-    textarea.setSelectionRange(nextValue.length, nextValue.length);
-    textarea.dispatchEvent(
+    const nextValue = `${editor.textContent ?? ""}미확정IME`;
+    editor.textContent = nextValue;
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    editor.dispatchEvent(
       new CompositionEvent("compositionupdate", {
         bubbles: true,
         cancelable: true,
@@ -148,10 +156,10 @@ test("Option A handle-owned 1:1 bot draft survives 768->767->768 resize, /bots->
   await expect(otherBotLink).toBeVisible();
   await otherBotLink.click();
   await expect(page).toHaveURL(new RegExp(`/bots/${otherBotId}$`));
-  await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("");
+  await expectComposerValue(page.getByTestId("bot-run-prompt-input"), "");
 
   const domReuseMarker = await page.getByTestId("bot-run-prompt-input").evaluate((el) => {
-    const stale = (window as unknown as { __staleBotATextarea?: HTMLTextAreaElement })
+    const stale = (window as unknown as { __staleBotATextarea?: HTMLElement })
       .__staleBotATextarea;
     if (stale) {
       stale.dispatchEvent(
@@ -163,16 +171,17 @@ test("Option A handle-owned 1:1 bot draft survives 768->767->768 resize, /bots->
       );
       stale.dispatchEvent(new Event("input", { bubbles: true }));
     }
-    return (el as HTMLTextAreaElement & { __botDomMarker?: string }).__botDomMarker ?? null;
+    return (el as HTMLElement & { __botDomMarker?: string }).__botDomMarker ?? null;
   });
   expect(domReuseMarker).toBeNull();
-  await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("");
+  await expectComposerValue(page.getByTestId("bot-run-prompt-input"), "");
 
   const activeBotLink = page.locator(`a[href="/bots/${activeBotId}"]`).first();
   await expect(activeBotLink).toBeVisible();
   await activeBotLink.click();
   await expect(page).toHaveURL(new RegExp(`/bots/${activeBotId}$`));
-  await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue(
+  await expectComposerValue(
+    page.getByTestId("bot-run-prompt-input"),
     "초안 @src/app.tsx 한글조합미확정IME",
   );
   expect(botPostCount).toBe(0);
@@ -184,16 +193,13 @@ test("Option A handle-owned 1:1 bot draft survives 768->767->768 resize, /bots->
   expect(storageLeak).toBe(false);
 
   await page.getByTestId("bot-run-prompt-input").evaluate((el) => {
-    const textarea = el as HTMLTextAreaElement;
-    (window as unknown as { __preLogoutTextarea?: HTMLTextAreaElement }).__preLogoutTextarea =
-      textarea;
-    textarea.dispatchEvent(
+    const editor = el as HTMLElement;
+    (window as unknown as { __preLogoutTextarea?: HTMLElement }).__preLogoutTextarea = editor;
+    editor.dispatchEvent(
       new CompositionEvent("compositionstart", { bubbles: true, cancelable: true, data: "" }),
     );
-    const nextValue = `${textarea.value}로그아웃직전조합`;
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-    setter?.call(textarea, nextValue);
-    textarea.dispatchEvent(
+    editor.textContent = `${editor.textContent ?? ""}로그아웃직전조합`;
+    editor.dispatchEvent(
       new CompositionEvent("compositionupdate", {
         bubbles: true,
         cancelable: true,
@@ -209,7 +215,7 @@ test("Option A handle-owned 1:1 bot draft survives 768->767->768 resize, /bots->
   ).toBeVisible();
 
   await page.evaluate(() => {
-    const stale = (window as unknown as { __preLogoutTextarea?: HTMLTextAreaElement })
+    const stale = (window as unknown as { __preLogoutTextarea?: HTMLElement })
       .__preLogoutTextarea;
     if (stale) {
       stale.dispatchEvent(
@@ -225,7 +231,7 @@ test("Option A handle-owned 1:1 bot draft survives 768->767->768 resize, /bots->
 
   await page.goto(env("CODEDEN_E2E_LAUNCH_URL"), { waitUntil: "networkidle" });
   await page.goto(`${env("CODEDEN_E2E_URL")}/bots/${activeBotId}`, { waitUntil: "networkidle" });
-  await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("");
+  await expectComposerValue(page.getByTestId("bot-run-prompt-input"), "");
   expect(botPostCount).toBe(0);
 });
 
@@ -255,7 +261,7 @@ test("bot draft boundary: server revoke-all is not a browser sign-out, cookie lo
   await page.getByTestId("sidebar-settings-link").click();
   await expect(locked).toHaveCount(0);
   await page.goBack();
-  await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("경계 초안 보존");
+  await expectComposerValue(page.getByTestId("bot-run-prompt-input"), "경계 초안 보존");
 
   await context.clearCookies();
   await page.locator('a[href="/channels"]').first().click();
@@ -271,6 +277,6 @@ test("bot draft boundary: server revoke-all is not a browser sign-out, cookie lo
   await expect(page.getByTestId("bot-run-prompt-input")).toHaveCount(0);
 
   await page.goto(`${env("CODEDEN_E2E_URL")}/bots/${botId}`, { waitUntil: "networkidle" });
-  await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("");
+  await expectComposerValue(page.getByTestId("bot-run-prompt-input"), "");
   expect(botPostCount).toBe(0);
 });

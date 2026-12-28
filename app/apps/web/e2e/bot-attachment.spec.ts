@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { assertNoStandaloneBotComposerContext } from "./support/composer-context-check";
 import { type LoopbackProxy, startLoopbackProxy } from "./support/loopback-proxy";
@@ -174,17 +175,17 @@ for (const theme of ["light", "dark"] as const) {
       await input.fill("임시 초안");
       await page.getByTestId("bot-run-clear-btn").click();
       await expect(form).toContainText(name);
-      await expect(input).toHaveValue("");
+      await expectComposerValue(input, "");
       if (text) await input.fill(text);
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.locator(`a[href="/bots/${other}"]`).first().click();
       await expect(page).toHaveURL(`${origin}/bots/${other}`);
       await expect(form).not.toContainText(name);
-      await expect(input).toHaveValue("");
+      await expectComposerValue(input, "");
       await expect(submit).toBeDisabled();
       await page.locator(`a[href="/bots/${bot}"]`).first().click();
       await expect(form).toContainText(name);
-      await expect(input).toHaveValue(text);
+      await expectComposerValue(input, text);
       const ids: string[] = [];
       let runs = 0;
       page.on("request", (request) => {
@@ -248,7 +249,7 @@ for (const theme of ["light", "dark"] as const) {
           }
         }
         await expect(form).toContainText(name);
-        await expect(input).toHaveValue(text);
+        await expectComposerValue(input, text);
         await expect(submit).toBeEnabled();
       }
       expect(proxiedSends).toBe(2);
@@ -261,7 +262,7 @@ for (const theme of ["light", "dark"] as const) {
       await expect(add).toBeEnabled();
       await expect(attachInput).toBeEnabled();
       await expect(form).not.toContainText(name);
-      await expect(input).toHaveValue("");
+      await expectComposerValue(input, "");
       await add.click();
       await expect(menu).toBeVisible();
       const reopenedAttachItem = menu.getByRole("menuitem", {

@@ -1,8 +1,6 @@
-import type { Session, UserInputInit } from "@codeden/contracts";
+import { MAX_ATTACHMENTS_PER_MESSAGE, type Session, type UserInputInit } from "@codeden/contracts";
 import {
-  type ClipboardEvent,
   type ComponentProps,
-  type DragEvent,
   type KeyboardEvent,
   type ReactNode,
   type Ref,
@@ -38,6 +36,7 @@ import {
   AttachmentStrip,
   filesToAttachments,
   MAX_ATTACHMENT_MB,
+  MAX_TOTAL_ATTACHMENT_MB,
   toInputAttachments,
 } from "./attachments";
 import {
@@ -46,8 +45,20 @@ import {
   ComposerToolsMenu,
   type ComposerToolsOverflow,
 } from "./composer-frame";
+import {
+  applyDictationToDoc,
+  type ComposerDocHistory,
+  type ComposerDocument,
+  createDocHistory,
+  insertFilesAtBoundary,
+  pushDocHistory,
+  redoDocHistory,
+  resolveDocument,
+  undoDocHistory,
+} from "./composer-document";
 import { ComposerContextToolsButton } from "./context-window";
 import { DictationToolbar } from "./dictation-strip";
+import { ComposerInlineEditor, setDomSelection } from "./inline-chip-editor";
 import { type Dictation, useDictation } from "./use-dictation";
 import { VoiceButton } from "./voice-button";
 
@@ -69,7 +80,7 @@ export const draftInput = (draft: Draft): UserInputInit => ({
 });
 
 /** Enter sends; Shift+Enter and IME composition keep typing. */
-export const isSendKey = (e: KeyboardEvent<HTMLTextAreaElement>) =>
+export const isSendKey = (e: KeyboardEvent<HTMLElement>) =>
   e.key === "Enter" &&
   !e.shiftKey &&
   ((!e.ctrlKey && !e.metaKey && !e.altKey) || matchesCombo(e.nativeEvent, "mod+enter")) &&
@@ -195,11 +206,13 @@ export function ComposerVoiceButton({
 export interface DraftComposerBoxProps {
   draftKey: string;
   placeholder: string;
-  onKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
+  onKeyDown: (e: KeyboardEvent<HTMLElement>) => void;
+  onKeyUp?: (e: KeyboardEvent<HTMLElement>) => void;
+  onEditorBlur?: () => void;
   onCaret?: (caret: number) => void;
   onOpenSuggestions?: () => void;
   onPrefetchSuggestions?: () => void;
-  textareaRef?: RefObject<HTMLTextAreaElement | null>;
+  textareaRef?: RefObject<HTMLTextAreaElement | HTMLElement | null>;
   focusOnMount?: boolean;
   newConversation?: boolean;
   combobox?: { listId: string; open: boolean; activeId?: string };
@@ -218,6 +231,7 @@ export interface DraftComposerBoxProps {
   voiceBusy?: boolean;
   voiceStop?: () => void;
   voiceStopping?: boolean;
+  onPendingAttachmentsChange?: (count: number) => void;
 }
 
 export type ComposerBoxProps = DraftComposerBoxProps | ControlledComposerBoxProps;
@@ -230,6 +244,8 @@ function DraftComposerBox({
   draftKey,
   placeholder,
   onKeyDown,
+  onKeyUp,
+  onEditorBlur,
   onCaret,
   onOpenSuggestions,
   onPrefetchSuggestions,
@@ -252,9 +268,11 @@ function DraftComposerBox({
   voiceBusy,
   voiceStop,
   voiceStopping,
+  onPendingAttachmentsChange,
 }: DraftComposerBoxProps) {
   const { lang, t } = useI18n();
   const draft = useComposerStore((s) => getDraft(s, draftKey));
+  const clearVersion = useComposerStore((s) => s.clearVersions[draftKey] ?? 0);
   const focusToken = useComposerStore((s) => s.focusToken);
   const pendingFocus = useComposerStore((s) =>
     s.pendingFocus?.draftKey === draftKey ? s.pendingFocus : null,
@@ -262,9 +280,38 @@ function DraftComposerBox({
   const storageWarning = useComposerStore((s) => s.storageWarning);
   const locked = useConnectionStore(draftsLocked);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const accountScope = useConnectionStore(
+    (s) => `${s.hostInstanceId ?? ""}\0${s.accountScope ?? ""}`,
+  );
   const epoch = useComposerDraftAuthEpoch();
-  const { setText, addAttachments, removeAttachment, clearPendingFocus } =
+  const { setText, setDocument, addAttachments, removeAttachment, clearPendingFocus } =
     useComposerStore.getState();
+  const historyRef = useRef<{
+    draftKey: string;
+    epoch: number;
+    accountScope: string;
+    clearVersion: number;
+    stack: ComposerDocHistory;
+  }>({
+    draftKey,
+    epoch,
+    accountScope,
+    clearVersion,
+    stack: createDocHistory(),
+  });
+  const historyOwnerChanged =
+    historyRef.current.draftKey !== draftKey ||
+    historyRef.current.epoch !== epoch ||
+    historyRef.current.accountScope !== accountScope ||
+    historyRef.current.clearVersion !== clearVersion;
+  const selectionRef = useRef({ anchor: draft.text.length, focus: draft.text.length });
+  const pendingAttachCountRef = useRef(0);
+  const currentDoc = resolveDocument(
+    draft.text,
+    draft.attachments,
+    draft.segments,
+    selectionRef.current,
+  );
   const dictationLanguage = useSnapshotData((s) => s.settings.voice.dictation.language, null);
   const dictation = useDictation({
     baseText: draft.text,
@@ -272,12 +319,21 @@ function DraftComposerBox({
     epoch,
     enabled: !locked,
     onText: (text, previous) => {
+      const live = getDraft(useComposerStore.getState(), draftKey);
       if (
         getComposerDraftAuthEpoch() !== epoch ||
         draftsLocked(useConnectionStore.getState()) ||
-        getDraft(useComposerStore.getState(), draftKey).text !== previous
+        live.text !== previous
       )
         return false;
+      if (live.segments !== undefined) {
+        const liveDoc = resolveDocument(live.text, live.attachments, live.segments);
+        const nextDoc = applyDictationToDoc(liveDoc, text, previous);
+        if (!nextDoc) return false;
+        selectionRef.current = nextDoc.selection;
+        setDocument(draftKey, [...nextDoc.segments], live.attachments);
+        return true;
+      }
       setText(draftKey, text);
       return true;
     },
@@ -308,13 +364,13 @@ function DraftComposerBox({
       return;
     voiceSend?.();
   }, [activeVoice, draft, draftKey, epoch, locked, voiceBusy, voiceSend]);
-  const ownRef = useRef<HTMLTextAreaElement>(null);
+  const ownRef = useRef<HTMLTextAreaElement | HTMLElement | null>(null);
   const ref = textareaRef ?? ownRef;
   const initialFocusDoneRef = useRef(false);
   const autoFocusingRef = useRef(false);
   const composingRef = useRef(false);
-  const bindTextareaRef = useCallback(
-    (node: HTMLTextAreaElement | null) => {
+  const bindEditorRef = useCallback(
+    (node: HTMLElement | null) => {
       ref.current = node;
       if (!node || locked || initialFocusDoneRef.current) return;
       const blockTouchAutoFocus = newConversation && isCoarsePointer();
@@ -415,37 +471,141 @@ function DraftComposerBox({
     const field = ref.current;
     if (!isSafelyFocusable(field) || hasOpenModalDialog(field)) return;
     field.focus();
-    const end = field.value.length;
-    field.setSelectionRange(end, end);
-  }, [clearPendingFocus, epoch, focusToken, locked, pendingFocus, ref]);
+    if (field instanceof HTMLTextAreaElement) {
+      const end = field.value.length;
+      field.setSelectionRange(end, end);
+    } else {
+      const end = currentDoc.segments.reduce(
+        (sum, seg) => sum + (seg.kind === "chip" ? 1 : seg.text.length),
+        0,
+      );
+      setDomSelection(field, { anchor: end, focus: end });
+    }
+  }, [clearPendingFocus, currentDoc.segments, epoch, focusToken, locked, pendingFocus, ref]);
 
-  const attach = async (files: File[]) => {
+  const ensureActiveHistory = () => {
+    const liveClearVersion = useComposerStore.getState().clearVersions[draftKey] ?? 0;
+    if (
+      historyRef.current.draftKey !== draftKey ||
+      historyRef.current.epoch !== epoch ||
+      historyRef.current.accountScope !== accountScope ||
+      historyRef.current.clearVersion !== liveClearVersion
+    ) {
+      historyRef.current = {
+        draftKey,
+        epoch,
+        accountScope,
+        clearVersion: liveClearVersion,
+        stack: createDocHistory(),
+      };
+    }
+    return historyRef.current;
+  };
+  const attach = async (files: File[], boundary?: number) => {
     const connection = useConnectionStore.getState();
     if (files.length === 0 || draftsLocked(connection)) return;
     const { draftScope } = connection;
-    const current = getDraft(useComposerStore.getState(), draftKey).attachments;
-    const { attachments, tooLarge, issues } = await filesToAttachments(files, current);
-    if (epoch !== getComposerDraftAuthEpoch()) return;
-    if (attachments.length > 0) addAttachments(draftKey, attachments, draftScope);
+    const startDraft = getDraft(useComposerStore.getState(), draftKey);
+    const startClearVersion = useComposerStore.getState().clearVersions[draftKey] ?? 0;
+    const current = startDraft.attachments;
+    const targetBoundary = boundary ?? selectionRef.current.focus;
+    pendingAttachCountRef.current += 1;
+    onPendingAttachmentsChange?.(pendingAttachCountRef.current);
+    let result: Awaited<ReturnType<typeof filesToAttachments>>;
+    try {
+      result = await filesToAttachments(files, current);
+    } finally {
+      pendingAttachCountRef.current = Math.max(0, pendingAttachCountRef.current - 1);
+      onPendingAttachmentsChange?.(pendingAttachCountRef.current);
+    }
+    const { attachments, tooLarge, issues } = result;
+    if (
+      epoch !== getComposerDraftAuthEpoch() ||
+      (useComposerStore.getState().clearVersions[draftKey] ?? 0) !== startClearVersion
+    )
+      return;
+    const mergedIssues = [...issues];
+    if (attachments.length > 0) {
+      const liveDraft = getDraft(useComposerStore.getState(), draftKey);
+      const snapshot = resolveDocument(
+        liveDraft.text,
+        liveDraft.attachments,
+        liveDraft.segments,
+        selectionRef.current,
+      );
+      const {
+        doc: predictedDoc,
+        accepted,
+        rejectedCount,
+        rejectedSizeCount,
+      } = insertFilesAtBoundary(snapshot, attachments, targetBoundary);
+      if (accepted.length > 0) {
+        const hist = ensureActiveHistory();
+        hist.stack = pushDocHistory(hist.stack, snapshot);
+        selectionRef.current = predictedDoc.selection;
+        addAttachments(draftKey, accepted, draftScope, targetBoundary);
+      }
+      if (rejectedCount > 0 && !mergedIssues.some((issue) => issue.code === "max_count")) {
+        mergedIssues.push({
+          code: "max_count",
+          message: `파일은 ${MAX_ATTACHMENTS_PER_MESSAGE}개까지 붙일 수 있어요. ${rejectedCount}개는 붙이지 못했어요.`,
+        });
+      }
+      if (
+        rejectedSizeCount > 0 &&
+        !mergedIssues.some((issue) => issue.code === "total_too_large")
+      ) {
+        mergedIssues.push({
+          code: "total_too_large",
+          message: `전체 첨부 파일 크기는 ${MAX_TOTAL_ATTACHMENT_MB} MB를 넘을 수 없습니다.`,
+        });
+      }
+    }
     if (tooLarge.length > 0) {
       toast.error(t("composer.tooLargeTitle", { maxMb: MAX_ATTACHMENT_MB }), {
         description: tooLarge.join(", "),
       });
     }
-    for (const issue of issues) {
+    for (const issue of mergedIssues) {
       if (issue.code !== "too_large") toast.error(issue.message);
     }
   };
-  const onPaste = (e: ClipboardEvent) => {
-    const files = Array.from(e.clipboardData.files);
-    if (files.length === 0) return;
-    e.preventDefault();
-    void attach(files);
+  const handleDocChange = (next: ComposerDocument, recordHistory: boolean) => {
+    if (recordHistory) {
+      const hist = ensureActiveHistory();
+      hist.stack = pushDocHistory(hist.stack, currentDoc);
+    }
+    selectionRef.current = next.selection;
+    const attachmentsUnchanged =
+      next.attachments.length === draft.attachments.length &&
+      next.attachments.every((item, i) => item === draft.attachments[i]);
+    setDocument(
+      draftKey,
+      [...next.segments],
+      attachmentsUnchanged ? draft.attachments : [...next.attachments],
+    );
   };
-  const onDrop = (e: DragEvent) => {
-    e.preventDefault();
-    setDragging(false);
-    void attach(Array.from(e.dataTransfer.files));
+  const handleUndo = () => {
+    const liveClearVersion = useComposerStore.getState().clearVersions[draftKey] ?? 0;
+    if (historyOwnerChanged || historyRef.current.clearVersion !== liveClearVersion) return false;
+    const hist = ensureActiveHistory();
+    const undone = undoDocHistory(hist.stack, currentDoc);
+    if (!undone) return false;
+    hist.stack = undone.history;
+    selectionRef.current = undone.doc.selection;
+    setDocument(draftKey, [...undone.doc.segments], [...undone.doc.attachments]);
+    return true;
+  };
+  const handleRedo = () => {
+    const liveClearVersion = useComposerStore.getState().clearVersions[draftKey] ?? 0;
+    if (historyOwnerChanged || historyRef.current.clearVersion !== liveClearVersion) return false;
+    const hist = ensureActiveHistory();
+    const redone = redoDocHistory(hist.stack, currentDoc);
+    if (!redone) return false;
+    hist.stack = redone.history;
+    selectionRef.current = redone.doc.selection;
+    setDocument(draftKey, [...redone.doc.segments], [...redone.doc.attachments]);
+    return true;
   };
 
   const overflow: ComposerToolsOverflow | undefined =
@@ -466,11 +626,24 @@ function DraftComposerBox({
           e.preventDefault();
           setDragging(true);
         },
-        onDragLeave: () => setDragging(false),
-        onDrop,
+        onDragLeave: (e) => {
+          const next = e.relatedTarget;
+          if (box.current && next instanceof Node && box.current.contains(next)) return;
+          setDragging(false);
+        },
+        onDrop: (e) => {
+          e.preventDefault();
+          setDragging(false);
+          const files = Array.from(e.dataTransfer.files);
+          if (files.length > 0) void attach(files);
+        },
       }}
       attachments={draft.attachments}
-      onRemoveAttachment={(id) => removeAttachment(draftKey, id)}
+      onRemoveAttachment={(id) => {
+        const hist = ensureActiveHistory();
+        hist.stack = pushDocHistory(hist.stack, currentDoc);
+        removeAttachment(draftKey, id);
+      }}
       menu={menu}
       pinnedBanner={pinnedBanner}
       suggestionRow={suggestionRow}
@@ -498,62 +671,67 @@ function DraftComposerBox({
         ) : null
       }
       field={
-        <textarea
-          ref={bindTextareaRef}
-          value={draft.text}
-          rows={1}
-          onPointerDown={() => {
-            if (!locked && !viewOnly) onPrefetchSuggestions?.();
-          }}
-          onClick={() => {
-            if (!locked && !viewOnly) onPrefetchSuggestions?.();
-          }}
-          onFocus={() => {
-            if (newConversation && isCoarsePointer()) {
-              forgetComposerFocus(draftKey);
-            } else {
-              rememberComposerFocus(draftKey);
+        <div onKeyUp={onKeyUp}>
+          <ComposerInlineEditor
+            editorRef={bindEditorRef}
+            doc={currentDoc}
+            onDocChange={handleDocChange}
+            onDropFiles={(files, boundary) => {
+              setDragging(false);
+              void attach(files, boundary);
+            }}
+            onPasteFiles={(files, boundary) => void attach(files, boundary)}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+            onImeDropBlocked={() =>
+              toast.error(
+                lang === "ko"
+                  ? "글자 입력을 마친 뒤 다시 붙여 주세요"
+                  : "Finish composing text before pasting files",
+              )
             }
-            if (!autoFocusingRef.current && !locked && !viewOnly) {
-              onPrefetchSuggestions?.();
-            }
-          }}
-          onBlur={() => forgetComposerFocus(draftKey)}
-          onCompositionStart={() => {
-            composingRef.current = true;
-          }}
-          onCompositionEnd={() => {
-            composingRef.current = false;
-          }}
-          onChange={(e) => {
-            onOpenSuggestions?.();
-            setText(draftKey, e.target.value);
-            onCaret?.(e.target.selectionStart);
-          }}
-          onSelect={(e) => onCaret?.(e.currentTarget.selectionStart)}
-          readOnly={activeVoice}
-          onKeyDown={
-            activeVoice
-              ? (e) => {
-                  if (e.key === "Enter") e.preventDefault();
-                }
-              : onKeyDown
-          }
-          onPaste={onPaste}
-          placeholder={placeholder}
-          aria-label={t("composer.messageAria")}
-          {...(combobox
-            ? {
-                role: "combobox" as const,
-                "aria-autocomplete": "list" as const,
-                "aria-expanded": !activeVoice && combobox.open,
-                "aria-controls": !activeVoice && combobox.open ? combobox.listId : undefined,
-                "aria-activedescendant":
-                  !activeVoice && combobox.open ? combobox.activeId : undefined,
+            onPointerDown={() => {
+              if (!locked && !viewOnly) onPrefetchSuggestions?.();
+            }}
+            onClick={() => {
+              if (!locked && !viewOnly) onPrefetchSuggestions?.();
+            }}
+            onFocus={() => {
+              if (newConversation && isCoarsePointer()) {
+                forgetComposerFocus(draftKey);
+              } else {
+                rememberComposerFocus(draftKey);
               }
-            : {})}
-          className="message-body keep"
-        />
+              if (!autoFocusingRef.current && !locked && !viewOnly) {
+                onPrefetchSuggestions?.();
+              }
+            }}
+            onBlur={() => {
+              forgetComposerFocus(draftKey);
+              onEditorBlur?.();
+            }}
+            onCompositionChange={(composing) => {
+              composingRef.current = composing;
+            }}
+            onOpenSuggestions={onOpenSuggestions}
+            onSelectionChange={(sel) => {
+              selectionRef.current = sel;
+              onCaret?.(sel.focus);
+            }}
+            onKeyDown={
+              activeVoice
+                ? (e) => {
+                    if (e.key === "Enter") e.preventDefault();
+                  }
+                : onKeyDown
+            }
+            disabled={locked}
+            readOnly={activeVoice}
+            placeholder={placeholder}
+            ariaLabel={t("composer.messageAria")}
+            combobox={combobox && !activeVoice ? combobox : undefined}
+          />
+        </div>
       }
       voiceToolbar={
         <DictationToolbar

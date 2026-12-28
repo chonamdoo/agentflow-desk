@@ -15,6 +15,7 @@ export type ShortcutId =
   | "dictate"
   | "focusComposer"
   | "modelPicker"
+  | "cycleEffort"
   | "tab1"
   | "tab2"
   | "tab3"
@@ -48,6 +49,7 @@ export const SHORTCUTS: Shortcut[] = [
   { id: "stop", combo: "mod+.", label: "Stop the running turn", group: "Composer" },
   { id: "dictate", combo: "mod+shift+m", label: "Start / stop dictation", group: "Composer" },
   { id: "modelPicker", combo: "alt+m", label: "Choose model and effort", group: "Composer" },
+  { id: "cycleEffort", combo: "shift+arrowup", label: "Cycle reasoning effort", group: "Composer" },
 ];
 
 export interface NavigatorPlatformLike {
@@ -85,6 +87,10 @@ export function formatComboParts(combo: string, options?: ComboFormatOptions): s
     else if (part === "ctrl") token = mac ? "⌃" : "Ctrl";
     else if (part === "shift") token = mac ? "⇧" : "Shift";
     else if (part === "alt") token = mac ? "⌥" : "Alt";
+    else if (part === "arrowup") token = "↑";
+    else if (part === "arrowdown") token = "↓";
+    else if (part === "arrowleft") token = "←";
+    else if (part === "arrowright") token = "→";
     else token = raw.charAt(0).toUpperCase() + raw.slice(1);
     if (!mac && token === "Ctrl" && out.includes("Ctrl")) continue;
     out.push(token);

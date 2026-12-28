@@ -14,6 +14,7 @@ import { NewSessionPage } from "@/routes/new-session";
 import { newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import { useLocaleStore } from "@/stores/locale";
 import { useNewSessionStore } from "@/stores/new-session";
+import { readComposerText, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const PROJECT = "p-storefront";
@@ -175,7 +176,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     expect(updatedChoice?.effort).toBeNull();
 
     const box = screen.getByRole("combobox");
-    fireEvent.change(box, { target: { value: "Run with recommended headroom" } });
+    setComposerText(box, "Run with recommended headroom");
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(startSession).toHaveBeenCalledTimes(1));
     const req = startSession.mock.calls[0]?.[0];
@@ -216,14 +217,14 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     const applyBtn = await screen.findByTestId("headroom-apply-btn");
     fireEvent.click(applyBtn);
 
-    const box = screen.getByRole("combobox") as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "Keep this draft text" } });
+    const box = screen.getByRole("combobox");
+    setComposerText(box, "Keep this draft text");
     fireEvent.keyDown(box, { key: "Enter" });
 
     const notice409 = await screen.findByTestId("new-session-start-notice");
     expect(notice409.getAttribute("data-notice-kind")).toBe("headroom_changed");
     expect(screen.queryByTestId("conflict-card")).toBeNull();
-    expect(box.value).toBe("Keep this draft text");
+    expect(readComposerText(box)).toBe("Keep this draft text");
     expect(useComposerStore.getState().drafts[newSessionDraftKey(PROJECT)]?.text).toBe(
       "Keep this draft text",
     );
@@ -233,12 +234,12 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     expect(startSession.mock.calls[1]?.[0]?.headroomSelection).toBeUndefined();
     const notice400 = await screen.findByTestId("new-session-start-notice");
     expect(notice400.getAttribute("data-notice-kind")).toBe("invalid_headroom_selection");
-    expect(box.value).toBe("Keep this draft text");
+    expect(readComposerText(box)).toBe("Keep this draft text");
 
     fireEvent.click(screen.getByTestId("switch-project-btn"));
     await waitFor(() => expect(screen.queryByTestId("provider-headroom-panel")).toBeNull());
-    const otherBox = screen.getByRole("combobox") as HTMLTextAreaElement;
-    fireEvent.change(otherBox, { target: { value: "Other project task" } });
+    const otherBox = screen.getByRole("combobox");
+    setComposerText(otherBox, "Other project task");
     fireEvent.keyDown(otherBox, { key: "Enter" });
     await waitFor(() => expect(startSession).toHaveBeenCalledTimes(3));
     expect(startSession.mock.calls[2]?.[0]?.headroomSelection).toBeUndefined();
@@ -262,7 +263,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     expect(screen.getByTestId("headroom-keep-btn")).toBeTruthy();
 
     const box = screen.getByRole("combobox");
-    fireEvent.change(box, { target: { value: "Start after clear" } });
+    setComposerText(box, "Start after clear");
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(startSession).toHaveBeenCalledTimes(1));
     expect(startSession.mock.calls[0]?.[0]?.headroomSelection).toBeUndefined();
@@ -294,15 +295,15 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
     );
     fireEvent.click(screen.getByTestId("headroom-apply-btn"));
 
-    const box = screen.getByRole("combobox") as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "Draft with expired headroom" } });
+    const box = screen.getByRole("combobox");
+    setComposerText(box, "Draft with expired headroom");
     fireEvent.keyDown(box, { key: "Enter" });
 
     const notice = await screen.findByTestId("new-session-start-notice");
     expect(notice.getAttribute("data-notice-kind")).toBe("headroom_changed");
     expect(startSession).not.toHaveBeenCalled();
     expect(spy).toHaveBeenCalledTimes(1);
-    expect(box.value).toBe("Draft with expired headroom");
+    expect(readComposerText(box)).toBe("Draft with expired headroom");
   });
 
   it("discards stale out-of-order headroom GET responses", async () => {
@@ -408,7 +409,7 @@ describe("ProviderHeadroom on NewSessionPage (#2417)", () => {
 
     await waitFor(() => expect(screen.queryByTestId("headroom-applied-badge")).toBeNull());
     const box = screen.getByRole("combobox", { name: "메시지" });
-    fireEvent.change(box, { target: { value: "Send after manual provider change" } });
+    setComposerText(box, "Send after manual provider change");
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(startSession).toHaveBeenCalledTimes(1));
     expect(startSession.mock.calls[0]?.[0]?.provider).toBe("claude");

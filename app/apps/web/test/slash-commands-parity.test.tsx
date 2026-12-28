@@ -34,6 +34,7 @@ import { snapshotKey } from "@/lib/queries";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
+import { readComposerText, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 function deferred<T>() {
@@ -145,7 +146,7 @@ async function renderCompactComposer({
   });
   const box = (await screen.findByRole("combobox", { name: "Message" })) as HTMLTextAreaElement;
   const submit = (text: string) => {
-    fireEvent.change(box, { target: { value: text, selectionStart: text.length } });
+    setComposerText(box, text, { start: text.length });
     fireEvent.keyDown(box, { key: "Enter" });
   };
   return { compactSession, submit, box };
@@ -256,7 +257,7 @@ describe("slash command menu filtering", () => {
       client,
     );
     const box = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "/", selectionStart: 1, selectionEnd: 1 } });
+    setComposerText(box, "/", { start: 1, end: 1 });
     const list = await screen.findByRole("listbox");
     await within(list).findByRole("option", { name: "/compact, command" });
     expect(
@@ -265,7 +266,7 @@ describe("slash command menu filtering", () => {
         .map((el) => el.getAttribute("aria-label")),
     ).toEqual(["/compact, command", "/skill:Lint, skill"]);
     fireEvent.mouseDown(within(list).getByRole("option", { name: "/skill:Lint, skill" }));
-    expect(box.value).toBe("/skill:Lint ");
+    expect(readComposerText(box)).toBe("/skill:Lint ");
   });
 });
 
@@ -446,7 +447,7 @@ describe("useSuggestions provider parity and stale guard", () => {
       client,
     );
     const box = screen.getByRole("combobox", { name: "Message" });
-    fireEvent.change(box, { target: { value: "/skill:l", selectionStart: 8, selectionEnd: 8 } });
+    setComposerText(box, "/skill:l", { start: 8, end: 8 });
     await waitFor(() =>
       expect(listProjectSlashCommands).toHaveBeenCalledWith(
         "proj-1",
@@ -507,9 +508,7 @@ describe("/compact <focus> parsing and SessionComposer forwarding", () => {
         });
       });
       const box = await screen.findByRole("combobox", { name: "Message" });
-      fireEvent.change(box, {
-        target: { value: "/compact focus on auth migration", selectionStart: 32 },
-      });
+      setComposerText(box, "/compact focus on auth migration", { start: 32 });
       fireEvent.keyDown(box, { key: "Enter" });
       await waitFor(() =>
         expect(compactSession).toHaveBeenCalledWith(sessionId, {
@@ -551,14 +550,14 @@ describe("/compact <focus> parsing and SessionComposer forwarding", () => {
     const errBox = (await screen.findByRole("combobox", {
       name: "Message",
     })) as HTMLTextAreaElement;
-    fireEvent.change(errBox, { target: { value: "/compact keep tests", selectionStart: 19 } });
+    setComposerText(errBox, "/compact keep tests", { start: 19 });
     fireEvent.keyDown(errBox, { key: "Enter" });
     await waitFor(() => expect(onSendError).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(errBox.value).toBe("/compact keep tests"));
+    await waitFor(() => expect(readComposerText(errBox)).toBe("/compact keep tests"));
     expect(getDraft(useComposerStore.getState(), "s-err").text).toBe("/compact keep tests");
 
     const hugeFocus = `/compact ${"a".repeat(COMPACT_FOCUS_MAX_BYTES + 1)}`;
-    fireEvent.change(errBox, { target: { value: hugeFocus } });
+    setComposerText(errBox, hugeFocus);
     expect(getDraft(useComposerStore.getState(), "s-err").text).toBe(hugeFocus);
     compactSession.mockClear();
     fireEvent.keyDown(errBox, { key: "Enter" });
@@ -588,7 +587,7 @@ describe("/compact <focus> parsing and SessionComposer forwarding", () => {
       });
       submit("/compact");
       expect(compactSession).not.toHaveBeenCalled();
-      expect(box.value).toBe("/compact");
+      expect(readComposerText(box)).toBe("/compact");
       cleanup();
     }
   });
@@ -602,7 +601,7 @@ describe("/compact <focus> parsing and SessionComposer forwarding", () => {
     submit("/compact keep tests");
     expect(error).toHaveBeenCalledWith("This connection is view only, so this action is disabled.");
     expect(compactSession).not.toHaveBeenCalled();
-    expect(box.value).toBe("/compact keep tests");
+    expect(readComposerText(box)).toBe("/compact keep tests");
   });
 
   it("keeps the draft and sends nothing while the host is locked", async () => {
@@ -612,7 +611,7 @@ describe("/compact <focus> parsing and SessionComposer forwarding", () => {
     act(() => useConnectionStore.setState({ hostMode: "quarantine" }));
     submit("/compact keep tests");
     expect(compactSession).not.toHaveBeenCalled();
-    expect(box.value).toBe("/compact keep tests");
+    expect(readComposerText(box)).toBe("/compact keep tests");
   });
 
   it("allows a focus of exactly 512 UTF-8 bytes and blocks 513", async () => {
@@ -621,7 +620,7 @@ describe("/compact <focus> parsing and SessionComposer forwarding", () => {
     expect(measureCompactFocusBytes(exact)).toBe(512);
     submit(`/compact ${exact}c`);
     expect(compactSession).not.toHaveBeenCalled();
-    expect(box.value).toBe(`/compact ${exact}c`);
+    expect(readComposerText(box)).toBe(`/compact ${exact}c`);
     submit(`/compact ${exact}`);
     await waitFor(() => expect(compactSession).toHaveBeenCalledWith("s-bytes", { focus: exact }));
   });

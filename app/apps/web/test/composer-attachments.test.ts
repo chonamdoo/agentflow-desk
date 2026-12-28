@@ -50,7 +50,7 @@ describe("composer file attachments", () => {
     const countRes = await filesToAttachments(fiveFiles);
     expect(countRes.attachments).toHaveLength(MAX_ATTACHMENTS_PER_MESSAGE);
     expect(countRes.issues.map((i) => i.code)).toEqual(["max_count"]);
-    expect(countRes.errors.some((e) => e.includes("최대 4개"))).toBe(true);
+    expect(countRes.errors.some((e) => e.includes("4개까지"))).toBe(true);
 
     const sevenMbA = new File(["a"], "a.bin");
     Object.defineProperty(sevenMbA, "size", { value: 7 * 1024 * 1024 });

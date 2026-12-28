@@ -10,6 +10,7 @@ import { BotTemplatesModal } from "@/components/bots/bot-templates-modal";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { translate } from "@/lib/i18n";
 import { useLocaleStore } from "@/stores/locale";
+import { readComposerText } from "./composer-test-helpers";
 import { ClientWrapper } from "./utils";
 
 const HEX_A = "a".repeat(64);
@@ -78,8 +79,10 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     expect(firstChip.textContent).toBe(translate("ko", "bots.pack.coding_coordinator.starter1"));
     fireEvent.click(firstChip);
 
-    const textarea = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
-    expect(textarea.value).toBe(translate("ko", "bots.pack.coding_coordinator.starter1"));
+    const textarea = screen.getByTestId("bot-run-prompt-input");
+    expect(readComposerText(textarea)).toBe(
+      translate("ko", "bots.pack.coding_coordinator.starter1"),
+    );
     expect(onRunBot).not.toHaveBeenCalled();
 
     act(() => {
@@ -89,11 +92,15 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     const secondChip = screen.getByTestId("bot-starter-chip-1");
     expect(secondChip.textContent).toBe(translate("en", "bots.pack.coding_coordinator.starter2"));
     fireEvent.click(secondChip);
-    expect(textarea.value).toBe(translate("ko", "bots.pack.coding_coordinator.starter1"));
+    expect(readComposerText(textarea)).toBe(
+      translate("ko", "bots.pack.coding_coordinator.starter1"),
+    );
     fireEvent.click(screen.getByTestId("starter-overwrite-keep"));
     fireEvent.click(secondChip);
     fireEvent.click(screen.getByTestId("starter-overwrite-replace"));
-    expect(textarea.value).toBe(translate("en", "bots.pack.coding_coordinator.starter2"));
+    expect(readComposerText(textarea)).toBe(
+      translate("en", "bots.pack.coding_coordinator.starter2"),
+    );
     expect(onRunBot).not.toHaveBeenCalled();
 
     rerender(

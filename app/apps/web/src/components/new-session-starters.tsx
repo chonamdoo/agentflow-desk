@@ -18,6 +18,12 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
+import {
+  type ComposerSegment,
+  rebuildSegmentsWithChips,
+  serializeSegments,
+  syncSegmentsWithAttachments,
+} from "@/components/composer/composer-document";
 import { PreviousSessionFailure } from "@/components/previous-session-failure";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Button } from "@/components/ui/button";
@@ -465,11 +471,30 @@ export function NewSessionStarters({
       mode === "append" ? (nextStarterIssue ?? previousStarterIssue) : nextStarterIssue;
     const nextText = applyStarterDraftText(liveDraft.text, prompt, mode);
     const nextAttachmentIds = attachmentIdsOf(liveDraft);
+    const existingSegments = liveDraft.segments
+      ? syncSegmentsWithAttachments(liveDraft.segments, liveDraft.attachments)
+      : rebuildSegmentsWithChips(liveDraft.text, liveDraft.attachments);
+    const hasChipSegments =
+      existingSegments !== undefined && existingSegments.some((seg) => seg.kind === "chip");
+    const nextSegments: ComposerSegment[] | undefined = hasChipSegments
+      ? mode === "append"
+        ? [
+            ...existingSegments,
+            { kind: "text", text: liveDraft.text.length === 0 ? prompt : `\n${prompt}` },
+          ]
+        : [
+            ...existingSegments.filter((seg) => seg.kind === "chip"),
+            ...(prompt.length > 0 ? [{ kind: "text" as const, text: prompt }] : []),
+          ]
+      : undefined;
+    const appliedText =
+      nextSegments !== undefined ? serializeSegments(nextSegments, liveDraft.attachments) : nextText;
     if (mode === "replace" || mode === "append") {
       setUndoDraft({
         projectId: expectedProjectId,
         previousText: liveDraft.text,
-        appliedText: nextText,
+        ...(liveDraft.segments !== undefined ? { previousSegments: liveDraft.segments } : {}),
+        appliedText,
         appliedAttachmentIds: nextAttachmentIds,
         previousStarterIssue,
         appliedStarterIssue: resolvedStarterIssue,
@@ -478,7 +503,11 @@ export function NewSessionStarters({
     } else {
       setUndoDraft(null);
     }
-    store.setText(draftKey, nextText);
+    if (nextSegments !== undefined) {
+      store.setDocument(draftKey, nextSegments, liveDraft.attachments);
+    } else {
+      store.setText(draftKey, nextText);
+    }
     newSessionStore.setStarterIssue(expectedProjectId, resolvedStarterIssue);
     onDraftIssueChanged?.();
     store.focus();
@@ -510,12 +539,15 @@ export function NewSessionStarters({
     if (hasExistingDraftContent(liveDraft)) {
       cancelPendingFocus();
       pendingDialogCloseRef.current = null;
+      const hasText = liveDraft.segments
+        ? liveDraft.segments.some((seg) => seg.kind === "text" && seg.text.length > 0)
+        : liveDraft.text.length > 0;
       setPendingChoice({
         projectId: capturedProjectId,
         prompt,
         starterIssue,
-        hasText: liveDraft.text.length > 0,
-        existingText: liveDraft.text,
+        hasText,
+        existingText: hasText ? liveDraft.text : "",
         attachmentCount: liveDraft.attachments.length,
         triggerEl,
         generation: capturedGeneration,
@@ -589,7 +621,12 @@ export function NewSessionStarters({
       setUndoDraft(null);
       return;
     }
-    store.setText(draftKey, snapshot.previousText);
+    if (snapshot.previousSegments !== undefined) {
+      const synced = syncSegmentsWithAttachments(snapshot.previousSegments, liveDraft.attachments);
+      store.setDocument(draftKey, synced, liveDraft.attachments);
+    } else {
+      store.setText(draftKey, snapshot.previousText);
+    }
     newSessionStore.setStarterIssue(capturedProjectId, snapshot.previousStarterIssue ?? null);
     onDraftIssueChanged?.();
     store.focus();

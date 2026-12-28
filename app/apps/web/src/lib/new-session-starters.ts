@@ -10,6 +10,7 @@ import type {
   Turn,
   UiLanguage,
 } from "@codeden/contracts";
+import type { ComposerSegment } from "@/components/composer/composer-document";
 import type { MaterialDraftRef } from "@/lib/project-materials";
 import type { Draft } from "@/stores/composer";
 import type { StarterIssueDraftRef } from "@/stores/new-session";
@@ -67,6 +68,7 @@ export function starterIssueFailure(
 export interface StarterUndoSnapshot {
   readonly projectId: string;
   readonly previousText: string;
+  readonly previousSegments?: readonly ComposerSegment[];
   readonly appliedText: string;
   readonly appliedAttachmentIds: readonly string[];
   readonly previousStarterIssue?: StarterIssueDraftRef | null;

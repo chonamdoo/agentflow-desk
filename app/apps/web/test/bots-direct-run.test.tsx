@@ -6,6 +6,7 @@ import { dispatchBotEvent } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
 import { clearScopedComposerDraftStorage } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
+import { readComposerText, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const HEX_A = "a".repeat(64);
@@ -169,10 +170,9 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       expect(runsList.textContent).toContain("No critical alerts found.");
     });
 
-    const promptInput = within(threadView).getByTestId(
-      "bot-run-prompt-input",
-    ) as HTMLTextAreaElement;
-    expect(promptInput.rows).toBe(1);
+    const promptInput = within(threadView).getByTestId("bot-run-prompt-input");
+    expect(promptInput.getAttribute("aria-multiline")).toBe("true");
+    expect(promptInput.getAttribute("role")).toBe("combobox");
     expect(promptInput.classList.contains("message-body")).toBe(true);
     expect(promptInput.parentElement?.classList.contains("relative")).toBe(true);
     expect(promptInput.parentElement?.classList.contains("w-full")).toBe(true);
@@ -197,7 +197,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     ).toBe(true);
     expect(submitBtn.disabled).toBe(true);
 
-    fireEvent.change(promptInput, { target: { value: "Summarize today PR queue" } });
+    setComposerText(promptInput, "Summarize today PR queue");
     expect(submitBtn.disabled).toBe(false);
     fireEvent.click(submitBtn);
 
@@ -212,7 +212,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       ).toBe(true);
       expect(screen.getByTestId("bot-runs-list").textContent).toContain("Summarize today PR queue");
       expect(screen.getByTestId("bot-runs-list").textContent).toContain("Executed directly");
-      expect(promptInput.value).toBe("");
+      expect(readComposerText(promptInput)).toBe("");
     });
 
     expect(screen.queryByTestId("bot-inspector")).toBeNull();
@@ -257,9 +257,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 봇 멈춤 활성");
     });
 
-    fireEvent.change(screen.getByTestId("bot-run-prompt-input"), {
-      target: { value: "Blocked during estop" },
-    });
+    setComposerText(screen.getByTestId("bot-run-prompt-input"), "Blocked during estop");
     expect((screen.getByTestId("bot-run-submit-btn") as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByTestId("routine-toggle-rt-watch") as HTMLButtonElement).disabled).toBe(
       true,
@@ -338,14 +336,14 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     const runsList = await screen.findByTestId("bot-runs-list");
     expect(runsList.textContent).toContain("아직 대화 기록이 없습니다.");
 
-    const promptInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
-    fireEvent.change(promptInput, { target: { value: "Run diagnostics" } });
+    const promptInput = screen.getByTestId("bot-run-prompt-input");
+    setComposerText(promptInput, "Run diagnostics");
     fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
 
     await waitFor(() => {
       expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("Bot run rejected");
     });
-    expect(promptInput.value).toBe("Run diagnostics");
+    expect(readComposerText(promptInput)).toBe("Run diagnostics");
 
     const shownError = () => screen.getByTestId("bots-dispatch-error").textContent;
     fireEvent.click(within(screen.getByTestId("bots-status-bar")).getByLabelText("운영 상태 더보기"));
@@ -391,10 +389,8 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     useConnectionStore.setState({ auth: "ok" });
     try {
       renderWithClient(<BotsPage routeBotId="bot-revoked" />);
-      const promptInput = (await screen.findByTestId(
-        "bot-run-prompt-input",
-      )) as HTMLTextAreaElement;
-      fireEvent.change(promptInput, { target: { value: "revoked send" } });
+      const promptInput = await screen.findByTestId("bot-run-prompt-input");
+      setComposerText(promptInput, "revoked send");
       fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
 
       await waitFor(() => {
@@ -429,8 +425,8 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     useConnectionStore.setState({ auth: "ok" });
     try {
       renderWithClient(<BotsPage routeBotId="bot-revoked" />);
-      const staleInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
-      fireEvent.change(staleInput, { target: { value: "stale send" } });
+      const staleInput = await screen.findByTestId("bot-run-prompt-input");
+      setComposerText(staleInput, "stale send");
       fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
       await waitFor(() => {
         expect(posts).toEqual(["/api/bots/bot-revoked/messages"]);
@@ -440,8 +436,8 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       await waitFor(() => {
         expect(screen.getByTestId("bot-run-prompt-input")).not.toBe(staleInput);
       });
-      const freshInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
-      fireEvent.change(freshInput, { target: { value: "new session draft" } });
+      const freshInput = screen.getByTestId("bot-run-prompt-input");
+      setComposerText(freshInput, "new session draft");
 
       const staleResponse = jsonResponse(
         { error: { code: "unauthorized", message: "Unauthorized" } },
@@ -459,9 +455,9 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       });
 
       expect(useConnectionStore.getState().auth).toBe("ok");
-      const currentInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+      const currentInput = screen.getByTestId("bot-run-prompt-input");
       expect(currentInput).toBe(freshInput);
-      expect(currentInput.value).toBe("new session draft");
+      expect(readComposerText(currentInput)).toBe("new session draft");
       expect(posts).toEqual(["/api/bots/bot-revoked/messages"]);
     } finally {
       useConnectionStore.setState(initialConnection, true);

@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import {
   addFakeSpeechRecognition,
   setupVoiceWorkspace,
@@ -29,7 +30,7 @@ test("room composer preserves synchronous same-tick onresult, onend interim flus
     await input.fill("초안 시작");
     await micButton.click();
     await expect(form.getByTestId("dictation-toolbar")).toBeVisible();
-    await expect(input).toHaveAttribute("readonly", "");
+    await expect(input).toHaveAttribute("aria-readonly", "true");
 
     const batchRunIndex = (await page.evaluate(() => window.__voice2298?.count() ?? 0)) - 1;
     expect(batchRunIndex).toBeGreaterThanOrEqual(0);
@@ -49,13 +50,13 @@ test("room composer preserves synchronous same-tick onresult, onend interim flus
     await expect(form.getByTestId("dictation-toolbar")).toHaveCount(0);
     await expect(form.locator(".message-tools").first()).toBeVisible();
     await expect(input).toBeEditable();
-    await expect(input).toHaveValue("초안 시작 첫 문장 둘째 문장 마지막 단어");
+    await expectComposerValue(input, "초안 시작 첫 문장 둘째 문장 마지막 단어");
     expect(messagePosts).toEqual([]);
 
     await input.fill("취소 기준 초안");
     await micButton.click();
     await expect(form.getByTestId("dictation-toolbar")).toBeVisible();
-    await expect(input).toHaveAttribute("readonly", "");
+    await expect(input).toHaveAttribute("aria-readonly", "true");
 
     const cancelRunIndex = (await page.evaluate(() => window.__voice2298?.count() ?? 0)) - 1;
     expect(cancelRunIndex).toBeGreaterThan(batchRunIndex);
@@ -70,7 +71,7 @@ test("room composer preserves synchronous same-tick onresult, onend interim flus
     await expect(form.getByTestId("dictation-toolbar")).toHaveCount(0);
     await expect(form.locator(".message-tools").first()).toBeVisible();
     await expect(input).toBeEditable();
-    await expect(input).toHaveValue("취소 기준 초안");
+    await expectComposerValue(input, "취소 기준 초안");
 
     const cancelledState = await page.evaluate(
       (idx) => window.__voice2298?.state(idx) ?? null,
@@ -88,7 +89,7 @@ test("room composer preserves synchronous same-tick onresult, onend interim flus
       window.__voice2298?.emitLateResult([{ isFinal: true, transcript: "취소 후 지연" }], idx);
       window.__voice2298?.emitLateEnd(idx);
     }, cancelRunIndex);
-    await expect(input).toHaveValue("취소 기준 초안");
+    await expectComposerValue(input, "취소 기준 초안");
     expect(messagePosts).toEqual([]);
   } finally {
     await server.stop();

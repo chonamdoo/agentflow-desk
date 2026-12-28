@@ -13,6 +13,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { useBotDraftStore } from "@/stores/bot-drafts";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
+import { isComposerDisabled, readComposerText, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const ATTACH_NAME = /^(파일 첨부|Attach files)$/;
@@ -194,7 +195,7 @@ function getControl(testId: string): DisableableControl {
 
 function expectControlsDisabled(testIds: readonly string[], disabled: boolean) {
   for (const id of testIds) {
-    expect(getControl(id).disabled).toBe(disabled);
+    expect(isComposerDisabled(getControl(id))).toBe(disabled);
   }
 }
 
@@ -308,10 +309,10 @@ async function expectViewOnlyComposerGuards(config: {
     expect(document.activeElement).toBe(trigger);
   });
 
-  const promptInput = screen.getByTestId(config.promptInputTestId) as HTMLTextAreaElement;
-  expect(promptInput.disabled).toBe(true);
-  fireEvent.change(promptInput, { target: { value: config.blockedDraft } });
-  expect(promptInput.value).toBe("");
+  const promptInput = screen.getByTestId(config.promptInputTestId);
+  expect(isComposerDisabled(promptInput)).toBe(true);
+  setComposerText(promptInput, config.blockedDraft);
+  expect(readComposerText(promptInput)).toBe("");
 
   const micButton = form.querySelector(".message-voice button") as HTMLButtonElement | null;
   expect(micButton).toBeTruthy();
@@ -577,7 +578,7 @@ describe("bot and room context controls under auth lock, draft epoch change, and
     renderWorkspace("room", { onSendRoomMessage });
     const form = await screen.findByTestId("room-composer-form");
     const fileInput = screen.getByTestId("room-file-input") as HTMLInputElement;
-    const promptInput = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    const promptInput = screen.getByTestId("room-composer-input");
     const fileClickSpy = vi.spyOn(fileInput, "click");
 
     await waitFor(() => {
@@ -589,11 +590,11 @@ describe("bot and room context controls under auth lock, draft epoch change, and
 
     expectLockedTriggerBlocksMenu("room-attach-btn");
     expect(fileInput.disabled).toBe(true);
-    expect(promptInput.disabled).toBe(true);
+    expect(isComposerDisabled(promptInput)).toBe(true);
     expect(getControl("room-composer-submit-btn").disabled).toBe(true);
     expect(fileClickSpy).not.toHaveBeenCalled();
-    fireEvent.change(promptInput, { target: { value: "blocked room draft" } });
-    expect(promptInput.value).toBe("");
+    setComposerText(promptInput, "blocked room draft");
+    expect(readComposerText(promptInput)).toBe("");
     fireEvent.submit(form);
     expect(onSendRoomMessage).not.toHaveBeenCalled();
   });

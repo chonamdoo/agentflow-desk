@@ -1,6 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const EXPRESS_MULTI_REPLY = [
@@ -481,7 +482,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`${server.url}/new`);
     await expect(page.getByTestId("mobile-bottom-nav")).toBeVisible();
-    const newComposer = page.locator("textarea").first();
+    const newComposer = page.locator("[data-composer-editor]").first();
     await newComposer.focus();
     await page.setViewportSize({ width: 390, height: 460 });
     await expect(page.locator("[data-e810-shell='true']")).toHaveAttribute(
@@ -970,7 +971,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${server.url}/sessions/${session.sessionId}`);
 
-    const draftInput = page.locator("textarea").first();
+    const draftInput = page.locator("[data-composer-editor]").first();
     await expect(draftInput).toBeVisible();
     await draftInput.fill("keep my draft while pinning");
 
@@ -991,7 +992,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
         .getByTestId(`sidebar-project-tasks-${project.id}`)
         .getByTestId(`sidebar-project-task-${session.sessionId}`),
     ).toHaveCount(0);
-    await expect(draftInput).toHaveValue("keep my draft while pinning");
+    await expectComposerValue(draftInput, "keep my draft while pinning");
 
     await page.reload();
     await expect(

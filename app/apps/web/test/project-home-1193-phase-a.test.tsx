@@ -16,7 +16,20 @@ import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useNewSessionStore } from "@/stores/new-session";
 import { OrchestratorChat, TODO_DRAFT } from "./orchestrator-chat";
+import { setDomSelection } from "@/components/composer/inline-chip-editor";
+import { readComposerPlaceholder, readComposerSelection, readComposerText, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
+
+function replaceTextKeepingChips(box: HTMLElement, text: string) {
+  const chips = Array.from(box.querySelectorAll("[data-composer-chip]"));
+  if (chips.length > 0 && box.hasAttribute("data-composer-editor")) {
+    box.replaceChildren(document.createTextNode(text), ...chips);
+    setDomSelection(box, { anchor: text.length, focus: text.length });
+    fireEvent.input(box);
+  } else {
+    setComposerText(box, text);
+  }
+}
 
 const PNG_B64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -159,23 +172,23 @@ describe("Starter identity boundaries", () => {
           fireEvent.click(await screen.findByTestId(id));
           return screen.findByTestId("starter-overwrite-dialog");
         };
-        fireEvent.change(box, { target: { value: "비공개 초안" } });
+        setComposerText(box, "비공개 초안");
         if (isNew) fireEvent.click(await screen.findByTestId("starter-reopen"));
         expect((await open()).textContent).toContain("비공개 초안");
         act(() => useConnectionStore.setState({ draftScope: null, checkingDrafts: true }));
         expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
-        expect(box.value).toBe("");
+        expect(readComposerText(box)).toBe("");
         act(() => useConnectionStore.setState({ draftScope: scope, checkingDrafts: false }));
-        expect(box.value).toBe("비공개 초안");
+        expect(readComposerText(box)).toBe("비공개 초안");
         expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
         fireEvent.click(within(await open()).getByTestId("starter-overwrite-replace"));
-        const applied = box.value;
+        const applied = readComposerText(box);
         expect(screen.getByTestId(undo)).toBeTruthy();
         act(() =>
           useConnectionStore.setState({ draftScope: { ...scope, accountScope: "second" } }),
         );
-        expect(box.value).toBe("");
-        fireEvent.change(box, { target: { value: applied } });
+        expect(readComposerText(box)).toBe("");
+        setComposerText(box, applied);
         expect(screen.queryByTestId(undo)).toBeNull();
       } finally {
         view.unmount();
@@ -217,31 +230,34 @@ describe("Issue #1193 Phase A Web: starter drafts", () => {
       name: MESSAGES.ko["composer.messageAria"],
     }) as HTMLTextAreaElement;
     const originalDraft = "  첫 줄 메모\n둘째 줄 메모  ";
-    fireEvent.change(box, { target: { value: originalDraft } });
+    const originalWithChip = `${originalDraft}[Image #1]`;
+    setComposerText(box, originalDraft);
     pasteImage(box);
-    await screen.findByRole("button", { name: "memo.png 제거" });
+    await screen.findByRole("button", { name: "이미지 1, memo.png 빼기" });
 
     fireEvent.keyDown(box, { key: "Enter", keyCode: 229 });
     expect(send).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByTestId("starter-todo"));
     const dialog = await screen.findByTestId("starter-overwrite-dialog");
-    expect(within(dialog).getByTestId("starter-overwrite-preview").textContent).toBe(originalDraft);
+    expect(within(dialog).getByTestId("starter-overwrite-preview").textContent).toBe(
+      originalWithChip,
+    );
     expect(within(dialog).getByTestId("starter-overwrite-attachments").textContent).toContain(
       "1개",
     );
 
     fireEvent.click(within(dialog).getByTestId("starter-overwrite-append"));
-    const expectedAppended = `${originalDraft}\n이번 주 미납 정리하기`;
-    expect(box.value).toBe(expectedAppended);
-    expect(box.selectionStart).toBe(expectedAppended.length);
-    expect(box.selectionEnd).toBe(expectedAppended.length);
+    const expectedAppended = `${originalWithChip}\n이번 주 미납 정리하기`;
+    expect(readComposerText(box)).toBe(expectedAppended);
+    expect(readComposerSelection(box).start).toBe(expectedAppended.length);
+    expect(readComposerSelection(box).end).toBe(expectedAppended.length);
     expect(
       getDraft(useComposerStore.getState(), roleDraftKey("orchestrator", null)).attachments,
     ).toHaveLength(1);
 
     fireEvent.click(screen.getByTestId("starter-undo-replace"));
-    expect(box.value).toBe(originalDraft);
+    expect(readComposerText(box)).toBe(originalWithChip);
     expect(
       getDraft(useComposerStore.getState(), roleDraftKey("orchestrator", null)).attachments,
     ).toHaveLength(1);
@@ -298,7 +314,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     const box = screen.getByRole("textbox", {
       name: MESSAGES.ko["composer.messageAria"],
     }) as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "소식지 초안" } });
+    setComposerText(box, "소식지 초안");
     view.unmount();
 
     renderWithClient(<PmPage projectId="p-writing" />, client, { withRouter: true });
@@ -306,7 +322,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     const box2 = screen.getByRole("textbox", {
       name: MESSAGES.ko["composer.messageAria"],
     }) as HTMLTextAreaElement;
-    expect(box2.value).toBe("");
+    expect(readComposerText(box2)).toBe("");
     expect(getDraft(useComposerStore.getState(), roleDraftKey("pm", "p-mixed")).text).toBe(
       "소식지 초안",
     );
@@ -336,7 +352,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     const box = screen.getByRole("textbox", {
       name: MESSAGES.ko["composer.messageAria"],
     }) as HTMLTextAreaElement;
-    expect(box.placeholder).toBe(MESSAGES.ko["pm.start.placeholder"]);
+    expect(readComposerPlaceholder(box)).toBe(MESSAGES.ko["pm.start.placeholder"]);
     expect(screen.queryByRole("button", { name: "읽기 전용" })).toBeNull();
     expect(screen.queryByText("읽기 전용")).toBeNull();
     expect(screen.queryByText(/저장소를 읽고 읽기 전용 명령만 실행합니다/)).toBeNull();
@@ -347,7 +363,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     ).toHaveLength(1);
     expect(view.container.querySelector(".message-tools a")).toBeNull();
     fireEvent.click(screen.getByTestId("pm-starter-structure"));
-    expect(box.value).toBe(MESSAGES.ko["pm.start.structureDraft"]);
+    expect(readComposerText(box)).toBe(MESSAGES.ko["pm.start.structureDraft"]);
     expect(send).not.toHaveBeenCalled();
   });
 
@@ -417,7 +433,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     const box = screen.getByRole("textbox", {
       name: MESSAGES.ko["composer.messageAria"],
     }) as HTMLTextAreaElement;
-    expect(box.value).toContain("#918");
+    expect(readComposerText(box)).toContain("#918");
     expect(screen.getByTestId("pm-starter-issue-draft-pill")).toBeTruthy();
     expect(send).not.toHaveBeenCalled();
 
@@ -429,26 +445,26 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
       forSend: true,
     });
     expect(send).not.toHaveBeenCalled();
-    expect(box.value).toContain("#918");
+    expect(readComposerText(box)).toContain("#918");
     fireEvent.click(screen.getByTestId("pm-starter-issue-blocked-unlink"));
     expect(screen.queryByTestId("pm-starter-issue-draft-pill")).toBeNull();
-    expect(box.value).toContain("#918");
-    fireEvent.change(box, { target: { value: "보존할 메모" } });
+    expect(readComposerText(box)).toContain("#918");
+    setComposerText(box, "보존할 메모");
     pasteImage(box);
-    await screen.findByRole("button", { name: "memo.png 제거" });
+    await screen.findByRole("button", { name: "이미지 1, memo.png 빼기" });
     fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
     fireEvent.click(screen.getByTestId("starter-overwrite-replace"));
     fireEvent.click(screen.getByTestId("pm-starter-undo-replace"));
-    expect(box.value).toBe("보존할 메모");
+    expect(readComposerText(box)).toBe("보존할 메모[Image #1]");
     expect(screen.queryByTestId("pm-starter-issue-draft-pill")).toBeNull();
     fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
     fireEvent.click(screen.getByTestId("starter-overwrite-append"));
     expect(screen.getByTestId("pm-starter-undo-replace")).toBeTruthy();
     fireEvent.click(screen.getByTestId("pm-starter-issue-unlink"));
     expect(screen.queryByTestId("pm-starter-undo-replace")).toBeNull();
-    expect(box.value).toContain("보존할 메모");
-    expect(box.value).toContain("#918");
-    expect(screen.getByRole("button", { name: "memo.png 제거" })).toBeTruthy();
+    expect(readComposerText(box)).toContain("보존할 메모");
+    expect(readComposerText(box)).toContain("#918");
+    expect(screen.getByRole("button", { name: "이미지 1, memo.png 빼기" })).toBeTruthy();
     expect(send).not.toHaveBeenCalled();
   });
 
@@ -521,20 +537,20 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     fireEvent.click(screen.getByTestId("starter-issue-draft-918"));
     const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
     pasteImage(box);
-    await screen.findByRole("button", { name: "memo.png 제거" });
+    await screen.findByRole("button", { name: "이미지 1, memo.png 빼기" });
 
     fireEvent.keyDown(box, { key: "Enter" });
     const blocked = await screen.findByTestId("starter-issue-send-blocked");
     expect(blocked.getAttribute("data-revalidation-status")).toBe("closed");
     expect(startSession).not.toHaveBeenCalled();
-    expect(box.value).toContain("#918");
+    expect(readComposerText(box)).toContain("#918");
     expect(
       getDraft(useComposerStore.getState(), newSessionDraftKey("p-storefront")).attachments,
     ).toHaveLength(1);
     fireEvent.click(screen.getByTestId("starter-issue-blocked-unlink"));
     expect(screen.queryByTestId("starter-issue-send-blocked")).toBeNull();
-    expect(box.value).toContain("#918");
-    expect(screen.getByRole("button", { name: "memo.png 제거" })).toBeTruthy();
+    expect(readComposerText(box)).toContain("#918");
+    expect(screen.getByRole("button", { name: "이미지 1, memo.png 빼기" })).toBeTruthy();
     expect(startSession).not.toHaveBeenCalled();
   });
 
@@ -608,11 +624,11 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
     fireEvent.compositionStart(box);
     fireEvent.click(screen.getByTestId("pm-starter-writing"));
-    expect(box.value).toBe("");
+    expect(readComposerText(box)).toBe("");
     fireEvent.compositionEnd(box);
 
     fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
-    expect(box.value).toContain("#918");
+    expect(readComposerText(box)).toContain("#918");
     expect(screen.getByTestId("pm-starter-issue-draft-pill")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
@@ -629,7 +645,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     await screen.findByText(MESSAGES.ko["composer.reviewPmIssue"]);
     const direct = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
     fireEvent.keyDown(direct, { key: "Enter" });
-    expect(direct.value).toContain("#918");
+    expect(readComposerText(direct)).toContain("#918");
     expect(
       (screen.getByRole("button", { name: MESSAGES.ko["role.send"] }) as HTMLButtonElement)
         .disabled,
@@ -695,11 +711,11 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
     await waitFor(() =>
       expect(
-        (
+        readComposerText(
           screen.getByRole("textbox", {
             name: MESSAGES.ko["composer.messageAria"],
-          }) as HTMLTextAreaElement
-        ).value,
+          }),
+        ),
       ).toContain("#918"),
     );
     expect(screen.getByTestId("pm-starter-issue-draft-pill")).toBeTruthy();
@@ -835,7 +851,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     const box = screen.getByRole("textbox", {
       name: MESSAGES.ko["composer.messageAria"],
     }) as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "프로젝트 A 초안" } });
+    setComposerText(box, "프로젝트 A 초안");
     fireEvent.click(screen.getByTestId("pm-starter-todo"));
     expect(await screen.findByTestId("starter-overwrite-dialog")).toBeTruthy();
 
@@ -887,27 +903,27 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     const box = screen.getByRole("textbox", {
       name: MESSAGES.ko["composer.messageAria"],
     }) as HTMLTextAreaElement;
-    const issueDraftText = box.value;
+    const issueDraftText = readComposerText(box);
     expect(screen.getByTestId("pm-starter-issue-draft-pill")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("pm-starter-todo"));
     const dialog1 = await screen.findByTestId("starter-overwrite-dialog");
     fireEvent.click(within(dialog1).getByTestId("starter-overwrite-append"));
-    expect(box.value).toBe(`${issueDraftText}\n${MESSAGES.ko["pm.suggestion2Draft"]}`);
+    expect(readComposerText(box)).toBe(`${issueDraftText}\n${MESSAGES.ko["pm.suggestion2Draft"]}`);
     expect(screen.getByTestId("pm-starter-issue-draft-pill")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("starter-undo-replace"));
-    expect(box.value).toBe(issueDraftText);
+    expect(readComposerText(box)).toBe(issueDraftText);
     expect(screen.getByTestId("pm-starter-issue-draft-pill")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("pm-starter-writing"));
     const dialog2 = await screen.findByTestId("starter-overwrite-dialog");
     fireEvent.click(within(dialog2).getByTestId("starter-overwrite-replace"));
-    expect(box.value).toBe(MESSAGES.ko["pm.suggestion1Draft"]);
+    expect(readComposerText(box)).toBe(MESSAGES.ko["pm.suggestion1Draft"]);
     expect(screen.queryByTestId("pm-starter-issue-draft-pill")).toBeNull();
 
     fireEvent.click(screen.getByTestId("starter-undo-replace"));
-    expect(box.value).toBe(issueDraftText);
+    expect(readComposerText(box)).toBe(issueDraftText);
     expect(screen.getByTestId("pm-starter-issue-draft-pill")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("pm-starter-todo"));
@@ -915,7 +931,7 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     expect(screen.getByTestId("starter-undo-replace")).toBeTruthy();
     fireEvent.click(screen.getByTestId("pm-starter-issue-unlink"));
     expect(screen.queryByTestId("starter-undo-replace")).toBeNull();
-    expect(box.value).toBe(`${issueDraftText}\n${MESSAGES.ko["pm.suggestion2Draft"]}`);
+    expect(readComposerText(box)).toBe(`${issueDraftText}\n${MESSAGES.ko["pm.suggestion2Draft"]}`);
   });
 
   it("aborts useStartDraft.decide when starterIssue changes mid-flight during conflict resolution", async () => {
@@ -1101,17 +1117,17 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     const box = screen.getByRole("textbox", {
       name: MESSAGES.ko["composer.messageAria"],
     }) as HTMLTextAreaElement;
-    const initialText = box.value;
+    const initialText = readComposerText(box);
     expect(initialText).toContain("#918");
     pasteImage(box, "first.png");
-    await screen.findByRole("button", { name: "first.png 제거" });
+    await screen.findByRole("button", { name: "이미지 1, first.png 빼기" });
 
     shouldFail = true;
     fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
     await waitFor(() => expect(pendingRevals).toHaveLength(1));
 
     pasteImage(box, "added-on-fail.png");
-    await screen.findByRole("button", { name: "added-on-fail.png 제거" });
+    await screen.findByRole("button", { name: "이미지 2, added-on-fail.png 빼기" });
 
     await act(async () => {
       pendingRevals.shift()?.({
@@ -1127,14 +1143,14 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     });
 
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(box.value).toBe(initialText));
+    await waitFor(() => expect(readComposerText(box)).toBe(`${initialText}[Image #1][Image #2]`));
     expect(
       getDraft(useComposerStore.getState(), draftKey)
         .attachments.map((a) => a.name)
         .sort(),
     ).toEqual(["added-on-fail.png", "first.png"]);
 
-    fireEvent.click(screen.getByRole("button", { name: "added-on-fail.png 제거" }));
+    fireEvent.click(screen.getByRole("button", { name: "이미지 1, added-on-fail.png 빼기" }));
     await waitFor(() =>
       expect(
         getDraft(useComposerStore.getState(), draftKey).attachments.map((a) => a.name),
@@ -1145,9 +1161,9 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
     await waitFor(() => expect(pendingRevals).toHaveLength(1));
 
-    fireEvent.change(box, { target: { value: "실패 시 유지할 수정본" } });
+    replaceTextKeepingChips(box, "실패 시 유지할 수정본");
     pasteImage(box, "keep-on-fail.png");
-    await screen.findByRole("button", { name: "keep-on-fail.png 제거" });
+    await screen.findByRole("button", { name: "이미지 2, keep-on-fail.png 빼기" });
 
     await act(async () => {
       pendingRevals.shift()?.({
@@ -1168,15 +1184,15 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
         getDraft(useComposerStore.getState(), draftKey).attachments.map((a) => a.name),
       ).toEqual(["keep-on-fail.png", "first.png"]),
     );
-    expect(box.value).toBe("실패 시 유지할 수정본");
+    expect(readComposerText(box)).toBe("실패 시 유지할 수정본[Image #1][Image #2]");
 
     shouldFail = false;
     fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
     await waitFor(() => expect(pendingRevals).toHaveLength(1));
 
-    fireEvent.change(box, { target: { value: "검증 중 수정한 후속 메모" } });
+    replaceTextKeepingChips(box, "검증 중 수정한 후속 메모");
     pasteImage(box, "second.png");
-    await screen.findByRole("button", { name: "second.png 제거" });
+    await screen.findByRole("button", { name: "이미지 3, second.png 빼기" });
 
     await act(async () => {
       pendingRevals.shift()?.({
@@ -1192,10 +1208,10 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     });
 
     await waitFor(() => expect(send).toHaveBeenCalledTimes(3));
-    expect(send.mock.calls[2]?.[2]?.text).toBe("실패 시 유지할 수정본");
+    expect(send.mock.calls[2]?.[2]?.text).toBe("실패 시 유지할 수정본[Image #1][Image #2]");
     expect(send.mock.calls[2]?.[2]?.attachments).toHaveLength(2);
     await waitFor(() => expect(screen.queryByTestId("pm-starter-issue-draft-pill")).toBeNull());
-    expect(box.value).toBe("검증 중 수정한 후속 메모");
+    expect(readComposerText(box)).toBe("검증 중 수정한 후속 메모[Image #1]");
     expect(getDraft(useComposerStore.getState(), draftKey).attachments.map((a) => a.name)).toEqual([
       "second.png",
     ]);
@@ -1294,17 +1310,17 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
 
     fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
     const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
-    const initialText = box.value;
+    const initialText = readComposerText(box);
     expect(initialText).toContain("#918");
     pasteImage(box, "session-first.png");
-    await screen.findByRole("button", { name: "session-first.png 제거" });
+    await screen.findByRole("button", { name: "이미지 1, session-first.png 빼기" });
 
     shouldFail = true;
     fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
     await waitFor(() => expect(pendingRevals).toHaveLength(1));
 
     pasteImage(box, "session-added-on-fail.png");
-    await screen.findByRole("button", { name: "session-added-on-fail.png 제거" });
+    await screen.findByRole("button", { name: "이미지 2, session-added-on-fail.png 빼기" });
 
     await act(async () => {
       pendingRevals.shift()?.({
@@ -1320,14 +1336,14 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     });
 
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(box.value).toBe(initialText));
+    await waitFor(() => expect(readComposerText(box)).toBe(`${initialText}[Image #1][Image #2]`));
     expect(
       getDraft(useComposerStore.getState(), emptyPmSession.id)
         .attachments.map((a) => a.name)
         .sort(),
     ).toEqual(["session-added-on-fail.png", "session-first.png"]);
 
-    fireEvent.click(screen.getByRole("button", { name: "session-added-on-fail.png 제거" }));
+    fireEvent.click(screen.getByRole("button", { name: "이미지 1, session-added-on-fail.png 빼기" }));
     await waitFor(() =>
       expect(
         getDraft(useComposerStore.getState(), emptyPmSession.id).attachments.map((a) => a.name),
@@ -1338,9 +1354,9 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
     await waitFor(() => expect(pendingRevals).toHaveLength(1));
 
-    fireEvent.change(box, { target: { value: "세션 실패 시 유지할 수정본" } });
+    replaceTextKeepingChips(box, "세션 실패 시 유지할 수정본");
     pasteImage(box, "session-keep-on-fail.png");
-    await screen.findByRole("button", { name: "session-keep-on-fail.png 제거" });
+    await screen.findByRole("button", { name: "이미지 2, session-keep-on-fail.png 빼기" });
 
     await act(async () => {
       pendingRevals.shift()?.({
@@ -1361,15 +1377,15 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
         getDraft(useComposerStore.getState(), emptyPmSession.id).attachments.map((a) => a.name),
       ).toEqual(["session-keep-on-fail.png", "session-first.png"]),
     );
-    expect(box.value).toBe("세션 실패 시 유지할 수정본");
+    expect(readComposerText(box)).toBe("세션 실패 시 유지할 수정본[Image #1][Image #2]");
 
     shouldFail = false;
     fireEvent.click(screen.getByRole("button", { name: MESSAGES.ko["role.send"] }));
     await waitFor(() => expect(pendingRevals).toHaveLength(1));
 
-    fireEvent.change(box, { target: { value: "세션 검증 중 수정한 후속 메모" } });
+    replaceTextKeepingChips(box, "세션 검증 중 수정한 후속 메모");
     pasteImage(box, "session-second.png");
-    await screen.findByRole("button", { name: "session-second.png 제거" });
+    await screen.findByRole("button", { name: "이미지 3, session-second.png 빼기" });
 
     await act(async () => {
       pendingRevals.shift()?.({
@@ -1385,10 +1401,10 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     });
 
     await waitFor(() => expect(send).toHaveBeenCalledTimes(3));
-    expect(send.mock.calls[2]?.[2]?.text).toBe("세션 실패 시 유지할 수정본");
+    expect(send.mock.calls[2]?.[2]?.text).toBe("세션 실패 시 유지할 수정본[Image #1][Image #2]");
     expect(send.mock.calls[2]?.[2]?.attachments).toHaveLength(2);
     await waitFor(() => expect(screen.queryByTestId("pm-starter-issue-draft-pill")).toBeNull());
-    expect(box.value).toBe("세션 검증 중 수정한 후속 메모");
+    expect(readComposerText(box)).toBe("세션 검증 중 수정한 후속 메모[Image #1]");
     expect(
       getDraft(useComposerStore.getState(), emptyPmSession.id).attachments.map((a) => a.name),
     ).toEqual(["session-second.png"]);
@@ -1531,11 +1547,11 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     expect(screen.queryByTestId("pm-starter-issue-detail")).toBeNull();
 
     const box = screen.getByRole("textbox", { name: "메시지" }) as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "" } });
+    setComposerText(box, "");
     fireEvent.click(screen.getByTestId("pm-materials-select-pm-mat-code"));
     await waitFor(() => expect(resolveLateList).not.toBeNull());
 
-    fireEvent.change(box, { target: { value: "" } });
+    setComposerText(box, "");
     fireEvent.click(screen.getByTestId("pm-materials-select-pm-mat-notes"));
     await act(async () => {
       resolveLateList?.(listResp);
@@ -1544,31 +1560,31 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     expect(screen.queryByTestId("pm-starter-issue-card-918")).toBeNull();
     expect(screen.queryByTestId("pm-starter-issue-detail")).toBeNull();
 
-    fireEvent.change(box, { target: { value: "" } });
+    setComposerText(box, "");
     fireEvent.click(screen.getByTestId("pm-materials-select-pm-mat-code"));
     expect(await screen.findByTestId("pm-starter-issue-card-918")).toBeTruthy();
 
-    fireEvent.change(box, { target: { value: "PM 원고 초안   " } });
+    setComposerText(box, "PM 원고 초안   ");
     pasteImage(box, "pm-keep.png");
-    await screen.findByRole("button", { name: "pm-keep.png 제거" });
+    await screen.findByRole("button", { name: "이미지 1, pm-keep.png 빼기" });
 
     fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
     const dialog = await screen.findByTestId("starter-overwrite-dialog");
     expect(within(dialog).getByTestId("starter-overwrite-preview").textContent).toBe(
-      "PM 원고 초안   ",
+      "PM 원고 초안   [Image #1]",
     );
     expect(within(dialog).getByTestId("starter-overwrite-attachments").textContent).toContain("1");
     fireEvent.click(within(dialog).getByTestId("starter-overwrite-append"));
 
     await waitFor(() => {
-      expect(box.value.startsWith("PM 원고 초안   \n")).toBe(true);
-      expect(box.value).toContain("#918");
+      expect(readComposerText(box).startsWith("PM 원고 초안   [Image #1]\n")).toBe(true);
+      expect(readComposerText(box)).toContain("#918");
     });
-    expect(screen.getByRole("button", { name: "pm-keep.png 제거" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "이미지 1, pm-keep.png 빼기" })).toBeTruthy();
 
     fireEvent.click(await screen.findByTestId("pm-starter-undo-replace"));
-    await waitFor(() => expect(box.value).toBe("PM 원고 초안   "));
-    expect(screen.getByRole("button", { name: "pm-keep.png 제거" })).toBeTruthy();
+    await waitFor(() => expect(readComposerText(box)).toBe("PM 원고 초안   [Image #1]"));
+    expect(screen.getByRole("button", { name: "이미지 1, pm-keep.png 빼기" })).toBeTruthy();
     expect(send).not.toHaveBeenCalled();
   });
 

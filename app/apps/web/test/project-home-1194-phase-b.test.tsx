@@ -38,6 +38,7 @@ import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
 import { OrchestratorChat } from "./orchestrator-chat";
+import { readComposerText, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const SHA_V1 = "a".repeat(64);
@@ -507,7 +508,7 @@ describe("Issue #1194 Phase B Web: B1 recent materials browse, preview, and draf
     fireEvent.click(screen.getByTestId("pm-materials-select-mat-event-plan"));
 
     const textarea = await waitFor(() => {
-      const el = document.querySelector("textarea");
+      const el = document.querySelector<HTMLElement>("[data-composer-editor]");
       if (!el) throw new Error("expected PM session composer textarea");
       return el;
     });
@@ -578,7 +579,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       fireEvent.click(screen.getByTestId("new-session-materials-select-mat-event-plan"));
 
       const draftKey = newSessionDraftKey("p-notes");
-      const textarea = view.container.querySelector("textarea");
+      const textarea = view.container.querySelector<HTMLElement>("[data-composer-editor]");
       if (!textarea) throw new Error("expected composer textarea");
       pasteImage(textarea, "draft-img.png");
       await waitFor(() => {
@@ -664,11 +665,11 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     await screen.findByTestId("starter-writing");
     expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
 
-    const box = screen.getByLabelText("메시지") as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "/pm" } });
+    const box = screen.getByLabelText("메시지");
+    setComposerText(box, "/pm");
     const targetSelect = await screen.findByTestId("home-project-target-select");
     fireEvent.change(targetSelect, { target: { value: "p-notes" } });
-    expect(box.value).toBe("");
+    expect(readComposerText(box)).toBe("");
 
     await screen.findByTestId("home-materials-select-mat-event-plan");
     fireEvent.click(screen.getByTestId("home-materials-select-mat-event-plan"));
@@ -728,11 +729,11 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       { withRouter: true },
     );
     await waitFor(() => {
-      expect(view.container.querySelector("textarea")).not.toBeNull();
+      expect(view.container.querySelector("[data-composer-editor]")).not.toBeNull();
     });
-    const textarea = view.container.querySelector("textarea");
+    const textarea = view.container.querySelector<HTMLElement>("[data-composer-editor]");
     if (!textarea) throw new Error("expected session composer textarea");
-    fireEvent.change(textarea, { target: { value: "이 자료 기준으로 정리해 주세요" } });
+    setComposerText(textarea, "이 자료 기준으로 정리해 주세요");
     pasteImage(textarea, "note.png");
     await waitFor(() => {
       expect(getDraft(useComposerStore.getState(), session.id).attachments).toHaveLength(1);
@@ -744,12 +745,12 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     });
     expect(sendMessage).toHaveBeenCalledWith(
       session.id,
-      expect.objectContaining({ text: "이 자료 기준으로 정리해 주세요" }),
+      expect.objectContaining({ text: "이 자료 기준으로 정리해 주세요[Image #1]" }),
       "send",
       { materialRef, clientMessageId: expect.any(String) },
     );
     expect(getDraft(useComposerStore.getState(), session.id).text).toBe(
-      "이 자료 기준으로 정리해 주세요",
+      "이 자료 기준으로 정리해 주세요[Image #1]",
     );
     expect(getDraft(useComposerStore.getState(), session.id).attachments).toHaveLength(1);
     expect(screen.getByTestId("linked-state").textContent).toBe("mat-event-plan");
@@ -803,7 +804,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       client,
     );
     const botInput = await screen.findByTestId("bot-run-prompt-input");
-    fireEvent.change(botInput, { target: { value: "행사 안내문 초안 써 주세요" } });
+    setComposerText(botInput, "행사 안내문 초안 써 주세요");
     fireEvent.submit(screen.getByTestId("bot-run-form"));
 
     const blockedBot = await screen.findByTestId("bot-material-send-blocked");
@@ -814,7 +815,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       sha256: SHA_V1,
       kind: "document",
     });
-    expect((botInput as HTMLTextAreaElement).value).toBe("행사 안내문 초안 써 주세요");
+    expect(readComposerText(botInput)).toBe("행사 안내문 초안 써 주세요");
     expect(screen.getByTestId("bot-mat-state").textContent).toBe("mat-event-plan");
 
     fireEvent.submit(screen.getByTestId("bot-run-form"));
@@ -824,7 +825,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
 
     fireEvent.click(screen.getByTestId("switch-to-room"));
     const roomInput = await screen.findByTestId("room-composer-input");
-    fireEvent.change(roomInput, { target: { value: "모두 같이 일정 검토해 주세요" } });
+    setComposerText(roomInput, "모두 같이 일정 검토해 주세요");
     fireEvent.submit(roomInput.closest("form") as HTMLFormElement);
 
     const blockedRoom = await screen.findByTestId("room-material-send-blocked");
@@ -841,7 +842,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
         },
       }),
     );
-    expect((roomInput as HTMLTextAreaElement).value).toBe("모두 같이 일정 검토해 주세요");
+    expect(readComposerText(roomInput)).toBe("모두 같이 일정 검토해 주세요");
     expect(screen.getByTestId("room-mat-state").textContent).toBe("mat-event-plan");
 
     fireEvent.submit(roomInput.closest("form") as HTMLFormElement);
@@ -908,11 +909,11 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     await screen.findByTestId("starter-writing");
     expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
 
-    const box = screen.getByLabelText("메시지") as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "/pm" } });
+    const box = screen.getByLabelText("메시지");
+    setComposerText(box, "/pm");
     const targetSelect = await screen.findByTestId("home-project-target-select");
     fireEvent.change(targetSelect, { target: { value: "p-notes" } });
-    expect(box.value).toBe("");
+    expect(readComposerText(box)).toBe("");
     await screen.findByTestId("home-materials-select-mat-event-plan");
     fireEvent.click(screen.getByTestId("home-materials-select-mat-event-plan"));
 
@@ -1023,11 +1024,11 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     await screen.findByTestId("starter-writing");
     expect(screen.queryByTestId("home-project-target-picker")).toBeNull();
 
-    const box = screen.getByLabelText("메시지") as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "/pm" } });
+    const box = screen.getByLabelText("메시지");
+    setComposerText(box, "/pm");
     const targetSelect = await screen.findByTestId("home-project-target-select");
     fireEvent.change(targetSelect, { target: { value: projectA.id } });
-    expect(box.value).toBe("");
+    expect(readComposerText(box)).toBe("");
     await screen.findByTestId("home-materials-select-mat-event-plan");
     fireEvent.click(screen.getByTestId("home-materials-select-mat-event-plan"));
 
@@ -1041,7 +1042,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
     expect(sendRole).not.toHaveBeenCalled();
 
     fireEvent.change(targetSelect, { target: { value: projectA.id } });
-    expect(box.value).toContain("가을 행사 기획안");
+    expect(readComposerText(box)).toContain("가을 행사 기획안");
     fireEvent.click(screen.getByRole("button", { name: "전송" }));
     const confirmBtn = await screen.findByTestId(`home-project-candidate-${projectA.id}`);
     fireEvent.click(confirmBtn);
@@ -1097,7 +1098,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
 
     fireEvent.click(screen.getByTestId("switch-to-room"));
     const roomInput = await screen.findByTestId("room-composer-input");
-    fireEvent.change(roomInput, { target: { value: "룸 자료 재시도 검증" } });
+    setComposerText(roomInput, "룸 자료 재시도 검증");
     fireEvent.submit(roomInput.closest("form") as HTMLFormElement);
 
     await waitFor(() => {
@@ -1178,13 +1179,13 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       );
 
       const botInput = await screen.findByTestId("bot-run-prompt-input");
-      fireEvent.change(botInput, { target: { value: "자료 포함 봇 요청" } });
+      setComposerText(botInput, "자료 포함 봇 요청");
       fireEvent.submit(screen.getByTestId("bot-run-form"));
 
       const blocked = await screen.findByTestId("bot-material-send-blocked");
       expect(blocked.getAttribute("data-error-code")).toBe("route_unsupported");
       expect(fetchCalls.filter((c) => c.url.includes("/api/bots/bot-event/runs"))).toHaveLength(0);
-      expect((botInput as HTMLTextAreaElement).value).toBe("자료 포함 봇 요청");
+      expect(readComposerText(botInput)).toBe("자료 포함 봇 요청");
       expect(screen.getByTestId("bot-mat-state").textContent).toBe("mat-event-plan");
 
       const plainFallback = await dispatchBotMessageOrFallback("bot-event", "plain", {

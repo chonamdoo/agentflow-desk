@@ -11,6 +11,12 @@ import { BotsPage } from "@/routes/bots";
 import { useBotDraftStore } from "@/stores/bot-drafts";
 import { purgePersistedComposerDrafts, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
+import {
+  isComposerDisabled,
+  readComposerText,
+  setComposerText,
+  writeComposerDomText,
+} from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -98,28 +104,26 @@ describe("Bug #14: Web BotsPage per-bot runBusy, prompt clear race, and ghost st
     const bots = [makeBot("bot-a", "봇 A"), makeBot("bot-b", "봇 B")];
     renderWithClient(<WorkspaceSwitchHarness bots={bots} onRunBot={onRunBot} />);
 
-    const input = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
-    fireEvent.change(input, { target: { value: "봇 A 프롬프트" } });
+    const input = screen.getByTestId("bot-run-prompt-input");
+    setComposerText(input, "봇 A 프롬프트");
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(input.value).toBe("");
+    expect(readComposerText(input)).toBe("");
 
     fireEvent.click(screen.getByTestId("select-b"));
-    fireEvent.change(screen.getByTestId("bot-run-prompt-input"), {
-      target: { value: "봇 B 작성 중" },
-    });
+    setComposerText(screen.getByTestId("bot-run-prompt-input"), "봇 B 작성 중");
 
     await act(async () => {
       submitADeferred.resolve(false);
       await submitADeferred.promise;
     });
 
-    expect((screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement).value).toBe(
+    expect(readComposerText(screen.getByTestId("bot-run-prompt-input"))).toBe(
       "봇 B 작성 중",
     );
 
     fireEvent.click(screen.getByTestId("select-a"));
     await waitFor(() => {
-      expect((screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement).value).toBe(
+      expect(readComposerText(screen.getByTestId("bot-run-prompt-input"))).toBe(
         "봇 A 프롬프트",
       );
     });
@@ -227,7 +231,7 @@ describe("Direct bot prompt boundaries", () => {
   };
 
   function botPrompt() {
-    return screen.getByTestId<HTMLTextAreaElement>("bot-run-prompt-input");
+    return screen.getByTestId("bot-run-prompt-input");
   }
 
   function renderBotPrompt() {
@@ -262,7 +266,7 @@ describe("Direct bot prompt boundaries", () => {
   ])("blocks $prompt during $lock without consuming the prompt", ({ prompt, lock }) => {
     const { input, submit, form, onRunBot, onToggleBotState } = renderBotPrompt();
     const connected = useConnectionStore.getState();
-    fireEvent.change(input, { target: { value: prompt } });
+    setComposerText(input, prompt);
     act(() => useConnectionStore.setState(lock));
     expect(submit.disabled).toBe(true);
     fireEvent.submit(form);
@@ -271,74 +275,76 @@ describe("Direct bot prompt boundaries", () => {
     expect(screen.queryByTestId("bot-status-summary-panel")).toBeNull();
     expect(screen.queryByTestId("bot-skills-panel")).toBeNull();
     act(() => useConnectionStore.setState(connected));
-    expect(input.value).toBe(prompt);
+    expect(readComposerText(input)).toBe(prompt);
     expect(submit.disabled).toBe(false);
   });
 
   it("checks browser connectivity at submit even before the offline event arrives", () => {
     const { input, form, onToggleBotState } = renderBotPrompt();
-    fireEvent.change(input, { target: { value: "/pause" } });
+    setComposerText(input, "/pause");
     vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
     fireEvent.submit(form);
     expect(onToggleBotState).not.toHaveBeenCalled();
-    expect(input.value).toBe("/pause");
+    expect(readComposerText(input)).toBe("/pause");
   });
 
   it("hides the prompt and overwrite preview while verifying, then resumes only same-owner work", () => {
     renderBotPrompt();
-    fireEvent.change(botPrompt(), { target: { value: "private prompt" } });
+    setComposerText(botPrompt(), "private prompt");
     fireEvent.click(screen.getByTestId("bot-starter-chip-0"));
     expect(screen.getByTestId("starter-overwrite-preview").textContent).toBe("private prompt");
     act(() => useConnectionStore.setState({ checkingDrafts: true, draftScope: null }));
-    expect(botPrompt().disabled).toBe(true);
-    expect(botPrompt().value).toBe("");
+    expect(isComposerDisabled(botPrompt())).toBe(true);
+    expect(readComposerText(botPrompt())).toBe("");
     expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
-    fireEvent.change(botPrompt(), { target: { value: "blocked edit" } });
-    expect(botPrompt().value).toBe("");
+    setComposerText(botPrompt(), "blocked edit");
+    expect(readComposerText(botPrompt())).toBe("");
     fireEvent.compositionStart(botPrompt());
     fireEvent.compositionUpdate(botPrompt(), { data: "가" });
     fireEvent.compositionEnd(botPrompt(), { data: "가" });
     expect(useBotDraftStore.getState().hasPendingComposition()).toBe(false);
-    expect(botPrompt().value).toBe("");
+    expect(readComposerText(botPrompt())).toBe("");
     act(() => useConnectionStore.setState({ checkingDrafts: false, draftScope: { ...scope } }));
-    expect(botPrompt().value).toBe("private prompt");
+    expect(readComposerText(botPrompt())).toBe("private prompt");
     expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
   });
 
   it("commits Korean input to its original bot only after composition ends", () => {
     const { onRunBot } = renderBotPrompt();
     fireEvent.compositionStart(botPrompt());
-    fireEvent.compositionUpdate(botPrompt(), { data: "가", target: { value: "가" } });
+    writeComposerDomText(botPrompt(), "가");
+    fireEvent.compositionUpdate(botPrompt(), { data: "가" });
     expect(useBotDraftStore.getState().hasPendingComposition()).toBe(true);
     fireEvent.keyDown(botPrompt(), { key: "Enter" });
     expect(onRunBot).not.toHaveBeenCalled();
-    fireEvent.compositionEnd(botPrompt(), { data: "가", target: { value: "가" } });
+    fireEvent.compositionEnd(botPrompt(), { data: "가" });
     expect(useBotDraftStore.getState().hasPendingComposition()).toBe(false);
-    expect(botPrompt().value).toBe("가");
+    expect(readComposerText(botPrompt())).toBe("가");
     fireEvent.keyDown(botPrompt(), { key: "Enter" });
     expect(onRunBot).toHaveBeenCalledExactlyOnceWith("bot-a", "가");
   });
 
   it("ends in-progress Korean input during account checks and resumes Enter for its owner", () => {
     const { onRunBot } = renderBotPrompt();
-    fireEvent.change(botPrompt(), { target: { value: "초안" } });
+    setComposerText(botPrompt(), "초안");
     fireEvent.compositionStart(botPrompt());
     fireEvent.keyDown(botPrompt(), { key: "Enter" });
     expect(onRunBot).not.toHaveBeenCalled();
     act(() => useConnectionStore.setState({ checkingDrafts: true, draftScope: null }));
     fireEvent.compositionEnd(botPrompt(), { data: "가" });
     expect(useBotDraftStore.getState().hasPendingComposition()).toBe(false);
-    expect(botPrompt().value).toBe("");
+    expect(readComposerText(botPrompt())).toBe("");
     act(() => useConnectionStore.setState({ checkingDrafts: false, draftScope: { ...scope } }));
-    expect(botPrompt().value).toBe("초안");
+    expect(readComposerText(botPrompt())).toBe("초안");
     fireEvent.keyDown(botPrompt(), { key: "Enter" });
     expect(onRunBot).toHaveBeenCalledExactlyOnceWith("bot-a", "초안");
   });
 
   it("discards a late composition end from a previous owner", () => {
     const { onRunBot } = renderBotPrompt();
-    fireEvent.change(botPrompt(), { target: { value: "owner A" } });
-    fireEvent.compositionStart(botPrompt());
+    setComposerText(botPrompt(), "owner A");
+    const staleOwnerAEditor = botPrompt();
+    fireEvent.compositionStart(staleOwnerAEditor);
     act(() => useConnectionStore.setState({ checkingDrafts: true, draftScope: null }));
     act(() =>
       useConnectionStore.setState({
@@ -346,12 +352,13 @@ describe("Direct bot prompt boundaries", () => {
         draftScope: { ...scope, accountScope: "owner-b" },
       }),
     );
-    expect(botPrompt().value).toBe("");
-    fireEvent.change(botPrompt(), { target: { value: "owner B" } });
-    fireEvent.compositionUpdate(botPrompt(), { data: "가", target: { value: "owner A가" } });
-    fireEvent.compositionEnd(botPrompt(), { data: "가", target: { value: "owner A가" } });
+    expect(readComposerText(botPrompt())).toBe("");
+    setComposerText(botPrompt(), "owner B");
+    writeComposerDomText(staleOwnerAEditor, "owner A가");
+    fireEvent.compositionUpdate(staleOwnerAEditor, { data: "가" });
+    fireEvent.compositionEnd(staleOwnerAEditor, { data: "가" });
     expect(useBotDraftStore.getState().hasPendingComposition()).toBe(false);
-    expect(botPrompt().value).toBe("owner B");
+    expect(readComposerText(botPrompt())).toBe("owner B");
     fireEvent.keyDown(botPrompt(), { key: "Enter" });
     expect(onRunBot).toHaveBeenCalledExactlyOnceWith("bot-a", "owner B");
   });
@@ -381,10 +388,10 @@ describe("Direct bot prompt boundaries", () => {
         initialBots={[makeBot("bot-a", "봇 A")]}
       />,
     );
-    const input = () => screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    const input = () => screen.getByTestId("room-composer-input");
     const reply = () => screen.getByTestId("room-reply-target-pill");
-    await waitFor(() => expect(input().disabled).toBe(false));
-    fireEvent.change(input(), { target: { value: "owner A only" } });
+    await waitFor(() => expect(isComposerDisabled(input())).toBe(false));
+    setComposerText(input(), "owner A only");
     fireEvent.change(screen.getByTestId("room-file-input"), {
       target: { files: [new File(["private"], "owner-a.txt", { type: "text/plain" })] },
     });
@@ -394,20 +401,20 @@ describe("Direct bot prompt boundaries", () => {
     fireEvent.click(reply());
     expect(screen.getByTestId("room-reply-target-menu")).toBeTruthy();
     act(() => useConnectionStore.setState({ checkingDrafts: true, draftScope: null }));
-    expect(input().disabled).toBe(true);
-    expect(input().value).toBe("");
+    expect(isComposerDisabled(input())).toBe(true);
+    expect(readComposerText(input())).toBe("");
     expect(screen.queryByText("owner-a.txt")).toBeNull();
     expect(screen.queryByTestId("room-reply-target-menu")).toBeNull();
     expect(reply().textContent).toBe("답장: 자동");
-    fireEvent.change(input(), { target: { value: "blocked edit" } });
+    setComposerText(input(), "blocked edit");
     fireEvent.submit(screen.getByTestId("room-composer-form"));
     act(() => useConnectionStore.setState({ checkingDrafts: false, draftScope: { ...scope } }));
-    expect(input().value).toBe("owner A only");
+    expect(readComposerText(input())).toBe("owner A only");
     expect(screen.getByText("owner-a.txt")).toBeTruthy();
     expect(reply().textContent).toContain("모든 봇");
     act(() => useConnectionStore.setState({ draftScope: { ...scope, accountScope: "owner-b" } }));
-    await waitFor(() => expect(input().disabled).toBe(false));
-    expect(input().value).toBe("");
+    await waitFor(() => expect(isComposerDisabled(input())).toBe(false));
+    expect(readComposerText(input())).toBe("");
     expect(screen.queryByText("owner-a.txt")).toBeNull();
     expect(reply().textContent).toBe("답장: 자동");
     expect(writes).toEqual([]);
@@ -417,44 +424,44 @@ describe("Direct bot prompt boundaries", () => {
     const { onRunBot } = renderBotPrompt();
     const pending = Promise.withResolvers<boolean>();
     onRunBot.mockReturnValueOnce(pending.promise);
-    fireEvent.change(botPrompt(), { target: { value: "sent by owner A" } });
+    setComposerText(botPrompt(), "sent by owner A");
     fireEvent.keyDown(botPrompt(), { key: "Enter" });
     expect(onRunBot).toHaveBeenCalledWith("bot-a", "sent by owner A");
     fireEvent.click(screen.getByTestId("select-b"));
-    fireEvent.change(botPrompt(), { target: { value: "unsent by owner A" } });
-    expect(botPrompt().value).toBe("unsent by owner A");
+    setComposerText(botPrompt(), "unsent by owner A");
+    expect(readComposerText(botPrompt())).toBe("unsent by owner A");
     act(() => useConnectionStore.setState({ draftScope: { ...scope, accountScope: "owner-b" } }));
-    expect(botPrompt().value).toBe("");
+    expect(readComposerText(botPrompt())).toBe("");
     await act(async () => {
       pending.resolve(false);
       await pending.promise;
     });
-    expect(botPrompt().value).toBe("");
+    expect(readComposerText(botPrompt())).toBe("");
     fireEvent.click(screen.getByTestId("select-a"));
-    expect(botPrompt().value).toBe("");
+    expect(readComposerText(botPrompt())).toBe("");
   });
 
   it("recovers a failure held during identity checks and keeps offline edits for manual retry", async () => {
     const { input, onRunBot } = renderBotPrompt();
     const pending = Promise.withResolvers<boolean>();
     onRunBot.mockReturnValueOnce(pending.promise);
-    fireEvent.change(input, { target: { value: "  retry me  " } });
+    setComposerText(input, "  retry me  ");
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(input.value).toBe("");
+    expect(readComposerText(input)).toBe("");
     act(() => {
       useConnectionStore.setState({ checkingDrafts: true, draftScope: null, disconnected: true });
     });
     await act(async () => {
       pending.reject(new Error("connection lost"));
     });
-    expect(input.value).toBe("");
+    expect(readComposerText(input)).toBe("");
     act(() => useConnectionStore.setState({ checkingDrafts: false, draftScope: { ...scope } }));
-    expect(input.value).toBe("  retry me  ");
-    fireEvent.change(input, { target: { value: "offline edit" } });
+    expect(readComposerText(input)).toBe("  retry me  ");
+    setComposerText(input, "offline edit");
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onRunBot).toHaveBeenCalledTimes(1);
     act(() => useConnectionStore.setState({ disconnected: false }));
-    expect(input.value).toBe("offline edit");
+    expect(readComposerText(input)).toBe("offline edit");
     expect(onRunBot).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
     expect(onRunBot).toHaveBeenLastCalledWith("bot-a", "offline edit");
@@ -501,8 +508,8 @@ describe("Bug #15: Korean IME keyCode 229 and Enter double-submit guards", () =>
 
     renderWithClient(<StartComposer kind="orchestrator" projectId={null} />, client);
 
-    const textarea = screen.getByLabelText("Message") as HTMLTextAreaElement;
-    fireEvent.change(textarea, { target: { value: "안녕하세요" } });
+    const textarea = screen.getByLabelText("Message");
+    setComposerText(textarea, "안녕하세요");
     fireEvent.keyDown(textarea, { key: "Enter", keyCode: 229 });
     expect(sendSpy).not.toHaveBeenCalled();
 
@@ -535,7 +542,7 @@ describe("Bug #15: Korean IME keyCode 229 and Enter double-submit guards", () =>
       />,
     );
 
-    const textarea = screen.getByLabelText("Message") as HTMLTextAreaElement;
+    const textarea = screen.getByLabelText("Message");
     fireEvent.keyDown(textarea, { key: "Enter", keyCode: 13 });
     expect(onSend).not.toHaveBeenCalled();
   });

@@ -3,6 +3,7 @@ import { supportsReadOnly } from "@/components/thread/autonomy";
 import { useI18n } from "@/lib/i18n";
 import { type DraftChoice, pickModel, type ResolvedDraft } from "@/lib/new-session";
 import { ChecksToggle } from "./checks-toggle";
+import { getEffortShortcutLabel } from "./effort-shortcut";
 import { ModelPicker } from "./model-picker/model-picker";
 import { PlanToggle } from "./pickers";
 import { WorkspacePicker } from "./workspace-picker";
@@ -14,6 +15,7 @@ export function DraftOptions({
   resolved,
   checks,
   projectPath,
+  sending = false,
   onChange,
 }: {
   providers: ProviderInfo[];
@@ -24,6 +26,7 @@ export function DraftOptions({
   resolved: ResolvedDraft;
   /** The project folder, named where the session runs in it. */
   projectPath: string;
+  sending?: boolean;
   onChange: (next: DraftChoice) => void;
 }) {
   const { t } = useI18n();
@@ -57,6 +60,7 @@ export function DraftOptions({
           onChange: (autonomy) => onChange({ ...choice, autonomy }),
         }}
         shortcut
+        effortShortcutLabel={sending ? null : getEffortShortcutLabel()}
         showServiceTier
         onChange={(next) => onChange(pickModel(choice, next))}
       />

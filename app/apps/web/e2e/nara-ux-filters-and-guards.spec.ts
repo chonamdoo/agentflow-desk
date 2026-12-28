@@ -2,6 +2,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { startE2eServer } from "./support/server";
 
@@ -265,7 +266,7 @@ test("Nara UX filters, queued 3-buttons & clamp, turn summary/file bundle guard,
     });
 
     await page.getByTestId("queued-cancel-btn").click();
-    await expect(composer).toHaveValue("둘째 대기 말 NUX-SECOND");
+    await expectComposerValue(composer, "둘째 대기 말 NUX-SECOND");
     await expect(page.getByTestId("queued-waiting-toggle")).toHaveCount(0);
     await expect(page.getByTestId("queued-message")).toHaveCount(1);
 

@@ -6,6 +6,7 @@ import { normalizeServerGenUiBlock } from "@/components/ui/genui";
 import { dispatchBotEvent } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
 import { useLocaleStore } from "@/stores/locale";
+import { isComposerDisabled, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const FORBIDDEN_PRIMARY_COPY_RE =
@@ -152,9 +153,9 @@ describe("ADR-0005 Unified 4-Noun IA, Conversational Bot Chat & GenUI Alignment"
       />,
     );
 
-    const promptInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    const promptInput = screen.getByTestId("bot-run-prompt-input");
     expect(document.activeElement).toBe(promptInput);
-    expect(promptInput.disabled).toBe(false);
+    expect(isComposerDisabled(promptInput)).toBe(false);
     expect(screen.queryByTestId("bot-run-project-select")).toBeNull();
     expect(screen.queryByTestId("bot-inspector")).toBeNull();
     expect(screen.getByTestId("bot-inline-approvals")).toBeTruthy();
@@ -163,7 +164,7 @@ describe("ADR-0005 Unified 4-Noun IA, Conversational Bot Chat & GenUI Alignment"
     const activityStrip = screen.getByTestId("bot-run-activity-run-md-1") as HTMLDetailsElement;
     expect(activityStrip.open).toBe(false);
 
-    fireEvent.change(promptInput, { target: { value: "줄바꿈 테스트" } });
+    setComposerText(promptInput, "줄바꿈 테스트");
     fireEvent.keyDown(promptInput, { key: "Enter", shiftKey: true });
     expect(onRunBot).not.toHaveBeenCalled();
 
@@ -379,8 +380,8 @@ describe("ADR-0005 Unified 4-Noun IA, Conversational Bot Chat & GenUI Alignment"
       );
     });
 
-    const promptInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
-    fireEvent.change(promptInput, { target: { value: "두 번째 질문입니다" } });
+    const promptInput = screen.getByTestId("bot-run-prompt-input");
+    setComposerText(promptInput, "두 번째 질문입니다");
     fireEvent.keyDown(promptInput, { key: "Enter" });
 
     await waitFor(() => {

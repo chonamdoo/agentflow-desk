@@ -5,6 +5,7 @@ import {
   type BotResultChecklistResponse,
   isBotEnvelope,
   type MaterialRef,
+  MAX_ATTACHMENTS_PER_MESSAGE,
   type PatchBotResultChecklistItemRequest,
   type RoomReplyProgress,
   type StopReason,
@@ -35,9 +36,28 @@ import {
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import { ComposerBox, ComposerVoiceButton } from "@/components/composer/composer-box";
+import {
+  applyDictationToDoc,
+  type ComposerDocHistory,
+  type ComposerDocument,
+  type ComposerSegment,
+  createDocHistory,
+  insertFilesAtBoundary,
+  isNumberableImage,
+  pushDocHistory,
+  rebuildSegmentsWithChips,
+  redoDocHistory,
+  removeAttachmentAtomic,
+  replaceRangeAtomic,
+  resolveDocument,
+  serializeSegments,
+  triggerSliceAtCaret,
+  undoDocHistory,
+} from "@/components/composer/composer-document";
 import { ComposerSubmitButton, ComposerToolsMenu } from "@/components/composer/composer-frame";
 import { ComposerContextToolsButton } from "@/components/composer/context-window";
 import { DictationToolbar } from "@/components/composer/dictation-strip";
+import { ComposerInlineEditor, setDomSelection } from "@/components/composer/inline-chip-editor";
 import { ComposerOfflineNotice } from "@/components/composer/offline-notice";
 import { useDictation } from "@/components/composer/use-dictation";
 import { MaterialDraftBanner } from "@/components/project-materials-panel";
@@ -126,7 +146,12 @@ import { type BotPinnedSkillsState, fetchBotPinnedSkills } from "../agents/skill
 import { BotConnectorBindings } from "../channels/bot-connector-bindings";
 import { fetchBotChannelBindings } from "../channels/channels-api";
 import { unifiedConnectorsQuery } from "../channels/unified-connectors";
-import { filesToAttachments, MAX_ATTACHMENT_MB, toInputAttachments } from "../composer/attachments";
+import {
+  filesToAttachments,
+  MAX_ATTACHMENT_MB,
+  MAX_TOTAL_ATTACHMENT_MB,
+  toInputAttachments,
+} from "../composer/attachments";
 import {
   orderSuggestions,
   type Suggestion,
@@ -1448,8 +1473,13 @@ export function BotWorkspace({
   const router = useRouter({ warn: false });
   const slashListId = useId();
   const mentionListId = useId();
-  const runPromptRef = useRef<HTMLTextAreaElement>(null);
-  const roomPromptRef = useRef<HTMLTextAreaElement>(null);
+  const runPromptRef = useRef<HTMLTextAreaElement | HTMLElement | null>(null);
+  const roomPromptRef = useRef<HTMLTextAreaElement | HTMLElement | null>(null);
+  const botHistoryByKeyRef = useRef<Record<string, ComposerDocHistory>>({});
+  const botSelectionRef = useRef({ anchor: 0, focus: 0 });
+  const roomHistoryByKeyRef = useRef<Record<string, ComposerDocHistory>>({});
+  const roomSelectionRef = useRef({ anchor: 0, focus: 0 });
+  const roomDraftGenRef = useRef<Record<string, number>>({});
   const roomPromptRevision = useRef(0);
   const botFileInputRef = useRef<HTMLInputElement>(null);
   const readingBotFiles = useRef(false);
@@ -1484,6 +1514,11 @@ export function BotWorkspace({
   } | null>(null);
   const openPalette = useUiStore((s) => s.setPaletteOpen);
   const selectionRafRef = useRef<number | null>(null);
+  const [roomSegmentsByRoomId, setRoomSegmentsByRoomId] = useState<
+    Record<string, ComposerSegment[] | undefined>
+  >({});
+  const roomSegmentsRef = useRef(roomSegmentsByRoomId);
+  roomSegmentsRef.current = roomSegmentsByRoomId;
   const [roomPromptByRoomId, setRoomPromptByRoomId] = useState<Record<string, string>>({});
   const roomPromptRefMap = useRef(roomPromptByRoomId);
   roomPromptRefMap.current = roomPromptByRoomId;
@@ -1789,6 +1824,17 @@ export function BotWorkspace({
     }
   }, [sendBusy, activeBotId]);
   const authEpoch = useBotDraftStore((state) => state.authEpoch);
+  const accountScopeKey = useConnectionStore(
+    (state) => `${state.hostInstanceId ?? ""}\0${state.accountScope ?? ""}`,
+  );
+  useLayoutEffect(() => {
+    void authEpoch;
+    void draftEpoch;
+    void accountScopeKey;
+    botHistoryByKeyRef.current = {};
+    roomHistoryByKeyRef.current = {};
+    roomDraftGenRef.current = {};
+  }, [authEpoch, draftEpoch, accountScopeKey]);
   const [claimedHandle, setClaimedHandle] = useState<BotDraftHandle | null>(null);
   useLayoutEffect(() => {
     void authEpoch;
@@ -1809,6 +1855,7 @@ export function BotWorkspace({
     return key ? state.entries[key] : undefined;
   });
   const runPrompt = !promptLocked ? (activeBotDraftEntry?.text ?? "") : "";
+  const runPromptSegments = !promptLocked ? activeBotDraftEntry?.segments : undefined;
   const botFiles = promptLocked ? undefined : activeBotDraftEntry?.attachments;
   const hasBotFiles = Boolean(botFiles?.length);
   const runPromptCaret = activeBotDraftEntry?.caret ?? runPrompt.length;
@@ -1831,7 +1878,25 @@ export function BotWorkspace({
     hasCustomSend: Boolean(onSendRoomMessage),
     hasRefreshRoom: Boolean(onRefreshRoom),
     onRestored: (restoredScope, pending, attachments) => {
-      setRoomPromptByRoomId((prev) => ({ ...prev, [restoredScope]: pending.content }));
+      roomDraftGenRef.current[restoredScope] = (roomDraftGenRef.current[restoredScope] ?? 0) + 1;
+      delete roomHistoryByKeyRef.current[restoredScope];
+      const restoredSegments = rebuildSegmentsWithChips(pending.content, attachments);
+      const restoredText = restoredSegments
+        ? serializeSegments(restoredSegments, attachments)
+        : pending.content;
+      roomSegmentsRef.current = { ...roomSegmentsRef.current, [restoredScope]: restoredSegments };
+      roomPromptRefMap.current = { ...roomPromptRefMap.current, [restoredScope]: restoredText };
+      roomAttachmentsRef.current = { ...roomAttachmentsRef.current, [restoredScope]: attachments };
+      setRoomSegmentsByRoomId((prev) => {
+        const next = { ...prev, [restoredScope]: restoredSegments };
+        roomSegmentsRef.current = next;
+        return next;
+      });
+      setRoomPromptByRoomId((prev) => {
+        const nextMap = { ...prev, [restoredScope]: restoredText };
+        roomPromptRefMap.current = nextMap;
+        return nextMap;
+      });
       setRoomAttachmentsByRoomId((prev) => {
         const nextMap = { ...prev, [restoredScope]: attachments };
         roomAttachmentsRef.current = nextMap;
@@ -1876,6 +1941,10 @@ export function BotWorkspace({
     composingPrompt.current = null;
     setRoomReplyMenuOpen(false);
     setRoomDragging(false);
+    if (promptLocked) {
+      botHistoryByKeyRef.current = {};
+      roomHistoryByKeyRef.current = {};
+    }
   }, [activeBotId, effectiveRoomId, selectedView, promptLocked]);
 
   const activeBotPackCopy = useMemo(
@@ -2005,8 +2074,12 @@ export function BotWorkspace({
       el.focus({ preventScroll: true });
       useBotDraftStore.getState().writeFocus(activeHandle, true);
       if (saved) {
-        const pos = Math.min(Math.max(0, saved.caret), el.value.length);
-        el.setSelectionRange(pos, pos);
+        const pos = Math.min(Math.max(0, saved.caret), saved.text.length);
+        if (el instanceof HTMLTextAreaElement) {
+          el.setSelectionRange(pos, pos);
+        } else {
+          setDomSelection(el, { anchor: pos, focus: pos });
+        }
       }
     }
   }, [selectedView, activeHandle, focusBotTrigger, runPromptInputDisabled, estopActive]);
@@ -2824,7 +2897,55 @@ export function BotWorkspace({
     setRoomReplyMenuOpen(false);
   };
 
-  const handleAttachBotFiles = async (files: File[]) => {
+  const commitRoomDoc = (roomId: string, nextDoc: ComposerDocument) => {
+    const hasChip = nextDoc.segments.some((seg) => seg.kind === "chip");
+    const nextSegments = hasChip ? [...nextDoc.segments] : undefined;
+    const nextSerialized = serializeSegments(nextDoc.segments, nextDoc.attachments);
+    roomSelectionRef.current = nextDoc.selection;
+    roomSegmentsRef.current = { ...roomSegmentsRef.current, [roomId]: nextSegments };
+    roomPromptRefMap.current = { ...roomPromptRefMap.current, [roomId]: nextSerialized };
+    roomAttachmentsRef.current = {
+      ...roomAttachmentsRef.current,
+      [roomId]: [...nextDoc.attachments],
+    };
+    setRoomSegmentsByRoomId((prev) => {
+      const next = { ...prev, [roomId]: nextSegments };
+      roomSegmentsRef.current = next;
+      return next;
+    });
+    setRoomPromptByRoomId((prev) => {
+      const nextMap = { ...prev, [roomId]: nextSerialized };
+      roomPromptRefMap.current = nextMap;
+      return nextMap;
+    });
+    setRoomAttachmentsByRoomId((prev) => {
+      const nextList = [...nextDoc.attachments];
+      const nextMap = { ...prev, [roomId]: nextList };
+      roomAttachmentsRef.current = nextMap;
+      return nextMap;
+    });
+  };
+
+  const clearRoomDraftState = (roomId: string) => {
+    roomDraftGenRef.current[roomId] = (roomDraftGenRef.current[roomId] ?? 0) + 1;
+    delete roomHistoryByKeyRef.current[roomId];
+    roomSegmentsRef.current = { ...roomSegmentsRef.current, [roomId]: undefined };
+    roomPromptRefMap.current = { ...roomPromptRefMap.current, [roomId]: "" };
+    roomAttachmentsRef.current = { ...roomAttachmentsRef.current, [roomId]: [] };
+    setRoomSegmentsByRoomId((prev) => {
+      const next = { ...prev, [roomId]: undefined };
+      roomSegmentsRef.current = next;
+      return next;
+    });
+    setRoomPromptByRoomId((prev) => ({ ...prev, [roomId]: "" }));
+    setRoomAttachmentsByRoomId((prev) => {
+      const nextMap = { ...prev, [roomId]: [] };
+      roomAttachmentsRef.current = nextMap;
+      return nextMap;
+    });
+  };
+
+  const handleAttachBotFiles = async (files: File[], boundary?: number) => {
     if (!files.length || !activeHandle || readingBotFiles.current || !canEditRunPrompt()) return;
     const store = useBotDraftStore.getState();
     const existing = store.readDraft(activeHandle)?.attachments;
@@ -2842,63 +2963,120 @@ export function BotWorkspace({
         return;
       for (const issue of issues) toast.error(issue.message);
       if (!attachments.length) return;
-      const live = current.readDraft(activeHandle)?.attachments;
+      const liveEntry = current.readDraft(activeHandle);
+      const live = liveEntry?.attachments;
       if (live !== existing && (live?.length || existing?.length)) return;
-      current.writeAttachments(activeHandle, [...(live ?? []), ...attachments]);
+      const botKey = activeHandle.scopeKey;
+      const curDoc = resolveDocument(
+        liveEntry?.text ?? "",
+        live ?? [],
+        liveEntry?.segments,
+        botSelectionRef.current,
+      );
+      const at = boundary ?? curDoc.selection.focus;
+      const prevHist = botHistoryByKeyRef.current[botKey] ?? createDocHistory();
+      botHistoryByKeyRef.current[botKey] = pushDocHistory(prevHist, curDoc);
+      const { doc: nextDoc } = insertFilesAtBoundary(curDoc, attachments, at);
+      botSelectionRef.current = nextDoc.selection;
+      current.writeDraft(
+        activeHandle,
+        serializeSegments(nextDoc.segments, nextDoc.attachments),
+        nextDoc.selection.focus,
+        nextDoc.attachments,
+        nextDoc.segments,
+      );
     } finally {
       readingBotFiles.current = false;
       setBotFilesBusy(false);
     }
   };
 
-  const handleAttachRoomFiles = async (roomId: string, files: File[]) => {
+  const handleAttachRoomFiles = async (roomId: string, files: File[], boundary?: number) => {
     if (files.length === 0 || changesLocked || !canEditBotPrompt(draftEpoch)) return;
-    const existing = roomAttachmentsRef.current[roomId] ?? [];
-    const { attachments, tooLarge, issues } = await filesToAttachments(files, existing);
-    if (draftEpoch !== getComposerDraftAuthEpoch()) return;
+    const startGen = roomDraftGenRef.current[roomId] ?? 0;
+    const startEpoch = draftEpoch;
+    const existingSnapshot = roomAttachmentsRef.current[roomId] ?? [];
+    const { attachments, tooLarge, issues } = await filesToAttachments(files, existingSnapshot);
+    if (
+      startEpoch !== getComposerDraftAuthEpoch() ||
+      (roomDraftGenRef.current[roomId] ?? 0) !== startGen ||
+      !canEditBotPrompt(startEpoch)
+    )
+      return;
+    const mergedIssues = [...issues];
+    let acceptedCount = 0;
     if (attachments.length > 0) {
-      setRoomAttachmentsByRoomId((prev) => {
-        const nextList = [...(prev[roomId] ?? []), ...attachments];
-        const nextMap = { ...prev, [roomId]: nextList };
-        roomAttachmentsRef.current = nextMap;
-        return nextMap;
-      });
+      const latestAttachments = roomAttachmentsRef.current[roomId] ?? [];
+      const latestText = roomPromptRefMap.current[roomId] ?? "";
+      const latestSegments = roomSegmentsRef.current[roomId];
+      const curDoc = resolveDocument(
+        latestText,
+        latestAttachments,
+        latestSegments,
+        roomSelectionRef.current,
+      );
+      const at = boundary ?? curDoc.selection.focus;
+      const {
+        doc: nextDoc,
+        accepted,
+        rejectedCount,
+        rejectedSizeCount,
+      } = insertFilesAtBoundary(curDoc, attachments, at);
+      acceptedCount = accepted.length;
+      if (accepted.length > 0) {
+        const prevHist = roomHistoryByKeyRef.current[roomId] ?? createDocHistory();
+        roomHistoryByKeyRef.current[roomId] = pushDocHistory(prevHist, curDoc);
+        commitRoomDoc(roomId, nextDoc);
+      }
+      if (rejectedCount > 0 && !mergedIssues.some((issue) => issue.code === "max_count")) {
+        mergedIssues.push({
+          code: "max_count",
+          message: `파일은 ${MAX_ATTACHMENTS_PER_MESSAGE}개까지 붙일 수 있어요. ${rejectedCount}개는 붙이지 못했어요.`,
+        });
+      }
+      if (
+        rejectedSizeCount > 0 &&
+        !mergedIssues.some((issue) => issue.code === "total_too_large")
+      ) {
+        mergedIssues.push({
+          code: "total_too_large",
+          message: `전체 첨부 파일 크기는 ${MAX_TOTAL_ATTACHMENT_MB} MB를 넘을 수 없습니다.`,
+        });
+      }
     }
     if (tooLarge.length > 0) {
       toast.error(`파일당 최대 ${MAX_ATTACHMENT_MB} MB까지 첨부할 수 있습니다.`, {
         description: tooLarge.join(", "),
       });
     }
-    for (const issue of issues) {
+    for (const issue of mergedIssues) {
       if (issue.code !== "too_large") {
         toast.error(issue.message);
       }
     }
-    if (issues.length > 0) {
+    if (mergedIssues.length > 0) {
       setRoomSendErrorByRoomId((prev) => ({
         ...prev,
-        [roomId]: issues[0]?.message ?? null,
+        [roomId]: mergedIssues[0]?.message ?? null,
       }));
-    } else if (attachments.length > 0) {
+    } else if (acceptedCount > 0) {
       setRoomSendErrorByRoomId((prev) => ({ ...prev, [roomId]: null }));
     }
   };
 
   const handleRemoveRoomAttachment = (roomId: string, attachmentId: string) => {
-    setRoomAttachmentsByRoomId((prev) => {
-      const nextList = (prev[roomId] ?? []).filter((item) => item.id !== attachmentId);
-      const nextMap = { ...prev, [roomId]: nextList };
-      roomAttachmentsRef.current = nextMap;
-      return nextMap;
-    });
-  };
-
-  const handleRoomPaste = (roomId: string, event: ClipboardEvent<HTMLTextAreaElement>) => {
-    if (estopActive || roomOutbox.isSendingSync(roomId) || roomOutbox.hasPending(roomId)) return;
-    const files = Array.from(event.clipboardData.files);
-    if (files.length === 0) return;
-    event.preventDefault();
-    void handleAttachRoomFiles(roomId, files);
+    const existing = roomAttachmentsRef.current[roomId] ?? [];
+    const liveText = roomPromptRefMap.current[roomId] ?? "";
+    const curDoc = resolveDocument(
+      liveText,
+      existing,
+      roomSegmentsRef.current[roomId],
+      roomSelectionRef.current,
+    );
+    const prevHist = roomHistoryByKeyRef.current[roomId] ?? createDocHistory();
+    roomHistoryByKeyRef.current[roomId] = pushDocHistory(prevHist, curDoc);
+    const nextDoc = removeAttachmentAtomic(curDoc, attachmentId);
+    commitRoomDoc(roomId, nextDoc);
   };
 
   const handleRoomDrop = (roomId: string, event: DragEvent<HTMLFormElement>) => {
@@ -3070,17 +3248,7 @@ export function BotWorkspace({
       if (result.queued) toast.success("대기열에 추가했어요.");
       else if (payload.sendMode === "stop_and_send" && result.message)
         toast.success("이전 답변을 중단하고 새 요청을 보냈어요.");
-      setRoomPromptByRoomId((prev) => ({ ...prev, [draftKey]: "" }));
-      if (
-        currentAttachments.length > 0 ||
-        (payload.attachments && payload.attachments.length > 0)
-      ) {
-        setRoomAttachmentsByRoomId((prev) => {
-          const nextMap = { ...prev, [draftKey]: [] };
-          roomAttachmentsRef.current = nextMap;
-          return nextMap;
-        });
-      }
+      clearRoomDraftState(draftKey);
       if (result.message) {
         const sentMessage = result.message;
         setOptimisticMessagesByRoomId((prev) => {
@@ -3121,12 +3289,24 @@ export function BotWorkspace({
   const clearDeliveredDraft = (draftKey: string, payload: PostBotRoomMessagePayload) => {
     const prompt = roomPromptByRoomId[draftKey] ?? "";
     const attachments = roomAttachmentsByRoomId[draftKey];
+    const roomEl = roomPromptRef.current;
+    const roomElValue =
+      roomEl instanceof HTMLTextAreaElement
+        ? roomEl.value
+        : (roomEl?.getAttribute("data-serialized-value") ?? prompt);
     if (
-      roomPromptRef.current?.value === prompt &&
+      roomElValue === prompt &&
       prompt.trim() === payload.content &&
       roomAttachmentsRef.current[draftKey] === attachments &&
       matchesRoomAttachments(attachments ?? [], payload.attachments ?? [])
     ) {
+      roomDraftGenRef.current[draftKey] = (roomDraftGenRef.current[draftKey] ?? 0) + 1;
+      delete roomHistoryByKeyRef.current[draftKey];
+      setRoomSegmentsByRoomId((prev) => {
+        const next = { ...prev, [draftKey]: undefined };
+        roomSegmentsRef.current = next;
+        return next;
+      });
       setRoomPromptByRoomId((prev) =>
         prev[draftKey] === prompt ? { ...prev, [draftKey]: "" } : prev,
       );
@@ -3234,7 +3414,7 @@ export function BotWorkspace({
     void handleSendRoomMessage(activeRoom);
   };
 
-  const handleRoomPromptKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+  const handleRoomPromptKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
@@ -3576,10 +3756,17 @@ export function BotWorkspace({
     };
   }, [selectedView, activeBotId, refreshBotSkills]);
 
+  const botTriggerSlice = useMemo(() => {
+    if (runPromptSegments !== undefined) {
+      return triggerSliceAtCaret(runPromptSegments, runPromptCaret);
+    }
+    return { text: runPrompt, caret: runPromptCaret, segmentStart: 0 };
+  }, [runPromptSegments, runPrompt, runPromptCaret]);
+
   const slashTrigger = useMemo(() => {
-    const detected = detectTrigger(runPrompt, runPromptCaret);
-    return detected?.kind === "command" ? detected : null;
-  }, [runPrompt, runPromptCaret]);
+    const detected = detectTrigger(botTriggerSlice.text, botTriggerSlice.caret);
+    return detected?.kind === "command" && botTriggerSlice.segmentStart === 0 ? detected : null;
+  }, [botTriggerSlice]);
 
   const slashTriggerQuery = slashTrigger?.query ?? "";
   const slashResetKey = `${slashTriggerQuery}\0${activeBotId ?? ""}`;
@@ -3688,8 +3875,9 @@ export function BotWorkspace({
   );
   const mentionBotNames = useMemo(() => orderedBots.map((bot) => bot.name), [orderedBots]);
   const mentionTrigger = useMemo(
-    () => (slashMenuOpen ? null : extractAtMentionQuery(runPrompt, runPromptCaret)),
-    [slashMenuOpen, runPrompt, runPromptCaret],
+    () =>
+      slashMenuOpen ? null : extractAtMentionQuery(botTriggerSlice.text, botTriggerSlice.caret),
+    [slashMenuOpen, botTriggerSlice],
   );
   const mentionMatches = useMemo(
     () => (mentionTrigger ? filterMentionCandidates(mentionCandidates, mentionTrigger.query) : []),
@@ -3735,14 +3923,47 @@ export function BotWorkspace({
     selectionRafRef.current = requestAnimationFrame(() => {
       selectionRafRef.current = null;
       const el = runPromptRef.current;
-      if (!el || el.value !== expectedText) return;
-      el.focus();
-      el.setSelectionRange(caret, caret);
+      if (!el) return;
+      if (el instanceof HTMLTextAreaElement) {
+        if (el.value !== expectedText) return;
+        el.focus();
+        el.setSelectionRange(caret, caret);
+      } else {
+        if ((el.getAttribute("data-serialized-value") ?? el.textContent ?? "") !== expectedText)
+          return;
+        el.focus();
+        setDomSelection(el, { anchor: caret, focus: caret });
+      }
     });
   };
 
   const handlePickSlashSuggestion = (suggestion: Suggestion) => {
     if (!slashTrigger) return;
+    if (runPromptSegments !== undefined) {
+      const doc = resolveDocument(runPrompt, botFiles ?? [], runPromptSegments, botSelectionRef.current);
+      const suffix = botTriggerSlice.text.slice(botTriggerSlice.caret);
+      const separator = /^\s/.test(suffix) ? "" : " ";
+      const nextDoc = replaceRangeAtomic(
+        doc,
+        botTriggerSlice.segmentStart + slashTrigger.start,
+        botTriggerSlice.segmentStart + botTriggerSlice.caret,
+        `${suggestion.insert}${separator}`,
+      );
+      const nextSerialized = serializeSegments(nextDoc.segments, nextDoc.attachments);
+      botSelectionRef.current = nextDoc.selection;
+      useBotDraftStore
+        .getState()
+        .writeDraft(
+          activeHandle,
+          nextSerialized,
+          nextDoc.selection.focus,
+          nextDoc.attachments,
+          nextDoc.segments,
+        );
+      setSlashDismissedAt(null);
+      schedulePromptSelection(nextSerialized, nextDoc.selection.focus);
+      return;
+    }
     const next = applyTrigger(runPrompt, runPromptCaret, slashTrigger, suggestion.insert);
     setRunPrompt(next.text, next.caret);
     setSlashDismissedAt(null);
@@ -3751,6 +3972,31 @@ export function BotWorkspace({
 
   const handlePickMentionCandidate = (candidate: BotMentionCandidate) => {
     if (!mentionTrigger) return;
+    if (runPromptSegments !== undefined) {
+      const doc = resolveDocument(runPrompt, botFiles ?? [], runPromptSegments, botSelectionRef.current);
+      const replacement = `@${candidate.displayName} `;
+      const nextDoc = replaceRangeAtomic(
+        doc,
+        botTriggerSlice.segmentStart + mentionTrigger.start,
+        botTriggerSlice.segmentStart + mentionTrigger.end,
+        replacement,
+      );
+      const nextSerialized = serializeSegments(nextDoc.segments, nextDoc.attachments);
+      botSelectionRef.current = nextDoc.selection;
+      useBotDraftStore
+        .getState()
+        .writeDraft(
+          activeHandle,
+          nextSerialized,
+          nextDoc.selection.focus,
+          nextDoc.attachments,
+          nextDoc.segments,
+        );
+      setMentionDismissedAt(null);
+      setMentionActive(0);
+      schedulePromptSelection(nextSerialized, nextDoc.selection.focus);
+      return;
+    }
     const next = applyAtMention(runPrompt, mentionTrigger, candidate.displayName);
     setRunPrompt(next.text, next.caret);
     setMentionDismissedAt(null);
@@ -3759,9 +4005,26 @@ export function BotWorkspace({
   };
 
   const clearRunPromptInput = useCallback(() => {
-    useBotDraftStore.getState().writeDraft(activeHandle, "", 0);
+    if (activeHandle) {
+      delete botHistoryByKeyRef.current[activeHandle.scopeKey];
+    }
+    const store = useBotDraftStore.getState();
+    const live = store.readDraft(activeHandle);
+    const liveAttachments = live?.attachments ?? [];
+    const keptChips = liveAttachments
+      .filter(isNumberableImage)
+      .map((item) => ({ kind: "chip" as const, id: item.id }));
+    const nextText = keptChips.length > 0 ? serializeSegments(keptChips, liveAttachments) : "";
+    store.writeDraft(
+      activeHandle,
+      nextText,
+      keptChips.length,
+      liveAttachments,
+      keptChips.length > 0 ? keptChips : undefined,
+    );
     setSlashDismissedAt(null);
     setMentionDismissedAt(null);
+    return { text: nextText, caret: keptChips.length };
   }, [activeHandle]);
 
   const scrollBotChatToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
@@ -3980,6 +4243,7 @@ export function BotWorkspace({
       : undefined;
     const submitToken = useBotDraftStore.getState().beginSubmit(activeHandle);
     if (!submitToken) return;
+    delete botHistoryByKeyRef.current[activeHandle.scopeKey];
     const sendToken = useBotConversationSendStore
       .getState()
       .beginSend(submittedBotId, clientMessageId);
@@ -4085,16 +4349,16 @@ export function BotWorkspace({
     scrollBotChatToBottom,
   ]);
 
-  const handleRunPromptKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+  const handleRunPromptKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     const unmodified = !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
     if (slashMenuOpen) {
-      if (event.key === "ArrowDown" && slashSuggestions.length > 0) {
+      if (event.key === "ArrowDown" && unmodified && slashSuggestions.length > 0) {
         event.preventDefault();
         setSlashActive((clampedSlashActive + 1) % slashSuggestions.length);
         return;
       }
-      if (event.key === "ArrowUp" && slashSuggestions.length > 0) {
+      if (event.key === "ArrowUp" && unmodified && slashSuggestions.length > 0) {
         event.preventDefault();
         setSlashActive(
           (clampedSlashActive - 1 + slashSuggestions.length) % slashSuggestions.length,
@@ -5618,8 +5882,23 @@ export function BotWorkspace({
             )
               return false;
             const store = useBotDraftStore.getState();
-            const current = store.readDraft(activeHandle)?.text ?? "";
+            const entry = store.readDraft(activeHandle);
+            const current = entry?.text ?? "";
             if (current !== previous) return false;
+            if (entry?.segments !== undefined) {
+              const doc = resolveDocument(entry.text, entry.attachments, entry.segments);
+              const nextDoc = applyDictationToDoc(doc, text, previous);
+              if (!nextDoc) return false;
+              botSelectionRef.current = nextDoc.selection;
+              store.writeDraft(
+                activeHandle,
+                serializeSegments(nextDoc.segments, nextDoc.attachments),
+                nextDoc.selection.focus,
+                nextDoc.attachments,
+                nextDoc.segments,
+              );
+              return true;
+            }
             store.writeDraft(activeHandle, text, text.length);
             return true;
           }}
@@ -5628,7 +5907,7 @@ export function BotWorkspace({
           stopping={botStopPending}
           onVoiceSend={
             !directSendDisabled && activeBot.status !== "paused"
-              ? () => runPromptRef.current?.form?.requestSubmit()
+              ? () => botRunFormRef.current?.requestSubmit()
               : undefined
           }
         >
@@ -5659,11 +5938,28 @@ export function BotWorkspace({
               }
               attachments={botFiles ?? []}
               onRemoveAttachment={(id) => {
-                if (readingBotFiles.current || !botFiles || !canEditRunPrompt()) return;
-                useBotDraftStore.getState().writeAttachments(
-                  activeHandle,
-                  botFiles.filter((file) => file.id !== id),
+                if (readingBotFiles.current || !botFiles || !canEditRunPrompt() || !activeHandle)
+                  return;
+                const botKey = activeHandle.scopeKey;
+                const curDoc = resolveDocument(
+                  runPrompt,
+                  botFiles,
+                  runPromptSegments,
+                  botSelectionRef.current,
                 );
+                const prevHist = botHistoryByKeyRef.current[botKey] ?? createDocHistory();
+                botHistoryByKeyRef.current[botKey] = pushDocHistory(prevHist, curDoc);
+                const nextDoc = removeAttachmentAtomic(curDoc, id);
+                botSelectionRef.current = nextDoc.selection;
+                useBotDraftStore
+                  .getState()
+                  .writeDraft(
+                    activeHandle,
+                    serializeSegments(nextDoc.segments, nextDoc.attachments),
+                    nextDoc.selection.focus,
+                    nextDoc.attachments,
+                    nextDoc.segments,
+                  );
               }}
               recording={voice.active}
               voiceToolbar={voice.toolbar}
@@ -5699,139 +5995,158 @@ export function BotWorkspace({
                       slashTrigger,
                     )}
                   </span>
-                  <textarea
-                    key={`${activeBot.botId}:${authEpoch}`}
-                    ref={runPromptRef}
-                    aria-label="봇 실행 프롬프트"
-                    data-testid="bot-run-prompt-input"
-                    role="combobox"
-                    aria-autocomplete="list"
-                    aria-expanded={!voice.active && slashMenuOpen}
-                    aria-controls={!voice.active && slashMenuOpen ? slashListId : undefined}
-                    aria-activedescendant={
-                      !voice.active && slashMenuOpen && activeSlashItem
-                        ? suggestionOptionId(slashListId, activeSlashItem)
-                        : undefined
-                    }
-                    rows={1}
-                    value={runPrompt}
-                    readOnly={voice.active}
-                    onChange={(event) => {
-                      if (voice.active || !canEditRunPrompt()) return;
+                  {(() => {
+                    const botKey = activeHandle?.scopeKey ?? activeBot.botId;
+                    const botDoc = resolveDocument(
+                      runPrompt,
+                      botFiles ?? [],
+                      runPromptSegments,
+                      botSelectionRef.current,
+                    );
+                    const applyBotDoc = (nextDoc: ComposerDocument, recordHistory: boolean) => {
+                      if (voice.active || !canEditRunPrompt() || !activeHandle) return;
+                      if (recordHistory) {
+                        const prevHist = botHistoryByKeyRef.current[botKey] ?? createDocHistory();
+                        botHistoryByKeyRef.current[botKey] = pushDocHistory(prevHist, botDoc);
+                      }
+                      botSelectionRef.current = nextDoc.selection;
                       setStarterUndo(null);
                       if (selectionRafRef.current !== null) {
                         cancelAnimationFrame(selectionRafRef.current);
                         selectionRafRef.current = null;
                       }
-                      const nextValue = event.target.value;
+                      const nextSerialized = serializeSegments(
+                        nextDoc.segments,
+                        nextDoc.attachments,
+                      );
                       useBotDraftStore
                         .getState()
                         .writeDraft(
                           activeHandle,
-                          nextValue,
-                          event.target.selectionStart ?? nextValue.length,
+                          nextSerialized,
+                          nextDoc.selection.focus,
+                          nextDoc.attachments,
+                          nextDoc.segments,
                         );
                       setMentionDismissedAt(null);
-                      if (!nextValue.startsWith("/") || (nextValue === "/" && runPrompt !== "/")) {
+                      if (
+                        !nextSerialized.startsWith("/") ||
+                        (nextSerialized === "/" && runPrompt !== "/")
+                      ) {
                         setSlashDismissedAt(null);
                       }
-                    }}
-                    onFocus={() => {
-                      if (blurRafRef.current !== null) {
-                        cancelAnimationFrame(blurRafRef.current);
-                        blurRafRef.current = null;
-                      }
-                      useBotDraftStore.getState().writeFocus(activeHandle, true);
-                    }}
-                    onBlur={(event) => {
-                      if (blurRafRef.current !== null) {
-                        cancelAnimationFrame(blurRafRef.current);
-                        blurRafRef.current = null;
-                      }
-                      const blurredHandle = activeHandle;
-                      const el = event.currentTarget;
-                      if (event.relatedTarget !== null) {
-                        const leavingToList =
-                          event.relatedTarget instanceof Element &&
-                          Boolean(
-                            event.relatedTarget.closest('[data-testid="bot-back-to-list-btn"]'),
-                          );
-                        if (!leavingToList) {
-                          useBotDraftStore.getState().writeFocus(blurredHandle, false);
+                    };
+                    return (
+                      <ComposerInlineEditor
+                        key={`${activeBot.botId}:${authEpoch}`}
+                        editorRef={runPromptRef}
+                        doc={botDoc}
+                        onDocChange={applyBotDoc}
+                        onDropFiles={(files, boundary) => void handleAttachBotFiles(files, boundary)}
+                        onPasteFiles={(files, boundary) => void handleAttachBotFiles(files, boundary)}
+                        onUndo={() => {
+                          const hist = botHistoryByKeyRef.current[botKey];
+                          if (!hist) return false;
+                          const undone = undoDocHistory(hist, botDoc);
+                          if (!undone) return false;
+                          botHistoryByKeyRef.current[botKey] = undone.history;
+                          applyBotDoc(undone.doc, false);
+                          return true;
+                        }}
+                        onRedo={() => {
+                          const hist = botHistoryByKeyRef.current[botKey];
+                          if (!hist) return false;
+                          const redone = redoDocHistory(hist, botDoc);
+                          if (!redone) return false;
+                          botHistoryByKeyRef.current[botKey] = redone.history;
+                          applyBotDoc(redone.doc, false);
+                          return true;
+                        }}
+                        onImeDropBlocked={() =>
+                          toast.error(
+                            lang === "ko"
+                              ? "글자 입력을 마친 뒤 다시 붙여 주세요"
+                              : "Finish composing text before pasting files",
+                          )
                         }
-                        return;
-                      }
-                      blurRafRef.current = requestAnimationFrame(() => {
-                        blurRafRef.current = null;
-                        if (el.isConnected && document.activeElement !== el) {
-                          useBotDraftStore.getState().writeFocus(blurredHandle, false);
-                        }
-                      });
-                    }}
-                    onCompositionStart={(event) => {
-                      if (!activeHandle || voice.active || !canEditRunPrompt()) return;
-                      composingPrompt.current = activeHandle;
-                      const target = event.currentTarget;
-                      useBotDraftStore
-                        .getState()
-                        .beginComposition(
-                          activeHandle,
-                          target.value,
-                          target.selectionStart ?? target.value.length,
-                        );
-                    }}
-                    onCompositionUpdate={(event) => {
-                      if (
-                        !activeHandle ||
-                        composingPrompt.current !== activeHandle ||
-                        voice.active ||
-                        !canEditRunPrompt()
-                      )
-                        return;
-                      const target = event.currentTarget;
-                      useBotDraftStore
-                        .getState()
-                        .updateComposition(
-                          activeHandle,
-                          target.value,
-                          target.selectionStart ?? target.value.length,
-                        );
-                    }}
-                    onCompositionEnd={(event) => {
-                      const target = event.currentTarget;
-                      const owned = activeHandle && composingPrompt.current === activeHandle;
-                      if (owned) composingPrompt.current = null;
-                      if (!owned || voice.active || !canEditRunPrompt()) {
-                        if (owned) useBotDraftStore.getState().discardComposition(activeHandle);
-                        if (target === runPromptRef.current) target.value = runPrompt;
-                        return;
-                      }
-                      useBotDraftStore
-                        .getState()
-                        .endComposition(
-                          activeHandle,
-                          target.value,
-                          target.selectionStart ?? target.value.length,
-                        );
-                    }}
-                    onSelect={(event) =>
-                      setRunPromptCaret(event.currentTarget.selectionStart ?? runPrompt.length)
-                    }
-                    onKeyDown={
-                      voice.active
-                        ? (event) => {
-                            if (event.key === "Enter") event.preventDefault();
+                        onSelectionChange={(sel) => {
+                          botSelectionRef.current = sel;
+                          setRunPromptCaret(sel.focus);
+                        }}
+                        onFocus={() => {
+                          if (blurRafRef.current !== null) {
+                            cancelAnimationFrame(blurRafRef.current);
+                            blurRafRef.current = null;
                           }
-                        : handleRunPromptKeyDown
-                    }
-                    disabled={runPromptInputDisabled}
-                    placeholder={
-                      activeBot.status === "paused"
-                        ? "이 봇이 멈췄습니다. /resume 으로 다시 켤 수 있습니다."
-                        : `${activeBot.name}에게 바로 말해보세요… (Enter 전송 · Shift+Enter 줄바꿈)`
-                    }
-                    className="message-body keep min-w-0 flex-1 disabled:opacity-45 [@container_writing_(width<=556px)]:min-h-[max(var(--sz-control-lg),2lh)]"
-                  />
+                          useBotDraftStore.getState().writeFocus(activeHandle, true);
+                        }}
+                        onBlur={() => {
+                          if (blurRafRef.current !== null) {
+                            cancelAnimationFrame(blurRafRef.current);
+                            blurRafRef.current = null;
+                          }
+                          const blurredHandle = activeHandle;
+                          const el = runPromptRef.current;
+                          blurRafRef.current = requestAnimationFrame(() => {
+                            blurRafRef.current = null;
+                            if (el?.isConnected && document.activeElement !== el) {
+                              useBotDraftStore.getState().writeFocus(blurredHandle, false);
+                            }
+                          });
+                        }}
+                        onCompositionChange={(composing, liveText, liveCaret, liveSegments) => {
+                          if (!activeHandle) return;
+                          const text = liveText ?? runPrompt;
+                          const caret = liveCaret ?? botSelectionRef.current.focus;
+                          if (composing) {
+                            composingPrompt.current = activeHandle;
+                            useBotDraftStore
+                              .getState()
+                              .beginComposition(activeHandle, text, caret, liveSegments);
+                          } else if (composingPrompt.current === activeHandle) {
+                            composingPrompt.current = null;
+                            useBotDraftStore
+                              .getState()
+                              .endComposition(activeHandle, text, caret, liveSegments);
+                          }
+                        }}
+                        onCompositionUpdate={(liveText, liveCaret, liveSegments) => {
+                          if (!activeHandle || composingPrompt.current !== activeHandle) return;
+                          useBotDraftStore
+                            .getState()
+                            .updateComposition(activeHandle, liveText, liveCaret, liveSegments);
+                        }}
+                        onKeyDown={
+                          voice.active
+                            ? (event) => {
+                                if (event.key === "Enter") event.preventDefault();
+                              }
+                            : handleRunPromptKeyDown
+                        }
+                        disabled={runPromptInputDisabled}
+                        readOnly={voice.active}
+                        ariaLabel="봇 실행 프롬프트"
+                        testId="bot-run-prompt-input"
+                        combobox={
+                          !voice.active
+                            ? {
+                                listId: slashListId,
+                                open: slashMenuOpen,
+                                activeId: activeSlashItem
+                                  ? suggestionOptionId(slashListId, activeSlashItem)
+                                  : undefined,
+                              }
+                            : undefined
+                        }
+                        placeholder={
+                          activeBot.status === "paused"
+                            ? "이 봇이 멈췄습니다. /resume 으로 다시 켤 수 있습니다."
+                            : `${activeBot.name}에게 바로 말해보세요… (Enter 전송 · Shift+Enter 줄바꿈)`
+                        }
+                        className="message-body keep min-w-0 flex-1 disabled:opacity-45 [@container_writing_(width<=556px)]:min-h-[max(var(--sz-control-lg),2lh)]"
+                      />
+                    );
+                  })()}
                   {runPrompt.length > 0 && !voice.active ? (
                     <button
                       type="button"
@@ -5840,8 +6155,8 @@ export function BotWorkspace({
                       title={t("bots.workspace.clearPrompt")}
                       disabled={runPromptInputDisabled}
                       onClick={() => {
-                        clearRunPromptInput();
-                        schedulePromptSelection("", 0);
+                        const cleared = clearRunPromptInput();
+                        schedulePromptSelection(cleared.text, cleared.caret);
                       }}
                       className="ds-press mr-1.5 inline-flex size-9 min-h-9 min-w-9 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-[var(--s2,var(--secondary))] hover:text-foreground disabled:opacity-50"
                     >
@@ -6728,6 +7043,18 @@ export function BotWorkspace({
                       if ((roomPromptRefMap.current[draftKey] ?? "") !== previous) return false;
                       roomPromptRevision.current += 1;
                       roomOutbox.dismissRecoveryNotice(draftKey);
+                      const liveSegments = roomSegmentsRef.current[draftKey];
+                      if (liveSegments !== undefined) {
+                        const doc = resolveDocument(
+                          previous,
+                          roomAttachmentsRef.current[draftKey] ?? [],
+                          liveSegments,
+                        );
+                        const nextDoc = applyDictationToDoc(doc, text, previous);
+                        if (!nextDoc) return false;
+                        commitRoomDoc(draftKey, nextDoc);
+                        return true;
+                      }
                       roomPromptRefMap.current = {
                         ...roomPromptRefMap.current,
                         [draftKey]: text,
@@ -6824,14 +7151,17 @@ export function BotWorkspace({
                         field={
                           <>
                             <div className="min-w-0">
-                              <textarea
-                                ref={roomPromptRef}
-                                aria-label="그룹 대화 메시지"
-                                data-testid="room-composer-input"
-                                rows={1}
-                                value={activeRoomPrompt}
-                                readOnly={voice.active}
-                                onChange={(event) => {
+                              {(() => {
+                                const roomDoc = resolveDocument(
+                                  activeRoomPrompt,
+                                  activeRoomAttachments,
+                                  promptLocked ? undefined : roomSegmentsByRoomId[draftKey],
+                                  roomSelectionRef.current,
+                                );
+                                const applyRoomDoc = (
+                                  nextDoc: ComposerDocument,
+                                  recordHistory: boolean,
+                                ) => {
                                   if (
                                     voice.active ||
                                     draftLocked ||
@@ -6839,31 +7169,86 @@ export function BotWorkspace({
                                     !canEditBotPrompt(draftEpoch)
                                   )
                                     return;
-                                  const nextVal = event.target.value;
+                                  if (recordHistory) {
+                                    const prevHist =
+                                      roomHistoryByKeyRef.current[draftKey] ?? createDocHistory();
+                                    roomHistoryByKeyRef.current[draftKey] = pushDocHistory(
+                                      prevHist,
+                                      roomDoc,
+                                    );
+                                  }
                                   roomPromptRevision.current += 1;
                                   roomOutbox.dismissRecoveryNotice(draftKey);
-                                  roomPromptRefMap.current = {
-                                    ...roomPromptRefMap.current,
-                                    [draftKey]: nextVal,
-                                  };
-                                  setRoomPromptByRoomId((prev) => {
-                                    const next = { ...prev, [draftKey]: nextVal };
-                                    roomPromptRefMap.current = next;
-                                    return next;
-                                  });
-                                }}
-                                onPaste={(event) => handleRoomPaste(draftKey, event)}
-                                onKeyDown={
-                                  voice.active
-                                    ? (event) => {
-                                        if (event.key === "Enter") event.preventDefault();
-                                      }
-                                    : handleRoomPromptKeyDown
-                                }
-                                disabled={draftLocked}
-                                placeholder="그룹에 메시지 보내기, @로 봇 멘션"
-                                className="message-body keep disabled:opacity-45"
-                              />
+                                  commitRoomDoc(draftKey, nextDoc);
+                                };
+                                return (
+                                  <ComposerInlineEditor
+                                    editorRef={roomPromptRef}
+                                    doc={roomDoc}
+                                    onDocChange={applyRoomDoc}
+                                    onDropFiles={(files, boundary) => {
+                                      setRoomDragging(false);
+                                      if (
+                                        estopActive ||
+                                        roomOutbox.isSendingSync(draftKey) ||
+                                        roomOutbox.hasPending(draftKey)
+                                      )
+                                        return;
+                                      void handleAttachRoomFiles(draftKey, files, boundary);
+                                    }}
+                                    onPasteFiles={(files, boundary) => {
+                                      if (
+                                        estopActive ||
+                                        roomOutbox.isSendingSync(draftKey) ||
+                                        roomOutbox.hasPending(draftKey)
+                                      )
+                                        return;
+                                      void handleAttachRoomFiles(draftKey, files, boundary);
+                                    }}
+                                    onUndo={() => {
+                                      const hist = roomHistoryByKeyRef.current[draftKey];
+                                      if (!hist) return false;
+                                      const undone = undoDocHistory(hist, roomDoc);
+                                      if (!undone) return false;
+                                      roomHistoryByKeyRef.current[draftKey] = undone.history;
+                                      applyRoomDoc(undone.doc, false);
+                                      return true;
+                                    }}
+                                    onRedo={() => {
+                                      const hist = roomHistoryByKeyRef.current[draftKey];
+                                      if (!hist) return false;
+                                      const redone = redoDocHistory(hist, roomDoc);
+                                      if (!redone) return false;
+                                      roomHistoryByKeyRef.current[draftKey] = redone.history;
+                                      applyRoomDoc(redone.doc, false);
+                                      return true;
+                                    }}
+                                    onImeDropBlocked={() =>
+                                      toast.error(
+                                        lang === "ko"
+                                          ? "글자 입력을 마친 뒤 다시 붙여 주세요"
+                                          : "Finish composing text before pasting files",
+                                      )
+                                    }
+                                    onSelectionChange={(sel) => {
+                                      roomSelectionRef.current = sel;
+                                    }}
+                                    onKeyDown={
+                                      voice.active
+                                        ? (event) => {
+                                            if (event.key === "Enter") event.preventDefault();
+                                          }
+                                        : handleRoomPromptKeyDown
+                                    }
+                                    disabled={draftLocked}
+                                    readOnly={voice.active}
+                                    ariaLabel="그룹 대화 메시지"
+                                    testId="room-composer-input"
+                                    placeholder="그룹에 메시지 보내기, @로 봇 멘션"
+                                    className="message-body keep disabled:opacity-45"
+                                  />
+                                );
+                              })()}
                               {!promptLocked && roomOutbox.restoring && !scope ? (
                                 <button
                                   type="button"

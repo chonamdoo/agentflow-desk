@@ -1,6 +1,7 @@
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { COMPOSER_EDITOR_SELECTOR, expectComposerValue } from "./support/composer";
 import { providerBin } from "./support/account-probe";
 import { startE2eServer } from "./support/server";
 
@@ -145,7 +146,7 @@ for (const { provider, botBindingHarness } of [
       await expect.poll(async () => (await run.detail()).turns.at(-1)?.status).toBe("completed");
       await run.turnOff(run.used);
       await page.goto(`${run.server.url}${run.path}`);
-      const input = page.locator("textarea:visible").last();
+      const input = page.locator(`${COMPOSER_EDITOR_SELECTOR}:visible`).last();
       const send = page.getByRole("button", { name: SEND });
       const messages = `${run.server.url}/api${run.path}/messages`;
 
@@ -156,7 +157,7 @@ for (const { provider, botBindingHarness } of [
       expect(answer.status()).toBe(409);
       expect((await answer.json()).error.code).toBe("account_unavailable");
       await expect(page.getByRole("alert")).toContainText(HELP);
-      await expect(input).toHaveValue("keep draft");
+      await expectComposerValue(input, "keep draft");
       expect((await run.detail()).turns).toHaveLength(1);
       await page.screenshot({ path: testInfo.outputPath("pick.png"), animations: "disabled" });
 
@@ -172,7 +173,7 @@ for (const { provider, botBindingHarness } of [
       await input.fill("keep again");
       await send.click();
       await expect(page.getByRole("alert")).toContainText(NONE_ON);
-      await expect(input).toHaveValue("keep again");
+      await expectComposerValue(input, "keep again");
       for (const name of [
         /^(계정 추가|Add account)$/,
         /^(꺼 둔 계정 보기|See turned-off accounts)$/,

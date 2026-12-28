@@ -6,6 +6,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { NewSessionPage } from "@/routes/new-session";
 import { useComposerStore } from "@/stores/composer";
 import { useNewSessionStore } from "@/stores/new-session";
+import { setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 beforeEach(() => {
@@ -31,7 +32,7 @@ describe("provider disable UI (#652)", () => {
 
     await screen.findByTestId("new-session");
     const box = screen.getByRole("combobox", { name: "Message" });
-    fireEvent.change(box, { target: { value: "Build feature" } });
+    setComposerText(box, "Build feature");
     fireEvent.keyDown(box, { key: "Enter" });
 
     await waitFor(() => expect(start).toHaveBeenCalledTimes(1));

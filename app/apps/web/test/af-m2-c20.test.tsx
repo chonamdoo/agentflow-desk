@@ -10,6 +10,7 @@ import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { groupInbox, inboxCounts } from "@/lib/inbox";
 import { PmPage } from "@/routes/pm";
+import { setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const project = "project-1";
@@ -389,7 +390,7 @@ describe("M2 C20 UI components", () => {
     await screen.findByText("Storefront · Chat");
 
     const input = screen.getByRole("textbox", { name: "Message" });
-    fireEvent.change(input, { target: { value: "Summarize running cards" } });
+    setComposerText(input, "Summarize running cards");
     fireEvent.keyDown(input, { key: "Enter" });
 
     await waitFor(() => {

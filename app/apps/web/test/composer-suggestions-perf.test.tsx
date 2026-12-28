@@ -11,6 +11,7 @@ import { useComposerStore } from "@/stores/composer";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
+import { readComposerText, setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 interface Deferred<T> {
@@ -39,10 +40,8 @@ function requestUrl(input: RequestInfo | URL): string {
   return typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 }
 
-function typeIntoComposer(box: HTMLTextAreaElement, value: string) {
-  fireEvent.change(box, {
-    target: { value, selectionStart: value.length, selectionEnd: value.length },
-  });
+function typeIntoComposer(box: HTMLElement, value: string) {
+  setComposerText(box, value, { start: value.length, end: value.length });
 }
 
 async function flushTimers(ms = 0) {
@@ -368,7 +367,7 @@ describe("Composer suggestions behavior and auth isolation (#3308)", () => {
     expect(alphaOption.getAttribute("aria-selected")).toBe("false");
 
     fireEvent.keyDown(box, { key: "Enter" });
-    expect(box.value).toBe("@README.md ");
+    expect(readComposerText(box)).toBe("@README.md ");
 
     typeIntoComposer(box, "@");
     await flushTimers();
@@ -411,7 +410,7 @@ describe("Composer suggestions behavior and auth isolation (#3308)", () => {
     });
     expect(within(screen.getByRole("listbox")).getAllByRole("option")).toHaveLength(1);
     fireEvent.keyDown(box, { key: "Enter" });
-    expect(box.value).toBe("/deploy ");
+    expect(readComposerText(box)).toBe("/deploy ");
   });
 
   it("starts from the first row when the menu closes, reopens or the query changes", async () => {

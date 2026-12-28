@@ -12,6 +12,7 @@ import type { TranscriptState } from "@/lib/transcript/reducer";
 import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
+import { setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 function makeSession(overrides: Partial<Session> = {}): Session {
@@ -145,7 +146,7 @@ describe("SessionComposer /btw locked & unlocked UX", () => {
 
     renderWithClient(<SessionComposer session={parent} running />, client);
     const box = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "/" } });
+    setComposerText(box, "/");
 
     const listbox = await screen.findByRole("listbox", { name: "Commands & skills" });
     const btwOpt = await within(listbox).findByRole("option", { name: "/btw, command" });
@@ -160,7 +161,7 @@ describe("SessionComposer /btw locked & unlocked UX", () => {
     expect(getDraft(useComposerStore.getState(), "s-parent").text).toBe("/");
 
     // Manually submitting /btw before first reply refuses non-destructively (keeps draft).
-    fireEvent.change(box, { target: { value: "/btw What happened?" } });
+    setComposerText(box, "/btw What happened?");
     fireEvent.keyDown(box, { key: "Enter" });
     expect(startSideChat).not.toHaveBeenCalled();
     expect(sendMessage).not.toHaveBeenCalled();
@@ -193,14 +194,14 @@ describe("SessionComposer /btw locked & unlocked UX", () => {
     renderWithClient(<SessionComposer session={parent} running />, client);
     const box = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
 
-    fireEvent.change(box, { target: { value: "/" } });
+    setComposerText(box, "/");
     const listbox = await screen.findByRole("listbox", { name: "Commands & skills" });
     const btwOpt = await within(listbox).findByRole("option", { name: "/btw, command" });
     await waitFor(() => {
       expect(btwOpt.getAttribute("aria-disabled")).toBeNull();
     });
 
-    fireEvent.change(box, { target: { value: "/btw Why is this slow?" } });
+    setComposerText(box, "/btw Why is this slow?");
     fireEvent.keyDown(box, { key: "Enter" });
 
     await waitFor(() => {
@@ -217,7 +218,7 @@ describe("SessionComposer /btw locked & unlocked UX", () => {
     });
 
     startSideChat.mockRejectedValueOnce(new Error("Runner offline"));
-    fireEvent.change(box, { target: { value: "/side Retry me" } });
+    setComposerText(box, "/side Retry me");
     fireEvent.keyDown(box, { key: "Enter" });
 
     await waitFor(() => {

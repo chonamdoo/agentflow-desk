@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { expectComposerValue, readComposerValue } from "./support/composer";
 import { startE2eServer } from "./support/server";
 
 const SCRIPTED_CLI = `#!/bin/sh
@@ -88,7 +89,7 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await main.getByRole("button", { name: "답변 더 보기" }).click();
     await page.screenshot({ path: info.outputPath("answer-menu.png") });
     await page.getByRole("menuitem", { name: "이 답변으로 이어 묻기" }).click();
-    await expect(box).toHaveValue("> 정원에서 신청한 사람 수를 빼요.\n\n");
+    await expectComposerValue(box, "> 정원에서 신청한 사람 수를 빼요.\n\n");
     await expect(box).toBeFocused();
     expect(await turnCount(session.id)).toBe(1);
 
@@ -111,7 +112,7 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     const asideCall = readAsideCall();
     expect(asideCall).toContain("남은 자리는 어떻게 계산해?");
     expect(await turnCount(session.id)).toBe(1);
-    await expect(box).toHaveValue("> 정원에서 신청한 사람 수를 빼요.\n\n");
+    await expectComposerValue(box, "> 정원에서 신청한 사람 수를 빼요.\n\n");
     await expect(side.getByRole("button", { name: "입력 도구" })).toHaveCount(0);
 
     const pmTexts = async () => {
@@ -120,19 +121,19 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       );
       return pm ? JSON.stringify(await api("GET", `/sessions/${pm.id}`)) : "";
     };
-    const draft = await box.inputValue();
+    const draft = await readComposerValue(box);
     await page.setViewportSize({ width: 390, height: 844 });
     const sheet = page.getByRole("dialog");
     await sheet.getByRole("button", { name: "본 대화에 넣기" }).click();
     await expect(sheet).toHaveCount(0);
-    await expect(box).toHaveValue(`${draft.trimEnd()}\n\n정원에서 신청한 사람 수를 빼요.`);
+    await expectComposerValue(box, `${draft.trimEnd()}\n\n정원에서 신청한 사람 수를 빼요.`);
     await expect(box).toBeFocused();
     await box.fill(draft);
     await page.keyboard.press("Control+Backslash");
     await expect(sheet.getByTestId("side-chat-panel")).toBeVisible();
     await page.setViewportSize({ width: 1280, height: 800 });
     await side.getByRole("button", { name: "본 대화에 넣기" }).click();
-    await expect(box).toHaveValue(`${draft.trimEnd()}\n\n정원에서 신청한 사람 수를 빼요.`);
+    await expectComposerValue(box, `${draft.trimEnd()}\n\n정원에서 신청한 사람 수를 빼요.`);
     await expect(box).toBeFocused();
     expect(await turnCount(session.id)).toBe(1);
     await box.fill(draft);
@@ -389,7 +390,7 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     await page.getByRole("button", { name: "다시 열기", exact: true }).click();
     await side.getByRole("button", { name: "본 대화에 넣기" }).click();
     await expect(side).toHaveCount(0);
-    await expect(narrowAsk).toHaveValue("정원에서 신청한 사람 수를 빼요.");
+    await expectComposerValue(narrowAsk, "정원에서 신청한 사람 수를 빼요.");
     await expect(narrowAsk).toBeFocused();
   } finally {
     if (existsSync(join(bin, "calls")))

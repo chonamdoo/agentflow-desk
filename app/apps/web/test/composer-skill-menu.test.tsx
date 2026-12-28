@@ -10,6 +10,7 @@ import { ClientProvider } from "@/lib/api";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { isComposerDisabled, readComposerText, setComposerText } from "./composer-test-helpers";
 import { ClientWrapper, renderWithClient } from "./utils";
 
 function makeBot(overrides?: Partial<BotRosterItem>): BotRosterItem {
@@ -94,16 +95,16 @@ afterEach(() => {
 describe("composer skill & command menu", () => {
   it("keeps the first word of an ordinary draft when Skills is opened twice", async () => {
     const { box, onSend } = renderMainComposer();
-    fireEvent.change(box, { target: { value: "Fix build" } });
-    fireEvent.change(box, { target: { value: "/ Fix build", selectionStart: 1, selectionEnd: 1 } });
+    setComposerText(box, "Fix build");
+    setComposerText(box, "/ Fix build", { start: 1, end: 1 });
     await screen.findByRole("listbox");
     fireEvent.keyDown(box, { key: "Escape" });
-    fireEvent.change(box, { target: { value: "Fix build" } });
-    fireEvent.change(box, { target: { value: "/ Fix build", selectionStart: 1, selectionEnd: 1 } });
+    setComposerText(box, "Fix build");
+    setComposerText(box, "/ Fix build", { start: 1, end: 1 });
 
     const list = await screen.findByRole("listbox");
     fireEvent.mouseDown(await within(list).findByText("/compact"));
-    expect(box.value).toBe("/compact Fix build");
+    expect(readComposerText(box)).toBe("/compact Fix build");
     expect(onSend).not.toHaveBeenCalled();
   });
 
@@ -153,26 +154,26 @@ describe("composer skill & command menu", () => {
 
     expect(screen.queryByTestId("bot-run-project-select")).toBeNull();
 
-    const input = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    const input = screen.getByTestId("bot-run-prompt-input");
     const form = screen.getByTestId("bot-run-form");
 
-    fireEvent.change(input, { target: { value: "/pause" } });
+    setComposerText(input, "/pause");
     fireEvent.submit(form);
     expect(onToggleBotState).toHaveBeenCalledWith("bot-skill-1", "paused");
     expect(onRunBot).not.toHaveBeenCalled();
 
-    fireEvent.change(input, { target: { value: "/status" } });
+    setComposerText(input, "/status");
     fireEvent.submit(form);
     expect(screen.getByTestId("bot-status-summary-panel")).toBeTruthy();
     expect(onRunBot).not.toHaveBeenCalled();
 
-    fireEvent.change(input, { target: { value: "/skills" } });
+    setComposerText(input, "/skills");
     fireEvent.submit(form);
     const skillsPanel = screen.getByTestId("bot-skills-panel");
     expect(skillsPanel.textContent).toContain("/skill:status-brief");
     expect(onRunBot).not.toHaveBeenCalled();
 
-    fireEvent.change(input, { target: { value: "/skill:status-brief check today" } });
+    setComposerText(input, "/skill:status-brief check today");
     fireEvent.submit(form);
     expect(onRunBot).toHaveBeenCalledWith("bot-skill-1", "/skill:status-brief check today");
 
@@ -191,16 +192,16 @@ describe("composer skill & command menu", () => {
       />,
     );
 
-    const pausedInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    const pausedInput = screen.getByTestId("bot-run-prompt-input");
     const pausedSubmit = screen.getByTestId("bot-run-submit-btn") as HTMLButtonElement;
-    expect(pausedInput.disabled).toBe(false);
+    expect(isComposerDisabled(pausedInput)).toBe(false);
 
-    fireEvent.change(pausedInput, { target: { value: "regular prompt" } });
+    setComposerText(pausedInput, "regular prompt");
     expect(pausedSubmit.disabled).toBe(true);
     fireEvent.submit(screen.getByTestId("bot-run-form"));
     expect(onRunBot).toHaveBeenCalledTimes(1);
 
-    fireEvent.change(pausedInput, { target: { value: "/resume" } });
+    setComposerText(pausedInput, "/resume");
     expect(pausedSubmit.disabled).toBe(false);
     fireEvent.submit(screen.getByTestId("bot-run-form"));
     expect(onToggleBotState).toHaveBeenCalledWith("bot-skill-1", "active");
@@ -210,7 +211,7 @@ describe("composer skill & command menu", () => {
   it("supports ArrowUp/ArrowDown wrap, Tab completion, IME isComposing & modifier guards, draft-preserving `/`, Escape -> `/` reopen, and active index clamping", async () => {
     const onSend = vi.fn();
     const { box } = renderMainComposer();
-    fireEvent.change(box, { target: { value: "/" } });
+    setComposerText(box, "/");
     const mainListbox = await screen.findByRole("listbox", { name: "Commands & skills" });
     const mainOptions = await within(mainListbox).findAllByRole("option");
     expect(mainOptions).toHaveLength(4);
@@ -255,18 +256,16 @@ describe("composer skill & command menu", () => {
       { wrapper: ClientWrapper },
     );
 
-    const promptInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
-    fireEvent.change(promptInput, { target: { value: "이번 PR 정리해줘" } });
-    fireEvent.change(promptInput, {
-      target: { value: "/ 이번 PR 정리해줘", selectionStart: 1, selectionEnd: 1 },
-    });
-    expect(promptInput.value).toBe("/ 이번 PR 정리해줘");
+    const promptInput = screen.getByTestId("bot-run-prompt-input");
+    setComposerText(promptInput, "이번 PR 정리해줘");
+    setComposerText(promptInput, "/ 이번 PR 정리해줘", { start: 1, end: 1 });
+    expect(readComposerText(promptInput)).toBe("/ 이번 PR 정리해줘");
     const prefixedMenu = await screen.findByRole("listbox", { name: "명령어 및 스킬" });
     expect(within(prefixedMenu).getByText("/status")).toBeTruthy();
 
     fireEvent.keyDown(promptInput, { key: "Escape" });
     expect(screen.queryByRole("listbox")).toBeNull();
-    fireEvent.change(promptInput, { target: { value: "/" } });
+    setComposerText(promptInput, "/");
     const reopenedMenu = await screen.findByRole("listbox", { name: "명령어 및 스킬" });
 
     const botOpts = within(reopenedMenu).getAllByRole("option");
@@ -293,15 +292,15 @@ describe("composer skill & command menu", () => {
     );
 
     fireEvent.keyDown(promptInput, { key: "Enter", keyCode: 229 });
-    expect(promptInput.value).toBe("/");
+    expect(readComposerText(promptInput)).toBe("/");
     fireEvent.keyDown(promptInput, { key: "Enter", shiftKey: true });
-    expect(promptInput.value).toBe("/");
+    expect(readComposerText(promptInput)).toBe("/");
     expect(onRunBot).not.toHaveBeenCalled();
 
     fireEvent.keyDown(promptInput, { key: "ArrowDown" });
     expect(promptInput.getAttribute("aria-activedescendant")).toBe(shrunkOpts[0]?.id);
     fireEvent.keyDown(promptInput, { key: "Tab" });
-    expect(promptInput.value).toBe("/status ");
+    expect(readComposerText(promptInput)).toBe("/status ");
   });
 
   it("preserves original skillId values, avoids display-name collisions, and excludes unpinned built-in skills in WorkflowBuilder", async () => {

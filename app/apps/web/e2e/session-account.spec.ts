@@ -1,5 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
+import { COMPOSER_EDITOR_SELECTOR, expectComposerValue } from "./support/composer";
 import { providerBin } from "./support/account-probe";
 import { startProxiedServer } from "./support/proxied-server";
 
@@ -153,7 +154,7 @@ for (const { provider, autoSwitchOnLimit } of policies) {
       await trigger.click();
       await expect(select).toBeEnabled();
       await expect(select).toHaveValue(second);
-      const input = page.locator("textarea:visible").last();
+      const input = page.locator(`${COMPOSER_EDITOR_SELECTOR}:visible`).last();
       const send = page.getByRole("button", { name: /^(전송|Send)$/ });
       let sent = 0;
       page.on("request", (req) => {
@@ -171,7 +172,7 @@ for (const { provider, autoSwitchOnLimit } of policies) {
         await page.keyboard.press("Escape");
         await input.fill("verify first");
         await input.press("Enter");
-        await expect(input).toHaveValue("verify first");
+        await expectComposerValue(input, "verify first");
         await confirm.click();
         await expect(confirm).toBeEnabled();
         await expect(send).toBeDisabled();
@@ -203,7 +204,7 @@ for (const { provider, autoSwitchOnLimit } of policies) {
         await page.keyboard.press("Escape");
         await input.fill("keep draft");
         await input.press("Enter");
-        await expect(input).toHaveValue("keep draft");
+        await expectComposerValue(input, "keep draft");
         await expect(send).toBeDisabled();
         await api("POST", `${path}/switch-account`, { accountId: second });
       } finally {

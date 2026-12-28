@@ -3,6 +3,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { E2E_CLAUDE_MD } from "./support/server";
 
 const env = (name: string) => {
@@ -101,7 +102,7 @@ test("the Files panel finds names and opened text, and attaches once without sen
     await attach.click();
     await expect(page.getByText("같은 파일이 이미 첨부되어 있습니다.")).toBeVisible();
     await expect(remove).toHaveCount(1);
-    await expect(draft).toHaveValue("Use the attached manifest");
+    await expectComposerValue(draft, "Use the attached manifest");
     await remove.click();
     await expect(remove).toHaveCount(0);
     expect(sends).toEqual([]);

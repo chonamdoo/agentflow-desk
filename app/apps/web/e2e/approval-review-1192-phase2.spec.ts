@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { makeTempRepo, startE2eServer } from "./support/server";
 import { openSidebarActions } from "./support/sidebar-actions";
 
@@ -388,10 +389,10 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
     await revInput.fill("코드 수정 제외하고 문서만 반영해 주세요");
     await wideDetail.getByTestId("approval-revision-fill-btn").click();
     await widePage.waitForURL((u) => u.pathname === `/sessions/${primarySid}`, { timeout: 15_000 });
-    const composerBox = widePage.locator("textarea").first();
+    const composerBox = widePage.locator("[data-composer-editor]").first();
     await expect(composerBox).toBeVisible({ timeout: 10_000 });
     await expect(composerBox).toBeFocused();
-    await expect(composerBox).toHaveValue(/\[수정 요청 · req-p2-edit-main\]/);
+    await expectComposerValue(composerBox, /\[수정 요청 · req-p2-edit-main\]/);
     expect(existsSync(join(markerDir, "main_edit.marker"))).toBe(false);
 
     await widePage.goto(`${server.url}/inbox?item=${encodeURIComponent(primaryInboxId)}`, {

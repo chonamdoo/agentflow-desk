@@ -9,6 +9,7 @@ import {
 import { type AddressInfo, connect as netConnect, type Socket } from "node:net";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type ProxyHttpHook, startLoopbackProxy } from "./support/loopback-proxy";
 import { startE2eServer } from "./support/server";
@@ -402,7 +403,7 @@ for (const [width, height] of [
         await expect(stop).toBeFocused();
         await expect(stop).toBeEnabled();
         await expect(input).toBeEnabled();
-        await expect(input).toHaveValue("유지할 초안");
+        await expectComposerValue(input, "유지할 초안");
         const postsBeforeRetry = estopPosts.length;
         await page.keyboard.down("Enter");
         await expect(stop).toHaveAccessibleName("전체 봇 다시 켜기");
@@ -560,7 +561,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           await expect(input).toBeEditable();
           await reconnect.click();
           await expect(reconnect).toBeEnabled();
-          await expect(input).toHaveValue("재연결 테스트 결과를 정리해 줘.");
+          await expectComposerValue(input, "재연결 테스트 결과를 정리해 줘.");
           await expect(file).toBeVisible();
           const box = await page.getByTestId("room-composer-form").boundingBox();
           const action = await reconnect.boundingBox();
@@ -605,7 +606,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           await page.getByTestId("room-composer-submit-btn").click();
           await expect.poll(() => existsSync(marker)).toBe(true);
           writeFileSync(`${marker}.release`, "ok");
-          await expect(input).toHaveValue("");
+          await expectComposerValue(input, "");
           await expect(file).toHaveCount(0);
           expect(posts).toMatchObject([
             {
@@ -633,7 +634,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           await expect.poll(() => countOutboxEntries(page)).toBe(0);
           await page.reload();
           await expect(input).toBeEnabled();
-          await expect(input).toHaveValue("");
+          await expectComposerValue(input, "");
           await expect(retry).toHaveCount(0);
           await expect.poll(() => countOutboxEntries(page)).toBe(0);
           return;
@@ -663,7 +664,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             const other = await popup;
             const otherInput = other.getByTestId("room-composer-input");
             await expect(otherInput).toBeEnabled();
-            await expect(otherInput).toHaveValue("");
+            await expectComposerValue(otherInput, "");
             await expect(other.getByRole("button", { name: "같은 요청 다시 보내기" })).toHaveCount(
               0,
             );
@@ -678,10 +679,10 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             await otherInput.press("Enter");
             await expect.poll(() => readFileSync(marker, "utf8")).toBe("AB");
             await expect.poll(async () => (await api(room)).state).toBe("COMPLETED");
-            await expect(otherInput).toHaveValue("");
+            await expectComposerValue(otherInput, "");
             await other.close();
             await page.reload();
-            await expect(input).toHaveValue("첫 번째 탭");
+            await expectComposerValue(input, "첫 번째 탭");
             await expect(retry).toBeEnabled();
             const retried = page.waitForResponse(
               (res) => res.request().method() === "POST" && res.url().endsWith(`/${room}/messages`),
@@ -753,7 +754,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             expect(JSON.parse(requests[0] ?? "").content).toBe("별도 전송");
             writeFileSync(`${marker}.release`, "ok");
             await expect.poll(async () => (await api(room)).state).toBe("COMPLETED");
-            await expect(input).toHaveValue("");
+            await expectComposerValue(input, "");
             await expect.poll(() => countOutboxEntries(page)).toBe(0);
             await input.fill("별도 전송");
             await input.press("Enter");
@@ -789,7 +790,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             });
             await input.fill("보존할 초안");
             await input.press("Enter");
-            await expect(input).toHaveValue("보존할 초안");
+            await expectComposerValue(input, "보존할 초안");
             expect((await api(room)).messages).toEqual([]);
             expect(existsSync(marker)).toBe(false);
             expect(posts).toEqual([]);
@@ -881,7 +882,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             writeFileSync(`${marker}.release`, "ok");
             await expect.poll(async () => (await api(room)).state).toBe("COMPLETED");
             await expect(page.getByTestId("room-thread-view")).toContainText("ALPHA_DONE");
-            await expect(input).toHaveValue(race ? "보존할 초안" : "");
+            await expectComposerValue(input, race ? "보존할 초안" : "");
             expect((await api(room)).messages).toMatchObject([
               { content: race ? "다른 기기" : "보존할 초안\n\n[첨부: resume.txt]" },
               { senderBotId: race ? members[0] : members[1] },
@@ -990,7 +991,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             await expect(queue).toBeDisabled();
             await expect(replace).toBeDisabled();
             await input.press("Enter");
-            await expect(input).toHaveValue("두 번째 요청");
+            await expectComposerValue(input, "두 번째 요청");
             await expect(page.getByText("second.txt", { exact: true })).toBeVisible();
             expect(await countOutboxEntries(page)).toBe(0);
             await page.context().setOffline(false);
@@ -1065,7 +1066,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             await expect(page.getByTestId("room-composer-retry-btn")).toHaveCount(0);
             await expect(page.getByTestId("room-delivery-confirm")).toHaveCount(0);
             await expect(input).toBeDisabled();
-            await expect(input).toHaveValue("두 번째 요청");
+            await expectComposerValue(input, "두 번째 요청");
             await expect(page.getByText("second.txt", { exact: true })).toBeVisible();
             const queued = await api(room);
             expect([queued.queuedCount, queued.messages]).toEqual([1, initial.messages]);
@@ -1077,7 +1078,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             await check("accepted");
             await expect(recheck).toHaveCount(0);
             await expect(input).toBeEnabled();
-            await expect(input).toHaveValue("");
+            await expectComposerValue(input, "");
             await expect.poll(() => countOutboxEntries(page)).toBe(0);
             await expect(page.getByTestId("room-thread-view")).toContainText("BETA_DONE");
             const messages = (await api(room)).messages as {
@@ -1100,7 +1101,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           else await replace.click();
           const retry = page.getByRole("button", { name: "같은 요청 다시 보내기" });
           await expect(retry).toBeEnabled();
-          await expect(input).toHaveValue("두 번째 요청");
+          await expectComposerValue(input, "두 번째 요청");
           await expect(input).toBeDisabled();
           const dropped = ackProxy?.getDropped();
           expect(dropped?.firstId).toBeTruthy();
@@ -1108,7 +1109,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           if (width === 390) {
             await page.reload();
             await expect(retry).toBeEnabled();
-            await expect(input).toHaveValue("두 번째 요청");
+            await expectComposerValue(input, "두 번째 요청");
             await expect(page.getByText("second.txt", { exact: true })).toBeVisible();
           }
           await retry.scrollIntoViewIfNeeded();

@@ -12,6 +12,11 @@ import { latestFollowups } from "@/lib/transcript/timeline";
 import { useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
+import {
+  readComposerPlaceholder,
+  readComposerText,
+  setComposerText,
+} from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 const LABEL = "Run checks";
@@ -190,8 +195,8 @@ describe("ThreadView follow-up visibility", () => {
       });
     };
 
-    const composer = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
-    const ownPlaceholder = composer.placeholder;
+    const composer = await screen.findByLabelText("Message");
+    const ownPlaceholder = readComposerPlaceholder(composer);
     const row = await screen.findByTestId("composer-followup-apply");
     expect(row.textContent).toBe(PROMPT);
     expect(row.getAttribute("aria-label")).toBe(`Insert: ${PROMPT}`);
@@ -201,9 +206,9 @@ describe("ThreadView follow-up visibility", () => {
     expect(sendMessage).not.toHaveBeenCalled();
 
     fireEvent.keyDown(composer, { key: "Tab", isComposing: true });
-    expect(composer.value).toBe("");
+    expect(readComposerText(composer)).toBe("");
     fireEvent.keyDown(composer, { key: "Tab", keyCode: 229 });
-    expect(composer.value).toBe("");
+    expect(readComposerText(composer)).toBe("");
 
     fireEvent.keyDown(composer, { key: "ArrowDown" });
     expect(screen.getByTestId("composer-followup-apply").textContent).toBe(PROMPT_2);
@@ -213,18 +218,18 @@ describe("ThreadView follow-up visibility", () => {
 
     fireEvent.keyDown(composer, { key: "ArrowUp" });
     expect(screen.getByTestId("composer-followup-apply").textContent).toBe(PROMPT_2);
-    expect(composer.placeholder).toBe(ownPlaceholder);
+    expect(readComposerPlaceholder(composer)).toBe(ownPlaceholder);
 
     fireEvent.click(screen.getByTestId("composer-followup-apply"));
-    expect(composer.value).toBe(PROMPT_2);
+    expect(readComposerText(composer)).toBe(PROMPT_2);
     expect(sendMessage).not.toHaveBeenCalled();
     expect(screen.queryByTestId("composer-followup-suggestion")).toBeNull();
 
-    fireEvent.change(composer, { target: { value: "" } });
+    setComposerText(composer, "");
     await screen.findByTestId("composer-followup-suggestion");
     fireEvent.keyDown(composer, { key: "Escape" });
     expect(screen.queryByTestId("composer-followup-suggestion")).toBeNull();
-    expect(composer.value).toBe("");
+    expect(readComposerText(composer)).toBe("");
 
     setFollowups({ enabled: false, sendOnClick: true });
     await waitFor(() => {
@@ -243,10 +248,10 @@ describe("ThreadView follow-up visibility", () => {
 
     await screen.findByTestId("composer-followup-suggestion");
     fireEvent.keyDown(composer, { key: "Tab" });
-    expect(composer.value).toBe(PROMPT);
+    expect(readComposerText(composer)).toBe(PROMPT);
     expect(sendMessage).not.toHaveBeenCalled();
 
-    fireEvent.change(composer, { target: { value: "" } });
+    setComposerText(composer, "");
     setFollowups({ enabled: true, sendOnClick: true });
     await waitFor(() => {
       const probe = screen.getByTestId("thread-state-probe");
@@ -254,14 +259,14 @@ describe("ThreadView follow-up visibility", () => {
     });
 
     fireEvent.keyDown(composer, { key: "Tab" });
-    expect(composer.value).toBe(PROMPT);
+    expect(readComposerText(composer)).toBe(PROMPT);
     expect(sendMessage).not.toHaveBeenCalled();
 
-    fireEvent.change(composer, { target: { value: "" } });
-    fireEvent.change(composer, { target: { value: "my own words" } });
-    expect(composer.value).toBe("my own words");
+    setComposerText(composer, "");
+    setComposerText(composer, "my own words");
+    expect(readComposerText(composer)).toBe("my own words");
     expect(sendMessage).not.toHaveBeenCalled();
-    fireEvent.change(composer, { target: { value: "" } });
+    setComposerText(composer, "");
     const immediate = await screen.findByTestId("composer-followup-apply");
     expect(immediate.getAttribute("aria-label")).toBe(`Send: ${PROMPT}`);
     fireEvent.click(immediate);
@@ -270,7 +275,7 @@ describe("ThreadView follow-up visibility", () => {
     expect(sendMessage).toHaveBeenCalledWith(session.id, { text: PROMPT }, "send", {
       clientMessageId: expect.any(String),
     });
-    expect(composer.value).toBe("");
+    expect(readComposerText(composer)).toBe("");
   });
 
   it("hides follow-up suggestion when transcript has an in-progress approval_request", async () => {

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { startE2eServer } from "./support/server";
 
@@ -369,14 +370,14 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
     await page.context().setOffline(true);
     await expect(submit).toBeDisabled();
     await input.press("Enter");
-    await expect(input).toHaveValue(offlineDraft);
+    await expectComposerValue(input, offlineDraft);
     expect(sendPosts).toEqual([]);
     expect(promptLines()).toEqual([]);
     expect(await storedWith("OFFLINE_C10")).toBe(0);
 
     await page.context().setOffline(false);
     await expect(submit).toBeEnabled();
-    await expect(input).toHaveValue(offlineDraft);
+    await expectComposerValue(input, offlineDraft);
     expect(sendPosts).toEqual([]);
 
     const retried = page.waitForResponse(
@@ -389,7 +390,7 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
     await expect(page.getByTestId("bot-runs-list")).toContainText("네트워크 응답 완료", {
       timeout: 20_000,
     });
-    await expect(input).toHaveValue("");
+    await expectComposerValue(input, "");
     expect(sendPosts).toHaveLength(1);
     expect(JSON.parse(sendPosts[0] ?? "{}").content).toBe(offlineDraft);
     expect(await storedWith("OFFLINE_C10")).toBe(1);

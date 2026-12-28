@@ -2,6 +2,7 @@ import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 
 import { join, sep } from "node:path";
 import { SessionSnapshot } from "@codeden/contracts";
 import { expect, test } from "@playwright/test";
+import { COMPOSER_EDITOR_SELECTOR, expectComposerValue } from "./support/composer";
 import { openOrchestratorChat } from "./support/orchestrator-chat";
 import { type E2eServer, makeTempRepo, startE2eServer } from "./support/server";
 
@@ -137,14 +138,14 @@ test.describe("C20 Home PM direct request provenance, isolation, sync, and guard
     const orchestratorId = await openOrchestratorChat(page, server);
 
     const sameQuestion = "C20 동일 질문 상태 브리핑 확인";
-    const box = page.locator("textarea").first();
+    const box = page.locator(COMPOSER_EDITOR_SELECTOR).first();
     await expect(box).toBeVisible();
     await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
     await box.fill("/pm");
     const select = page.getByTestId("home-project-target-select");
     await expect(select).toBeVisible();
     await select.selectOption(projectA.id);
-    await expect(box).toHaveValue("");
+    await expectComposerValue(box, "");
     await box.fill(sameQuestion);
 
     const [resA] = await Promise.all([
@@ -358,14 +359,14 @@ test.describe("C20 Home PM direct request provenance, isolation, sync, and guard
       await roPage.goto(`http://${readonlySession.boundHost}/sessions/${orchestratorId}`, {
         waitUntil: "domcontentloaded",
       });
-      const roBox = roPage.locator("textarea").first();
+      const roBox = roPage.locator(COMPOSER_EDITOR_SELECTOR).first();
       await expect(roBox).toBeVisible();
       await expect(roPage.getByTestId("home-project-target-picker")).toHaveCount(0);
       await roBox.fill("/pm");
       const roSelect = roPage.getByTestId("home-project-target-select");
       await expect(roSelect).toBeVisible();
       await roSelect.selectOption(projectA.id);
-      await expect(roBox).toHaveValue("");
+      await expectComposerValue(roBox, "");
       await roBox.fill("읽기 전용 UI 요청");
       const [roUiRes] = await Promise.all([
         roPage.waitForResponse((res) =>
@@ -416,7 +417,7 @@ test.describe("C20 Home PM direct request provenance, isolation, sync, and guard
     await expect(homeSelect).toBeVisible();
     await expect(homeSelect).toHaveValue(projectB.id);
     await homeSelect.selectOption(projectA.id);
-    const homeBox = page.locator("textarea").first();
+    const homeBox = page.locator(COMPOSER_EDITOR_SELECTOR).first();
     await expect(homeBox).toBeVisible();
     const retryQuestion = "오프라인 후 재시도 PM 지시";
 
@@ -430,7 +431,7 @@ test.describe("C20 Home PM direct request provenance, isolation, sync, and guard
         "offline",
       );
       await expect(page.getByTestId("home-project-error-time")).toBeVisible();
-      await expect(homeBox).toHaveValue(retryQuestion);
+      await expectComposerValue(homeBox, retryQuestion);
       expect(readStubInvocations(stubLog)).toHaveLength(invocationsBeforeOffline);
       expect(await fetchSessionTurnTexts(server, receiptA.sessionId)).toEqual([sameQuestion]);
     } finally {
@@ -571,7 +572,7 @@ test.describe("Home ambiguous_project_target server A2UI choice_list E2E (#2244)
 
       await page.goto(isolatedServer.launchUrl, { waitUntil: "domcontentloaded" });
       const orchestratorId = await openOrchestratorChat(page, isolatedServer);
-      const box = page.locator("textarea").first();
+      const box = page.locator(COMPOSER_EDITOR_SELECTOR).first();
       await expect(box).toBeVisible();
       await expect(box).toBeEnabled();
       const targetPicker = page.getByTestId("home-project-target-picker");
@@ -583,7 +584,7 @@ test.describe("Home ambiguous_project_target server A2UI choice_list E2E (#2244)
       await expect(targetPicker).toHaveAttribute("data-selected", "false");
       await expect(targetSelect).toHaveValue("");
       await box.fill("");
-      await expect(box).toHaveValue("");
+      await expectComposerValue(box, "");
       await expect(targetPicker).toHaveCount(0);
 
       const rawProjectPaths = [projectFirst.path, projectSecond.path];
@@ -791,7 +792,7 @@ test.describe("Home ambiguous_project_target server A2UI choice_list E2E (#2244)
         ambiguousQuestion,
       ]);
 
-      const activeBox = page.locator("textarea").first();
+      const activeBox = page.locator(COMPOSER_EDITOR_SELECTOR).first();
       await expect(activeBox).toBeVisible();
       await activeBox.fill("/pm SharedApp 취소할 요청");
       const [cancelAmbigRes] = await Promise.all([

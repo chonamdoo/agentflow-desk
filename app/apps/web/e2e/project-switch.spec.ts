@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { type LoopbackProxy, startLoopbackProxy } from "./support/loopback-proxy";
 import { makeTempRepo, startE2eServer } from "./support/server";
 
@@ -83,7 +84,7 @@ fi
         },
       });
       const draft = page.getByTestId("new-session");
-      const input = draft.locator("textarea").first();
+      const input = draft.locator("[data-composer-editor]").first();
       const check = async (p: typeof a) => {
         await expect(page).toHaveURL(`${origin}/projects/${p.id}/new`);
         await expect(draft.locator('[data-preflight="model"]')).toContainText(p.model);
@@ -125,7 +126,7 @@ fi
       const send = draft.getByRole("button", { name: /^(전송|Send)$/ });
       if (lateAt === "A again") {
         await go(a);
-        await expect(input).toHaveValue(text);
+        await expectComposerValue(input, text);
         await input.fill("");
         await input.fill(text);
         await expect(send).toBeDisabled();
@@ -139,12 +140,12 @@ fi
       await expect.poll(() => readFileSync(calls, "utf8")).toContain(a.model);
       await expect(page.getByText(/^(세션을 만들었어요|Session created)$/)).toBeVisible();
       await check(lateAt === "B" ? b : a);
-      await expect(input).toHaveValue(text);
+      await expectComposerValue(input, text);
       await expect(send).toBeEnabled();
       await draft.screenshot({ path: testInfo.outputPath("project-b.png") });
       const run = async (p: typeof a) => {
         await check(p);
-        await expect(input).toHaveValue(text);
+        await expectComposerValue(input, text);
         await input.press("Enter");
         await expect(page).toHaveURL(/\/sessions\/[^/]+$/);
         await expect(page.getByText(`confirmed-${p.model}`, { exact: true }).first()).toBeVisible();
@@ -162,7 +163,7 @@ fi
       const second = await run(b);
       expected.push(b);
       await go(a);
-      await expect(input).toHaveValue("");
+      await expectComposerValue(input, "");
       for (const [id, p] of [
         [first, a],
         [second, b],

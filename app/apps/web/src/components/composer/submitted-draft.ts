@@ -24,11 +24,15 @@ export function clearSubmittedDraft(key: string, submitted: Draft, epoch: number
     current.attachments === submitted.attachments
       ? submitted.attachments
       : current.attachments.filter((file) => submitted.attachments.some((a) => a.id === file.id));
-  if (!current.pmIssue && current.text === text && current.attachments.length === removed.length) {
+  const fullMatch =
+    current.text === text && current.attachments.length === removed.length;
+  const segments = fullMatch ? submitted.segments : undefined;
+  if (!current.pmIssue && fullMatch) {
     store.clear(key);
   } else {
     if (text) store.setText(key, "");
     for (const file of removed) store.removeAttachment(key, file.id);
+    store.bumpClearVersion(key);
   }
   return (error: unknown) => {
     if (
@@ -36,6 +40,12 @@ export function clearSubmittedDraft(key: string, submitted: Draft, epoch: number
       (error instanceof ApiRequestError && error.status === 401)
     )
       return;
-    restoreFailedDraft(key, { ...submitted, text, attachments: removed });
+    const restored: Draft = { ...submitted, text, attachments: removed };
+    if (segments !== undefined) {
+      restored.segments = segments;
+    } else {
+      delete restored.segments;
+    }
+    restoreFailedDraft(key, restored);
   };
 }

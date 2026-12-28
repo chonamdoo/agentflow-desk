@@ -124,7 +124,7 @@ describe("RoleChat before the role session exists", () => {
         .setText(roleDraftKey("pm", "p-storefront"), "What is in this screenshot?"),
     );
     pasteImage(screen.getByRole("textbox", { name: "Message" }));
-    await screen.findByRole("button", { name: "image.png 제거" });
+    await screen.findByRole("button", { name: "Remove image 1, image.png" });
 
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
@@ -132,7 +132,7 @@ describe("RoleChat before the role session exists", () => {
       "pm",
       "p-storefront",
       {
-        text: "What is in this screenshot?",
+        text: "What is in this screenshot?[Image #1]",
         attachments: [pastedImage],
       },
       "queue",

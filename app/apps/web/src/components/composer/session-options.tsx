@@ -22,6 +22,7 @@ import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 import { ChecksToggle } from "./checks-toggle";
 import { ContextWindow } from "./context-window";
+import { getEffortShortcutLabel } from "./effort-shortcut";
 import { PickerFooterAction } from "./model-picker/footer";
 import { roleSwitchHint } from "./model-picker/logic";
 import { ModelPicker } from "./model-picker/model-picker";
@@ -257,6 +258,7 @@ export function SessionOptions({
             : undefined
         }
         shortcut
+        effortShortcutLabel={running || sending ? null : getEffortShortcutLabel()}
         showServiceTier
         openRequest={pickerRequest}
         onChange={(next) => {

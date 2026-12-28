@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 let server: E2eServer;
@@ -133,7 +134,7 @@ test.describe("a turn the provider rejects for authentication", () => {
     await expect(details.getByText(headline).first()).toBeVisible();
     await expect(signIn).toBeVisible();
 
-    const draft = page.locator(".message-box textarea.message-body");
+    const draft = page.locator(".message-box .message-body");
     await draft.fill("확인 후 이어서 작업해 줘");
     await signIn.click();
     const dialog = page.getByRole("dialog");
@@ -148,6 +149,6 @@ test.describe("a turn the provider rejects for authentication", () => {
     await recheck;
     await expect(dialog).toBeHidden();
     await expect(page).toHaveURL(`${server.url}/sessions/${sid}`);
-    await expect(draft).toHaveValue("확인 후 이어서 작업해 줘");
+    await expectComposerValue(draft, "확인 후 이어서 작업해 줘");
   });
 });

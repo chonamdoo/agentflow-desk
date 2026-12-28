@@ -13,6 +13,7 @@ import { ProjectlessNewSessionPage } from "@/routes/new-session";
 import { SessionPage } from "@/routes/session";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
+import { setComposerText } from "./composer-test-helpers";
 import { renderWithClient } from "./utils";
 
 function clientWithMode(mode: string): CodeDenClient {
@@ -128,7 +129,7 @@ it("lets a brand-new user with no projects start their first orchestrator chat f
 
   renderWithClient(<ProjectlessNewSessionPage />, client, { withRouter: true });
   const input = await screen.findByRole("textbox");
-  fireEvent.change(input, { target: { value: "안녕하세요" } });
+  setComposerText(input, "안녕하세요");
   fireEvent.keyDown(input, { key: "Enter" });
   await waitFor(() =>
     expect(sendSpy).toHaveBeenCalledWith(

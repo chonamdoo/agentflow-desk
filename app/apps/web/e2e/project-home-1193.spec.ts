@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { expectComposerValue, readComposerValue } from "./support/composer";
 import { assertNoStandaloneBotComposerContext } from "./support/composer-context-check";
 import { openOrchestratorChat } from "./support/orchestrator-chat";
 import { type E2eServer, startE2eServer } from "./support/server";
@@ -150,7 +151,7 @@ async function expectRoomControls(page: Page) {
   const submit = page.getByTestId("room-composer-submit-btn");
   await reply.scrollIntoViewIfNeeded();
   await assertNoStandaloneBotComposerContext(form, `room-controls-${page.viewportSize()!.width}`);
-  const initialValue = await input.inputValue();
+  const initialValue = await readComposerValue(input);
   const wasEmpty = initialValue.trim().length === 0;
   if (wasEmpty) {
     await expect(submit).toBeVisible();
@@ -241,12 +242,12 @@ async function expectStartComposer(page: Page, project?: string, expectTarget = 
   const field = composer.locator(".message-body");
   expect(await field.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
   if (
-    await field.evaluate(
-      (el) =>
-        el.matches(":focus") &&
-        el instanceof HTMLTextAreaElement &&
-        el.selectionStart === el.value.length,
-    )
+    await field.evaluate((el) => {
+      if (!el.matches(":focus")) return false;
+      if (el instanceof HTMLTextAreaElement) return el.selectionStart === el.value.length;
+      const sel = window.getSelection();
+      return Boolean(sel && sel.isCollapsed);
+    })
   ) {
     await expect
       .poll(() =>
@@ -483,11 +484,11 @@ for (const theme of ["dark", "light"] as const) {
           await expectSelectedCandidate(page.getByRole("listbox"));
           await capture("mention-" + width);
           await bot.tap();
-          await expect(field).toHaveValue("검토 @bot-qa-check ");
+          await expectComposerValue(field, "검토 @bot-qa-check ");
           await expect(page.getByRole("listbox")).toBeHidden();
           await field.fill("@없는봇");
           await field.press("Enter");
-          await expect(field).toHaveValue("@없는봇");
+          await expectComposerValue(field, "@없는봇");
           await field.fill("/");
           const list = page.getByRole("listbox");
           await expect(list.getByRole("option").first()).toBeVisible();
@@ -520,13 +521,14 @@ for (const theme of ["dark", "light"] as const) {
         await captureOtherSizes("overwrite", () => expect(dialog).toBeInViewport());
         await dialog.getByTestId("starter-overwrite-keep").click();
         await expect(dialog).toBeHidden();
-        await expect(composer).toHaveValue(originalDraft);
+        await expectComposerValue(composer, `${originalDraft}[Image #1]`);
 
         await page.getByTestId("pm-starter-todo").click();
         await expect(dialog).toBeVisible();
         await dialog.getByTestId("starter-overwrite-append").click();
-        await expect(composer).toHaveValue(
-          `${originalDraft}\n다음에 할 일을 정리해 줘. 지금 확인해야 할 순서와 빠진 점을 먼저 알려 줘.`,
+        await expectComposerValue(
+          composer,
+          `${originalDraft}[Image #1]\n다음에 할 일을 정리해 줘. 지금 확인해야 할 순서와 빠진 점을 먼저 알려 줘.`,
         );
         await expect(page.getByRole("button", { name: "note.png 제거" })).toBeVisible();
 
@@ -535,17 +537,18 @@ for (const theme of ["dark", "light"] as const) {
         await capture("undo-1280");
         await captureOtherSizes("undo", () => undo.scrollIntoViewIfNeeded());
         await undo.click();
-        await expect(composer).toHaveValue(originalDraft);
+        await expectComposerValue(composer, `${originalDraft}[Image #1]`);
         await expect(page.getByRole("button", { name: "note.png 제거" })).toBeVisible();
 
         await page.getByTestId("pm-starter-writing").click();
         await expect(dialog).toBeVisible();
         await dialog.getByTestId("starter-overwrite-replace").click();
-        await expect(composer).toHaveValue(
-          "이 프로젝트에서 정리할 글을 자연스럽게 다듬어 줘. 원본을 바꾸지 말고 수정 제안만 먼저 보여 줘.",
+        await expectComposerValue(
+          composer,
+          "[Image #1]이 프로젝트에서 정리할 글을 자연스럽게 다듬어 줘. 원본을 바꾸지 말고 수정 제안만 먼저 보여 줘.",
         );
         await page.getByTestId("starter-undo-replace").click();
-        await expect(composer).toHaveValue(originalDraft);
+        await expectComposerValue(composer, `${originalDraft}[Image #1]`);
         await page.getByRole("button", { name: "note.png 제거" }).click();
         await composer.fill("");
         expect(writeRequests).toHaveLength(0);
@@ -582,14 +585,14 @@ for (const theme of ["dark", "light"] as const) {
         );
         await capture("project-switch");
         await captureOtherSizes("project-switch", () =>
-          expect(pmComposer).toHaveValue("예약 전용 초안"),
+          expectComposerValue(pmComposer, "예약 전용 초안"),
         );
         await linkB.click();
         await expect(page.getByTestId("pm-project-context-pill")).toHaveAttribute(
           "title",
           "녹취 기록",
         );
-        await expect(page.getByLabel("메시지", { exact: true })).toHaveValue("");
+        await expectComposerValue(page.getByLabel("메시지", { exact: true }), "");
 
         const linkA = page.locator(`aside a[href="/projects/${projA?.id}"]`).first();
         await linkA.click();
@@ -597,7 +600,7 @@ for (const theme of ["dark", "light"] as const) {
           "title",
           "예약 안내문 교정",
         );
-        await expect(page.getByLabel("메시지", { exact: true })).toHaveValue("예약 전용 초안");
+        await expectComposerValue(page.getByLabel("메시지", { exact: true }), "예약 전용 초안");
         expect(writeRequests).toHaveLength(0);
       });
 
@@ -697,7 +700,7 @@ for (const theme of ["dark", "light"] as const) {
         await guide.getByTestId("pm-starter-status").tap();
         await expect(input).toBeFocused();
         await expect(input).toBeInViewport({ ratio: 1 });
-        await expect(input).not.toHaveValue("");
+        await expect.poll(() => readComposerValue(input)).not.toBe("");
         await page.setViewportSize({ width: 1440, height: 900 });
       });
 
@@ -870,7 +873,7 @@ for (const theme of ["dark", "light"] as const) {
             form,
             `private-bot-${page.viewportSize()!.width}`,
           );
-          const initialValue = await promptInput.inputValue();
+          const initialValue = await readComposerValue(promptInput);
           const wasEmpty = initialValue.trim().length === 0;
           if (wasEmpty) {
             await expect(submitButton).toBeVisible();
@@ -910,7 +913,7 @@ for (const theme of ["dark", "light"] as const) {
         const tools = page.locator(".message-tools");
         const model = tools.locator('button[data-composer-picker="model"]');
         const permissions = page.locator('button[data-composer-picker="permissions"]');
-        const draft = page.locator("textarea").first();
+        const draft = page.locator("[data-composer-editor]").first();
         await draft.fill("보내기 전 권한 확인");
         const submit = page.getByRole("button", { name: "전송", exact: true });
         await expect(submit).toBeEnabled();
@@ -948,7 +951,7 @@ for (const theme of ["dark", "light"] as const) {
         await expect(page.getByTestId("home-project-target-label")).toHaveText("프로젝트 지정");
         const picker = page.getByTestId("home-project-target-select");
         await picker.selectOption(project.id);
-        await expect(message).toHaveValue("");
+        await expectComposerValue(message, "");
         await expect(page.getByTestId("home-project-target-label")).toHaveText(project.name);
         await expect(page.getByTestId("home-project-target-clear")).toBeVisible();
         const content = "표지판 위치를 확인해 줘.";
@@ -959,7 +962,7 @@ for (const theme of ["dark", "light"] as const) {
         const blocked = "프로젝트 담당자 직접 요청에는 첨부 파일을 함께 보낼 수 없어요";
         await expect(page.getByTestId("home-project-request-error")).toContainText(blocked);
         await expect(page.getByText(blocked)).toHaveCount(1);
-        await expect(message).toHaveValue(content);
+        await expectComposerValue(message, content);
         await expect(picker).toHaveValue(project.id);
         await expect(remove).toBeVisible();
         expect(writeRequests).toHaveLength(writesBefore);
@@ -968,7 +971,7 @@ for (const theme of ["dark", "light"] as const) {
         await captureOtherSizes("pm-attachment-blocked", () => expectHomeTargetAboveComposer(page));
         await remove.tap();
         await expect(remove).toBeHidden();
-        await expect(message).toHaveValue(content);
+        await expectComposerValue(message, content);
         const res = await send("/orchestration/home/project-request", () => message.press("Enter"));
         expect(writeRequests).toHaveLength(writesBefore + 1);
         expect(res.request().postDataJSON()).toMatchObject({
@@ -1004,7 +1007,7 @@ for (const theme of ["dark", "light"] as const) {
         await openOrchestratorChat(page, server);
         await resize({ width: 360, height: 740 });
         const field = page.getByLabel("메시지", { exact: true });
-        await expect(field).toHaveValue("");
+        await expectComposerValue(field, "");
         const target = page.getByTestId("home-project-target-select");
         await expect(target).toHaveValue(project.id);
         await expect(page.getByTestId("home-project-target-label")).toHaveText(project.name);
@@ -1020,11 +1023,11 @@ for (const theme of ["dark", "light"] as const) {
         await expect(candidates.getByRole("group", { name: "파일" })).toHaveCount(0);
         await capture("home-bots");
         await choice.tap();
-        await expect(field).toHaveValue("@bot-qa-check ");
+        await expectComposerValue(field, "@bot-qa-check ");
         expect(writeRequests).toHaveLength(writes);
         const task = "이번 주 점검 일정을 정리해 줘.";
         await field.pressSequentially("QA");
-        await expect(field).toHaveValue("@bot-qa-check QA");
+        await expectComposerValue(field, "@bot-qa-check QA");
         await field.fill("@bot-qa-check " + task);
         const response = await send("/orchestration/orchestrator/messages", () =>
           page.locator("[data-composer-submit]").tap(),

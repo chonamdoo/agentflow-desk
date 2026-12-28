@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { COMPOSER_EDITOR_SELECTOR, expectComposerValue } from "./support/composer";
 import { startE2eServer } from "./support/server";
 
 test("blocked discovered default stays visible and a policy change preserves the draft", async ({
@@ -87,7 +88,7 @@ fi
     });
     await page.goto(`${server.url}/projects/${project.id}/new`);
     const draft = page.getByTestId("new-session");
-    const input = draft.locator("textarea").first();
+    const input = draft.locator(COMPOSER_EDITOR_SELECTOR).first();
     const notice = draft.getByTestId("draft-policy");
     const model = draft.locator('[data-preflight="model"]');
     await expect(model).toContainText(blocked);
@@ -95,7 +96,7 @@ fi
     await expect(suggestion).toBeVisible();
     await input.fill("keep this draft");
     await input.press("Enter");
-    await expect(input).toHaveValue("keep this draft");
+    await expectComposerValue(input, "keep this draft");
     await draft
       .locator('input[type="file"]')
       .first()
@@ -116,7 +117,7 @@ fi
     expect(response.status()).toBe(409);
     expect((await response.json()).error.code).toBe("model_not_allowed");
     await expect(file).toBeVisible();
-    await expect(input).toHaveValue("keep this draft");
+    await expectComposerValue(input, "keep this draft");
     await expect(model).toContainText(allowed);
     expect(readFileSync(log, "utf8")).toBe("");
     await expect(notice).toContainText(allowed);

@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { expectComposerValue, readComposerValue } from "./support/composer";
 import { providerBin } from "./support/account-probe";
 import { startE2eServer } from "./support/server";
 
@@ -66,7 +67,7 @@ for (const surface of ["wide", "touch"]) {
             expect(calls()).toEqual([]);
           };
           const root = page.getByTestId("new-session");
-          const input = root.locator("textarea").first();
+          const input = root.locator("[data-composer-editor]").first();
           const run = page.getByTestId("starter-card-run_project");
           const send = root.getByRole("button", { name: /^(Send|전송|보내기)$/ });
           const capture = async (state: string) => {
@@ -99,7 +100,7 @@ for (const surface of ["wide", "touch"]) {
           await input.fill("SC6_SYN_BLOCKED");
           await expect(send).toBeDisabled();
           await input.press("Enter");
-          await expect(input).toHaveValue("SC6_SYN_BLOCKED");
+          await expectComposerValue(input, "SC6_SYN_BLOCKED");
           await capture("blocked");
           await unsent();
           await input.fill("");
@@ -108,7 +109,7 @@ for (const surface of ["wide", "touch"]) {
           await expect(run).toBeEnabled();
           await activate("starter-card-run_project");
           await expect(page.getByTestId("new-session-starters-collapsed")).toBeVisible();
-          const template = await input.inputValue();
+          const template = await readComposerValue(input);
           expect(template.length).toBeGreaterThan(20);
           const text = `${template} SC6_SYN_EDIT`;
           await input.fill(text);
