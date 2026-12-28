@@ -380,15 +380,16 @@ fun NaraSheet(
     val dismissAction: () -> Unit = {
         if (controller != null) controller.closeSheet(sheetId) else currentOnDismiss()
     }
-    LocalNaraBackHandler.current?.invoke(true, onBack ?: dismissAction)
 
     val tokens = AgentFlowTokens.colors
     AgentFlowModalBottomSheet(
         onDismissRequest = dismissAction,
         modifier = modifier.testTag("nara-part-sheet"),
+        shouldDismissOnBackPress = onBack == null,
         containerColor = containerColor,
         contentWindowInsets = { WindowInsets(0) },
     ) {
+        LocalNaraBackHandler.current?.invoke(true, onBack ?: dismissAction)
         Column(
             modifier = Modifier
                 .fillMaxWidth()

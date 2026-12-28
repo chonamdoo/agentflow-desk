@@ -275,7 +275,7 @@ internal fun LiveSurfaceMirrorContent(
     val showBack = canInteract && active.actions.back && active.kind != LiveSurfaceKind.IOS
     val showRecents = canInteract && active.actions.swipe &&
         (active.kind == LiveSurfaceKind.ANDROID || active.kind == LiveSurfaceKind.IOS)
-    val viewportInteractive = canInteract && !switcherOpen && !moreOpen
+    val viewportInteractive = canInteract && !switcherOpen && !moreOpen && !state.pickerOpen
     val currentOnTap by rememberUpdatedState(onTap)
     val currentOnSwipe by rememberUpdatedState(onSwipe)
     val canCapture = frameBytes != null && frameBytes.isNotEmpty() &&

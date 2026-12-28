@@ -22,6 +22,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
@@ -666,6 +668,7 @@ class NaraLiveActivityMirroringPolishTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         Dispatchers.setMain(dispatcher)
         try {
+            val closedStreams = mutableListOf<String>()
             val deleted = mutableListOf<String>()
             val s1 = LiveSurfaceSummary(
                 surfaceId = "s-1",
@@ -703,7 +706,9 @@ class NaraLiveActivityMirroringPolishTest {
                         override fun sendInput(controlEpoch: Long, action: com.agentflow.mobile.core.model.LiveSurfaceInputAction): String? = "1"
                         override fun pause(reason: String): Boolean = true
                         override fun resume(): Boolean = true
-                        override fun close(reason: String) = Unit
+                        override fun close(reason: String) {
+                            closedStreams += reason
+                        }
                     },
                 )
             }
@@ -726,11 +731,16 @@ class NaraLiveActivityMirroringPolishTest {
 
             vm.switchToPicker()
             runCurrent()
-            assertFalse(vm.state.value.isOpen)
+            assertTrue(vm.state.value.isOpen)
             assertTrue(vm.state.value.pickerOpen)
+            assertTrue(closedStreams.isEmpty())
 
-            vm.openOverlay("s-1")
+            vm.closePicker()
             runCurrent()
+            assertTrue(vm.state.value.isOpen)
+            assertFalse(vm.state.value.pickerOpen)
+            assertTrue(closedStreams.isEmpty())
+
             vm.stopSurface("s-1")
             runCurrent()
             assertEquals(listOf("s-1"), deleted)
@@ -863,5 +873,174 @@ class NaraLiveActivityMirroringPolishTest {
         } finally {
             Dispatchers.resetMain()
         }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun stopSurfaceDoesNotTreatDisconnectOrTransientErrorAsDeletedAndRestoresOn500() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val s1 = LiveSurfaceSummary(
+                surfaceId = "s-1",
+                sessionId = "sess-1",
+                kind = LiveSurfaceKind.ANDROID,
+                state = LiveSurfaceState.LIVE,
+                displayName = "Pixel 8",
+                canControl = true,
+            )
+            val deleteGate = CompletableDeferred<Result<Unit>>()
+            var streamListener: LiveSurfaceEventListener? = null
+            var listCalls = 0
+            val repo = object : LiveSurfaceRepository {
+                override suspend fun listSurfaces(sessionId: String): Result<List<LiveSurfaceSummary>> {
+                    listCalls += 1
+                    return Result.success(listOf(s1))
+                }
+                override suspend fun createSurface(
+                    sessionId: String,
+                    kind: LiveSurfaceKind,
+                    targetId: String?,
+                ): Result<LiveSurfaceSummary> = Result.success(s1)
+                override suspend fun deleteSurface(surfaceId: String): Result<Unit> = deleteGate.await()
+                override suspend fun listAndroidTargets(): Result<List<LiveSurfaceTarget>> =
+                    Result.success(emptyList())
+                override suspend fun issueTicket(surfaceId: String): Result<LiveSurfaceTicket> =
+                    Result.success(LiveSurfaceTicket(surfaceId, "t", "/ws", "", 30L, "live_surface", true))
+                override fun openStream(
+                    ticket: LiveSurfaceTicket,
+                    listener: LiveSurfaceEventListener,
+                ): Result<LiveSurfaceStreamSession> {
+                    streamListener = listener
+                    return Result.success(
+                        object : LiveSurfaceStreamSession {
+                            override fun claimControl(expectedEpoch: Long): Boolean = true
+                            override fun releaseControl(controlEpoch: Long): Boolean = true
+                            override fun sendInput(
+                                controlEpoch: Long,
+                                action: com.agentflow.mobile.core.model.LiveSurfaceInputAction,
+                            ): String? = "1"
+                            override fun pause(reason: String): Boolean = true
+                            override fun resume(): Boolean = true
+                            override fun close(reason: String) = Unit
+                        },
+                    )
+                }
+            }
+            val vm = LiveSurfaceViewModel(repo)
+            vm.attachSession("sess-1", ALL_LIVE_CAPABILITIES, isReadOnly = false)
+            runCurrent()
+            vm.openOverlay("s-1")
+            runCurrent()
+            streamListener?.onConnected()
+            runCurrent()
+            val listsBeforeStop = listCalls
+
+            vm.stopSurface("s-1")
+            runCurrent()
+            streamListener?.onError("internal_error", "transient", true)
+            runCurrent()
+            streamListener?.onDisconnected("network drop")
+            runCurrent()
+            assertEquals("s-1", vm.state.value.activeSurfaceId)
+            assertTrue(vm.state.value.surfaces.any { it.surfaceId == "s-1" })
+            assertTrue(vm.state.value.isOpen)
+            assertEquals(LiveSurfaceConnectionStatus.CONNECTED, vm.state.value.connectionStatus)
+            assertFalse(vm.state.value.noticeMessage == "미러링을 종료했어요.")
+
+            deleteGate.complete(Result.failure(LiveSurfaceHttpException(500, "server error", "internal_error")))
+            runCurrent()
+            assertTrue(listCalls > listsBeforeStop)
+            assertTrue(vm.state.value.surfaces.any { it.surfaceId == "s-1" })
+            assertEquals("s-1", vm.state.value.activeSurfaceId)
+            assertEquals(LiveSurfaceConnectionStatus.DISCONNECTED, vm.state.value.connectionStatus)
+            assertTrue(!vm.state.value.errorMessage.isNullOrBlank())
+            assertFalse(vm.state.value.noticeMessage == "미러링을 종료했어요.")
+            vm.detachSession()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun projectSessionScreenShowsScrollToBottomOverlayWithQuestionDockWithoutShrinkingList() {
+        val messages = (1..30).map { idx ->
+            com.agentflow.mobile.core.model.ProjectSessionMessage(
+                messageId = "m-$idx",
+                role = if (idx % 2 == 0) com.agentflow.mobile.core.model.BotChatRole.ASSISTANT else com.agentflow.mobile.core.model.BotChatRole.USER,
+                content = "긴 대화 내용 항목 $idx 입니다. 스크롤해서 맨 위로 올라갔을 때 하단 버튼이 겹치지 않고 유지되는지 확인합니다.",
+            )
+        }
+        val questionMessage = com.agentflow.mobile.core.model.ProjectSessionMessage(
+            messageId = "m-q",
+            role = com.agentflow.mobile.core.model.BotChatRole.ASSISTANT,
+            content = "확인할 질문입니다.",
+            userQuestion = com.agentflow.mobile.core.model.SessionUserQuestion(
+                requestId = "req-1",
+                status = "in_progress",
+                questions = persistentListOf(
+                    com.agentflow.mobile.core.model.SessionQuestion(
+                        id = "q1",
+                        question = "어느 방식을 사용할까요?",
+                        options = persistentListOf(
+                            com.agentflow.mobile.core.model.SessionQuestionOption(id = "o1", label = "오버레이"),
+                            com.agentflow.mobile.core.model.SessionQuestionOption(id = "o2", label = "기존"),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val liveState = LiveSurfaceUiState(
+            sessionId = "sess-overlay-dock",
+            capabilities = ALL_LIVE_CAPABILITIES,
+            isReadOnly = false,
+            surfaces = persistentListOf(
+                LiveSurfaceSummary(
+                    surfaceId = "s-1",
+                    sessionId = "sess-overlay-dock",
+                    kind = LiveSurfaceKind.ANDROID,
+                    state = LiveSurfaceState.LIVE,
+                    displayName = "Pixel 8",
+                    canControl = true,
+                ),
+            ),
+            activeSurfaceId = "s-1",
+        )
+        val baseState = ProjectSessionUiState(
+            sessionId = "sess-overlay-dock",
+            session = ProjectSessionSummary("sess-overlay-dock", projectId = "", title = "오버레이 테스트", status = "idle"),
+            messages = (messages + questionMessage).let { kotlinx.collections.immutable.persistentListOf(*it.toTypedArray()) },
+        )
+        compose.setContent {
+            AgentFlowTheme {
+                ProjectSessionScreen(
+                    state = baseState,
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                    onAnswerQuestion = { _, _ -> },
+                    liveSurfaceState = liveState,
+                )
+            }
+        }
+        compose.waitForIdle()
+        val listNode = compose.onNode(androidx.compose.ui.test.hasScrollToIndexAction())
+        val initialHeight = listNode.getUnclippedBoundsInRoot().height
+        listNode.performTouchInput { swipeDown() }
+        compose.waitForIdle()
+        listNode.performTouchInput { swipeDown() }
+        compose.waitUntil(timeoutMillis = 5_000L) {
+            compose.onAllNodesWithTag("nara-scroll-to-bottom-btn").fetchSemanticsNodes().isNotEmpty()
+        }
+        val scrolledHeight = listNode.getUnclippedBoundsInRoot().height
+        assertEquals(initialHeight.value, scrolledHeight.value, 0.5f)
+        compose.onAllNodesWithTag("nara-live-activity-pill").assertCountEquals(0)
+        compose.onNodeWithTag("nara-scroll-to-bottom-btn").assertIsDisplayed()
     }
 }

@@ -155,6 +155,7 @@ class LiveSurfaceViewModel internal constructor(
     private var suspendedSurfaceId: String? = null
     private var failureBeforeRestore: String? = null
     private var stoppingSurfaceId: String? = null
+    private var closePickerOnSwitch: Boolean = false
 
     private sealed interface PendingControlAction {
         data class Key(val key: LiveSurfaceKey) : PendingControlAction
@@ -241,12 +242,15 @@ class LiveSurfaceViewModel internal constructor(
     fun openPicker() {
         val current = _state.value
         if (current.sessionId == null || !current.capabilities.isReported) return
+        closePickerOnSwitch = false
         _state.update { it.copy(pickerOpen = true, openFailure = null, targetChoices = persistentListOf()) }
         refreshSurfaces()
     }
 
     fun closePicker() {
         openSequence += 1L
+        closePickerOnSwitch = false
+        val resumeId = suspendedSurfaceId
         _state.update {
             it.copy(
                 pickerOpen = false,
@@ -254,6 +258,10 @@ class LiveSurfaceViewModel internal constructor(
                 openFailure = null,
                 targetChoices = persistentListOf(),
             )
+        }
+        if (resumeId != null && _state.value.isOpen && !userClosed && activeStream == null) {
+            suspendedSurfaceId = null
+            startStream(resumeId)
         }
     }
 
@@ -352,7 +360,15 @@ class LiveSurfaceViewModel internal constructor(
 
     private fun showOpened(surfaceId: String) {
         val before = _state.value
-        _state.update { it.copy(openingKind = null, openFailure = null) }
+        val hidePicker = closePickerOnSwitch
+        closePickerOnSwitch = false
+        _state.update {
+            it.copy(
+                openingKind = null,
+                openFailure = null,
+                pickerOpen = if (hidePicker) false else it.pickerOpen,
+            )
+        }
         if (before.isOpen && before.activeSurfaceId == surfaceId && activeStream != null) return
         openOverlay(surfaceId)
         if (before.isOpen) scheduleIdleRefresh()
@@ -525,6 +541,7 @@ class LiveSurfaceViewModel internal constructor(
     fun closeOverlay() {
         userClosed = true
         openSequence += 1L
+        closePickerOnSwitch = false
         suspendedSurfaceId = null
         failureBeforeRestore = null
         pendingControlClaim = false
@@ -551,28 +568,18 @@ class LiveSurfaceViewModel internal constructor(
     }
 
     fun switchToPicker() {
-        userClosed = true
-        openSequence += 1L
-        suspendedSurfaceId = null
-        failureBeforeRestore = null
-        pendingControlClaim = false
-        pendingControlAction = null
-        pendingTextInput = null
-        closeStreamOnly()
-        _frameBytes.value = null
+        val current = _state.value
+        if (current.sessionId == null || !current.capabilities.isReported) return
+        if (!current.isOpen) {
+            openPicker()
+            return
+        }
+        closePickerOnSwitch = true
         _state.update {
             it.copy(
-                isOpen = false,
                 pickerOpen = true,
-                connectionStatus = LiveSurfaceConnectionStatus.IDLE,
-                textInputOpen = false,
-                latestFrameHeader = null,
-                sensitiveRedacted = false,
-                deviceLocked = false,
-                holdsLocalControlLease = false,
-                errorMessage = null,
-                openingKind = null,
                 openFailure = null,
+                targetChoices = persistentListOf(),
             )
         }
         refreshSurfaces()
@@ -603,14 +610,20 @@ class LiveSurfaceViewModel internal constructor(
                         completeSurfaceRemoval(surfaceId, refreshAfter = true)
                         return@onFailure
                     }
-                    if (_state.value.activeSurfaceId == surfaceId) {
-                        _state.update {
-                            it.copy(
-                                errorMessage = error.message?.takeIf { msg -> msg.isNotBlank() }
-                                    ?: "미러링을 종료하지 못했어요.",
-                            )
-                        }
+                    val errText = error.message?.takeIf { msg -> msg.isNotBlank() }
+                        ?: "미러링을 종료하지 못했어요."
+                    _state.update {
+                        it.copy(
+                            connectionStatus = if (it.activeSurfaceId == surfaceId && activeStream == null && it.isOpen) {
+                                LiveSurfaceConnectionStatus.DISCONNECTED
+                            } else {
+                                it.connectionStatus
+                            },
+                            errorMessage = errText,
+                            noticeMessage = if (it.noticeMessage == "미러링을 종료했어요.") null else it.noticeMessage,
+                        )
                     }
+                    refreshSurfaces(preserveError = true)
                 }
         }
     }
@@ -896,6 +909,7 @@ class LiveSurfaceViewModel internal constructor(
         if (expectedSessionId != null && _state.value.sessionId != expectedSessionId) return
         sessionGeneration += 1L
         openSequence += 1L
+        closePickerOnSwitch = false
         suspendedSurfaceId = null
         failureBeforeRestore = null
         stoppingSurfaceId = null
@@ -1175,13 +1189,16 @@ class LiveSurfaceViewModel internal constructor(
                             val normalizedCode = code.trim().lowercase()
                             if (normalizedCode in TERMINAL_ERROR_CODES) {
                                 if (stoppingSurfaceId == surfaceId) {
-                                    completeSurfaceRemoval(surfaceId, refreshAfter = false)
+                                    closeStreamOnly()
                                 } else {
                                     handleTerminalStreamFailure(
                                         surfaceId = surfaceId,
                                         message = message.ifBlank { "실행 화면 연결이 종료됐어요." },
                                     )
                                 }
+                                return@launch
+                            }
+                            if (stoppingSurfaceId == surfaceId) {
                                 return@launch
                             }
                             val redacted = normalizedCode == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN
@@ -1220,8 +1237,22 @@ class LiveSurfaceViewModel internal constructor(
                     override fun onEnded(reasonCode: String?, message: String?) {
                         viewModelScope.launch {
                             if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
+                            val normalizedReason = reasonCode?.trim()?.lowercase()
                             if (stoppingSurfaceId == surfaceId) {
-                                completeSurfaceRemoval(surfaceId, refreshAfter = false)
+                                if (normalizedReason in TERMINAL_SURFACE_CLOSE_CODES) {
+                                    completeSurfaceRemoval(surfaceId, refreshAfter = false)
+                                } else {
+                                    closeStreamOnly()
+                                    _frameBytes.value = null
+                                    _state.update {
+                                        it.copy(
+                                            holdsLocalControlLease = false,
+                                            textInputOpen = false,
+                                            textInputDraft = "",
+                                            latestFrameHeader = null,
+                                        )
+                                    }
+                                }
                                 return@launch
                             }
                             handleTerminalStreamFailure(
@@ -1234,10 +1265,6 @@ class LiveSurfaceViewModel internal constructor(
                     override fun onDisconnected(reason: String?) {
                         viewModelScope.launch {
                             if (!isCurrentStream(expectedSessionGen, expectedStreamGen)) return@launch
-                            if (stoppingSurfaceId == surfaceId) {
-                                completeSurfaceRemoval(surfaceId, refreshAfter = false)
-                                return@launch
-                            }
                             activeStream = null
                             pendingControlClaim = false
                             pendingControlAction = null
@@ -1250,6 +1277,9 @@ class LiveSurfaceViewModel internal constructor(
                                     textInputDraft = "",
                                     latestFrameHeader = null,
                                 )
+                            }
+                            if (stoppingSurfaceId == surfaceId) {
+                                return@launch
                             }
                             scheduleReconnect(surfaceId, reason ?: "연결이 끊겼어요.")
                         }
@@ -1409,6 +1439,12 @@ class LiveSurfaceViewModel internal constructor(
         private const val NO_ANDROID_TARGET_MESSAGE: String =
             "켜진 Android 에뮬레이터가 없어요. 컴퓨터에서 에뮬레이터를 켠 뒤 다시 눌러 주세요."
         private val TERMINAL_TICKET_STATUSES: Set<Int> = setOf(401, 403, 404, 409, 410)
+        private val TERMINAL_SURFACE_CLOSE_CODES: Set<String> = setOf(
+            "surface_deleted",
+            "live_surface_closed",
+            "surface_ended",
+            "not_found",
+        )
         private val TERMINAL_ERROR_CODES: Set<String> = setOf(
             "live_surface_closed",
             "mobile_single_surface_limit",

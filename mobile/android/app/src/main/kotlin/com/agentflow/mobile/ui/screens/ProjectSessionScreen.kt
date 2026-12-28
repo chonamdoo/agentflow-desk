@@ -68,6 +68,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLayoutTier
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLiveActivityDevice
+import com.agentflow.mobile.core.designsystem.components.nara.NaraLiveActivityMode
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLiveActivityScrollDock
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLoadState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraInlineReportGroup
@@ -82,6 +83,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNo
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.components.nara.partitionInlineReportBlocks
+import com.agentflow.mobile.core.designsystem.components.nara.resolveNaraLiveActivityMode
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
@@ -577,17 +579,68 @@ fun ProjectSessionScreen(
                 .fillMaxWidth(),
         ) {
         val bodyAvailableHeight = maxHeight
+        val totalSubagents = state.subagents.items.size
+        val runningSubagents = state.subagents.items.count {
+            it.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS
+        }
+        val activeLiveSurface = liveSurfaceState?.takeIf { it.available && it.surfaces.isNotEmpty() }
+        val liveActivityDevice = activeLiveSurface?.let { ls ->
+            val active = ls.activeSurface
+            NaraLiveActivityDevice(
+                label = when {
+                    ls.isReconnecting -> "다시 연결 중 · ${active?.displayName ?: "기기"}"
+                    ls.isDisconnected -> "연결 끊김 · ${active?.displayName ?: "기기"}"
+                    ls.surfaces.size > 1 -> "기기 ${ls.surfaces.size}대"
+                    else -> active?.displayName ?: "기기 1대"
+                },
+                count = ls.surfaces.size,
+                isReconnecting = ls.isReconnecting,
+                isDisconnected = ls.isDisconnected,
+                isWeb = active?.kind == com.agentflow.mobile.core.model.LiveSurfaceKind.CHROME,
+                onClick = { onOpenLiveSurface?.invoke() },
+            )
+        }
+        val hideChromeForQuestion = (isPhoneFrame || isPhoneLandscape) && (
+            (canShowQuestionDock && (!activeDockState.collapsed || isCompactLandscape)) ||
+                hasExpandedAskCard
+        )
+        val showActivityInFooter = !state.isDeleted && (
+            lockReason == null || composerStays || lockReason == ProjectSessionComposerLockReason.READ_ONLY
+        )
+        val useLegacyChip = !hideChromeForQuestion && !canShowQuestionDock &&
+            showActivityInFooter && liveSurfaceChipSlot != null && liveSurfaceState == null
+        val showActivityOverlay = !hideChromeForQuestion && !canShowQuestionDock &&
+            showActivityInFooter && !useLegacyChip
+        val overlayDevice = if (showActivityOverlay) liveActivityDevice else null
+        val overlayActiveAgents = if (showActivityOverlay) runningSubagents else 0
+        val overlayTotalAgents = if (showActivityOverlay) totalSubagents else 0
+        val hasFloatingActivityPill = resolveNaraLiveActivityMode(
+            deviceCount = overlayDevice?.count ?: 0,
+            activeAgents = overlayActiveAgents,
+            totalAgents = overlayTotalAgents,
+            keyboardVisible = false,
+        ) != NaraLiveActivityMode.HIDDEN
         Column(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
         ChatScreenList(
             conversationKey = state.sessionId,
             hasMessages = state.messages.isNotEmpty(),
             scrollToLatestSignal = state.scrollToLatestSignal,
+            bottomPadding = if (hasFloatingActivityPill) {
+                NaraTouchMetrics.touchTarget + AgentFlowSpacing.s4u
+            } else {
+                AgentFlowSpacing.s6u
+            },
             showScrollToEndPill = false,
             onScrollToEndStateChanged = { visible, action ->
                 canScrollToBottom = visible
                 scrollToBottomAction = action
             },
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.fillMaxSize(),
             focus = searchHitFocus(
                 state = state,
                 itemId = focusItemId.takeIf { sessionSynced },
@@ -956,6 +1009,21 @@ fun ProjectSessionScreen(
                 }
             }
         }
+        NaraLiveActivityScrollDock(
+            device = overlayDevice,
+            activeAgents = overlayActiveAgents,
+            totalAgents = overlayTotalAgents,
+            onOpenAgents = { subagentSheetOpen = true },
+            canScrollToBottom = canScrollToBottom,
+            onScrollToBottom = { scrollToBottomAction?.invoke() },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(
+                    horizontal = AgentFlowSpacing.s3u,
+                    vertical = AgentFlowSpacing.s2u,
+                ),
+        )
+        }
         if (parityState.answerMenuNotice != null || parityState.answerMenuError != null) {
             Column(
                 modifier = Modifier
@@ -983,27 +1051,6 @@ fun ProjectSessionScreen(
             )
         }
         val hasPendingQuestion = state.messages.any { it.userQuestion?.isPending == true }
-        val totalSubagents = state.subagents.items.size
-        val runningSubagents = state.subagents.items.count {
-            it.status == com.agentflow.mobile.core.model.SubagentStatus.IN_PROGRESS
-        }
-        val activeLiveSurface = liveSurfaceState?.takeIf { it.available && it.surfaces.isNotEmpty() }
-        val liveActivityDevice = activeLiveSurface?.let { ls ->
-            val active = ls.activeSurface
-            NaraLiveActivityDevice(
-                label = when {
-                    ls.isReconnecting -> "다시 연결 중 · ${active?.displayName ?: "기기"}"
-                    ls.isDisconnected -> "연결 끊김 · ${active?.displayName ?: "기기"}"
-                    ls.surfaces.size > 1 -> "기기 ${ls.surfaces.size}대"
-                    else -> active?.displayName ?: "기기 1대"
-                },
-                count = ls.surfaces.size,
-                isReconnecting = ls.isReconnecting,
-                isDisconnected = ls.isDisconnected,
-                isWeb = active?.kind == com.agentflow.mobile.core.model.LiveSurfaceKind.CHROME,
-                onClick = { onOpenLiveSurface?.invoke() },
-            )
-        }
         val deckEntries = buildList {
             if (!effectiveOffline && !hostResourcesState.offline) {
                 val pressureAlert = if (hostResourcesState.showPressureCard()) {
@@ -1107,10 +1154,6 @@ fun ProjectSessionScreen(
                 )
             }
         }
-        val hideChromeForQuestion = (isPhoneFrame || isPhoneLandscape) && (
-            (canShowQuestionDock && (!activeDockState.collapsed || isCompactLandscape)) ||
-                hasExpandedAskCard
-        )
         if (!hideChromeForQuestion) {
             NaraConversationCardDeck(
                 entries = deckEntries,
@@ -1139,27 +1182,8 @@ fun ProjectSessionScreen(
                 modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
             )
         }
-        val showDockAboveFooter = !hideChromeForQuestion && !canShowQuestionDock
-        if (showDockAboveFooter) {
-            val showActivityInFooter = !state.isDeleted && (
-                lockReason == null || composerStays || lockReason == ProjectSessionComposerLockReason.READ_ONLY
-            )
-            val useLegacyChip = showActivityInFooter && liveSurfaceChipSlot != null && liveSurfaceState == null
-            if (useLegacyChip) {
-                liveSurfaceChipSlot?.invoke()
-            }
-            NaraLiveActivityScrollDock(
-                device = if (showActivityInFooter && !useLegacyChip) liveActivityDevice else null,
-                activeAgents = if (showActivityInFooter && !useLegacyChip) runningSubagents else 0,
-                totalAgents = if (showActivityInFooter && !useLegacyChip) totalSubagents else 0,
-                onOpenAgents = { subagentSheetOpen = true },
-                canScrollToBottom = canScrollToBottom,
-                onScrollToBottom = { scrollToBottomAction?.invoke() },
-                modifier = Modifier.padding(
-                    horizontal = AgentFlowSpacing.s3u,
-                    vertical = AgentFlowSpacing.s1_5u,
-                ),
-            )
+        if (useLegacyChip) {
+            liveSurfaceChipSlot?.invoke()
         }
         if (canShowQuestionDock) {
             val dockSource = activeDockState.source

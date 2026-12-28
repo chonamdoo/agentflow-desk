@@ -1596,19 +1596,8 @@ fun AgentFlowAppShell(
                                 null
                             },
                             liveSurfaceOverlaySlot = if (
-                                liveSurfaceState.sessionId == key.sessionId &&
-                                liveSurfaceCapabilities.isReported &&
-                                !liveSurfaceState.isOpen &&
-                                liveSurfaceState.pickerOpen
+                                liveSurfaceState.sessionId == key.sessionId && liveSurfaceState.isOpen
                             ) {
-                                {
-                                    com.agentflow.mobile.ui.components.LiveSurfacePickerSheet(
-                                        state = liveSurfaceState,
-                                        onDismiss = liveSurfaceViewModel::closePicker,
-                                        onOpenKind = liveSurfaceViewModel::openKind,
-                                    )
-                                }
-                            } else if (liveSurfaceState.sessionId == key.sessionId && liveSurfaceState.isOpen) {
                                 {
                                     val captureScope = androidx.compose.runtime.rememberCoroutineScope()
                                     com.agentflow.mobile.ui.components.LiveSurfaceMirrorOverlay(
@@ -1667,6 +1656,25 @@ fun AgentFlowAppShell(
                                         onOpenKind = { liveSurfaceViewModel.openKind(it) },
                                         onOpenPicker = liveSurfaceViewModel::switchToPicker,
                                         onStopSurface = liveSurfaceViewModel::stopSurface,
+                                    )
+                                    if (liveSurfaceCapabilities.isReported && liveSurfaceState.pickerOpen) {
+                                        com.agentflow.mobile.ui.components.LiveSurfacePickerSheet(
+                                            state = liveSurfaceState,
+                                            onDismiss = liveSurfaceViewModel::closePicker,
+                                            onOpenKind = liveSurfaceViewModel::openKind,
+                                        )
+                                    }
+                                }
+                            } else if (
+                                liveSurfaceState.sessionId == key.sessionId &&
+                                liveSurfaceCapabilities.isReported &&
+                                liveSurfaceState.pickerOpen
+                            ) {
+                                {
+                                    com.agentflow.mobile.ui.components.LiveSurfacePickerSheet(
+                                        state = liveSurfaceState,
+                                        onDismiss = liveSurfaceViewModel::closePicker,
+                                        onOpenKind = liveSurfaceViewModel::openKind,
                                     )
                                 }
                             } else {

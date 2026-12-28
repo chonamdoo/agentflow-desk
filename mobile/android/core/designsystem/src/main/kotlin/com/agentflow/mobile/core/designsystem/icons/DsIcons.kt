@@ -264,10 +264,6 @@ object DsIcons {
         "rotate",
         line("M4 10V5h5M4 5l3 3m13 6v5h-5m5 0-3-3M2 14l8 8 12-12-8-8Z"),
     )
-    val Power = build(
-        "power",
-        line("M12 2v9M6.5 5.5a9 9 0 1 0 11 0"),
-    )
 
     // card_state glyphs, identical to the desktop badge vocabulary
     val GlyphQueued = build(

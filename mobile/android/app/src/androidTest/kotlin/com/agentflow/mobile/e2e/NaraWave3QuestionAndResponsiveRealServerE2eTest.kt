@@ -61,7 +61,7 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
         return code to body
     }
 
-    private fun verifyRealServerQuestionContract(baseUrl: String, token: String) {
+    private fun verifyRealServerQuestionContract(baseUrl: String, token: String): Boolean {
         val (healthCode, _) = httpRequest(baseUrl, "/api/health", "GET", token)
         assertEquals("Live af-desk-server /api/health must return HTTP 200", 200, healthCode)
 
@@ -126,7 +126,8 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
             ?.optJSONObject("items")
             ?.optJSONObject("live.surface")
             ?.optString("state")
-        if (surfaceState == "available" && chromeState == "available") {
+        val liveSurfaceAvailable = surfaceState == "available" && chromeState == "available"
+        if (liveSurfaceAvailable) {
             val (postLiveCode, postLiveBody) = httpRequest(
                 baseUrl = baseUrl,
                 path = "/api/sessions/$sessionId/live-surfaces",
@@ -150,7 +151,14 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
                 "DELETE /api/live-surfaces/{id} must succeed, got $deleteLiveCode: $deleteLiveBody",
                 deleteLiveCode in 200..299,
             )
+        } else {
+            assertEquals(
+                "Live surfaces list must be empty when capability is disabled: $liveBody",
+                0,
+                liveListJson.getJSONArray("surfaces").length(),
+            )
         }
+        return liveSurfaceAvailable
     }
 
     @Test
@@ -161,7 +169,7 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
         val token = args.getString("afdesk_token")?.trim().orEmpty()
         require(pairUri.isNotEmpty()) { "Missing instrumentation argument 'afdesk_pair_uri'" }
         require(serverUrl.isNotEmpty()) { "Missing instrumentation argument 'afdesk_server_url'" }
-        verifyRealServerQuestionContract(serverUrl, token)
+        val liveSurfaceAvailable = verifyRealServerQuestionContract(serverUrl, token)
 
         val context = ApplicationProvider.getApplicationContext<Context>()
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
@@ -209,6 +217,14 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
                 composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
                 composeRule.waitForIdle()
                 composeRule.onAllNodesWithText("확인").onFirst().assertIsDisplayed()
+            }
+
+            if (!liveSurfaceAvailable) {
+                assertTrue("live-surface-chip must stay hidden when disabled", !hasAnyTag("live-surface-chip"))
+                assertTrue("nara-live-activity-device must stay hidden when disabled", !hasAnyTag("nara-live-activity-device"))
+                assertTrue("live-surface-overlay must stay hidden when disabled", !hasAnyTag("live-surface-overlay"))
+                assertTrue("live-surface-error-notice must stay hidden when disabled", !hasAnyTag("live-surface-error-notice"))
+                assertTrue("live-surface-open-failure must stay hidden when disabled", !hasAnyTag("live-surface-open-failure"))
             }
         }
     }

@@ -212,6 +212,7 @@ internal fun SubscriptionStrip(
                                     text = row.remainingLabel(),
                                     maxLines = 1,
                                     softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
                                     color = row.remainingColor(),
                                     style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                                 )
@@ -303,6 +304,7 @@ private fun SubscriptionUsageCard(
             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
             maxLines = 1,
             softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

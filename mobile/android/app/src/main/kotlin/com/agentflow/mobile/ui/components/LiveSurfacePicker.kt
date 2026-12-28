@@ -62,7 +62,7 @@ internal fun LiveSurfacePickerSheet(
     onDismiss: () -> Unit,
     onOpenKind: (LiveSurfaceKind, String?) -> Unit,
 ) {
-    if (!state.pickerOpen || state.isOpen) return
+    if (!state.pickerOpen) return
     NaraSheet(title = "실행 화면", onDismiss = onDismiss, sheetId = "live-surface-picker") {
         LiveSurfacePickerContent(state = state, onOpenKind = onOpenKind)
     }
