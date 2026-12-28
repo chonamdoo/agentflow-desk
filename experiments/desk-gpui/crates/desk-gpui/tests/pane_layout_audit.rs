@@ -2914,6 +2914,7 @@ fn measure_task_pane(
             status: "running".to_string(),
             project_id: Some("p-1".to_string()),
             updated_at: String::new(),
+            pinned_at: None,
         }];
         pane.filter_composer.replace_text_in_range(None, "아주");
         pane
@@ -3211,6 +3212,7 @@ fn sidebar_scroll_fixture(pane: &mut TaskListPane) {
                     status_key: "idle".to_string(),
                     is_card_state: false,
                     is_draft: false,
+                    pinned_at: None,
                 })
                 .collect(),
         })

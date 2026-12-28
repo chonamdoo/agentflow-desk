@@ -179,6 +179,8 @@ fn surface_view(fx: &mut FixtureCx, case: SearchCase<'_>) -> GalleryView {
                 role: "agent".into(),
                 status: "idle".into(),
                 archived: false,
+                pinned: false,
+                unread: false,
             },
         ),
         (
@@ -191,6 +193,8 @@ fn surface_view(fx: &mut FixtureCx, case: SearchCase<'_>) -> GalleryView {
                 role: "pm".into(),
                 status: "completed".into(),
                 archived: true,
+                pinned: false,
+                unread: false,
             },
         ),
     ]);
@@ -213,6 +217,8 @@ fn surface_view(fx: &mut FixtureCx, case: SearchCase<'_>) -> GalleryView {
             project_filter: None,
             provider_filter: None,
             kind_filter: None,
+            status_filter: crate::ui_components::nara::ConversationFilter::All,
+            owner_only: false,
             include_archived: true,
             hits: &hits,
             selected_index: 0,

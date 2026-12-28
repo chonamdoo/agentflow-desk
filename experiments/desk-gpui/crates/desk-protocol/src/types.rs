@@ -915,6 +915,8 @@ pub struct Session {
     #[serde(default)]
     pub archived_at: Option<String>,
     #[serde(default)]
+    pub pinned_at: Option<String>,
+    #[serde(default)]
     pub af_run: Option<String>,
     #[serde(default)]
     pub created_at: String,

@@ -303,8 +303,9 @@ pub fn nara_rstack(
         .flex_col()
         .overflow_hidden()
         .p(px(space::S2U))
-        .rounded(px(radius::MD))
+        .rounded(px(radius::LG))
         .bg(rgb(palette.nara_lift()))
+        .shadow(palette.lift_2())
         .child(overview);
 
     for overlay in render_scroll_fade_overlay(fade, palette) {

@@ -34,6 +34,7 @@ fn sample_project_overview(id: &str, name: &str, session_ids: &[&str]) -> Projec
             branch_or_worktree: None,
             af_run: None,
             af_request_id: None,
+            pinned_at: None,
         })
         .collect();
     ProjectOverview {

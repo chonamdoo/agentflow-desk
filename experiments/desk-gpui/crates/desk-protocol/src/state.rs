@@ -502,6 +502,7 @@ fn apply_session_archived(snapshot: &mut Snapshot, raw: &RawEventEnvelope) -> bo
         return true;
     };
     if existing.archived_at.is_some() {
+        existing.pinned_at = None;
         return true;
     }
     let archived_at = raw
@@ -512,6 +513,7 @@ fn apply_session_archived(snapshot: &mut Snapshot, raw: &RawEventEnvelope) -> bo
         .unwrap_or(raw.ts.as_str())
         .to_string();
     existing.archived_at = Some(archived_at);
+    existing.pinned_at = None;
     let role_is_orch = existing.role == "orchestrator";
     let project_id = existing.project_id.clone();
     if !role_is_orch {
@@ -593,5 +595,36 @@ fn upsert_by_id<T>(list: &mut Vec<T>, item: T, id_of: impl Fn(&T) -> &str) {
         *existing = item;
     } else {
         list.push(item);
+    }
+}
+
+#[cfg(test)]
+mod pin_archive_tests {
+    use super::*;
+
+    #[test]
+    fn minimal_session_archived_event_clears_pinned_at() {
+        let mut snap: Snapshot = serde_json::from_value(serde_json::json!({
+            "seq": 1,
+            "runner": { "state": "connected" }
+        }))
+        .expect("snapshot");
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "id": "s-pin",
+            "status": "idle",
+            "pinnedAt": "2026-12-28T10:00:00Z"
+        }))
+        .expect("session");
+        snap.sessions.push(session);
+        let ev = RawEventEnvelope {
+            seq: 2,
+            session_id: Some("s-pin".to_string()),
+            event_type: "session.archived".to_string(),
+            payload: serde_json::json!({ "sessionId": "s-pin" }),
+            ts: "2026-12-28T11:00:00Z".to_string(),
+        };
+        assert!(apply_session_archived(&mut snap, &ev));
+        assert!(snap.sessions[0].archived_at.is_some());
+        assert!(snap.sessions[0].pinned_at.is_none());
     }
 }

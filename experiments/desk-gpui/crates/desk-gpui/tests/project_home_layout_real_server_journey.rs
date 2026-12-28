@@ -2018,7 +2018,7 @@ async fn assert_empty_project_layout(
                 "starter title sits on the bottom inset: {starter:?} / {label:?}"
             );
         }
-        let send_center = (crate::theme::voice_toolbar::CONTROL - button) / 2.0;
+        let send_center = 0.0;
         let pad_bottom = if composer_layout.full {
             crate::theme::composer_layout::PAD_BOTTOM
         } else {

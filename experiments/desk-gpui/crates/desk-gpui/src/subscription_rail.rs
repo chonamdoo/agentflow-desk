@@ -794,20 +794,10 @@ impl DeskApp {
                 meter.label,
                 group.accounts.len()
             );
-            let color = group.ring_color(current, palette);
-            row =
-                row.child(
-                    button(Selection::Provider(group.id.clone()), label)
-                        .child(div().absolute().size(px(component_size::CONTROL_SM)).child(
-                            usage_ring(
-                                percent.map(f32::from),
-                                color,
-                                component_size::CONTROL_SM,
-                                palette,
-                            ),
-                        ))
-                        .child(provider_mark(&group.id, component_size::ICON_MD)),
-                );
+            row = row.child(
+                button(Selection::Provider(group.id.clone()), label)
+                    .child(provider_mark(&group.id, component_size::ICON_MD)),
+            );
         }
         if groups.len() > visible {
             let n = groups.len() - visible;

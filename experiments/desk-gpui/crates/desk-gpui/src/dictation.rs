@@ -618,6 +618,7 @@ pub(crate) fn toolbar<H: DictationHost>(
     };
     layout
         .toolbar()
+        .min_h(px(voice::CONTROL))
         .gap(px(if narrow { space::S1U } else { space::S1_5U }))
         .child(voice_button(Action::Cancel, narrow, layout, palette, cx))
         .child(center)

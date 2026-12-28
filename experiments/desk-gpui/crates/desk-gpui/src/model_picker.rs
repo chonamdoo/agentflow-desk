@@ -579,7 +579,7 @@ pub fn effort_label(effort: &str, lang: NaraDisplayLang) -> String {
     match trimmed.to_ascii_lowercase().as_str() {
         "minimal" => lang.text("최소", "Minimal").to_string(),
         "low" => lang.text("낮음", "Low").to_string(),
-        "medium" => lang.text("중간", "Medium").to_string(),
+        "medium" => lang.text("보통", "Medium").to_string(),
         "high" => lang.text("높음", "High").to_string(),
         "xhigh" => lang.text("매우 높음", "Very high").to_string(),
         "max" => lang.text("최대", "Max").to_string(),
@@ -2724,7 +2724,7 @@ mod tests {
         };
         assert_eq!(
             format_picker_trigger_label(&providers, Some(&sel), true),
-            "Claude Opus 5.5 · 중간"
+            "Claude Opus 5.5 · 보통"
         );
         assert_eq!(
             format_picker_trigger_label(&providers, Some(&sel), false),
@@ -2822,7 +2822,7 @@ mod tests {
     fn effort_label_ko_maps_known_tiers_and_preserves_unknown_future_tiers() {
         assert_eq!(effort_label_ko("minimal"), "최소");
         assert_eq!(effort_label_ko("low"), "낮음");
-        assert_eq!(effort_label_ko("medium"), "중간");
+        assert_eq!(effort_label_ko("medium"), "보통");
         assert_eq!(effort_label_ko("high"), "높음");
         assert_eq!(effort_label_ko("xhigh"), "매우 높음");
         assert_eq!(effort_label_ko("max"), "최대");
@@ -2905,7 +2905,7 @@ mod tests {
                 true,
                 NaraDisplayLang::Ko,
             ),
-            "기본 모델 · 중간"
+            "기본 모델 · 보통"
         );
         assert_eq!(
             format_picker_trigger_label_for_lang(

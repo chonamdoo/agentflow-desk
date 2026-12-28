@@ -73,6 +73,7 @@ fn sample_session(id: &str, project_id: Option<&str>, role: &str, provider: &str
         root_thread_id: None,
         forked_from: None,
         archived_at: None,
+        pinned_at: None,
         af_run: None,
         created_at: "2026-11-29T00:00:00.000Z".to_string(),
         updated_at: "2026-11-29T00:00:00.000Z".to_string(),

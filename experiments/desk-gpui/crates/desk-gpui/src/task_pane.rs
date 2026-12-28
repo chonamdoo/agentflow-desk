@@ -59,6 +59,7 @@ pub struct ProjectTaskSidebarItem {
     pub status_key: String,
     pub is_card_state: bool,
     pub is_draft: bool,
+    pub pinned_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -512,6 +513,128 @@ pub struct TaskSessionItem {
     pub status: String,
     pub project_id: Option<String>,
     pub updated_at: String,
+    pub pinned_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SidebarSessionContextMenu {
+    session_id: String,
+    pinned: bool,
+    position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SessionPinEligibilityInput<'a> {
+    pub archived_at: Option<&'a str>,
+    pub status: &'a str,
+    pub project_id: Option<&'a str>,
+    pub role: Option<&'a str>,
+    pub purpose: Option<&'a str>,
+    pub is_side_chat: bool,
+    pub is_pending_archive: bool,
+    pub project_archived: bool,
+}
+
+pub fn is_session_pin_eligible(input: SessionPinEligibilityInput<'_>) -> bool {
+    if input.archived_at.is_some_and(|v| !v.trim().is_empty())
+        || input.status.trim().eq_ignore_ascii_case("archived")
+        || input.is_pending_archive
+        || input.is_side_chat
+    {
+        return false;
+    }
+    if input.project_id.is_some_and(|pid| !pid.trim().is_empty()) && input.project_archived {
+        return false;
+    }
+    if input
+        .role
+        .is_some_and(|r| r.trim().eq_ignore_ascii_case("orchestrator"))
+    {
+        return false;
+    }
+    if input
+        .purpose
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("work_task"))
+    {
+        return false;
+    }
+    true
+}
+
+pub fn is_session_pinned(pinned_at: Option<&str>) -> bool {
+    pinned_at.is_some_and(|v| !v.trim().is_empty())
+}
+
+pub fn compare_pinned_at_desc_id_asc(
+    a_pinned_at: Option<&str>,
+    a_id: &str,
+    b_pinned_at: Option<&str>,
+    b_id: &str,
+) -> std::cmp::Ordering {
+    let a_raw = a_pinned_at.map(str::trim).filter(|s| !s.is_empty());
+    let b_raw = b_pinned_at.map(str::trim).filter(|s| !s.is_empty());
+    match (a_raw, b_raw) {
+        (Some(a_ts), Some(b_ts)) => {
+            let a_dt = chrono::DateTime::parse_from_rfc3339(a_ts)
+                .ok()
+                .map(|dt| dt.to_utc());
+            let b_dt = chrono::DateTime::parse_from_rfc3339(b_ts)
+                .ok()
+                .map(|dt| dt.to_utc());
+            match (a_dt, b_dt) {
+                (Some(la), Some(rb)) => rb.cmp(&la).then_with(|| a_id.cmp(b_id)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => b_ts.cmp(a_ts).then_with(|| a_id.cmp(b_id)),
+            }
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+pub fn collect_pinned_sidebar_sessions<'a>(
+    sessions: &'a [TaskSessionItem],
+    side_chat_session_ids: &BTreeSet<String>,
+) -> Vec<&'a TaskSessionItem> {
+    collect_pinned_sidebar_sessions_with_eligibility(sessions, |s| {
+        is_session_pin_eligible(SessionPinEligibilityInput {
+            archived_at: None,
+            status: &s.status,
+            project_id: s.project_id.as_deref(),
+            role: None,
+            purpose: None,
+            is_side_chat: side_chat_session_ids.contains(&s.id),
+            is_pending_archive: false,
+            project_archived: false,
+        })
+    })
+}
+
+fn collect_pinned_sidebar_sessions_with_eligibility<'a>(
+    sessions: &'a [TaskSessionItem],
+    is_eligible: impl Fn(&TaskSessionItem) -> bool,
+) -> Vec<&'a TaskSessionItem> {
+    let mut seen = BTreeSet::new();
+    let mut pinned: Vec<&TaskSessionItem> = sessions
+        .iter()
+        .filter(|s| {
+            is_session_pinned(s.pinned_at.as_deref())
+                && is_eligible(s)
+                && seen.insert(s.id.as_str())
+        })
+        .collect();
+    pinned.sort_by(|a, b| {
+        compare_pinned_at_desc_id_asc(a.pinned_at.as_deref(), &a.id, b.pinned_at.as_deref(), &b.id)
+    });
+    pinned
+}
+
+pub const PINNED_COLLAPSE_THRESHOLD: usize = 5;
+
+pub fn pinned_section_collapsible(count: usize) -> bool {
+    count >= PINNED_COLLAPSE_THRESHOLD
 }
 
 pub fn session_filter_flags_for(
@@ -696,6 +819,7 @@ pub struct TaskListPane {
     pub rooms: Vec<RoomSidebarItem>,
     pub bots_section_collapsed: bool,
     pub rooms_section_collapsed: bool,
+    pub pinned_section_collapsed: bool,
     pub general_sessions_section_collapsed: bool,
     pub projects_section_collapsed: bool,
     pub bots_overflow_expanded: bool,
@@ -703,6 +827,13 @@ pub struct TaskListPane {
     pub runs: Vec<TaskRunItem>,
     pub sessions: Vec<TaskSessionItem>,
     pub side_chat_session_ids: BTreeSet<String>,
+    pub archived_project_ids: BTreeSet<String>,
+    pub pending_archiving_session_ids: BTreeSet<String>,
+    pub session_pin_roles: BTreeMap<String, String>,
+    pub session_pin_purposes: BTreeMap<String, String>,
+    known_pinned_session_ids: BTreeSet<String>,
+    sidebar_context_menu: Option<SidebarSessionContextMenu>,
+    on_toggle_session_pin: Option<Arc<dyn Fn(String, bool) + Send + Sync>>,
     pub conversation_filter: ConversationFilter,
     pub unread_session_ids: BTreeSet<String>,
     pub session_last_seen_updated_at: BTreeMap<String, String>,
@@ -754,6 +885,7 @@ impl TaskListPane {
             rooms: Vec::new(),
             bots_section_collapsed: false,
             rooms_section_collapsed: false,
+            pinned_section_collapsed: false,
             general_sessions_section_collapsed: false,
             projects_section_collapsed: false,
             bots_overflow_expanded: false,
@@ -761,6 +893,13 @@ impl TaskListPane {
             runs: Vec::new(),
             sessions: Vec::new(),
             side_chat_session_ids: BTreeSet::new(),
+            archived_project_ids: BTreeSet::new(),
+            pending_archiving_session_ids: BTreeSet::new(),
+            session_pin_roles: BTreeMap::new(),
+            session_pin_purposes: BTreeMap::new(),
+            known_pinned_session_ids: BTreeSet::new(),
+            sidebar_context_menu: None,
+            on_toggle_session_pin: None,
             conversation_filter: ConversationFilter::All,
             unread_session_ids: BTreeSet::new(),
             session_last_seen_updated_at: BTreeMap::new(),
@@ -816,6 +955,38 @@ impl TaskListPane {
 
     pub fn set_on_open_search(&mut self, handler: NavClickHandler) {
         self.on_open_search = Some(handler);
+    }
+
+    pub fn set_on_toggle_session_pin(&mut self, handler: Arc<dyn Fn(String, bool) + Send + Sync>) {
+        self.on_toggle_session_pin = Some(handler);
+    }
+
+    fn toggle_pinned_section_collapse(&mut self, cx: &mut Context<Self>) {
+        self.pinned_section_collapsed = !self.pinned_section_collapsed;
+        cx.notify();
+    }
+
+    fn request_toggle_pin(&mut self, session_id: String, pinned: bool, cx: &mut Context<Self>) {
+        self.sidebar_context_menu = None;
+        if let Some(handler) = self.on_toggle_session_pin.clone() {
+            handler(session_id, pinned);
+        }
+        cx.notify();
+    }
+
+    fn open_session_context_menu(
+        &mut self,
+        session_id: String,
+        pinned: bool,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_context_menu = Some(SidebarSessionContextMenu {
+            session_id,
+            pinned,
+            position,
+        });
+        cx.notify();
     }
 
     pub fn set_on_open_update_notice(&mut self, handler: NavClickHandler) {
@@ -899,25 +1070,41 @@ impl TaskListPane {
     }
 
     pub(crate) fn show_session(&mut self, session_id: &str, cx: &mut Context<Self>) -> bool {
-        let Some((project_id, place)) = self.projects.iter().find_map(|project| {
+        let is_pinned = self
+            .sessions
+            .iter()
+            .any(|s| s.id == session_id && is_session_pinned(s.pinned_at.as_deref()));
+        let project_loc = self.projects.iter().find_map(|project| {
             let place = project
                 .tasks
                 .iter()
                 .position(|task| task.session_id.as_deref() == Some(session_id))?;
             Some((project.id.clone(), place))
-        }) else {
-            return false;
-        };
-        ensure_project_expanded(&mut self.collapsed_projects, &project_id);
-        if place >= SIDEBAR_TASK_PREVIEW_LIMIT {
-            self.expanded_overflow_projects.insert(project_id);
-        }
-        self.shown_session = Some(ShownSession {
-            id: session_id.to_string(),
-            scrolled: false,
         });
-        cx.notify();
-        true
+        if is_pinned {
+            self.pinned_section_collapsed = false;
+        }
+        if let Some((project_id, place)) = project_loc {
+            ensure_project_expanded(&mut self.collapsed_projects, &project_id);
+            if place >= SIDEBAR_TASK_PREVIEW_LIMIT {
+                self.expanded_overflow_projects.insert(project_id);
+            }
+            self.shown_session = Some(ShownSession {
+                id: session_id.to_string(),
+                scrolled: false,
+            });
+            cx.notify();
+            return true;
+        }
+        if is_pinned && self.is_session_pin_eligible(session_id) {
+            self.shown_session = Some(ShownSession {
+                id: session_id.to_string(),
+                scrolled: false,
+            });
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     pub fn toggle_project_overflow(&mut self, project_id: &str, cx: &mut Context<Self>) {
@@ -970,6 +1157,42 @@ impl TaskListPane {
         )
     }
 
+    pub fn set_pin_eligibility_context(
+        &mut self,
+        archived_project_ids: BTreeSet<String>,
+        pending_archiving_session_ids: BTreeSet<String>,
+        session_pin_roles: BTreeMap<String, String>,
+        session_pin_purposes: BTreeMap<String, String>,
+    ) {
+        self.archived_project_ids = archived_project_ids;
+        self.pending_archiving_session_ids = pending_archiving_session_ids;
+        self.session_pin_roles = session_pin_roles;
+        self.session_pin_purposes = session_pin_purposes;
+    }
+
+    pub fn is_session_pin_eligible(&self, session_id: &str) -> bool {
+        let Some(session) = self.sessions.iter().find(|s| s.id == session_id) else {
+            return false;
+        };
+        let project_archived = session
+            .project_id
+            .as_deref()
+            .is_some_and(|pid| self.archived_project_ids.contains(pid));
+        is_session_pin_eligible(SessionPinEligibilityInput {
+            archived_at: None,
+            status: &session.status,
+            project_id: session.project_id.as_deref(),
+            role: self.session_pin_roles.get(session_id).map(String::as_str),
+            purpose: self
+                .session_pin_purposes
+                .get(session_id)
+                .map(String::as_str),
+            is_side_chat: self.side_chat_session_ids.contains(session_id),
+            is_pending_archive: self.pending_archiving_session_ids.contains(session_id),
+            project_archived,
+        })
+    }
+
     pub fn sync_sessions(
         &mut self,
         sessions: Vec<TaskSessionItem>,
@@ -981,6 +1204,40 @@ impl TaskListPane {
             &mut self.session_last_seen_updated_at,
             &mut self.unread_session_ids,
         );
+        let next_pinned: BTreeSet<String> = sessions
+            .iter()
+            .filter(|s| {
+                let project_archived = s
+                    .project_id
+                    .as_deref()
+                    .is_some_and(|pid| self.archived_project_ids.contains(pid));
+                is_session_pinned(s.pinned_at.as_deref())
+                    && is_session_pin_eligible(SessionPinEligibilityInput {
+                        archived_at: None,
+                        status: &s.status,
+                        project_id: s.project_id.as_deref(),
+                        role: self.session_pin_roles.get(&s.id).map(String::as_str),
+                        purpose: self.session_pin_purposes.get(&s.id).map(String::as_str),
+                        is_side_chat: self.side_chat_session_ids.contains(&s.id),
+                        is_pending_archive: self.pending_archiving_session_ids.contains(&s.id),
+                        project_archived,
+                    })
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        if !self.known_pinned_session_ids.is_empty()
+            && next_pinned
+                .iter()
+                .any(|id| !self.known_pinned_session_ids.contains(id))
+        {
+            self.pinned_section_collapsed = false;
+        } else if next_pinned.len() > self.known_pinned_session_ids.len() {
+            self.pinned_section_collapsed = false;
+        }
+        if !pinned_section_collapsible(next_pinned.len()) {
+            self.pinned_section_collapsed = false;
+        }
+        self.known_pinned_session_ids = next_pinned;
         self.sessions = sessions;
         self.active_session_id = active_session_id;
     }
@@ -1089,6 +1346,12 @@ impl TaskListPane {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
+        if self.sidebar_context_menu.is_some() && ks.key.as_str() == "escape" {
+            self.sidebar_context_menu = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
             return;
         }
@@ -1774,7 +2037,7 @@ impl TaskListPane {
                                 div()
                                     .text_size(px(type_scale::TITLE))
                                     .line_height(px(type_scale::LH_TITLE))
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .whitespace_nowrap()
                                     .child("Nara"),
@@ -1802,7 +2065,6 @@ impl TaskListPane {
         let palette = ThemePalette::for_mode(self.theme_mode);
         let query = self.filter_composer.text().trim().to_ascii_lowercase();
         let has_query = !query.is_empty();
-        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let filter_active = is_focused && self.filter_focused;
         let filter_caret_visible = CursorBlink::sync(
             self,
@@ -2099,11 +2361,13 @@ impl TaskListPane {
                     .flex_shrink_0()
                     .px(px(space::S2U))
                     .py(px(space::S1_5U))
-                    .bg(danger_bg)
+                    .bg(rgb(palette.s1))
                     .border_b_1()
-                    .border_color(danger_border)
-                    .text_size(px(type_scale::legacy::T12))
-                    .text_color(danger_fg)
+                    .border_color(rgba(palette.line))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .whitespace_nowrap()
+                    .truncate()
                     .child(crate::banners::format_connection_error_ko(err)),
             );
         }
@@ -2297,13 +2561,15 @@ impl TaskListPane {
                     .into_any_element()
             };
 
+            let ctx_menu = self.render_sidebar_context_menu(palette, cx);
             return root
                 .child(
                     render_fill_column_clip()
                         .child(nav_slot)
                         .child(filtered_body),
                 )
-                .child(footer);
+                .child(footer)
+                .children(ctx_menu);
         }
 
         let on_add_project = self.callbacks.on_add_project.clone();
@@ -2353,12 +2619,246 @@ impl TaskListPane {
                 space::S3U
             }));
 
+        let pinned_sessions: Vec<TaskSessionItem> =
+            collect_pinned_sidebar_sessions_with_eligibility(&self.sessions, |s| {
+                self.is_session_pin_eligible(&s.id)
+            })
+            .into_iter()
+            .cloned()
+            .collect();
+        let pinned_session_ids: BTreeSet<String> =
+            pinned_sessions.iter().map(|s| s.id.clone()).collect();
+        if !pinned_sessions.is_empty() {
+            let lang = self.display_lang;
+            let collapsible = pinned_section_collapsible(pinned_sessions.len());
+            let is_collapsed = collapsible && self.pinned_section_collapsed;
+            if collapsible {
+                flat_nav = flat_nav.child(render_collapsible_section_header(
+                    CollapsibleSectionHeaderSpec {
+                        toggle_id: "sidebar-pinned-section-toggle",
+                        action_id: "sidebar-pinned-noop",
+                        title: UiCopyKey::SidebarPinned.text(lang),
+                        count: pinned_sessions.len(),
+                        always_show_count: true,
+                        collapsed: is_collapsed,
+                        show_action: false,
+                        top_margin_px: density.section_top_margin_px,
+                        header_probe_key: "sidebar-pinned-header",
+                        toggle_probe_key: "sidebar-pinned-toggle",
+                        title_probe_key: "sidebar-pinned-title",
+                        count_probe_key: "sidebar-pinned-count",
+                        action_probe_key: "sidebar-pinned-noop",
+                    },
+                    palette,
+                    None,
+                    cx.listener(|this, _, _, cx| {
+                        this.toggle_pinned_section_collapse(cx);
+                    }),
+                    |_, _, _| {},
+                ));
+            } else {
+                flat_nav = flat_nav.child(
+                    div()
+                        .id("sidebar-pinned-header")
+                        .w_full()
+                        .flex_shrink_0()
+                        .mt(px(density.section_top_margin_px))
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS3))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg3))
+                                .child(format!(
+                                    "{} · {}",
+                                    UiCopyKey::SidebarPinned.text(lang),
+                                    pinned_sessions.len()
+                                )),
+                        ),
+                );
+            }
+            if !is_collapsed {
+                let active_sid = self.active_session_id.as_deref();
+                for (ix, session) in pinned_sessions.iter().enumerate() {
+                    let is_active = active_sid == Some(session.id.as_str());
+                    let is_unread = self.unread_session_ids.contains(&session.id) && !is_active;
+                    let spec = session_status_spec(&session.status);
+                    let (show_live_indicator, effective_tone, _) =
+                        sidebar_row_status_presentation(self.connected, spec.tone, spec.label);
+                    let status_hex = if !show_live_indicator && spec.tone == StatusTone::Running {
+                        palette.idle
+                    } else {
+                        palette.tone_hex(effective_tone)
+                    };
+                    let project_subtitle = session.project_id.as_deref().and_then(|pid| {
+                        self.projects
+                            .iter()
+                            .find(|p| p.id == pid)
+                            .map(|p| p.name.clone())
+                    });
+                    let sid = session.id.clone();
+                    let sid_pin = session.id.clone();
+                    let sid_pin_key = session.id.clone();
+                    let sid_ctx = session.id.clone();
+                    let needs_approval = matches!(
+                        session.status.trim().to_ascii_lowercase().as_str(),
+                        "needs_you" | "waiting" | "approval"
+                    );
+                    let on_select = self.callbacks.on_select_session.clone();
+                    let title = display_session_title(&session.title);
+                    let row = div()
+                        .id(("sidebar-pinned-session", ix))
+                        .group("pinned-row")
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(space::S2U))
+                        .py(px(density.row_vertical_pad_px))
+                        .rounded(px(radius::SM))
+                        .bg(if is_active {
+                            rgba(palette.sel)
+                        } else {
+                            crate::theme::transparent()
+                        })
+                        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+                        .active(|s| s.bg(palette.sidebar_active_bg()))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_session_context_menu(
+                                    sid_ctx.clone(),
+                                    true,
+                                    ev.position,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.sidebar_context_menu = None;
+                            this.unread_session_ids.remove(&sid);
+                            this.active_session_id = Some(sid.clone());
+                            on_select(sid.clone());
+                            cx.notify();
+                        }))
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .size(px(space::legacy::PX7))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(status_hex)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .text_size(px(type_scale::legacy::T12))
+                                        .font_weight(if is_active || is_unread {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(rgb(if is_active {
+                                            palette.fg
+                                        } else {
+                                            palette.fg2
+                                        }))
+                                        .child(title),
+                                )
+                                .when_some(project_subtitle, |col, pname| {
+                                    col.child(
+                                        div()
+                                            .min_w_0()
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .text_size(px(type_scale::XS3))
+                                            .text_color(rgb(palette.fg4))
+                                            .child(pname),
+                                    )
+                                }),
+                        )
+                        .when(needs_approval, |d| {
+                            let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(space::legacy::PX5))
+                                    .py(px(space::legacy::PX1))
+                                    .rounded_full()
+                                    .bg(bg)
+                                    .border_1()
+                                    .border_color(border)
+                                    .text_size(px(type_scale::legacy::T9_5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .whitespace_nowrap()
+                                    .child(lang.text("승인", "Approve")),
+                            )
+                        })
+                        .when(is_unread, |d| {
+                            d.child(
+                                div()
+                                    .size(px(space::S1_5U))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(palette.needs)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(("sidebar-pinned-unpin-btn", ix))
+                                .size(px(space::legacy::PX18))
+                                .flex_shrink_0()
+                                .rounded(px(radius::legacy::R4))
+                                .focusable()
+                                .tab_index(0)
+                                .focus(|s| s.opacity(crate::theme::opacity::HOVER).bg(rgb(palette.s2)))
+                                .hover(|s| s.bg(rgb(palette.s2)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                        cx.stop_propagation();
+                                        this.request_toggle_pin(sid_pin_key.clone(), false, cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.request_toggle_pin(sid_pin.clone(), false, cx);
+                                }))
+                                .child(icon_svg(IconName::Pin, space::S3U, Hsla::from(rgb(palette.fg2)))),
+                        );
+                    flat_nav = flat_nav.child(reveal.wrap_if(is_active, row));
+                }
+            }
+        }
+
         flat_nav = flat_nav.child(render_collapsible_section_header(
             CollapsibleSectionHeaderSpec {
                 toggle_id: "sidebar-bots-section-toggle",
                 action_id: "sidebar-add-bot-btn",
                 title: "봇",
                 count: self.bots.len(),
+                always_show_count: false,
                 collapsed: self.bots_section_collapsed,
                 show_action: true,
                 top_margin_px: density.section_top_margin_px,
@@ -2480,6 +2980,7 @@ impl TaskListPane {
                     action_id: "sidebar-create-room-btn",
                     title: "그룹 대화",
                     count: self.rooms.len(),
+                    always_show_count: false,
                     collapsed: self.rooms_section_collapsed,
                     show_action: show_create_room,
                     top_margin_px: density.section_top_margin_px,
@@ -2623,6 +3124,7 @@ impl TaskListPane {
                     .is_none_or(|pid| pid.trim().is_empty())
                     && !s.status.trim().eq_ignore_ascii_case("archived")
                     && !self.side_chat_session_ids.contains(&s.id)
+                    && !pinned_session_ids.contains(&s.id)
             })
             .cloned()
             .collect();
@@ -2634,6 +3136,7 @@ impl TaskListPane {
                     action_id: "sidebar-general-sessions-noop",
                     title: lang.text("일반 대화", "General chats"),
                     count: projectless_sessions.len(),
+                    always_show_count: false,
                     collapsed: self.general_sessions_section_collapsed,
                     show_action: false,
                     top_margin_px: density.section_top_margin_px,
@@ -2664,10 +3167,15 @@ impl TaskListPane {
                         palette.tone_hex(effective_tone)
                     };
                     let sid = session.id.clone();
+                    let sid_pin = session.id.clone();
+                    let sid_pin_key = session.id.clone();
+                    let sid_ctx = session.id.clone();
+                    let can_pin = self.is_session_pin_eligible(&session.id);
                     let on_select = self.callbacks.on_select_session.clone();
                     let title = display_session_title(&session.title);
                     let row = div()
                         .id(("sidebar-general-session", ix))
+                        .group("gen-row")
                         .w_full()
                         .flex_shrink_0()
                         .px(px(space::S2U))
@@ -2681,7 +3189,22 @@ impl TaskListPane {
                         .hover(|s| s.bg(palette.sidebar_hover_bg()))
                         .active(|s| s.bg(palette.sidebar_active_bg()))
                         .cursor_pointer()
+                        .when(can_pin, |el| {
+                            el.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_session_context_menu(
+                                        sid_ctx.clone(),
+                                        false,
+                                        ev.position,
+                                        cx,
+                                    );
+                                }),
+                            )
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            this.sidebar_context_menu = None;
                             this.unread_session_ids.remove(&sid);
                             this.active_session_id = Some(sid.clone());
                             on_select(sid.clone());
@@ -2708,11 +3231,7 @@ impl TaskListPane {
                                 } else {
                                     FontWeight::MEDIUM
                                 })
-                                .text_color(rgb(if is_active {
-                                    palette.fg
-                                } else {
-                                    palette.fg2
-                                }))
+                                .text_color(rgb(if is_active { palette.fg } else { palette.fg2 }))
                                 .child(title),
                         )
                         .when(is_unread, |d| {
@@ -2722,6 +3241,58 @@ impl TaskListPane {
                                     .flex_shrink_0()
                                     .rounded_full()
                                     .bg(rgb(palette.needs)),
+                            )
+                        })
+                        .when(can_pin, |d| {
+                            d.child(
+                                div()
+                                    .id(("sidebar-general-pin-btn", ix))
+                                    .size(px(space::legacy::PX18))
+                                    .flex_shrink_0()
+                                    .rounded(px(radius::legacy::R4))
+                                    .opacity(crate::theme::opacity::MUTED)
+                                    .group_hover("gen-row", |s| {
+                                        s.opacity(crate::theme::opacity::HOVER)
+                                    })
+                                    .focusable()
+                                    .tab_index(0)
+                                    .focus(|s| {
+                                        s.opacity(crate::theme::opacity::HOVER)
+                                            .bg(rgb(palette.s2))
+                                    })
+                                    .hover(|s| {
+                                        s.opacity(crate::theme::opacity::HOVER)
+                                            .bg(rgb(palette.s2))
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_key_down(cx.listener(
+                                        move |this, ev: &KeyDownEvent, _, cx| {
+                                            if matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                                            {
+                                                cx.stop_propagation();
+                                                this.request_toggle_pin(
+                                                    sid_pin_key.clone(),
+                                                    true,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.request_toggle_pin(sid_pin.clone(), true, cx);
+                                    }))
+                                    .child(icon_svg(
+                                        IconName::Pin,
+                                        space::S3U,
+                                        Hsla::from(rgb(palette.fg4)),
+                                    )),
                             )
                         });
                     flat_nav = flat_nav.child(reveal.wrap_if(is_active, row));
@@ -2755,6 +3326,7 @@ impl TaskListPane {
                 action_id: "sidebar-add-project-btn",
                 title: lang.text("프로젝트", "Projects"),
                 count: self.projects.len(),
+                always_show_count: false,
                 collapsed: self.projects_section_collapsed,
                 show_action: true,
                 top_margin_px: density.section_top_margin_px,
@@ -2789,8 +3361,18 @@ impl TaskListPane {
                 let is_active = matches!(&self.active_selection, SidebarSelection::Project(id) if id == &project.id);
                 let is_collapsed = self.collapsed_projects.contains(&project.id);
                 let overflow_expanded = self.expanded_overflow_projects.contains(&project.id);
+                let unpinned_project_tasks: Vec<ProjectTaskSidebarItem> = project
+                    .tasks
+                    .iter()
+                    .filter(|t| {
+                        t.session_id
+                            .as_deref()
+                            .is_none_or(|sid| !pinned_session_ids.contains(sid))
+                    })
+                    .cloned()
+                    .collect();
                 let (visible_tasks, hidden_count) =
-                    visible_project_tasks(&project.tasks, overflow_expanded);
+                    visible_project_tasks(&unpinned_project_tasks, overflow_expanded);
                 let has_visible_active_child = !is_collapsed
                     && is_active
                     && visible_tasks.iter().any(|t| {
@@ -2820,7 +3402,7 @@ impl TaskListPane {
                     is_active,
                     has_visible_active_child,
                     is_collapsed,
-                    !project.tasks.is_empty(),
+                    !unpinned_project_tasks.is_empty(),
                     live_badge,
                     palette,
                     cx.listener(move |_this, _, _, _cx| {
@@ -2864,7 +3446,7 @@ impl TaskListPane {
                     flat_nav.child(project_row)
                 };
 
-                if !is_collapsed && !project.tasks.is_empty() {
+                if !is_collapsed && !unpinned_project_tasks.is_empty() {
                     let mut child_stack = div()
                         .ml(px(space::S4U))
                         .pl(px(space::S2U))
@@ -2883,10 +3465,15 @@ impl TaskListPane {
                                 active_sid.as_deref(),
                                 active_draft_pid.as_deref(),
                             );
+                        let can_pin = task
+                            .session_id
+                            .as_deref()
+                            .is_some_and(|sid| !task.is_draft && self.is_session_pin_eligible(sid));
                         let row = render_sidebar_project_task_row(
                             task,
                             task_active,
                             self.connected,
+                            can_pin,
                             palette,
                             cx,
                         );
@@ -2911,7 +3498,7 @@ impl TaskListPane {
                         });
                     }
 
-                    if project.tasks.len() > SIDEBAR_TASK_PREVIEW_LIMIT {
+                    if unpinned_project_tasks.len() > SIDEBAR_TASK_PREVIEW_LIMIT {
                         let pid_for_overflow = project.id.clone();
                         let toggle_label = if overflow_expanded {
                             "접기".to_string()
@@ -2984,7 +3571,111 @@ impl TaskListPane {
             ),
         };
 
-        root.child(body).child(footer)
+        let ctx_menu = self.render_sidebar_context_menu(palette, cx);
+
+        root.child(body).child(footer).children(ctx_menu)
+    }
+}
+
+impl TaskListPane {
+    fn render_sidebar_context_menu(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        self.sidebar_context_menu.clone().map(|menu| {
+            let lang = self.display_lang;
+            let sid = menu.session_id.clone();
+            let sid_key = menu.session_id.clone();
+            let next_pinned = !menu.pinned;
+            let label = if menu.pinned {
+                lang.text("고정 해제", "Unpin")
+            } else {
+                lang.text("고정하기", "Pin")
+            };
+            div()
+                .id("sidebar-session-context-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.sidebar_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.sidebar_context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("sidebar-session-context-menu")
+                        .occlude()
+                        .absolute()
+                        .top(menu.position.y.min(px(crate::theme::dim::legacy::D540)))
+                        .left(px(space::S2U))
+                        .min_w(px(crate::theme::dim::legacy::D140))
+                        .p(px(space::S1U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.surface_card))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .shadow(palette.lift_2())
+                        .child(
+                            div()
+                                .id("sidebar-session-context-pin")
+                                .w_full()
+                                .px(px(space::S2U))
+                                .py(px(space::S1_5U))
+                                .rounded(px(radius::SM))
+                                .focusable()
+                                .tab_index(0)
+                                .focus(|s| s.bg(rgba(palette.hov)))
+                                .hover(|s| s.bg(rgba(palette.hov)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S2U))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                    match ev.keystroke.key.as_str() {
+                                        "enter" | "space" => {
+                                            cx.stop_propagation();
+                                            this.request_toggle_pin(
+                                                sid_key.clone(),
+                                                next_pinned,
+                                                cx,
+                                            );
+                                        }
+                                        "escape" => {
+                                            cx.stop_propagation();
+                                            this.sidebar_context_menu = None;
+                                            cx.notify();
+                                        }
+                                        _ => {}
+                                    }
+                                }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.request_toggle_pin(sid.clone(), next_pinned, cx);
+                                }))
+                                .child(icon_svg(
+                                    IconName::Pin,
+                                    space::S3U,
+                                    Hsla::from(rgb(palette.fg2)),
+                                ))
+                                .child(label),
+                        ),
+                )
+        })
     }
 }
 
@@ -3182,6 +3873,7 @@ struct CollapsibleSectionHeaderSpec {
     action_id: &'static str,
     title: &'static str,
     count: usize,
+    always_show_count: bool,
     collapsed: bool,
     show_action: bool,
     top_margin_px: f32,
@@ -3231,7 +3923,11 @@ fn render_collapsible_section_header_with_action(
     } else {
         IconName::ChevronDown
     };
-    let count_label = sidebar_section_collapsed_count_label(spec.collapsed, spec.count);
+    let count_label = if spec.always_show_count {
+        Some(format!("· {}", spec.count))
+    } else {
+        sidebar_section_collapsed_count_label(spec.collapsed, spec.count)
+    };
 
     let toggle_probe = probe.clone();
     let title_key = spec.title_probe_key;
@@ -3895,6 +4591,7 @@ fn render_sidebar_project_task_row(
     task: &ProjectTaskSidebarItem,
     active: bool,
     connected: bool,
+    can_pin: bool,
     palette: &'static ThemePalette,
     cx: &mut Context<TaskListPane>,
 ) -> gpui::Stateful<gpui::Div> {
@@ -3926,6 +4623,7 @@ fn render_sidebar_project_task_row(
 
     let mut row = div()
         .id(row_id)
+        .group("task-row")
         .tab_index(0)
         .relative()
         .w_full()
@@ -3950,6 +4648,19 @@ fn render_sidebar_project_task_row(
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
+        .when_some(
+            task_sid.clone().filter(|_| can_pin),
+            |el, sid_ctx| {
+                let is_pinned = is_session_pinned(task.pinned_at.as_deref());
+                el.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_session_context_menu(sid_ctx.clone(), is_pinned, ev.position, cx);
+                    }),
+                )
+            },
+        )
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             this.active_selection = SidebarSelection::Project(task_pid.clone());
@@ -4022,6 +4733,50 @@ fn render_sidebar_project_task_row(
                 .text_color(fg)
                 .whitespace_nowrap()
                 .child(tag_label),
+        );
+    }
+
+    if let Some(sid_pin) = task.session_id.clone().filter(|_| can_pin) {
+        let sid_pin_key = sid_pin.clone();
+        let is_pinned = is_session_pinned(task.pinned_at.as_deref());
+        let pin_id =
+            SharedString::from(format!("sidebar-task-pin-{}-{}", task.project_id, task.id));
+        trailing = trailing.child(
+            div()
+                .id(pin_id)
+                .size(px(space::legacy::PX18))
+                .flex_shrink_0()
+                .rounded(px(radius::legacy::R4))
+                .when(!is_pinned, |el| {
+                    el.opacity(crate::theme::opacity::MUTED)
+                        .group_hover("task-row", |s| s.opacity(crate::theme::opacity::HOVER))
+                })
+                .focusable()
+                .tab_index(0)
+                .focus(|s| s.opacity(crate::theme::opacity::HOVER).bg(rgb(palette.s2)))
+                .hover(|s| s.opacity(crate::theme::opacity::HOVER).bg(rgb(palette.s2)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        this.request_toggle_pin(sid_pin_key.clone(), !is_pinned, cx);
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.request_toggle_pin(sid_pin.clone(), !is_pinned, cx);
+                }))
+                .child(icon_svg(
+                    IconName::Pin,
+                    space::S3U,
+                    Hsla::from(rgb(if is_pinned { palette.fg2 } else { palette.fg4 })),
+                )),
         );
     }
 
@@ -4203,7 +4958,7 @@ fn render_task_row(
     } else {
         None
     };
-    let (title, subtitle, spec, qa_verdict, review_info, is_active, is_run) = match entry {
+    let (title, subtitle, spec, qa_verdict, review_info, is_active, is_run, pin_meta) = match entry {
         TaskEntry::Run(run) => (
             run.run_id.clone(),
             clean_run_subtitle(run),
@@ -4212,16 +4967,22 @@ fn render_task_row(
             run.review.as_ref(),
             false,
             true,
+            None,
         ),
-        TaskEntry::Session(session) => (
-            display_session_title(&session.title),
-            None,
-            session_status_spec(&session.status),
-            None,
-            None,
-            active_sid == Some(session.id.as_str()),
-            false,
-        ),
+        TaskEntry::Session(session) => {
+            let can_pin = this.is_session_pin_eligible(&session.id);
+            let is_pinned = is_session_pinned(session.pinned_at.as_deref());
+            (
+                display_session_title(&session.title),
+                None,
+                session_status_spec(&session.status),
+                None,
+                None,
+                active_sid == Some(session.id.as_str()),
+                false,
+                can_pin.then(|| (session.id.clone(), is_pinned)),
+            )
+        }
     };
 
     let highlighted = is_selected || is_active;
@@ -4370,6 +5131,7 @@ fn render_task_row(
                     })
                 })
                 .id(("task-row", ix))
+                .group("filtered-task-row")
                 .h_full()
                 .w_full()
                 .px(px(space::S2_5U))
@@ -4377,6 +5139,20 @@ fn render_task_row(
                 .bg(card_bg)
                 .hover(|s| s.bg(rgb(palette.s2)))
                 .cursor_pointer()
+                .when_some(pin_meta.clone(), |el, (sid_ctx, is_pinned)| {
+                    el.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_session_context_menu(
+                                sid_ctx.clone(),
+                                is_pinned,
+                                ev.position,
+                                cx,
+                            );
+                        }),
+                    )
+                })
                 .on_click(cx.listener(move |pane, _, _, cx| {
                     pane.filter_focused = false;
                     pane.activate_index(ix, cx);
@@ -4405,17 +5181,83 @@ fn render_task_row(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .px(px(space::S1_5U))
-                        .py(px(space::S0_5U))
-                        .rounded_full()
-                        .bg(badge_bg)
-                        .border_1()
-                        .border_color(badge_border)
-                        .text_size(px(type_scale::legacy::T12))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(badge_fg)
-                        .whitespace_nowrap()
-                        .child(effective_label),
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1U))
+                        .when_some(pin_meta, |d, (sid_pin, is_pinned)| {
+                            let sid_pin_key = sid_pin.clone();
+                            d.child(
+                                div()
+                                    .id(("sidebar-filtered-pin-btn", ix))
+                                    .size(px(space::legacy::PX18))
+                                    .flex_shrink_0()
+                                    .rounded(px(radius::legacy::R4))
+                                    .when(!is_pinned, |el| {
+                                        el.opacity(crate::theme::opacity::MUTED).group_hover(
+                                            "filtered-task-row",
+                                            |s| s.opacity(crate::theme::opacity::HOVER),
+                                        )
+                                    })
+                                    .focusable()
+                                    .tab_index(0)
+                                    .focus(|s| {
+                                        s.opacity(crate::theme::opacity::HOVER)
+                                            .bg(rgb(palette.s2))
+                                    })
+                                    .hover(|s| {
+                                        s.opacity(crate::theme::opacity::HOVER)
+                                            .bg(rgb(palette.s2))
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_key_down(cx.listener(
+                                        move |this, ev: &KeyDownEvent, _, cx| {
+                                            if matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                                            {
+                                                cx.stop_propagation();
+                                                this.request_toggle_pin(
+                                                    sid_pin_key.clone(),
+                                                    !is_pinned,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.request_toggle_pin(sid_pin.clone(), !is_pinned, cx);
+                                    }))
+                                    .child(icon_svg(
+                                        IconName::Pin,
+                                        space::S3U,
+                                        Hsla::from(rgb(if is_pinned {
+                                            palette.fg2
+                                        } else {
+                                            palette.fg4
+                                        })),
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(space::S1_5U))
+                                .py(px(space::S0_5U))
+                                .rounded_full()
+                                .bg(badge_bg)
+                                .border_1()
+                                .border_color(badge_border)
+                                .text_size(px(type_scale::legacy::T12))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(badge_fg)
+                                .whitespace_nowrap()
+                                .child(effective_label),
+                        ),
                 ),
         )
 }
@@ -4446,6 +5288,7 @@ mod tests {
                 status: "active".to_string(),
                 project_id: Some("p-1".to_string()),
                 updated_at: "2026-12-26T10:00:00Z".to_string(),
+                pinned_at: None,
             },
             TaskSessionItem {
                 id: "s-2".to_string(),
@@ -4453,6 +5296,7 @@ mod tests {
                 status: "idle".to_string(),
                 project_id: Some("p-1".to_string()),
                 updated_at: "2026-12-26T09:00:00Z".to_string(),
+                pinned_at: None,
             },
         ];
         let q = composer.text().trim().to_ascii_lowercase();
@@ -4747,6 +5591,7 @@ mod tests {
                 status_key: "idle".to_string(),
                 is_card_state: false,
                 is_draft: false,
+                pinned_at: None,
             })
             .collect();
 
@@ -4784,6 +5629,7 @@ mod tests {
             status_key: "draft".to_string(),
             is_card_state: false,
             is_draft: true,
+            pinned_at: None,
         };
         let needs_card = ProjectTaskSidebarItem {
             id: "card-1".to_string(),
@@ -4793,6 +5639,7 @@ mod tests {
             status_key: "NEEDS_YOU".to_string(),
             is_card_state: true,
             is_draft: false,
+            pinned_at: None,
         };
         let running_session = ProjectTaskSidebarItem {
             id: "sess-2".to_string(),
@@ -4802,6 +5649,7 @@ mod tests {
             status_key: "running".to_string(),
             is_card_state: false,
             is_draft: false,
+            pinned_at: None,
         };
 
         assert_eq!(draft.title, "새 작업");
@@ -4847,6 +5695,7 @@ mod tests {
             status_key: "draft".into(),
             is_card_state: false,
             is_draft: true,
+            pinned_at: None,
         };
         let session_task = ProjectTaskSidebarItem {
             id: "sess-1".into(),
@@ -4856,6 +5705,7 @@ mod tests {
             status_key: "idle".into(),
             is_card_state: false,
             is_draft: false,
+            pinned_at: None,
         };
         let pm_task = ProjectTaskSidebarItem {
             id: "sess-pm".into(),
@@ -4865,6 +5715,7 @@ mod tests {
             status_key: "idle".into(),
             is_card_state: false,
             is_draft: false,
+            pinned_at: None,
         };
         let card_without_session = ProjectTaskSidebarItem {
             id: "card-1".into(),
@@ -4874,6 +5725,7 @@ mod tests {
             status_key: "WORKING".into(),
             is_card_state: true,
             is_draft: false,
+            pinned_at: None,
         };
 
         assert_eq!(
@@ -5022,6 +5874,7 @@ mod tests {
                 status: "running".into(),
                 project_id: None,
                 updated_at: "2026-12-26T10:00:00Z".into(),
+                pinned_at: None,
             },
             TaskSessionItem {
                 id: "s-wait".into(),
@@ -5029,6 +5882,7 @@ mod tests {
                 status: "waiting".into(),
                 project_id: None,
                 updated_at: "2026-12-26T10:00:00Z".into(),
+                pinned_at: None,
             },
             TaskSessionItem {
                 id: "s-idle".into(),
@@ -5036,6 +5890,7 @@ mod tests {
                 status: "idle".into(),
                 project_id: None,
                 updated_at: "2026-12-26T10:00:00Z".into(),
+                pinned_at: None,
             },
         ];
         let mut last_seen = BTreeMap::new();
@@ -5100,5 +5955,164 @@ mod tests {
         let calmed_proj = calm_badge_when_disconnected(proj_badge, false);
         assert_eq!(calmed_proj.tone, StatusTone::Idle);
         assert_eq!(calmed_proj.label, "3");
+    }
+
+    #[test]
+    fn pinned_sessions_sort_utc_desc_tie_break_id_asc_dedup_and_threshold() {
+        let sessions = vec![
+            TaskSessionItem {
+                id: "s-tie-b".into(),
+                title: "Tie B".into(),
+                status: "idle".into(),
+                project_id: Some("p-1".into()),
+                updated_at: "2026-12-28T00:00:00Z".into(),
+                pinned_at: Some("2026-12-28T10:00:00Z".into()),
+            },
+            TaskSessionItem {
+                id: "s-tie-a".into(),
+                title: "Tie A".into(),
+                status: "idle".into(),
+                project_id: None,
+                updated_at: "2026-12-28T00:00:00Z".into(),
+                pinned_at: Some("2026-12-28T19:00:00+09:00".into()),
+            },
+            TaskSessionItem {
+                id: "s-tie-a".into(),
+                title: "Duplicate Tie A".into(),
+                status: "idle".into(),
+                project_id: None,
+                updated_at: "2026-12-28T00:00:00Z".into(),
+                pinned_at: Some("2026-12-28T10:00:00Z".into()),
+            },
+            TaskSessionItem {
+                id: "s-newest".into(),
+                title: "Newest".into(),
+                status: "running".into(),
+                project_id: Some("p-2".into()),
+                updated_at: "2026-12-28T00:00:00Z".into(),
+                pinned_at: Some("2026-12-28T11:00:00Z".into()),
+            },
+            TaskSessionItem {
+                id: "s-archived".into(),
+                title: "Archived".into(),
+                status: "archived".into(),
+                project_id: None,
+                updated_at: "2026-12-28T00:00:00Z".into(),
+                pinned_at: Some("2026-12-28T12:00:00Z".into()),
+            },
+            TaskSessionItem {
+                id: "s-side".into(),
+                title: "Side".into(),
+                status: "idle".into(),
+                project_id: None,
+                updated_at: "2026-12-28T00:00:00Z".into(),
+                pinned_at: Some("2026-12-28T13:00:00Z".into()),
+            },
+            TaskSessionItem {
+                id: "s-unpinned".into(),
+                title: "Unpinned".into(),
+                status: "idle".into(),
+                project_id: None,
+                updated_at: "2026-12-28T15:00:00Z".into(),
+                pinned_at: None,
+            },
+        ];
+        let side = BTreeSet::from(["s-side".to_string()]);
+        let pinned = collect_pinned_sidebar_sessions(&sessions, &side);
+        let ids: Vec<&str> = pinned.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["s-newest", "s-tie-a", "s-tie-b"]);
+        assert!(!pinned_section_collapsible(4));
+        assert!(pinned_section_collapsible(5));
+    }
+
+    #[test]
+    fn compare_pinned_preserves_unpinned_order_and_strict_weak_ordering() {
+        assert_eq!(
+            compare_pinned_at_desc_id_asc(None, "z-id", None, "a-id"),
+            std::cmp::Ordering::Equal
+        );
+        let items = [
+            (Some("2026-12-28T10:00:00Z"), "s1"),
+            (Some("2026-12-28T19:00:00+09:00"), "s0"),
+            (Some("invalid-ts"), "s2"),
+            (Some("zzz-invalid"), "s3"),
+            (None, "u1"),
+            (None, "u0"),
+        ];
+        for i in 0..items.len() {
+            assert_eq!(
+                compare_pinned_at_desc_id_asc(items[i].0, items[i].1, items[i].0, items[i].1),
+                std::cmp::Ordering::Equal
+            );
+            for j in 0..items.len() {
+                let ab =
+                    compare_pinned_at_desc_id_asc(items[i].0, items[i].1, items[j].0, items[j].1);
+                let ba =
+                    compare_pinned_at_desc_id_asc(items[j].0, items[j].1, items[i].0, items[i].1);
+                assert_eq!(ab, ba.reverse());
+                for k in 0..items.len() {
+                    let bc = compare_pinned_at_desc_id_asc(
+                        items[j].0, items[j].1, items[k].0, items[k].1,
+                    );
+                    let ac = compare_pinned_at_desc_id_asc(
+                        items[i].0, items[i].1, items[k].0, items[k].1,
+                    );
+                    if ab == std::cmp::Ordering::Less && bc == std::cmp::Ordering::Less {
+                        assert_eq!(ac, std::cmp::Ordering::Less);
+                    }
+                    if ab == std::cmp::Ordering::Equal && bc == std::cmp::Ordering::Equal {
+                        assert_eq!(ac, std::cmp::Ordering::Equal);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pin_eligibility_rejects_archived_side_chat_orchestrator_and_work_tasks() {
+        let base = SessionPinEligibilityInput {
+            archived_at: None,
+            status: "idle",
+            project_id: Some("p-1"),
+            role: Some("pm"),
+            purpose: Some("chat"),
+            is_side_chat: false,
+            is_pending_archive: false,
+            project_archived: false,
+        };
+        assert!(is_session_pin_eligible(base));
+        assert!(is_session_pin_eligible(SessionPinEligibilityInput {
+            project_id: None,
+            role: Some("worker"),
+            ..base
+        }));
+        assert!(!is_session_pin_eligible(SessionPinEligibilityInput {
+            archived_at: Some("2026-12-28T00:00:00Z"),
+            ..base
+        }));
+        assert!(!is_session_pin_eligible(SessionPinEligibilityInput {
+            status: "archived",
+            ..base
+        }));
+        assert!(!is_session_pin_eligible(SessionPinEligibilityInput {
+            is_pending_archive: true,
+            ..base
+        }));
+        assert!(!is_session_pin_eligible(SessionPinEligibilityInput {
+            project_archived: true,
+            ..base
+        }));
+        assert!(!is_session_pin_eligible(SessionPinEligibilityInput {
+            is_side_chat: true,
+            ..base
+        }));
+        assert!(!is_session_pin_eligible(SessionPinEligibilityInput {
+            role: Some("orchestrator"),
+            ..base
+        }));
+        assert!(!is_session_pin_eligible(SessionPinEligibilityInput {
+            purpose: Some("work_task"),
+            ..base
+        }));
     }
 }

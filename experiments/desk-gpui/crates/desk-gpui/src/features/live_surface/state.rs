@@ -50,6 +50,7 @@ pub struct LiveSurfaceViewState {
     pub error_message: Option<String>,
     pub text_notice: Option<String>,
     pub dropped_frames: u32,
+    pub rotated_surface_ids: std::collections::HashSet<String>,
 }
 
 impl Default for LiveSurfaceViewState {
@@ -78,6 +79,7 @@ impl Default for LiveSurfaceViewState {
             error_message: None,
             text_notice: None,
             dropped_frames: 0,
+            rotated_surface_ids: std::collections::HashSet::new(),
         }
     }
 }
@@ -138,6 +140,24 @@ impl LiveSurfaceViewState {
     pub fn active_surface(&self) -> Option<&LiveSurfaceSummary> {
         let id = self.active_surface_id.as_deref()?;
         self.surfaces.iter().find(|s| s.surface_id == id)
+    }
+
+    pub fn is_active_rotated(&self) -> bool {
+        self.active_surface_id
+            .as_deref()
+            .is_some_and(|id| self.rotated_surface_ids.contains(id))
+    }
+
+    pub fn toggle_active_rotation(&mut self) -> bool {
+        let Some(id) = self.active_surface_id.clone() else {
+            return false;
+        };
+        if self.rotated_surface_ids.remove(&id) {
+            false
+        } else {
+            self.rotated_surface_ids.insert(id);
+            true
+        }
     }
 
     pub fn can_render_frame(&self) -> bool {

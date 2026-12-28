@@ -2071,7 +2071,7 @@ impl ComposerLayout {
             .items_center()
             .justify_between()
             .gap(px(if self.full { space::S2U } else { space::S0_5U }))
-            .min_h(px(crate::theme::voice_toolbar::CONTROL))
+            .min_h(px(self.button()))
     }
     pub fn field(self) -> Div {
         div().w_full().min_w(px(0.)).px(px(layout::TEXT_INSET))
@@ -2635,7 +2635,7 @@ pub(crate) fn render_attach_button(
         .flex_shrink_0()
         .size(px(layout.button()))
         .rounded(px(radius::MD))
-        .bg(rgb(if expanded { palette.s3 } else { palette.s2 }))
+        .when(expanded, |d| d.bg(rgb(palette.s2)))
         .flex()
         .items_center()
         .justify_center()
@@ -2655,9 +2655,9 @@ pub(crate) fn render_attach_button(
         btn = btn
             .focusable()
             .tab_index(0)
-            .focus(|s| s.bg(rgb(palette.s3)))
+            .focus(|s| s.bg(rgb(palette.s2)))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(palette.s3)))
+            .hover(|s| s.bg(rgb(palette.s2)))
             .on_key_down(move |event, window, cx| {
                 if !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
                     cx.stop_propagation();
@@ -2682,8 +2682,15 @@ pub(crate) struct ComposerSendButtonColors {
 
 impl ComposerSendButtonColors {
     pub fn primary(palette: &ThemePalette, enabled: bool) -> Self {
-        let (bg, fg) = primary_action_style(palette, enabled);
-        Self { bg, fg }
+        if enabled {
+            let (bg, fg) = primary_action_style(palette, true);
+            Self { bg, fg }
+        } else {
+            Self {
+                bg: rgb(palette.s3),
+                fg: rgb(palette.fg3),
+            }
+        }
     }
 }
 

@@ -121,7 +121,10 @@ fn start_server() -> RealServer {
     let stub_marker = root.join("stub-invoked.log");
     std::fs::write(
         &stub_claude,
-        format!("#!/bin/sh\necho invoked >> \"{}\"\nexit 0\n", stub_marker.display()),
+        format!(
+            "#!/bin/sh\necho invoked >> \"{}\"\nexit 0\n",
+            stub_marker.display()
+        ),
     )
     .expect("write stub claude");
     #[cfg(unix)]
@@ -331,6 +334,10 @@ pub fn run() {
         .block_on(client.complete_setup())
         .expect("complete setup");
 
+    let rt_pin = Arc::clone(&runtime);
+    let client_pin = client.clone();
+    let project_id_for_pin = project_id.clone();
+    let cwd_for_pin = workspace_dir.display().to_string();
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx));
     backend.connect_client(client);
@@ -896,6 +903,260 @@ pub fn run() {
                     });
                 })
                 .expect("verify 409 settled and stop prevent resurrection");
+
+                let (ws_state_rx, mut ws_notice_rx) = app
+                    .read_with(cx, |app, _| {
+                        let slot = app.backend.shared_realtime_slot();
+                        let guard = slot.lock().expect("realtime slot");
+                        let handle = guard.as_ref().expect("active realtime handle");
+                        (handle.state(), handle.subscribe_notices())
+                    })
+                    .expect("subscribe realtime handle");
+                let seq_before_pin = ws_state_rx.borrow().last_seq;
+                let proto_before_pin = ws_state_rx
+                    .borrow()
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snap| snap.sessions.iter().find(|s| s.id == sid_for_ui))
+                    .and_then(|s| s.pinned_at.clone());
+                assert!(
+                    proto_before_pin.is_none(),
+                    "expected unpinned session in protocol state before pin, got {proto_before_pin:?}"
+                );
+
+                let pinned_session = rt_pin
+                    .block_on(client_pin.set_session_pinned(&sid_for_ui, true))
+                    .expect("DeskClient::set_session_pinned(true)");
+                let pinned_at_val = pinned_session
+                    .pinned_at
+                    .clone()
+                    .expect("pinned_at returned from server");
+                let mut saw_pin_ws_events = false;
+                let pin_wait_start = Instant::now();
+                loop {
+                    while let Ok(notice) = ws_notice_rx.try_recv() {
+                        if let desk_protocol::RealtimeNotice::EventsApplied { last_seq, count } =
+                            notice
+                            && last_seq > seq_before_pin
+                            && count > 0
+                        {
+                            saw_pin_ws_events = true;
+                        }
+                    }
+                    let proto_pinned = {
+                        let state = ws_state_rx.borrow();
+                        (
+                            state.last_seq,
+                            state
+                                .snapshot
+                                .as_ref()
+                                .and_then(|snap| snap.sessions.iter().find(|s| s.id == sid_for_ui))
+                                .and_then(|s| s.pinned_at.clone()),
+                        )
+                    };
+                    let propagated = app
+                        .read_with(cx, |app, cx| {
+                            app.task_pane
+                                .read(cx)
+                                .sessions
+                                .iter()
+                                .find(|s| s.id == sid_for_ui)
+                                .and_then(|s| s.pinned_at.clone())
+                        })
+                        .expect("read task_pane pinned_at");
+                    if saw_pin_ws_events
+                        && proto_pinned.0 > seq_before_pin
+                        && proto_pinned.1.as_deref() == Some(pinned_at_val.as_str())
+                        && propagated.as_deref() == Some(pinned_at_val.as_str())
+                    {
+                        break;
+                    }
+                    assert!(
+                        pin_wait_start.elapsed() < StdDuration::from_secs(10),
+                        "timed out waiting for WS session.updated pin propagation (ws_notice={saw_pin_ws_events}, proto={proto_pinned:?}, ui={propagated:?}, seq_before={seq_before_pin}, expected={pinned_at_val})"
+                    );
+                    cx.background_executor()
+                        .timer(StdDuration::from_millis(50))
+                        .await;
+                }
+
+                let seq_before_unpin = ws_state_rx.borrow().last_seq;
+                let unpinned_session = rt_pin
+                    .block_on(client_pin.set_session_pinned(&sid_for_ui, false))
+                    .expect("DeskClient::set_session_pinned(false)");
+                assert!(unpinned_session.pinned_at.is_none());
+                let mut saw_unpin_ws_events = false;
+                let unpin_wait_start = Instant::now();
+                loop {
+                    while let Ok(notice) = ws_notice_rx.try_recv() {
+                        if let desk_protocol::RealtimeNotice::EventsApplied { last_seq, count } =
+                            notice
+                            && last_seq > seq_before_unpin
+                            && count > 0
+                        {
+                            saw_unpin_ws_events = true;
+                        }
+                    }
+                    let proto_unpinned = {
+                        let state = ws_state_rx.borrow();
+                        (
+                            state.last_seq,
+                            state
+                                .snapshot
+                                .as_ref()
+                                .and_then(|snap| snap.sessions.iter().find(|s| s.id == sid_for_ui))
+                                .map(|s| s.pinned_at.is_none())
+                                .unwrap_or(false),
+                        )
+                    };
+                    let cleared = app
+                        .read_with(cx, |app, cx| {
+                            app.task_pane
+                                .read(cx)
+                                .sessions
+                                .iter()
+                                .find(|s| s.id == sid_for_ui)
+                                .is_some_and(|s| s.pinned_at.is_none())
+                        })
+                        .expect("read task_pane unpinned");
+                    if saw_unpin_ws_events
+                        && proto_unpinned.0 > seq_before_unpin
+                        && proto_unpinned.1
+                        && cleared
+                    {
+                        break;
+                    }
+                    assert!(
+                        unpin_wait_start.elapsed() < StdDuration::from_secs(10),
+                        "timed out waiting for WS session.updated unpin propagation (ws_notice={saw_unpin_ws_events}, proto={proto_unpinned:?}, ui={cleared}, seq_before={seq_before_unpin})"
+                    );
+                    cx.background_executor()
+                        .timer(StdDuration::from_millis(50))
+                        .await;
+                }
+
+                assert_eq!(
+                    crate::task_pane::compare_pinned_at_desc_id_asc(None, "z", None, "a"),
+                    std::cmp::Ordering::Equal
+                );
+                assert_eq!(
+                    crate::task_pane::compare_pinned_at_desc_id_asc(
+                        Some("2026-12-28T10:00:00Z"),
+                        "a",
+                        Some("invalid-ts"),
+                        "b"
+                    ),
+                    std::cmp::Ordering::Less
+                );
+
+                let (arch_create_st, arch_create_resp) = http_json(
+                    &server_url,
+                    "POST",
+                    "/api/sessions",
+                    &server_token,
+                    Some(&json!({
+                        "projectId": project_id_for_pin,
+                        "provider": "claude",
+                        "model": "claude-sonnet-4-6",
+                        "role": "worker",
+                        "autonomy": "supervised",
+                        "title": "Archive Pin Guard",
+                        "cwd": cwd_for_pin,
+                    })),
+                );
+                assert!(matches!(arch_create_st, 200 | 201));
+                let archived_sid = arch_create_resp["sessionId"]
+                    .as_str()
+                    .or_else(|| arch_create_resp["session"]["id"].as_str())
+                    .expect("archived session id")
+                    .to_string();
+                let arch_appear_start = Instant::now();
+                let stale_archived_item = loop {
+                    let found = app
+                        .read_with(cx, |app, cx| {
+                            app.task_pane
+                                .read(cx)
+                                .sessions
+                                .iter()
+                                .find(|s| s.id == archived_sid)
+                                .cloned()
+                        })
+                        .expect("read archived session item");
+                    if let Some(item) = found {
+                        break item;
+                    }
+                    assert!(
+                        arch_appear_start.elapsed() < StdDuration::from_secs(10),
+                        "timed out waiting for session {archived_sid} to appear before archive"
+                    );
+                    cx.background_executor()
+                        .timer(StdDuration::from_millis(25))
+                        .await;
+                };
+                rt_pin
+                    .block_on(client_pin.archive_session(&archived_sid, true))
+                    .expect("archive session");
+                let arch_hide_start = Instant::now();
+                loop {
+                    let still_visible = app
+                        .read_with(cx, |app, cx| {
+                            app.task_pane
+                                .read(cx)
+                                .sessions
+                                .iter()
+                                .any(|s| s.id == archived_sid)
+                        })
+                        .expect("check archived session hidden");
+                    if !still_visible {
+                        break;
+                    }
+                    assert!(
+                        arch_hide_start.elapsed() < StdDuration::from_secs(10),
+                        "timed out waiting for session.archived to hide {archived_sid}"
+                    );
+                    cx.background_executor()
+                        .timer(StdDuration::from_millis(25))
+                        .await;
+                }
+
+                app.update(cx, |app, cx| {
+                    app.action_notice = None;
+                    app.task_pane.update(cx, |pane, cx| {
+                        let mut next = pane.sessions.clone();
+                        next.push(stale_archived_item.clone());
+                        let active = pane.active_session_id.clone();
+                        pane.sync_sessions(next, active);
+                        cx.notify();
+                    });
+                    let _ = app.backend.ui_tx.try_send(
+                        crate::backend::BackendMsg::RequestToggleSessionPin {
+                            session_id: archived_sid.clone(),
+                            pinned: true,
+                        },
+                    );
+                })
+                .expect("dispatch real toggle pin on archived session");
+                wait_until(cx, &app, "real 409 session_archived pin rollback", |app| {
+                    !app.pending_pin_states.contains_key(&archived_sid)
+                        && app.action_notice.as_ref().is_some_and(|(msg, is_err)| {
+                            *is_err && msg.contains("409") && msg.contains("session_archived")
+                        })
+                })
+                .await;
+                app.read_with(cx, |app, cx| {
+                    let rolled_back = app
+                        .task_pane
+                        .read(cx)
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == archived_sid)
+                        .and_then(|s| s.pinned_at.clone());
+                    assert!(
+                        rolled_back.is_none(),
+                        "expected pin rollback to baseline None on archived session {archived_sid}, got {rolled_back:?}"
+                    );
+                })
+                .expect("verify pin rollback state");
 
                 cx.update_window(window, |_, window, cx| {
                     window.draw(cx).clear();

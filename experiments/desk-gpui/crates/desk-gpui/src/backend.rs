@@ -738,6 +738,17 @@ pub enum BackendMsg {
         session_id: String,
         result: Result<WorktreeCleanupOutcome, String>,
     },
+    RequestToggleSessionPin {
+        session_id: String,
+        pinned: bool,
+    },
+    SessionPinUpdated {
+        session_id: String,
+        connection: u64,
+        seq: u64,
+        pinned: bool,
+        result: Result<desk_protocol::Session, String>,
+    },
     SessionUnarchived {
         session_id: String,
         session_title: Option<String>,
@@ -6203,6 +6214,52 @@ impl BackendController {
                 .send(BackendMsg::SessionArchived {
                     project_id,
                     session_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn set_session_pinned(&self, session_id: String, pinned: bool, connection: u64, seq: u64) {
+        let Some((client, active_connection)) = self.tagged_client() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionPinUpdated {
+                session_id,
+                connection,
+                seq,
+                pinned,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        if active_connection != connection {
+            return;
+        }
+        let ui_tx = self.ui_tx.clone();
+        let tx = self.scoped_tx(active_connection);
+        let rt_slot = self.realtime_slot.clone();
+        let rt_gen = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            let result = match client.set_session_pinned(&session_id, pinned).await {
+                Ok(session) => {
+                    if rt_gen.load(Ordering::Acquire) == active_connection {
+                        refresh_connection_snapshot(
+                            &client,
+                            &rt_slot,
+                            &ui_tx,
+                            Some((&rt_gen, active_connection)),
+                        )
+                        .await;
+                    }
+                    Ok(session)
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::SessionPinUpdated {
+                    session_id,
+                    connection,
+                    seq,
+                    pinned,
                     result,
                 })
                 .await;
@@ -18741,6 +18798,7 @@ mod tests {
             root_thread_id: None,
             forked_from: None,
             archived_at: None,
+            pinned_at: None,
             af_run: None,
             created_at: "2026-11-26T20:00:00Z".to_string(),
             updated_at: "2026-11-26T20:00:00Z".to_string(),

@@ -1624,6 +1624,21 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
+    pub async fn set_session_pinned(
+        &self,
+        session_id: &str,
+        pinned: bool,
+    ) -> Result<Session, DeskError> {
+        self.update_session(
+            session_id,
+            &UpdateSessionRequest {
+                pinned: Some(pinned),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
     /// Calls `POST /api/sessions/:id/stop` to stop a running session.
     pub async fn stop_session(&self, session_id: &str) -> Result<(), DeskError> {
         let url = self.session_url(session_id, "stop")?;

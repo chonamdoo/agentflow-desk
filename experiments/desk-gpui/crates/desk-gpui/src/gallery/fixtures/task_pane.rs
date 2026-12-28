@@ -68,6 +68,7 @@ fn sample_project(id: &str, name: &str, working_count: usize, held: bool) -> Pro
             status_key: "working".into(),
             is_card_state: true,
             is_draft: false,
+            pinned_at: None,
         }],
     }
 }

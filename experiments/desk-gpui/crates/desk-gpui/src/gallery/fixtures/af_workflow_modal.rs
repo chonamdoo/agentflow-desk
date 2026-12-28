@@ -23,7 +23,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AfWorkflowModal, SOURCES;
     "typical", Typical, typical, || sv(&["작업 흐름 편집", "기본 템플릿에서 복제:", "단계 구성", "Claude Sonnet 4.5"]), None;
     "capability-hidden", Typical, capability_hidden, || sv(&["작업 흐름 편집", "기본 템플릿에서 복제:", "단계 구성", "!id:af-wf-model-default-card", "!id:af-step-model-section", "!id:af-review-panel", "!id:af-review-stage-summary", "기본 1단계", "custom-dense ✓", "!text:기본 1단계 · Claude · Claude Sonnet 4.5", "!text:custom-dense ✓ · Claude · Claude Sonnet 4.5", "!text:기본값 · Claude · Claude Sonnet 4.5", "!text:개별 · Claude · Claude Sonnet 4.5 · 높음"]), None;
     "review-enabled", Typical, review_enabled, || sv(&["작업 흐름 편집", "기본 템플릿에서 복제:", "단계 구성", "id:af-wf-model-default-card", "id:af-step-model-section", "id:af-review-panel", "id:af-review-stage-summary", "기본 1단계 · Claude · Claude Sonnet 4.5", "custom-dense ✓ · Claude · Claude Sonnet 4.5", "기본값 · Claude · Claude Sonnet 4.5", "개별 · Claude · Claude Sonnet 4.5 · 높음"]), None;
-    "stage-model-unsaved", Typical, stage_model_unsaved, || sv(&["작업 흐름 편집", "단계 구성", "저장 전 · 개별 · Claude · Claude Sonnet 4.5", "저장 전 · 기본값 · Claude · Claude Sonnet 4.5 · 중간", "개별 · Claude · Claude Sonnet 4.5 · 높음"]), None;
+    "stage-model-unsaved", Typical, stage_model_unsaved, || sv(&["작업 흐름 편집", "단계 구성", "저장 전 · 개별 · Claude · Claude Sonnet 4.5", "저장 전 · 기본값 · Claude · Claude Sonnet 4.5 · 보통", "개별 · Claude · Claude Sonnet 4.5 · 높음"]), None;
     "loading", Empty, loading, || sv(&["작업 흐름 편집", "불러오는 중…", "아직 저장된 사용자 정의 흐름이 없습니다. 위에서 기본 템플릿을 복제해 시작하세요."]), None;
     "edit-dense", Dense, edit_dense, || sv(&["작업 흐름 편집", "1. plan", "2. build", "3. review", "4. done"]), None;
     "yaml-raw", Typical, yaml_raw, || sv(&["작업 흐름 편집", "YAML 원문", "편집 가능"]), None;

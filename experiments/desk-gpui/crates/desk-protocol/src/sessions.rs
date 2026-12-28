@@ -124,6 +124,8 @@ pub struct UpdateSessionRequest {
     pub auto_compact_threshold_percent: Option<Option<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autonomy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -453,6 +455,24 @@ mod tests {
             auto_compact_mode: Some("provider".to_string()),
             ..Default::default()
         };
+        assert_eq!(
+            serde_json::to_value(&UpdateSessionRequest {
+                pinned: Some(true),
+                ..Default::default()
+            })
+            .unwrap(),
+            serde_json::json!({ "pinned": true })
+        );
+        let pinned_session: crate::Session = serde_json::from_value(serde_json::json!({
+            "id": "s-pin",
+            "status": "idle",
+            "pinnedAt": "2026-12-28T10:00:00Z",
+        }))
+        .unwrap();
+        assert_eq!(
+            pinned_session.pinned_at.as_deref(),
+            Some("2026-12-28T10:00:00Z")
+        );
         assert_eq!(
             serde_json::to_value(&provider).unwrap(),
             serde_json::json!({

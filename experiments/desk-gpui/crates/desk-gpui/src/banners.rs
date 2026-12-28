@@ -56,9 +56,6 @@ pub fn render_disconnect_banner(
     on_reconnect: impl Fn() + 'static,
 ) -> Option<Div> {
     let headline = connection.disconnect_banner_text()?;
-    let (action_bg, action_fg) = primary_action_style(palette, true);
-    let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-
     let detail = disconnect_banner_detail(connection);
 
     Some(
@@ -73,9 +70,9 @@ pub fn render_disconnect_banner(
             .gap(px(space::S2U))
             .px(px(space::S4U))
             .py(px(space::S1_5U))
-            .bg(danger_bg)
+            .bg(rgb(palette.s1))
             .border_b_1()
-            .border_color(danger_border)
+            .border_color(rgba(palette.line))
             .child(
                 div()
                     .flex_1()
@@ -87,21 +84,22 @@ pub fn render_disconnect_banner(
                     .child(div().flex_shrink_0().child(icon_svg(
                         IconName::Alert,
                         14.0,
-                        Hsla::from(danger_fg),
+                        Hsla::from(rgb(palette.text_secondary)),
                     )))
                     .child(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(danger_fg)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.text_primary))
                             .child(headline),
                     )
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
+                            .whitespace_nowrap()
                             .truncate()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.text_secondary))
@@ -115,18 +113,18 @@ pub fn render_disconnect_banner(
                     .flex_shrink_0()
                     .px(px(space::S2_5U))
                     .py(px(space::S1U))
-                    .rounded(px(radius::MD))
-                    .bg(action_bg)
-                    .hover(|s| s.shadow(palette.lift_2()))
-                    .active(|s| s.shadow(palette.lift_1()))
-                    .shadow(palette.lift_1())
-                    .text_color(action_fg)
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_color(rgb(palette.text_primary))
                     .text_size(px(type_scale::legacy::T11_5))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .whitespace_nowrap()
                     .cursor_pointer()
                     .on_click(move |_, _, _| on_reconnect())
-                    .child("다시 붙기"),
+                    .child("다시 연결"),
             ),
     )
 }
@@ -1228,8 +1226,7 @@ pub fn disconnect_banner_detail(connection: &ConnectionHealth) -> String {
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(format_disconnect_reason_ko)
-        .map(|r| format!("상태를 바꾸는 버튼이 잠겼습니다 · {r}"))
-        .unwrap_or_else(|| "상태를 바꾸는 버튼이 잠겼습니다 · 연결을 확인해 주세요.".to_string())
+        .unwrap_or_else(|| "연결을 확인해 주세요.".to_string())
 }
 
 fn truncate_remote_width(raw: &str, max_units: usize) -> String {
@@ -1553,7 +1550,6 @@ mod tests {
             ..Default::default()
         };
         let detail = disconnect_banner_detail(&conn);
-        assert!(detail.contains("상태를 바꾸는 버튼이 잠겼습니다"));
         assert!(detail.contains("실시간 연결이 끊겼습니다"));
         assert!(!detail.contains("realtime disconnected"));
         let line = format_disconnect_header_line(&conn).expect("single line header");
@@ -1567,15 +1563,9 @@ mod tests {
         assert!(!refused.contains("os error 61"));
 
         conn.disconnect_reason = Some("SSH 포워드 응답 지연".to_string());
-        assert_eq!(
-            disconnect_banner_detail(&conn),
-            "상태를 바꾸는 버튼이 잠겼습니다 · SSH 포워드 응답 지연"
-        );
+        assert_eq!(disconnect_banner_detail(&conn), "SSH 포워드 응답 지연");
 
         conn.disconnect_reason = None;
-        assert_eq!(
-            disconnect_banner_detail(&conn),
-            "상태를 바꾸는 버튼이 잠겼습니다 · 연결을 확인해 주세요."
-        );
+        assert_eq!(disconnect_banner_detail(&conn), "연결을 확인해 주세요.");
     }
 }
