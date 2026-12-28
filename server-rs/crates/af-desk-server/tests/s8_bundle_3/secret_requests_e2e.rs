@@ -1213,11 +1213,11 @@ async fn secret_request_r3_http_mcp_restart_redaction_stop_delete_and_class_b() 
     );
 
     let slow_cli = dir.path().join("slow-secret-stop");
-    crate::fake_provider::build_universal_fake_cli(
+    super::fake_provider::build_universal_fake_cli(
         &slow_cli,
-        &crate::fake_provider::FakeCliSpec {
-            mode: crate::fake_provider::FakeCliMode::Slow,
-            ..crate::fake_provider::FakeCliSpec::default()
+        &super::fake_provider::FakeCliSpec {
+            mode: super::fake_provider::FakeCliMode::Slow,
+            ..super::fake_provider::FakeCliSpec::default()
         },
     );
     srv.set_test_provider_bin(Some(slow_cli));
