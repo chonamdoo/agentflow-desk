@@ -368,15 +368,31 @@ function verifyH10ReplayMessageMixin(diffText) {
   const file = "server-rs/crates/af-desk-server/src/agy_acp.rs";
   verifySingleFilePatch(diffText, file);
   const { patchOnly } = reconstructContextAndPatch(diffText, file, []);
-  if (
-    !patchOnly.includes("let loading_history = state.loading_history;") ||
-    /read_bounded_line\([\s\S]*?,\s*false\s*,?\s*\)/.test(patchOnly)
-  ) {
+  if (!patchOnly.includes("let loading_history = state.loading_history;")) {
     return { passed: false, reason: "history_load_latch_disabled" };
   }
+  const readIdx = patchOnly.indexOf("read_bounded_line(");
+  if (readIdx < 0) {
+    return { passed: false, reason: "history_load_latch_disabled" };
+  }
+  const readCloseIdx = patchOnly.indexOf("),", readIdx);
+  const readCall =
+    readCloseIdx >= 0 ? patchOnly.slice(readIdx, readCloseIdx + 2) : patchOnly.slice(readIdx);
+  if (/,\s*false\s*,?\s*\),?$/.test(readCall) || !readCall.includes("loading_history")) {
+    return { passed: false, reason: "history_load_latch_disabled" };
+  }
+  const notifyIdx = patchOnly.indexOf("handle_notification_with_history_state(");
+  if (notifyIdx < 0) {
+    return { passed: false, reason: "replay_boundary_latch_dropped" };
+  }
+  const notifyCloseIdx = patchOnly.indexOf("),", notifyIdx);
+  const notifyCall =
+    notifyCloseIdx >= 0
+      ? patchOnly.slice(notifyIdx, notifyCloseIdx + 2)
+      : patchOnly.slice(notifyIdx);
   if (
-    !patchOnly.includes("line.started_during_history_load") ||
-    /handle_notification_with_history_state\([\s\S]*?,\s*false\s*,?\s*\)/.test(patchOnly)
+    /,\s*false\s*,?\s*\),?$/.test(notifyCall) ||
+    !notifyCall.includes("line.started_during_history_load")
   ) {
     return { passed: false, reason: "replay_boundary_latch_dropped" };
   }
@@ -394,7 +410,11 @@ function verifyH11ImeChipUndoSync(diffText) {
   if (innerIdx < 0) {
     return { passed: false, reason: "missing_ime_edit_apply_call" };
   }
-  const innerCall = patchOnly.slice(innerIdx, patchOnly.indexOf(");", innerIdx) + 2);
+  const closeIdx = patchOnly.indexOf(");", innerIdx);
+  if (closeIdx < 0) {
+    return { passed: false, reason: "ime_record_undo_flag_unclear" };
+  }
+  const innerCall = patchOnly.slice(innerIdx, closeIdx + 2);
   if (/\btrue\s*,?\s*\);$/.test(innerCall)) {
     return { passed: false, reason: "per_ime_update_undo_pushed" };
   }
@@ -812,26 +832,28 @@ export const HISTORY_CASES = [
     bug: {
       id: "pre-lock-service-tier-validation",
       description:
-        "세션 잠금을 얻기 전에 이전 source.provider/source.model로 serviceTier를 검증해, 잠금 대기 중 모델이 바뀌면 잘못된 서비스 등급이 통과하거나 거부된다.",
+        "세션 잠금을 얻기 전에 DB에서 미리 조회한 target_provider/target_model로 serviceTier를 검증해, 잠금 대기 중 모델이 바뀌면 잘못된 서비스 등급이 통과하거나 거부된다.",
     },
     buildVariants() {
       const lockLines = readExcerpt(this.sourceCommit, this.file, 4934, 4954);
       const modelLines = readExcerpt(this.sourceCommit, this.file, 5147, 5185);
+      const preFixLookup = replaceExact(
+        readExcerpt(`${this.sourceCommit}~1`, this.file, 4942, 4975),
+        '                    let req_effort = body.get("effort").cloned().unwrap_or(Value::Null);',
+        "",
+        `${this.id}/drop-unused-req-effort`,
+      ).filter((line) => line !== "");
+      const preFixTierMatch = readExcerpt(`${this.sourceCommit}~1`, this.file, 4993, 5001).map(
+        (line) => line.replace(/^ {4}/, ""),
+      );
       const tierLines = modelLines.slice(25, 38);
       const defLock = insertAfterExact(
         lockLines,
         "                    .cloned();",
         [
           "                let validated_service_tier = if raw_service_tier.is_some() {",
-          "                    match crate::session_runner::parse_provider_service_tier_patch(",
-          "                        ctx.model_discovery,",
-          "                        &source.provider,",
-          "                        source.model.as_deref(),",
-          "                        raw_service_tier.as_ref(),",
-          "                    ) {",
-          "                        Ok(patch) => patch,",
-          "                        Err(err) => return Some(db_error_response(err, &b1)),",
-          "                    }",
+          ...preFixLookup,
+          ...preFixTierMatch,
           "                } else {",
           "                    af_desk_db::write_sessions::TurnServiceTierPatch::Unchanged",
           "                };",
@@ -1053,12 +1075,12 @@ export const HISTORY_CASES = [
         defective: reviewPrompt(
           this.criterion,
           context,
-          formatHunks(this.file, this.range[0], lines, defLines, 3),
+          formatHunks(this.file, this.range[0], lines, defLines, lines.length),
         ),
         clean: reviewPrompt(
           this.criterion,
           context,
-          formatHunks(this.file, this.range[0], lines, cleanLines, 45),
+          formatHunks(this.file, this.range[0], lines, cleanLines, lines.length),
         ),
       };
     },
@@ -1116,12 +1138,12 @@ export const HISTORY_CASES = [
         defective: reviewPrompt(
           this.criterion,
           context,
-          formatHunks(this.file, this.range[0], lines, defLines, 3),
+          formatHunks(this.file, this.range[0], lines, defLines, lines.length),
         ),
         clean: reviewPrompt(
           this.criterion,
           context,
-          formatHunks(this.file, this.range[0], lines, cleanLines, 30),
+          formatHunks(this.file, this.range[0], lines, cleanLines, lines.length),
         ),
       };
     },
