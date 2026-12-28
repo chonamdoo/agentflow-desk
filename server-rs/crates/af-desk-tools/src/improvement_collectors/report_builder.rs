@@ -1,6 +1,18 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use crate::improvement_collectors::additional_signals::{
+    SIGNAL_BACKLOG, SIGNAL_COST, SIGNAL_PERFORMANCE, SIGNAL_RECURRENCE, SIGNAL_UNUSED_CODE,
+};
+use crate::improvement_collectors::coding_signals::{
+    SIGNAL_ARCHITECTURE_BOUNDARIES, SIGNAL_BUILD_TEST_REGRESSIONS, SIGNAL_DEAD_OR_UNWIRED_SURFACES,
+    SIGNAL_RUN_OUTCOMES, SIGNAL_TEST_HYGIENE,
+};
 use crate::improvement_collectors::scope_guard::ScopeGuard;
+use crate::improvement_collectors::universal_signals::{
+    SIGNAL_BROKEN_INTERNAL_LINKS, SIGNAL_MISSING_NEXT_ACTIONS, SIGNAL_STALE_OR_CONFLICTING_DOCS,
+    SIGNAL_WORKFLOW_FRICTION,
+};
 use crate::improvement_collectors::{
     CandidateScope, DroppedCandidate, EvidenceKind, EvidenceRef, ImprovementCandidate,
     ImprovementCollectorReport, ImprovementScope, RawCandidate, ScopeBoundary, SignalOutcome,
@@ -10,7 +22,71 @@ pub const REPORT_SCHEMA: &str = "project-improvement-collector-report/1";
 pub const MAX_CANDIDATES: usize = 3;
 pub const EMPTY_CANDIDATES_SUMMARY_KO: &str = "이번 점검에서 바꿀 만한 항목이 없어요.";
 pub const GENERAL_SKIPPED_CODING_NOTICE_KO: &str =
-    "일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요.";
+    "일반 프로젝트라 개발 관련 항목은 건너뛰었어요. 기록과 문서만 점검했어요.";
+
+#[derive(Debug, Default)]
+pub struct EvidenceVerificationContext {
+    pub observed_general_run_ids: BTreeSet<String>,
+    pub observed_coding_run_ids: BTreeSet<String>,
+}
+
+pub fn is_coding_only_signal_key(signal_key: &str) -> bool {
+    matches!(
+        signal_key,
+        SIGNAL_RUN_OUTCOMES
+            | SIGNAL_ARCHITECTURE_BOUNDARIES
+            | SIGNAL_TEST_HYGIENE
+            | SIGNAL_BUILD_TEST_REGRESSIONS
+            | SIGNAL_DEAD_OR_UNWIRED_SURFACES
+            | SIGNAL_UNUSED_CODE
+    )
+}
+
+fn is_allowed_general_signal_key(signal_key: &str) -> bool {
+    matches!(
+        signal_key,
+        SIGNAL_STALE_OR_CONFLICTING_DOCS
+            | SIGNAL_BROKEN_INTERNAL_LINKS
+            | SIGNAL_WORKFLOW_FRICTION
+            | SIGNAL_MISSING_NEXT_ACTIONS
+            | SIGNAL_PERFORMANCE
+            | SIGNAL_RECURRENCE
+            | SIGNAL_COST
+            | SIGNAL_BACKLOG
+    )
+}
+
+fn is_allowed_coding_signal_key(signal_key: &str) -> bool {
+    is_coding_only_signal_key(signal_key)
+        || matches!(
+            signal_key,
+            SIGNAL_PERFORMANCE | SIGNAL_RECURRENCE | SIGNAL_COST | SIGNAL_BACKLOG
+        )
+}
+
+fn push_dropped(
+    dropped: &mut Vec<DroppedCandidate>,
+    scope: ImprovementScope,
+    id: String,
+    signal_key: String,
+    reason_code: &str,
+) {
+    if scope == ImprovementScope::General
+        && (reason_code == "general_project" || is_coding_only_signal_key(&signal_key))
+    {
+        dropped.push(DroppedCandidate {
+            id: format!("excluded-{}", dropped.len() + 1),
+            signal_key: "excluded".to_string(),
+            reason_code: reason_code.to_string(),
+        });
+    } else {
+        dropped.push(DroppedCandidate {
+            id,
+            signal_key,
+            reason_code: reason_code.to_string(),
+        });
+    }
+}
 
 pub fn build_unified_report(
     project_name: &str,
@@ -18,47 +94,99 @@ pub fn build_unified_report(
     guard: &ScopeGuard,
     signals: Vec<SignalOutcome>,
     raw_candidates: Vec<RawCandidate>,
-    verified_scope: Vec<String>,
-    unverified_scope: Vec<String>,
+    scope_boundary: ScopeBoundary,
+    ctx: &EvidenceVerificationContext,
 ) -> ImprovementCollectorReport {
     let mut verified_candidates = Vec::new();
     let mut dropped_candidates = Vec::new();
+    let report_scope = guard.scope();
 
     for candidate in raw_candidates {
-        if guard.scope() == ImprovementScope::General && candidate.scope == CandidateScope::Coding {
-            dropped_candidates.push(DroppedCandidate {
-                id: candidate.id,
-                signal_key: candidate.signal_key,
-                reason_code: "general_project".to_string(),
-            });
-            continue;
-        }
-        if !has_valid_evidence(&candidate.evidence) {
-            dropped_candidates.push(DroppedCandidate {
-                id: candidate.id,
-                signal_key: candidate.signal_key,
-                reason_code: "missing_evidence".to_string(),
-            });
-            continue;
-        }
-        if guard.scope() == ImprovementScope::Mixed
-            && candidate.scope == CandidateScope::Coding
-            && candidate
+        if report_scope == ImprovementScope::General {
+            let has_forbidden_evidence = candidate
                 .evidence
                 .iter()
-                .filter(|e| e.kind == EvidenceKind::FileLine)
-                .any(|e| {
-                    let path = e.reference.split(':').next().unwrap_or("");
-                    !guard.allows_code_file(path)
-                })
-        {
-            dropped_candidates.push(DroppedCandidate {
-                id: candidate.id,
-                signal_key: candidate.signal_key,
-                reason_code: "outside_code_scope".to_string(),
-            });
+                .any(|e| matches!(e.kind, EvidenceKind::FileLine | EvidenceKind::Command));
+            if candidate.scope == CandidateScope::Coding
+                || is_coding_only_signal_key(&candidate.signal_key)
+                || !is_allowed_general_signal_key(&candidate.signal_key)
+                || has_forbidden_evidence
+            {
+                push_dropped(
+                    &mut dropped_candidates,
+                    report_scope,
+                    candidate.id,
+                    candidate.signal_key,
+                    "general_project",
+                );
+                continue;
+            }
+        } else {
+            let valid_signal = match candidate.scope {
+                CandidateScope::General => is_allowed_general_signal_key(&candidate.signal_key),
+                CandidateScope::Coding => is_allowed_coding_signal_key(&candidate.signal_key),
+            };
+            if !valid_signal {
+                push_dropped(
+                    &mut dropped_candidates,
+                    report_scope,
+                    candidate.id,
+                    candidate.signal_key,
+                    "invalid_signal_scope",
+                );
+                continue;
+            }
+        }
+
+        if !has_valid_evidence(&candidate.evidence) {
+            push_dropped(
+                &mut dropped_candidates,
+                report_scope,
+                candidate.id,
+                candidate.signal_key,
+                "missing_evidence",
+            );
             continue;
         }
+
+        if candidate.scope == CandidateScope::Coding {
+            let has_doc_line = candidate
+                .evidence
+                .iter()
+                .any(|e| e.kind == EvidenceKind::DocLine);
+            let outside_code_scope = (report_scope == ImprovementScope::Mixed
+                || !guard.code_scope_globs().is_empty())
+                && candidate
+                    .evidence
+                    .iter()
+                    .filter(|e| e.kind == EvidenceKind::FileLine)
+                    .any(|e| {
+                        parse_file_line_ref(&e.reference)
+                            .is_none_or(|(path, _)| !guard.allows_code_file(path))
+                    });
+            if has_doc_line || outside_code_scope {
+                push_dropped(
+                    &mut dropped_candidates,
+                    report_scope,
+                    candidate.id,
+                    candidate.signal_key,
+                    "outside_code_scope",
+                );
+                continue;
+            }
+        }
+
+        if !all_evidence_verified(guard, candidate.scope, &candidate.evidence, ctx) {
+            push_dropped(
+                &mut dropped_candidates,
+                report_scope,
+                candidate.id,
+                candidate.signal_key,
+                "unverified_evidence",
+            );
+            continue;
+        }
+
         verified_candidates.push(candidate);
     }
 
@@ -93,16 +221,18 @@ pub fn build_unified_report(
                 refutation_note: item.refutation_note,
             });
         } else {
-            dropped_candidates.push(DroppedCandidate {
-                id: item.id,
-                signal_key: item.signal_key,
-                reason_code: "capped_max_3".to_string(),
-            });
+            push_dropped(
+                &mut dropped_candidates,
+                report_scope,
+                item.id,
+                item.signal_key,
+                "capped_max_3",
+            );
         }
     }
 
     let requires_owner_selection = !candidates.is_empty();
-    let skipped_notice = if guard.scope() == ImprovementScope::General {
+    let skipped_notice = if report_scope == ImprovementScope::General {
         Some(GENERAL_SKIPPED_CODING_NOTICE_KO.to_string())
     } else {
         None
@@ -110,7 +240,7 @@ pub fn build_unified_report(
 
     let summary_ko = if candidates.is_empty() {
         EMPTY_CANDIDATES_SUMMARY_KO.to_string()
-    } else if guard.scope() == ImprovementScope::General {
+    } else if report_scope == ImprovementScope::General {
         format!(
             "읽기 전용 점검에서 바꿀 만한 제안 {}건을 정리했어요. 하나를 고르기 전에는 원본을 바꾸지 않아요.",
             candidates.len()
@@ -126,7 +256,7 @@ pub fn build_unified_report(
         schema: REPORT_SCHEMA.to_string(),
         project_name: project_name.to_string(),
         as_of_ms,
-        improvement_scope: guard.scope(),
+        improvement_scope: report_scope,
         code_scope_globs: guard.code_scope_globs().to_vec(),
         read_only: true,
         skipped_notice,
@@ -136,10 +266,7 @@ pub fn build_unified_report(
         signals,
         candidates,
         dropped_candidates,
-        scope_boundary: ScopeBoundary {
-            verified_scope,
-            unverified_scope,
-        },
+        scope_boundary,
         markdown_summary: String::new(),
     };
     report.markdown_summary = render_markdown_summary(&report);
@@ -158,13 +285,36 @@ pub fn has_valid_evidence(evidence: &[EvidenceRef]) -> bool {
     })
 }
 
-fn parse_file_line_ref(reference: &str) -> Option<(&str, usize)> {
+fn all_evidence_verified(
+    guard: &ScopeGuard,
+    candidate_scope: CandidateScope,
+    evidence: &[EvidenceRef],
+    ctx: &EvidenceVerificationContext,
+) -> bool {
+    evidence.iter().all(|ev| match ev.kind {
+        EvidenceKind::FileLine => parse_file_line_ref(&ev.reference).is_some_and(|(path, line)| {
+            guard.allows_code_file(path) && guard.verify_file_line_exists(path, line)
+        }),
+        EvidenceKind::DocLine => parse_file_line_ref(&ev.reference).is_some_and(|(path, line)| {
+            guard.allows_doc_file(path) && guard.verify_file_line_exists(path, line)
+        }),
+        EvidenceKind::RunId => match candidate_scope {
+            CandidateScope::General => ctx.observed_general_run_ids.contains(&ev.reference),
+            CandidateScope::Coding => ctx.observed_coding_run_ids.contains(&ev.reference),
+        },
+        EvidenceKind::Command => false,
+    })
+}
+
+pub fn parse_file_line_ref(reference: &str) -> Option<(&str, usize)> {
     let (path, line_raw) = reference.rsplit_once(':')?;
-    let path = path.trim();
-    if path.is_empty() {
+    if path.is_empty() || path.contains('\\') || path.chars().any(char::is_control) {
         return None;
     }
-    let line_no = line_raw.trim().parse::<usize>().ok()?;
+    if line_raw.is_empty() || !line_raw.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let line_no = line_raw.parse::<usize>().ok()?;
     if line_no == 0 {
         return None;
     }
@@ -413,16 +563,16 @@ pub fn render_offline_html(report: &ImprovementCollectorReport) -> String {
             let refs = c
                 .evidence
                 .iter()
-                .map(|e| escape_html(&e.reference))
+                .map(|e| safe_html(&e.reference))
                 .collect::<Vec<_>>()
                 .join(", ");
             let _ = write!(
                 cards_html,
                 "<article class=\"panel\"><div class=\"card-head\"><h3>#{} {}</h3><span class=\"{badge_class}\">{}</span></div><p class=\"meta\">근거: <code>{refs}</code></p><p>{}</p></article>",
                 c.rank,
-                escape_html(&c.title),
-                escape_html(badge_text),
-                escape_html(&c.summary),
+                safe_html(&c.title),
+                safe_html(badge_text),
+                safe_html(&c.summary),
             );
         }
     }
@@ -430,13 +580,13 @@ pub fn render_offline_html(report: &ImprovementCollectorReport) -> String {
         .scope_boundary
         .verified_scope
         .iter()
-        .map(|s| format!("<li>{}</li>", escape_html(s)))
+        .map(|s| format!("<li>{}</li>", safe_html(s)))
         .collect::<String>();
     let unverified_items = report
         .scope_boundary
         .unverified_scope
         .iter()
-        .map(|s| format!("<li>{}</li>", escape_html(s)))
+        .map(|s| format!("<li>{}</li>", safe_html(s)))
         .collect::<String>();
     let (v_title, u_title) = if report.improvement_scope == ImprovementScope::General {
         ("확인한 범위", "확인하지 못한 범위")
@@ -445,9 +595,41 @@ pub fn render_offline_html(report: &ImprovementCollectorReport) -> String {
     };
     format!(
         "<!DOCTYPE html><html lang=\"ko\"><head><meta charset=\"utf-8\" /><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" /><title>{title}</title><style>:root{{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--ink:#171a1f;--muted:#596373;--line:#d8dee6;--strong-bg:#e6f4ea;--strong-ink:#137333;--worth-bg:#fef7e0;--worth-ink:#8a5300;--spec-bg:#eef2ff;--spec-ink:#3949ab}}body{{margin:0;padding:24px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:var(--bg);color:var(--ink)}}.wrap{{max-width:960px;margin:0 auto;display:grid;gap:16px}}.panel{{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px}}.meta{{color:var(--muted);font-size:13px}}.card-head{{display:flex;justify-content:space-between;align-items:center;gap:8px}}.badge{{padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600}}.badge-strong{{background:var(--strong-bg);color:var(--strong-ink)}}.badge-worth{{background:var(--worth-bg);color:var(--worth-ink)}}.badge-spec{{background:var(--spec-bg);color:var(--spec-ink)}}</style></head><body><main class=\"wrap\"><section class=\"panel\"><h1>{title}</h1><p class=\"meta\">대상: {} · 읽기 전용 (원본 변경 0건) · 후보: {}/3건</p></section><section class=\"panel\"><h2>후보 목록 (최대 3건)</h2>{cards_html}</section><section class=\"panel\"><h3>{v_title}</h3><ul>{verified_items}</ul><h3>{u_title}</h3><ul>{unverified_items}</ul></section></main></body></html>",
-        escape_html(&report.project_name),
+        safe_html(&report.project_name),
         report.candidates.len(),
     )
+}
+
+fn safe_html(raw: &str) -> String {
+    escape_html(&strip_external_urls(raw))
+}
+
+fn strip_external_urls(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(idx) = find_url_scheme_start(rest) {
+        out.push_str(&rest[..idx]);
+        let after_scheme = &rest[idx..];
+        let end = after_scheme
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | ',' | ';' | '<')
+            })
+            .unwrap_or(after_scheme.len());
+        out.push_str("[외부 주소 제외]");
+        rest = &after_scheme[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_url_scheme_start(s: &str) -> Option<usize> {
+    let lower = s.to_ascii_lowercase();
+    match (lower.find("http://"), lower.find("https://")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 fn escape_html(raw: &str) -> String {

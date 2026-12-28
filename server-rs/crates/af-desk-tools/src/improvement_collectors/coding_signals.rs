@@ -1,15 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
-use af_protocol::{ImprovementInput, ImprovementSample};
+use af_protocol::{ImprovementInput, ImprovementReport, ImprovementSample};
 
-use crate::improvement_collectors::scope_guard::{ScopeFile, ScopeGuard};
+use crate::improvement_collectors::coding_helpers::{
+    binds_to_scoped_code_path, check_dead_or_unwired_surfaces, dedup_evidence_by_reference,
+    is_arch_suppression_line, is_ci_or_test_signature, is_non_blank_id, is_tautological_test_line,
+    is_test_path,
+};
+pub use crate::improvement_collectors::coding_helpers::{
+    filter_artifact_files, normalize_error_signature, slugify,
+};
+use crate::improvement_collectors::scope_guard::{ByteBudget, ScopeGuard};
 use crate::improvement_collectors::{
     CandidateScope, EffortLevel, EvidenceKind, EvidenceRef, EvidenceStrength, ImpactLevel,
-    RawCandidate, RunOutcomeEntry, SignalFamily, SignalOutcome, SignalStatus,
+    ImprovementScope, RawCandidate, RunOutcomeEntry, SignalFamily, SignalOutcome, SignalStatus,
 };
-use crate::run_outcomes::classify::{BoardRun, Class, CostEvidence, Inputs, SummaryEvidence};
-use crate::run_outcomes::{classify, improvement};
+use crate::run_outcomes::classify::{self, BoardRun, Class, CostEvidence, Inputs, SummaryEvidence};
 
 pub const SIGNAL_RUN_OUTCOMES: &str = "run_outcomes";
 pub const SIGNAL_ARCHITECTURE_BOUNDARIES: &str = "architecture_boundaries";
@@ -30,6 +36,7 @@ pub struct CodingOutput {
     pub candidates: Vec<RawCandidate>,
     pub verified_scope: Vec<String>,
     pub unverified_scope: Vec<String>,
+    pub observed_run_ids: BTreeSet<String>,
 }
 
 pub struct CodeFileContent {
@@ -43,21 +50,21 @@ pub struct CodingInput<'a> {
     pub run_summaries_json: &'a BTreeMap<String, String>,
     pub run_events_jsonl: &'a BTreeMap<String, Vec<String>>,
     pub run_costs_json: &'a BTreeMap<String, String>,
-    pub improvement_input: Option<&'a ImprovementInput>,
+    pub validated_improvement: Option<(&'a ImprovementInput, &'a ImprovementReport)>,
 }
 
 pub fn load_scoped_code_files(
     guard: &ScopeGuard,
+    budget: &mut ByteBudget,
 ) -> (Vec<CodeFileContent>, Vec<String>, Vec<String>) {
     if !guard.allows_coding_signal() {
         return (Vec::new(), Vec::new(), Vec::new());
     }
     let walk = guard.walk_code_files();
-    let mut remaining_bytes = guard.limits().max_total_bytes;
     let mut files = Vec::new();
     let mut unread = 0usize;
     for file in &walk.files {
-        match guard.read_bounded_utf8(file, &mut remaining_bytes) {
+        match guard.read_bounded_utf8(file, budget) {
             Some(text) => files.push(CodeFileContent {
                 rel_path: file.rel_path.clone(),
                 text,
@@ -83,7 +90,7 @@ pub fn load_scoped_code_files(
         unverified.push(format!("심볼릭 링크 {}건 제외", walk.skipped_symlinks));
     }
     if walk.truncated {
-        unverified.push("파일 수 또는 깊이 한도로 일부 코드 파일 미확인".to_string());
+        unverified.push("파일 수·엔트리 수 또는 깊이 한도로 일부 코드 파일 미확인".to_string());
     }
     if unread > 0 {
         unverified.push(format!("크기 또는 읽기 제한 파일 {}건 제외", unread));
@@ -102,15 +109,19 @@ pub fn collect_coding_signals(
             candidates: Vec::new(),
             verified_scope: Vec::new(),
             unverified_scope: Vec::new(),
+            observed_run_ids: BTreeSet::new(),
         };
     }
 
+    let scoped_paths: BTreeSet<&str> = code_files.iter().map(|f| f.rel_path.as_str()).collect();
     let mut signals = Vec::with_capacity(5);
     let mut candidates = Vec::new();
     let mut verified_scope = Vec::new();
     let mut unverified_scope = Vec::new();
+    let mut observed_run_ids = BTreeSet::new();
 
-    let (sig_outcomes, mut cand_outcomes, out_verified, out_unverified) = check_run_outcomes(input);
+    let (sig_outcomes, mut cand_outcomes, out_verified, out_unverified) =
+        check_run_outcomes(guard, &scoped_paths, input, &mut observed_run_ids);
     signals.push(sig_outcomes);
     candidates.append(&mut cand_outcomes);
     verified_scope.extend(out_verified);
@@ -121,18 +132,28 @@ pub fn collect_coding_signals(
     signals.push(sig_arch);
     candidates.append(&mut cand_arch);
 
-    let (sig_test, mut cand_test) = check_test_hygiene(
+    let (sig_test, mut cand_test, test_unverified) = check_test_hygiene(
+        guard,
+        &scoped_paths,
         code_files,
-        input.improvement_input,
+        input.validated_improvement.map(|(imp, _)| imp),
         guard.limits().slow_test_seconds,
+        &mut observed_run_ids,
     );
     signals.push(sig_test);
     candidates.append(&mut cand_test);
+    unverified_scope.extend(test_unverified);
 
-    let (sig_reg, mut cand_reg) =
-        check_build_test_regressions(input.run_outcomes, input.improvement_input);
+    let (sig_reg, mut cand_reg, reg_unverified) = check_build_test_regressions(
+        guard,
+        &scoped_paths,
+        input.run_outcomes,
+        input.validated_improvement.map(|(imp, _)| imp),
+        &mut observed_run_ids,
+    );
     signals.push(sig_reg);
     candidates.append(&mut cand_reg);
+    unverified_scope.extend(reg_unverified);
 
     let (sig_dead, mut cand_dead) = check_dead_or_unwired_surfaces(code_files);
     signals.push(sig_dead);
@@ -148,117 +169,137 @@ pub fn collect_coding_signals(
         candidates,
         verified_scope,
         unverified_scope,
+        observed_run_ids,
     }
 }
 
 fn check_run_outcomes(
+    guard: &ScopeGuard,
+    scoped_paths: &BTreeSet<&str>,
     input: &CodingInput<'_>,
+    observed_run_ids: &mut BTreeSet<String>,
 ) -> (SignalOutcome, Vec<RawCandidate>, Vec<String>, Vec<String>) {
     let mut verified = Vec::new();
     let mut unverified = Vec::new();
+    let is_mixed = guard.scope() == ImprovementScope::Mixed;
+    let has_run_inputs = input.board_json.is_some()
+        || input.validated_improvement.is_some()
+        || !input.run_outcomes.is_empty();
+
     let mut failed_runs = 0usize;
     let mut rule_violations = 0usize;
     let mut unreviewed_merges = 0usize;
     let mut board_total = 0usize;
+    let mut improvement_findings = 0usize;
+    let mut improvement_gaps = 0usize;
+    let mut skipped_unbound = 0usize;
     let mut error_groups: BTreeMap<String, Vec<EvidenceRef>> = BTreeMap::new();
 
     if let Some(board_raw) = input.board_json {
         match classify::parse_board(board_raw) {
             Ok(board) => {
-                board_total = board.runs.len();
-                for (key, run) in &board.runs {
-                    let run_id = key.split_once('/').map_or(key.as_str(), |(_, r)| r);
-                    let events = input.run_events_jsonl.get(key).map(|pages| {
-                        let named: Vec<(String, String)> = pages
-                            .iter()
-                            .enumerate()
-                            .map(|(i, text)| (format!("events-{i}.jsonl"), text.clone()))
-                            .collect();
-                        classify::parse_events(&named, 0, run_id)
-                    });
-                    let mut input_problem = None;
-                    let observed_fail = match input.run_summaries_json.get(key) {
-                        Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
-                            Ok(val) => match classify::read_summary(&val, run_id) {
-                                Ok(SummaryEvidence::ObservedFail(f)) => f,
-                                Ok(SummaryEvidence::Mispaired(p)) => {
-                                    input_problem.get_or_insert(p);
-                                    false
-                                }
+                if is_mixed {
+                    skipped_unbound += board.runs.len();
+                } else {
+                    board_total = board.runs.len();
+                    for (key, run) in &board.runs {
+                        if !is_non_blank_id(key) {
+                            continue;
+                        }
+                        observed_run_ids.insert(key.clone());
+                        let run_id = key.split_once('/').map_or(key.as_str(), |(_, r)| r);
+                        let events = input.run_events_jsonl.get(key).map(|pages| {
+                            let named: Vec<(String, String)> = pages
+                                .iter()
+                                .enumerate()
+                                .map(|(i, text)| (format!("events-{i}.jsonl"), text.clone()))
+                                .collect();
+                            classify::parse_events(&named, 0, run_id)
+                        });
+                        let mut input_problem = None;
+                        let observed_fail = match input.run_summaries_json.get(key) {
+                            Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+                                Ok(val) => match classify::read_summary(&val, run_id) {
+                                    Ok(SummaryEvidence::ObservedFail(f)) => f,
+                                    Ok(SummaryEvidence::Mispaired(p)) => {
+                                        input_problem.get_or_insert(p);
+                                        false
+                                    }
+                                    Err(e) => {
+                                        input_problem.get_or_insert(e);
+                                        false
+                                    }
+                                },
                                 Err(e) => {
-                                    input_problem.get_or_insert(e);
+                                    input_problem.get_or_insert(e.to_string());
                                     false
                                 }
                             },
-                            Err(e) => {
-                                input_problem.get_or_insert(e.to_string());
-                                false
+                            None => false,
+                        };
+                        let host_only = match input.run_costs_json.get(key) {
+                            Some(raw) => match classify::parse_cost(raw, run_id) {
+                                Ok(CostEvidence::HostOnly(h)) => Some(h),
+                                Ok(CostEvidence::Empty) => None,
+                                Ok(CostEvidence::Mispaired(p)) => {
+                                    input_problem.get_or_insert(p);
+                                    None
+                                }
+                                Err(e) => {
+                                    input_problem.get_or_insert(e);
+                                    None
+                                }
+                            },
+                            None => None,
+                        };
+                        let outcome = classify_board_run(
+                            run,
+                            board.merged.get(key).copied().unwrap_or(false),
+                            events.as_ref(),
+                            observed_fail,
+                            host_only,
+                            input_problem,
+                        );
+                        match outcome.class {
+                            Class::RuleViolation => {
+                                rule_violations += 1;
+                                failed_runs += 1;
+                                error_groups
+                                    .entry("board_rule_violation".to_string())
+                                    .or_default()
+                                    .push(EvidenceRef {
+                                        kind: EvidenceKind::RunId,
+                                        reference: key.clone(),
+                                        detail: Some(outcome.detail),
+                                    });
                             }
-                        },
-                        None => false,
-                    };
-                    let host_only = match input.run_costs_json.get(key) {
-                        Some(raw) => match classify::parse_cost(raw, run_id) {
-                            Ok(CostEvidence::HostOnly(h)) => Some(h),
-                            Ok(CostEvidence::Empty) => None,
-                            Ok(CostEvidence::Mispaired(p)) => {
-                                input_problem.get_or_insert(p);
-                                None
+                            Class::UnreviewedMerge => {
+                                unreviewed_merges += 1;
+                                error_groups
+                                    .entry("board_unreviewed_merge".to_string())
+                                    .or_default()
+                                    .push(EvidenceRef {
+                                        kind: EvidenceKind::RunId,
+                                        reference: key.clone(),
+                                        detail: Some(outcome.detail),
+                                    });
                             }
-                            Err(e) => {
-                                input_problem.get_or_insert(e);
-                                None
+                            Class::Aborted => {
+                                failed_runs += 1;
+                                error_groups
+                                    .entry("board_aborted".to_string())
+                                    .or_default()
+                                    .push(EvidenceRef {
+                                        kind: EvidenceKind::RunId,
+                                        reference: key.clone(),
+                                        detail: Some("aborted".to_string()),
+                                    });
                             }
-                        },
-                        None => None,
-                    };
-                    let outcome = classify_board_run(
-                        run,
-                        board.merged.get(key).copied().unwrap_or(false),
-                        events.as_ref(),
-                        observed_fail,
-                        host_only,
-                        input_problem,
-                    );
-                    match outcome.class {
-                        Class::RuleViolation => {
-                            rule_violations += 1;
-                            failed_runs += 1;
-                            error_groups
-                                .entry("board_rule_violation".to_string())
-                                .or_default()
-                                .push(EvidenceRef {
-                                    kind: EvidenceKind::RunId,
-                                    reference: key.clone(),
-                                    detail: Some(outcome.detail),
-                                });
+                            Class::Incomplete | Class::InProgress | Class::Completed => {}
                         }
-                        Class::UnreviewedMerge => {
-                            unreviewed_merges += 1;
-                            error_groups
-                                .entry("board_unreviewed_merge".to_string())
-                                .or_default()
-                                .push(EvidenceRef {
-                                    kind: EvidenceKind::RunId,
-                                    reference: key.clone(),
-                                    detail: Some(outcome.detail),
-                                });
-                        }
-                        Class::Aborted => {
-                            failed_runs += 1;
-                            error_groups
-                                .entry("board_aborted".to_string())
-                                .or_default()
-                                .push(EvidenceRef {
-                                    kind: EvidenceKind::RunId,
-                                    reference: key.clone(),
-                                    detail: Some("aborted".to_string()),
-                                });
-                        }
-                        Class::Incomplete | Class::InProgress | Class::Completed => {}
                     }
+                    verified.push(format!("run-outcomes board {}건 분류", board_total));
                 }
-                verified.push(format!("run-outcomes board {}건 분류", board_total));
             }
             Err(_) => {
                 unverified.push("board JSON 해석 실패로 board 분류 건너뜀".to_string());
@@ -266,43 +307,57 @@ fn check_run_outcomes(
         }
     }
 
-    let mut improvement_findings = 0usize;
-    let mut improvement_gaps = 0usize;
-    if let Some(imp) = input.improvement_input {
-        match improvement::build_report(imp) {
-            Ok(report) => {
-                improvement_findings = report.findings.len();
-                improvement_gaps = report.gaps.len();
-                for finding in &report.findings {
-                    error_groups
-                        .entry(format!(
-                            "improvement_{}_{}",
-                            finding.check, finding.reason_code
-                        ))
-                        .or_default()
-                        .push(EvidenceRef {
-                            kind: EvidenceKind::RunId,
-                            reference: format!("{}:{}", finding.check, finding.target),
-                            detail: Some(finding.reason_code.clone()),
-                        });
-                }
-                verified.push(format!(
-                    "run-outcomes improvement 보고서 측정 {}건 확인",
-                    report.measurements.len()
-                ));
-                if improvement_gaps > 0 {
-                    unverified.push(format!(
-                        "run-outcomes improvement 관측 누락 {improvement_gaps}건"
-                    ));
-                }
+    if let Some((_imp, report)) = input.validated_improvement {
+        improvement_gaps = report.gaps.len();
+        let mut accepted_findings = 0usize;
+        for finding in &report.findings {
+            let ref_id = format!("{}:{}", finding.check, finding.target);
+            if !is_non_blank_id(&finding.check) || !is_non_blank_id(&finding.target) {
+                continue;
             }
-            Err(err) => {
-                unverified.push(format!("improvement 입력 검증 실패: {err}"));
+            if is_mixed && !binds_to_scoped_code_path(guard, scoped_paths, &[&finding.target]) {
+                skipped_unbound += 1;
+                continue;
             }
+            accepted_findings += 1;
+            observed_run_ids.insert(ref_id.clone());
+            error_groups
+                .entry(format!(
+                    "improvement_{}_{}",
+                    finding.check, finding.reason_code
+                ))
+                .or_default()
+                .push(EvidenceRef {
+                    kind: EvidenceKind::RunId,
+                    reference: ref_id,
+                    detail: Some(finding.reason_code.clone()),
+                });
+        }
+        improvement_findings = accepted_findings;
+        verified.push(format!(
+            "run-outcomes improvement 보고서 측정 {}건 확인",
+            report.measurements.len()
+        ));
+        if improvement_gaps > 0 {
+            unverified.push(format!(
+                "run-outcomes improvement 관측 누락 {improvement_gaps}건"
+            ));
         }
     }
 
+    let mut analyzed_outcomes = 0usize;
     for entry in input.run_outcomes {
+        if !is_non_blank_id(&entry.run_id) {
+            continue;
+        }
+        let sig_text = entry.error_signature.as_deref().unwrap_or("");
+        if is_mixed && !binds_to_scoped_code_path(guard, scoped_paths, &[sig_text, &entry.category])
+        {
+            skipped_unbound += 1;
+            continue;
+        }
+        analyzed_outcomes += 1;
+        observed_run_ids.insert(entry.run_id.clone());
         let status = entry.status.to_ascii_lowercase();
         let is_fail = matches!(status.as_str(), "failed" | "error" | "aborted" | "timeout");
         if is_fail {
@@ -321,31 +376,55 @@ fn check_run_outcomes(
         }
     }
 
-    if !input.run_outcomes.is_empty() {
-        verified.push(format!("실행 결과 {}건 분석", input.run_outcomes.len()));
-    } else if input.board_json.is_none() && input.improvement_input.is_none() {
+    if skipped_unbound > 0 {
+        unverified.push(format!(
+            "codeScopeGlobs에 경로를 묶을 수 없는 run_outcomes 기록 {skipped_unbound}건 제외"
+        ));
+    }
+
+    if is_mixed
+        && has_run_inputs
+        && board_total == 0
+        && improvement_findings == 0
+        && analyzed_outcomes == 0
+    {
+        let mut metrics = BTreeMap::new();
+        metrics.insert("skippedUnboundCount".to_string(), skipped_unbound as f64);
+        let signal = SignalOutcome {
+            key: SIGNAL_RUN_OUTCOMES.to_string(),
+            family: SignalFamily::Coding,
+            scope: CandidateScope::Coding,
+            status: SignalStatus::Skipped,
+            reason_code: Some("code_scope_unbound".to_string()),
+            finding_count: 0,
+            metrics,
+            summary_ko: "codeScopeGlobs 경로에 묶을 수 있는 실행 이력이 없어 건너뛰었어요."
+                .to_string(),
+        };
+        return (signal, Vec::new(), verified, unverified);
+    }
+
+    if analyzed_outcomes > 0 {
+        verified.push(format!("실행 결과 {analyzed_outcomes}건 분석"));
+    } else if !has_run_inputs {
         unverified.push("run-outcomes 입력 미제공".to_string());
     }
 
     let mut top_sig: Option<(String, Vec<EvidenceRef>)> = None;
     for (sig, refs) in error_groups {
-        let distinct_runs: BTreeSet<&str> = refs.iter().map(|r| r.reference.as_str()).collect();
-        if distinct_runs.len() >= 2
+        let unique_refs = dedup_evidence_by_reference(refs);
+        if unique_refs.len() >= 2
             && top_sig
                 .as_ref()
-                .is_none_or(|(_, best)| distinct_runs.len() > best.len())
+                .is_none_or(|(_, best)| unique_refs.len() > best.len())
         {
-            top_sig = Some((sig, refs));
+            top_sig = Some((sig, unique_refs));
         }
     }
 
     let mut candidates = Vec::new();
-    if let Some((sig, refs)) = top_sig {
-        let count = refs
-            .iter()
-            .map(|r| r.reference.as_str())
-            .collect::<BTreeSet<_>>()
-            .len();
+    if let Some((sig, unique_refs)) = top_sig {
+        let count = unique_refs.len();
         candidates.push(RawCandidate {
             id: format!("coding-run-outcomes-{}", slugify(&sig)),
             signal_key: SIGNAL_RUN_OUTCOMES.to_string(),
@@ -360,7 +439,7 @@ fn check_run_outcomes(
             recurrence_count: count,
             evidence_strength: EvidenceStrength::Strong,
             effort: EffortLevel::Medium,
-            evidence: refs.into_iter().take(6).collect(),
+            evidence: unique_refs.into_iter().take(6).collect(),
             summary: format!(
                 "서로 다른 실행 {count}건에서 동일한 오류 패턴({sig})이 반복되었습니다."
             ),
@@ -524,12 +603,17 @@ fn check_architecture_boundaries(
 }
 
 fn check_test_hygiene(
+    guard: &ScopeGuard,
+    scoped_paths: &BTreeSet<&str>,
     code_files: &[CodeFileContent],
-    improvement_input: Option<&ImprovementInput>,
+    validated_improvement: Option<&ImprovementInput>,
     slow_test_seconds: f64,
-) -> (SignalOutcome, Vec<RawCandidate>) {
+    observed_run_ids: &mut BTreeSet<String>,
+) -> (SignalOutcome, Vec<RawCandidate>, Vec<String>) {
     let mut low_value_refs = Vec::new();
     let mut slow_refs = Vec::new();
+    let mut unverified = Vec::new();
+    let mut skipped_unbound = 0usize;
 
     for file in code_files {
         let is_test_file = is_test_path(&file.rel_path)
@@ -550,26 +634,46 @@ fn check_test_hygiene(
         }
     }
 
-    if let Some(imp) = improvement_input {
+    if let Some(imp) = validated_improvement {
         for sample in &imp.samples {
-            if let ImprovementSample::Tests(test_sample) = sample
-                && test_sample.seconds >= slow_test_seconds
-            {
-                slow_refs.push(EvidenceRef {
-                    kind: EvidenceKind::RunId,
-                    reference: test_sample.run_id.clone(),
-                    detail: Some(format!(
-                        "{:.2}s >= {:.2}s",
-                        test_sample.seconds, slow_test_seconds
-                    )),
-                });
+            if let ImprovementSample::Tests(test_sample) = sample {
+                if !is_non_blank_id(&test_sample.run_id) {
+                    continue;
+                }
+                if guard.scope() == ImprovementScope::Mixed
+                    && !binds_to_scoped_code_path(guard, scoped_paths, &[&test_sample.target])
+                {
+                    skipped_unbound += 1;
+                    continue;
+                }
+                observed_run_ids.insert(test_sample.run_id.clone());
+                if test_sample.seconds >= slow_test_seconds {
+                    slow_refs.push(EvidenceRef {
+                        kind: EvidenceKind::RunId,
+                        reference: test_sample.run_id.clone(),
+                        detail: Some(format!(
+                            "{:.2}s >= {:.2}s",
+                            test_sample.seconds, slow_test_seconds
+                        )),
+                    });
+                }
             }
         }
     }
 
+    if skipped_unbound > 0 {
+        unverified.push(format!(
+            "codeScopeGlobs에 경로를 묶을 수 없는 느린 테스트 표본 {skipped_unbound}건 제외"
+        ));
+    }
+
     let mut evidence = Vec::new();
     evidence.extend(low_value_refs.iter().take(4).cloned());
-    evidence.extend(slow_refs.iter().take(2).cloned());
+    evidence.extend(
+        dedup_evidence_by_reference(slow_refs.clone())
+            .into_iter()
+            .take(2),
+    );
     let total = low_value_refs.len() + slow_refs.len();
 
     let mut candidates = Vec::new();
@@ -624,27 +728,44 @@ fn check_test_hygiene(
             slow_refs.len()
         ),
     };
-    (signal, candidates)
+    (signal, candidates, unverified)
 }
 
 fn check_build_test_regressions(
+    guard: &ScopeGuard,
+    scoped_paths: &BTreeSet<&str>,
     run_outcomes: &[RunOutcomeEntry],
-    improvement_input: Option<&ImprovementInput>,
-) -> (SignalOutcome, Vec<RawCandidate>) {
+    validated_improvement: Option<&ImprovementInput>,
+    observed_run_ids: &mut BTreeSet<String>,
+) -> (SignalOutcome, Vec<RawCandidate>, Vec<String>) {
+    let is_mixed = guard.scope() == ImprovementScope::Mixed;
+    let has_inputs = !run_outcomes.is_empty()
+        || validated_improvement.is_some_and(|imp| !imp.samples.is_empty());
+    let mut unverified = Vec::new();
+    let mut skipped_unbound = 0usize;
+    let mut accepted_entries = 0usize;
     let mut grouped: BTreeMap<String, Vec<EvidenceRef>> = BTreeMap::new();
 
     for entry in run_outcomes {
+        if !is_non_blank_id(&entry.run_id) {
+            continue;
+        }
+        let sig_text = entry.error_signature.as_deref().unwrap_or("");
+        if is_mixed && !binds_to_scoped_code_path(guard, scoped_paths, &[sig_text, &entry.category])
+        {
+            skipped_unbound += 1;
+            continue;
+        }
+        accepted_entries += 1;
+        observed_run_ids.insert(entry.run_id.clone());
         let status = entry.status.to_ascii_lowercase();
         let cat = entry.category.to_ascii_lowercase();
         let is_fail = matches!(status.as_str(), "failed" | "error" | "timeout");
         let is_ci_or_test = matches!(cat.as_str(), "ci" | "test" | "build")
-            || entry.error_signature.as_deref().is_some_and(|sig| {
-                let l = sig.to_ascii_lowercase();
-                l.contains("test")
-                    || l.contains("build")
-                    || l.contains("ci")
-                    || l.contains("compile")
-            });
+            || entry
+                .error_signature
+                .as_deref()
+                .is_some_and(is_ci_or_test_signature);
         if is_fail && is_ci_or_test {
             let key = entry
                 .error_signature
@@ -660,10 +781,19 @@ fn check_build_test_regressions(
         }
     }
 
-    if let Some(imp) = improvement_input {
+    if let Some(imp) = validated_improvement {
         for sample in &imp.samples {
             match sample {
                 ImprovementSample::Tests(t) if t.failed > 0 || t.exit_code != 0 => {
+                    if !is_non_blank_id(&t.run_id) {
+                        continue;
+                    }
+                    if is_mixed && !binds_to_scoped_code_path(guard, scoped_paths, &[&t.target]) {
+                        skipped_unbound += 1;
+                        continue;
+                    }
+                    accepted_entries += 1;
+                    observed_run_ids.insert(t.run_id.clone());
                     grouped
                         .entry(format!("test_regression_{}", slugify(&t.target)))
                         .or_default()
@@ -674,6 +804,17 @@ fn check_build_test_regressions(
                         });
                 }
                 ImprovementSample::Ci(c) if !c.success => {
+                    if !is_non_blank_id(&c.run_id) {
+                        continue;
+                    }
+                    if is_mixed
+                        && !binds_to_scoped_code_path(guard, scoped_paths, &[&c.target, &c.job_id])
+                    {
+                        skipped_unbound += 1;
+                        continue;
+                    }
+                    accepted_entries += 1;
+                    observed_run_ids.insert(c.run_id.clone());
                     grouped
                         .entry(format!("ci_regression_{}", slugify(&c.job_id)))
                         .or_default()
@@ -688,23 +829,46 @@ fn check_build_test_regressions(
         }
     }
 
+    if skipped_unbound > 0 {
+        unverified.push(format!(
+            "codeScopeGlobs에 경로를 묶을 수 없는 빌드·시험 회귀 기록 {skipped_unbound}건 제외"
+        ));
+    }
+
+    if is_mixed && has_inputs && accepted_entries == 0 {
+        let mut metrics = BTreeMap::new();
+        metrics.insert("skippedUnboundCount".to_string(), skipped_unbound as f64);
+        let signal = SignalOutcome {
+            key: SIGNAL_BUILD_TEST_REGRESSIONS.to_string(),
+            family: SignalFamily::Coding,
+            scope: CandidateScope::Coding,
+            status: SignalStatus::Skipped,
+            reason_code: Some("code_scope_unbound".to_string()),
+            finding_count: 0,
+            metrics,
+            summary_ko: "codeScopeGlobs 경로에 묶을 수 있는 회귀 이력이 없어 건너뛰었어요."
+                .to_string(),
+        };
+        return (signal, Vec::new(), unverified);
+    }
+
     let mut total_regressions = 0usize;
     let mut best: Option<(String, Vec<EvidenceRef>)> = None;
     for (key, refs) in grouped {
-        let unique: BTreeSet<&str> = refs.iter().map(|r| r.reference.as_str()).collect();
-        total_regressions += unique.len();
-        if unique.len() >= 2 && best.as_ref().is_none_or(|(_, b)| unique.len() > b.len()) {
-            best = Some((key, refs));
+        let unique_refs = dedup_evidence_by_reference(refs);
+        total_regressions += unique_refs.len();
+        if unique_refs.len() >= 2
+            && best
+                .as_ref()
+                .is_none_or(|(_, b)| unique_refs.len() > b.len())
+        {
+            best = Some((key, unique_refs));
         }
     }
 
     let mut candidates = Vec::new();
-    if let Some((sig, refs)) = best {
-        let distinct_count = refs
-            .iter()
-            .map(|r| r.reference.as_str())
-            .collect::<BTreeSet<_>>()
-            .len();
+    if let Some((sig, unique_refs)) = best {
+        let distinct_count = unique_refs.len();
         candidates.push(RawCandidate {
             id: format!("coding-regression-{}", slugify(&sig)),
             signal_key: SIGNAL_BUILD_TEST_REGRESSIONS.to_string(),
@@ -715,7 +879,7 @@ fn check_build_test_regressions(
             recurrence_count: distinct_count,
             evidence_strength: EvidenceStrength::Strong,
             effort: EffortLevel::Medium,
-            evidence: refs.into_iter().take(6).collect(),
+            evidence: unique_refs.into_iter().take(6).collect(),
             summary: format!(
                 "빌드·CI·시험 실패 패턴({sig})이 {distinct_count}건의 고유 실행에서 재현되었습니다."
             ),
@@ -738,269 +902,5 @@ fn check_build_test_regressions(
         metrics,
         summary_ko: format!("빌드·시험 회귀 신호 {total_regressions}건 확인"),
     };
-    (signal, candidates)
-}
-
-fn check_dead_or_unwired_surfaces(
-    code_files: &[CodeFileContent],
-) -> (SignalOutcome, Vec<RawCandidate>) {
-    let mut unreferenced_refs = Vec::new();
-    let mut module_count = 0usize;
-    let mut helper_count = 0usize;
-
-    for (idx, file) in code_files.iter().enumerate() {
-        if is_entrypoint_or_test(&file.rel_path) {
-            continue;
-        }
-        let Some(stem) = Path::new(&file.rel_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-        else {
-            continue;
-        };
-        if stem.len() < 3 {
-            continue;
-        }
-        let referenced_elsewhere = code_files
-            .iter()
-            .enumerate()
-            .any(|(other_idx, other)| other_idx != idx && mentions_identifier(&other.text, stem));
-        if !referenced_elsewhere && code_files.len() >= 2 {
-            module_count += 1;
-            unreferenced_refs.push(EvidenceRef {
-                kind: EvidenceKind::FileLine,
-                reference: format!("{}:1", file.rel_path),
-                detail: Some(format!("허용 범위 내 미참조 모듈 '{stem}'")),
-            });
-        }
-    }
-
-    for file in code_files {
-        if is_test_path(&file.rel_path) {
-            continue;
-        }
-        for (line_idx, line) in file.text.lines().enumerate() {
-            if let Some(fn_name) = extract_private_helper_name(line) {
-                if fn_name.len() < 4
-                    || matches!(
-                        fn_name.as_str(),
-                        "main" | "new" | "default" | "drop" | "fmt"
-                    )
-                {
-                    continue;
-                }
-                let occurrences = count_identifier_occurrences(&file.text, &fn_name);
-                let cross_file = code_files.iter().any(|other| {
-                    other.rel_path != file.rel_path && mentions_identifier(&other.text, &fn_name)
-                });
-                if occurrences <= 1 && !cross_file {
-                    helper_count += 1;
-                    unreferenced_refs.push(EvidenceRef {
-                        kind: EvidenceKind::FileLine,
-                        reference: format!("{}:{}", file.rel_path, line_idx + 1),
-                        detail: Some(format!("미참조 비공개 함수 '{fn_name}'")),
-                    });
-                }
-            }
-        }
-    }
-
-    let total = module_count + helper_count;
-    let mut candidates = Vec::new();
-    if total > 0 {
-        candidates.push(RawCandidate {
-            id: "coding-dead-unwired-surfaces".to_string(),
-            signal_key: SIGNAL_DEAD_OR_UNWIRED_SURFACES.to_string(),
-            scope: CandidateScope::Coding,
-            title: "허용 범위 내 미참조 모듈·도우미 정리 후보".to_string(),
-            action_kind: "delegate-af".to_string(),
-            impact: ImpactLevel::Medium,
-            recurrence_count: total,
-            evidence_strength: EvidenceStrength::WorthExploring,
-            effort: EffortLevel::Low,
-            evidence: unreferenced_refs.into_iter().take(6).collect(),
-            summary: format!(
-                "미참조 모듈 {module_count}건, 미참조 비공개 함수 {helper_count}건 확인"
-            ),
-            verification:
-                "범위 밖 호출부까지 검색해 실제 사용처 0건을 확인한 뒤 삭제·배선 여부를 결정합니다."
-                    .to_string(),
-            rollback: "제거 PR을 되돌려 복원합니다.".to_string(),
-            refutation_note: "허용된 코드 파일 집합 안에서 식별자 참조 횟수를 확인했습니다."
-                .to_string(),
-        });
-    }
-
-    let mut metrics = BTreeMap::new();
-    metrics.insert("unreferencedModuleCount".to_string(), module_count as f64);
-    metrics.insert("unreferencedHelperCount".to_string(), helper_count as f64);
-
-    let signal = SignalOutcome {
-        key: SIGNAL_DEAD_OR_UNWIRED_SURFACES.to_string(),
-        family: SignalFamily::Coding,
-        scope: CandidateScope::Coding,
-        status: SignalStatus::Ok,
-        reason_code: None,
-        finding_count: total,
-        metrics,
-        summary_ko: format!("미참조 모듈 {module_count}건, 비공개 함수 {helper_count}건 확인"),
-    };
-    (signal, candidates)
-}
-
-pub fn normalize_error_signature(raw: &str) -> String {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    let mut out = String::with_capacity(trimmed.len().min(64));
-    for ch in trimmed.chars().take(64) {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == ':' {
-            out.push(ch);
-        } else if ch.is_whitespace() && !out.ends_with('_') {
-            out.push('_');
-        }
-    }
-    out.trim_matches('_').to_string()
-}
-
-pub fn slugify(raw: &str) -> String {
-    let mut out = String::new();
-    for ch in raw.chars().take(40) {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        } else if !out.ends_with('-') && !out.is_empty() {
-            out.push('-');
-        }
-    }
-    let trimmed = out.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        "item".to_string()
-    } else {
-        trimmed
-    }
-}
-
-fn is_arch_suppression_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.starts_with("#[allow(")
-        || trimmed.starts_with("#[ignore")
-        || trimmed.contains("eslint-disable")
-        || trimmed.contains("@ts-ignore")
-        || trimmed.contains("@ts-nocheck")
-    {
-        return true;
-    }
-    trimmed.starts_with("unsafe ") || trimmed.contains(" unsafe {")
-}
-
-fn is_test_path(rel_path: &str) -> bool {
-    let lower = rel_path.to_ascii_lowercase();
-    lower.contains("/tests/")
-        || lower.starts_with("tests/")
-        || lower.contains("_test.")
-        || lower.contains(".test.")
-        || lower.contains(".spec.")
-}
-
-fn is_entrypoint_or_test(rel_path: &str) -> bool {
-    if is_test_path(rel_path) {
-        return true;
-    }
-    let file_name = Path::new(rel_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(
-        file_name.as_str(),
-        "main.rs"
-            | "lib.rs"
-            | "mod.rs"
-            | "index.ts"
-            | "index.tsx"
-            | "index.js"
-            | "index.jsx"
-            | "__init__.py"
-            | "main.py"
-            | "main.go"
-    )
-}
-
-fn is_tautological_test_line(trimmed: &str) -> bool {
-    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.contains("assert!(true)")
-        || compact.contains("assert_eq!(true,true)")
-        || compact.contains("assert_eq!(1,1)")
-        || compact.contains("expect(true).toBe(true)")
-        || compact.contains("expect(1).toBe(1)")
-        || compact == "#[ignore]"
-        || compact.starts_with("#[ignore=")
-}
-
-fn extract_private_helper_name(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    if let Some(rest) = trimmed.strip_prefix("fn ") {
-        let name: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if !name.is_empty() && rest[name.len()..].starts_with('(') {
-            return Some(name);
-        }
-    }
-    if let Some(rest) = trimmed.strip_prefix("function ") {
-        let name: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if !name.is_empty() && rest[name.len()..].starts_with('(') {
-            return Some(name);
-        }
-    }
-    None
-}
-
-pub fn mentions_identifier(text: &str, ident: &str) -> bool {
-    count_identifier_occurrences(text, ident) > 0
-}
-
-pub fn count_identifier_occurrences(text: &str, ident: &str) -> usize {
-    if ident.is_empty() {
-        return 0;
-    }
-    let bytes = text.as_bytes();
-    let needle = ident.as_bytes();
-    let mut count = 0usize;
-    let mut pos = 0usize;
-    while pos + needle.len() <= bytes.len() {
-        if let Some(found) = bytes[pos..].windows(needle.len()).position(|w| w == needle) {
-            let start = pos + found;
-            let end = start + needle.len();
-            let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-            let after_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
-            if before_ok && after_ok {
-                count += 1;
-            }
-            pos = end;
-        } else {
-            break;
-        }
-    }
-    count
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-pub fn filter_artifact_files(guard: &ScopeGuard) -> Vec<ScopeFile> {
-    guard
-        .walk_code_and_artifacts()
-        .files
-        .into_iter()
-        .filter(|f| {
-            crate::improvement_collectors::scope_guard::has_extension(
-                &f.rel_path,
-                crate::improvement_collectors::scope_guard::ARTIFACT_EXTENSIONS,
-            )
-        })
-        .collect()
+    (signal, candidates, unverified)
 }

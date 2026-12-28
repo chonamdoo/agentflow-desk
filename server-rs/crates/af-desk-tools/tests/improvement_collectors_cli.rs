@@ -12,7 +12,9 @@ use af_desk_tools::improvement_collectors::coding_signals::{
 };
 use af_desk_tools::improvement_collectors::report_builder::{
     EMPTY_CANDIDATES_SUMMARY_KO, GENERAL_SKIPPED_CODING_NOTICE_KO, MAX_CANDIDATES,
+    render_offline_html,
 };
+use af_desk_tools::improvement_collectors::scope_guard::{ByteBudget, LinkCheck, ScopeGuard};
 use af_desk_tools::improvement_collectors::universal_signals::{
     SIGNAL_BROKEN_INTERNAL_LINKS, SIGNAL_MISSING_NEXT_ACTIONS, SIGNAL_STALE_OR_CONFLICTING_DOCS,
     SIGNAL_WORKFLOW_FRICTION,
@@ -80,7 +82,11 @@ fn make_candidate(
 ) -> RawCandidate {
     RawCandidate {
         id: id.to_string(),
-        signal_key: "synthetic".to_string(),
+        signal_key: if scope == CandidateScope::General {
+            SIGNAL_WORKFLOW_FRICTION.to_string()
+        } else {
+            SIGNAL_RUN_OUTCOMES.to_string()
+        },
         scope,
         title: format!("후보 {id}"),
         action_kind: if scope == CandidateScope::General {
@@ -222,8 +228,24 @@ fn general_project_with_git_emits_zero_coding_signals_and_jargon() {
         report
             .dropped_candidates
             .iter()
-            .any(|d| d.id == "injected-coding" && d.reason_code == "general_project")
+            .any(|d| d.reason_code == "general_project")
     );
+    let json_text = serde_json::to_string(&report).expect("serialize general report");
+    assert!(!json_text.contains("injected-coding"));
+    for forbidden_general in [
+        "코드 점검",
+        "코드 블록",
+        "turns=",
+        "p90=",
+        "drops=",
+        "unused_code",
+        "run_outcomes",
+    ] {
+        assert!(
+            !json_text.contains(forbidden_general),
+            "found forbidden wording {forbidden_general} in general JSON"
+        );
+    }
 
     let lower_md = report.markdown_summary.to_ascii_lowercase();
     for jargon in [
@@ -653,6 +675,16 @@ fn report_builder_caps_at_three_ranks_deterministically_and_drops_unverified() {
     write_file(dir.path(), "docs/ok.md", "# 정상\n최종 수정: 2026-12-20\n");
 
     let mut input = base_input(dir.path(), ImprovementScope::Coding);
+    input.run_outcomes = ["r1", "r2", "r3", "r4", "r5"]
+        .into_iter()
+        .map(|id| RunOutcomeEntry {
+            run_id: id.to_string(),
+            category: "run".to_string(),
+            status: "ok".to_string(),
+            error_signature: None,
+            retries: 0,
+        })
+        .collect();
     input.extra_candidates = vec![
         make_candidate(
             "no-evidence",
@@ -900,4 +932,542 @@ fn cli_subcommand_json_markdown_and_csp_safe_html() {
     assert!(!html_text.contains("http://"));
     assert!(!html_text.contains("https://"));
     assert!(html_text.contains("프로젝트 점검 리포트"));
+}
+
+#[test]
+fn scope_guard_blocks_intermediate_git_symlink_and_unix_backslash_paths() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(dir.path(), ".git/config", "[core]\n");
+    write_file(dir.path(), "docs/guide.md", "# 안내\n");
+    write_file(dir.path(), "src/real.rs", "pub fn ok() {}\n");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join(".git"), dir.path().join("alias"))
+            .expect("create root symlink to .git");
+        std::os::unix::fs::symlink(dir.path().join(".git"), dir.path().join("docs/sub"))
+            .expect("create docs symlink to .git");
+
+        for scope in [
+            ImprovementScope::General,
+            ImprovementScope::Mixed,
+            ImprovementScope::Coding,
+        ] {
+            let globs = if scope == ImprovementScope::Mixed {
+                vec!["src/**".to_string()]
+            } else {
+                Vec::new()
+            };
+            let guard = ScopeGuard::new(scope, dir.path(), &globs, CollectorLimits::default())
+                .expect("guard");
+            assert!(
+                guard
+                    .resolve_existing_file_safe(&dir.path().join("alias/config"))
+                    .is_none()
+            );
+            assert!(
+                guard
+                    .resolve_existing_file_safe(&dir.path().join("docs/sub/config"))
+                    .is_none()
+            );
+            assert!(
+                guard
+                    .resolve_existing_file_safe(Path::new("alias/config"))
+                    .is_none()
+            );
+            assert_eq!(
+                guard.resolve_doc_link_target("docs/guide.md", "sub/config"),
+                LinkCheck::EscapesRoot
+            );
+            assert_eq!(
+                guard.resolve_doc_link_target("docs/guide.md", "../.git/config"),
+                LinkCheck::EscapesRoot
+            );
+        }
+    }
+
+    let mixed_guard = ScopeGuard::new(
+        ImprovementScope::Mixed,
+        dir.path(),
+        &["src/**".to_string()],
+        CollectorLimits::default(),
+    )
+    .expect("mixed guard");
+    assert!(!mixed_guard.matches_code_scope("src\\outside.rs"));
+    assert!(!mixed_guard.allows_code_file("src\\outside.rs"));
+    assert!(!mixed_guard.matches_code_scope(" src/real.rs"));
+    assert!(mixed_guard.matches_code_scope("src/real.rs"));
+}
+
+#[test]
+fn extra_candidates_reject_spoofed_scope_missing_lines_and_bogus_commands() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(dir.path(), "src/ok.rs", "pub fn a() {}\npub fn b() {}\n");
+    write_file(
+        dir.path(),
+        "docs/note.md",
+        "# 안내\n최종 수정: 2026-12-20\n",
+    );
+
+    let mut general = base_input(dir.path(), ImprovementScope::General);
+    let mut spoofed = make_candidate(
+        "spoofed-unused-code",
+        CandidateScope::General,
+        ImpactLevel::High,
+        10,
+        EvidenceStrength::Strong,
+        vec![EvidenceRef {
+            kind: EvidenceKind::DocLine,
+            reference: "docs/note.md:1".to_string(),
+            detail: None,
+        }],
+    );
+    spoofed.signal_key = SIGNAL_UNUSED_CODE.to_string();
+    let mut file_line_general = make_candidate(
+        "file-line-on-general",
+        CandidateScope::General,
+        ImpactLevel::High,
+        10,
+        EvidenceStrength::Strong,
+        vec![EvidenceRef {
+            kind: EvidenceKind::FileLine,
+            reference: "src/ok.rs:1".to_string(),
+            detail: None,
+        }],
+    );
+    file_line_general.signal_key = SIGNAL_WORKFLOW_FRICTION.to_string();
+    general.extra_candidates = vec![spoofed, file_line_general];
+
+    let general_report = collect_improvement_signals(&general).expect("general report");
+    assert!(general_report.candidates.is_empty());
+    let general_json = serde_json::to_string(&general_report).expect("json");
+    assert!(!general_json.contains("spoofed-unused-code"));
+    assert!(!general_json.contains("file-line-on-general"));
+    assert!(!general_json.contains("unused_code"));
+
+    let mut coding = base_input(dir.path(), ImprovementScope::Coding);
+    coding.code_scope_globs = vec!["src/**".to_string()];
+    coding.extra_candidates = vec![
+        make_candidate(
+            "missing-file-line",
+            CandidateScope::Coding,
+            ImpactLevel::High,
+            10,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::FileLine,
+                reference: "src/missing.rs:999999".to_string(),
+                detail: None,
+            }],
+        ),
+        make_candidate(
+            "out-of-range-line",
+            CandidateScope::Coding,
+            ImpactLevel::High,
+            10,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::FileLine,
+                reference: "src/ok.rs:999999".to_string(),
+                detail: None,
+            }],
+        ),
+        make_candidate(
+            "bogus-command",
+            CandidateScope::Coding,
+            ImpactLevel::High,
+            10,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::Command,
+                reference: "cargo clippy --fake".to_string(),
+                detail: None,
+            }],
+        ),
+        make_candidate(
+            "doc-line-on-coding",
+            CandidateScope::Coding,
+            ImpactLevel::High,
+            10,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::DocLine,
+                reference: "docs/note.md:1".to_string(),
+                detail: None,
+            }],
+        ),
+        make_candidate(
+            "backslash-on-coding",
+            CandidateScope::Coding,
+            ImpactLevel::High,
+            10,
+            EvidenceStrength::Strong,
+            vec![EvidenceRef {
+                kind: EvidenceKind::FileLine,
+                reference: "src\\outside.rs:1".to_string(),
+                detail: None,
+            }],
+        ),
+    ];
+
+    let coding_report = collect_improvement_signals(&coding).expect("coding report");
+    assert!(coding_report.candidates.is_empty());
+    let dropped: BTreeMap<&str, &str> = coding_report
+        .dropped_candidates
+        .iter()
+        .map(|d| (d.id.as_str(), d.reason_code.as_str()))
+        .collect();
+    assert_eq!(
+        dropped.get("missing-file-line"),
+        Some(&"unverified_evidence")
+    );
+    assert_eq!(
+        dropped.get("out-of-range-line"),
+        Some(&"unverified_evidence")
+    );
+    assert_eq!(dropped.get("bogus-command"), Some(&"unverified_evidence"));
+    assert_eq!(
+        dropped.get("doc-line-on-coding"),
+        Some(&"outside_code_scope")
+    );
+    assert_eq!(
+        dropped.get("backslash-on-coding"),
+        Some(&"missing_evidence")
+    );
+}
+
+#[test]
+fn mixed_skips_unbound_run_history_coding_signals() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "docs/guide.md",
+        "# 안내\n최종 수정: 2026-12-20\n",
+    );
+
+    let mut input = base_input(dir.path(), ImprovementScope::Mixed);
+    input.code_scope_globs = vec!["src/**".to_string()];
+    input.run_outcomes = vec![
+        RunOutcomeEntry {
+            run_id: "unbound-1".to_string(),
+            category: "ci".to_string(),
+            status: "failed".to_string(),
+            error_signature: Some("build_failed".to_string()),
+            retries: 2,
+        },
+        RunOutcomeEntry {
+            run_id: "unbound-2".to_string(),
+            category: "ci".to_string(),
+            status: "failed".to_string(),
+            error_signature: Some("build_failed".to_string()),
+            retries: 2,
+        },
+    ];
+    input.board_json = Some(
+        r#"{"schema":"af-board/1","projects":[{"id":"p1","board":{"runs":[{"run":"r1","desired":"aborted","intent_pending":false,"card_state":"aborted"}],"prs":[],"requests":[]}}]}"#.to_string(),
+    );
+
+    let report = collect_improvement_signals(&input).expect("mixed unbound report");
+    assert!(report.candidates.is_empty());
+    let run_sig = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_RUN_OUTCOMES)
+        .expect("run_outcomes signal");
+    assert_eq!(run_sig.reason_code.as_deref(), Some("code_scope_unbound"));
+    let reg_sig = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_BUILD_TEST_REGRESSIONS)
+        .expect("build_test_regressions signal");
+    assert_eq!(reg_sig.reason_code.as_deref(), Some("code_scope_unbound"));
+}
+
+#[test]
+fn korean_recurrence_signatures_stay_distinct_and_dedup_groups() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(dir.path(), "docs/ok.md", "# 안내\n최종 수정: 2026-12-20\n");
+
+    let mut input = base_input(dir.path(), ImprovementScope::General);
+    input.history_sessions = vec![
+        HistorySessionRecord {
+            session_id: "s1".to_string(),
+            status: "failed".to_string(),
+            retry_count: 1,
+            unresolved_questions: 0,
+            issue_key: Some("일정 불일치".to_string()),
+            duration_ms: None,
+        },
+        HistorySessionRecord {
+            session_id: "s2".to_string(),
+            status: "failed".to_string(),
+            retry_count: 1,
+            unresolved_questions: 0,
+            issue_key: Some("일정 불일치".to_string()),
+            duration_ms: None,
+        },
+        HistorySessionRecord {
+            session_id: "s3".to_string(),
+            status: "failed".to_string(),
+            retry_count: 1,
+            unresolved_questions: 0,
+            issue_key: Some("자료 누락".to_string()),
+            duration_ms: None,
+        },
+        HistorySessionRecord {
+            session_id: "s4".to_string(),
+            status: "failed".to_string(),
+            retry_count: 1,
+            unresolved_questions: 0,
+            issue_key: Some("자료 누락".to_string()),
+            duration_ms: None,
+        },
+        HistorySessionRecord {
+            session_id: "   ".to_string(),
+            status: "failed".to_string(),
+            retry_count: 1,
+            unresolved_questions: 0,
+            issue_key: Some("!!!".to_string()),
+            duration_ms: None,
+        },
+    ];
+
+    let report = collect_improvement_signals(&input).expect("korean recurrence report");
+    let rec_cands: Vec<&str> = report
+        .candidates
+        .iter()
+        .filter(|c| c.signal_key == SIGNAL_RECURRENCE)
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(rec_cands.len(), 2);
+    assert_ne!(rec_cands[0], rec_cands[1]);
+
+    let mut coding = base_input(dir.path(), ImprovementScope::Coding);
+    coding.run_outcomes = vec![
+        RunOutcomeEntry {
+            run_id: "dup-1".to_string(),
+            category: "run".to_string(),
+            status: "failed".to_string(),
+            error_signature: Some("dup_err".to_string()),
+            retries: 1,
+        },
+        RunOutcomeEntry {
+            run_id: "dup-1".to_string(),
+            category: "run".to_string(),
+            status: "failed".to_string(),
+            error_signature: Some("dup_err".to_string()),
+            retries: 1,
+        },
+        RunOutcomeEntry {
+            run_id: "dup-2".to_string(),
+            category: "run".to_string(),
+            status: "failed".to_string(),
+            error_signature: Some("dup_err".to_string()),
+            retries: 1,
+        },
+        RunOutcomeEntry {
+            run_id: "win-1".to_string(),
+            category: "run".to_string(),
+            status: "failed".to_string(),
+            error_signature: Some("win_err".to_string()),
+            retries: 1,
+        },
+        RunOutcomeEntry {
+            run_id: "win-2".to_string(),
+            category: "run".to_string(),
+            status: "failed".to_string(),
+            error_signature: Some("win_err".to_string()),
+            retries: 1,
+        },
+        RunOutcomeEntry {
+            run_id: "win-3".to_string(),
+            category: "run".to_string(),
+            status: "failed".to_string(),
+            error_signature: Some("win_err".to_string()),
+            retries: 1,
+        },
+    ];
+    let coding_report = collect_improvement_signals(&coding).expect("dedup report");
+    let run_cand = coding_report
+        .candidates
+        .iter()
+        .find(|c| c.signal_key == SIGNAL_RUN_OUTCOMES)
+        .expect("run_outcomes candidate");
+    assert!(run_cand.id.contains("win-err"));
+    assert_eq!(run_cand.recurrence_count, 3);
+}
+
+#[test]
+fn financial_non_ci_tokio_fs_multiline_async_and_single_line_braces() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "src/async_mod.rs",
+        "pub async fn ok_async() {\n    let _ = tokio::fs::read_to_string(\"a\").await;\n}\npub async fn noop() {}\npub fn sync_after_noop() {\n    let _ = std::fs::read_to_string(\"b\");\n}\npub async fn multiline(\n    path: &str,\n) -> Result<(), ()> {\n    let _ = std::fs::read_to_string(path);\n    Ok(())\n}\npub fn loop_check() {\n    for _i in 0..1 {}\n    let _ = reqwest::get(\"x\");\n}\n",
+    );
+    let mut input = base_input(dir.path(), ImprovementScope::Coding);
+    input.run_outcomes = vec![
+        RunOutcomeEntry {
+            run_id: "fin-1".to_string(),
+            category: "report".to_string(),
+            status: "failed".to_string(),
+            error_signature: Some("financial_summary_mismatch".to_string()),
+            retries: 1,
+        },
+        RunOutcomeEntry {
+            run_id: "fin-2".to_string(),
+            category: "report".to_string(),
+            status: "failed".to_string(),
+            error_signature: Some("financial_summary_mismatch".to_string()),
+            retries: 1,
+        },
+    ];
+
+    let report = collect_improvement_signals(&input).expect("perf and ci report");
+    let reg = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_BUILD_TEST_REGRESSIONS)
+        .expect("reg signal");
+    assert_eq!(reg.finding_count, 0);
+
+    let perf = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_PERFORMANCE)
+        .expect("perf signal");
+    assert_eq!(perf.metrics.get("blockingIoCount").copied(), Some(1.0));
+    assert_eq!(perf.metrics.get("nPlusOneCount").copied(), Some(0.0));
+}
+
+#[test]
+fn fenced_code_blocks_and_meeting_dates_do_not_trigger_doc_conflicts() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(
+        dir.path(),
+        "docs/meeting_1.md",
+        "# 주간 회의\n회의일: 2026-12-01\n```md\n# 출시 일정\n최종 수정: 2026-01-01\n```\n",
+    );
+    write_file(
+        dir.path(),
+        "docs/meeting_2.md",
+        "# 주간 회의\n회의일: 2026-12-08\n~~~\n# 출시 일정\n최종 수정: 2026-05-01\n~~~\n",
+    );
+
+    let input = base_input(dir.path(), ImprovementScope::General);
+    let report = collect_improvement_signals(&input).expect("doc report");
+    let docs_sig = report
+        .signals
+        .iter()
+        .find(|s| s.key == SIGNAL_STALE_OR_CONFLICTING_DOCS)
+        .expect("docs signal");
+    assert_eq!(docs_sig.metrics.get("conflictCount").copied(), Some(0.0));
+    assert!(report.candidates.is_empty());
+}
+
+#[test]
+fn shared_budget_and_max_entries_and_offline_html_url_sanitization() {
+    let dir = TempDir::new().expect("temp dir");
+    for i in 0..10 {
+        write_file(dir.path(), &format!("docs/d{i}.md"), "abcdefghij");
+    }
+    write_file(dir.path(), "src/big.rs", "01234567890123456789");
+
+    let limits = CollectorLimits {
+        max_entries: 4,
+        max_total_bytes: 25,
+        ..CollectorLimits::default()
+    };
+    let guard = ScopeGuard::new(ImprovementScope::Coding, dir.path(), &[], limits).expect("guard");
+    let walk = guard.walk_docs();
+    assert!(walk.truncated);
+
+    let mut budget = ByteBudget::new(15);
+    let first = &walk.files[0];
+    assert!(guard.read_bounded_utf8(first, &mut budget).is_some());
+    assert_eq!(budget.remaining(), 5);
+    if let Some(second) = walk.files.get(1) {
+        assert!(guard.read_bounded_utf8(second, &mut budget).is_none());
+    }
+
+    let bad_utf8_path = dir.path().join("docs/bad.md");
+    fs::write(&bad_utf8_path, [0xffu8, 0xfe, 0xfd, 0xfc]).expect("write invalid utf8");
+    let mut bad_budget = ByteBudget::new(10);
+    let bad_file = af_desk_tools::improvement_collectors::scope_guard::ScopeFile {
+        rel_path: "docs/bad.md".to_string(),
+        abs_path: bad_utf8_path.canonicalize().expect("canon"),
+        size_bytes: 4,
+    };
+    assert!(
+        guard
+            .read_bounded_utf8(&bad_file, &mut bad_budget)
+            .is_none()
+    );
+    assert_eq!(bad_budget.remaining(), 6);
+
+    let mut html_input = base_input(dir.path(), ImprovementScope::General);
+    html_input.project_name = "demo https://evil.example/tracker http://bad.local".to_string();
+    html_input.usage_csv = Some("ts,sessionId,turnId,projectId,provider,model,role,inputTokens,outputTokens,cacheReadTokens,cacheWriteTokens,reasoningTokens,reportedCostUsd,costUsd,costSource,source,threadId,turnKind,apiRequestCount,lastContextTokens,cacheWrite5mTokens,cacheWrite1hTokens,idleGapMs,prefixSha256,peakContextTokens,startedAt\n1,s1,t1,p1,prov,m1,assistant,120000,1000,0,0,0,1.2,1.2,reported,api,th-1,normal,1,120000,0,0,1000,aaa,120000,1\n".to_string());
+    let report = collect_improvement_signals(&html_input).expect("html report");
+    let html = render_offline_html(&report);
+    assert!(!html.to_ascii_lowercase().contains("http://"));
+    assert!(!html.to_ascii_lowercase().contains("https://"));
+    let general_json = serde_json::to_string(&report).expect("general json");
+    assert!(!general_json.contains("turns="));
+    assert!(!general_json.contains("p90="));
+    assert!(!general_json.contains("drops="));
+}
+
+#[test]
+fn malformed_improvement_input_does_not_leak_raw_samples() {
+    let dir = TempDir::new().expect("temp dir");
+    write_file(dir.path(), "src/a.rs", "pub fn ok() {}\n");
+
+    let mut input = base_input(dir.path(), ImprovementScope::Coding);
+    input.improvement_input = Some(ImprovementInput {
+        schema: "bad-schema/99".to_string(),
+        project_id: "p1".to_string(),
+        commit: None,
+        as_of_ms: AS_OF_MS,
+        environment: "test".to_string(),
+        input_digest: "invalid".to_string(),
+        checks: vec!["tests".to_string()],
+        sources: Vec::new(),
+        samples: vec![
+            ImprovementSample::Tests(TestsSample {
+                id: "ts1".to_string(),
+                at_ms: AS_OF_MS,
+                target: "suite".to_string(),
+                evidence_ref: "ref-1".to_string(),
+                run_id: "bad-run-1".to_string(),
+                seconds: 120.0,
+                passed: 0,
+                failed: 5,
+                ignored: 0,
+                exit_code: 1,
+            }),
+            ImprovementSample::Tests(TestsSample {
+                id: "ts2".to_string(),
+                at_ms: AS_OF_MS,
+                target: "suite".to_string(),
+                evidence_ref: "ref-2".to_string(),
+                run_id: "bad-run-2".to_string(),
+                seconds: 120.0,
+                passed: 0,
+                failed: 5,
+                ignored: 0,
+                exit_code: 1,
+            }),
+        ],
+    });
+
+    let report = collect_improvement_signals(&input).expect("malformed improvement input");
+    assert!(report.candidates.is_empty());
+    assert!(
+        report
+            .scope_boundary
+            .unverified_scope
+            .iter()
+            .any(|s| s.contains("improvement 입력 검증 실패"))
+    );
 }

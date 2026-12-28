@@ -1,4 +1,6 @@
 pub mod additional_signals;
+pub mod backlog_signal;
+pub mod coding_helpers;
 pub mod coding_signals;
 pub mod report_builder;
 pub mod scope_guard;
@@ -19,9 +21,12 @@ use crate::improvement_collectors::additional_signals::{
 use crate::improvement_collectors::coding_signals::{
     CodingInput, collect_coding_signals, load_scoped_code_files,
 };
-use crate::improvement_collectors::report_builder::build_unified_report;
-use crate::improvement_collectors::scope_guard::ScopeGuard;
+use crate::improvement_collectors::report_builder::{
+    EvidenceVerificationContext, build_unified_report,
+};
+use crate::improvement_collectors::scope_guard::{ByteBudget, ScopeGuard};
 use crate::improvement_collectors::universal_signals::collect_universal_signals;
+use crate::run_outcomes::improvement;
 
 const USAGE: &str = "Usage: af-desk-tools collect-improvement-signals --input <request.json> [--format json|markdown|html]";
 
@@ -156,6 +161,8 @@ impl EffortLevel {
 #[serde(rename_all = "camelCase")]
 pub struct CollectorLimits {
     pub max_files: usize,
+    #[serde(default = "default_max_entries")]
+    pub max_entries: usize,
     pub max_file_bytes: usize,
     pub max_total_bytes: usize,
     pub max_depth: usize,
@@ -167,10 +174,15 @@ pub struct CollectorLimits {
     pub slow_wait_ms: u64,
 }
 
+fn default_max_entries() -> usize {
+    5_000
+}
+
 impl Default for CollectorLimits {
     fn default() -> Self {
         Self {
             max_files: 500,
+            max_entries: default_max_entries(),
             max_file_bytes: 256 * 1024,
             max_total_bytes: 4 * 1024 * 1024,
             max_depth: 8,
@@ -421,20 +433,41 @@ pub fn collect_improvement_signals(
     let mut raw_candidates = Vec::new();
     let mut verified_scope = Vec::new();
     let mut unverified_scope = Vec::new();
+    let mut evidence_ctx = EvidenceVerificationContext::default();
+    let mut byte_budget = ByteBudget::new(guard.limits().max_total_bytes);
+
+    let validated_improvement = if guard.allows_coding_signal() {
+        match input.improvement_input.as_ref() {
+            Some(imp) => match improvement::build_report(imp) {
+                Ok(report) => Some((imp, report)),
+                Err(err) => {
+                    unverified_scope.push(format!("improvement 입력 검증 실패: {err}"));
+                    None
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
 
     let universal = collect_universal_signals(
         &guard,
         &input.history_sessions,
         &input.backlog_items,
         input.as_of_ms,
+        &mut byte_budget,
     );
     signals.extend(universal.signals);
     raw_candidates.extend(universal.candidates);
     verified_scope.extend(universal.verified_scope);
     unverified_scope.extend(universal.unverified_scope);
+    evidence_ctx
+        .observed_general_run_ids
+        .extend(universal.observed_general_run_ids);
 
     let (code_files, code_verified, code_unverified) = if guard.allows_coding_signal() {
-        load_scoped_code_files(&guard)
+        load_scoped_code_files(&guard, &mut byte_budget)
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
@@ -451,13 +484,18 @@ pub fn collect_improvement_signals(
                 run_summaries_json: &input.run_summaries_json,
                 run_events_jsonl: &input.run_events_jsonl,
                 run_costs_json: &input.run_costs_json,
-                improvement_input: input.improvement_input.as_ref(),
+                validated_improvement: validated_improvement
+                    .as_ref()
+                    .map(|(imp, report)| (*imp, report)),
             },
         );
         signals.extend(coding.signals);
         raw_candidates.extend(coding.candidates);
         verified_scope.extend(coding.verified_scope);
         unverified_scope.extend(coding.unverified_scope);
+        evidence_ctx
+            .observed_coding_run_ids
+            .extend(coding.observed_run_ids);
     }
 
     let additional = collect_additional_signals(
@@ -469,13 +507,19 @@ pub fn collect_improvement_signals(
             usage_entries: &input.usage_entries,
             usage_csv: input.usage_csv.as_deref(),
             backlog_items: &input.backlog_items,
-            improvement_input: input.improvement_input.as_ref(),
+            validated_improvement: validated_improvement.as_ref().map(|(imp, _)| *imp),
             as_of_ms: input.as_of_ms,
         },
     );
     signals.extend(additional.signals);
     raw_candidates.extend(additional.candidates);
     unverified_scope.extend(additional.unverified_scope);
+    evidence_ctx
+        .observed_general_run_ids
+        .extend(additional.observed_general_run_ids);
+    evidence_ctx
+        .observed_coding_run_ids
+        .extend(additional.observed_coding_run_ids);
 
     raw_candidates.extend(input.extra_candidates.clone());
 
@@ -485,8 +529,11 @@ pub fn collect_improvement_signals(
         &guard,
         signals,
         raw_candidates,
-        verified_scope,
-        unverified_scope,
+        ScopeBoundary {
+            verified_scope,
+            unverified_scope,
+        },
+        &evidence_ctx,
     ))
 }
 

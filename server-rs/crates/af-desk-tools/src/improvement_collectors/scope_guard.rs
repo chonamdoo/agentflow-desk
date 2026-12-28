@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 
 use crate::improvement_collectors::{CollectorLimits, ImprovementScope};
@@ -32,6 +33,27 @@ pub struct ScopeFile {
     pub rel_path: String,
     pub abs_path: PathBuf,
     pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ByteBudget {
+    remaining: usize,
+}
+
+impl ByteBudget {
+    pub fn new(max_total_bytes: usize) -> Self {
+        Self {
+            remaining: max_total_bytes,
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    pub fn consume(&mut self, bytes: usize) {
+        self.remaining = self.remaining.saturating_sub(bytes);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -161,21 +183,85 @@ impl ScopeGuard {
         }
     }
 
-    pub fn resolve_existing_file_safe(&self, candidate: &Path) -> Option<PathBuf> {
-        let meta = fs::symlink_metadata(candidate).ok()?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    fn verify_relative_no_symlinks(&self, raw_rel: &str) -> Option<PathBuf> {
+        let norm = normalize_relative_path(raw_rel)?;
+        if has_excluded_segment(&norm) {
             return None;
         }
-        let canonical = candidate.canonicalize().ok()?;
+        let mut cur = self.canonical_root.clone();
+        let mut last_is_file = false;
+        for seg in norm.split('/') {
+            if EXCLUDED_DIR_NAMES.contains(&seg) {
+                return None;
+            }
+            cur.push(seg);
+            let meta = fs::symlink_metadata(&cur).ok()?;
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            last_is_file = meta.file_type().is_file();
+        }
+        if !last_is_file {
+            return None;
+        }
+        let canonical = cur.canonicalize().ok()?;
         if !canonical.starts_with(&self.canonical_root) {
             return None;
         }
-        let rel = canonical.strip_prefix(&self.canonical_root).ok()?;
-        let rel_str = path_to_posix(rel)?;
-        if has_excluded_segment(&rel_str) {
+        let canon_rel = canonical.strip_prefix(&self.canonical_root).ok()?;
+        let canon_rel_str = path_to_posix(canon_rel)?;
+        if has_excluded_segment(&canon_rel_str) {
             return None;
         }
         Some(canonical)
+    }
+
+    pub fn resolve_existing_file_safe(&self, candidate: &Path) -> Option<PathBuf> {
+        let rel_path = if candidate.is_absolute() {
+            candidate.strip_prefix(&self.canonical_root).ok()?
+        } else {
+            candidate
+        };
+        let rel_str = path_to_posix(rel_path)?;
+        self.verify_relative_no_symlinks(&rel_str)
+    }
+
+    pub fn verify_file_line_exists(&self, rel_path: &str, line_no: usize) -> bool {
+        if line_no == 0 {
+            return false;
+        }
+        let Some(canonical) = self.verify_relative_no_symlinks(rel_path) else {
+            return false;
+        };
+        let Ok(file) = File::open(&canonical) else {
+            return false;
+        };
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        if !meta.file_type().is_file() {
+            return false;
+        }
+        if line_no == 1 {
+            return true;
+        }
+        let mut reader = BufReader::new(file.take(self.limits.max_file_bytes as u64));
+        let mut buf = Vec::new();
+        let mut lines = 0usize;
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    lines += 1;
+                    if lines >= line_no {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        false
     }
 
     pub fn resolve_doc_link_target(&self, source_rel_path: &str, raw_target: &str) -> LinkCheck {
@@ -193,28 +279,94 @@ impl ScopeGuard {
         if target.starts_with('/') {
             return LinkCheck::Broken;
         }
-        let source_parent = Path::new(source_rel_path)
+        if target.contains('\\') || target.chars().any(char::is_control) {
+            return LinkCheck::EscapesRoot;
+        }
+        let Some(norm_source) = normalize_relative_path(source_rel_path) else {
+            return LinkCheck::EscapesRoot;
+        };
+        if has_excluded_segment(&norm_source) {
+            return LinkCheck::EscapesRoot;
+        }
+        let source_parent = Path::new(&norm_source)
             .parent()
             .unwrap_or_else(|| Path::new(""));
         let joined = source_parent.join(target);
-        let Some(norm_rel) = normalize_path_components(&joined) else {
+
+        let mut cur = self.canonical_root.clone();
+        let mut rel_parts: Vec<String> = Vec::new();
+        let mut missing = false;
+
+        for comp in joined.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if rel_parts.pop().is_none() {
+                        return LinkCheck::EscapesRoot;
+                    }
+                    cur.pop();
+                }
+                Component::Normal(raw_seg) => {
+                    let Some(seg) = raw_seg.to_str() else {
+                        return LinkCheck::EscapesRoot;
+                    };
+                    if seg.contains('\\') || seg.chars().any(char::is_control) {
+                        return LinkCheck::EscapesRoot;
+                    }
+                    if EXCLUDED_DIR_NAMES.contains(&seg) {
+                        return LinkCheck::EscapesRoot;
+                    }
+                    rel_parts.push(seg.to_string());
+                    cur.push(seg);
+                    if !missing {
+                        match fs::symlink_metadata(&cur) {
+                            Ok(meta) => {
+                                if meta.file_type().is_symlink() {
+                                    return LinkCheck::EscapesRoot;
+                                }
+                            }
+                            Err(_) => {
+                                missing = true;
+                            }
+                        }
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => return LinkCheck::EscapesRoot,
+            }
+        }
+
+        if rel_parts.is_empty() {
+            return LinkCheck::Ignored;
+        }
+        let norm_rel = rel_parts.join("/");
+        if has_excluded_segment(&norm_rel) {
+            return LinkCheck::EscapesRoot;
+        }
+        if missing {
+            return LinkCheck::Broken;
+        }
+        let Ok(final_meta) = fs::symlink_metadata(&cur) else {
+            return LinkCheck::Broken;
+        };
+        if final_meta.file_type().is_symlink() {
+            return LinkCheck::EscapesRoot;
+        }
+        let Ok(canonical) = cur.canonicalize() else {
             return LinkCheck::EscapesRoot;
         };
-        if has_excluded_segment(&norm_rel) && self.scope == ImprovementScope::General {
+        if !canonical.starts_with(&self.canonical_root) {
             return LinkCheck::EscapesRoot;
         }
-        let abs = self.canonical_root.join(&norm_rel);
-        let meta = match fs::symlink_metadata(&abs) {
-            Ok(m) => m,
-            Err(_) => return LinkCheck::Broken,
+        let Ok(canon_rel) = canonical.strip_prefix(&self.canonical_root) else {
+            return LinkCheck::EscapesRoot;
         };
-        if meta.file_type().is_symlink() {
+        let Some(canon_rel_str) = path_to_posix(canon_rel) else {
+            return LinkCheck::EscapesRoot;
+        };
+        if has_excluded_segment(&canon_rel_str) {
             return LinkCheck::EscapesRoot;
         }
-        match abs.canonicalize() {
-            Ok(canonical) if canonical.starts_with(&self.canonical_root) => LinkCheck::Valid,
-            _ => LinkCheck::EscapesRoot,
-        }
+        LinkCheck::Valid
     }
 
     pub fn walk_docs(&self) -> WalkResult {
@@ -259,6 +411,7 @@ impl ScopeGuard {
         let mut skipped_symlinks = 0usize;
         let mut skipped_outside_scope = 0usize;
         let mut truncated = false;
+        let mut visited_entries = 0usize;
         let mut stack = vec![(self.canonical_root.clone(), 0usize)];
         let mut visited = BTreeSet::new();
 
@@ -267,20 +420,47 @@ impl ScopeGuard {
                 truncated = true;
                 continue;
             }
+            if visited_entries >= self.limits.max_entries {
+                truncated = true;
+                break;
+            }
             let Ok(read_dir) = fs::read_dir(&dir) else {
                 continue;
             };
-            let mut entries: Vec<PathBuf> = read_dir
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .collect();
+            let remaining_budget = self.limits.max_entries.saturating_sub(visited_entries);
+            let mut entries = Vec::new();
+            for entry_res in read_dir {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                if entries.len() >= remaining_budget {
+                    truncated = true;
+                    break;
+                }
+                entries.push(entry.path());
+            }
             entries.sort();
 
             for path in entries {
+                if visited_entries >= self.limits.max_entries {
+                    truncated = true;
+                    break;
+                }
+                visited_entries += 1;
+
                 let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
                 if EXCLUDED_DIR_NAMES.contains(&file_name) {
+                    continue;
+                }
+                if file_name.contains('\\') || file_name.chars().any(char::is_control) {
+                    if has_extension(file_name, DOC_EXTENSIONS)
+                        || has_extension(file_name, CODE_EXTENSIONS)
+                        || has_extension(file_name, ARTIFACT_EXTENSIONS)
+                    {
+                        skipped_outside_scope += 1;
+                    }
                     continue;
                 }
                 let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -335,7 +515,10 @@ impl ScopeGuard {
                     size_bytes: meta.len(),
                 });
             }
-            if truncated && files.len() >= self.limits.max_files {
+            if truncated
+                && (files.len() >= self.limits.max_files
+                    || visited_entries >= self.limits.max_entries)
+            {
                 break;
             }
         }
@@ -348,26 +531,32 @@ impl ScopeGuard {
         }
     }
 
-    pub fn read_bounded_utf8(
-        &self,
-        file: &ScopeFile,
-        remaining_bytes: &mut usize,
-    ) -> Option<String> {
-        let meta = fs::symlink_metadata(&file.abs_path).ok()?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    pub fn read_bounded_utf8(&self, file: &ScopeFile, budget: &mut ByteBudget) -> Option<String> {
+        let canonical = self.verify_relative_no_symlinks(&file.rel_path)?;
+        if canonical != file.abs_path {
             return None;
         }
-        let canonical = file.abs_path.canonicalize().ok()?;
-        if !canonical.starts_with(&self.canonical_root) {
+        let handle = File::open(&canonical).ok()?;
+        let meta = handle.metadata().ok()?;
+        if !meta.file_type().is_file() {
             return None;
         }
-        let size = usize::try_from(meta.len()).ok()?;
-        if size > self.limits.max_file_bytes || size > *remaining_bytes {
+        let cap = self.limits.max_file_bytes.min(budget.remaining());
+        if cap == 0 {
             return None;
         }
-        let content = fs::read_to_string(&canonical).ok()?;
-        *remaining_bytes = remaining_bytes.saturating_sub(content.len());
-        Some(content)
+        if meta.len() > cap as u64 {
+            return None;
+        }
+        let mut buf = Vec::new();
+        let read_res = handle
+            .take((cap as u64).saturating_add(1))
+            .read_to_end(&mut buf);
+        budget.consume(buf.len());
+        if read_res.is_err() || buf.len() > cap {
+            return None;
+        }
+        String::from_utf8(buf).ok()
     }
 }
 
@@ -394,19 +583,24 @@ pub fn has_excluded_segment(rel_path: &str) -> bool {
 }
 
 pub fn validate_and_normalize_glob(raw: &str) -> Result<String, &'static str> {
+    if raw.chars().any(char::is_control) {
+        return Err("control_char_forbidden");
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("empty_glob");
     }
-    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+    if trimmed.contains('\\') {
+        return Err("backslash_forbidden");
+    }
+    if trimmed.starts_with('/') {
         return Err("absolute_glob_forbidden");
     }
-    let replaced = trimmed.replace('\\', "/");
-    if replaced.len() >= 2 && replaced.as_bytes()[1] == b':' {
+    if has_windows_drive_prefix(trimmed) {
         return Err("absolute_glob_forbidden");
     }
     let mut parts = Vec::new();
-    for seg in replaced.split('/') {
+    for seg in trimmed.split('/') {
         match seg {
             "" | "." => continue,
             ".." => return Err("parent_traversal_forbidden"),
@@ -423,15 +617,17 @@ pub fn validate_and_normalize_glob(raw: &str) -> Result<String, &'static str> {
 }
 
 pub fn normalize_relative_path(raw: &str) -> Option<String> {
-    let replaced = raw.trim().replace('\\', "/");
-    if replaced.is_empty() || replaced.starts_with('/') {
+    if raw.is_empty() || raw.starts_with('/') || raw.contains('\\') {
         return None;
     }
-    if replaced.len() >= 2 && replaced.as_bytes()[1] == b':' {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    if has_windows_drive_prefix(raw) {
         return None;
     }
     let mut parts = Vec::new();
-    for seg in replaced.split('/') {
+    for seg in raw.split('/') {
         match seg {
             "" | "." => continue,
             ".." => return None,
@@ -444,31 +640,20 @@ pub fn normalize_relative_path(raw: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn normalize_path_components(path: &Path) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                parts.pop()?;
-            }
-            Component::Normal(s) => {
-                parts.push(s.to_str()?.to_string());
-            }
-            Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(parts.join("/"))
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn path_to_posix(path: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for comp in path.components() {
         if let Component::Normal(s) = comp {
-            parts.push(s.to_str()?);
+            let seg = s.to_str()?;
+            if seg.contains('\\') || seg.chars().any(char::is_control) {
+                return None;
+            }
+            parts.push(seg);
         } else {
             return None;
         }

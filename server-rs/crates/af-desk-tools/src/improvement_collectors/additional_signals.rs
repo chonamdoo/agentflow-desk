@@ -2,6 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use af_protocol::{ImprovementInput, ImprovementSample};
 
+use crate::improvement_collectors::backlog_signal::check_backlog;
+use crate::improvement_collectors::coding_helpers::{
+    binds_to_scoped_code_path, dedup_evidence_by_reference, is_non_blank_id,
+};
 use crate::improvement_collectors::coding_signals::{
     CodeFileContent, filter_artifact_files, normalize_error_signature, slugify,
 };
@@ -19,13 +23,12 @@ pub const SIGNAL_UNUSED_CODE: &str = "unused_code";
 pub const SIGNAL_COST: &str = "cost";
 pub const SIGNAL_BACKLOG: &str = "backlog";
 
-const DAY_MS: i64 = 86_400_000;
-const RECENT_ACTIVITY_WINDOW_MS: i64 = 7 * DAY_MS;
-
 pub struct AdditionalOutput {
     pub signals: Vec<SignalOutcome>,
     pub candidates: Vec<RawCandidate>,
     pub unverified_scope: Vec<String>,
+    pub observed_general_run_ids: BTreeSet<String>,
+    pub observed_coding_run_ids: BTreeSet<String>,
 }
 
 pub struct AdditionalInput<'a> {
@@ -35,7 +38,7 @@ pub struct AdditionalInput<'a> {
     pub usage_entries: &'a [UsageEntryRecord],
     pub usage_csv: Option<&'a str>,
     pub backlog_items: &'a [BacklogItemRecord],
-    pub improvement_input: Option<&'a ImprovementInput>,
+    pub validated_improvement: Option<&'a ImprovementInput>,
     pub as_of_ms: i64,
 }
 
@@ -43,16 +46,38 @@ pub fn collect_additional_signals(
     guard: &ScopeGuard,
     input: &AdditionalInput<'_>,
 ) -> AdditionalOutput {
+    let scoped_paths: BTreeSet<&str> = input
+        .code_files
+        .iter()
+        .map(|f| f.rel_path.as_str())
+        .collect();
     let mut signals = Vec::new();
     let mut candidates = Vec::new();
     let mut unverified_scope = Vec::new();
+    let mut observed_general_run_ids = BTreeSet::new();
+    let mut observed_coding_run_ids = BTreeSet::new();
 
-    let (sig_perf, mut cand_perf) = check_performance(guard, input);
+    let (sig_perf, mut cand_perf, perf_note) = check_performance(
+        guard,
+        &scoped_paths,
+        input,
+        &mut observed_general_run_ids,
+        &mut observed_coding_run_ids,
+    );
     signals.push(sig_perf);
     candidates.append(&mut cand_perf);
+    if let Some(note) = perf_note {
+        unverified_scope.push(note);
+    }
 
-    let (sig_rec, mut cand_rec) =
-        check_recurrence(guard.scope(), input.history_sessions, input.run_outcomes);
+    let (sig_rec, mut cand_rec) = check_recurrence(
+        guard,
+        &scoped_paths,
+        input.history_sessions,
+        input.run_outcomes,
+        &mut observed_general_run_ids,
+        &mut observed_coding_run_ids,
+    );
     signals.push(sig_rec);
     candidates.append(&mut cand_rec);
 
@@ -66,11 +91,16 @@ pub fn collect_additional_signals(
     }
 
     let (sig_cost, mut cand_cost, cost_note) = check_cost(
-        guard.scope(),
-        input.usage_entries,
-        input.usage_csv,
-        input.run_outcomes,
-        input.history_sessions,
+        guard,
+        &scoped_paths,
+        &CostInput {
+            usage_entries: input.usage_entries,
+            usage_csv: input.usage_csv,
+            run_outcomes: input.run_outcomes,
+            history_sessions: input.history_sessions,
+        },
+        &mut observed_general_run_ids,
+        &mut observed_coding_run_ids,
     );
     signals.push(sig_cost);
     candidates.append(&mut cand_cost);
@@ -83,6 +113,8 @@ pub fn collect_additional_signals(
         input.backlog_items,
         input.as_of_ms,
         guard.limits().stale_backlog_days,
+        &mut observed_general_run_ids,
+        &mut observed_coding_run_ids,
     );
     signals.push(sig_backlog);
     candidates.append(&mut cand_backlog);
@@ -91,13 +123,72 @@ pub fn collect_additional_signals(
         signals,
         candidates,
         unverified_scope,
+        observed_general_run_ids,
+        observed_coding_run_ids,
+    }
+}
+
+struct BlockTracker {
+    active: bool,
+    saw_open_brace: bool,
+    depth: isize,
+}
+
+impl BlockTracker {
+    fn new() -> Self {
+        Self {
+            active: false,
+            saw_open_brace: false,
+            depth: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.active = false;
+        self.saw_open_brace = false;
+        self.depth = 0;
+    }
+
+    fn step(&mut self, starts_header: bool, trimmed: &str) -> bool {
+        let open_braces = trimmed.chars().filter(|c| *c == '{').count() as isize;
+        let close_braces = trimmed.chars().filter(|c| *c == '}').count() as isize;
+
+        if !self.active && starts_header {
+            self.active = true;
+            self.saw_open_brace = open_braces > 0;
+            self.depth = open_braces - close_braces;
+            let inside = self.saw_open_brace;
+            if (self.saw_open_brace && self.depth <= 0)
+                || (!self.saw_open_brace && trimmed.ends_with(';'))
+            {
+                self.reset();
+            }
+            return inside;
+        }
+        if self.active {
+            if open_braces > 0 {
+                self.saw_open_brace = true;
+            }
+            self.depth += open_braces - close_braces;
+            let inside = self.saw_open_brace;
+            if (self.saw_open_brace && self.depth <= 0)
+                || (!self.saw_open_brace && trimmed.ends_with(';'))
+            {
+                self.reset();
+            }
+            return inside;
+        }
+        false
     }
 }
 
 fn check_performance(
     guard: &ScopeGuard,
+    scoped_paths: &BTreeSet<&str>,
     input: &AdditionalInput<'_>,
-) -> (SignalOutcome, Vec<RawCandidate>) {
+    observed_general_run_ids: &mut BTreeSet<String>,
+    observed_coding_run_ids: &mut BTreeSet<String>,
+) -> (SignalOutcome, Vec<RawCandidate>, Option<String>) {
     let mut candidates = Vec::new();
     let mut metrics = BTreeMap::new();
 
@@ -106,15 +197,20 @@ fn check_performance(
         let slow_refs: Vec<EvidenceRef> = input
             .history_sessions
             .iter()
-            .filter(|s| s.duration_ms.is_some_and(|d| d >= slow_ms))
+            .filter(|s| is_non_blank_id(&s.session_id))
+            .filter(|s| {
+                observed_general_run_ids.insert(s.session_id.clone());
+                s.duration_ms.is_some_and(|d| d >= slow_ms)
+            })
             .map(|s| EvidenceRef {
                 kind: EvidenceKind::RunId,
                 reference: s.session_id.clone(),
                 detail: Some(format!("대기 시간 {}ms", s.duration_ms.unwrap_or(0))),
             })
             .collect();
-        if !slow_refs.is_empty() {
-            let count = slow_refs.len();
+        let unique_slow = dedup_evidence_by_reference(slow_refs);
+        if !unique_slow.is_empty() {
+            let count = unique_slow.len();
             candidates.push(RawCandidate {
                 id: "general-slow-wait".to_string(),
                 signal_key: SIGNAL_PERFORMANCE.to_string(),
@@ -125,7 +221,7 @@ fn check_performance(
                 recurrence_count: count,
                 evidence_strength: EvidenceStrength::WorthExploring,
                 effort: EffortLevel::Low,
-                evidence: slow_refs.into_iter().take(6).collect(),
+                evidence: unique_slow.into_iter().take(6).collect(),
                 summary: format!("기준 시간({slow_ms}ms)보다 오래 걸린 기록이 {count}건 있어요."),
                 verification: "같은 유형의 요청을 다시 보낼 때 걸리는 시간을 비교합니다."
                     .to_string(),
@@ -155,62 +251,42 @@ fn check_performance(
                 format!("오래 걸린 대기 기록 {finding_count}건을 확인했어요.")
             },
         };
-        return (signal, candidates);
+        return (signal, candidates, None);
     }
 
     let mut blocking_refs = Vec::new();
     let mut n_plus_one_refs = Vec::new();
     let mut slow_tool_refs = Vec::new();
+    let mut skipped_unbound = 0usize;
 
     for file in input.code_files {
-        let mut in_async = false;
-        let mut async_depth = 0isize;
-        let mut in_loop = false;
-        let mut loop_depth = 0isize;
+        let mut async_block = BlockTracker::new();
+        let mut loop_block = BlockTracker::new();
 
         for (idx, line) in file.text.lines().enumerate() {
             let trimmed = line.trim();
             let line_no = idx + 1;
-            let open_braces = trimmed.chars().filter(|c| *c == '{').count() as isize;
-            let close_braces = trimmed.chars().filter(|c| *c == '}').count() as isize;
+            let starts_async = trimmed.contains("async fn ") || trimmed.contains("async function ");
+            let starts_loop = is_loop_header(trimmed);
 
-            if !in_async && (trimmed.contains("async fn ") || trimmed.contains("async function ")) {
-                in_async = true;
-                async_depth = open_braces - close_braces;
-            } else if in_async {
-                async_depth += open_braces - close_braces;
-                if is_blocking_io_line(trimmed) {
-                    blocking_refs.push(EvidenceRef {
-                        kind: EvidenceKind::FileLine,
-                        reference: format!("{}:{line_no}", file.rel_path),
-                        detail: Some("async 함수 내 블로킹 I/O 호출 의심".to_string()),
-                    });
-                }
-                if async_depth <= 0 {
-                    in_async = false;
-                }
+            if async_block.step(starts_async, trimmed) && is_blocking_io_line(trimmed) {
+                blocking_refs.push(EvidenceRef {
+                    kind: EvidenceKind::FileLine,
+                    reference: format!("{}:{line_no}", file.rel_path),
+                    detail: Some("async 함수 내 블로킹 I/O 호출 의심".to_string()),
+                });
             }
-
-            if !in_loop && is_loop_header(trimmed) {
-                in_loop = true;
-                loop_depth = open_braces - close_braces;
-            } else if in_loop {
-                loop_depth += open_braces - close_braces;
-                if is_loop_io_hotspot(trimmed) {
-                    n_plus_one_refs.push(EvidenceRef {
-                        kind: EvidenceKind::FileLine,
-                        reference: format!("{}:{line_no}", file.rel_path),
-                        detail: Some("루프 내 I/O 또는 쿼리(N+1) 의심".to_string()),
-                    });
-                }
-                if loop_depth <= 0 {
-                    in_loop = false;
-                }
+            if loop_block.step(starts_loop, trimmed) && is_loop_io_hotspot(trimmed) {
+                n_plus_one_refs.push(EvidenceRef {
+                    kind: EvidenceKind::FileLine,
+                    reference: format!("{}:{line_no}", file.rel_path),
+                    detail: Some("루프 내 I/O 또는 쿼리(N+1) 의심".to_string()),
+                });
             }
         }
     }
 
-    if let Some(imp) = input.improvement_input {
+    if let Some(imp) = input.validated_improvement {
         for sample in &imp.samples {
             match sample {
                 ImprovementSample::Tools(tool)
@@ -218,9 +294,24 @@ fn check_performance(
                         .duration_ms
                         .is_some_and(|d| d >= guard.limits().slow_tool_ms) =>
                 {
+                    if !is_non_blank_id(&tool.turn_id) || !is_non_blank_id(&tool.call_id) {
+                        continue;
+                    }
+                    if guard.scope() == ImprovementScope::Mixed
+                        && !binds_to_scoped_code_path(
+                            guard,
+                            scoped_paths,
+                            &[&tool.target, &tool.tool],
+                        )
+                    {
+                        skipped_unbound += 1;
+                        continue;
+                    }
+                    let ref_id = format!("{}:{}", tool.turn_id, tool.call_id);
+                    observed_coding_run_ids.insert(ref_id.clone());
                     slow_tool_refs.push(EvidenceRef {
                         kind: EvidenceKind::RunId,
-                        reference: format!("{}:{}", tool.turn_id, tool.call_id),
+                        reference: ref_id,
                         detail: Some(format!(
                             "tool={}, durationMs={}",
                             tool.tool,
@@ -229,6 +320,16 @@ fn check_performance(
                     });
                 }
                 ImprovementSample::Compute(c) if c.cpu_busy_ratio.is_some_and(|r| r >= 0.85) => {
+                    if !is_non_blank_id(&c.id) {
+                        continue;
+                    }
+                    if guard.scope() == ImprovementScope::Mixed
+                        && !binds_to_scoped_code_path(guard, scoped_paths, &[&c.target])
+                    {
+                        skipped_unbound += 1;
+                        continue;
+                    }
+                    observed_coding_run_ids.insert(c.id.clone());
                     slow_tool_refs.push(EvidenceRef {
                         kind: EvidenceKind::RunId,
                         reference: c.id.clone(),
@@ -243,12 +344,40 @@ fn check_performance(
         }
     }
 
+    let perf_note = if skipped_unbound > 0 {
+        Some(format!(
+            "codeScopeGlobs에 경로를 묶을 수 없는 성능 표본 {skipped_unbound}건 제외"
+        ))
+    } else {
+        None
+    };
+
     let total = blocking_refs.len() + n_plus_one_refs.len() + slow_tool_refs.len();
+    if guard.scope() == ImprovementScope::Mixed && total == 0 && skipped_unbound > 0 {
+        metrics.insert("skippedUnboundCount".to_string(), skipped_unbound as f64);
+        let signal = SignalOutcome {
+            key: SIGNAL_PERFORMANCE.to_string(),
+            family: SignalFamily::Additional,
+            scope: CandidateScope::Coding,
+            status: SignalStatus::Skipped,
+            reason_code: Some("code_scope_unbound".to_string()),
+            finding_count: 0,
+            metrics,
+            summary_ko: "codeScopeGlobs 경로에 묶을 수 있는 성능 표본이 없어 건너뛰었어요."
+                .to_string(),
+        };
+        return (signal, candidates, perf_note);
+    }
+
     if total > 0 {
         let mut evidence = Vec::new();
         evidence.extend(blocking_refs.iter().take(3).cloned());
         evidence.extend(n_plus_one_refs.iter().take(3).cloned());
-        evidence.extend(slow_tool_refs.iter().take(2).cloned());
+        evidence.extend(
+            dedup_evidence_by_reference(slow_tool_refs.clone())
+                .into_iter()
+                .take(2),
+        );
         candidates.push(RawCandidate {
             id: "coding-performance-hotspots".to_string(),
             signal_key: SIGNAL_PERFORMANCE.to_string(),
@@ -299,18 +428,26 @@ fn check_performance(
             slow_tool_refs.len()
         ),
     };
-    (signal, candidates)
+    (signal, candidates, perf_note)
 }
 
 fn check_recurrence(
-    scope: ImprovementScope,
+    guard: &ScopeGuard,
+    scoped_paths: &BTreeSet<&str>,
     history_sessions: &[HistorySessionRecord],
     run_outcomes: &[RunOutcomeEntry],
+    observed_general_run_ids: &mut BTreeSet<String>,
+    observed_coding_run_ids: &mut BTreeSet<String>,
 ) -> (SignalOutcome, Vec<RawCandidate>) {
+    let scope = guard.scope();
     let mut general_runs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut coding_runs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for session in history_sessions {
+        if !is_non_blank_id(&session.session_id) {
+            continue;
+        }
+        observed_general_run_ids.insert(session.session_id.clone());
         let status = session.status.to_ascii_lowercase();
         if !matches!(status.as_str(), "failed" | "stalled" | "aborted" | "error") {
             continue;
@@ -322,14 +459,28 @@ fn check_recurrence(
         else {
             continue;
         };
+        let norm_key = normalize_error_signature(issue_key);
+        if norm_key.is_empty() {
+            continue;
+        }
         general_runs
-            .entry(normalize_error_signature(issue_key))
+            .entry(norm_key)
             .or_default()
             .insert(session.session_id.clone());
     }
 
     if scope != ImprovementScope::General {
         for run in run_outcomes {
+            if !is_non_blank_id(&run.run_id) {
+                continue;
+            }
+            let sig_text = run.error_signature.as_deref().unwrap_or("");
+            if scope == ImprovementScope::Mixed
+                && !binds_to_scoped_code_path(guard, scoped_paths, &[sig_text, &run.category])
+            {
+                continue;
+            }
+            observed_coding_run_ids.insert(run.run_id.clone());
             let status = run.status.to_ascii_lowercase();
             if !matches!(status.as_str(), "failed" | "error" | "aborted" | "timeout") {
                 continue;
@@ -341,8 +492,12 @@ fn check_recurrence(
             else {
                 continue;
             };
+            let norm_key = normalize_error_signature(sig);
+            if norm_key.is_empty() {
+                continue;
+            }
             coding_runs
-                .entry(normalize_error_signature(sig))
+                .entry(norm_key)
                 .or_default()
                 .insert(run.run_id.clone());
         }
@@ -557,13 +712,26 @@ fn check_unused_code(
     (signal, candidates, note)
 }
 
+struct CostInput<'a> {
+    usage_entries: &'a [UsageEntryRecord],
+    usage_csv: Option<&'a str>,
+    run_outcomes: &'a [RunOutcomeEntry],
+    history_sessions: &'a [HistorySessionRecord],
+}
+
 fn check_cost(
-    scope: ImprovementScope,
-    usage_entries: &[UsageEntryRecord],
-    usage_csv: Option<&str>,
-    run_outcomes: &[RunOutcomeEntry],
-    history_sessions: &[HistorySessionRecord],
+    guard: &ScopeGuard,
+    scoped_paths: &BTreeSet<&str>,
+    cost_input: &CostInput<'_>,
+    observed_general_run_ids: &mut BTreeSet<String>,
+    observed_coding_run_ids: &mut BTreeSet<String>,
 ) -> (SignalOutcome, Vec<RawCandidate>, Option<String>) {
+    let usage_entries = cost_input.usage_entries;
+    let usage_csv = cost_input.usage_csv;
+    let run_outcomes = cost_input.run_outcomes;
+    let history_sessions = cost_input.history_sessions;
+    let scope = guard.scope();
+    let is_general = scope == ImprovementScope::General;
     let mut waste_refs = Vec::new();
     let mut total_tokens = 0u64;
     let mut total_retries = 0usize;
@@ -576,18 +744,34 @@ fn check_cost(
         match usage::analyze(raw_csv) {
             UsageOutcome::Table(threads) => {
                 for t in &threads {
+                    if !is_non_blank_id(&t.thread_id) {
+                        continue;
+                    }
+                    if is_general {
+                        observed_general_run_ids.insert(t.thread_id.clone());
+                    } else {
+                        observed_coding_run_ids.insert(t.thread_id.clone());
+                    }
                     total_tokens = total_tokens.saturating_add(t.cache_total.max(0) as u64);
                     context_drops += t.context_drops;
                     let low_cache_hit = t.cache_total >= 50_000
                         && t.cache_read.saturating_mul(100) < t.cache_total.saturating_mul(30);
                     if t.context_drops > 0 || low_cache_hit || t.input_p90 >= 100_000 {
+                        let detail = if is_general {
+                            format!(
+                                "대화 {}회, 큰 입력 {}, 누락 {}회",
+                                t.turns, t.input_p90, t.context_drops
+                            )
+                        } else {
+                            format!(
+                                "turns={}, p90={}, drops={}",
+                                t.turns, t.input_p90, t.context_drops
+                            )
+                        };
                         waste_refs.push(EvidenceRef {
                             kind: EvidenceKind::RunId,
                             reference: t.thread_id.clone(),
-                            detail: Some(format!(
-                                "turns={}, p90={}, drops={}",
-                                t.turns, t.input_p90, t.context_drops
-                            )),
+                            detail: Some(detail),
                         });
                     }
                 }
@@ -599,6 +783,14 @@ fn check_cost(
     }
 
     for entry in usage_entries {
+        if !is_non_blank_id(&entry.run_id) {
+            continue;
+        }
+        if is_general {
+            observed_general_run_ids.insert(entry.run_id.clone());
+        } else {
+            observed_coding_run_ids.insert(entry.run_id.clone());
+        }
         let entry_tokens = entry.input_tokens.saturating_add(entry.output_tokens);
         total_tokens = total_tokens.saturating_add(entry_tokens);
         total_retries += entry.retries;
@@ -615,8 +807,12 @@ fn check_cost(
         }
     }
 
-    if scope == ImprovementScope::General {
+    if is_general {
         for session in history_sessions {
+            if !is_non_blank_id(&session.session_id) {
+                continue;
+            }
+            observed_general_run_ids.insert(session.session_id.clone());
             total_retries += session.retry_count;
             if session.retry_count >= 2 {
                 waste_refs.push(EvidenceRef {
@@ -628,6 +824,16 @@ fn check_cost(
         }
     } else {
         for run in run_outcomes {
+            if !is_non_blank_id(&run.run_id) {
+                continue;
+            }
+            let sig_text = run.error_signature.as_deref().unwrap_or("");
+            if scope == ImprovementScope::Mixed
+                && !binds_to_scoped_code_path(guard, scoped_paths, &[sig_text, &run.category])
+            {
+                continue;
+            }
+            observed_coding_run_ids.insert(run.run_id.clone());
             total_retries += run.retries;
             if run.retries >= 2 {
                 waste_refs.push(EvidenceRef {
@@ -639,14 +845,10 @@ fn check_cost(
         }
     }
 
+    let unique_waste = dedup_evidence_by_reference(waste_refs);
     let mut candidates = Vec::new();
-    let distinct_waste = waste_refs
-        .iter()
-        .map(|r| r.reference.as_str())
-        .collect::<BTreeSet<_>>()
-        .len();
+    let distinct_waste = unique_waste.len();
     if distinct_waste > 0 {
-        let is_general = scope == ImprovementScope::General;
         let title = if is_general {
             "반복 요청과 긴 대화로 사용량이 높아졌어요".to_string()
         } else {
@@ -685,7 +887,7 @@ fn check_cost(
             recurrence_count: distinct_waste,
             evidence_strength: EvidenceStrength::Strong,
             effort: EffortLevel::Low,
-            evidence: waste_refs.into_iter().take(6).collect(),
+            evidence: unique_waste.into_iter().take(6).collect(),
             summary,
             verification: if is_general {
                 "같은 요청을 짧은 단위로 나눈 뒤 재시도 횟수가 줄어드는지 확인합니다.".to_string()
@@ -717,7 +919,7 @@ fn check_cost(
     let signal = SignalOutcome {
         key: SIGNAL_COST.to_string(),
         family: SignalFamily::Additional,
-        scope: if scope == ImprovementScope::General {
+        scope: if is_general {
             CandidateScope::General
         } else {
             CandidateScope::Coding
@@ -735,185 +937,34 @@ fn check_cost(
     (signal, candidates, note)
 }
 
-fn check_backlog(
-    scope: ImprovementScope,
-    items: &[BacklogItemRecord],
-    as_of_ms: i64,
-    stale_backlog_days: i64,
-) -> (SignalOutcome, Vec<RawCandidate>) {
-    let mut open_count = 0usize;
-    let mut recent_active_excluded = 0usize;
-    let mut stale_general = Vec::new();
-    let mut stale_coding = Vec::new();
-    let mut title_groups_general: BTreeMap<String, Vec<EvidenceRef>> = BTreeMap::new();
-    let mut title_groups_coding: BTreeMap<String, Vec<EvidenceRef>> = BTreeMap::new();
-
-    for item in items {
-        if scope == ImprovementScope::General && item.scope != CandidateScope::General {
-            continue;
-        }
-        if !item.status.eq_ignore_ascii_case("open") {
-            continue;
-        }
-        open_count += 1;
-        if let Some(last_activity) = item.last_activity_ms
-            && as_of_ms.saturating_sub(last_activity) < RECENT_ACTIVITY_WINDOW_MS
-        {
-            recent_active_excluded += 1;
-            continue;
-        }
-        let norm_title = item.title.trim().to_ascii_lowercase();
-        let evidence_ref = EvidenceRef {
-            kind: EvidenceKind::RunId,
-            reference: item.id.clone(),
-            detail: Some(item.title.clone()),
-        };
-        if !norm_title.is_empty() {
-            match item.scope {
-                CandidateScope::General => title_groups_general
-                    .entry(norm_title)
-                    .or_default()
-                    .push(evidence_ref.clone()),
-                CandidateScope::Coding => title_groups_coding
-                    .entry(norm_title)
-                    .or_default()
-                    .push(evidence_ref.clone()),
-            }
-        }
-        if let Some(created_at) = item.created_at_ms {
-            let age_days = as_of_ms.saturating_sub(created_at) / DAY_MS;
-            if age_days >= stale_backlog_days {
-                let stale_ref = EvidenceRef {
-                    kind: EvidenceKind::RunId,
-                    reference: item.id.clone(),
-                    detail: Some(format!("{age_days}일 경과")),
-                };
-                match item.scope {
-                    CandidateScope::General => stale_general.push(stale_ref),
-                    CandidateScope::Coding => stale_coding.push(stale_ref),
-                }
-            }
-        }
-    }
-
-    let dup_general: Vec<EvidenceRef> = title_groups_general
-        .into_values()
-        .filter(|v| v.len() >= 2)
-        .flatten()
-        .collect();
-    let dup_coding: Vec<EvidenceRef> = title_groups_coding
-        .into_values()
-        .filter(|v| v.len() >= 2)
-        .flatten()
-        .collect();
-
-    let mut candidates = Vec::new();
-    if !stale_general.is_empty() || !dup_general.is_empty() {
-        let mut evidence = stale_general.clone();
-        evidence.extend(dup_general.clone());
-        let count = stale_general.len() + dup_general.len();
-        candidates.push(RawCandidate {
-            id: "general-backlog-cleanup".to_string(),
-            signal_key: SIGNAL_BACKLOG.to_string(),
-            scope: CandidateScope::General,
-            title: "오래됐거나 겹치는 열린 할 일을 정리해 보세요".to_string(),
-            action_kind: "문서 수정 초안".to_string(),
-            impact: if count >= 3 {
-                ImpactLevel::Medium
-            } else {
-                ImpactLevel::Low
-            },
-            recurrence_count: count,
-            evidence_strength: EvidenceStrength::WorthExploring,
-            effort: EffortLevel::Low,
-            evidence: evidence.into_iter().take(6).collect(),
-            summary: format!(
-                "오래된 항목 {}건과 중복 항목 {}건이 남아 있어요.",
-                stale_general.len(),
-                dup_general.len()
-            ),
-            verification: "최근 7일 내 활동 항목을 제외하고 정리 초안을 확인합니다.".to_string(),
-            rollback: "항목을 직접 닫지 않으므로 초안만 폐기할 수 있습니다.".to_string(),
-            refutation_note: "최근 7일 활동 항목을 제외한 뒤 남은 열린 항목만 셌습니다."
-                .to_string(),
-        });
-    }
-
-    if scope != ImprovementScope::General && (!stale_coding.is_empty() || !dup_coding.is_empty()) {
-        let mut evidence = stale_coding.clone();
-        evidence.extend(dup_coding.clone());
-        let count = stale_coding.len() + dup_coding.len();
-        candidates.push(RawCandidate {
-            id: "coding-backlog-cleanup".to_string(),
-            signal_key: SIGNAL_BACKLOG.to_string(),
-            scope: CandidateScope::Coding,
-            title: "방치·중복 열린 작업 목록 정리 후보".to_string(),
-            action_kind: "문서 수정 초안".to_string(),
-            impact: if count >= 3 {
-                ImpactLevel::Medium
-            } else {
-                ImpactLevel::Low
-            },
-            recurrence_count: count,
-            evidence_strength: EvidenceStrength::WorthExploring,
-            effort: EffortLevel::Low,
-            evidence: evidence.into_iter().take(6).collect(),
-            summary: format!(
-                "장기 미해결 {}건, 중복 {}건 확인 (최근 7일 활동 {}건 제외)",
-                stale_coding.len(),
-                dup_coding.len(),
-                recent_active_excluded
-            ),
-            verification: "목록을 대조해 유지·통합·보류 대상을 소유자가 선택합니다.".to_string(),
-            rollback: "자동 닫기를 수행하지 않아 원본 상태가 그대로 유지됩니다.".to_string(),
-            refutation_note: "최근 7일 이내 활동 항목을 제외한 열린 목록을 집계했습니다."
-                .to_string(),
-        });
-    }
-
-    let stale_total = stale_general.len() + stale_coding.len();
-    let dup_total = dup_general.len() + dup_coding.len();
-    let mut metrics = BTreeMap::new();
-    metrics.insert("openCount".to_string(), open_count as f64);
-    metrics.insert("staleCount".to_string(), stale_total as f64);
-    metrics.insert("duplicateCount".to_string(), dup_total as f64);
-    metrics.insert(
-        "recentActiveExcluded".to_string(),
-        recent_active_excluded as f64,
-    );
-
-    let signal = SignalOutcome {
-        key: SIGNAL_BACKLOG.to_string(),
-        family: SignalFamily::Additional,
-        scope: if scope == ImprovementScope::General
-            || stale_coding.is_empty() && dup_coding.is_empty()
-        {
-            CandidateScope::General
-        } else {
-            CandidateScope::Coding
-        },
-        status: SignalStatus::Ok,
-        reason_code: None,
-        finding_count: stale_total + dup_total,
-        metrics,
-        summary_ko: if stale_total + dup_total == 0 {
-            "오래되거나 겹치는 열린 항목은 없었어요.".to_string()
-        } else {
-            format!("오래된 항목 {stale_total}건, 중복 항목 {dup_total}건을 확인했어요.")
-        },
-    };
-    (signal, candidates)
-}
-
 fn is_blocking_io_line(trimmed: &str) -> bool {
     trimmed.contains("std::fs::")
-        || trimmed.contains("fs::read_to_string(")
-        || trimmed.contains("fs::write(")
-        || trimmed.contains("fs::read_dir(")
+        || has_blocking_fs_call(trimmed, "fs::read_to_string(")
+        || has_blocking_fs_call(trimmed, "fs::write(")
+        || has_blocking_fs_call(trimmed, "fs::read_dir(")
         || trimmed.contains("std::thread::sleep(")
         || trimmed.contains("readFileSync(")
         || trimmed.contains("writeFileSync(")
         || trimmed.contains("execSync(")
+}
+
+fn has_blocking_fs_call(line: &str, call: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel_idx) = line[start..].find(call) {
+        let idx = start + rel_idx;
+        let prefix = &line[..idx];
+        let is_async_ns = prefix.ends_with("tokio::") || prefix.ends_with("async_std::");
+        let prev_ok = idx == 0
+            || !prefix
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':');
+        if !is_async_ns && (prev_ok || prefix.ends_with("std::")) {
+            return true;
+        }
+        start = idx + call.len();
+    }
+    false
 }
 
 fn is_loop_header(trimmed: &str) -> bool {

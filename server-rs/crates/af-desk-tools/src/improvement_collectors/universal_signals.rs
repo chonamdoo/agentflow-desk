@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, NaiveDate};
 
-use crate::improvement_collectors::scope_guard::LinkCheck;
-use crate::improvement_collectors::scope_guard::ScopeGuard;
+use crate::improvement_collectors::coding_helpers::{dedup_evidence_by_reference, is_non_blank_id};
+use crate::improvement_collectors::scope_guard::{ByteBudget, LinkCheck, ScopeGuard};
 use crate::improvement_collectors::{
     BacklogItemRecord, CandidateScope, EffortLevel, EvidenceKind, EvidenceRef, EvidenceStrength,
     HistorySessionRecord, ImpactLevel, RawCandidate, SignalFamily, SignalOutcome, SignalStatus,
@@ -21,11 +21,33 @@ pub const UNIVERSAL_SIGNALS: [&str; 4] = [
     SIGNAL_MISSING_NEXT_ACTIONS,
 ];
 
+const CONFLICT_DATE_LABELS: &[&str] = &[
+    "최종 수정",
+    "최종수정",
+    "기준일",
+    "출시일",
+    "마감일",
+    "목표일",
+    "배포일",
+    "마일스톤",
+    "updated",
+    "last modified",
+    "last updated",
+    "as of",
+    "due",
+    "deadline",
+    "launch",
+    "release",
+    "milestone",
+    "target date",
+];
+
 pub struct UniversalOutput {
     pub signals: Vec<SignalOutcome>,
     pub candidates: Vec<RawCandidate>,
     pub verified_scope: Vec<String>,
     pub unverified_scope: Vec<String>,
+    pub observed_general_run_ids: BTreeSet<String>,
 }
 
 struct DocContent {
@@ -38,14 +60,14 @@ pub fn collect_universal_signals(
     history_sessions: &[HistorySessionRecord],
     backlog_items: &[BacklogItemRecord],
     as_of_ms: i64,
+    budget: &mut ByteBudget,
 ) -> UniversalOutput {
     let walk = guard.walk_docs();
-    let mut remaining_bytes = guard.limits().max_total_bytes;
     let mut docs = Vec::new();
     let mut unread_docs = 0usize;
 
     for file in &walk.files {
-        match guard.read_bounded_utf8(file, &mut remaining_bytes) {
+        match guard.read_bounded_utf8(file, budget) {
             Some(text) => docs.push(DocContent {
                 rel_path: file.rel_path.clone(),
                 text,
@@ -56,6 +78,19 @@ pub fn collect_universal_signals(
 
     let mut verified_scope = Vec::new();
     let mut unverified_scope = Vec::new();
+    let mut observed_general_run_ids = BTreeSet::new();
+
+    for session in history_sessions {
+        if is_non_blank_id(&session.session_id) {
+            observed_general_run_ids.insert(session.session_id.clone());
+        }
+    }
+    for item in backlog_items {
+        if item.scope == CandidateScope::General && is_non_blank_id(&item.id) {
+            observed_general_run_ids.insert(item.id.clone());
+        }
+    }
+
     verified_scope.push(format!("허용 문서 {}건 확인", docs.len()));
     if !history_sessions.is_empty() {
         verified_scope.push(format!("작업 기록 {}건 확인", history_sessions.len()));
@@ -64,7 +99,8 @@ pub fn collect_universal_signals(
         unverified_scope.push(format!("연결 링크 {}건 제외", walk.skipped_symlinks));
     }
     if walk.truncated {
-        unverified_scope.push("문서 수 또는 깊이 한도로 일부 자료는 확인하지 못함".to_string());
+        unverified_scope
+            .push("문서 수·엔트리 수 또는 깊이 한도로 일부 자료는 확인하지 못함".to_string());
     }
     if unread_docs > 0 {
         unverified_scope.push(format!("크기 또는 읽기 제한 문서 {}건 제외", unread_docs));
@@ -98,8 +134,11 @@ pub fn collect_universal_signals(
         candidates,
         verified_scope,
         unverified_scope,
+        observed_general_run_ids,
     }
 }
+
+type DateOccurrence = (String, String, usize);
 
 fn check_stale_or_conflicting_docs(
     docs: &[DocContent],
@@ -108,7 +147,7 @@ fn check_stale_or_conflicting_docs(
 ) -> (SignalOutcome, Vec<RawCandidate>) {
     let mut empty_refs = Vec::new();
     let mut stale_refs = Vec::new();
-    let mut dates_by_topic: BTreeMap<String, Vec<(String, String, usize)>> = BTreeMap::new();
+    let mut dates_by_key: BTreeMap<(String, String), Vec<DateOccurrence>> = BTreeMap::new();
     let as_of_date = DateTime::from_timestamp_millis(as_of_ms).map(|dt| dt.date_naive());
 
     for doc in docs {
@@ -120,21 +159,33 @@ fn check_stale_or_conflicting_docs(
             });
             continue;
         }
-        let mut current_topic = doc.rel_path.clone();
+        let mut current_topic = String::new();
+        let mut in_fence = false;
         for (idx, line) in doc.text.lines().enumerate() {
-            let line_no = idx + 1;
             let trimmed = line.trim();
+            if is_fence_delimiter(trimmed) {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            let line_no = idx + 1;
             if let Some(heading) = trimmed.strip_prefix('#') {
-                let title = heading.trim_start_matches('#').trim().to_ascii_lowercase();
+                let title = heading.trim_start_matches('#').trim().to_lowercase();
                 if !title.is_empty() {
                     current_topic = title;
                 }
             }
             if let Some(date_str) = extract_date_marker(trimmed) {
-                dates_by_topic
-                    .entry(current_topic.clone())
-                    .or_default()
-                    .push((date_str.clone(), doc.rel_path.clone(), line_no));
+                if !current_topic.is_empty()
+                    && let Some(label_key) = extract_conflict_date_label(trimmed, &date_str)
+                {
+                    dates_by_key
+                        .entry((current_topic.clone(), label_key))
+                        .or_default()
+                        .push((date_str.clone(), doc.rel_path.clone(), line_no));
+                }
                 if let (Some(today), Ok(parsed)) =
                     (as_of_date, NaiveDate::parse_from_str(&date_str, "%Y-%m-%d"))
                 {
@@ -153,20 +204,27 @@ fn check_stale_or_conflicting_docs(
 
     let mut conflict_refs = Vec::new();
     let mut conflict_pairs = 0usize;
-    for entries in dates_by_topic.values() {
+    for entries in dates_by_key.values() {
         let distinct_dates: BTreeSet<&str> = entries.iter().map(|(d, _, _)| d.as_str()).collect();
         let distinct_docs: BTreeSet<&str> = entries.iter().map(|(_, p, _)| p.as_str()).collect();
         if distinct_dates.len() >= 2 && distinct_docs.len() >= 2 {
             conflict_pairs += 1;
-            for (date_str, path, line_no) in entries.iter().take(4) {
-                conflict_refs.push(EvidenceRef {
-                    kind: EvidenceKind::DocLine,
-                    reference: format!("{path}:{line_no}"),
-                    detail: Some(format!("서로 다른 날짜 {date_str}")),
-                });
+            let mut seen_docs = BTreeSet::new();
+            for (date_str, path, line_no) in entries {
+                if conflict_refs.len() >= 6 {
+                    break;
+                }
+                if seen_docs.insert(path.as_str()) {
+                    conflict_refs.push(EvidenceRef {
+                        kind: EvidenceKind::DocLine,
+                        reference: format!("{path}:{line_no}"),
+                        detail: Some(format!("서로 다른 날짜 {date_str}")),
+                    });
+                }
             }
         }
     }
+    conflict_refs.truncate(6);
 
     let mut candidates = Vec::new();
     if conflict_pairs > 0 {
@@ -199,7 +257,7 @@ fn check_stale_or_conflicting_docs(
             recurrence_count: stale_refs.len(),
             evidence_strength: EvidenceStrength::WorthExploring,
             effort: EffortLevel::Low,
-            evidence: stale_refs.clone(),
+            evidence: stale_refs.iter().take(6).cloned().collect(),
             summary: format!(
                 "{}일 이상 지난 기준일이 적힌 문서가 {}곳 있어요.",
                 stale_doc_days,
@@ -221,7 +279,7 @@ fn check_stale_or_conflicting_docs(
             recurrence_count: empty_refs.len(),
             evidence_strength: EvidenceStrength::WorthExploring,
             effort: EffortLevel::Low,
-            evidence: empty_refs.clone(),
+            evidence: empty_refs.iter().take(6).cloned().collect(),
             summary: format!("내용이 없는 문서 파일이 {}건 있어요.", empty_refs.len()),
             verification: "보관할 내용인지 확인하고 채우거나 정리 계획을 적습니다.".to_string(),
             rollback: "원본 파일은 직접 지우지 않고 정리 제안만 남깁니다.".to_string(),
@@ -266,7 +324,7 @@ fn check_broken_internal_links(
         let mut in_fence = false;
         for (idx, line) in doc.text.lines().enumerate() {
             let trimmed = line.trim_start();
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if is_fence_delimiter(trimmed) {
                 in_fence = !in_fence;
                 continue;
             }
@@ -318,7 +376,7 @@ fn check_broken_internal_links(
             verification: "대상 문서 위치를 다시 확인하고 연결 주소를 수정 초안에 반영합니다."
                 .to_string(),
             rollback: "원본 문서를 건드리지 않으므로 초안만 취소하면 됩니다.".to_string(),
-            refutation_note: "코드 블록 밖의 실제 문서 연결을 하나씩 열어 확인했습니다."
+            refutation_note: "예시 글상자 밖의 실제 문서 연결을 하나씩 열어 확인했습니다."
                 .to_string(),
         });
     }
@@ -355,6 +413,9 @@ fn check_workflow_friction(
     let mut refs_by_topic: BTreeMap<String, Vec<EvidenceRef>> = BTreeMap::new();
 
     for session in history_sessions {
+        if !is_non_blank_id(&session.session_id) {
+            continue;
+        }
         let status = session.status.to_ascii_lowercase();
         let is_friction = matches!(
             status.as_str(),
@@ -367,7 +428,7 @@ fn check_workflow_friction(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(&status)
-                .to_ascii_lowercase();
+                .to_lowercase();
             refs_by_topic.entry(key).or_default().push(EvidenceRef {
                 kind: EvidenceKind::RunId,
                 reference: session.session_id.clone(),
@@ -389,15 +450,16 @@ fn check_workflow_friction(
 
     let mut top_refs = Vec::new();
     let mut max_topic_count = 0usize;
-    for refs in refs_by_topic.values() {
-        if refs.len() > max_topic_count {
-            max_topic_count = refs.len();
-            top_refs = refs.iter().take(6).cloned().collect();
+    for refs in refs_by_topic.into_values() {
+        let unique = dedup_evidence_by_reference(refs);
+        if unique.len() > max_topic_count {
+            max_topic_count = unique.len();
+            top_refs = unique.into_iter().take(6).collect();
         }
     }
 
     let mut candidates = Vec::new();
-    if friction_sessions >= 2 || unresolved_questions >= 2 {
+    if (friction_sessions >= 2 || unresolved_questions >= 2) && !top_refs.is_empty() {
         candidates.push(RawCandidate {
             id: "general-workflow-friction".to_string(),
             signal_key: SIGNAL_WORKFLOW_FRICTION.to_string(),
@@ -466,7 +528,7 @@ fn check_missing_next_actions(
         let mut in_fence = false;
         for (idx, line) in doc.text.lines().enumerate() {
             let trimmed = line.trim();
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if is_fence_delimiter(trimmed) {
                 in_fence = !in_fence;
                 continue;
             }
@@ -500,7 +562,10 @@ fn check_missing_next_actions(
     }
 
     for item in backlog_items {
-        if item.scope != CandidateScope::General || !item.status.eq_ignore_ascii_case("open") {
+        if item.scope != CandidateScope::General
+            || !item.status.eq_ignore_ascii_case("open")
+            || !is_non_blank_id(&item.id)
+        {
             continue;
         }
         let has_owner = item.owner.as_deref().is_some_and(|v| !v.trim().is_empty());
@@ -573,6 +638,28 @@ fn check_missing_next_actions(
         },
     };
     (signal, candidates)
+}
+
+fn is_fence_delimiter(trimmed: &str) -> bool {
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+fn extract_conflict_date_label(line: &str, date_str: &str) -> Option<String> {
+    let pos = line.find(date_str)?;
+    let prefix = line[..pos].trim();
+    let sep_pos = prefix.rfind([':', '='])?;
+    let raw_label = prefix[..sep_pos]
+        .trim_start_matches(['-', '*', '+', '>', '#'])
+        .replace("**", "")
+        .trim()
+        .to_lowercase();
+    if raw_label.is_empty() {
+        return None;
+    }
+    CONFLICT_DATE_LABELS
+        .iter()
+        .find(|&&k| raw_label == k)
+        .map(|s| (*s).to_string())
 }
 
 fn extract_date_marker(line: &str) -> Option<String> {
