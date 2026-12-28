@@ -9,8 +9,8 @@ use gpui::{
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, ThemePalette, border, component_size, dim, nara_layout, primary_action_style,
-    radius, space, transparent, type_scale,
+    MONO_FONT_FAMILY, ThemePalette, component_size, dim, nara_layout, primary_action_style, radius,
+    space, transparent, type_scale,
 };
 use crate::ui_components::nara::{NaraDisplayLang, UiCopyKey};
 
@@ -85,9 +85,7 @@ fn nara_header_tab(
             transparent()
         })
         .hover(|s| s.bg(palette.sidebar_hover_bg()))
-        .border(px(border::FOCUS))
-        .border_color(transparent())
-        .focus(|s| s.border_color(rgb(palette.ring)))
+        .focus(|s| s.bg(palette.sidebar_active_bg()))
         .text_size(px(type_scale::UI))
         .line_height(px(type_scale::LH_UI))
         .font_weight(if active {
@@ -127,9 +125,7 @@ fn nara_header_secondary_btn(
         .rounded(px(radius::MD))
         .bg(rgb(palette.s2))
         .hover(move |s| s.bg(hover_bg))
-        .border(px(border::FOCUS))
-        .border_color(transparent())
-        .focus(|s| s.border_color(rgb(palette.ring)))
+        .focus(|s| s.bg(palette.sidebar_active_bg()))
         .text_color(rgb(palette.fg2))
         .text_size(px(type_scale::XS2))
         .line_height(px(type_scale::LH_XS2))
@@ -283,9 +279,7 @@ pub fn render_project_header_tab_bar(
                 .py(px(space::S1U))
                 .rounded(px(radius::MD))
                 .bg(action_bg)
-                .border(px(border::FOCUS))
-                .border_color(transparent())
-                .focus(|s| s.border_color(rgb(palette.ring)))
+                .focus(|s| s.shadow(palette.lift_2()))
                 .text_color(action_fg)
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))

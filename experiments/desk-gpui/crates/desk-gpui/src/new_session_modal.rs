@@ -23,10 +23,11 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::model_picker::{
-    ModelPickerHandlers, ModelPickerPopover, ModelSelection, PickerProvider,
-    READ_ONLY_UNSUPPORTED_BADGE_KO, READ_ONLY_UNSUPPORTED_INFO_KO, format_picker_trigger_label,
+    ModelPickerHandlers, ModelPickerNaraExtras, ModelPickerPopover, ModelPickerTriggerOptions,
+    ModelSelection, PermissionFooter, PickerProvider, format_picker_trigger_label,
     normalize_selection, render_model_picker_anchored_overlay,
-    render_model_picker_fallback_overlay, render_model_picker_popover, render_model_picker_trigger,
+    render_model_picker_fallback_overlay, render_model_picker_popover_full,
+    render_sized_model_picker_trigger_with_options,
 };
 use crate::provider_accounts_view::{effective_account_display_name, is_provider_in_disabled_list};
 use crate::theme::{
@@ -728,6 +729,7 @@ pub struct NewSessionSubmit {
     pub attachments: Vec<MessageAttachment>,
     pub work_key: Option<String>,
     pub issue: Option<StartSessionIssueRef>,
+    pub autonomy: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2055,6 +2057,7 @@ impl NewSessionState {
             attachments: self.attachments.clone(),
             work_key,
             issue,
+            autonomy: None,
         })
     }
 
@@ -2119,6 +2122,13 @@ pub struct NewSessionModal {
     input_caret_x: Option<Pixels>,
     model_picker_open: bool,
     model_picker_tab_provider: Option<String>,
+    model_picker_search: String,
+    model_picker_search_focus: FocusHandle,
+    pub display_lang: crate::ui_components::nara::NaraDisplayLang,
+    pub model_favorites: Vec<desk_protocol::FavoriteModelEntry>,
+    pub draft_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    pub owner_autonomy_cap: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    pub on_toggle_favorite_model: Option<Arc<dyn Fn(ModelSelection) + Send + Sync>>,
     model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     auth_needed_providers: std::collections::HashSet<String>,
     on_submit: SubmitSessionHandler,
@@ -2153,6 +2163,13 @@ impl NewSessionModal {
             input_caret_x: None,
             model_picker_open: false,
             model_picker_tab_provider: None,
+            model_picker_search: String::new(),
+            model_picker_search_focus: cx.focus_handle().tab_stop(true),
+            display_lang: crate::ui_components::nara::NaraDisplayLang::Ko,
+            model_favorites: Vec::new(),
+            draft_autonomy: None,
+            owner_autonomy_cap: None,
+            on_toggle_favorite_model: None,
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             auth_needed_providers: std::collections::HashSet::new(),
             on_submit,
@@ -2175,6 +2192,7 @@ impl NewSessionModal {
     pub fn close_modal_cleanup(&mut self, cx: &mut Context<Self>) {
         self.state.close_modal();
         self.model_picker_open = false;
+        self.model_picker_search.clear();
         self.starter_space_held = false;
         cx.notify();
     }
@@ -2326,6 +2344,7 @@ impl NewSessionModal {
     fn toggle_model_picker(&mut self, cx: &mut Context<Self>) {
         if self.model_picker_open {
             self.model_picker_open = false;
+            self.model_picker_search.clear();
         } else {
             self.model_picker_open = true;
             if let Some(pid) = self.state.selected_provider_id.as_deref()
@@ -2342,6 +2361,7 @@ impl NewSessionModal {
     fn close_model_picker(&mut self, cx: &mut Context<Self>) {
         if self.model_picker_open {
             self.model_picker_open = false;
+            self.model_picker_search.clear();
             cx.notify();
         }
     }
@@ -2355,6 +2375,7 @@ impl NewSessionModal {
         self.state.select_model(next);
         self.model_picker_tab_provider = self.state.selected_provider_id.clone();
         self.model_picker_open = false;
+        self.model_picker_search.clear();
         cx.notify();
     }
 
@@ -2377,7 +2398,81 @@ impl NewSessionModal {
                 Arc::new(move |pid, _, _| cb(pid));
             handler
         });
-        render_model_picker_popover(
+        let modal_for_fav = cx.entity().clone();
+        let modal_for_search = cx.entity().clone();
+        let modal_for_clear = cx.entity().clone();
+        let modal_for_perm = cx.entity().clone();
+        let lang = self.display_lang;
+        let read_only_unsupported_providers: HashSet<String> = self
+            .state
+            .picker_providers
+            .iter()
+            .filter(|p| !self.state.registry.supports_read_only(&p.id))
+            .map(|p| p.id.clone())
+            .collect();
+        let on_toggle_favorite: Option<crate::model_picker::ModelSelectHandler> =
+            self.on_toggle_favorite_model.clone().map(|cb| {
+                let modal = modal_for_fav.clone();
+                let handler: crate::model_picker::ModelSelectHandler =
+                    Arc::new(move |sel, _, app| {
+                        let model_id = sel.model.as_deref().unwrap_or_default().trim();
+                        if !model_id.is_empty() {
+                            modal.update(app, |this, cx| {
+                                this.model_favorites = crate::model_picker::toggle_favorite_models(
+                                    &this.model_favorites,
+                                    &sel.provider,
+                                    model_id,
+                                    sel.effort.as_deref(),
+                                );
+                                cx.notify();
+                            });
+                        }
+                        cb(sel);
+                    });
+                handler
+            });
+        let on_search_change: crate::model_picker::ModelTabSwitchHandler =
+            Arc::new(move |q, _, app| {
+                modal_for_search.update(app, |this, cx| {
+                    this.model_picker_search = q;
+                    cx.notify();
+                });
+            });
+        let on_clear_search: crate::model_picker::ModelPickerCloseHandler =
+            Arc::new(move |_, app| {
+                modal_for_clear.update(app, |this, cx| {
+                    this.model_picker_search.clear();
+                    cx.notify();
+                });
+            });
+        let read_only_unsupported = self
+            .state
+            .selected_provider_id
+            .as_deref()
+            .is_some_and(|pid| {
+                self.state.picker_providers.iter().any(|p| p.id == pid)
+                    && !self.state.registry.supports_read_only(pid)
+            });
+        let selected_perm = self
+            .draft_autonomy
+            .unwrap_or(crate::ui_components::nara::NaraAutonomyLevel::Supervised);
+        let permission = PermissionFooter {
+            label: selected_perm.label(lang),
+            hint: selected_perm.hint(lang),
+            capped_note: None,
+            full_access: selected_perm == crate::ui_components::nara::NaraAutonomyLevel::Full,
+            selected: selected_perm,
+            owner_cap: self.owner_autonomy_cap,
+            read_only_unsupported,
+            error_message: None,
+            on_select: Some(Arc::new(move |next_level, _, app| {
+                modal_for_perm.update(app, |this, cx| {
+                    this.draft_autonomy = Some(next_level);
+                    cx.notify();
+                });
+            })),
+        };
+        render_model_picker_popover_full(
             ModelPickerPopover {
                 id_prefix: "new-session-model-popover",
                 providers: &self.state.picker_providers,
@@ -2392,6 +2487,7 @@ impl NewSessionModal {
             ModelPickerHandlers {
                 on_switch_tab: Arc::new(move |pid, _, app| {
                     modal_for_tab.update(app, |this, cx| {
+                        this.model_picker_search.clear();
                         this.switch_model_picker_tab(pid, cx);
                     });
                 }),
@@ -2408,7 +2504,27 @@ impl NewSessionModal {
                 on_refresh,
                 on_connect,
             },
+            None,
+            None,
+            None,
+            Some(permission),
+            ModelPickerNaraExtras {
+                display_lang: lang,
+                favorites: &self.model_favorites,
+                search_query: &self.model_picker_search,
+                search_focus: Some(self.model_picker_search_focus.clone()),
+                on_toggle_favorite,
+                on_search_change: Some(on_search_change),
+                on_clear_search: Some(on_clear_search),
+                read_only_unsupported_providers: Some(&read_only_unsupported_providers),
+                recipient_label: None,
+                on_switch_recipient: None,
+            },
         )
+    }
+
+    pub fn apply_draft_autonomy_to_submit(&self, submit: &mut NewSessionSubmit) {
+        apply_draft_autonomy(submit, self.draft_autonomy);
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
@@ -2417,8 +2533,10 @@ impl NewSessionModal {
         }
         match self.state.prepare_submit() {
             StarterSubmitAction::None => {}
-            StarterSubmitAction::DirectSubmit(payload) => {
+            StarterSubmitAction::DirectSubmit(mut payload) => {
+                self.apply_draft_autonomy_to_submit(&mut payload);
                 self.model_picker_open = false;
+                self.model_picker_search.clear();
                 self.state.submitting = true;
                 self.state.error_message = None;
                 (self.on_submit)(payload);
@@ -2429,7 +2547,12 @@ impl NewSessionModal {
                 expected_repo,
                 request_seq,
             } => {
+                let autonomy = self.draft_autonomy.map(|level| level.slug().to_string());
+                if let Some(pending) = self.state.pending_starter_send.as_mut() {
+                    pending.submit.autonomy = autonomy;
+                }
                 self.model_picker_open = false;
+                self.model_picker_search.clear();
                 if let Some(handler) = self.on_revalidate_starter_issue.as_ref() {
                     handler(project_id, number, Some(expected_repo), true, request_seq);
                 } else {
@@ -2442,6 +2565,7 @@ impl NewSessionModal {
             }
             StarterSubmitAction::Blocked(_) => {
                 self.model_picker_open = false;
+                self.model_picker_search.clear();
             }
         }
         cx.notify();
@@ -3840,8 +3964,6 @@ impl Render for NewSessionModal {
         let account_label = self.state.selected_account_label();
         let submitting = self.state.submitting;
         let read_only_guard = self.state.read_only_guard_reason();
-        let read_only_unsupported =
-            self.model_picker_open && !self.state.selected_provider_supports_read_only();
         let block_kind = self.state.starter_block_kind();
         let (action_bg, action_fg) =
             primary_action_style(palette, !submitting && block_kind.is_none());
@@ -3973,21 +4095,6 @@ impl Render for NewSessionModal {
                             }))
                             .child(format!("프로바이더: {provider_label}")),
                     )
-                    .when(read_only_guard.is_some(), |row| {
-                        row.child(
-                            div()
-                                .id("new-session-read-only-badge")
-                                .flex_shrink_0()
-                                .child(status_badge(
-                                    palette,
-                                    StatusBadgeSpec {
-                                        glyph: "!",
-                                        label: READ_ONLY_UNSUPPORTED_BADGE_KO,
-                                        tone: StatusTone::Needs,
-                                    },
-                                )),
-                        )
-                    })
                     .when(
                         !self.state.picker_providers.is_empty()
                             || self.state.selected_model_id.is_some(),
@@ -4007,11 +4114,19 @@ impl Render for NewSessionModal {
                             row.child(
                                 div()
                                     .relative()
-                                    .child(render_model_picker_trigger(
+                                    .child(render_sized_model_picker_trigger_with_options(
                                         "new-session-model-picker-btn",
-                                        model_label,
+                                        (model_label, None),
                                         self.model_picker_open,
                                         false,
+                                        ModelPickerTriggerOptions {
+                                            full_access: self.draft_autonomy
+                                                == Some(
+                                                    crate::ui_components::nara::NaraAutonomyLevel::Full,
+                                                ),
+                                            lang: self.display_lang,
+                                            layout: None,
+                                        },
                                         palette,
                                         trigger_bounds,
                                         move |_, _, cx| {
@@ -4180,21 +4295,6 @@ impl Render for NewSessionModal {
                     .text_color(danger_fg)
                     .child(guard_msg),
             );
-        } else if read_only_unsupported {
-            card = card.child(
-                div()
-                    .id("new-session-read-only-info")
-                    .flex_shrink_0()
-                    .px(px(space::S3U))
-                    .py(px(space::S2U))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.s2))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg2))
-                    .child(READ_ONLY_UNSUPPORTED_INFO_KO),
-            );
         }
 
         card = card.child(
@@ -4245,6 +4345,13 @@ impl Render for NewSessionModal {
 
         card
     }
+}
+
+pub(crate) fn apply_draft_autonomy(
+    submit: &mut NewSessionSubmit,
+    draft_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+) {
+    submit.autonomy = draft_autonomy.map(|level| level.slug().to_string());
 }
 
 #[cfg(test)]
@@ -5716,6 +5823,7 @@ mod tests {
                     url: "https://github.com/acme/desk/issues/42".to_string(),
                     title: "Original".to_string(),
                 }),
+                autonomy: None,
             },
         });
         state.submitting = true;
@@ -5748,5 +5856,32 @@ mod tests {
             }
             other => panic!("expected Allowed with cleared issue link, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn draft_autonomy_emits_read_only_in_start_session_request() {
+        let mut state = NewSessionState::default();
+        state.modal_open = true;
+        state.projects = vec![ProjectOption {
+            id: "proj-1".to_string(),
+            name: "Demo".to_string(),
+        }];
+        state.selected_project_id = Some("proj-1".to_string());
+        state.composer.replace_text_in_range(None, "start read only");
+
+        let mut submit = match state.prepare_submit() {
+            StarterSubmitAction::DirectSubmit(payload) => payload,
+            other => panic!("expected DirectSubmit, got {other:?}"),
+        };
+        apply_draft_autonomy(
+            &mut submit,
+            Some(crate::ui_components::nara::NaraAutonomyLevel::ReadOnly),
+        );
+        assert_eq!(submit.autonomy.as_deref(), Some("read_only"));
+
+        let req = crate::backend::build_new_session_start_request(submit);
+        assert_eq!(req.autonomy.as_deref(), Some("read_only"));
+        let wire = serde_json::to_value(&req).expect("serialize StartSessionRequest");
+        assert_eq!(wire["autonomy"], serde_json::json!("read_only"));
     }
 }

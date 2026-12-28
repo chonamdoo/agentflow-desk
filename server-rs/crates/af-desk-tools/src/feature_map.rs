@@ -368,7 +368,15 @@ fn extract_first_quoted_arg(text: &str, fn_name: &str, predicate: fn(u8) -> bool
 }
 
 pub fn collect_gpui_ids(repo_root: &Path) -> BTreeSet<String> {
-    const GPUI_ID_WRAPPERS: [&str; 2] = ["nara_header_tab", "render_work_item_draft_field"];
+    const GPUI_ID_WRAPPERS: [&str; 7] = [
+        "nara_header_tab",
+        "render_work_item_draft_field",
+        "render_toolbar_icon_button",
+        "render_primary_sidebar_row",
+        "composer_chrome",
+        "render_bots_composer_chrome",
+        "room_send_mode_button",
+    ];
     let gpui_root = repo_root
         .join("experiments")
         .join("desk-gpui")

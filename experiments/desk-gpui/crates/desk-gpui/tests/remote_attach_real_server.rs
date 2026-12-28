@@ -593,14 +593,14 @@ async fn assert_saved_hosts_switch_by_ssh_port(
     allow_connecting();
     let before = app_entity
         .update(cx, |app, cx| {
-            app.open_composer_host_picker(cx);
+            app.open_host_picker(cx);
             app.thread_pane.update(cx, |pane, _| {
                 pane.composer.clear();
                 pane.composer.replace_text_in_range(None, DRAFT);
             });
             app.backend.connection_generation()
         })
-        .expect("choose another computer from the composer");
+        .expect("choose another computer from the side panel");
     onboarding
         .update(cx, |_, cx| cx.emit(saved(&other, true)))
         .expect("save and switch");

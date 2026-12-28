@@ -313,14 +313,13 @@ async fn plain_words(screen: &mut Screen<'_>) -> Result<(), String> {
                         session.status = status.to_string();
                     }
                 });
-                app.home_resume_session_hint(cx).map(|card| card.subtitle)
+                let pane = app.task_pane.read(cx);
+                pane.sessions
+                    .first()
+                    .map(|session| crate::task_pane::session_status_label(&session.status))
             })
             .map_err(|err| err.to_string())?;
-        same(
-            "the recent conversation",
-            recent,
-            Some(format!("봄밤 · {word}")),
-        )?;
+        same("the recent conversation", recent, Some(word))?;
     }
     Ok(())
 }

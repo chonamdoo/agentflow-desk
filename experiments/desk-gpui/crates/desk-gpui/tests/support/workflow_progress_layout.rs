@@ -203,6 +203,39 @@ fn new_draft_completion_preserves_next_composer(cx: &mut App) {
         assert!(pane.finish_send(retry.id, Ok(()), cx).is_none());
         assert_eq!(pane.composer.text(), "keep typing");
         assert!(!pane.sending());
+        pane.begin_new_task_draft(Some("B".into()));
+        pane.draft_autonomy = Some(crate::ui_components::nara::NaraAutonomyLevel::ReadOnly);
+        pane.composer.replace_text_in_range(None, "read only task");
+        pane.trigger_send(cx);
+        let c = requests.try_recv().unwrap();
+        assert_eq!(
+            c.content.start.as_ref().and_then(|s| s.autonomy.as_deref()),
+            Some("read_only")
+        );
+        assert_eq!(
+            pane.draft_autonomy,
+            Some(crate::ui_components::nara::NaraAutonomyLevel::ReadOnly)
+        );
+        assert!(pane.finish_send(c.id, Ok(()), cx).is_some());
+        assert!(pane.unchanged_start(&c));
+        pane.draft_autonomy = None;
+        assert!(!pane.unchanged_start(&c));
+        pane.draft_autonomy = Some(crate::ui_components::nara::NaraAutonomyLevel::ReadOnly);
+        pane.composer.replace_text_in_range(None, "blocked task");
+        pane.trigger_send(cx);
+        let blocked = requests.try_recv().unwrap();
+        assert!(
+            pane.finish_send(
+                blocked.id,
+                Err(thread_pane::chat_send::SendFailure::Rejected("blocked".into())),
+                cx
+            )
+            .is_some()
+        );
+        assert_eq!(
+            pane.draft_autonomy,
+            Some(crate::ui_components::nara::NaraAutonomyLevel::ReadOnly)
+        );
     });
 }
 
