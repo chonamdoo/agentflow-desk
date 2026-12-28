@@ -1,4 +1,4 @@
-import { Link, useNavigate, useRouter, useRouterState } from "@tanstack/react-router";
+import { Link, useRouter, useRouterState } from "@tanstack/react-router";
 import { ArrowLeft, Folder, Menu, MessageSquare, ShieldCheck } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { useNaraSheetGuard } from "@/components/nara";
@@ -28,7 +28,6 @@ export function MobileBackButton({
 }) {
   const { drawerNav } = useViewport();
   const router = useRouter({ warn: false });
-  const navigate = useNavigate();
   const { t } = useI18n();
   if (!drawerNav) return null;
   const handleClick = () => {
@@ -40,7 +39,7 @@ export function MobileBackButton({
       router.history.back();
       return;
     }
-    void navigate({
+    void router?.navigate({
       to: fallbackTo as never,
       ...(fallbackParams ? { params: fallbackParams as never } : {}),
     });

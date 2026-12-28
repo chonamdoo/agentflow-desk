@@ -88,7 +88,7 @@ function useDialogBehavior(
         'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
       const getFocusable = () =>
         Array.from(node.querySelectorAll<HTMLElement>(focusableSelector)).filter(
-          (el) => el.getClientRects().length > 0 && !el.hasAttribute("inert"),
+          (el) => el.tabIndex >= 0 && el.getClientRects().length > 0 && !el.closest("[inert]"),
         );
       const firstFocusable = getFocusable()[0];
       (firstFocusable ?? node).focus();

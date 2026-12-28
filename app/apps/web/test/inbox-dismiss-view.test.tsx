@@ -80,12 +80,16 @@ describe("dismiss the inbox view (#407)", () => {
   });
 
   it("counts what the active tab lists, and nothing that waits on the user", async () => {
-    renderWithClient(<InboxPage />, createMockClient(), { withRouter: true });
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    const approval = snapshot.inbox.find((entry) => entry.id === "ib-approval");
+    if (!approval) throw new Error("Missing approval fixture");
+    renderWithClient(<InboxPage />, client, { withRouter: true });
     expect(await screen.findByRole("button", { name: "Dismiss 6" })).toBeTruthy();
     await tab(/^Merge/);
     expect(await screen.findByRole("button", { name: "Dismiss 1" })).toBeTruthy();
     await tab(/^Approve/);
-    await screen.findByText("Force push to codeden/fix-checkout-flake");
+    await screen.findByText(approval.title);
     expect(dismissButton()).toBeNull();
     await tab(/^Questions/);
     await screen.findByText("How should failed webhooks be retried?");
@@ -97,6 +101,9 @@ describe("dismiss the inbox view (#407)", () => {
 
   it("confirms what stays, dismisses in one request and undoes exactly that", async () => {
     const client = createMockClient();
+    const initialSnapshot = await client.getSnapshot();
+    const approval = initialSnapshot.inbox.find((entry) => entry.id === "ib-approval");
+    if (!approval) throw new Error("Missing approval fixture");
     const dismiss = vi.spyOn(client, "dismissInbox");
     const restore = vi.spyOn(client, "restoreInbox");
     const { queryClient } = renderWithClient(<InboxPage />, client, { withRouter: true });
@@ -138,7 +145,7 @@ describe("dismiss the inbox view (#407)", () => {
         "Run a security audit on Storefront",
       );
       for (const title of [
-        "Force push to codeden/fix-checkout-flake",
+        approval.title,
         "How should failed webhooks be retried?",
         "Gift cards at checkout",
         "Setup commands changed in #57: run them?",
@@ -160,8 +167,11 @@ describe("dismiss the inbox view (#407)", () => {
       await waitFor(() => expect(restore).toHaveBeenCalledTimes(1));
       expect([...(restore.mock.calls[0]?.[0] ?? [])].sort()).toEqual([...NOTICES].sort());
       await waitFor(() => {
-        expect(document.getElementById("inbox-item-ib-pr")).toBeTruthy();
-        expect(document.getElementById("inbox-item-ib-failed")).toBeTruthy();
+        for (const id of ["ib-pr", "ib-failed-a11y", "ib-failed"]) {
+          const el = document.getElementById(`inbox-item-${id}`);
+          expect(el).toBeTruthy();
+          expect(el?.className.includes("opacity-60")).toBe(false);
+        }
       });
       expect(await screen.findByRole("button", { name: "Dismiss 6" })).toBeTruthy();
       await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Restored 6 notices"));

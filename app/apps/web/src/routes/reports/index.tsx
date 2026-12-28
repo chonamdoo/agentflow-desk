@@ -1,5 +1,5 @@
 import type { UsageDimension, UsageQuery } from "@codeden/contracts";
-import { useNavigate, useRouter } from "@tanstack/react-router";
+import { useRouter } from "@tanstack/react-router";
 import { ChartColumnBig, Download, X } from "lucide-react";
 import { useState } from "react";
 import { EmptyState } from "@/components/common/bits";
@@ -65,7 +65,6 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
   const api = useUsageApi();
   const { t } = useI18n();
   const router = useRouter({ warn: false });
-  const navigate = useNavigate();
   const projectName = useSnapshotData(
     (s) => s.projects.find((p) => p.id === projectId)?.name,
     undefined,
@@ -120,10 +119,10 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
       return;
     }
     if (projectId) {
-      void navigate({ to: "/projects/$projectId", params: { projectId } });
+      void router?.navigate({ to: "/projects/$projectId", params: { projectId } });
       return;
     }
-    void navigate({ to: "/" });
+    void router?.navigate({ to: "/" });
   };
 
   return (

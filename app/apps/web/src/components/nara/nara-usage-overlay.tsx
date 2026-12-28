@@ -1264,7 +1264,12 @@ export function NaraUsageOverlay({
             "top-1/2 left-1/2 h-[min(680px,calc(100dvh-32px))] max-h-[calc(100dvh-32px)] w-[min(760px,calc(100vw-32px))] -translate-x-1/2 -translate-y-1/2 rounded-[var(--r-xl)] px-2 pt-3",
         )}
       >
-        <header className="flex shrink-0 items-center gap-1 px-2 pb-3 max-md:h-12 max-md:pb-0">
+        <header
+          className={cn(
+            "flex shrink-0 items-center gap-1 px-2",
+            isMobile ? "h-12 pb-0" : "pb-3",
+          )}
+        >
           {isMobile && (
             <button
               type="button"

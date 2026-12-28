@@ -408,6 +408,9 @@ export function Sidebar({
           aria-label={t("nav.filterProjects")}
           aria-expanded={filterOpen || filter.length > 0}
           data-testid="sidebar-filter-toggle"
+          onMouseDown={(e) => {
+            if (filterOpen && !filter.trim()) e.preventDefault();
+          }}
           onClick={() => {
             setFilterOpen((prev) => {
               const next = !prev;

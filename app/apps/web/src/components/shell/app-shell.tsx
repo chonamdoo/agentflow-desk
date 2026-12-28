@@ -57,7 +57,7 @@ import { CommandPalette } from "./command-palette";
 import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
 import { HostResourcesBar } from "./host-resources";
 import { LiveEffects } from "./live-effects";
-import { MobileBottomNav, MobileNavButton, MobileNavDrawer } from "./mobile-nav";
+import { MobileBackButton, MobileBottomNav, MobileNavDrawer } from "./mobile-nav";
 import { ProjectTitleMenu } from "./project-title-menu";
 import { ResizeHandle } from "./resize-handle";
 import { isAuditedCleanShellPath, useShellChromeMode } from "./shell-routes";
@@ -338,7 +338,7 @@ function Workspace() {
               <div className="pm-start-bar">
                 {shellChrome.isPhone || viewport.drawerNav ? (
                   <div className="flex min-w-0 flex-1 items-center gap-2">
-                    <MobileNavButton />
+                    <MobileBackButton className="ml-0" fallbackTo="/projects" />
                     <ProjectTitleMenu project={pmProject} />
                   </div>
                 ) : (

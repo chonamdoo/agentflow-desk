@@ -253,7 +253,14 @@ export function ProjectsListPage() {
             </section>
           )}
 
-          {activeProjects.length === 0 ? (
+          {term && !hasAnySearchMatch ? (
+            <div
+              data-testid="projects-search-empty"
+              className="px-2 py-8 text-[length:var(--t-body)] text-[var(--fg3)]"
+            >
+              {lang === "ko" ? "찾은 프로젝트가 없어요." : "No matching projects."}
+            </div>
+          ) : activeProjects.length === 0 ? (
             <div
               data-testid="projects-list-empty"
               className="flex flex-col items-start gap-3 px-2 py-8"
@@ -269,13 +276,6 @@ export function ProjectsListPage() {
                 <FolderPlus className="size-4" aria-hidden="true" />
                 <span>{t("nav.addFirstProject")}</span>
               </Button>
-            </div>
-          ) : term && !hasAnySearchMatch ? (
-            <div
-              data-testid="projects-search-empty"
-              className="px-2 py-8 text-[length:var(--t-body)] text-[var(--fg3)]"
-            >
-              {lang === "ko" ? "찾은 프로젝트가 없어요." : "No matching projects."}
             </div>
           ) : (
             <div data-testid="projects-list" className="flex flex-col gap-6">

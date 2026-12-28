@@ -784,7 +784,11 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                   {conflicts.error?.message}
                 </EmptyState>
               ) : body === "approvals-error" ? null : body === "empty" ? (
-                <InboxEmptyState filter={UI_FILTER_TO_EMPTY_FILTER[uiFilter]} sessions={sessions} />
+                <InboxEmptyState
+                  filter={UI_FILTER_TO_EMPTY_FILTER[uiFilter]}
+                  uiFilter={uiFilter}
+                  sessions={sessions}
+                />
               ) : (
                 <div className="space-y-6 max-md:space-y-4">
                   {(decideCount > 0 || showBotApprovals || showConflicts) && (

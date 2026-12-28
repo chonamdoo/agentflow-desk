@@ -1,4 +1,4 @@
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import { X } from "lucide-react";
 import { useEffect } from "react";
 import { Hotkey } from "@/components/common/bits";
@@ -12,6 +12,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useI18n } from "@/lib/i18n";
+import { resolveResponsiveSnapshot } from "@/lib/responsive-tier";
 import {
   formatCombo,
   isMacPlatform,
@@ -37,6 +38,7 @@ const tabs: Record<string, RightTab> = {
 /** Bind app-wide shortcuts. Composer-only shortcuts are handled in the composer. */
 export function useGlobalShortcuts() {
   const navigate = useNavigate();
+  const router = useRouter({ warn: false });
   const togglePanel = useToggleRightPanel();
   useEffect(() => {
     const handlers: Partial<Record<ShortcutId, () => void>> = {
@@ -46,20 +48,38 @@ export function useGlobalShortcuts() {
       settings: () => void navigate({ to: "/settings/$section", params: { section: "general" } }),
       inbox: () => void navigate({ to: "/inbox" }),
       filterSidebar: () => {
-        const layout = useLayoutStore.getState();
-        useUiStore.getState().setSidebarFilterPending(true);
-        if (layout.sidebarCollapsed) {
-          layout.toggleSidebar();
+        if (document.querySelector('[data-testid="app-sidebar"]')) {
+          window.dispatchEvent(new CustomEvent("nara:open-sidebar-filter"));
+          requestAnimationFrame(() => {
+            const input = document.querySelector<HTMLInputElement>(
+              '[data-testid="sidebar-filter-input"]',
+            );
+            input?.focus();
+            input?.select();
+          });
           return;
         }
-        window.dispatchEvent(new CustomEvent("nara:open-sidebar-filter"));
-        requestAnimationFrame(() => {
-          const input = document.querySelector<HTMLInputElement>(
-            '[data-testid="sidebar-filter-input"]',
-          );
-          input?.focus();
-          input?.select();
+        const snapshot = resolveResponsiveSnapshot({
+          width: window.innerWidth,
+          height: window.innerHeight,
+          coarse:
+            typeof window.matchMedia === "function" &&
+            window.matchMedia("(pointer: coarse)").matches,
         });
+        if (snapshot.drawerNav || snapshot.railNav) {
+          useUiStore.getState().setSidebarFilterPending(true);
+          useUiStore.getState().setNavOpen(true);
+          return;
+        }
+        const pathname = router?.state.location.pathname ?? window.location.pathname;
+        if (pathname === "/settings" || pathname.startsWith("/settings/")) {
+          return;
+        }
+        const layout = useLayoutStore.getState();
+        if (layout.sidebarCollapsed) {
+          useUiStore.getState().setSidebarFilterPending(true);
+          layout.toggleSidebar();
+        }
       },
       sidebar: () => useLayoutStore.getState().toggleSidebar(),
       rightPanel: () => togglePanel(),
@@ -83,7 +103,7 @@ export function useGlobalShortcuts() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [navigate, togglePanel]);
+  }, [navigate, router, togglePanel]);
 }
 
 /** A grouped list of shortcuts, used by the dialog and Settings. */
