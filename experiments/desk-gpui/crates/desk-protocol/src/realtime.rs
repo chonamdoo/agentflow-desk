@@ -249,6 +249,10 @@ pub enum RealtimeNotice {
         session_id: String,
         project_id: Option<String>,
     },
+    SessionDeleted {
+        session_id: String,
+        project_id: Option<String>,
+    },
     SessionToolApprovalUpdated {
         session_id: String,
         approval_id: Option<String>,
@@ -1240,7 +1244,7 @@ fn extract_non_empty_str(val: &Value, keys: &[&str]) -> Option<String> {
     })
 }
 
-fn extract_archived_session_notice(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {
+fn extract_session_notice_ids(raw: &RawEventEnvelope) -> Option<(String, Option<String>)> {
     let payload = &raw.payload;
     let session_id = extract_non_empty_str(payload, &["sessionId", "id"])
         .or_else(|| {
@@ -1260,7 +1264,20 @@ fn extract_archived_session_notice(raw: &RawEventEnvelope) -> Option<RealtimeNot
             .get("session")
             .and_then(|s| extract_non_empty_str(s, &["projectId", "project_id"]))
     });
+    Some((session_id, project_id))
+}
+
+fn extract_archived_session_notice(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {
+    let (session_id, project_id) = extract_session_notice_ids(raw)?;
     Some(RealtimeNotice::SessionArchived {
+        session_id,
+        project_id,
+    })
+}
+
+fn extract_deleted_session_notice(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {
+    let (session_id, project_id) = extract_session_notice_ids(raw)?;
+    Some(RealtimeNotice::SessionDeleted {
         session_id,
         project_id,
     })
@@ -1453,6 +1470,7 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
             action: extract_non_empty_str(payload, &["action"]),
         }],
         "session.archived" => extract_archived_session_notice(raw).into_iter().collect(),
+        "session.deleted" => extract_deleted_session_notice(raw).into_iter().collect(),
         "session.updated" if is_archived_session_payload(payload) => {
             extract_archived_session_notice(raw).into_iter().collect()
         }

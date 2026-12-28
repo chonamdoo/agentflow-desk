@@ -10,6 +10,8 @@ pub(crate) mod factory_stop;
 pub(crate) mod home_project_request;
 #[path = "ui_components/self_improvement.rs"]
 pub(crate) mod self_improvement;
+#[path = "ui_components/turn_jump_rail.rs"]
+pub(crate) mod turn_jump_rail;
 
 use desk_ui_kit::lang_format;
 use desk_ui_kit::nara::NaraDisplayLang;
@@ -2023,6 +2025,35 @@ pub(crate) fn render_settings_section(title: &'static str, palette: &ThemePalett
         .child(title)
 }
 
+pub(crate) fn render_icon_button_sm(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .tab_index(0)
+        .tab_stop(true)
+        .size(px(component_size::CONTROL_SM))
+        .rounded(px(radius::SM))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+        .focus(|s| s.border(px(border::FOCUS)).border_color(rgb(palette.ring)))
+        .tooltip(crate::ui_components::build_room_hint_tooltip(
+            label, palette,
+        ))
+        .child(icon_svg(
+            icon,
+            component_size::ICON_MD,
+            Hsla::from(rgb(palette.text_primary)),
+        ))
+}
+
 pub(crate) fn render_toolbar_icon_button(
     id: &'static str,
     icon: IconName,
@@ -2272,13 +2303,7 @@ pub fn render_segmented_toggle_item(
                 .border_color(rgba(palette.line))
                 .shadow(palette.lift_1())
         })
-        .hover(|s| {
-            s.bg(if active {
-                active_bg
-            } else {
-                rgba(palette.hov)
-            })
-        })
+        .hover(|s| s.bg(if active { active_bg } else { rgba(palette.hov) }))
         .text_size(px(type_scale::UI))
         .line_height(px(type_scale::LH_UI))
         .font_weight(FontWeight::MEDIUM)

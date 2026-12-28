@@ -871,6 +871,100 @@ pub mod thread_layout {
     pub const SLASH_FALLBACK_ANCHOR_Y_PX: f32 = 420.0;
 }
 
+pub mod turn_rail {
+    use super::{
+        border, component_size, generated_tokens::duration, opacity, radius, space, thread_layout,
+        type_scale,
+    };
+    use std::time::Duration;
+
+    pub const READING_COLUMN_WIDTH: f32 = thread_layout::READING_MAX_WIDTH_PX;
+    pub const OUTER_MARGIN: f32 = space::S2U;
+    pub const BRIDGE_WIDTH: f32 = space::S2U;
+    pub const INNER_GAP: f32 = space::S2U;
+    pub const HIT_WIDTH: f32 = space::S5U + space::S5U;
+    pub const CARD_MIN_WIDTH: f32 = space::S9U + space::S9U + space::S7U + space::S7U;
+    pub const CARD_MAX_WIDTH: f32 = space::S9U + space::S9U + space::S9U + space::S9U;
+    pub const CARD_OFFSET_FROM_RAIL: f32 = space::S8U;
+    pub const RAIL_ONLY_GUTTER_MIN: f32 = OUTER_MARGIN + HIT_WIDTH + INNER_GAP;
+    pub const SIDE_BY_SIDE_GUTTER_MIN: f32 =
+        OUTER_MARGIN + HIT_WIDTH + BRIDGE_WIDTH + CARD_MIN_WIDTH + INNER_GAP;
+    pub const SIDE_BY_SIDE_RESERVE: f32 = OUTER_MARGIN + HIT_WIDTH + BRIDGE_WIDTH + INNER_GAP;
+    pub const RAIL_ONLY_VIEWPORT_MIN: f32 = READING_COLUMN_WIDTH + RAIL_ONLY_GUTTER_MIN * 2.0;
+    pub const SIDE_BY_SIDE_VIEWPORT_MIN: f32 = READING_COLUMN_WIDTH + SIDE_BY_SIDE_GUTTER_MIN * 2.0;
+    pub const MAX_CARD_GUTTER_MIN: f32 =
+        OUTER_MARGIN + HIT_WIDTH + BRIDGE_WIDTH + CARD_MAX_WIDTH + INNER_GAP;
+    pub const MAX_CARD_VIEWPORT_MIN: f32 = READING_COLUMN_WIDTH + MAX_CARD_GUTTER_MIN * 2.0;
+
+    pub const SAFE_VERTICAL_MARGIN: f32 = space::S3U;
+    pub const HAS_MORE_HEIGHT: f32 = space::S6U;
+    pub const BACK_BUTTON_HEIGHT: f32 = component_size::CONTROL_SM;
+    pub const MIN_SLOT_STEP: f32 = space::S1U;
+    pub const SHORT_SLOT_MAX_STEP: f32 = space::S3U;
+    pub const SHORT_CLUSTER_MAX_COUNT: usize = 15;
+    pub const MAX_SLOTS: usize = 120;
+    pub const MIN_HIT_HEIGHT: f32 = component_size::CONTROL_SM;
+    pub const MIN_VIEWPORT_HEIGHT: f32 =
+        SAFE_VERTICAL_MARGIN + SAFE_VERTICAL_MARGIN + TWO_LINE_CARD_HEIGHT;
+    pub const THREE_LINE_VIEWPORT_MIN: f32 =
+        SAFE_VERTICAL_MARGIN + SAFE_VERTICAL_MARGIN + THREE_LINE_CARD_HEIGHT;
+
+    pub const TICK_BASE_LENGTH: f32 = space::S2U;
+    pub const TICK_ACTIVE_MIN_LENGTH: f32 = space::S4U;
+    pub const TICK_WAVE: [f32; 6] = [
+        space::S6U,
+        space::S5U,
+        space::S4U,
+        space::S3_5U,
+        space::S2_5U,
+        space::S2U,
+    ];
+    pub const TICK_IDLE_THICKNESS: f32 = border::HAIRLINE;
+    pub const TICK_ACTIVE_THICKNESS: f32 = border::THICK;
+    pub const TICK_IDLE_OPACITY: f32 = opacity::SCRIM;
+    pub const TICK_FULL_OPACITY: f32 = 1.0;
+    pub const TICK_OFFSET_X: f32 = space::S2U;
+    pub const BOOKMARK_MARKER_CENTER_X: f32 = space::S1U;
+    pub const BOOKMARK_MARKER_WIDTH: f32 = space::S1U;
+    pub const BOOKMARK_MARKER_HEIGHT: f32 = space::S0_5U;
+    pub const STREAMING_DOT_CENTER_X: f32 = HIT_WIDTH - space::S1U;
+    pub const STREAMING_DOT_SIZE: f32 = space::S0_5U;
+    pub const MORE_DOT_SIZE: f32 = space::S0_5U;
+    pub const MORE_DOT_GAP: f32 = space::S1U;
+
+    pub const CARD_PADDING: f32 = space::S3U;
+    pub const CARD_RADIUS: f32 = radius::LG;
+    pub const CARD_BORDER: f32 = border::HAIRLINE;
+    pub const CARD_FOCUS_BORDER: f32 = border::FOCUS;
+    pub const CARD_HEADER_HEIGHT: f32 = component_size::CONTROL_SM;
+    pub const CARD_HEADER_GAP: f32 = space::S1_5U;
+    pub const CARD_BODY_GAP: f32 = space::S1U;
+    pub const CARD_TITLE_SIZE: f32 = type_scale::BODY;
+    pub const CARD_TITLE_LINE_HEIGHT: f32 = type_scale::LH_BODY;
+    pub const CARD_BODY_SIZE: f32 = type_scale::UI;
+    pub const CARD_BODY_LINE_HEIGHT: f32 = type_scale::LH_UI;
+    pub const TWO_LINE_CARD_HEIGHT: f32 = CARD_BORDER * 2.0
+        + CARD_PADDING * 2.0
+        + CARD_HEADER_HEIGHT
+        + CARD_BODY_GAP
+        + CARD_BODY_LINE_HEIGHT * 2.0;
+    pub const THREE_LINE_CARD_HEIGHT: f32 = CARD_BORDER * 2.0
+        + CARD_PADDING * 2.0
+        + CARD_HEADER_HEIGHT
+        + CARD_BODY_GAP
+        + CARD_BODY_LINE_HEIGHT * 3.0;
+    pub const BOOKMARK_BUTTON_SIZE: f32 = component_size::CONTROL_SM;
+    pub const BOOKMARK_ICON_SIZE: f32 = component_size::ICON_MD;
+    pub const BOOKMARK_BUTTON_RADIUS: f32 = radius::SM;
+    pub const LEAVE_GRACE: Duration = duration::DUR_EXIT;
+    pub const PREVIEW_PRIORITY: usize = 0;
+    pub const MAX_TITLE_CHARS: usize = 120;
+    pub const MAX_PREVIEW_CHARS: usize = 320;
+    pub const JUMP_HIGHLIGHT_MS: u64 = 2400;
+    pub const ACTIVE_BASELINE_RATIO: f32 = 1.0 / 3.0;
+    pub const FLOAT_OVERLAY_LEFT_OFFSET: f32 = CARD_OFFSET_FROM_RAIL;
+}
+
 pub mod modal_layout {
     pub const AVATAR_GRID_WIDTH_PX: f32 = 544.0;
     pub const AVATAR_UPLOAD_WIDTH_PX: f32 = 105.5;
@@ -1713,6 +1807,15 @@ pub fn popover_surface(palette: &ThemePalette) -> Div {
         .border_color(rgba(palette.border_strong))
         .rounded(px(radius::LG))
         .shadow(palette.lift_3())
+}
+
+pub fn popover_surface_flat(palette: &ThemePalette) -> Div {
+    div()
+        .relative()
+        .bg(rgb(palette.surface_popover))
+        .border_1()
+        .border_color(rgba(palette.border_strong))
+        .rounded(px(radius::LG))
 }
 
 pub fn neutral_chip(palette: &ThemePalette, label: impl Into<SharedString>) -> Div {

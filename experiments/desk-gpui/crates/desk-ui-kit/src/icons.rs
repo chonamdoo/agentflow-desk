@@ -60,10 +60,12 @@ pub enum IconName {
     Stop,
     Globe,
     Pin,
+    Bookmark,
+    BookmarkFilled,
 }
 
 impl IconName {
-    pub const ALL: [IconName; 49] = [
+    pub const ALL: [IconName; 51] = [
         IconName::Home,
         IconName::Folder,
         IconName::File,
@@ -113,6 +115,8 @@ impl IconName {
         IconName::Stop,
         IconName::Globe,
         IconName::Pin,
+        IconName::Bookmark,
+        IconName::BookmarkFilled,
     ];
 
     pub const BOT_SHAPES: [IconName; 7] = [
@@ -176,6 +180,8 @@ impl IconName {
             IconName::Stop => "icons/stop.svg",
             IconName::Globe => "icons/globe.svg",
             IconName::Pin => "icons/pin.svg",
+            IconName::Bookmark => "icons/bookmark.svg",
+            IconName::BookmarkFilled => "icons/bookmark-filled.svg",
         }
     }
 
@@ -232,6 +238,8 @@ impl IconName {
             IconName::Stop => include_bytes!("../../../assets/icons/stop.svg"),
             IconName::Globe => include_bytes!("../../../assets/icons/globe.svg"),
             IconName::Pin => include_bytes!("../../../assets/icons/pin.svg"),
+            IconName::Bookmark => include_bytes!("../../../assets/icons/bookmark.svg"),
+            IconName::BookmarkFilled => include_bytes!("../../../assets/icons/bookmark-filled.svg"),
         }
     }
 }

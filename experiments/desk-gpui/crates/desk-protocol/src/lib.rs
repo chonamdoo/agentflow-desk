@@ -30,6 +30,7 @@ pub mod connectors;
 pub mod decision_evidence;
 pub mod diff;
 mod digest;
+pub use digest::sha256_hex;
 pub mod discovery;
 pub mod error;
 pub mod file_evidence;

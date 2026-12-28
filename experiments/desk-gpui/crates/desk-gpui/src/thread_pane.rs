@@ -2647,6 +2647,14 @@ pub struct ThreadPane {
     pub items: Vec<ThreadItemView>,
     pub selected_item_id: Option<String>,
     item_thread_ids: HashMap<String, String>,
+    rail_meta_by_item_id: HashMap<String, crate::ui_components::turn_jump_rail::TurnRailItemMeta>,
+    has_more_before: bool,
+    turn_bookmarks: crate::turn_bookmarks::TurnBookmarkHandle,
+    turn_rail: Entity<crate::ui_components::turn_jump_rail::TurnJumpRail>,
+    pending_rail_scroll_align: std::cell::Cell<Option<usize>>,
+    rail_highlight_item_id: Option<String>,
+    rail_highlight_task: Option<gpui::Task<()>>,
+    measured_rail_column_left: std::rc::Rc<std::cell::Cell<Option<f32>>>,
     pending_jump_anchor: Option<SearchJumpAnchor>,
     expanded_file_records: HashSet<String>,
     collapsed_inline_reports: HashSet<String>,
@@ -2917,6 +2925,24 @@ impl ThreadPane {
                 }
             }
         });
+        let turn_bookmarks = crate::turn_bookmarks::TurnBookmarkHandle::in_memory();
+        let turn_rail = cx.new(crate::ui_components::turn_jump_rail::TurnJumpRail::new);
+        let weak_self = cx.entity().downgrade();
+        let bookmarks_for_toggle = turn_bookmarks.clone();
+        turn_rail.update(cx, |rail, _| {
+            rail.set_handlers(
+                Arc::new(move |entry, _window, cx| {
+                    let _ = weak_self.update(cx, |pane, cx| {
+                        pane.scroll_to_item(&entry.anchor_item_id, cx);
+                    });
+                }),
+                Arc::new(move |entry, _cx| {
+                    bookmarks_for_toggle
+                        .toggle(entry.scope, entry.target)
+                        .map_err(|err| err.to_string())
+                }),
+            );
+        });
         Self {
             focus_handle,
             question_dock_focus_handle,
@@ -2954,6 +2980,14 @@ impl ThreadPane {
             items: Vec::new(),
             selected_item_id: None,
             item_thread_ids: HashMap::new(),
+            rail_meta_by_item_id: HashMap::new(),
+            has_more_before: false,
+            turn_bookmarks,
+            turn_rail,
+            pending_rail_scroll_align: std::cell::Cell::new(None),
+            rail_highlight_item_id: None,
+            rail_highlight_task: None,
+            measured_rail_column_left: std::rc::Rc::new(std::cell::Cell::new(None)),
             pending_jump_anchor: None,
             expanded_file_records: HashSet::new(),
             collapsed_inline_reports: HashSet::new(),
@@ -7084,6 +7118,8 @@ impl ThreadPane {
         self.reset_transcript_search();
         self.list_state.reset(0);
         self.selected_item_id = None;
+        self.rail_highlight_item_id = None;
+        self.rail_highlight_task = None;
         self.context_menu = None;
         self.model_picker.close();
         self.text_selection.borrow_mut().clear();
@@ -8332,6 +8368,8 @@ impl ThreadPane {
             self.expanded_file_records.clear();
             self.collapsed_inline_reports.clear();
             self.unread_message_id = None;
+            self.rail_highlight_item_id = None;
+            self.rail_highlight_task = None;
             self.reset_transcript_search();
         } else {
             if items_changed {
@@ -8447,6 +8485,162 @@ impl ThreadPane {
 
     pub fn set_item_thread_ids(&mut self, map: HashMap<String, String>) {
         self.item_thread_ids = map;
+    }
+
+    pub fn set_rail_meta(
+        &mut self,
+        meta: HashMap<String, crate::ui_components::turn_jump_rail::TurnRailItemMeta>,
+        has_more_before: bool,
+    ) {
+        self.rail_meta_by_item_id = meta;
+        self.has_more_before = has_more_before;
+    }
+
+    pub fn set_turn_bookmarks(
+        &mut self,
+        bookmarks: crate::turn_bookmarks::TurnBookmarkHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.turn_bookmarks = bookmarks.clone();
+        let weak_self = cx.entity().downgrade();
+        self.turn_rail.update(cx, |rail, _| {
+            rail.set_handlers(
+                Arc::new(move |entry, _window, cx| {
+                    let _ = weak_self.update(cx, |pane, cx| {
+                        pane.scroll_to_item(&entry.anchor_item_id, cx);
+                    });
+                }),
+                Arc::new(move |entry, _cx| {
+                    bookmarks
+                        .toggle(entry.scope, entry.target)
+                        .map_err(|err| err.to_string())
+                }),
+            );
+        });
+        self.sync_turn_rail(cx);
+    }
+
+    pub fn close_turn_rail(&mut self, cx: &mut Context<Self>) {
+        self.turn_rail
+            .update(cx, |rail, cx| rail.close_immediately(cx));
+    }
+
+    pub fn sync_turn_rail(&mut self, cx: &mut Context<Self>) {
+        if self.is_search_filtering() || self.items.is_empty() {
+            self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
+            return;
+        }
+        let Some(session_id) = self.displayed_session_id.as_deref() else {
+            self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
+            return;
+        };
+        let entries = build_session_rail_entries(
+            session_id,
+            &self.items,
+            &self.rail_meta_by_item_id,
+            self.completion_checks_available,
+            &self.turn_bookmarks,
+        );
+        let active_id = self.active_rail_turn_id(&entries);
+        let has_more = self.has_more_before;
+        self.turn_rail.update(cx, |rail, cx| {
+            rail.sync_data(Some(session_id), entries, has_more, active_id, cx);
+        });
+    }
+
+    fn sync_turn_rail_quiet(&self, cx: &mut gpui::App) {
+        if self.is_search_filtering() || self.items.is_empty() {
+            return;
+        }
+        let Some(session_id) = self.displayed_session_id.as_deref() else {
+            return;
+        };
+        let entries = build_session_rail_entries(
+            session_id,
+            &self.items,
+            &self.rail_meta_by_item_id,
+            self.completion_checks_available,
+            &self.turn_bookmarks,
+        );
+        let active_id = self.active_rail_turn_id(&entries);
+        let has_more = self.has_more_before;
+        self.turn_rail.update(cx, |rail, _| {
+            rail.sync_data_quiet(Some(session_id), entries, has_more, active_id);
+        });
+    }
+
+    fn active_rail_turn_id(
+        &self,
+        entries: &[crate::ui_components::turn_jump_rail::TurnRailEntry],
+    ) -> Option<String> {
+        if entries.is_empty() {
+            return None;
+        }
+        let viewport = self.list_state.viewport_bounds();
+        let vh: f32 = viewport.size.height.into();
+        if self.is_following_latest() || vh <= 0.0 {
+            return entries.last().map(|e| e.id.clone());
+        }
+        let top_ix = self.list_state.logical_scroll_top().item_ix;
+        let baseline_y =
+            f32::from(viewport.origin.y) + vh * crate::theme::turn_rail::ACTIVE_BASELINE_RATIO;
+        let mut focus_visible_ix = top_ix;
+        let count = self.list_state.item_count();
+        for ix in top_ix..count.min(top_ix.saturating_add(48)) {
+            if let Some(bounds) = self.list_state.bounds_for_item(ix) {
+                let top = f32::from(bounds.origin.y);
+                let bottom = top + f32::from(bounds.size.height);
+                if top <= baseline_y && baseline_y <= bottom {
+                    focus_visible_ix = ix;
+                    break;
+                }
+                if top > baseline_y {
+                    break;
+                }
+                focus_visible_ix = ix;
+            }
+        }
+        entries
+            .iter()
+            .rev()
+            .find(|e| e.visible_index <= focus_visible_ix)
+            .or_else(|| entries.first())
+            .map(|e| e.id.clone())
+    }
+
+    pub fn scroll_to_item(
+        &mut self,
+        anchor_item_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        if self.is_search_filtering() {
+            return None;
+        }
+        let visible_ix = find_visible_index_for_item_id(
+            &self.items,
+            anchor_item_id,
+            self.completion_checks_available,
+        )?;
+        let target_id = anchor_item_id.to_string();
+        self.rail_highlight_item_id = Some(target_id.clone());
+        self.rail_highlight_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(
+                    crate::theme::turn_rail::JUMP_HIGHLIGHT_MS,
+                ))
+                .await;
+            let _ = this.update(cx, |pane, cx| {
+                if pane.rail_highlight_item_id.as_deref() == Some(target_id.as_str()) {
+                    pane.rail_highlight_item_id = None;
+                    pane.rail_highlight_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+        self.pending_rail_scroll_align.set(Some(visible_ix));
+        self.list_state.scroll_to_reveal_item(visible_ix);
+        cx.notify();
+        Some(visible_ix)
     }
 
     pub fn request_jump_to_item(
@@ -8772,6 +8966,7 @@ impl ThreadPane {
 
     pub(crate) fn close_search(&mut self, cx: &mut Context<Self>) {
         self.reset_transcript_search();
+        self.sync_turn_rail(cx);
         cx.notify();
     }
 
@@ -9237,6 +9432,13 @@ impl ThreadPane {
             cx.stop_propagation();
             cx.notify();
             return;
+        }
+        if event.keystroke.key == "escape" && self.turn_rail.read(cx).is_open() {
+            let handled = self.turn_rail.update(cx, |rail, cx| rail.handle_escape(cx));
+            if handled {
+                cx.stop_propagation();
+                return;
+            }
         }
         let ks = &event.keystroke;
         if !self.focus_handle.is_focused(window)
@@ -11922,6 +12124,60 @@ impl Render for ThreadPane {
             let list_for_fade = active_list.clone();
             let has_top_overflow = thread_list_has_top_overflow(active_list, top, bottom);
             let probe_for_fade = self.layout_probe.clone();
+            let pane_for_rail_align = pane_entity.clone();
+            let rail_overlay_el = if !self.is_search_filtering()
+                && self.context_menu.is_none()
+                && !self.items.is_empty()
+            {
+                self.sync_turn_rail_quiet(cx);
+                let raw_viewport = self.list_state.viewport_bounds();
+                let usable_viewport = Bounds::new(
+                    gpui::point(raw_viewport.origin.x, raw_viewport.origin.y + px(top)),
+                    size(
+                        raw_viewport.size.width,
+                        (raw_viewport.size.height - px(top + bottom)).max(px(0.0)),
+                    ),
+                );
+                crate::ui_components::turn_jump_rail::render_turn_jump_rail(
+                    &self.turn_rail,
+                    self.theme_mode,
+                    usable_viewport,
+                    self.measured_rail_column_left.get(),
+                    window,
+                    cx,
+                )
+            } else {
+                None
+            };
+            let measured_col_probe = self.measured_rail_column_left.clone();
+            let list_for_measure = active_list.clone();
+            let reading_column_probe = div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(0.0))
+                .px(px(space::S6U))
+                .flex()
+                .justify_center()
+                .on_children_prepainted(move |children, window, _| {
+                    if let Some(col) = children.first() {
+                        let vp_x = f32::from(list_for_measure.viewport_bounds().origin.x);
+                        let col_left = (f32::from(col.origin.x) - vp_x).max(0.0);
+                        let prev = measured_col_probe.replace(Some(col_left));
+                        if prev
+                            .is_none_or(|p| (p - col_left).abs() >= crate::theme::border::HAIRLINE)
+                        {
+                            window.request_animation_frame();
+                        }
+                    }
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                        .h(px(0.0)),
+                );
             let center_fade_edges = crate::ui_components::nara::ScrollFadeEdges {
                 top: has_top_overflow,
                 bottom: show_jump,
@@ -11953,11 +12209,28 @@ impl Render for ThreadPane {
                         .flex_1()
                         .min_h(px(top + bottom))
                         .w_full()
-                        .on_children_prepainted(move |children, window, _| {
+                        .on_children_prepainted(move |children, window, cx| {
                             let next_top_overflow =
                                 thread_list_has_top_overflow(&list_for_fade, top, bottom);
                             if next_top_overflow != has_top_overflow {
                                 window.request_animation_frame();
+                            }
+                            let align_target = pane_for_rail_align
+                                .read(cx)
+                                .pending_rail_scroll_align
+                                .take();
+                            if let Some(target_ix) = align_target {
+                                let viewport = list_for_fade.viewport_bounds();
+                                if let Some(bounds) = list_for_fade.bounds_for_item(target_ix) {
+                                    let vh = f32::from(viewport.size.height);
+                                    let baseline_y = f32::from(viewport.origin.y)
+                                        + vh * crate::theme::turn_rail::ACTIVE_BASELINE_RATIO;
+                                    let delta = f32::from(bounds.origin.y) - baseline_y;
+                                    if delta.abs() > crate::theme::border::HAIRLINE {
+                                        list_for_fade.scroll_by(px(delta));
+                                        window.request_animation_frame();
+                                    }
+                                }
                             }
                             if let Some(probe) = probe_for_fade.as_ref()
                                 && let Ok(mut map) = probe.lock()
@@ -11978,6 +12251,7 @@ impl Render for ThreadPane {
                                 orig_ix,
                                 item_opt,
                                 is_selected,
+                                is_rail_highlighted,
                                 mode,
                                 selection,
                                 focus_handle,
@@ -12011,6 +12285,9 @@ impl Render for ThreadPane {
                                 let item = pair.map(|(_, it)| it.clone());
                                 let selected = item.as_ref().is_some_and(|it| {
                                     pane.selected_item_id.as_deref() == Some(it.id.as_str())
+                                });
+                                let rail_highlighted = item.as_ref().is_some_and(|it| {
+                                    pane.rail_highlight_item_id.as_deref() == Some(it.id.as_str())
                                 });
                                 let has_later_user_message = item.as_ref().is_some_and(|_| {
                                     pane.items.get(orig_ix + 1..).is_some_and(|rest| {
@@ -12052,6 +12329,7 @@ impl Render for ThreadPane {
                                     orig_ix,
                                     item,
                                     selected,
+                                    rail_highlighted,
                                     pane.theme_mode,
                                     pane.text_selection.clone(),
                                     pane.focus_handle.clone(),
@@ -12183,6 +12461,18 @@ impl Render for ThreadPane {
                                 completion_check_usage.as_ref(),
                                 row_extras,
                             );
+                            let row_el = if is_rail_highlighted {
+                                div()
+                                    .w_full()
+                                    .rounded(px(radius::MD))
+                                    .bg(rgba(row_palette.sel))
+                                    .border_1()
+                                    .border_color(rgb(row_palette.ring))
+                                    .child(row_el)
+                                    .into_any_element()
+                            } else {
+                                row_el
+                            };
                             if show_unread {
                                 div()
                                     .w_full()
@@ -12198,7 +12488,19 @@ impl Render for ThreadPane {
                     .pt(px(top))
                     .pb(px(bottom)),
                     )
-                    .children(center_fades),
+                    .children(center_fades)
+                    .child(reading_column_probe)
+                    .when_some(rail_overlay_el, |el, rail| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(top))
+                                .bottom(px(bottom))
+                                .left_0()
+                                .right_0()
+                                .child(rail),
+                        )
+                    }),
                 )
                 .when(show_jump, |body| {
                     body.child(
@@ -17672,6 +17974,199 @@ pub(crate) fn advance_queue_load_seq_on_action(current_seq: &mut u64, succeeded:
     if succeeded {
         *current_seq = current_seq.wrapping_add(1);
     }
+}
+
+pub(crate) fn find_visible_index_for_item_id(
+    items: &[ThreadItemView],
+    anchor_item_id: &str,
+    show_completion_checks: bool,
+) -> Option<usize> {
+    let mut visible_ix = 0usize;
+    for item in items {
+        if !is_visible_thread_item_for(item, show_completion_checks) {
+            continue;
+        }
+        if item.id == anchor_item_id {
+            return Some(visible_ix);
+        }
+        visible_ix += 1;
+    }
+    None
+}
+
+pub(crate) fn build_session_rail_entries(
+    session_id: &str,
+    items: &[ThreadItemView],
+    rail_meta_by_item_id: &HashMap<String, crate::ui_components::turn_jump_rail::TurnRailItemMeta>,
+    show_completion_checks: bool,
+    bookmarks: &crate::turn_bookmarks::TurnBookmarkHandle,
+) -> Vec<crate::ui_components::turn_jump_rail::TurnRailEntry> {
+    use crate::turn_bookmarks::{BookmarkScope, BookmarkTarget};
+    use crate::ui_components::turn_jump_rail::{TurnRailEntry, TurnRailRole, sanitize_rail_text};
+
+    struct Accum {
+        scope: BookmarkScope,
+        target: BookmarkTarget,
+        anchor_item_id: String,
+        anchor_rank: u8,
+        visible_index: usize,
+        title: String,
+        preview: String,
+        streaming: bool,
+        has_tool: bool,
+        has_error: bool,
+    }
+
+    let role_rank = |role: TurnRailRole| -> u8 {
+        match role {
+            TurnRailRole::User => 4,
+            TurnRailRole::Assistant => 3,
+            TurnRailRole::Tool => 2,
+            TurnRailRole::Error => 1,
+        }
+    };
+
+    let mut groups: Vec<Accum> = Vec::new();
+    let mut group_index_by_key: HashMap<String, usize> = HashMap::new();
+    let mut visible_ix = 0usize;
+
+    for item in items {
+        if !is_visible_thread_item_for(item, show_completion_checks) {
+            continue;
+        }
+        let current_visible_ix = visible_ix;
+        visible_ix += 1;
+
+        let Some(meta) = rail_meta_by_item_id.get(&item.id) else {
+            continue;
+        };
+        let thread_id = meta.thread_id.clone().unwrap_or_default();
+        let scope = BookmarkScope::Session {
+            session_id: session_id.to_string(),
+            thread_id: thread_id.clone(),
+        };
+        let (group_key, target) = if let Some(turn_id) = meta.turn_id.as_deref() {
+            (
+                format!("t\0{thread_id}\0{turn_id}"),
+                BookmarkTarget::Turn {
+                    turn_id: turn_id.to_string(),
+                },
+            )
+        } else if meta.role == TurnRailRole::User && !item.id.trim().is_empty() {
+            (
+                format!("m\0{thread_id}\0{}", item.id),
+                BookmarkTarget::Message {
+                    message_id: item.id.clone(),
+                },
+            )
+        } else {
+            continue;
+        };
+
+        if let (Some(turn_id), TurnRailRole::User) = (meta.turn_id.as_deref(), meta.role) {
+            let _ = bookmarks.upgrade_message_to_turn(&scope, &item.id, turn_id);
+        }
+
+        let clean_body = sanitize_rail_text(&item.body, crate::theme::turn_rail::MAX_PREVIEW_CHARS);
+        let rank = role_rank(meta.role);
+        let idx = if let Some(&existing) = group_index_by_key.get(&group_key) {
+            existing
+        } else {
+            let ix = groups.len();
+            group_index_by_key.insert(group_key, ix);
+            groups.push(Accum {
+                scope,
+                target,
+                anchor_item_id: item.id.clone(),
+                anchor_rank: rank,
+                visible_index: current_visible_ix,
+                title: String::new(),
+                preview: String::new(),
+                streaming: false,
+                has_tool: false,
+                has_error: false,
+            });
+            ix
+        };
+
+        let acc = &mut groups[idx];
+        if rank > acc.anchor_rank {
+            acc.anchor_rank = rank;
+            acc.anchor_item_id = item.id.clone();
+            acc.visible_index = current_visible_ix;
+        }
+        if meta.streaming {
+            acc.streaming = true;
+        }
+        match meta.role {
+            TurnRailRole::User => {
+                if acc.title.is_empty() {
+                    let raw_title = if !clean_body.is_empty() {
+                        clean_body.as_str()
+                    } else if let Some(att) = meta.attachment_label.as_deref() {
+                        att
+                    } else {
+                        ""
+                    };
+                    acc.title =
+                        sanitize_rail_text(raw_title, crate::theme::turn_rail::MAX_TITLE_CHARS);
+                }
+            }
+            TurnRailRole::Assistant => {
+                if !clean_body.is_empty() {
+                    acc.preview = clean_body;
+                }
+            }
+            TurnRailRole::Tool => {
+                acc.has_tool = true;
+            }
+            TurnRailRole::Error => {
+                acc.has_error = true;
+                if acc.preview.is_empty() && !clean_body.is_empty() {
+                    acc.preview = clean_body;
+                }
+            }
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|acc| {
+            let title = if !acc.title.is_empty() {
+                acc.title
+            } else if acc.has_tool {
+                "도구 작업".to_string()
+            } else if acc.streaming {
+                "답변".to_string()
+            } else {
+                "대화".to_string()
+            };
+            let preview = if !acc.preview.is_empty() {
+                acc.preview
+            } else if acc.streaming && acc.has_tool {
+                "작업 중…".to_string()
+            } else if acc.streaming {
+                "답변 작성 중…".to_string()
+            } else if acc.has_error {
+                "답변 실패".to_string()
+            } else {
+                "표시할 답변 없음".to_string()
+            };
+            let id = crate::turn_bookmarks::bookmark_key("rail", &acc.scope, &acc.target);
+            let bookmarked = bookmarks.saved_at_ms(&acc.scope, &acc.target).is_some();
+            TurnRailEntry {
+                id,
+                scope: acc.scope,
+                target: acc.target,
+                anchor_item_id: acc.anchor_item_id,
+                visible_index: acc.visible_index,
+                title,
+                preview,
+                streaming: acc.streaming,
+                bookmarked,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -23997,5 +24492,120 @@ mod tests {
             ),
             FloatingDockMode::ActivityAndScroll
         );
+    }
+
+    #[test]
+    fn session_rail_groups_by_turn_id_never_thread_id() {
+        use crate::turn_bookmarks::{BookmarkScope, BookmarkTarget, TurnBookmarkHandle};
+        use crate::ui_components::turn_jump_rail::{TurnRailItemMeta, TurnRailRole};
+
+        let bookmarks = TurnBookmarkHandle::in_memory();
+        bookmarks.set_active_profile_id(Some("p-test".to_string()));
+        let _ = bookmarks.toggle(
+            BookmarkScope::Session {
+                session_id: "s1".to_string(),
+                thread_id: "th-shared".to_string(),
+            },
+            BookmarkTarget::Turn {
+                turn_id: "turn-2".to_string(),
+            },
+        );
+
+        let item = |id: &str, role_kind: ThreadRoleKind, body: &str| ThreadItemView {
+            id: id.to_string(),
+            badge: String::new(),
+            role_kind,
+            body: body.to_string(),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        };
+        let items = vec![
+            item("u1", ThreadRoleKind::User, "첫 질문"),
+            item("a1", ThreadRoleKind::Assistant, "첫 답변"),
+            item("h1", ThreadRoleKind::HookSummary, "훅"),
+            item("u2", ThreadRoleKind::User, "둘째 질문"),
+            item("a2", ThreadRoleKind::Assistant, "둘째 답변 작성"),
+            item("u3", ThreadRoleKind::User, ""),
+        ];
+        let mut meta = HashMap::new();
+        meta.insert(
+            "u1".to_string(),
+            TurnRailItemMeta {
+                thread_id: Some("th-shared".to_string()),
+                turn_id: Some("turn-1".to_string()),
+                role: TurnRailRole::User,
+                streaming: false,
+                attachment_label: None,
+                sender: None,
+            },
+        );
+        meta.insert(
+            "a1".to_string(),
+            TurnRailItemMeta {
+                thread_id: Some("th-shared".to_string()),
+                turn_id: Some("turn-1".to_string()),
+                role: TurnRailRole::Assistant,
+                streaming: false,
+                attachment_label: None,
+                sender: None,
+            },
+        );
+        meta.insert(
+            "u2".to_string(),
+            TurnRailItemMeta {
+                thread_id: Some("th-shared".to_string()),
+                turn_id: Some("turn-2".to_string()),
+                role: TurnRailRole::User,
+                streaming: false,
+                attachment_label: None,
+                sender: None,
+            },
+        );
+        meta.insert(
+            "a2".to_string(),
+            TurnRailItemMeta {
+                thread_id: Some("th-shared".to_string()),
+                turn_id: Some("turn-2".to_string()),
+                role: TurnRailRole::Assistant,
+                streaming: true,
+                attachment_label: None,
+                sender: None,
+            },
+        );
+        meta.insert(
+            "u3".to_string(),
+            TurnRailItemMeta {
+                thread_id: Some("th-shared".to_string()),
+                turn_id: None,
+                role: TurnRailRole::User,
+                streaming: false,
+                attachment_label: Some("spec.pdf".to_string()),
+                sender: None,
+            },
+        );
+
+        let entries = build_session_rail_entries("s1", &items, &meta, false, &bookmarks);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].title, "첫 질문");
+        assert_eq!(entries[0].preview, "첫 답변");
+        assert_eq!(entries[0].anchor_item_id, "u1");
+        assert!(!entries[0].bookmarked);
+        assert_eq!(entries[1].title, "둘째 질문");
+        assert_eq!(entries[1].preview, "둘째 답변 작성");
+        assert!(entries[1].streaming);
+        assert!(entries[1].bookmarked);
+        assert_eq!(entries[2].title, "spec.pdf");
+        assert_eq!(
+            entries[2].target,
+            BookmarkTarget::Message {
+                message_id: "u3".to_string()
+            }
+        );
+
+        let vis_u2 = find_visible_index_for_item_id(&items, "u2", false);
+        assert_eq!(vis_u2, Some(2));
+        assert_eq!(entries[1].visible_index, 2);
     }
 }

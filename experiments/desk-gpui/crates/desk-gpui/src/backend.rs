@@ -180,6 +180,9 @@ pub struct ThreadLoadedPayload {
     pub item_error_resets_at: HashMap<String, String>,
     pub items: Vec<ThreadItemView>,
     pub item_thread_ids: HashMap<String, String>,
+    pub rail_meta_by_item_id:
+        HashMap<String, crate::ui_components::turn_jump_rail::TurnRailItemMeta>,
+    pub has_more_before: bool,
     pub side_chat_deliveries: HashMap<String, desk_protocol::SideChatDelivery>,
     pub side_chat_completed_answer: Option<String>,
     pub forked_from: Option<desk_protocol::ForkOrigin>,
@@ -739,6 +742,16 @@ pub enum BackendMsg {
         project_id: String,
         session_id: String,
         result: Result<WorktreeCleanupOutcome, String>,
+    },
+    SessionDeleted {
+        connection: u64,
+        project_id: Option<String>,
+        session_id: String,
+    },
+    BotConversationDeleted {
+        connection: u64,
+        bot_id: String,
+        conversation_id: String,
     },
     RequestToggleSessionPin {
         session_id: String,
@@ -1674,6 +1687,8 @@ impl BackendMsg {
                 | Self::RoomCreated(_)
                 | Self::RoomArchived { .. }
                 | Self::SessionArchived { .. }
+                | Self::SessionDeleted { .. }
+                | Self::BotConversationDeleted { .. }
                 | Self::LastTurnRead { .. }
                 | Self::BotModelPatchFailed { .. }
                 | Self::BotPagesLoaded { .. }
@@ -4383,6 +4398,8 @@ impl BackendController {
                         .filter_map(|rec| rec.item.as_user_question())
                         .collect();
                     let views = build_thread_items(&snap);
+                    let rail_meta_by_item_id = build_thread_rail_meta(&snap, &views);
+                    let has_more_before = snap.has_more_turns.unwrap_or(snap.earlier_turns > 0);
                     let subagents = Some(build_subagent_projection(&snap));
                     let followups = desk_protocol::latest_followups_from_snapshot(&snap);
                     let work_items = snap.work_items;
@@ -4408,6 +4425,8 @@ impl BackendController {
                         item_error_resets_at,
                         items: views,
                         item_thread_ids,
+                        rail_meta_by_item_id,
+                        has_more_before,
                         side_chat_deliveries,
                         side_chat_completed_answer,
                         forked_from,
@@ -15539,9 +15558,22 @@ pub fn map_realtime_notice_to_backend_msg(
             progress,
         } => {
             if event_type == "bot.chat.conversation_deleted" {
-                Some(BackendMsg::BotsListChanged {
-                    bot_id: Some(bot_id),
-                })
+                let cid = conversation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(conversation_id) = cid {
+                    Some(BackendMsg::BotConversationDeleted {
+                        connection,
+                        bot_id,
+                        conversation_id,
+                    })
+                } else {
+                    Some(BackendMsg::BotsListChanged {
+                        bot_id: Some(bot_id),
+                    })
+                }
             } else if event_type.starts_with("bot.chat.") {
                 Some(BackendMsg::BotChatChanged {
                     bot_id,
@@ -15664,6 +15696,14 @@ pub fn map_realtime_notice_to_backend_msg(
         RealtimeNotice::ConnectionChanged(conn_state) => {
             Some(BackendMsg::RealtimeConnectionChanged(conn_state))
         }
+        RealtimeNotice::SessionDeleted {
+            session_id,
+            project_id,
+        } => Some(BackendMsg::SessionDeleted {
+            connection,
+            session_id,
+            project_id,
+        }),
         RealtimeNotice::SnapshotLoaded { .. }
         | RealtimeNotice::EventsApplied { .. }
         | RealtimeNotice::InboxUpdated { .. }
@@ -16417,6 +16457,143 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
         deduped.push(item);
     }
     deduped
+}
+
+fn format_rail_attachment_label(attachments: &[serde_json::Value]) -> Option<String> {
+    if attachments.is_empty() {
+        return None;
+    }
+    let first_name = attachments.first().and_then(|att| {
+        att.get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
+    });
+    match (first_name, attachments.len()) {
+        (Some(name), 1) => Some(name.to_string()),
+        (Some(name), n) => Some(format!("{name} 외 {}개", n - 1)),
+        (None, n) => Some(format!("첨부 파일 {n}개")),
+    }
+}
+
+pub fn build_thread_rail_meta(
+    snap: &SessionSnapshot,
+    views: &[ThreadItemView],
+) -> HashMap<String, crate::ui_components::turn_jump_rail::TurnRailItemMeta> {
+    use crate::ui_components::turn_jump_rail::{TurnRailItemMeta, TurnRailRole};
+
+    let visible_ids: HashSet<&str> = views
+        .iter()
+        .filter_map(|view| {
+            let role_ok = matches!(
+                view.role_kind,
+                ThreadRoleKind::User
+                    | ThreadRoleKind::Assistant
+                    | ThreadRoleKind::Tool
+                    | ThreadRoleKind::Error
+            );
+            role_ok.then_some(view.id.as_str())
+        })
+        .collect();
+    let queued_turn_ids: HashSet<&str> = snap
+        .turns
+        .iter()
+        .filter(|turn| turn.session_id == snap.session.id && turn.status == TurnStatus::Queued)
+        .map(|turn| turn.id.as_str())
+        .collect();
+
+    let mut owner_by_id: HashMap<&str, (&str, &str)> = HashMap::new();
+    let mut conflicting_ids: HashSet<&str> = HashSet::new();
+    let mut meta_by_id: HashMap<String, TurnRailItemMeta> = HashMap::new();
+
+    for rec in &snap.items {
+        if rec.session_id != snap.session.id {
+            continue;
+        }
+        if is_hidden_queued_owner_message(rec, &queued_turn_ids)
+            || queued_turn_ids.contains(rec.turn_id.as_str())
+        {
+            continue;
+        }
+        let Some(raw_id) = rec.item.id() else {
+            continue;
+        };
+        let id = raw_id.trim();
+        if id.is_empty()
+            || id == "item"
+            || id == "hook"
+            || id.starts_with("hooks-")
+            || !visible_ids.contains(id)
+        {
+            continue;
+        }
+        let owner = (rec.thread_id.as_str(), rec.turn_id.as_str());
+        if let Some(prev) = owner_by_id.get(id) {
+            if *prev != owner {
+                conflicting_ids.insert(id);
+                meta_by_id.remove(id);
+                continue;
+            }
+        } else {
+            owner_by_id.insert(id, owner);
+        }
+        if conflicting_ids.contains(id) {
+            continue;
+        }
+
+        let (role, streaming, attachment_label) = match &rec.item {
+            Item::UserMessage(u) => {
+                if u.status == ItemStatus::Cancelled {
+                    continue;
+                }
+                (
+                    TurnRailRole::User,
+                    false,
+                    format_rail_attachment_label(&u.input.attachments),
+                )
+            }
+            Item::AssistantMessage(a) => (
+                TurnRailRole::Assistant,
+                a.status == ItemStatus::InProgress,
+                None,
+            ),
+            Item::ToolCall(t) => (TurnRailRole::Tool, t.status == ItemStatus::InProgress, None),
+            Item::Error(_) => (TurnRailRole::Error, false, None),
+            Item::Other(v) => {
+                let kind = rec.item.kind_name();
+                if kind.eq_ignore_ascii_case("hook_run") {
+                    let outcome = v
+                        .get("outcome")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if outcome == "failed" || outcome == "blocked" {
+                        (TurnRailRole::Error, false, None)
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+
+        let thread_id = (!rec.thread_id.trim().is_empty()).then(|| rec.thread_id.clone());
+        let turn_id = (!rec.turn_id.trim().is_empty()).then(|| rec.turn_id.clone());
+        meta_by_id.insert(
+            id.to_string(),
+            TurnRailItemMeta {
+                thread_id,
+                turn_id,
+                role,
+                streaming,
+                attachment_label,
+                sender: None,
+            },
+        );
+    }
+
+    meta_by_id
 }
 
 fn is_hidden_queued_owner_message(

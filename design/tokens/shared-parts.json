@@ -13,26 +13,43 @@
         "web": {
           "canonical_path": "app/apps/web/src/components/composer/composer-frame.tsx",
           "symbol": "ComposerFrame",
-          "search_roots": ["app/apps/web/src"],
-          "exclude_prefixes": ["app/apps/web/src/components/composer/composer-frame.tsx"]
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/composer/composer-frame.tsx"
+          ]
         },
         "gpui": {
           "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/composer.rs",
           "symbol": "composer_chrome",
-          "search_roots": ["experiments/desk-gpui/crates"],
-          "exclude_prefixes": ["experiments/desk-gpui/crates/desk-gpui/src/composer.rs"]
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/composer.rs"
+          ]
         },
         "android": {
           "canonical_path": "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/nara/NaraConversationParts.kt",
           "symbol": "NaraComposerContainer",
-          "search_roots": ["mobile/android/app/src/main", "mobile/android/core"],
-          "exclude_prefixes": ["mobile/android/core/designsystem"]
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/core/designsystem"
+          ]
         },
         "ios": {
           "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/UnifiedChatComposer.swift",
           "symbol": "UnifiedChatComposer",
-          "search_roots": ["mobile/ios/Packages/AgentFlowKit/Sources"],
-          "exclude_prefixes": ["mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/UnifiedChatComposer.swift"]
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/UnifiedChatComposer.swift"
+          ]
         }
       }
     },
@@ -47,26 +64,43 @@
         "web": {
           "canonical_path": "app/apps/web/src/components/nara/nara-ask.tsx",
           "symbol": "AskCardSurface",
-          "search_roots": ["app/apps/web/src"],
-          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/nara"
+          ]
         },
         "gpui": {
           "canonical_path": "experiments/desk-gpui/crates/desk-ui-kit/src/nara/chat_parts.rs",
           "symbol": "NaraAskCard",
-          "search_roots": ["experiments/desk-gpui/crates"],
-          "exclude_prefixes": ["experiments/desk-gpui/crates/desk-ui-kit"]
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-ui-kit"
+          ]
         },
         "android": {
           "canonical_path": "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/nara/NaraConversationParts.kt",
           "symbol": "NaraAskCard",
-          "search_roots": ["mobile/android/app/src/main", "mobile/android/core"],
-          "exclude_prefixes": ["mobile/android/core/designsystem"]
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/core/designsystem"
+          ]
         },
         "ios": {
           "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/SessionQuestionCard.swift",
           "symbol": "SessionQuestionCard",
-          "search_roots": ["mobile/ios/Packages/AgentFlowKit/Sources"],
-          "exclude_prefixes": ["mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/SessionQuestionCard.swift"]
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/SessionQuestionCard.swift"
+          ]
         }
       }
     },
@@ -80,26 +114,43 @@
         "web": {
           "canonical_path": "app/apps/web/src/components/composer/model-picker/model-picker.tsx",
           "symbol": "ModelPicker",
-          "search_roots": ["app/apps/web/src"],
-          "exclude_prefixes": ["app/apps/web/src/components/composer/model-picker"]
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/composer/model-picker"
+          ]
         },
         "gpui": {
           "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/model_picker.rs",
           "symbol": "render_model_picker_popover_full",
-          "search_roots": ["experiments/desk-gpui/crates"],
-          "exclude_prefixes": ["experiments/desk-gpui/crates/desk-gpui/src/model_picker.rs"]
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/model_picker.rs"
+          ]
         },
         "android": {
           "canonical_path": "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/ChatModelPickerSheet.kt",
           "symbol": "ChatModelPickerSheet",
-          "search_roots": ["mobile/android/app/src/main", "mobile/android/core"],
-          "exclude_prefixes": ["mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/ChatModelPickerSheet.kt"]
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/ChatModelPickerSheet.kt"
+          ]
         },
         "ios": {
           "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/ComposerModelPicker.swift",
           "symbol": "ComposerModelPicker",
-          "search_roots": ["mobile/ios/Packages/AgentFlowKit/Sources"],
-          "exclude_prefixes": ["mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/ComposerModelPicker.swift"]
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/ComposerModelPicker.swift"
+          ]
         }
       }
     },
@@ -115,13 +166,19 @@
         "web": {
           "canonical_path": "app/apps/web/src/components/nara/nara-usage-overlay.tsx",
           "symbol": "NaraUsageOverlayHost",
-          "search_roots": ["app/apps/web/src"],
-          "exclude_prefixes": ["app/apps/web/src/components/nara"]
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/nara"
+          ]
         },
         "gpui": {
           "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/usage_overlay.rs",
           "symbol": "render_usage_overlay",
-          "search_roots": ["experiments/desk-gpui/crates"],
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
           "exclude_prefixes": [
             "experiments/desk-gpui/crates/desk-gpui/src/usage_overlay.rs",
             "experiments/desk-gpui/crates/desk-ui-kit/src/nara"
@@ -130,7 +187,10 @@
         "android": {
           "canonical_path": "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/NaraUsageSheet.kt",
           "symbol": "NaraUsageSheet",
-          "search_roots": ["mobile/android/app/src/main", "mobile/android/core"],
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
           "exclude_prefixes": [
             "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/NaraUsageSheet.kt",
             "mobile/android/core/designsystem"
@@ -139,7 +199,9 @@
         "ios": {
           "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/NaraUsageSheetView.swift",
           "symbol": "UsageSheetHostView",
-          "search_roots": ["mobile/ios/Packages/AgentFlowKit/Sources"],
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
           "exclude_prefixes": [
             "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/NaraUsageSheetView.swift",
             "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
@@ -159,26 +221,43 @@
         "web": {
           "canonical_path": "app/apps/web/src/components/ui/brand-logo.tsx",
           "symbol": "BrandLogo",
-          "search_roots": ["app/apps/web/src"],
-          "exclude_prefixes": ["app/apps/web/src/components/ui/brand-logo.tsx"]
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/ui/brand-logo.tsx"
+          ]
         },
         "gpui": {
           "canonical_path": "experiments/desk-gpui/crates/desk-ui-kit/src/icons.rs",
           "symbol": "brand_logo_with_ring",
-          "search_roots": ["experiments/desk-gpui/crates"],
-          "exclude_prefixes": ["experiments/desk-gpui/crates/desk-ui-kit"]
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-ui-kit"
+          ]
         },
         "android": {
           "canonical_path": "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/BrandLogo.kt",
           "symbol": "BrandLogo",
-          "search_roots": ["mobile/android/app/src/main", "mobile/android/core"],
-          "exclude_prefixes": ["mobile/android/core/designsystem"]
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/core/designsystem"
+          ]
         },
         "ios": {
           "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/BrandLogoView.swift",
           "symbol": "BrandLogoView",
-          "search_roots": ["mobile/ios/Packages/AgentFlowKit/Sources"],
-          "exclude_prefixes": ["mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"]
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
+          ]
         }
       }
     },
@@ -192,8 +271,22 @@
         "web": {
           "canonical_path": "app/apps/web/src/components/ui/turn-jump-rail.tsx",
           "symbol": "TurnJumpRail",
-          "search_roots": ["app/apps/web/src"],
-          "exclude_prefixes": ["app/apps/web/src/components/ui/turn-jump-rail.tsx"]
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/ui/turn-jump-rail.tsx"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/ui_components/turn_jump_rail.rs",
+          "symbol": "render_turn_jump_rail",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/ui_components/turn_jump_rail.rs"
+          ]
         }
       }
     }
