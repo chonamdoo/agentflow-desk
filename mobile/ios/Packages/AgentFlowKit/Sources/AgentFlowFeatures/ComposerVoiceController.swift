@@ -1127,7 +1127,7 @@ struct VoiceMicButton: View {
         let activeLabel = isListening ? "음성 입력 중지" : "음성 입력 시작"
 
         Button(action: onTap) {
-            ComposerCircleFace(fill: isListening ? palette.ember : palette.s2) {
+            ComposerCircleFace(fill: isListening ? palette.ember : palette.composerColors.control) {
                 ShellActionSymbol(
                     isListening ? "stop.fill" : "mic",
                     size: isListening ? AgentFlowTypeSize.xxxs : AgentFlowComponentSize.iconMd,
@@ -1220,10 +1220,9 @@ struct ComposerVoiceToolbar: View {
     private func controls(_ palette: ComposerVoicePalette) -> some View {
         HStack(spacing: AgentFlowSpace.u1) {
             Button(action: onCancel) {
-                ComposerCircleFace(fill: .clear) {
+                ComposerCircleFace(fill: palette.chip) {
                     ShellActionSymbol("xmark", size: AgentFlowTypeSize.xxs, weight: .regular)
                 }
-                .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             }
             .accessibilityLabel("받아쓰기 취소")
             .accessibilityIdentifier("composer-voice-cancel")
@@ -1234,10 +1233,9 @@ struct ComposerVoiceToolbar: View {
             }
             if !finishing {
                 Button { onFinish(false) } label: {
-                    ComposerCircleFace(fill: .clear) {
+                    ComposerCircleFace(fill: palette.chip) {
                         ShellActionSymbol("stop.fill", size: AgentFlowTypeSize.xxxs, weight: .semibold)
                     }
-                    .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                 }
                 .accessibilityLabel("녹음 정지 후 초안에 넣기")
                 .accessibilityIdentifier("composer-voice-stop")

@@ -26,12 +26,12 @@ public enum ApprovalMode: String, CaseIterable, Codable, Sendable, Equatable, Ha
 }
 
 public enum UserFacingCopy {
-    public static let homeTitle = "홈"
+    public static let noProjectTitle = "프로젝트 없이"
     public static let confirmationsTitle = "확인"
     public static let projectsTitle = "프로젝트"
     public static let botsTitle = "봇"
     public static let projectWorkPrSectionTitle = "작업 · PR"
-    public static let homeAssistantName = "Nara 홈"
+    public static let homeAssistantName = "Nara"
     public static let verifiedCompleteLabel = "완료·검증됨"
     public static let readyToMergeLabel = "머지 준비"
     public static let awaitingVerificationLabel = "변경 검증 대기"
@@ -632,7 +632,7 @@ public enum UserFacingCopy {
 
     public static var primaryLabelInventory: [String] {
         var labels: [String] = [
-            homeTitle,
+            noProjectTitle,
             confirmationsTitle,
             projectsTitle,
             botsTitle,
@@ -671,7 +671,7 @@ public enum UserFacingCopy {
             "approval", "pr_review", "run_failed", "attach_failed", "attach_stalled", "cleanup_failed", "question", "conflict", "spec_approval", "info"
         ].compactMap(boardKindLabelKo))
         labels.append(contentsOf: [
-            homeTitle,
+            noProjectTitle,
             globalHaltLabel,
             pauseThisBotLabel,
             resumeBotLabel,

@@ -275,11 +275,7 @@ struct HomeRecentConversationCard: View {
             }
             .background(
                 RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                    .fill(palette.s1)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                    .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+                    .fill(palette.hov)
             )
             .accessibilityIdentifier("home-recent-session-card")
             .accessibilityHint("기존 대화를 엽니다. 새 대화를 만들지 않습니다.")

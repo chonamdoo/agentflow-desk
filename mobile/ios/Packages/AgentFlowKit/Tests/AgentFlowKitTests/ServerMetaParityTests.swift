@@ -58,7 +58,9 @@ final class ServerMetaParityTests: XCTestCase {
         let state = loaded(try detail("""
         {"session":{"id":"s-1","status":"idle","autonomy":"full","effectiveAutonomy":"supervised"}}
         """))
-        XCTAssertEqual(state.session?.autonomy?.line, "권한 · 승인 후 수정 · 상한 적용")
+        let shown = ComposerPermissionDisplay.resolve(autonomy: state.session?.autonomy, scope: .standard)
+        XCTAssertEqual(shown.value, "승인 후 수정")
+        XCTAssertTrue(shown.detail.contains("설정한 권한은 전체 허용이지만 상한이 적용됐어요."))
 
         let frame = """
         {"type":"events","events":[{"seq":1,"type":"session.updated","payload":{"session":{"id":"s-1","status":"idle","autonomy":"full","effectiveAutonomy":"read_only"}}}]}
@@ -68,13 +70,13 @@ final class ServerMetaParityTests: XCTestCase {
             if case .autonomyUpdated("s-1", let autonomy) = event { return autonomy }
             return nil
         }
-        XCTAssertEqual(updates.map(\.line), ["권한 · 읽기 전용 · 상한 적용"])
+        XCTAssertEqual(updates.map { ComposerPermissionDisplay.resolve(autonomy: $0, scope: .standard).value }, ["읽기 전용"])
         let updated = ProjectSessionReducer().reduce(
             state: state, intent: .realtimeAutonomyUpdated(sessionId: "s-1", autonomy: try XCTUnwrap(updates.first))
         ).state
         XCTAssertEqual(updated.session?.autonomy?.effective, "read_only")
 
-        XCTAssertEqual(SessionAutonomy(requested: "auto", effective: nil).line, "설정한 권한 · 자동 수정")
+        XCTAssertEqual(ComposerPermissionDisplay.resolve(autonomy: SessionAutonomy(requested: "auto"), scope: .readonly).value, "자동 수정")
         XCTAssertNil(loaded(try detail(#"{"session":{"id":"s-1","status":"idle"}}"#)).session?.autonomy)
     }
 

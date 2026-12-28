@@ -17,8 +17,6 @@ public struct ComposerVoicePalette: Sendable {
     public let sub: Color
     public let chip: Color
     public let panel: Color
-    public let line: Color
-    public let shadow = Color(shellRGBA: (0, 0, 0, 10))
     public let chipRadius: CGFloat = 12
     public var wave: Color { sub.opacity(0.82) }
 
@@ -26,9 +24,8 @@ public struct ComposerVoicePalette: Sendable {
         let palette = scheme == .dark ? AgentFlowPalette.dark : AgentFlowPalette.light
         fg = palette.fg
         sub = palette.fg3
-        chip = palette.s2
-        panel = palette.s1
-        line = palette.line
+        chip = palette.composerColors.control
+        panel = palette.composerColors.surface
     }
 }
 
@@ -43,6 +40,8 @@ public struct AgentFlowPalette: Sendable {
     public let s1: Color
     public let s2: Color
     public let s3: Color
+    private let composerSurface: Color
+    private let composerControl: Color
 
     public let fg: Color
     public let fg2: Color
@@ -105,12 +104,8 @@ public struct AgentFlowPalette: Sendable {
         }
     }
 
-    public var composerColors: (surface: Color, stoppingFill: Color, stoppingInk: Color) {
-        (s1, s3, fg)
-    }
-
-    public func fieldBorder(focused: Bool) -> Color {
-        focused ? ring : line2
+    public var composerColors: (surface: Color, control: Color, stoppingFill: Color, stoppingInk: Color) {
+        (composerSurface, composerControl, s3, fg)
     }
 
     public func selectionMark(selected: Bool) -> Color {
@@ -146,6 +141,8 @@ public struct AgentFlowPalette: Sendable {
         s1: GeneratedAgentFlowDarkColors.s1,
         s2: GeneratedAgentFlowDarkColors.s2,
         s3: GeneratedAgentFlowDarkColors.s3,
+        composerSurface: GeneratedAgentFlowDarkColors.s1,
+        composerControl: GeneratedAgentFlowDarkColors.s2,
         fg: GeneratedAgentFlowDarkColors.fg,
         fg2: GeneratedAgentFlowDarkColors.fg2,
         fg3: GeneratedAgentFlowDarkColors.fg3,
@@ -207,6 +204,8 @@ public struct AgentFlowPalette: Sendable {
         s1: GeneratedAgentFlowLightColors.s1,
         s2: GeneratedAgentFlowLightColors.s2,
         s3: GeneratedAgentFlowLightColors.s3,
+        composerSurface: GeneratedAgentFlowLightColors.s2,
+        composerControl: GeneratedAgentFlowLightColors.s3,
         fg: GeneratedAgentFlowLightColors.fg,
         fg2: GeneratedAgentFlowLightColors.fg2,
         fg3: GeneratedAgentFlowLightColors.fg3,
@@ -435,6 +434,7 @@ public enum AgentFlowLayout {
     public static let drawerShadowRadius = GeneratedAgentFlowShell.drawerShadowBlur / 2
     public static let drawerShadowOffsetX = GeneratedAgentFlowShell.drawerShadowOffsetX
     public static let composerBottomInset = AgentFlowSpace.u2
+    public static let decisionCardGap = AgentFlowSpace.u3
     public static let tabletMinWidth = GeneratedAgentFlowShell.tabletMinWidth
     public static let projectSplitMinWidth = GeneratedAgentFlowShell.projectSplitMinWidth
     public static let projectListWidth = GeneratedAgentFlowShell.projectListWidth

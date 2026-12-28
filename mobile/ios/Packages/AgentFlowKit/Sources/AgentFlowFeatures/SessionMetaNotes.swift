@@ -13,7 +13,6 @@ struct SessionSupplementRenderer: TurnTimingRendering {}
 struct SessionMetaNotes: View {
     @Environment(\.colorScheme) private var colorScheme
 
-    let autonomy: SessionAutonomy?
     let subagentNote: String?
     let supplements: SessionDetailSupplements?
     let isArchived: Bool
@@ -21,11 +20,8 @@ struct SessionMetaNotes: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        if autonomy?.line != nil || subagentNote != nil || supplements != nil {
+        if subagentNote != nil || supplements != nil {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
-                if let autonomyLine = autonomy?.line {
-                    line(autonomyLine, id: "session-autonomy", palette: palette)
-                }
                 if let subagentNote {
                     line(subagentNote, id: "session-subagent-stream-unsupported", palette: palette)
                 }
