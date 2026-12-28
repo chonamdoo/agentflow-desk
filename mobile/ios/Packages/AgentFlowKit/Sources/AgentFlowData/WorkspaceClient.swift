@@ -44,9 +44,12 @@ package struct WorkspaceClient: Sendable {
         return value
     }
 
-    package func search(_ query: String, projectId: String?, cursor: String?) async throws -> TranscriptPage {
+    package func search(_ query: String, projectId: String?, cursor: String?, includeArchived: Bool = false) async throws -> TranscriptPage {
         try await execute { context in
-            var parameters = [URLQueryItem(name: "q", value: query)]
+            var parameters = [
+                URLQueryItem(name: "q", value: query),
+                URLQueryItem(name: "includeArchived", value: includeArchived ? "true" : "false")
+            ]
             if let projectId { parameters.append(URLQueryItem(name: "projectId", value: projectId)) }
             if let cursor { parameters.append(URLQueryItem(name: "cursor", value: cursor)) }
             return try await api.get(baseURL: context.profile.baseURL, path: "/api/search/transcripts", queryItems: parameters, bearerToken: context.token)
@@ -93,6 +96,17 @@ package struct WorkspaceClient: Sendable {
                 body: ["title": title], bearerToken: context.token
             )
             guard result.id == session.id, result.projectId == session.projectId, result.title == title else { throw Self.mismatch }
+        }
+    }
+
+    package func setSessionPinned(sessionId: String, pinned: Bool) async throws -> ProjectSessionSummary {
+        try await execute(write: true) { context in
+            let result: SnapshotResponseDTO.SessionDTO = try await api.patch(
+                baseURL: context.profile.baseURL, path: "/api/sessions/\(try segment(sessionId))",
+                body: ["pinned": pinned], bearerToken: context.token
+            )
+            guard result.id == sessionId else { throw Self.mismatch }
+            return DtoMapper.mapProjectSession(result)
         }
     }
 

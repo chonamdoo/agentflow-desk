@@ -114,7 +114,7 @@ public struct AgentFlowPalette: Sendable {
     }
 
     public func selectionMark(selected: Bool) -> Color {
-        selected ? accent : fg4
+        selected ? fg : fg4
     }
 
     public func agentColor(index: Int) -> Color {

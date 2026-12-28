@@ -44,6 +44,7 @@ struct WorkspaceDrawer: ViewModifier {
     @State private var choosingFor: ProjectAction?
     @State private var pendingOpenUpdatesAfterQuickAccess = false
     @State private var pendingQuickAccessAction: HomeQuickAccessAction?
+    @State private var pinErrorMessage: String?
 
     func body(content: Content) -> some View {
         let state = orchestrator.state
@@ -66,10 +67,28 @@ struct WorkspaceDrawer: ViewModifier {
                         quickAccessPresented = false
                     },
                     projects: projects?.state.projects ?? [],
+                    projectlessSessions: projects?.state.projectlessSessions ?? [],
                     onTarget: usesHomeTarget && state.isSending ? nil : { project in
                         onTarget(project)
                         quickAccessPresented = false
                     },
+                    onOpenSession: { session, project in
+                        let resolved = project ?? ProjectSessionProjection.projectlessPlaceholder(for: session)
+                        quickAccessPresented = false
+                        onOpenProjectSession(resolved.id, resolved.name, session.id)
+                    },
+                    onTogglePin: { session in
+                        pinErrorMessage = nil
+                        ConversationPinActions.toggle(
+                            session: session,
+                            projects: projects,
+                            connection: connection,
+                            onError: { pinErrorMessage = $0 }
+                        )
+                    },
+                    canEditWorkspace: connection.state.canEditWorkspace,
+                    pinErrorMessage: pinErrorMessage,
+                    onDismissPinError: { pinErrorMessage = nil },
                     installedVersion: appUpdates?.state.installed.version ?? InstalledAppIdentity.current().version,
                     availableUpdateVersion: appUpdates?.state.availableSnapshot?.latestVersion,
                     onOpenAppUpdates: {

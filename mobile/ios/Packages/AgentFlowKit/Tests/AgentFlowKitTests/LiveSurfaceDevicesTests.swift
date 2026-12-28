@@ -382,12 +382,12 @@ final class LiveSurfaceDevicesTests: XCTestCase {
             XCTAssertEqual(view.headActions(surface: item, isReadonly: false, isDisconnected: false).map(\.id), ["live-surface-key-home"])
         }
         let menu = view.overflowActions(surface: forged, isReadonly: false, isDisconnected: false)
-        XCTAssertEqual(menu.map(\.label), ["스트림 다시 불러오기", "화면 회전", "글자 입력", "기기 전환", "미러링 종료"])
-        XCTAssertEqual(menu[3].choices.map(\.label), ["iPhone 17", "Pixel 10", "Chrome"])
+        XCTAssertEqual(menu.map(\.label), ["화면 새로고침", "화면 회전", "앱 전환", "글자 입력", "기기 전환", "기기 종료"])
+        XCTAssertEqual(menu[4].choices.map(\.label), ["iPhone 17", "Pixel 10", "Chrome"])
 
         await model.load(sessionId: "s-1", contextKey: "desk", scope: .readonly, capabilities: allTools, client: stub)
         await model.openDevices(client: stub)
-        XCTAssertEqual(view.overflowActions(surface: forged, isReadonly: true, isDisconnected: false).map(\.label), ["스트림 다시 불러오기", "화면 회전"])
+        XCTAssertEqual(view.overflowActions(surface: forged, isReadonly: true, isDisconnected: false).map(\.label), ["화면 새로고침", "화면 회전"])
         model.close()
     }
 

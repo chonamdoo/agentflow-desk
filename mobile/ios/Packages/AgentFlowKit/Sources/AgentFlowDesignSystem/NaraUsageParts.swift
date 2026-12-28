@@ -2,17 +2,17 @@ import AgentFlowDomain
 import SwiftUI
 
 public enum NaraUsageTab: String, CaseIterable, Identifiable, Sendable {
+    case limits
     case cost
     case tokens
-    case limits
 
     public var id: String { rawValue }
 
     public var labelKo: String {
         switch self {
+        case .limits: return "한도"
         case .cost: return "비용"
         case .tokens: return "토큰"
-        case .limits: return "한도"
         }
     }
 }
@@ -566,12 +566,12 @@ public struct NaraUsageTabs: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
         HStack(spacing: AgentFlowSpace.u1) {
+            tabButton(.limits, palette: palette, isDark: isDark)
+                .accessibilityIdentifier("nara-usage-tab-limits")
             tabButton(.cost, palette: palette, isDark: isDark)
                 .accessibilityIdentifier("nara-usage-tab-cost")
             tabButton(.tokens, palette: palette, isDark: isDark)
                 .accessibilityIdentifier("nara-usage-tab-tokens")
-            tabButton(.limits, palette: palette, isDark: isDark)
-                .accessibilityIdentifier("nara-usage-tab-limits")
         }
         .padding(AgentFlowSpace.u1)
         .background(Capsule(style: .continuous).fill(palette.lift))

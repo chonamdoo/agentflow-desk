@@ -37,6 +37,9 @@ public struct EvidenceListView: View {
     @State private var conversationFilter: ProjectConversationFilter = .all
     @State private var needsYouExpanded = false
     @State private var runningExpanded = false
+    @State private var pinnedExpanded = true
+    @State private var seenPinnedIds: Set<String> = []
+    @State private var pinErrorMessage: String?
     @State private var archiveNotice: SessionArchiveNotice?
     @State private var attachStops = AttachStopState()
     @FocusState private var searchFocused: Bool
@@ -330,10 +333,50 @@ public struct EvidenceListView: View {
                         }
 
                         if activeSelection == nil, projects != nil {
+                            let projectedIds = Set(rootProjection.items.map(\.session.id))
+                            let pinnedProjectEntries = work ? [] : ConversationPinOrdering.collectPinned(
+                                projects: projectItems,
+                                projectlessSessions: [],
+                                includeProjectless: false
+                            ).filter { projectedIds.contains($0.id) }
+                            let pinnedProjectIds = Set(pinnedProjectEntries.map(\.id))
                             if !work {
                                 NaraConversationFilterCapsules(
                                     selected: $conversationFilter,
                                     counts: rootProjection.counts
+                                )
+                            }
+                            if let pinErrorMessage, !work {
+                                NaraNote(
+                                    message: "고정 상태를 바꾸지 못했어요",
+                                    reason: pinErrorMessage,
+                                    tone: .failed,
+                                    actionTitle: "닫기",
+                                    onAction: { self.pinErrorMessage = nil }
+                                )
+                                .accessibilityIdentifier("projects-pin-error")
+                            }
+                            if !work && !pinnedProjectEntries.isEmpty {
+                                NaraPinnedConversationsSection(
+                                    entries: pinnedProjectEntries,
+                                    isFiltering: conversationFilter != .all || !trimmedQuery.isEmpty,
+                                    isExpanded: $pinnedExpanded,
+                                    seenIds: $seenPinnedIds,
+                                    onOpen: { session, project in
+                                        searchFocused = false
+                                        if let project {
+                                            onOpenSession?(session, project)
+                                        }
+                                    },
+                                    onTogglePin: connection.state.canEditWorkspace ? { session in
+                                        pinErrorMessage = nil
+                                        ConversationPinActions.toggle(
+                                            session: session,
+                                            projects: projects,
+                                            connection: connection,
+                                            onError: { pinErrorMessage = $0 }
+                                        )
+                                    } : nil
                                 )
                             }
                             if !work && trimmedQuery.isEmpty && (!rootProjection.needsYou.isEmpty || !rootProjection.running.isEmpty || (conversationFilter != .all && rootProjection.items.isEmpty)) {
@@ -341,6 +384,7 @@ public struct EvidenceListView: View {
                                     projection: rootProjection,
                                     needsYouExpanded: $needsYouExpanded,
                                     runningExpanded: $runningExpanded,
+                                    excludingSessionIds: pinnedProjectIds,
                                     onOpen: { session, project in
                                         searchFocused = false
                                         onOpenSession?(session, project)
@@ -445,7 +489,16 @@ public struct EvidenceListView: View {
                                     }
                                 }
                             } else if !work && conversationFilter != .all {
-                                let regularRootItems = rootProjection.items.filter { !$0.needsYou && !$0.isRunning }
+                                let pinnedProjectIds = Set(
+                                    ConversationPinOrdering.collectPinned(
+                                        projects: projectItems,
+                                        projectlessSessions: [],
+                                        includeProjectless: false
+                                    ).map(\.id)
+                                )
+                                let regularRootItems = rootProjection.items.filter {
+                                    !$0.needsYou && !$0.isRunning && !pinnedProjectIds.contains($0.session.id)
+                                }
                                 if !regularRootItems.isEmpty {
                                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                                         Text("일반 대화")
@@ -472,7 +525,7 @@ public struct EvidenceListView: View {
                                 }
                             } else {
                                 let directory = ProjectDirectory(projectItems)
-                                projectRows("고정", directory.pinned, palette: palette)
+                                projectRows("고정한 프로젝트", directory.pinned, palette: palette)
                                 projectRows("최근", directory.recent, palette: palette)
                                 projectRows("프로젝트 \(directory.other.count)개", directory.other, palette: palette)
                             }

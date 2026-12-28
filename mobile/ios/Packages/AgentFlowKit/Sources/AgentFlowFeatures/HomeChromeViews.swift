@@ -739,7 +739,13 @@ struct HomeQuickAccessSheet: View {
     let onSelect: (HomeQuickAccessAction) -> Void
     let onClose: () -> Void
     var projects: [ProjectSummary] = []
+    var projectlessSessions: [ProjectSessionSummary] = []
     var onTarget: ((ProjectSummary) -> Void)?
+    var onOpenSession: ((ProjectSessionSummary, ProjectSummary?) -> Void)?
+    var onTogglePin: ((ProjectSessionSummary) -> Void)?
+    var canEditWorkspace = false
+    var pinErrorMessage: String?
+    var onDismissPinError: (() -> Void)?
     var installedVersion: String = InstalledAppIdentity.current().version
     var availableUpdateVersion: String?
     var onOpenAppUpdates: (() -> Void)?
@@ -747,8 +753,9 @@ struct HomeQuickAccessSheet: View {
     var workspaceAvailable = false
     var presentation: Presentation = .modalDrawer
     @State private var query = ""
-
     @State private var expanded = false
+    @State private var pinnedExpanded = true
+    @State private var seenPinnedIds: Set<String> = []
 
     private var matchingItems: [HomeQuickAccessItem] {
         items.filter { query.isEmpty || $0.title.localizedStandardContains(query) || $0.subtitle.localizedStandardContains(query) }
@@ -756,6 +763,28 @@ struct HomeQuickAccessSheet: View {
 
     private var showsUpdates: Bool {
         onOpenAppUpdates != nil && (query.isEmpty || "앱 업데이트 버전".localizedStandardContains(query))
+    }
+
+    private var pinnedEntries: [ConversationPinOrdering.PinnedEntry] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ConversationPinOrdering.collectPinned(
+            projects: projects,
+            projectlessSessions: projectlessSessions,
+            includeProjectless: true
+        ).filter { entry in
+            guard !trimmed.isEmpty else { return true }
+            if entry.session.title.localizedStandardContains(trimmed) { return true }
+            if let name = entry.project?.name, name.localizedStandardContains(trimmed) { return true }
+            return false
+        }
+    }
+
+    private func visibleGeneralSessions(excluding pinnedIds: Set<String>) -> [ProjectSessionSummary] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return projectlessSessions.filter { session in
+            guard !session.isArchived, !pinnedIds.contains(session.id) else { return false }
+            return trimmed.isEmpty || session.title.localizedStandardContains(trimmed)
+        }
     }
 
     var body: some View {
@@ -839,8 +868,71 @@ struct HomeQuickAccessSheet: View {
                         }
                         .padding(.bottom, AgentFlowSpace.u1)
                     }
+                    if let pinErrorMessage {
+                        NaraNote(
+                            message: "고정 상태를 바꾸지 못했어요",
+                            reason: pinErrorMessage,
+                            tone: .failed,
+                            actionTitle: onDismissPinError == nil ? nil : "닫기",
+                            onAction: onDismissPinError
+                        )
+                        .padding(.bottom, AgentFlowSpace.u1)
+                        .accessibilityIdentifier("home-drawer-pin-error")
+                    }
+                    let pinned = pinnedEntries
+                    let pinnedIds = Set(pinned.map(\.id))
+                    let generalSessions = visibleGeneralSessions(excluding: pinnedIds)
+                    if !pinned.isEmpty {
+                        NaraPinnedConversationsSection(
+                            entries: pinned,
+                            isFiltering: !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                            isExpanded: $pinnedExpanded,
+                            seenIds: $seenPinnedIds,
+                            onOpen: { session, project in
+                                onOpenSession?(session, project)
+                            },
+                            onTogglePin: canEditWorkspace ? onTogglePin : nil
+                        )
+                        .padding(.bottom, AgentFlowSpace.u1)
+                        Divider().padding(.vertical, AgentFlowSpace.u1)
+                    }
                     ForEach(matchingItems.filter { HomeQuickAccessItem.navigation.contains($0.id) }) { item in
                         entry(item, palette: palette)
+                    }
+                    if !generalSessions.isEmpty {
+                        Divider().padding(.vertical, AgentFlowSpace.u1_5)
+                        Text("일반 대화")
+                            .font(AgentFlowFont.xxxs.weight(.bold))
+                            .tracking(0.8)
+                            .foregroundStyle(palette.fg4)
+                            .padding(.bottom, AgentFlowSpace.u0_5)
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("home-drawer-general-header")
+                        ForEach(generalSessions) { session in
+                            HStack(spacing: 0) {
+                                Button {
+                                    onOpenSession?(session, nil)
+                                } label: {
+                                    HStack(spacing: AgentFlowSpace.u3) {
+                                        Image(systemName: "bubble.left")
+                                            .frame(width: AgentFlowComponentSize.iconLg)
+                                            .foregroundStyle(palette.fg3)
+                                        Text(session.title)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .accessibilityIdentifier("home-drawer-general-session-\(session.id)")
+                                if canEditWorkspace, let onTogglePin {
+                                    NaraConversationPinButton(session: session) {
+                                        onTogglePin(session)
+                                    }
+                                }
+                            }
+                        }
                     }
                     Divider().padding(.vertical, AgentFlowSpace.u1_5)
                     Text("작업 도구")
@@ -852,6 +944,22 @@ struct HomeQuickAccessSheet: View {
                     ForEach(matchingItems.filter { HomeQuickAccessItem.tools.contains($0.id) }) { item in
                         entry(item, palette: palette)
                     }
+                    Button {
+                        expanded.toggle()
+                        if !expanded { query = "" }
+                    } label: {
+                        HStack(spacing: AgentFlowSpace.u3) {
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                .frame(width: AgentFlowComponentSize.iconLg)
+                                .foregroundStyle(palette.fg3)
+                            Text(expanded ? "추가 메뉴 접기" : "더 보기 · 프로젝트 검색")
+                                .foregroundStyle(palette.fg2)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("home-drawer-more-toggle")
                     if expanded {
                         WorkspaceSearchField(text: $query, prompt: "메뉴와 프로젝트 검색") {
                             if matches.count == 1, let match = matches.first { onTarget?(match) }
@@ -922,18 +1030,7 @@ struct HomeQuickAccessSheet: View {
                 entry(halt, palette: palette)
             }
             if let settings = items.first(where: { $0.id == .settings }) {
-                HStack(spacing: AgentFlowSpace.u1) {
-                    entry(settings, palette: palette)
-                    Button {
-                        expanded.toggle()
-                        if !expanded { query = "" }
-                    } label: {
-                        Image(systemName: expanded ? "chevron.up" : "chevron.right")
-                            .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(expanded ? "추가 메뉴 접기" : "추가 메뉴와 프로젝트 검색")
-                }
+                entry(settings, palette: palette)
             }
             HStack(spacing: AgentFlowSpace.u2) {
                 MobileSubscriptionServices(selected: selectedAccount, compact: true, onReport: { onSelect(.usage) })
@@ -969,7 +1066,7 @@ struct HomeQuickAccessSheet: View {
                         .foregroundStyle(palette.badgeTextColor(for: item.badgeTone ?? .idle, isDark: colorScheme == .dark))
                 } else if item.id == .pair, let activeHostLabel {
                     Text(activeHostLabel).lineLimit(1).foregroundStyle(palette.fg2)
-                } else if item.id == .usage {
+                } else if item.id == .usage || item.id == .settings {
                     Image(systemName: "chevron.right").foregroundStyle(palette.fg2)
                 }
             }

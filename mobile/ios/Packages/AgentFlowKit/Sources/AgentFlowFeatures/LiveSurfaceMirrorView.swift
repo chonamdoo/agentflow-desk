@@ -1315,6 +1315,16 @@ public final class LiveSurfaceMirrorViewModel {
         }
     }
 
+    public func openRecents() {
+        guard let surface = activeSurface,
+              surface.kind == .android || surface.kind == .ios,
+              canControlActiveSurface(),
+              surface.actions.swipe else {
+            return
+        }
+        sendSwipe(startX: 0.5, startY: 0.97, endX: 0.5, endY: 0.55)
+    }
+
     public func sendKey(_ key: LiveSurfaceKey) {
         guard let surface = activeSurface else { return }
         guard canControlActiveSurface() else {
@@ -1621,7 +1631,8 @@ public struct LiveSurfaceMirrorView: View {
                 .foregroundStyle(palette.fg)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .multilineTextAlignment(.center)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("live-surface-device-name")
 
@@ -1718,7 +1729,7 @@ public struct LiveSurfaceMirrorView: View {
             NaraHeadAction(
                 id: "live-surface-menu-reload",
                 systemImage: "arrow.clockwise",
-                label: "스트림 다시 불러오기",
+                label: "화면 새로고침",
                 isEnabled: client != nil,
                 action: { viewModel.reloadStream(client: client) }
             )
@@ -1731,6 +1742,16 @@ public struct LiveSurfaceMirrorView: View {
                 action: { viewModel.toggleRotation() }
             )
         )
+        if !isReadonly && !isDisconnected && surface.state != .paused && surface.actions.swipe && (surface.kind == .android || surface.kind == .ios) {
+            list.append(
+                NaraHeadAction(
+                    id: "live-surface-menu-recents",
+                    systemImage: "square.stack",
+                    label: "앱 전환",
+                    action: { viewModel.openRecents() }
+                )
+            )
+        }
         if !isReadonly && !isDisconnected && surface.state != .paused && surface.kind.supportsBackButton && surface.actions.back {
             list.append(
                 NaraHeadAction(
@@ -1783,7 +1804,7 @@ public struct LiveSurfaceMirrorView: View {
                 NaraHeadAction(
                     id: "live-surface-menu-stop",
                     systemImage: "power",
-                    label: "미러링 종료",
+                    label: "기기 종료",
                     isEnabled: client != nil && viewModel.stoppingSurfaceId == nil,
                     action: { Task { await viewModel.stopActiveSurface(client: client) } }
                 )

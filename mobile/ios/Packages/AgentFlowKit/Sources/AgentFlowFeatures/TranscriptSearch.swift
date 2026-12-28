@@ -12,6 +12,7 @@ struct TranscriptSearch: View {
         let project: String?
         let cursor: String?
         let ownerOnly: Bool
+        let includeArchived: Bool
         let generation: Int
     }
 
@@ -36,6 +37,7 @@ struct TranscriptSearch: View {
     @State private var provider: String?
     @State private var statusFilter: ProjectConversationFilter = .all
     @State private var ownerOnly: Bool
+    @State private var includeArchived = false
     @State private var cursor: String?
     @State private var next: String?
     @State private var generation = 0
@@ -120,7 +122,7 @@ struct TranscriptSearch: View {
     }
 
     private var hasActiveFilter: Bool {
-        statusFilter != .all || projectId != nil || provider != nil || ownerOnly
+        statusFilter != .all || projectId != nil || provider != nil || ownerOnly || includeArchived
     }
 
     private var request: Request {
@@ -130,6 +132,7 @@ struct TranscriptSearch: View {
             project: remoteProjectId,
             cursor: cursor,
             ownerOnly: ownerOnly,
+            includeArchived: includeArchived,
             generation: generation
         )
     }
@@ -265,6 +268,7 @@ struct TranscriptSearch: View {
             .onChange(of: text) { _, _ in restart() }
             .onChange(of: projectId) { _, _ in restart() }
             .onChange(of: ownerOnly) { _, _ in restart() }
+            .onChange(of: includeArchived) { _, _ in restart() }
             .onChange(of: store.state.projects) { _, rows in
                 if let projectId, projectId != Self.projectlessFilterId, !rows.contains(where: { $0.id == projectId }) {
                     self.projectId = nil
@@ -424,6 +428,7 @@ struct TranscriptSearch: View {
                 projectId = nil
                 provider = nil
                 ownerOnly = false
+                includeArchived = false
             } : nil
         ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
@@ -529,6 +534,14 @@ struct TranscriptSearch: View {
                     .accessibilityLabel("내 지시만")
                     .accessibilityHint("내가 직접 보낸 메시지만 찾습니다")
                     .accessibilityIdentifier("transcript-search-owner-filter")
+                    Toggle(isOn: $includeArchived) {
+                        Text("보관됨 포함")
+                            .font(AgentFlowFont.ui)
+                            .foregroundStyle(palette.fg)
+                    }
+                    .frame(minHeight: AgentFlowComponentSize.composerButton)
+                    .tint(palette.fg)
+                    .accessibilityIdentifier("transcript-search-include-archived")
                 }
             }
             .padding(.top, AgentFlowSpace.u3)
@@ -829,11 +842,20 @@ struct TranscriptSearch: View {
                         RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
                             .fill(palette.s2)
                     )
-                Text(title)
-                    .font(AgentFlowFont.ui.weight(.medium))
-                    .foregroundStyle(palette.fg)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                HStack(spacing: AgentFlowSpace.u1) {
+                    if entry.session.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
+                            .foregroundStyle(palette.fg2)
+                            .accessibilityLabel("고정됨")
+                            .accessibilityIdentifier("transcript-search-pin-badge-\(entry.session.id)")
+                    }
+                    Text(title)
+                        .font(AgentFlowFont.ui.weight(.medium))
+                        .foregroundStyle(palette.fg)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
                 if let snippet, !snippet.isEmpty {
                     Text(snippet)
                         .font(AgentFlowFont.xxs)
@@ -899,7 +921,7 @@ struct TranscriptSearch: View {
             await ownerViewModel.search(
                 query: key.query,
                 projectId: key.project,
-                includeArchived: true,
+                includeArchived: key.includeArchived,
                 cursor: key.cursor,
                 client: activeRecallClient,
                 isConnected: isConnected,
@@ -914,7 +936,12 @@ struct TranscriptSearch: View {
         do {
             if key.cursor == nil { try await Task.sleep(for: .milliseconds(300)) }
             guard let workspace else { throw DomainError.noActiveProfile }
-            let page = try await workspace.search(key.query, projectId: key.project, cursor: key.cursor)
+            let page = try await workspace.search(
+                key.query,
+                projectId: key.project,
+                cursor: key.cursor,
+                includeArchived: key.includeArchived
+            )
             guard key == request, !Task.isCancelled else { return }
             var seen = Set(hits.map(\.id))
             hits.append(contentsOf: page.hits.filter { seen.insert($0.id).inserted })

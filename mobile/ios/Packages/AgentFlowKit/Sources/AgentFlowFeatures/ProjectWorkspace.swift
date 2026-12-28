@@ -57,6 +57,7 @@ struct ProjectWorkspace: View {
     @State private var sessionQuery = ""
     @State private var needsYouExpanded = false
     @State private var runningExpanded = false
+    @State private var pinErrorMessage: String?
     @State private var localArchiveNotice: SessionArchiveNotice?
 
     private var activeContext: ProjectWorkspaceContext {
@@ -168,10 +169,22 @@ struct ProjectWorkspace: View {
                     counts: projection.counts
                 )
                 WorkspaceSearchField(text: $sessionQuery, prompt: "대화 또는 승인 제목 검색") {}
+                if let pinErrorMessage {
+                    NaraNote(
+                        message: "고정 상태를 바꾸지 못했어요",
+                        reason: pinErrorMessage,
+                        tone: .failed,
+                        actionTitle: "닫기",
+                        onAction: { self.pinErrorMessage = nil }
+                    )
+                    .accessibilityIdentifier("project-pin-error")
+                }
                 NaraPrioritySessionGroupsView(
                     projection: projection,
                     needsYouExpanded: $needsYouExpanded,
                     runningExpanded: $runningExpanded,
+                    prioritizePinned: true,
+                    showsPinBadge: true,
                     onOpen: { session, targetProject in
                         open?(session, targetProject)
                     },
@@ -183,7 +196,9 @@ struct ProjectWorkspace: View {
                     SessionActions(
                         session: entry.session,
                         connection: connection,
-                        onArchiveNotice: handleArchiveNotice
+                        projects: store,
+                        onArchiveNotice: handleArchiveNotice,
+                        onPinError: { pinErrorMessage = $0 }
                     ) {
                         store.send(.load)
                     }
@@ -199,7 +214,13 @@ struct ProjectWorkspace: View {
                     .accessibilityIdentifier("project-archive-worktree-notice")
                 }
                 let hasActiveSessionFilter = conversationFilter != .all || !sessionQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                let regularItems = projection.items.filter { !$0.needsYou && !$0.isRunning }
+                let unsortedRegular = projection.items.filter { !$0.needsYou && !$0.isRunning }
+                let regularItems: [PrioritizedProjectSession] = {
+                    let pinned = unsortedRegular.filter { ConversationPinOrdering.isActivePinned($0.session) }
+                        .sorted { ConversationPinOrdering.pinnedBefore($0.session, $1.session) }
+                    let rest = unsortedRegular.filter { !ConversationPinOrdering.isActivePinned($0.session) }
+                    return pinned + rest
+                }()
                 if project.sessions.isEmpty && !hasActiveSessionFilter {
                     NaraNote(message: "아직 시작된 대화나 작업이 없어요.", tone: .neutral)
                 }
@@ -217,14 +238,16 @@ struct ProjectWorkspace: View {
                                 state: entry.session.statusTone == .done ? .done : .normal,
                                 action: { open?(entry.session, entry.project) }
                             ) {
-                                Image(systemName: "bubble.left")
-                                    .foregroundStyle(palette.fg3)
+                                Image(systemName: entry.session.isPinned ? "pin.fill" : "bubble.left")
+                                    .foregroundStyle(entry.session.isPinned ? palette.fg : palette.fg3)
                             }
                             .accessibilityIdentifier("project-regular-session-\(entry.session.id)")
                             SessionActions(
                                 session: entry.session,
                                 connection: connection,
-                                onArchiveNotice: handleArchiveNotice
+                                projects: store,
+                                onArchiveNotice: handleArchiveNotice,
+                                onPinError: { pinErrorMessage = $0 }
                             ) {
                                 store.send(.load)
                             }
@@ -452,7 +475,9 @@ enum SessionArchiveOutcomeHandler {
 struct SessionActions: View {
     let session: ProjectSessionSummary
     let connection: ConnectionStore
+    var projects: ProjectsStore? = nil
     var onArchiveNotice: ((SessionArchiveNotice) -> Void)? = nil
+    var onPinError: ((String) -> Void)? = nil
     let reload: @MainActor @Sendable () -> Void
     @State private var action = WorkspaceAction()
     @State private var title = ""
@@ -466,6 +491,19 @@ struct SessionActions: View {
         if connection.state.canEditWorkspace {
             HStack {
                 if !effectivelyArchived {
+                    Button {
+                        ConversationPinActions.toggle(
+                            session: session,
+                            projects: projects,
+                            connection: connection,
+                            onError: onPinError
+                        )
+                    } label: {
+                        Label(session.isPinned ? "고정 해제" : "고정하기", systemImage: session.isPinned ? "pin.slash" : "pin")
+                            .frame(minHeight: AgentFlowComponentSize.composerButton)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("session-pin-\(session.id)")
                     Button("이름 변경") { title = session.title; renaming = true }
                         .accessibilityIdentifier("session-rename-\(session.id)")
                         .alert("대화 이름 변경", isPresented: $renaming) {

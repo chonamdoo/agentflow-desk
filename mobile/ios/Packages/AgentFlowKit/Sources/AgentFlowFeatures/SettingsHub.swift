@@ -7,14 +7,14 @@ enum DeskPreference: String, CaseIterable, Identifiable {
     case general = "일반"
     case notifications = "알림과 음성"
     case shortcuts = "단축키"
-    case accounts = "모델과 계정"
+    case accounts = "모델 · 계정"
     case codeReview = "코드 리뷰"
     case approvedMemory = "승인한 기억"
     case personalDevice = "개인 비서 기기·외부 작업"
     case images = "이미지 생성"
-    case permissions = "권한과 프로젝트"
+    case permissions = "권한 · 프로젝트"
     case bots = "봇 관리"
-    case connectors = "MCP와 소셜 연결"
+    case connectors = "연결 · 채널"
     case flow = "작업 흐름과 에이전트"
     case usage = "사용량과 예산"
     case device = "기기와 업데이트"
@@ -215,7 +215,7 @@ struct SettingsHub: View {
         let palette = AgentFlowPalette.resolved(for: scheme)
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                WorkspaceSearchField(text: $query, prompt: "설정 찾기") {
+                WorkspaceSearchField(text: $query, prompt: "설정 검색") {
                     if matches.count == 1, let first = matches.first { select(first) }
                 }
                 if matches.isEmpty {

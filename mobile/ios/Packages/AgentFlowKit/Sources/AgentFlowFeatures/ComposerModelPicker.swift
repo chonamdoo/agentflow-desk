@@ -3,6 +3,14 @@ import AgentFlowDomain
 import SwiftUI
 
 enum ComposerModelFormatters {
+    static func localizedModelLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.caseInsensitiveCompare("Default (recommended)") == .orderedSame {
+            return "기본 (권장)"
+        }
+        return raw
+    }
+
     static func chipTitle(selection: ComposerModel?, current: String?) -> String {
         if selection?.isDefaultReset == true {
             return "기본 모델"
@@ -16,8 +24,9 @@ enum ComposerModelFormatters {
             return trimmed
         }()
         let values = [selection?.label, selection?.model, normalizedCurrent]
-        return values.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let resolved = values.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty } ?? "기본 모델"
+        return localizedModelLabel(resolved)
     }
 
     static func shortChipTitle(_ title: String, provider: String?) -> String {
@@ -42,9 +51,10 @@ enum ComposerModelFormatters {
         guard let trimmed = currentModel?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty,
               !ComposerModel.isDefaultModelName(trimmed) else {
-            return "호스트 기본 설정"
+            return "기본 (권장)"
         }
-        return "호스트 기본 설정 · \(trimmed)"
+        let localized = localizedModelLabel(trimmed)
+        return localized == "기본 (권장)" ? localized : "기본 (권장) · \(localized)"
     }
 
     static func defaultOptionSelection(
@@ -652,7 +662,7 @@ struct ComposerModelSheet: View {
     private func defaultRow(_ palette: AgentFlowPalette) -> some View {
         let isSelected = selection == nil || selection?.isDefaultReset == true
         return radioButton(
-            title: "호스트 기본 설정",
+            title: "기본 (권장)",
             badge: "기본",
             isSelected: isSelected,
             palette: palette
@@ -667,8 +677,9 @@ struct ComposerModelSheet: View {
     private func modelRow(_ model: ComposerModel, palette: AgentFlowPalette) -> some View {
         let isSelected = ComposerModelFormatters.matchesModel(selection, model)
         let isFavorite = ComposerModelFavorites.keys(in: storedFavorites).contains(ComposerModelFavorites.key(for: model))
+        let displayLabel = ComposerModelFormatters.localizedModelLabel(model.label)
         return HStack(spacing: 0) {
-            radioButton(title: model.label, badge: nil, isSelected: isSelected, palette: palette) {
+            radioButton(title: displayLabel, badge: nil, isSelected: isSelected, palette: palette) {
                 selection = ComposerModelFormatters.resolvedSelection(option: model, current: selection)
             }
             .accessibilityIdentifier("composer-model-row-\(model.model)")
@@ -682,7 +693,7 @@ struct ComposerModelSheet: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(isFavorite ? "\(model.label) 즐겨찾기 해제" : "\(model.label) 즐겨찾기")
+            .accessibilityLabel(isFavorite ? "\(displayLabel) 즐겨찾기 해제" : "\(displayLabel) 즐겨찾기")
             .accessibilityIdentifier("composer-model-star-\(model.model)")
         }
         .background(rowShape.fill(isSelected ? palette.sel : Color.clear))

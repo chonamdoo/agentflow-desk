@@ -146,10 +146,10 @@ final class NaraLiveActivityAndBrandTests: XCTestCase {
             multiDevice,
             .devicesOnly(
                 count: 2,
-                label: "기기 2대",
+                label: "기기 2대 열림",
                 iconName: "iphone",
                 statusDot: .reconnecting,
-                accessibilityLabel: "기기 2대, 실행 화면 열기"
+                accessibilityLabel: "기기 2대 열림, 실행 화면 열기"
             )
         )
 
@@ -164,7 +164,7 @@ final class NaraLiveActivityAndBrandTests: XCTestCase {
             .agentsOnly(
                 activeCount: 2,
                 totalCount: 4,
-                label: "2/4",
+                label: "2/4 실행 중",
                 accessibilityLabel: "에이전트 4개 중 2개 실행 중"
             )
         )
@@ -183,7 +183,7 @@ final class NaraLiveActivityAndBrandTests: XCTestCase {
                 deviceCount: 2,
                 deviceIconName: "iphone",
                 deviceStatusDot: .live,
-                deviceAccessibilityLabel: "기기 2대, 실행 화면 열기",
+                deviceAccessibilityLabel: "기기 2대 열림, 실행 화면 열기",
                 activeAgentCount: 3,
                 totalAgentCount: 4,
                 agentsAccessibilityLabel: "에이전트 4개 중 3개 실행 중"
@@ -293,9 +293,8 @@ final class NaraLiveActivityAndBrandTests: XCTestCase {
         let view = LiveSurfaceMirrorView(viewModel: model, client: client)
 
         let actions = view.overflowActions(surface: single, isReadonly: false, isDisconnected: false)
-        XCTAssertEqual(actions.map(\.label), ["스트림 다시 불러오기", "화면 회전", "뒤로", "글자 입력", "미러링 종료"])
+        XCTAssertEqual(actions.map(\.label), ["화면 새로고침", "화면 회전", "앱 전환", "뒤로", "글자 입력", "기기 종료"])
         XCTAssertFalse(actions.contains { $0.label == "기기 전환" })
-        XCTAssertFalse(actions.contains { $0.label == "최근 앱" })
 
         XCTAssertFalse(model.isActiveSurfaceRotated)
         model.toggleRotation()

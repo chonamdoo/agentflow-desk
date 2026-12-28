@@ -43,7 +43,7 @@ public struct BoardView: View {
         VStack(spacing: 0) {
             HStack(spacing: AgentFlowSpace.u1_5) {
                 NaraHead(
-                    title: "\(UserFacingCopy.needsConfirmationLabel) \(state.titleCount)",
+                    title: "확인 \(state.titleCount)",
                     leading: NaraHeadAction(
                         id: "board-open-settings",
                         systemImage: "gearshape",

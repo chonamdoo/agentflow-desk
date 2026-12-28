@@ -295,6 +295,7 @@ public struct ProjectSessionView: View {
     @State private var liveSurfaceModel = LiveSurfaceMirrorViewModel()
     @State private var secretRequests = SecretRequestModel()
     @State private var isKeyboardVisible = false
+    @State private var pinErrorMessage: String?
     #if canImport(UIKit)
     @State private var hostWindowBox = SessionWindowBox()
     @State private var lastKeyboardEndFrame: CGRect?
@@ -1208,6 +1209,8 @@ public struct ProjectSessionView: View {
             store.send(.realtimeFollowupsUpdated(sessionId: eventSessionId, followups: followups))
         case .autonomyUpdated(let eventSessionId, let autonomy):
             store.send(.realtimeAutonomyUpdated(sessionId: eventSessionId, autonomy: autonomy))
+        case .pinnedUpdated(let eventSessionId, let pinnedAt):
+            store.send(.realtimePinnedUpdated(sessionId: eventSessionId, pinnedAt: pinnedAt))
         case .disconnected(let eventSessionId):
             store.send(.realtimeDisconnected(sessionId: eventSessionId))
         }
@@ -2195,6 +2198,44 @@ public struct ProjectSessionView: View {
                     blockedReason: usageSource?.mutationDisabledReason
                 )
             )
+            if let session, !session.isArchived, let connectionStore, connectionStore.state.canEditWorkspace {
+                Button {
+                    pinErrorMessage = nil
+                    ConversationPinActions.toggle(
+                        session: session,
+                        projects: projectsStore,
+                        connection: connectionStore,
+                        sessionStore: store,
+                        onError: { pinErrorMessage = $0 }
+                    )
+                } label: {
+                    Label(
+                        session.isPinned ? "고정 해제" : "고정하기",
+                        systemImage: session.isPinned ? "pin.slash" : "pin"
+                    )
+                    .font(AgentFlowFont.ui.weight(.medium))
+                    .foregroundStyle(AgentFlowPalette.resolved(for: colorScheme).fg)
+                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                            .fill(AgentFlowPalette.resolved(for: colorScheme).s2)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("session-info-pin-toggle")
+            }
+            if let pinErrorMessage {
+                NaraNote(
+                    message: "고정 상태를 바꾸지 못했어요",
+                    reason: pinErrorMessage,
+                    tone: .failed,
+                    actionTitle: "닫기",
+                    onAction: { self.pinErrorMessage = nil }
+                )
+                .accessibilityIdentifier("session-info-pin-error")
+            }
             if workItemsRepository != nil || workItemsIsExpired {
                 SessionWorkItemsSectionView(
                     sessionId: sessionId,
