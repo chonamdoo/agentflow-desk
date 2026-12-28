@@ -68,6 +68,10 @@ public struct RootView: View {
     @State private var projectNotes = ProjectNotes()
     @State private var projectDrawerPresented = false
     @State private var projectDrawerSearch = false
+    @State private var confirmationsDrawerPresented = false
+    @State private var confirmationsDrawerSearch = false
+    @State private var createRoomPresented = false
+    @State private var awaitingCreatedRoomNavigation = false
     @State private var keyboardVisible = false
     @State private var streamAttempt = 0
     @State private var inboxNeedsReload = false
@@ -163,6 +167,35 @@ public struct RootView: View {
                         router.sheetCoordinator.dismissSheet(id: "sidebar-recent")
                     }
                 }
+                #if os(iOS)
+                .fullScreenCover(
+                    isPresented: Binding(
+                        get: { searching },
+                        set: { next in
+                            if next {
+                                guard router.sheetCoordinator.presentSheet(id: "sidebar-search") else { return }
+                                searching = true
+                            } else {
+                                router.sheetCoordinator.dismissSheet(id: "sidebar-search")
+                                searching = false
+                            }
+                        }
+                    ),
+                    onDismiss: {
+                        router.sheetCoordinator.dismissSheet(id: "sidebar-search")
+                        searching = false
+                    }
+                ) {
+                    TranscriptSearch(store: stores.projects, connection: stores.connection) { session, project in
+                        router.sheetCoordinator.dismissSheet(id: "sidebar-search")
+                        searching = false
+                        onOpenSession(project.id, project.name, session.id)
+                    }
+                    .onDisappear {
+                        router.sheetCoordinator.dismissSheet(id: "sidebar-search")
+                    }
+                }
+                #else
                 .sheet(
                     isPresented: Binding(
                         get: { searching },
@@ -190,6 +223,7 @@ public struct RootView: View {
                         router.sheetCoordinator.dismissSheet(id: "sidebar-search")
                     }
                 }
+                #endif
         }
     }
 
@@ -886,6 +920,63 @@ public struct RootView: View {
             }
             stores.bots.send(.clearDeletedBotNotice)
         }
+        .modifier(
+            CreateRoomSheetModifier(
+                router: router,
+                stores: stores,
+                isPresented: $createRoomPresented,
+                awaitingNavigation: $awaitingCreatedRoomNavigation
+            )
+        )
+    }
+
+    private struct CreateRoomSheetModifier: ViewModifier {
+        let router: AppRouter
+        let stores: AppStores
+        @Binding var isPresented: Bool
+        @Binding var awaitingNavigation: Bool
+
+        func body(content: Content) -> some View {
+            content
+                .sheet(
+                    isPresented: $isPresented,
+                    onDismiss: {
+                        awaitingNavigation = false
+                        router.sheetCoordinator.dismissSheet(id: "drawer-create-room")
+                    }
+                ) {
+                    CreateRoomSheetView(
+                        bots: stores.bots.state.bots,
+                        isCreating: stores.bots.state.isCreatingRoom,
+                        errorMessage: stores.bots.state.roomActionError
+                    ) { roomName, mode, botIds, starterPrompt in
+                        awaitingNavigation = true
+                        stores.bots.send(
+                            .createRoom(
+                                name: roomName,
+                                mode: mode,
+                                botIds: botIds,
+                                maxHops: nil,
+                                coordinatorBotId: botIds.first,
+                                starterPrompt: starterPrompt
+                            )
+                        )
+                    }
+                    .onDisappear { router.sheetCoordinator.dismissSheet(id: "drawer-create-room") }
+                }
+                .onChange(of: stores.bots.state.roomActionError) { _, error in
+                    guard awaitingNavigation, error != nil else { return }
+                    awaitingNavigation = false
+                }
+                .onChange(of: stores.bots.state.lastCreatedRoom) { _, created in
+                    guard awaitingNavigation, let created else { return }
+                    awaitingNavigation = false
+                    isPresented = false
+                    stores.bots.send(.clearRoomCreationNotice)
+                    router.selectedTab = .bots
+                    router.botsPath.append(.roomDetail(roomId: created.id, roomName: created.name))
+                }
+        }
     }
 
     @ViewBuilder
@@ -927,7 +1018,14 @@ public struct RootView: View {
                     onOpenSchedules: { router.push(.schedules) },
                     onOpenUsage: { router.isUsagePresented = true },
                     onOpenAppUpdates: { router.push(.appUpdates) },
-                    onPair: { router.isPairingPresented = true }
+                    onPair: { router.isPairingPresented = true },
+                    onOpenBot: { bot in
+                        stores.bots.send(.selectBot(bot.id))
+                        router.selectedTab = .bots
+                        router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
+                    },
+                    onCreateBot: { router.push(.botCatalog) },
+                    onCreateGroup: openCreateRoom
                 )
                 .navigationDestination(for: AppRoute.self, destination: destination)
             }
@@ -942,8 +1040,57 @@ public struct RootView: View {
                     onOpenNotifications: { router.push(.notifications) },
                     onOpenHalt: { router.push(.halt) },
                     onOpenSettings: { router.push(.settings) },
-                    onPair: { router.isPairingPresented = true }
+                    onPair: { router.isPairingPresented = true },
+                    onOpenDrawer: { confirmationsDrawerPresented = true }
                 )
+                .modifier(WorkspaceDrawer(
+                    quickAccessPresented: $confirmationsDrawerPresented,
+                    searching: $confirmationsDrawerSearch,
+                    onTarget: { project in
+                        guard stores.projects.state.projects.contains(where: { $0.id == project.id }) else { return }
+                        router.projectDetailId = project.id
+                        stores.projects.send(.selectProject(project.id))
+                        router.selectedTab = .projects
+                    },
+                    orchestrator: stores.orchestrator,
+                    usesHomeTarget: false,
+                    connection: stores.connection,
+                    projects: stores.projects,
+                    appUpdates: stores.appUpdates,
+                    unreadCount: stores.notifications.state.unreadCount,
+                    qaPendingCount: stores.qa.state.awaitingApprovalCount,
+                    estopActive: stores.halt.state.estop.active,
+                    onOpenConfirmations: { router.selectedTab = .confirmations },
+                    onOpenProjects: openProjects,
+                    onOpenWork: { projectId in
+                        router.push(.projectWork(projectId: projectId))
+                    },
+                    onOpenWorkflow: { router.push(.workflowSettings) },
+                    onOpenConnections: { router.push(.connectionSettings) },
+                    onOpenDiagnostics: { router.push(.healthStudio) },
+                    onOpenProjectSession: openProjectSession,
+                    onOpenQa: { router.push(.qaList) },
+                    onOpenNotifications: { router.push(.notifications) },
+                    onOpenHalt: { router.push(.halt) },
+                    onOpenSettings: { router.push(.settings) },
+                    onNewSession: { project in
+                        router.push(.newProjectSession(projectId: project.id, projectName: project.name))
+                    },
+                    onOpenBots: openBots,
+                    onOpenSchedules: { router.push(.schedules) },
+                    onOpenUsage: { router.isUsagePresented = true },
+                    onOpenAppUpdates: { router.push(.appUpdates) },
+                    onPair: { router.isPairingPresented = true },
+                    bots: stores.bots.state.bots,
+                    confirmationsCount: stores.board.state.titleCount,
+                    onOpenBot: { bot in
+                        stores.bots.send(.selectBot(bot.id))
+                        router.selectedTab = .bots
+                        router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
+                    },
+                    onCreateBot: { router.push(.botCatalog) },
+                    onCreateGroup: openCreateRoom
+                ))
                 .navigationDestination(for: AppRoute.self, destination: destination)
             }
         case .projects:
@@ -985,7 +1132,16 @@ public struct RootView: View {
                         onOpenSchedules: { router.push(.schedules) },
                         onOpenUsage: { router.isUsagePresented = true },
                         onOpenAppUpdates: { router.push(.appUpdates) },
-                        onPair: { router.isPairingPresented = true }
+                        onPair: { router.isPairingPresented = true },
+                        bots: stores.bots.state.bots,
+                        confirmationsCount: stores.board.state.titleCount,
+                        onOpenBot: { bot in
+                            stores.bots.send(.selectBot(bot.id))
+                            router.selectedTab = .bots
+                            router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
+                        },
+                        onCreateBot: { router.push(.botCatalog) },
+                        onCreateGroup: openCreateRoom
                     ))
                     .navigationDestination(for: AppRoute.self, destination: destination)
             }
@@ -1078,8 +1234,32 @@ public struct RootView: View {
             },
             selectedAccount: stores.orchestrator.state.selectedModel?.isDefaultReset == true ? nil : stores.orchestrator.state.selectedModel?.accountId,
             workspaceAvailable: stores.connection.state.activeProfile != nil,
-            presentation: presentation
+            presentation: presentation,
+            bots: stores.bots.state.bots,
+            unreadCount: stores.notifications.state.unreadCount,
+            confirmationsCount: stores.board.state.titleCount,
+            estopActive: stores.halt.state.estop.active,
+            onOpenBot: { bot in
+                layoutState.setLeftDrawerOpen(false)
+                stores.bots.send(.selectBot(bot.id))
+                router.selectedTab = .bots
+                router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
+            },
+            onCreateBot: {
+                layoutState.setLeftDrawerOpen(false)
+                router.push(.botCatalog)
+            },
+            onCreateGroup: {
+                layoutState.setLeftDrawerOpen(false)
+                openCreateRoom()
+            }
         )
+    }
+
+    private func openCreateRoom() {
+        if router.sheetCoordinator.presentSheet(id: "drawer-create-room") {
+            createRoomPresented = true
+        }
     }
 
     private func handleAdaptiveQuickAccess(_ action: HomeQuickAccessAction) {

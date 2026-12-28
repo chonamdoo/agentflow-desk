@@ -12,8 +12,8 @@ struct SessionHeaderTitle: View {
         if let onOpenHost {
             Button(action: onOpenHost) { titleBlock }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(title), \(subtitle)")
-                .accessibilityHint("연결된 컴퓨터 상태를 엽니다.")
+                .accessibilityLabel(title)
+                .accessibilityHint("대화 정보와 연결된 컴퓨터 상태를 엽니다.")
                 .accessibilityIdentifier("session-header-host")
         } else {
             titleBlock
@@ -24,20 +24,13 @@ struct SessionHeaderTitle: View {
 
     private var titleBlock: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        return VStack(spacing: 0) {
-            Text(title)
-                .font(AgentFlowFont.ui.weight(.semibold))
-                .foregroundStyle(palette.fg)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            Text(subtitle)
-                .font(AgentFlowFont.xxxs)
-                .foregroundStyle(palette.fg3)
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
-        .frame(minHeight: AgentFlowComponentSize.composerButton)
-        .contentShape(Rectangle())
+        return Text(title)
+            .font(AgentFlowFont.title.weight(.semibold))
+            .foregroundStyle(palette.fg)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(minHeight: AgentFlowComponentSize.composerButton)
+            .contentShape(Rectangle())
     }
 }
 

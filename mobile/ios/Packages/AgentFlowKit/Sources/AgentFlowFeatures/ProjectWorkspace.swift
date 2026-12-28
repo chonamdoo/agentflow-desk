@@ -232,7 +232,7 @@ struct ProjectWorkspace: View {
                             .accessibilityAddTraits(.isHeader)
                         ForEach(regularItems) { entry in
                             NaraRow(
-                                title: entry.session.title,
+                                title: ProjectSessionProjection.displayTitle(for: entry.session),
                                 subtitle: "\(entry.project.name) · \(entry.session.statusLabelKo)",
                                 trailingText: entry.isUnread ? "안 읽음" : entry.session.statusLabelKo,
                                 state: entry.session.statusTone == .done ? .done : .normal,
@@ -397,6 +397,26 @@ struct ProjectWorkspace: View {
                     .foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg3)
             }
             .accessibilityIdentifier("project-overview-materials-button")
+            #if os(iOS)
+            .fullScreenCover(
+                isPresented: $browsingMaterials,
+                onDismiss: { sheetCoordinator?.dismissSheet(id: "project-materials-\(project.id)") }
+            ) {
+                ProjectMaterialsBrowserSheet(
+                    projectId: project.id,
+                    projectName: project.name,
+                    projects: store,
+                    canAttachForSend: store.state.serverCapabilities.supportsMaterialRefGuard
+                        && connection.state.canEditWorkspace,
+                    onAttachMaterial: onAttachMaterialToHome.map { handler in
+                        { draft in
+                            handler(project, draft)
+                        }
+                    }
+                )
+                .onDisappear { sheetCoordinator?.dismissSheet(id: "project-materials-\(project.id)") }
+            }
+            #else
             .sheet(
                 isPresented: $browsingMaterials,
                 onDismiss: { sheetCoordinator?.dismissSheet(id: "project-materials-\(project.id)") }
@@ -415,6 +435,7 @@ struct ProjectWorkspace: View {
                 )
                 .onDisappear { sheetCoordinator?.dismissSheet(id: "project-materials-\(project.id)") }
             }
+            #endif
         }
     }
 

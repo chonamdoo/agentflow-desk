@@ -131,13 +131,14 @@ public struct HomeComposerQuickAction: Identifiable, Sendable, Equatable {
 }
 
 public enum HomeStartCopy {
-    public static let title = "무엇을 도와드릴까요?"
+    public static let title = "무엇을 할까요?"
+    public static let subtitle = "말로 적으면 돼요. 코딩이 아니어도 괜찮아요."
 
     static func recipientTitle(_ state: OrchestratorState) -> String {
         if state.needsTargetReselection { return "받는 곳 · 다시 선택" }
         let name = state.selectedProjectName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let name, !name.isEmpty else { return "받는 곳 · 프로젝트 선택" }
-        return "받는 곳 · " + name
+        guard let name, !name.isEmpty else { return "새 대화" }
+        return name
     }
 }
 
@@ -180,28 +181,28 @@ public struct HomeStarterItem: Identifiable, Sendable, Equatable {
 
     public static let defaultItems: [HomeStarterItem] = [
         HomeStarterItem(
-            id: "polish-writing",
-            title: "글 다듬기",
-            systemImage: "square.and.pencil",
+            id: "find-crash-cause",
+            title: "저장할 때 앱이 죽는 원인 찾기",
+            systemImage: "ladybug",
             trailingSystemImage: "arrow.up.right",
             iconTone: .accent,
-            action: .fillPrompt("아래 초안을 읽는 사람이 바로 이해할 수 있게 문장을 다듬어 줘.")
+            action: .fillPrompt("저장할 때 앱이 죽는 원인을 찾아 줘.")
         ),
         HomeStarterItem(
-            id: "organize-todos",
-            title: "할 일 정리하기",
+            id: "organize-unpaid",
+            title: "이번 주 미납 정리하기",
             systemImage: "checklist",
             trailingSystemImage: "arrow.up.right",
             iconTone: .done,
-            action: .fillPrompt("아래 메모에서 해야 할 일을 순서와 우선순위로 정리해 줘.")
+            action: .fillPrompt("이번 주 미납 내역을 우선순위로 정리해 줘.")
         ),
         HomeStarterItem(
-            id: "continue-project",
-            title: "프로젝트 이어가기",
-            systemImage: "folder",
-            trailingSystemImage: "chevron.right",
+            id: "trim-video",
+            title: "10분 영상으로 줄이기",
+            systemImage: "scissors",
+            trailingSystemImage: "arrow.up.right",
             iconTone: .neutral,
-            action: .openProjectPicker
+            action: .fillPrompt("핵심만 남겨 10분 분량 영상 구성으로 줄여 줘.")
         )
     ]
 }
@@ -245,7 +246,7 @@ public enum TargetSheetDismissPolicy {
 }
 
 public enum HomeComposerStateHelper {
-    public static let placeholder = "메시지나 작업을 입력하세요"
+    public static let placeholder = "이어서 시키기"
 
     private static func mentionQuery(in text: String) -> String? {
         guard let at = text.lastIndex(of: "@"),
@@ -491,8 +492,8 @@ public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
         self.badgeTone = badgeTone
     }
 
-    static let navigation: [HomeQuickAccessAction] = [.recent, .projects, .bots, .approvals]
-    static let tools: [HomeQuickAccessAction] = [.workflow, .schedules, .connections, .changes, .diagnostics, .newTask]
+    static let navigation: [HomeQuickAccessAction] = [.approvals]
+    static let tools: [HomeQuickAccessAction] = [.workflow, .schedules, .connections, .changes, .diagnostics, .qa, .newTask]
 
     public static func items(
         unreadCount: Int,
@@ -521,9 +522,9 @@ public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
             ),
             HomeQuickAccessItem(
                 id: .approvals,
-                title: "확인함",
+                title: "확인",
                 subtitle: "실행 전 확인할 요청",
-                systemImage: "checkmark.circle"
+                systemImage: "checkmark.shield"
             ),
             HomeQuickAccessItem(
                 id: .workflow,

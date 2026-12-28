@@ -5,14 +5,40 @@ import Factory
 import SwiftUI
 
 struct MobileSubscriptionServices: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.composerUsageSource) private var source
     var selected: String?
     var compact = false
+    var singleLine = false
     var onReport: (() -> Void)?
 
     var body: some View {
-        if let profile = source?.profile {
-            SubscriptionRail(profile: profile, selected: selected, compact: compact, onReport: onReport)
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        if singleLine {
+            if let profile = source?.profile {
+                SubscriptionRail(profile: profile, selected: selected, compact: compact, singleLine: true, onReport: onReport)
+                    .id(profile)
+            } else {
+                Button {
+                    onReport?()
+                } label: {
+                    HStack(spacing: AgentFlowSpace.u3) {
+                        Image(systemName: "chart.bar")
+                            .font(.system(size: AgentFlowComponentSize.iconMd))
+                            .frame(width: AgentFlowComponentSize.iconLg)
+                        Text("사용량")
+                        Spacer(minLength: 0)
+                    }
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg3)
+                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("home-drawer-usage")
+            }
+        } else if let profile = source?.profile {
+            SubscriptionRail(profile: profile, selected: selected, compact: compact, singleLine: false, onReport: onReport)
                 .id(profile)
         } else {
             Text("연결 필요").font(AgentFlowFont.xxs)
@@ -73,6 +99,7 @@ private struct SubscriptionRail: View {
     let profile: RemoteHostProfile
     let selected: String?
     let compact: Bool
+    var singleLine = false
     let onReport: (() -> Void)?
     @State private var reportPending = false
     @Environment(\.scenePhase) private var phase
@@ -93,16 +120,22 @@ private struct SubscriptionRail: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let key = request
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-            if !compact {
-                Text("계정과 사용량").font(AgentFlowFont.ui.weight(.semibold))
-            }
-            content { services, now in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: compact ? AgentFlowSpace.u4 : AgentFlowSpace.u2) {
-                        ForEach(services) { service in
-                            let multiple = services.contains { $0.provider == service.provider && $0.id != service.id }
-                            quotaButton(service, now: now, showAccount: !compact || multiple, palette: palette)
+        Group {
+            if singleLine {
+                singleLineUsageRow(palette: palette)
+            } else {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    if !compact {
+                        Text("계정과 사용량").font(AgentFlowFont.ui.weight(.semibold))
+                    }
+                    content { services, now in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: compact ? AgentFlowSpace.u4 : AgentFlowSpace.u2) {
+                                ForEach(services) { service in
+                                    let multiple = services.contains { $0.provider == service.provider && $0.id != service.id }
+                                    quotaButton(service, now: now, showAccount: !compact || multiple, palette: palette)
+                                }
+                            }
                         }
                     }
                 }
@@ -188,6 +221,57 @@ private struct SubscriptionRail: View {
                 }
             }
         }
+    }
+
+    static func representativeRemainingLabel(
+        services: [MobileSubscription],
+        selectedAccount: String?,
+        now: Date
+    ) -> String? {
+        if let selectedAccount,
+           let matched = services.first(where: { $0.accountId == selectedAccount }),
+           case .remaining(let percent) = matched.amount(at: now) {
+            return "\(percent)% 남음"
+        }
+        let valid = services.compactMap { service -> Int? in
+            if case .remaining(let percent) = service.amount(at: now) { return percent }
+            return nil
+        }
+        guard valid.count == 1, let single = valid.first else { return nil }
+        return "\(single)% 남음"
+    }
+
+    private func singleLineUsageRow(palette: AgentFlowPalette) -> some View {
+        Button {
+            onReport?()
+        } label: {
+            HStack(spacing: AgentFlowSpace.u3) {
+                Image(systemName: "chart.bar")
+                    .font(.system(size: AgentFlowComponentSize.iconMd))
+                    .foregroundStyle(palette.fg3)
+                    .frame(width: AgentFlowComponentSize.iconLg)
+                Text("사용량")
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg3)
+                Spacer(minLength: AgentFlowSpace.u2)
+                if case .loaded(let services, let now) = state.current(for: request),
+                   let summary = Self.representativeRemainingLabel(
+                       services: services,
+                       selectedAccount: selected,
+                       now: max(now, Date())
+                   ) {
+                    Text(summary)
+                        .font(AgentFlowFont.xxs)
+                        .monospacedDigit()
+                        .foregroundStyle(palette.fg3)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("home-drawer-usage")
     }
 
     private func refresh(_ key: SubscriptionRailState.Request) async {

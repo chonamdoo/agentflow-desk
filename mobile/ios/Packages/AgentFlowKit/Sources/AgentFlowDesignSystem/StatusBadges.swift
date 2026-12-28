@@ -365,10 +365,16 @@ public struct AgentFlowTabBar: View {
         self.onSelect = onSelect
     }
 
+    public static let trackInset: CGFloat = AgentFlowLayout.tabBarTrackInset
+    public static let activePillHeight: CGFloat = AgentFlowLayout.tabBarActivePillHeight
+    public static let outerHorizontalMargin: CGFloat = AgentFlowLayout.tabBarOuterHorizontalMargin
+    public static let trackHeight: CGFloat = activePillHeight + trackInset * 2
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let trackShape = Capsule(style: .continuous)
 
-        HStack(spacing: AgentFlowLayout.tabBarItemGap) {
+        HStack(spacing: 0) {
             ForEach(layout.destinations, id: \.self) { tab in
                 let title = tab.navigationTitle
                 let selected = tab == selection
@@ -378,30 +384,38 @@ public struct AgentFlowTabBar: View {
                         onSelect(tab)
                     }
                 } label: {
-                    VStack(spacing: AgentFlowLegacySpace.v3) {
-                        ZStack(alignment: .topTrailing) {
-                            DsGlyphView(tab.glyph, size: AgentFlowComponentSize.iconLg, color: selected ? palette.fg : palette.fg4)
+                    VStack(spacing: AgentFlowSpace.u0_5) {
+                        ZStack {
+                            DsGlyphView(
+                                tab.glyph,
+                                size: AgentFlowComponentSize.iconLg,
+                                color: selected ? palette.fg : palette.fg3
+                            )
                             if badgeCount > 0 {
                                 Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
-                                    .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .bold))
-                                    .foregroundStyle(palette.emberInk)
+                                    .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(selected ? palette.fg : palette.fg2)
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: true)
-                                    .padding(.horizontal, AgentFlowLegacySpace.v4_5)
-                                    .padding(.vertical, AgentFlowLegacySpace.v1)
-                                    .background(Capsule(style: .continuous).fill(palette.needs))
-                                    .offset(x: 11, y: -5)
+                                    .offset(x: 15, y: -7)
+                                    .accessibilityHidden(true)
                             }
                         }
                         Text(title)
-                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: selected ? .semibold : .regular))
-                            .foregroundStyle(selected ? palette.fg : palette.fg4)
+                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? palette.fg : palette.fg3)
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                             .fixedSize(horizontal: true, vertical: true)
                     }
-                    .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.tabBarItemHeight)
-                    .contentShape(Rectangle())
+                    .frame(maxWidth: .infinity, minHeight: Self.activePillHeight, maxHeight: Self.activePillHeight)
+                    .background {
+                        if selected {
+                            trackShape.fill(palette.sel)
+                        }
+                    }
+                    .contentShape(trackShape)
                 }
                 .buttonStyle(.plain)
                 .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: selected)
@@ -410,9 +424,13 @@ public struct AgentFlowTabBar: View {
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(.horizontal, AgentFlowSpace.u2)
+        .padding(Self.trackInset)
+        .frame(maxWidth: .infinity, minHeight: Self.trackHeight)
+        .background(trackShape.fill(palette.s2))
+        .overlay(trackShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+        .padding(.horizontal, Self.outerHorizontalMargin)
         .padding(.top, AgentFlowSpace.u1)
-        .padding(.bottom, AgentFlowLayout.tabBarBottomPadding)
+        .padding(.bottom, AgentFlowSpace.u2)
         .frame(maxWidth: .infinity)
         .background(palette.bg.ignoresSafeArea(edges: .bottom))
     }

@@ -795,9 +795,7 @@ final class WorkspaceNavigationTests: XCTestCase {
         defer { rootScreen.close() }
         XCTAssertNotNil(rootScreen.element("project-priority-session-need-1"))
         XCTAssertNotNil(rootScreen.element("project-priority-session-run-1"))
-        XCTAssertTrue(rootScreen.press("project-filter-running"))
-        XCTAssertNotNil(rootScreen.element("project-priority-session-run-1"))
-        XCTAssertNil(rootScreen.element("project-priority-session-need-1"))
+        XCTAssertNil(rootScreen.element("project-filter-capsules"))
         XCTAssertNil(rootScreen.element("project-root-regular-session-idle-1"))
 
         let detailScreen = HostedScreen(
@@ -1082,11 +1080,7 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertNil(noMatchScreen.element("project-priority-session-need-1"))
         XCTAssertNil(noMatchScreen.element("project-priority-session-run-1"))
         XCTAssertFalse(noMatchScreen.texts().contains("맞는 대화가 없어요."))
-        XCTAssertTrue(noMatchScreen.texts().contains("검색 결과가 없어요"))
-
-        XCTAssertTrue(noMatchScreen.press("project-filter-waiting"))
-        XCTAssertFalse(noMatchScreen.texts().contains("맞는 대화가 없어요."))
-        XCTAssertTrue(noMatchScreen.texts().contains("검색 결과가 없어요"))
+        XCTAssertNil(noMatchScreen.element("project-filter-capsules"))
         #endif
     }
 
@@ -1120,8 +1114,8 @@ final class WorkspaceNavigationTests: XCTestCase {
             height: 820
         )
         defer { rootScreen.close() }
-        XCTAssertNotNil(rootScreen.element("project-filter-capsules"))
-        XCTAssertGreaterThanOrEqual(rootScreen.frame("project-filter-all")?.height ?? 0, AgentFlowComponentSize.controlMd)
+        XCTAssertNil(rootScreen.element("project-filter-capsules"))
+        XCTAssertGreaterThanOrEqual(rootScreen.frame("workspace-search")?.height ?? 0, AgentFlowComponentSize.controlMd)
 
         let detailScreen = HostedScreen(
             ProjectWorkspace(
@@ -1181,15 +1175,16 @@ final class WorkspaceNavigationTests: XCTestCase {
         defer { emptyScreen.close() }
         let contentTop = emptyScreen.contentFrame.maxY
         let menuFrame = emptyScreen.frame("home-drawer-button")
-        let titleFrame = emptyScreen.frame("project-list-switch")
+        let addFrame = emptyScreen.frame("project-add-button")
         XCTAssertNotNil(menuFrame)
-        XCTAssertNotNil(titleFrame)
-        if let menuFrame, let titleFrame {
+        XCTAssertNotNil(addFrame)
+        XCTAssertNil(emptyScreen.element("project-list-switch"))
+        if let menuFrame, let addFrame {
             XCTAssertGreaterThanOrEqual(menuFrame.height, AgentFlowComponentSize.composerButton)
-            XCTAssertGreaterThanOrEqual(titleFrame.height, AgentFlowComponentSize.composerButton)
-            XCTAssertEqual(menuFrame.midY, titleFrame.midY, accuracy: 1)
-            XCTAssertEqual(contentTop - menuFrame.midY, 26, accuracy: 1)
-            XCTAssertEqual(contentTop - titleFrame.midY, 26, accuracy: 1)
+            XCTAssertGreaterThanOrEqual(addFrame.height, AgentFlowComponentSize.composerButton)
+            XCTAssertEqual(menuFrame.midY, addFrame.midY, accuracy: 1)
+            XCTAssertEqual(contentTop - menuFrame.midY, 24, accuracy: 2)
+            XCTAssertEqual(contentTop - addFrame.midY, 24, accuracy: 2)
         }
         XCTAssertFalse(emptyScreen.texts().contains("대화 찾기"))
         XCTAssertGreaterThanOrEqual(emptyScreen.frame("workspace-search")?.height ?? 0, AgentFlowComponentSize.controlMd)

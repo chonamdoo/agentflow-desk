@@ -373,8 +373,8 @@ public struct NaraHead: View {
                 .accessibilityIdentifier("nara-head-overflow")
             }
         }
-        .padding(.horizontal, AgentFlowSpace.u3)
-        .frame(minHeight: AgentFlowComponentSize.controlLg)
+        .padding(.horizontal, AgentFlowSpace.u2)
+        .frame(minHeight: AgentFlowLayout.phoneHeaderHeight)
         .background(backgroundColor ?? palette.bg)
     }
 
@@ -526,7 +526,7 @@ public struct NaraSheet<Header: View, Content: View>: View {
         VStack(spacing: 0) {
             Capsule(style: .continuous)
                 .fill(palette.line2)
-                .frame(width: AgentFlowSpace.u7, height: AgentFlowSpace.u1)
+                .frame(width: AgentFlowSpace.u9, height: AgentFlowSpace.u1)
                 .padding(.top, AgentFlowSpace.u2)
                 .accessibilityHidden(true)
             if showsHeader {
@@ -1009,5 +1009,104 @@ public struct NaraStop: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+}
+
+public struct NaraRadioMark: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let isSelected: Bool
+    private let size: CGFloat
+
+    public init(isSelected: Bool, size: CGFloat = AgentFlowComponentSize.iconLg) {
+        self.isSelected = isSelected
+        self.size = size
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        ZStack {
+            if isSelected {
+                Circle()
+                    .fill(palette.radioSelected)
+                Image(systemName: "checkmark")
+                    .font(.system(size: max(9, size * 0.52), weight: .bold))
+                    .foregroundStyle(palette.bg)
+            } else {
+                Circle()
+                    .strokeBorder(palette.fg4, lineWidth: AgentFlowBorder.badgeCutout)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+public struct NaraScrollEdgeFadeModifier: ViewModifier {
+    private let surface: Color
+    private let showsTop: Bool
+    private let showsBottom: Bool
+    private let topHeight: CGFloat
+    private let bottomHeight: CGFloat
+
+    public init(
+        surface: Color,
+        showsTop: Bool,
+        showsBottom: Bool,
+        topHeight: CGFloat = AgentFlowSpace.u5,
+        bottomHeight: CGFloat = AgentFlowSpace.u7
+    ) {
+        self.surface = surface
+        self.showsTop = showsTop
+        self.showsBottom = showsBottom
+        self.topHeight = topHeight
+        self.bottomHeight = bottomHeight
+    }
+
+    public func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .top) {
+                if showsTop {
+                    LinearGradient(
+                        colors: [surface, surface.opacity(0)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: topHeight)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if showsBottom {
+                    LinearGradient(
+                        colors: [surface.opacity(0), surface],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: bottomHeight)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
+    }
+}
+
+public extension View {
+    func naraScrollEdgeFade(
+        surface: Color,
+        showsTop: Bool = true,
+        showsBottom: Bool = true,
+        topHeight: CGFloat = AgentFlowSpace.u5,
+        bottomHeight: CGFloat = AgentFlowSpace.u7
+    ) -> some View {
+        modifier(
+            NaraScrollEdgeFadeModifier(
+                surface: surface,
+                showsTop: showsTop,
+                showsBottom: showsBottom,
+                topHeight: topHeight,
+                bottomHeight: bottomHeight
+            )
+        )
     }
 }

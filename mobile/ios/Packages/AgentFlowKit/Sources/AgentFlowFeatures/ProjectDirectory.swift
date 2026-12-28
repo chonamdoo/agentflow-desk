@@ -131,9 +131,19 @@ public struct ProjectSessionProjection: Sendable, Equatable {
         return true
     }
 
+    public static func displayTitle(for session: ProjectSessionSummary) -> String {
+        let trimmed = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.isEmpty || lower == "orchestrator session" || lower == "orchestrator" {
+            return session.role.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare("orchestrator") == .orderedSame ? "총괄 대화" : "일반 대화"
+        }
+        return session.title
+    }
+
     public static func projectlessBadge(for session: ProjectSessionSummary) -> String {
         session.role.trimmingCharacters(in: .whitespacesAndNewlines)
-            .caseInsensitiveCompare("orchestrator") == .orderedSame ? "총괄" : "일반"
+            .caseInsensitiveCompare("orchestrator") == .orderedSame ? "총괄" : "일반 대화"
     }
 
     public static func projectlessPlaceholder(for session: ProjectSessionSummary) -> ProjectSummary {
@@ -208,7 +218,7 @@ public struct ProjectSessionProjection: Sendable, Equatable {
             let matchesQuery: Bool = {
                 guard !trimmed.isEmpty else { return true }
                 if project.name.localizedStandardContains(trimmed) { return true }
-                if session.title.localizedStandardContains(trimmed) { return true }
+                if ProjectSessionProjection.displayTitle(for: session).localizedStandardContains(trimmed) { return true }
                 if let needTitle = needEntry?.title, needTitle.localizedStandardContains(trimmed) { return true }
                 if let approvalTitle, approvalTitle.localizedStandardContains(trimmed) { return true }
                 if let target = runApproval?.authorityTarget, target.localizedStandardContains(trimmed) { return true }
@@ -452,7 +462,7 @@ struct NaraPrioritySessionGroupsView<RowFooter: View>: View {
                     : "\(entry.project.name) · \(entry.session.statusLabelKo)"
                 let rowState: NaraRowState = isNeedsYou ? .waiting : .normal
                 NaraRow(
-                    title: entry.session.title,
+                    title: ProjectSessionProjection.displayTitle(for: entry.session),
                     subtitle: subtitle,
                     trailingText: entry.isUnread ? "안 읽음" : (isNeedsYou ? nil : entry.session.statusLabelKo),
                     state: rowState,
@@ -464,12 +474,10 @@ struct NaraPrioritySessionGroupsView<RowFooter: View>: View {
                             .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
                             .foregroundStyle(isNeedsYou ? palette.needs : palette.fg)
                             .accessibilityLabel("고정됨")
-                    } else if isNeedsYou {
-                        Circle()
-                            .fill(palette.needs)
-                            .frame(width: AgentFlowSpace.u2, height: AgentFlowSpace.u2)
                     } else {
-                        NaraProgressMark()
+                        Image(systemName: "bubble.left")
+                            .font(.system(size: AgentFlowComponentSize.iconLg, weight: .regular))
+                            .foregroundStyle(isNeedsYou ? palette.needs : palette.fg3)
                     }
                 }
                 .accessibilityIdentifier("project-priority-session-\(entry.session.id)")
@@ -757,7 +765,7 @@ struct NaraPinnedConversationsSection: View {
                                     onOpen(entry.session, entry.project)
                                 } label: {
                                     VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                                        Text(entry.session.title)
+                                        Text(ProjectSessionProjection.displayTitle(for: entry.session))
                                             .font(AgentFlowFont.ui.weight(.medium))
                                             .foregroundStyle(palette.fg)
                                             .lineLimit(1)
@@ -919,9 +927,9 @@ struct WorkspaceMatches {
         }
         projects = directory.filter { matches($0.name) }
         let candidates = Self.activeConversations(directory).filter {
-            matches($0.project.name + " " + $0.session.title)
+            matches($0.project.name + " " + ProjectSessionProjection.displayTitle(for: $0.session))
         }
-        let exact = candidates.filter { $0.session.title == trimmed }
+        let exact = candidates.filter { ProjectSessionProjection.displayTitle(for: $0.session) == trimmed }
         conversations = exact.isEmpty ? candidates : exact
     }
 }
@@ -1043,12 +1051,32 @@ struct ProjectChooser: View {
     let selected: String?
     let home: Bool
     var allowsAll = true
+    var initialAdding = false
     let choose: (ProjectSummary?) -> Void
     @State private var query = ""
-    @State private var adding = false
+    @State private var adding: Bool
     @State private var addingBusy = false
     @State private var registeredId: String?
     @State private var failure: String?
+
+    init(
+        store: ProjectsStore,
+        connection: ConnectionStore,
+        selected: String?,
+        home: Bool,
+        allowsAll: Bool = true,
+        initialAdding: Bool = false,
+        choose: @escaping (ProjectSummary?) -> Void
+    ) {
+        self.store = store
+        self.connection = connection
+        self.selected = selected
+        self.home = home
+        self.allowsAll = allowsAll
+        self.initialAdding = initialAdding
+        self.choose = choose
+        _adding = State(initialValue: initialAdding)
+    }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: scheme)

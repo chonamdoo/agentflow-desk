@@ -79,6 +79,27 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         }
     }
 
+    var searchKeywords: String {
+        switch self {
+        case .general: "화면과 언어 화면 언어 테마"
+        case .notifications: "알림 말하기 음성"
+        case .shortcuts: "단축키 키보드"
+        case .accounts: "모델 계정 기본 모델"
+        case .codeReview: "코드 리뷰 병렬 리뷰"
+        case .approvedMemory: "승인한 기억 기억"
+        case .personalDevice: "개인 비서 기기 외부 작업"
+        case .images: "이미지 생성"
+        case .permissions: "권한과 안전 권한 안전"
+        case .bots: "봇 관리 봇"
+        case .connectors: "서비스 연결 연결 채널"
+        case .flow: "대화 작업 작업 흐름 에이전트"
+        case .usage: "사용량 예산 한도"
+        case .device: "기기 업데이트"
+        case .diagnostics: "이 서버 서버 진단 문제 해결"
+        case .about: "앱 정보 버전"
+        }
+    }
+
     func title(utilityModelAvailable: Bool) -> String {
         self == .images && utilityModelAvailable ? "이미지와 보조 모델" : rawValue
     }
@@ -91,7 +112,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return allCases.filter { item in
             if item == .codeReview && !parallelReviewAvailable { return false }
-            return query.isEmpty || "\(item.group.rawValue) \(item.title(utilityModelAvailable: utilityModelAvailable)) \(item.detail)".localizedStandardContains(query)
+            return query.isEmpty || "\(item.group.rawValue) \(item.title(utilityModelAvailable: utilityModelAvailable)) \(item.detail) \(item.searchKeywords)".localizedStandardContains(query)
         }
     }
 }
@@ -214,8 +235,9 @@ struct SettingsHub: View {
             parallelReviewAvailable: images.parallelReviewAvailable
         )
         let palette = AgentFlowPalette.resolved(for: scheme)
+        let isSearching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         VStack(spacing: 0) {
-            HStack(spacing: AgentFlowSpace.u2) {
+            HStack(spacing: AgentFlowSpace.u1) {
                 AgentFlowCircleIconButton(
                     systemName: "chevron.backward",
                     accessibilityLabel: "설정 닫기",
@@ -260,44 +282,92 @@ struct SettingsHub: View {
                 .padding(.leading, AgentFlowSpace.u3)
                 .padding(.trailing, query.isEmpty ? AgentFlowSpace.u3 : AgentFlowSpace.u1)
                 .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, maxHeight: AgentFlowComponentSize.composerButton)
-                .background(palette.sunk, in: Capsule(style: .continuous))
+                .background(palette.s1, in: Capsule(style: .continuous))
             }
-            .padding(.horizontal, AgentFlowSpace.u3)
-            .padding(.vertical, AgentFlowSpace.u1_5)
+            .padding(.horizontal, AgentFlowSpace.u2)
+            .frame(minHeight: AgentFlowLayout.phoneHeaderHeight)
             .background(palette.bg)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    if matches.isEmpty {
-                        NaraNote(
-                            message: "검색 결과가 없습니다",
-                            reason: "다른 설정 이름을 입력하세요.",
-                            tone: .neutral,
-                            actionTitle: "검색어 지우기",
-                            onAction: { query = "" }
-                        )
-                    }
-                    ForEach(DeskPreference.Group.allCases, id: \.self) { group in
-                        let rows = matches.filter { $0.group == group }
-                        if !rows.isEmpty {
-                            SectionHeading(text: group.rawValue)
-                            VStack(spacing: 0) {
-                                ForEach(rows) { item in
-                                    NaraRow(
-                                        title: item.title(utilityModelAvailable: images.utilityModelAvailable),
-                                        subtitle: item.detail,
-                                        action: { select(item) }
-                                    ) {
-                                        Image(systemName: item.symbolName)
-                                            .font(.system(size: AgentFlowComponentSize.iconMd, weight: .regular))
-                                            .foregroundStyle(palette.fg3)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u6) {
+                    if isSearching {
+                        if matches.isEmpty {
+                            NaraNote(
+                                message: "검색 결과가 없습니다",
+                                reason: "다른 설정 이름을 입력하세요.",
+                                tone: .neutral,
+                                actionTitle: "검색어 지우기",
+                                onAction: { query = "" }
+                            )
+                        }
+                        ForEach(DeskPreference.Group.allCases, id: \.self) { group in
+                            let rows = matches.filter { $0.group == group }
+                            if !rows.isEmpty {
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                    Text(group.rawValue)
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(palette.fg3)
+                                        .padding(.horizontal, AgentFlowSpace.u4)
+                                        .accessibilityAddTraits(.isHeader)
+                                    VStack(spacing: 0) {
+                                        ForEach(rows) { item in
+                                            settingsHubRow(
+                                                title: item.title(utilityModelAvailable: images.utilityModelAvailable),
+                                                subtitle: item.detail,
+                                                symbolName: item.symbolName,
+                                                palette: palette,
+                                                action: { select(item) }
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
+                    } else {
+                        let workRows: [(String, String?, String, () -> Void)] = [
+                            ("모델 · 계정", images.settings?.roles?.orchestrator?.model ?? DeskPreference.accounts.detail, "sparkle", { select(.accounts) }),
+                            images.parallelReviewAvailable ? (DeskPreference.codeReview.rawValue, DeskPreference.codeReview.detail, DeskPreference.codeReview.symbolName, { select(.codeReview) }) : nil,
+                            (DeskPreference.approvedMemory.rawValue, DeskPreference.approvedMemory.detail, DeskPreference.approvedMemory.symbolName, { select(.approvedMemory) }),
+                            (DeskPreference.personalDevice.rawValue, DeskPreference.personalDevice.detail, DeskPreference.personalDevice.symbolName, { select(.personalDevice) }),
+                            (DeskPreference.images.title(utilityModelAvailable: images.utilityModelAvailable), DeskPreference.images.detail, DeskPreference.images.symbolName, { select(.images) }),
+                            ("권한과 안전", DeskPreference.permissions.detail, "checkmark.shield", { select(.permissions) }),
+                            (DeskPreference.bots.rawValue, DeskPreference.bots.detail, DeskPreference.bots.symbolName, { select(.bots) }),
+                            ("작업 흐름과 에이전트", DeskPreference.flow.detail, "slider.horizontal.2.square.on.square", { select(.flow) }),
+                            (DeskPreference.usage.rawValue, DeskPreference.usage.detail, DeskPreference.usage.symbolName, { select(.usage) })
+                        ].compactMap { $0 }
+                        settingsHubGroup(
+                            "나",
+                            rows: [
+                                ("화면과 언어", currentAppearanceSummary, "slider.horizontal.3", { select(.general) }),
+                                ("알림 · 말하기", DeskPreference.notifications.detail, "bell", { select(.notifications) }),
+                                (DeskPreference.shortcuts.rawValue, DeskPreference.shortcuts.detail, DeskPreference.shortcuts.symbolName, { select(.shortcuts) })
+                            ],
+                            palette: palette
+                        )
+                        settingsHubGroup(
+                            "일하기",
+                            rows: workRows,
+                            palette: palette
+                        )
+                        settingsHubGroup(
+                            "연결",
+                            rows: [
+                                ("서비스 연결", DeskPreference.connectors.detail, "link", { select(.connectors) }),
+                                ("기기", connection.state.activeProfile?.label ?? DeskPreference.device.detail, "desktopcomputer", { select(.device) })
+                            ],
+                            palette: palette
+                        )
+                        settingsHubGroup(
+                            "기타",
+                            rows: [
+                                ("이 서버", connection.state.activeProfile == nil ? "연결 안 됨" : "연결됨", "server.rack", { select(.diagnostics) }),
+                                (DeskPreference.about.rawValue, DeskPreference.about.detail, DeskPreference.about.symbolName, { select(.about) })
+                            ],
+                            palette: palette
+                        )
                     }
                 }
-                .padding(.horizontal, AgentFlowSpace.u3)
+                .padding(.top, AgentFlowSpace.u2)
                 .padding(.bottom, AgentFlowSpace.u6)
             }
             .scrollDismissesKeyboard(.interactively)
@@ -331,6 +401,76 @@ struct SettingsHub: View {
             guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
             return try await client.modelSettings()
         }
+    }
+
+    private var currentAppearanceSummary: String {
+        switch UserDefaults.standard.string(forKey: "desk.appearance") {
+        case "light": return "밝은 화면 · 한국어"
+        case "dark": return "어두운 화면 · 한국어"
+        default: return "시스템 · 한국어"
+        }
+    }
+
+    private func settingsHubGroup(
+        _ title: String,
+        rows: [(String, String?, String, () -> Void)],
+        palette: AgentFlowPalette
+    ) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            Text(title)
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .accessibilityAddTraits(.isHeader)
+            VStack(spacing: 0) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    settingsHubRow(
+                        title: row.0,
+                        subtitle: row.1,
+                        symbolName: row.2,
+                        palette: palette,
+                        action: row.3
+                    )
+                }
+            }
+        }
+    }
+
+    private func settingsHubRow(
+        title: String,
+        subtitle: String?,
+        symbolName: String,
+        palette: AgentFlowPalette,
+        action: @escaping () -> Void
+    ) -> some View {
+        let cleanSubtitle = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Button(action: action) {
+            HStack(spacing: AgentFlowSpace.u3) {
+                Image(systemName: symbolName)
+                    .font(.system(size: AgentFlowComponentSize.iconLg, weight: .regular))
+                    .foregroundStyle(palette.fg3)
+                    .frame(width: AgentFlowComponentSize.iconLg, height: AgentFlowComponentSize.iconLg)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                    Text(title)
+                        .font(.system(size: AgentFlowLegacySpace.v15, weight: .regular))
+                        .foregroundStyle(palette.fg2)
+                        .lineLimit(1)
+                    if let cleanSubtitle, !cleanSubtitle.isEmpty {
+                        Text(cleanSubtitle)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, AgentFlowSpace.u6)
+            .padding(.trailing, AgentFlowSpace.u4)
+            .frame(maxWidth: .infinity, minHeight: cleanSubtitle?.isEmpty == false ? 56 : AgentFlowComponentSize.controlLg, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func select(_ item: DeskPreference) {

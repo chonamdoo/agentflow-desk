@@ -67,9 +67,37 @@ struct ComposerMaterialPicker: View {
 
     private func projectList(_ projects: [ProjectSummary]) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        return NavigationStack {
+        return VStack(spacing: 0) {
+            HStack(spacing: AgentFlowSpace.u1) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.backward")
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                        .foregroundStyle(palette.fg)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("뒤로")
+                .accessibilityIdentifier("composer-material-back")
+                Text("파일")
+                    .font(AgentFlowFont.title.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            .padding(.horizontal, AgentFlowSpace.u2)
+            .frame(minHeight: AgentFlowLayout.phoneHeaderHeight)
+            .background(palette.bg)
+
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Text("자료를 고를 프로젝트")
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
                     if let error = access.projects.state.errorMessage {
                         RefusalNoticeBanner(title: "프로젝트를 불러오지 못했습니다", detail: error)
                     }
@@ -102,27 +130,15 @@ struct ComposerMaterialPicker: View {
                     }
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.top, AgentFlowSpace.u3)
+                .padding(.top, AgentFlowSpace.u2)
                 .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
             }
             .screenBackground(palette)
-            .navigationTitle("자료를 고를 프로젝트")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button { dismiss() } label: {
-                        Text("닫기")
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                }
-            }
         }
-        .presentationDetents([.fraction(0.8), .large])
-        .presentationDragIndicator(.visible)
-        .presentationCornerRadius(AgentFlowRadius.xl2)
+        .background(palette.bg.ignoresSafeArea())
+        #if os(iOS)
+        .toolbar(.hidden, for: .navigationBar)
+        #endif
     }
 }
 
@@ -132,10 +148,18 @@ extension View {
         access: ComposerMaterialAccess?,
         projectId: String? = nil
     ) -> some View {
+        #if os(iOS)
+        fullScreenCover(isPresented: isPresented) {
+            if let access {
+                ComposerMaterialPicker(access: access, fixedProjectId: projectId)
+            }
+        }
+        #else
         sheet(isPresented: isPresented) {
             if let access {
                 ComposerMaterialPicker(access: access, fixedProjectId: projectId)
             }
         }
+        #endif
     }
 }

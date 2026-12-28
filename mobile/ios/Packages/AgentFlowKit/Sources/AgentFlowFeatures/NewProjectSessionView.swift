@@ -975,6 +975,27 @@ public struct NewProjectSessionView: View {
                 }
             )
         }
+        #if os(iOS)
+        .fullScreenCover(isPresented: $browsingMaterials, onDismiss: {
+            defer { materialBoundary = nil }
+            guard isConnected, materialBoundary == connectionBoundaryKey,
+                  let projectsStore, projectsStore.state.serverCapabilities.supportsProjectsMaterials,
+                  projectsStore.state.projects.contains(where: { $0.id == projectId }) else { return }
+            projectsStore.send(.loadMaterials(projectId: projectId, query: nil))
+        }) {
+            if let projectsStore, isConnected, materialBoundary == connectionBoundaryKey,
+               projectsStore.state.serverCapabilities.supportsProjectsMaterials,
+               projectsStore.state.projects.contains(where: { $0.id == projectId }) {
+                ProjectMaterialsBrowserSheet(
+                    projectId: projectId,
+                    projectName: projectName,
+                    projects: projectsStore,
+                    canAttachForSend: false,
+                    onAttachMaterial: nil
+                )
+            }
+        }
+        #else
         .sheet(isPresented: $browsingMaterials, onDismiss: {
             defer { materialBoundary = nil }
             guard isConnected, materialBoundary == connectionBoundaryKey,
@@ -994,9 +1015,44 @@ public struct NewProjectSessionView: View {
                 )
             }
         }
+        #endif
         .onChange(of: connectionBoundaryKey) { _, _ in
             browsingMaterials = false
         }
+        #if os(iOS)
+        .fullScreenCover(isPresented: $showRecallSearch) {
+            if let projectsStore {
+                TranscriptSearch(
+                    store: projectsStore,
+                    connection: connection,
+                    initialProjectId: projectId,
+                    initialOwnerOnly: true,
+                    recallClientOverride: activeRecallClient,
+                    onQuoteOnce: { source in
+                        guard let hostId = connection.state.activeProfile?.id else { return }
+                        _ = recallController.attachQuote(AttachedQuoteDraft(source: source, hostId: hostId))
+                    },
+                    onApprovedMemory: { _ in
+                        Task {
+                            await recallController.loadForNewSession(
+                                projectId: projectId,
+                                hostId: connection.state.activeProfile?.id,
+                                isConnected: isConnected,
+                                requiresRepair: connection.state.requiresRepair,
+                                scope: connection.state.activeProfile?.scope,
+                                client: activeRecallClient,
+                                onUnauthorized: { connection.send(.sessionUnauthorized) }
+                            )
+                        }
+                    },
+                    open: { session, project in
+                        showRecallSearch = false
+                        onOpenExistingSession(project.id, project.name, session.id, session.title)
+                    }
+                )
+            }
+        }
+        #else
         .sheet(isPresented: $showRecallSearch) {
             if let projectsStore {
                 TranscriptSearch(
@@ -1029,6 +1085,7 @@ public struct NewProjectSessionView: View {
                 )
             }
         }
+        #endif
         .onChange(of: "\(projectId)-\(connectionBoundaryKey)") { _, _ in
             showRecallSearch = false
         }

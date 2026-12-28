@@ -31,6 +31,11 @@ struct WorkspaceDrawer: ViewModifier {
     let onOpenUsage: () -> Void
     let onOpenAppUpdates: () -> Void
     let onPair: () -> Void
+    var bots: [BotSummary] = []
+    var confirmationsCount = 0
+    var onOpenBot: ((BotSummary) -> Void)?
+    var onCreateBot: (() -> Void)?
+    var onCreateGroup: (() -> Void)?
     @State private var showingRecent = false
     private enum ProjectAction: Identifiable {
         case work
@@ -96,7 +101,23 @@ struct WorkspaceDrawer: ViewModifier {
                         quickAccessPresented = false
                     },
                     selectedAccount: state.selectedModel?.isDefaultReset == true ? nil : state.selectedModel?.accountId,
-                    workspaceAvailable: connection.state.activeProfile != nil && projects != nil
+                    workspaceAvailable: connection.state.activeProfile != nil && projects != nil,
+                    bots: bots,
+                    unreadCount: unreadCount,
+                    confirmationsCount: confirmationsCount,
+                    estopActive: estopActive,
+                    onOpenBot: { bot in
+                        quickAccessPresented = false
+                        if let onOpenBot { onOpenBot(bot) } else { onOpenBots() }
+                    },
+                    onCreateBot: {
+                        quickAccessPresented = false
+                        if let onCreateBot { onCreateBot() } else { onOpenBots() }
+                    },
+                    onCreateGroup: {
+                        quickAccessPresented = false
+                        if let onCreateGroup { onCreateGroup() } else { onOpenBots() }
+                    }
                 )
             }
             .sheet(
@@ -167,6 +188,37 @@ struct WorkspaceDrawer: ViewModifier {
                     }
                 }
             }
+            #if os(iOS)
+            .fullScreenCover(
+                isPresented: Binding(
+                    get: { searching },
+                    set: { next in
+                        if next {
+                            guard sheetCoordinator?.presentSheet(id: "drawer-search") ?? true else { return }
+                            searching = true
+                        } else {
+                            sheetCoordinator?.dismissSheet(id: "drawer-search")
+                            searching = false
+                        }
+                    }
+                ),
+                onDismiss: {
+                    sheetCoordinator?.dismissSheet(id: "drawer-search")
+                    searching = false
+                }
+            ) {
+                if let projects {
+                    TranscriptSearch(store: projects, connection: connection) { session, project in
+                        sheetCoordinator?.dismissSheet(id: "drawer-search")
+                        searching = false
+                        onOpenProjectSession(project.id, project.name, session.id)
+                    }
+                    .onDisappear {
+                        sheetCoordinator?.dismissSheet(id: "drawer-search")
+                    }
+                }
+            }
+            #else
             .sheet(
                 isPresented: Binding(
                     get: { searching },
@@ -196,28 +248,31 @@ struct WorkspaceDrawer: ViewModifier {
                     }
                 }
             }
+            #endif
             .onChange(of: HostDraftScope(connection.state)) { _, _ in
                 releaseDrawerSheets()
             }
             .onDisappear {
-                releaseDrawerSheets()
+                releaseDrawerSheets(preserveSearch: searching)
             }
     }
 
-    private func releaseDrawerSheets() {
+    private func releaseDrawerSheets(preserveSearch: Bool = false) {
         if let current = choosingFor {
             sheetCoordinator?.dismissSheet(id: "drawer-project-\(current)")
         }
         sheetCoordinator?.dismissSheet(id: "drawer-project-work")
         sheetCoordinator?.dismissSheet(id: "drawer-project-newSession")
         sheetCoordinator?.dismissSheet(id: "drawer-recent")
-        sheetCoordinator?.dismissSheet(id: "drawer-search")
+        if !preserveSearch {
+            sheetCoordinator?.dismissSheet(id: "drawer-search")
+            searching = false
+        }
         quickAccessPresented = false
         pendingQuickAccessAction = nil
         pendingOpenUpdatesAfterQuickAccess = false
         choosingFor = nil
         showingRecent = false
-        searching = false
     }
 
     private func open(_ action: ProjectAction, for project: ProjectSummary) {
@@ -336,7 +391,7 @@ struct RecentSessionsSheet: View {
                 if !regularItems.isEmpty {
                     ForEach(regularItems) { entry in
                         NaraRow(
-                            title: entry.session.title,
+                            title: ProjectSessionProjection.displayTitle(for: entry.session),
                             subtitle: entry.project.name,
                             trailingText: entry.isUnread ? "안 읽음" : entry.session.statusLabelKo,
                             state: entry.session.statusTone == .done ? .done : .normal,

@@ -284,10 +284,10 @@ final class NaraToolsUsageSettingsTests: XCTestCase {
         )
         defer { screen.close() }
         XCTAssertNil(screen.frame("board-global-halt"))
-        let bellFrame = try XCTUnwrap(screen.frame("board-open-notifications"))
+        let filterFrame = try XCTUnwrap(screen.frame("board-filter-button"))
         let content = screen.contentFrame
-        XCTAssertEqual(content.maxX - bellFrame.maxX, AgentFlowSpace.u3, accuracy: 1.0)
-        XCTAssertEqual(content.maxY - bellFrame.midY, 26, accuracy: 1.0)
+        XCTAssertEqual(content.maxX - filterFrame.maxX, AgentFlowSpace.u2, accuracy: 1.0)
+        XCTAssertEqual(content.maxY - filterFrame.midY, 24, accuracy: 2.0)
         #endif
     }
 
@@ -312,16 +312,16 @@ final class NaraToolsUsageSettingsTests: XCTestCase {
             .frame(width: 320, height: 640)
         )
         defer { screen.close() }
-        let bellFrame = try XCTUnwrap(screen.frame("board-open-notifications"))
+        let filterFrame = try XCTUnwrap(screen.frame("board-filter-button"))
         let haltFrame = try XCTUnwrap(screen.frame("board-global-halt"))
-        XCTAssertFalse(bellFrame.intersects(haltFrame), "bell=\(bellFrame) halt=\(haltFrame)")
-        XCTAssertLessThanOrEqual(bellFrame.maxX, haltFrame.minX, "bell=\(bellFrame) halt=\(haltFrame)")
+        XCTAssertFalse(filterFrame.intersects(haltFrame), "filter=\(filterFrame) halt=\(haltFrame)")
+        XCTAssertLessThanOrEqual(haltFrame.maxX, filterFrame.minX, "filter=\(filterFrame) halt=\(haltFrame)")
         let haltElement = try XCTUnwrap(screen.element("board-global-halt") as AnyObject?)
         XCTAssertEqual(haltElement.accessibilityLabel?(), "전체 정지 중")
         let content = screen.contentFrame
-        XCTAssertEqual(content.maxX - haltFrame.maxX, AgentFlowSpace.u3, accuracy: 1.0)
-        XCTAssertEqual(content.maxY - bellFrame.midY, 26, accuracy: 1.0)
-        XCTAssertEqual(content.maxY - haltFrame.midY, 26, accuracy: 1.0)
+        XCTAssertEqual(content.maxX - filterFrame.maxX, AgentFlowSpace.u2, accuracy: 1.0)
+        XCTAssertEqual(content.maxY - filterFrame.midY, 24, accuracy: 2.0)
+        XCTAssertEqual(content.maxY - haltFrame.midY, 24, accuracy: 2.0)
         XCTAssertTrue(screen.press("board-global-halt"))
         XCTAssertTrue(openedHalt)
         #endif

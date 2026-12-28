@@ -148,9 +148,39 @@ struct ProjectMaterialsBrowserSheet: View {
         let isLoading = state.materialsLoadingProjectIds.contains(projectId)
         let errorMessage = state.materialsErrorByProjectId[projectId]
 
-        NavigationStack {
+        VStack(spacing: 0) {
+            HStack(spacing: AgentFlowSpace.u1) {
+                Button {
+                    projects.send(.dismissMaterialPreview)
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.backward")
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                        .foregroundStyle(palette.fg)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("뒤로")
+                .accessibilityIdentifier("project-materials-back")
+                Text("파일")
+                    .font(AgentFlowFont.title.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityLabel("\(projectName) 파일")
+                    .accessibilityAddTraits(.isHeader)
+            }
+            .padding(.horizontal, AgentFlowSpace.u2)
+            .frame(minHeight: AgentFlowLayout.phoneHeaderHeight)
+            .background(palette.bg)
+
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    Text(projectName)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
                     WorkspaceSearchField(text: $query, prompt: "자료 이름 또는 경로 검색") {
                         projects.send(.loadMaterials(projectId: projectId, query: query.isEmpty ? nil : query))
                     }
@@ -214,22 +244,10 @@ struct ProjectMaterialsBrowserSheet: View {
                     }
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.top, AgentFlowSpace.u3)
+                .padding(.top, AgentFlowSpace.u2)
                 .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
             }
             .screenBackground(palette)
-            .navigationTitle("\(projectName) 최근 자료")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("닫기") {
-                        projects.send(.dismissMaterialPreview)
-                        dismiss()
-                    }
-                }
-            }
             .onAppear {
                 projects.send(.loadMaterials(projectId: projectId, query: nil))
             }
@@ -237,9 +255,10 @@ struct ProjectMaterialsBrowserSheet: View {
                 projects.send(.dismissMaterialPreview)
             }
         }
-        .presentationDetents([.fraction(0.8), .large])
-        .presentationDragIndicator(.visible)
-        .presentationCornerRadius(AgentFlowRadius.xl2)
+        .background(palette.bg.ignoresSafeArea())
+        #if os(iOS)
+        .toolbar(.hidden, for: .navigationBar)
+        #endif
     }
 
     @ViewBuilder

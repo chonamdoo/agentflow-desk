@@ -1130,13 +1130,13 @@ struct VoiceMicButton: View {
             ComposerCircleFace(fill: isListening ? palette.ember : .clear) {
                 ShellActionSymbol(
                     isListening ? "stop.fill" : "mic",
-                    size: isListening ? AgentFlowTypeSize.xxxs : AgentFlowComponentSize.iconMd,
-                    weight: .semibold
+                    size: isListening ? AgentFlowTypeSize.xxxs : AgentFlowComponentSize.iconLg,
+                    weight: .medium
                 )
                 .foregroundStyle(
                     isListening
                         ? palette.emberInk
-                        : (isDisabled ? palette.fg4 : palette.fg)
+                        : (isDisabled ? palette.fg4 : palette.fg3)
                 )
             }
         }

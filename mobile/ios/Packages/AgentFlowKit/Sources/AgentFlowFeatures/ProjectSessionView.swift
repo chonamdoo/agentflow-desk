@@ -761,6 +761,12 @@ public struct ProjectSessionView: View {
             workItemsRefreshToken &+= 1
             await liveSurfaceModel.refreshSurfaces(client: liveSurfaceClient)
         }
+        .naraScrollEdgeFade(
+            surface: palette.bg,
+            showsTop: !state.messages.isEmpty,
+            showsBottom: false,
+            topHeight: AgentFlowSpace.u5
+        )
         .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
         .modifier(ReadFinishedAnswers(moment: .session(hostId: hostId, sessionId: sessionId, state: state)))
@@ -777,17 +783,12 @@ public struct ProjectSessionView: View {
             ToolbarItem(placement: .principal) {
                 SessionHeaderTitle(
                     title: resolvedTitle,
-                    subtitle: [projectName, session?.statusLabelKo ?? "대기"].filter { !$0.isEmpty }.joined(separator: " · "),
-                    onOpenHost: focus == nil ? hostResourcesStore.map { store in
-                        {
-                            composerFocused = false
-                            store.send(.openSheet)
-                        }
-                    } : nil
+                    subtitle: "",
+                    onOpenHost: {
+                        composerFocused = false
+                        openDetailSheet(.info)
+                    }
                 )
-            }
-            ProjectSessionInfoToolbarItem(color: palette.fg) {
-                openDetailSheet(.info)
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -995,8 +996,12 @@ public struct ProjectSessionView: View {
             isKeyboardVisible = false
             liveSurfaceModel.close()
             dismissStopConfirmation()
-            closeRecallSearch()
-            closeMaterialPicker()
+            if !showRecallSearch {
+                closeRecallSearch()
+            }
+            if !choosingMaterial {
+                closeMaterialPicker()
+            }
             closeDetailSheet()
             invalidateAnswerSideActions()
         }
@@ -1068,6 +1073,27 @@ public struct ProjectSessionView: View {
                 closeMaterialPicker()
             }
         }
+        #if os(iOS)
+        .fullScreenCover(isPresented: $showRecallSearch, onDismiss: closeRecallSearch) {
+            if let projectsStore, let connectionStore {
+                TranscriptSearch(
+                    store: projectsStore,
+                    connection: connectionStore,
+                    initialProjectId: sessionProjectId,
+                    initialOwnerOnly: true,
+                    recallClientOverride: recallClient,
+                    onQuoteOnce: { source in
+                        guard let currentHostId = hostId ?? connectionStore.state.activeProfile?.id else { return }
+                        store.send(.attachQuote(AttachedQuoteDraft(source: source, hostId: currentHostId)))
+                    },
+                    open: { _, _ in
+                        closeRecallSearch()
+                    }
+                )
+                .environment(\.searchHitHost, nil)
+            }
+        }
+        #else
         .sheet(isPresented: $showRecallSearch, onDismiss: closeRecallSearch) {
             if let projectsStore, let connectionStore {
                 TranscriptSearch(
@@ -1087,6 +1113,7 @@ public struct ProjectSessionView: View {
                 .environment(\.searchHitHost, nil)
             }
         }
+        #endif
         .sheet(item: $detailSheet, onDismiss: closeDetailSheet) { sheet in
             detailSheetContent(sheet)
         }
@@ -1903,9 +1930,9 @@ public struct ProjectSessionView: View {
     nonisolated public static func composerPlaceholder(projectId: String?) -> String {
         guard let trimmed = projectId?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
-            return "메시지 보내기"
+            return "이어서 시키기"
         }
-        return "프로젝트 대화에 메시지 보내기"
+        return "이어서 시키기"
     }
 
     #if canImport(UIKit)

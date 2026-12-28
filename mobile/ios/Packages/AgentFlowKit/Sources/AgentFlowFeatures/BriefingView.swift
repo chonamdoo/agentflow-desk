@@ -36,6 +36,9 @@ public struct BriefingView: View {
     private let onOpenUsage: () -> Void
     private let onOpenAppUpdates: () -> Void
     private let onPair: () -> Void
+    private let onOpenBot: ((BotSummary) -> Void)?
+    private let onCreateBot: (() -> Void)?
+    private let onCreateGroup: (() -> Void)?
 
     private enum PendingDeviceUpdateAction {
         case openUpdates
@@ -90,7 +93,10 @@ public struct BriefingView: View {
         onOpenSchedules: @escaping () -> Void = {},
         onOpenUsage: @escaping () -> Void = {},
         onOpenAppUpdates: @escaping () -> Void = {},
-        onPair: @escaping () -> Void = {}
+        onPair: @escaping () -> Void = {},
+        onOpenBot: ((BotSummary) -> Void)? = nil,
+        onCreateBot: (() -> Void)? = nil,
+        onCreateGroup: (() -> Void)? = nil
     ) {
         self.board = board
         self.orchestrator = orchestrator
@@ -122,6 +128,9 @@ public struct BriefingView: View {
         self.onOpenUsage = onOpenUsage
         self.onOpenAppUpdates = onOpenAppUpdates
         self.onPair = onPair
+        self.onOpenBot = onOpenBot
+        self.onCreateBot = onCreateBot
+        self.onCreateGroup = onCreateGroup
     }
 
     private func openHomeSheet(_ id: String) -> Bool {
@@ -191,7 +200,7 @@ public struct BriefingView: View {
         .screenBackground(palette, surface: palette.homeCanvas, regions: .all)
         .safeAreaInset(edge: .top, spacing: 0) {
             HomeTopChrome(
-                title: isConnected && projects != nil ? HomeStartCopy.recipientTitle(state) : "Nara",
+                title: isConnected && projects != nil ? HomeStartCopy.recipientTitle(state) : "새 대화",
                 pillState: topPill,
                 hasAttentionDot: unreadCount > 0 || qaPendingCount > 0,
                 estopActive: estopActive,
@@ -208,7 +217,6 @@ public struct BriefingView: View {
                 projectFocus: $targetButtonFocused,
                 targetDisabled: state.isSending
             )
-            .background(palette.homeCanvas)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: AgentFlowSpace.u0_5) {
@@ -357,6 +365,35 @@ public struct BriefingView: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
             }
+            #if os(iOS)
+            .fullScreenCover(isPresented: $browsingMaterials, onDismiss: {
+                closeHomeSheet("home-materials")
+                if let id = orchestrator.state.selectedProjectId,
+                   connection.state.activeProfile != nil,
+                   projects?.state.serverCapabilities.supportsProjectsMaterials == true,
+                   projects?.state.projects.contains(where: { $0.id == id }) == true {
+                    projects?.send(.loadMaterials(projectId: id, query: nil))
+                }
+            }) {
+                if let projects,
+                   let materialProjectId = state.selectedProjectId ?? state.attachedMaterial?.ref.projectId {
+                    let materialProjectName = projects.state.projects.first(where: { $0.id == materialProjectId })?.name
+                        ?? state.selectedProjectName
+                        ?? materialProjectId
+                    ProjectMaterialsBrowserSheet(
+                        projectId: materialProjectId,
+                        projectName: materialProjectName,
+                        projects: projects,
+                        canAttachForSend: projects.state.serverCapabilities.supportsMaterialRefGuard
+                            && connection.state.canEditWorkspace
+                            && !estopActive,
+                        onAttachMaterial: { draft in
+                            orchestrator.send(.attachMaterial(draft))
+                        }
+                    )
+                }
+            }
+            #else
             .sheet(isPresented: $browsingMaterials, onDismiss: {
                 closeHomeSheet("home-materials")
                 if let id = orchestrator.state.selectedProjectId,
@@ -384,6 +421,7 @@ public struct BriefingView: View {
                     )
                 }
             }
+            #endif
             .sheet(
                 isPresented: Binding(
                     get: { orchestrator.state.pendingStarterConfirmation != nil },
@@ -487,7 +525,12 @@ public struct BriefingView: View {
             onOpenSchedules: onOpenSchedules,
             onOpenUsage: onOpenUsage,
             onOpenAppUpdates: onOpenAppUpdates,
-            onPair: onPair
+            onPair: onPair,
+            bots: bots?.state.bots ?? [],
+            confirmationsCount: board.state.titleCount,
+            onOpenBot: onOpenBot,
+            onCreateBot: onCreateBot,
+            onCreateGroup: onCreateGroup
         ))
         .sheet(isPresented: $deviceUpdateMenuPresented, onDismiss: {
             closeHomeSheet("home-device-menu")
@@ -559,7 +602,6 @@ public struct BriefingView: View {
                 .id(id)
                 .padding(.top, AgentFlowSpace.u3)
             } else {
-                Spacer(minLength: compact ? AgentFlowSpace.u1 : AgentFlowSpace.u7)
                 HomeStartSection(
                     items: HomeStarterItem.defaultItems,
                     showStarters: suggestions && !orchestratorState.isSending,
@@ -568,8 +610,9 @@ public struct BriefingView: View {
                     onSelectStarter: handleStarterItem,
                     width: width,
                     compactHeight: compact,
-                    onOpenBots: composerFocused ? nil : onOpenBots
+                    onOpenBots: nil
                 )
+                .padding(.top, compact ? AgentFlowSpace.u3 : AgentFlowLegacySpace.v40)
             }
 
             if let appUpdates,

@@ -91,6 +91,7 @@ public struct AgentFlowPalette: Sendable {
     public let diffAdd: Color
     public let diffDel: Color
     public let ring: Color
+    public let radioSelected: Color
 
     public let agents: [Color]
 
@@ -114,7 +115,7 @@ public struct AgentFlowPalette: Sendable {
     }
 
     public func selectionMark(selected: Bool) -> Color {
-        selected ? fg : fg4
+        selected ? radioSelected : fg4
     }
 
     public func agentColor(index: Int) -> Color {
@@ -192,6 +193,7 @@ public struct AgentFlowPalette: Sendable {
         diffAdd: GeneratedAgentFlowDarkColors.diffAdd,
         diffDel: GeneratedAgentFlowDarkColors.diffDel,
         ring: GeneratedAgentFlowDarkColors.ring,
+        radioSelected: Color(red: 0x3D / 255.0, green: 0x8B / 255.0, blue: 0xFF / 255.0),
         agents: [
             GeneratedAgentFlowDarkColors.agent1,
             GeneratedAgentFlowDarkColors.agent2,
@@ -260,6 +262,7 @@ public struct AgentFlowPalette: Sendable {
         diffAdd: GeneratedAgentFlowLightColors.diffAdd,
         diffDel: GeneratedAgentFlowLightColors.diffDel,
         ring: GeneratedAgentFlowLightColors.ring,
+        radioSelected: Color(red: 0x25 / 255.0, green: 0x63 / 255.0, blue: 0xEB / 255.0),
         agents: [
             GeneratedAgentFlowLightColors.agent1,
             GeneratedAgentFlowLightColors.agent2,
@@ -463,8 +466,12 @@ public enum AgentFlowLayout {
     public static let starterHeight = GeneratedAgentFlowShell.iosStartCardHeight
     public static let statusDotBorder = GeneratedAgentFlowShell.statusDotBorder
     public static let statusDotDiameter = GeneratedAgentFlowShell.statusDotSize + statusDotBorder * 2
+    public static let tabBarTrackInset: CGFloat = AgentFlowSpace.u1_5
+    public static let tabBarActivePillHeight: CGFloat = 54
+    public static let tabBarOuterHorizontalMargin: CGFloat = AgentFlowSpace.u4
     public static let tabBarBottomPadding = GeneratedAgentFlowShell.tabBottomGap
     public static let tabBarHorizontalMargin = GeneratedAgentFlowShell.tabHorizontalInset
+    public static let phoneHeaderHeight: CGFloat = 48
 
     public static func windowControlsInset(window: CGSize, screen: CGSize, top: CGFloat) -> CGFloat {
         guard window.width < screen.width || window.height < screen.height else { return 0 }
