@@ -155,21 +155,24 @@ struct ComposerToolRow: View {
     @ScaledMetric(relativeTo: .body) private var labelSize = AgentFlowTypeSize.body
 
     var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
         Button(action: select) {
             HStack(spacing: AgentFlowSpace.u3) {
                 Image(systemName: icon)
-                    .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .regular))
+                    .foregroundStyle(palette.fg2)
                     .frame(width: AgentFlowComponentSize.iconLg)
                     .accessibilityHidden(true)
                 Text(title)
-                    .font(.system(size: labelSize, weight: .semibold))
+                    .font(.system(size: labelSize, weight: .regular))
+                    .foregroundStyle(palette.fg)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 if let shortcut {
                     Text(shortcut)
                         .font(AgentFlowFont.mono)
-                        .foregroundStyle(AgentFlowPalette.resolved(for: colorScheme).fg2)
+                        .foregroundStyle(palette.fg3)
                         .accessibilityHidden(true)
                 }
             }

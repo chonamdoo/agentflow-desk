@@ -273,7 +273,7 @@ final class ConversationScrollAndStatusTests: XCTestCase {
             )
             .environment(\.scrollToEndTrackerOverride, pendingTracker),
             width: 320,
-            height: 320
+            height: 290
         )
         pendingTracker.scrolled(distanceFromEnd: 400, viewportHeight: 300)
         pendingScreen.settle()

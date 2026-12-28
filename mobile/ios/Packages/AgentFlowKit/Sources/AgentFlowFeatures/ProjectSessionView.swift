@@ -10,6 +10,7 @@ import AppKit
 #endif
 
 public struct ProjectSessionView: View {
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.composerUsageSource) private var usageSource
@@ -766,8 +767,12 @@ public struct ProjectSessionView: View {
         .navigationTitle(resolvedTitle)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden()
         #endif
         .toolbar {
+            #if os(iOS)
+            ProjectSessionBackToolbarItem(color: palette.fg) { dismiss() }
+            #endif
             ToolbarItem(placement: .principal) {
                 SessionHeaderTitle(
                     title: resolvedTitle,
@@ -780,18 +785,8 @@ public struct ProjectSessionView: View {
                     } : nil
                 )
             }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    openDetailSheet(.info)
-                } label: {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
-                        .foregroundStyle(palette.fg)
-                        .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
-                        .contentShape(Circle())
-                }
-                .accessibilityLabel("대화 정보")
-                .accessibilityIdentifier("session-info-button")
+            ProjectSessionInfoToolbarItem(color: palette.fg) {
+                openDetailSheet(.info)
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -3451,3 +3446,56 @@ private struct SessionWindowTracker: UIViewRepresentable {
     }
 }
 #endif
+
+#if os(iOS)
+private struct ProjectSessionBackToolbarItem: ToolbarContent {
+    let color: Color
+    let action: () -> Void
+
+    var body: some ToolbarContent {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            item.sharedBackgroundVisibility(.hidden)
+        } else {
+            item
+        }
+    }
+
+    private var item: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            AgentFlowCircleIconButton(
+                systemName: "chevron.backward",
+                accessibilityLabel: NaraCopy.backAction,
+                accessibilityIdentifier: "session-back-button",
+                action: action
+            )
+            .foregroundStyle(color)
+        }
+    }
+}
+#endif
+
+private struct ProjectSessionInfoToolbarItem: ToolbarContent {
+    let color: Color
+    let action: () -> Void
+
+    var body: some ToolbarContent {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            item.sharedBackgroundVisibility(.hidden)
+        } else {
+            item
+        }
+    }
+
+    private var item: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            AgentFlowCircleIconButton(
+                systemName: "info.circle",
+                accessibilityLabel: "대화 정보",
+                accessibilityIdentifier: "session-info-button",
+                placement: .toolbar,
+                action: action
+            )
+            .foregroundStyle(color)
+        }
+    }
+}

@@ -158,16 +158,10 @@ public struct FilterChip: View {
                 Text(count.map { "\(title) \($0)" } ?? title)
                     .font(AgentFlowFont.xxs.weight(.semibold))
             }
-            .foregroundStyle(isSelected ? palette.accentTintInk : palette.fg2)
+            .foregroundStyle(isSelected ? palette.fg : palette.fg3)
             .padding(.horizontal, AgentFlowSpace.u3)
             .frame(minHeight: 34)
-            .background(Capsule(style: .continuous).fill(isSelected ? palette.accentTint : palette.s1))
-            .overlay {
-                if !isSelected {
-                    TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl)
-                }
-            }
-            .overlay(Capsule(style: .continuous).strokeBorder(isSelected ? Color.clear : palette.line, lineWidth: AgentFlowBorder.hairline))
+            .background(Capsule(style: .continuous).fill(isSelected ? palette.sel : Color.clear))
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
@@ -373,10 +367,6 @@ public struct AgentFlowTabBar: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let isDark = colorScheme == .dark
-        let shadowColor = AgentFlowElevation.lift1.shadowColor(isDark: isDark)
-        let shadowRadius = AgentFlowElevation.lift1.shadowRadius(isDark: isDark)
-        let shadowY = AgentFlowElevation.lift1.shadowY()
 
         HStack(spacing: AgentFlowLayout.tabBarItemGap) {
             ForEach(layout.destinations, id: \.self) { tab in
@@ -390,7 +380,7 @@ public struct AgentFlowTabBar: View {
                 } label: {
                     VStack(spacing: AgentFlowLegacySpace.v3) {
                         ZStack(alignment: .topTrailing) {
-                            DsGlyphView(tab.glyph, size: AgentFlowComponentSize.iconLg, color: selected ? palette.fg : palette.fg3)
+                            DsGlyphView(tab.glyph, size: AgentFlowComponentSize.iconLg, color: selected ? palette.fg : palette.fg4)
                             if badgeCount > 0 {
                                 Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
                                     .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .bold))
@@ -404,34 +394,27 @@ public struct AgentFlowTabBar: View {
                             }
                         }
                         Text(title)
-                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: selected ? .semibold : .medium))
-                            .foregroundStyle(selected ? palette.fg : palette.fg3)
+                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? palette.fg : palette.fg4)
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                             .fixedSize(horizontal: true, vertical: true)
                     }
                     .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.tabBarItemHeight)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(selected ? palette.sel : Color.clear)
-                    )
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(TactilePillButtonStyle())
+                .buttonStyle(.plain)
                 .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: selected)
                 .accessibilityIdentifier("main-tab-\(tab.rawValue)")
                 .accessibilityLabel(badgeCount > 0 ? "\(title), \(badgeCount)건" : title)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(AgentFlowLayout.tabBarInset)
-        .background(
-            Capsule(style: .continuous)
-                .fill(palette.s2.shadow(.drop(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)))
-        )
-        .padding(.horizontal, AgentFlowLayout.tabBarHorizontalMargin)
-        .padding(.top, AgentFlowLayout.tabBarTopPadding)
+        .padding(.horizontal, AgentFlowSpace.u2)
+        .padding(.top, AgentFlowSpace.u1)
         .padding(.bottom, AgentFlowLayout.tabBarBottomPadding)
+        .frame(maxWidth: .infinity)
+        .background(palette.bg.ignoresSafeArea(edges: .bottom))
     }
 }
 

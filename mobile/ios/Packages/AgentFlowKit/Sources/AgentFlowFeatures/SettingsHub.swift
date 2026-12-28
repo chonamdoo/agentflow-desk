@@ -194,6 +194,7 @@ struct SettingsHub: View {
     @State private var page: DeskPreference?
     @State private var loader = SettingsModelLoader()
     @State private var retry = 0
+    @FocusState private var searchFocused: Bool
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
 
@@ -213,48 +214,99 @@ struct SettingsHub: View {
             parallelReviewAvailable: images.parallelReviewAvailable
         )
         let palette = AgentFlowPalette.resolved(for: scheme)
-        ScrollView {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                WorkspaceSearchField(text: $query, prompt: "설정 검색") {
-                    if matches.count == 1, let first = matches.first { select(first) }
-                }
-                if matches.isEmpty {
-                    NaraNote(
-                        message: "검색 결과가 없습니다",
-                        reason: "다른 설정 이름을 입력하세요.",
-                        tone: .neutral,
-                        actionTitle: "검색어 지우기",
-                        onAction: { query = "" }
-                    )
-                }
-                ForEach(DeskPreference.Group.allCases, id: \.self) { group in
-                    let rows = matches.filter { $0.group == group }
-                    if !rows.isEmpty {
-                        SectionHeading(text: group.rawValue)
-                        VStack(spacing: 0) {
-                            ForEach(rows) { item in
-                                NaraRow(
-                                    title: item.title(utilityModelAvailable: images.utilityModelAvailable),
-                                    subtitle: item.detail,
-                                    action: { select(item) }
-                                ) {
-                                    Image(systemName: item.symbolName)
-                                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
-                                        .foregroundStyle(palette.fg2)
-                                }
-                                if item != rows.last { Divider().overlay(palette.line) }
-                            }
+        VStack(spacing: 0) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                AgentFlowCircleIconButton(
+                    systemName: "chevron.backward",
+                    accessibilityLabel: "설정 닫기",
+                    accessibilityIdentifier: "settings-close",
+                    action: router.closeSettings
+                )
+                .keyboardShortcut("w", modifiers: .command)
+                HStack(spacing: AgentFlowSpace.u2) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityHidden(true)
+                    TextField("설정 검색", text: $query)
+                        .font(AgentFlowFont.ui)
+                        .textFieldStyle(.plain)
+                        .foregroundStyle(palette.fg)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .focused($searchFocused)
+                        .submitLabel(.search)
+                        .onSubmit {
+                            if matches.count == 1, let first = matches.first { select(first) }
                         }
-                        .agentFlowCard()
+                        .accessibilityLabel("설정 검색")
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                            searchFocused = true
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: AgentFlowComponentSize.iconSm))
+                                .foregroundStyle(palette.fg3)
+                                .frame(minWidth: AgentFlowComponentSize.controlMd, minHeight: AgentFlowComponentSize.controlMd)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("검색어 지우기")
                     }
                 }
-            }.padding(AgentFlowSpace.u4)
+                .padding(.leading, AgentFlowSpace.u3)
+                .padding(.trailing, query.isEmpty ? AgentFlowSpace.u3 : AgentFlowSpace.u1)
+                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, maxHeight: AgentFlowComponentSize.composerButton)
+                .background(palette.sunk, in: Capsule(style: .continuous))
+            }
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u1_5)
+            .background(palette.bg)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    if matches.isEmpty {
+                        NaraNote(
+                            message: "검색 결과가 없습니다",
+                            reason: "다른 설정 이름을 입력하세요.",
+                            tone: .neutral,
+                            actionTitle: "검색어 지우기",
+                            onAction: { query = "" }
+                        )
+                    }
+                    ForEach(DeskPreference.Group.allCases, id: \.self) { group in
+                        let rows = matches.filter { $0.group == group }
+                        if !rows.isEmpty {
+                            SectionHeading(text: group.rawValue)
+                            VStack(spacing: 0) {
+                                ForEach(rows) { item in
+                                    NaraRow(
+                                        title: item.title(utilityModelAvailable: images.utilityModelAvailable),
+                                        subtitle: item.detail,
+                                        action: { select(item) }
+                                    ) {
+                                        Image(systemName: item.symbolName)
+                                            .font(.system(size: AgentFlowComponentSize.iconMd, weight: .regular))
+                                            .foregroundStyle(palette.fg3)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .padding(.bottom, AgentFlowSpace.u6)
+            }
+            .scrollDismissesKeyboard(.interactively)
         }
-        .scrollDismissesKeyboard(.interactively)
-        .navigationTitle("설정")
         .screenBackground(palette)
         .navigationBarBackButtonHidden()
-        .toolbar { SettingsCloseAction(close: router.closeSettings) }
+        #if os(iOS)
+        .toolbar(.hidden, for: .navigationBar)
+        #endif
         .navigationDestination(item: $page) { detail in
             settings.focused(
                 on: detail,

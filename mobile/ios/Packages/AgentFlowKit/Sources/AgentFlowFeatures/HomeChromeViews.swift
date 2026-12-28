@@ -34,6 +34,18 @@ struct WorkspaceMenuButton: View {
     }
 }
 
+private struct HeaderIconPressStyle: ButtonStyle {
+    let highlight: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(Circle().fill(configuration.isPressed ? highlight : Color.clear))
+            .scaleEffect(configuration.isPressed && !reduceMotion ? AgentFlowMotion.pillPressScale : 1.0)
+            .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: configuration.isPressed)
+    }
+}
+
 struct HomeTopChrome: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.naraLayoutTier) private var layoutTier
@@ -91,17 +103,16 @@ struct HomeTopChrome: View {
                 ShellActionSymbol(estopActive ? "stop.circle" : pillState.tone == .needs ? "exclamationmark.circle" : "laptopcomputer")
                     .foregroundStyle(palette.fg)
                     .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
-                    .background(palette.s2, in: Circle())
                     .overlay {
                         Circle()
                             .fill(estopActive ? palette.failed : pillTint)
                             .frame(width: AgentFlowLayout.statusDotDiameter, height: AgentFlowLayout.statusDotDiameter)
-                            .overlay(Circle().strokeBorder(palette.s2, lineWidth: AgentFlowLayout.statusDotBorder))
+                            .overlay(Circle().strokeBorder(palette.homeCanvas, lineWidth: AgentFlowLayout.statusDotBorder))
                             .offset(x: AgentFlowSpace.u2, y: AgentFlowSpace.u2)
                     }
                     .contentShape(Circle())
             }
-            .buttonStyle(TactilePillButtonStyle())
+            .buttonStyle(HeaderIconPressStyle(highlight: palette.hov))
             .accessibilityLabel(pillState.accessibilityLabel)
             .accessibilityIdentifier("home-status-pill")
         }
@@ -850,18 +861,30 @@ struct HomeQuickAccessSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     if workspaceAvailable {
-                        HStack(spacing: AgentFlowSpace.u2) {
+                        VStack(alignment: .leading, spacing: 0) {
                             Button { onSelect(.compose) } label: {
-                                Label("새 대화", systemImage: "square.and.pencil")
-                                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
-                                    .foregroundStyle(palette.accentTintInk)
-                                    .background(palette.accentTint, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
+                                HStack(spacing: AgentFlowSpace.u3) {
+                                    Image(systemName: "square.and.pencil")
+                                        .frame(width: AgentFlowComponentSize.iconLg)
+                                        .foregroundStyle(palette.fg3)
+                                    Text("새 대화")
+                                        .foregroundStyle(palette.fg)
+                                    Spacer(minLength: 0)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                .contentShape(Rectangle())
                             }
                             Button { onSelect(.search) } label: {
-                                Image(systemName: "magnifyingglass")
-                                    .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
-                                    .foregroundStyle(palette.accentTintInk)
-                                    .background(palette.accentTint, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
+                                HStack(spacing: AgentFlowSpace.u3) {
+                                    Image(systemName: "magnifyingglass")
+                                        .frame(width: AgentFlowComponentSize.iconLg)
+                                        .foregroundStyle(palette.fg3)
+                                    Text("검색")
+                                        .foregroundStyle(palette.fg)
+                                    Spacer(minLength: 0)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                .contentShape(Rectangle())
                             }
                             .accessibilityLabel("전체 검색")
                             .keyboardShortcut("k")

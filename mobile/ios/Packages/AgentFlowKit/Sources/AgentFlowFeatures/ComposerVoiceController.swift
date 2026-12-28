@@ -1127,7 +1127,7 @@ struct VoiceMicButton: View {
         let activeLabel = isListening ? "음성 입력 중지" : "음성 입력 시작"
 
         Button(action: onTap) {
-            ComposerCircleFace(fill: isListening ? palette.ember : palette.composerColors.control) {
+            ComposerCircleFace(fill: isListening ? palette.ember : .clear) {
                 ShellActionSymbol(
                     isListening ? "stop.fill" : "mic",
                     size: isListening ? AgentFlowTypeSize.xxxs : AgentFlowComponentSize.iconMd,

@@ -1,5 +1,20 @@
 import SwiftUI
 
+private struct BorderlessIconButtonStyle: ButtonStyle {
+    let highlight: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                Circle()
+                    .fill(configuration.isPressed ? highlight : Color.clear)
+            )
+            .scaleEffect(configuration.isPressed && !reduceMotion ? AgentFlowMotion.pillPressScale : 1.0)
+            .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: configuration.isPressed)
+    }
+}
+
 public struct AgentFlowCircleIconButton: View {
     @Environment(\.colorScheme) private var colorScheme
     private let systemName: String
@@ -34,8 +49,6 @@ public struct AgentFlowCircleIconButton: View {
                 .font(.system(size: AgentFlowLegacyTypeSize.v18, weight: .medium))
                 .foregroundStyle(palette.fg)
                 .frame(width: 44, height: 44)
-                .background(Circle().fill(palette.s1))
-                .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             switch placement {
             case .standard:
                 icon.contentShape(Circle())
@@ -48,7 +61,7 @@ public struct AgentFlowCircleIconButton: View {
                 .contentShape(Rectangle())
             }
         }
-        .buttonStyle(TactilePillButtonStyle())
+        .buttonStyle(BorderlessIconButtonStyle(highlight: palette.hov))
         .accessibilityLabel(accessibilityLabelText)
         if let accessibilityIdentifierText {
             button.accessibilityIdentifier(accessibilityIdentifierText)

@@ -298,6 +298,7 @@ public struct NaraHead: View {
     private let leading: NaraHeadAction?
     private let actions: [NaraHeadAction]
     private let overflowActions: [NaraHeadAction]
+    private let backgroundColor: Color?
 
     public init(
         title: String,
@@ -307,7 +308,8 @@ public struct NaraHead: View {
         isLoading: Bool = false,
         leading: NaraHeadAction? = nil,
         actions: [NaraHeadAction] = [],
-        overflowActions: [NaraHeadAction] = []
+        overflowActions: [NaraHeadAction] = [],
+        backgroundColor: Color? = nil
     ) {
         self.title = title
         self.subtitle = subtitle
@@ -317,6 +319,7 @@ public struct NaraHead: View {
         self.leading = leading
         self.actions = Array(actions.prefix(3))
         self.overflowActions = Array(actions.dropFirst(3)) + overflowActions
+        self.backgroundColor = backgroundColor
     }
 
     public var body: some View {
@@ -372,7 +375,7 @@ public struct NaraHead: View {
         }
         .padding(.horizontal, AgentFlowSpace.u3)
         .frame(minHeight: AgentFlowComponentSize.controlLg)
-        .background(palette.bg)
+        .background(backgroundColor ?? palette.bg)
     }
 
     private func titleBlock(palette: AgentFlowPalette) -> some View {
@@ -536,7 +539,8 @@ public struct NaraSheet<Header: View, Content: View>: View {
                             label: NaraCopy.closeAction,
                             action: onClose
                         )
-                    ]
+                    ],
+                    backgroundColor: resolvedBackground
                 )
             }
             header
@@ -844,6 +848,11 @@ public struct NaraNote: View {
         if isEmbedded {
             row(palette: palette)
                 .frame(maxWidth: .infinity, minHeight: AgentFlowSpace.u7, alignment: .leading)
+        } else if tone == .neutral {
+            row(palette: palette)
+                .padding(.vertical, AgentFlowSpace.u2)
+                .padding(.horizontal, AgentFlowSpace.u1)
+                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
         } else {
             let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
             row(palette: palette)
@@ -855,20 +864,21 @@ public struct NaraNote: View {
     }
 
     private func row(palette: AgentFlowPalette) -> some View {
-        let iconSize = isEmbedded ? AgentFlowComponentSize.iconMd : AgentFlowComponentSize.iconLg
-        let gap = isEmbedded ? AgentFlowSpace.u2 : AgentFlowSpace.u3
-        let embeddedTitleColor = tone == .failed ? palette.failed : palette.fg3
+        let isFlat = isEmbedded || tone == .neutral
+        let iconSize = isFlat ? AgentFlowComponentSize.iconMd : AgentFlowComponentSize.iconLg
+        let gap = isFlat ? AgentFlowSpace.u2 : AgentFlowSpace.u3
+        let flatTitleColor = tone == .failed ? palette.failed : palette.fg2
         return HStack(spacing: AgentFlowSpace.u2) {
             HStack(alignment: .top, spacing: gap) {
                 Image(systemName: systemImage ?? (tone == .failed ? "exclamationmark.triangle" : "info.circle"))
-                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: isFlat ? .regular : .semibold))
                     .foregroundStyle(tone == .failed ? palette.failed : palette.fg3)
                     .frame(width: iconSize, height: iconSize)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text(message)
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(isEmbedded ? embeddedTitleColor : palette.fg)
+                        .font(AgentFlowFont.xxs.weight(isFlat ? .medium : .semibold))
+                        .foregroundStyle(isFlat ? flatTitleColor : palette.fg)
                         .fixedSize(horizontal: false, vertical: true)
                     if let reason, !reason.isEmpty {
                         Text(reason)

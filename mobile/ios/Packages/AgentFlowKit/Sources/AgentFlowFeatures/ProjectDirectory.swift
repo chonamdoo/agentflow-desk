@@ -309,22 +309,18 @@ struct NaraConversationFilterCapsules: View {
                         HStack(spacing: AgentFlowSpace.u1) {
                             Text(filter.label)
                                 .font(AgentFlowFont.xxs.weight(isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? palette.fg : palette.fg2)
+                                .foregroundStyle(isSelected ? palette.fg : palette.fg3)
                                 .lineLimit(1)
                             Text("\(count)")
                                 .font(AgentFlowFont.xxxs)
-                                .foregroundStyle(isSelected ? palette.fg2 : palette.fg3)
+                                .foregroundStyle(isSelected ? palette.fg2 : palette.fg4)
                                 .lineLimit(1)
                         }
                         .padding(.horizontal, AgentFlowSpace.u2_5)
                         .frame(minHeight: AgentFlowComponentSize.controlMd)
                         .background(
                             Capsule(style: .continuous)
-                                .fill(isSelected ? palette.sel : palette.s1)
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(palette.line, lineWidth: isSelected ? 0 : AgentFlowBorder.hairline)
+                                .fill(isSelected ? palette.sel : Color.clear)
                         )
                         .contentShape(Capsule(style: .continuous))
                     }

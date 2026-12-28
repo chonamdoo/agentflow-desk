@@ -615,15 +615,13 @@ public struct EvidenceListView: View {
 
                         if let onOpenQa, activeSelection == nil {
                             SectionHeading(text: "도구")
-                            AgentFlowGroupedBox {
-                                Button(action: onOpenQa) {
-                                    NavRowLabel(
-                                        title: "모바일 QA",
-                                        subtitle: qaPendingCount > 0 ? "승인 대기 \(qaPendingCount)건 · 결과 및 증거 확인" : "요청 조회·승인·결과 확인"
-                                    )
-                                }
-                                .buttonStyle(TactileCardButtonStyle())
+                            Button(action: onOpenQa) {
+                                NavRowLabel(
+                                    title: "모바일 QA",
+                                    subtitle: qaPendingCount > 0 ? "승인 대기 \(qaPendingCount)건 · 결과 및 증거 확인" : "요청 조회·승인·결과 확인"
+                                )
                             }
+                            .buttonStyle(TactileCardButtonStyle())
                         }
                     }
                 }

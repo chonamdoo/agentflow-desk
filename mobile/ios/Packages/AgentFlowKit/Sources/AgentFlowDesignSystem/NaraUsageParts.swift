@@ -557,15 +557,17 @@ public struct NaraUsageFilterOption: Identifiable, Equatable, Sendable {
 public struct NaraUsageTabs: View {
     @Environment(\.colorScheme) private var colorScheme
     @Binding private var selection: NaraUsageTab
+    private let compact: Bool
 
-    public init(selection: Binding<NaraUsageTab>) {
+    public init(selection: Binding<NaraUsageTab>, compact: Bool = false) {
         self._selection = selection
+        self.compact = compact
     }
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
-        HStack(spacing: AgentFlowSpace.u1) {
+        HStack(spacing: compact ? AgentFlowSpace.u0_5 : AgentFlowSpace.u1) {
             tabButton(.limits, palette: palette, isDark: isDark)
                 .accessibilityIdentifier("nara-usage-tab-limits")
             tabButton(.cost, palette: palette, isDark: isDark)
@@ -573,7 +575,7 @@ public struct NaraUsageTabs: View {
             tabButton(.tokens, palette: palette, isDark: isDark)
                 .accessibilityIdentifier("nara-usage-tab-tokens")
         }
-        .padding(AgentFlowSpace.u1)
+        .padding(compact ? AgentFlowSpace.u0_5 : AgentFlowSpace.u1)
         .background(Capsule(style: .continuous).fill(palette.lift))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nara-usage-tabs")
@@ -585,9 +587,11 @@ public struct NaraUsageTabs: View {
             selection = tab
         } label: {
             Text(tab.labelKo)
-                .font(AgentFlowFont.ui.weight(isSelected ? .semibold : .medium))
+                .font((compact ? AgentFlowFont.xxs : AgentFlowFont.ui).weight(isSelected ? .semibold : .medium))
                 .foregroundStyle(isSelected ? palette.fg : palette.fg3)
-                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity, minHeight: compact ? AgentFlowComponentSize.controlSm : AgentFlowComponentSize.controlMd)
                 .background {
                     if isSelected {
                         Capsule(style: .continuous)
@@ -600,7 +604,8 @@ public struct NaraUsageTabs: View {
                             )
                     }
                 }
-                .contentShape(Capsule(style: .continuous))
+                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])

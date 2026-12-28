@@ -192,7 +192,6 @@ struct TranscriptSearch: View {
         NavigationStack {
             VStack(spacing: 0) {
                 searchHeader(palette: palette)
-                Divider().overlay(palette.line)
                 if connection.state.requiresRepair {
                     NaraNote(message: NaraCopy.connectionExpired, tone: .failed)
                         .padding(.horizontal, AgentFlowSpace.u4)
@@ -216,7 +215,7 @@ struct TranscriptSearch: View {
                     )
                 }
             }
-            .screenBackground(palette)
+            .background(palette.bg.ignoresSafeArea())
             #if os(iOS)
             .toolbar(.hidden, for: .navigationBar)
             #endif
@@ -383,7 +382,7 @@ struct TranscriptSearch: View {
             }
             .padding(.leading, AgentFlowSpace.u3)
             .padding(.trailing, text.isEmpty ? AgentFlowSpace.u3 : AgentFlowSpace.u1)
-            .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
+            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, maxHeight: AgentFlowComponentSize.composerButton)
             .background(palette.s2, in: Capsule(style: .continuous))
 
             Button {
@@ -392,12 +391,12 @@ struct TranscriptSearch: View {
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: hasActiveFilter ? .semibold : .medium))
                         .foregroundStyle(palette.fg)
                         .frame(width: 44, height: 44)
                     if hasActiveFilter {
                         Circle()
-                            .fill(palette.accent)
+                            .fill(palette.fg)
                             .frame(width: 6, height: 6)
                             .offset(x: -10, y: 10)
                             .accessibilityHidden(true)
@@ -410,7 +409,9 @@ struct TranscriptSearch: View {
             .accessibilityIdentifier("transcript-search-filter-button")
         }
         .padding(.horizontal, AgentFlowSpace.u2)
-        .frame(minHeight: 48, maxHeight: 48)
+        .padding(.vertical, AgentFlowSpace.u1)
+        .frame(minHeight: AgentFlowComponentSize.controlLg + AgentFlowSpace.u1)
+        .background(palette.bg)
     }
 
     private func filterSheet(
@@ -429,7 +430,8 @@ struct TranscriptSearch: View {
                 provider = nil
                 ownerOnly = false
                 includeArchived = false
-            } : nil
+            } : nil,
+            backgroundColor: palette.bg
         ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
                 if !ownerOnly {
@@ -453,7 +455,7 @@ struct TranscriptSearch: View {
                                         .frame(maxWidth: .infinity, minHeight: 44)
                                         .background(
                                             RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                                .fill(selected ? palette.sel : palette.s2)
+                                                .fill(selected ? palette.sel : Color.clear)
                                         )
                                 }
                                 .buttonStyle(.plain)
@@ -575,7 +577,7 @@ struct TranscriptSearch: View {
             .frame(minHeight: 36)
             .background(
                 RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                    .fill(selected ? palette.sel : palette.s2)
+                    .fill(selected ? palette.sel : Color.clear)
             )
         }
         .buttonStyle(.plain)
@@ -589,15 +591,14 @@ struct TranscriptSearch: View {
         palette: AgentFlowPalette
     ) -> some View {
         Label(title, systemImage: systemImage)
-            .font(AgentFlowFont.xxs.weight(.medium))
-            .foregroundStyle(active ? palette.accent : palette.fg)
+            .font(AgentFlowFont.xxs.weight(active ? .semibold : .medium))
+            .foregroundStyle(active ? palette.fg : palette.fg2)
             .lineLimit(2)
             .padding(.horizontal, AgentFlowSpace.u3)
             .frame(minHeight: AgentFlowLayout.controlMinHeight)
-            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
-            .overlay(
+            .background(
                 RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                    .strokeBorder(active ? palette.accent : palette.line, lineWidth: AgentFlowBorder.hairline)
+                    .fill(active ? palette.sel : Color.clear)
             )
     }
 
@@ -689,7 +690,8 @@ struct TranscriptSearch: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, AgentFlowSpace.u1)
-                    .listRowBackground(palette.s1)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
                 }
 
                 if ownerViewModel.isLoadingSearch {
@@ -749,6 +751,7 @@ struct TranscriptSearch: View {
                 }
                 .buttonStyle(.plain)
                 .listRowInsets(EdgeInsets())
+                .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
                 .accessibilityIdentifier("transcript-search-session-\(entry.session.id)")
             }
@@ -771,6 +774,7 @@ struct TranscriptSearch: View {
                         }
                         .buttonStyle(.plain)
                         .listRowInsets(EdgeInsets())
+                        .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                         .accessibilityIdentifier("transcript-search-hit-\(hit.itemId)")
                     }
@@ -874,7 +878,7 @@ struct TranscriptSearch: View {
                         .lineLimit(1)
                 }
                 if let provider = entry.session.provider {
-                    NaraUsageProviderBadge(name: providerDirectory.name(for: provider), providerId: provider)
+                    NaraUsageProviderBadge(name: providerDirectory.name(for: provider), providerId: provider, showTile: false)
                 }
             }
         }

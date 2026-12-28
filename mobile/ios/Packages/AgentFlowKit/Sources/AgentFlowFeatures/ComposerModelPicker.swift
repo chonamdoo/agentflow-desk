@@ -540,7 +540,7 @@ struct ComposerModelSheet: View {
             }
             .padding(.horizontal, AgentFlowSpace.u3_5)
             .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
-            .background(Capsule(style: .continuous).fill(palette.s2))
+            .background(Capsule(style: .continuous).fill(palette.sunk))
         }
         .padding(.horizontal, AgentFlowSpace.u3)
     }
@@ -641,13 +641,14 @@ struct ComposerModelSheet: View {
                     .accessibilityIdentifier("composer-model-empty")
             }
             ForEach(shown, id: \.provider) { group in
-                Text(providerName(group))
+                let groupName = providerName(group)
+                Text(groupName)
                     .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(palette.fg3)
                     .padding(.horizontal, AgentFlowSpace.u3)
                     .padding(.top, AgentFlowSpace.u2)
                     .accessibilityAddTraits(.isHeader)
-                ForEach(group.models, id: \.self) { modelRow($0, palette: palette) }
+                ForEach(group.models, id: \.self) { modelRow($0, groupProvider: group.provider, groupName: groupName, palette: palette) }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -674,10 +675,12 @@ struct ComposerModelSheet: View {
         .background(rowShape.fill(isSelected ? palette.sel : Color.clear))
     }
 
-    private func modelRow(_ model: ComposerModel, palette: AgentFlowPalette) -> some View {
+    private func modelRow(_ model: ComposerModel, groupProvider: String, groupName: String, palette: AgentFlowPalette) -> some View {
         let isSelected = ComposerModelFormatters.matchesModel(selection, model)
         let isFavorite = ComposerModelFavorites.keys(in: storedFavorites).contains(ComposerModelFavorites.key(for: model))
-        let displayLabel = ComposerModelFormatters.localizedModelLabel(model.label)
+        let localized = ComposerModelFormatters.localizedModelLabel(model.label)
+        let strippedById = ComposerModelFormatters.shortChipTitle(localized, provider: groupProvider)
+        let displayLabel = ComposerModelFormatters.shortChipTitle(strippedById, provider: groupName)
         return HStack(spacing: 0) {
             radioButton(title: displayLabel, badge: nil, isSelected: isSelected, palette: palette) {
                 selection = ComposerModelFormatters.resolvedSelection(option: model, current: selection)
@@ -719,8 +722,9 @@ struct ComposerModelSheet: View {
                 Text(title)
                     .font(AgentFlowFont.body.weight(isSelected ? .semibold : .regular))
                     .foregroundStyle(palette.fg)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
                 if let badge {
                     Text(badge)
                         .font(AgentFlowFont.xxxs.weight(.semibold))

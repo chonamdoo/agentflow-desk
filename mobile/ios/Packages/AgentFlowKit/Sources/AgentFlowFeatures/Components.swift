@@ -57,22 +57,32 @@ struct EmptyStateCard: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            Text(title)
-                .font(AgentFlowFont.title)
-                .foregroundStyle(palette.fg)
-            Text(detail)
-                .font(AgentFlowFont.xxs)
-                .foregroundStyle(palette.fg2)
-                .fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
+                Image(systemName: "info.circle")
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .regular))
+                    .foregroundStyle(palette.fg3)
+                    .frame(width: AgentFlowComponentSize.iconMd, height: AgentFlowComponentSize.iconMd)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                    Text(title)
+                        .font(AgentFlowFont.ui.weight(.medium))
+                        .foregroundStyle(palette.fg2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(detail)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
-                    .buttonStyle(AchromaticPrimaryButtonStyle())
+                    .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
                     .padding(.top, AgentFlowSpace.u1)
             }
         }
-        .padding(AgentFlowSpace.u4)
+        .padding(.vertical, AgentFlowSpace.u3)
+        .padding(.horizontal, AgentFlowSpace.u1)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .agentFlowCard()
     }
 }
 
