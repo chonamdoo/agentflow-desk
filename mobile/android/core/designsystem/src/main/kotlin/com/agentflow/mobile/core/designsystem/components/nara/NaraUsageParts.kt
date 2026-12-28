@@ -471,16 +471,18 @@ fun NaraUsageProviderCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    val authNotice = account.unavailableReason?.takeIf { it.isNotBlank() }
+                        ?: if (account.isAuthBlocked()) "로그인이 필요해요." else null
                     if (account.windows.isEmpty()) {
                         Text(
-                            text = account.unavailableReason ?: "아직 잰 한도가 없어요.",
+                            text = authNotice ?: "아직 잰 한도가 없어요.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (account.unavailableReason != null) tokens.amb else tokens.fg3,
+                            color = if (authNotice != null) tokens.amb else tokens.fg3,
                         )
                     } else {
-                        if (!account.unavailableReason.isNullOrBlank()) {
+                        if (authNotice != null) {
                             Text(
-                                text = account.unavailableReason,
+                                text = authNotice,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = tokens.amb,
                             )
@@ -506,20 +508,22 @@ fun NaraUsageProviderCard(
                         modifier = Modifier.testTag("nara-usage-accordion-$accountKey"),
                     )
                     if (expanded) {
+                        val authNotice = account.unavailableReason?.takeIf { it.isNotBlank() }
+                            ?: if (account.isAuthBlocked()) "로그인이 필요해요." else null
                         Column(
                             modifier = Modifier.padding(top = AgentFlowSpacing.s1u),
                             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s4u),
                         ) {
                             if (account.windows.isEmpty()) {
                                 Text(
-                                    text = account.unavailableReason ?: "아직 잰 한도가 없어요.",
+                                    text = authNotice ?: "아직 잰 한도가 없어요.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (account.unavailableReason != null) tokens.amb else tokens.fg3,
+                                    color = if (authNotice != null) tokens.amb else tokens.fg3,
                                 )
                             } else {
-                                if (!account.unavailableReason.isNullOrBlank()) {
+                                if (authNotice != null) {
                                     Text(
-                                        text = account.unavailableReason,
+                                        text = authNotice,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = tokens.amb,
                                     )

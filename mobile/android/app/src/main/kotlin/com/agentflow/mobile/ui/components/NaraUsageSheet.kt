@@ -430,6 +430,18 @@ private fun evaluateSeriesSlice(
         )
     }
 
+    if (totalDays > 0 && series.dailyTokens.size == totalDays) {
+        val tokensInSlice = sliceIndices.sumOf { series.dailyTokens[it].coerceAtLeast(0L) }
+        val hasActivity = tokensInSlice > 0L
+        return SliceCostEvaluation(
+            knownCost = 0.0,
+            tokens = tokensInSlice,
+            allUnpriced = hasActivity,
+            hasPartialUnpriced = false,
+            hasActivity = hasActivity,
+        )
+    }
+
     if (totalDays > 0) {
         return SliceCostEvaluation(
             knownCost = 0.0,
