@@ -302,3 +302,697 @@ fn seq_overflow_in_an_event_line_is_input_incomplete_not_a_panic() {
     assert_eq!(out.status.code(), Some(0));
     assert!(stdout(&out).contains("seq 범위 초과"));
 }
+
+struct TempJsonDir(PathBuf);
+
+impl TempJsonDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("af-improvement-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn write(&self, name: &str, content: &str) -> String {
+        let file = self.0.join(name);
+        std::fs::write(&file, content).expect("write fixture");
+        file.display().to_string()
+    }
+}
+
+impl Drop for TempJsonDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn utc_ms(iso: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(iso)
+        .expect("parse rfc3339")
+        .timestamp_millis()
+}
+
+fn improvement_input_json(as_of_ms: i64, sources: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "schema": "improvement-input/1",
+        "projectId": "agentflow-desk",
+        "commit": null,
+        "asOfMs": as_of_ms,
+        "environment": "lab-a",
+        "inputDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "checks": ["history"],
+        "sources": sources,
+        "samples": []
+    })
+}
+
+fn run_improvement_json(dir: &TempJsonDir, name: &str, content: &str) -> Output {
+    let file = dir.write(name, content);
+    run(&flag("--improvement", file))
+}
+
+#[test]
+fn improvement_history() {
+    let fixture_out = run(&flag("--improvement", path("improvement/before.json")));
+    assert_eq!(fixture_out.status.code(), Some(1));
+    assert!(fixture_out.stderr.is_empty());
+    let line = stdout(&fixture_out);
+    assert!(line.ends_with('\n'));
+    assert_eq!(line.lines().count(), 1);
+    assert_eq!(
+        line,
+        "{\"schema\":\"improvement-report/1\",\"projectId\":\"agentflow-desk\",\"commit\":null,\"asOfMs\":1798416000000,\"coverage\":[{\"deviceId\":\"dev-a\",\"sourceId\":\"log-a\",\"retention\":\"short\",\"missing\":[{\"fromMs\":1782604800000,\"untilMs\":1795824000000}]}],\"measurements\":[],\"findings\":[],\"gaps\":[{\"check\":\"history\",\"target\":\"dev-a:log-a\",\"reasonCode\":\"coverage_missing\"},{\"check\":\"history\",\"target\":\"dev-a:log-a\",\"reasonCode\":\"retention_short\"}]}\n"
+    );
+
+    let dir = TempJsonDir::new("history");
+
+    let aug_non_leap = utc_ms("2026-08-31T12:34:56.789Z");
+    let feb_non_leap = utc_ms("2026-02-28T12:34:56.789Z");
+    let out = run_improvement_json(
+        &dir,
+        "non_leap.json",
+        &improvement_input_json(
+            aug_non_leap,
+            serde_json::json!([{
+                "deviceId": "dev-a",
+                "sourceId": "log-a",
+                "installed": true,
+                "retentionFromMs": feb_non_leap,
+                "lastSyncMs": aug_non_leap,
+                "covered": [],
+                "cursor": null
+            }]),
+        )
+        .to_string(),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("parse json");
+    assert_eq!(report["coverage"][0]["retention"], "sufficient");
+    assert_eq!(
+        report["coverage"][0]["missing"],
+        serde_json::json!([{"fromMs": feb_non_leap, "untilMs": aug_non_leap}])
+    );
+    assert_eq!(
+        report["gaps"],
+        serde_json::json!([{
+            "check": "history",
+            "target": "dev-a:log-a",
+            "reasonCode": "coverage_missing"
+        }])
+    );
+
+    let aug_leap = utc_ms("2024-08-31T12:34:56.789Z");
+    let feb_leap = utc_ms("2024-02-29T12:34:56.789Z");
+    let out = run_improvement_json(
+        &dir,
+        "leap.json",
+        &improvement_input_json(
+            aug_leap,
+            serde_json::json!([{
+                "deviceId": "dev-a",
+                "sourceId": "log-a",
+                "installed": true,
+                "retentionFromMs": feb_leap,
+                "lastSyncMs": aug_leap,
+                "covered": [],
+                "cursor": null
+            }]),
+        )
+        .to_string(),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("parse json");
+    assert_eq!(report["coverage"][0]["retention"], "sufficient");
+    assert_eq!(report["coverage"][0]["missing"][0]["fromMs"], feb_leap);
+
+    let mar_31 = utc_ms("2026-03-31T00:00:00.000Z");
+    let sep_30 = utc_ms("2025-09-30T00:00:00.000Z");
+    let mid = utc_ms("2025-12-15T00:00:00.000Z");
+    let overlap_end = utc_ms("2026-01-10T00:00:00.000Z");
+    let out = run_improvement_json(
+        &dir,
+        "overlap.json",
+        &improvement_input_json(
+            mar_31,
+            serde_json::json!([{
+                "deviceId": "dev-a",
+                "sourceId": "log-a",
+                "installed": true,
+                "retentionFromMs": sep_30 - 86_400_000,
+                "lastSyncMs": mar_31,
+                "covered": [
+                    {"fromMs": mid, "untilMs": mar_31 + 3_600_000},
+                    {"fromMs": sep_30 - 3_600_000, "untilMs": overlap_end}
+                ],
+                "cursor": null
+            }]),
+        )
+        .to_string(),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("parse json");
+    assert_eq!(report["coverage"][0]["retention"], "sufficient");
+    assert_eq!(report["coverage"][0]["missing"], serde_json::json!([]));
+    assert_eq!(report["gaps"], serde_json::json!([]));
+
+    let as_of = 1_798_416_000_000_i64;
+    let target_from = 1_782_604_800_000_i64;
+    let offline_sync = as_of - 5 * 86_400_000;
+    let multi_payload = improvement_input_json(
+        as_of,
+        serde_json::json!([
+            {
+                "deviceId": "dev-b",
+                "sourceId": "log-1",
+                "installed": false,
+                "retentionFromMs": null,
+                "lastSyncMs": null,
+                "covered": [],
+                "cursor": null
+            },
+            {
+                "deviceId": "dev-a",
+                "sourceId": "log-2",
+                "installed": null,
+                "retentionFromMs": null,
+                "lastSyncMs": offline_sync,
+                "covered": [{"fromMs": target_from, "untilMs": offline_sync}],
+                "cursor": "cur-1"
+            },
+            {
+                "deviceId": "dev-a",
+                "sourceId": "log-1",
+                "installed": true,
+                "retentionFromMs": target_from + 86_400_000,
+                "lastSyncMs": as_of,
+                "covered": [{"fromMs": target_from, "untilMs": as_of}],
+                "cursor": null
+            }
+        ]),
+    )
+    .to_string();
+    let out1 = run_improvement_json(&dir, "multi.json", &multi_payload);
+    let out2 = run_improvement_json(&dir, "multi.json", &multi_payload);
+    assert_eq!(out1.status.code(), Some(1));
+    assert_eq!(out1.stdout, out2.stdout);
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out1)).expect("parse json");
+    assert_eq!(report["coverage"][0]["deviceId"], "dev-a");
+    assert_eq!(report["coverage"][0]["sourceId"], "log-1");
+    assert_eq!(report["coverage"][0]["retention"], "short");
+    assert_eq!(report["coverage"][0]["missing"], serde_json::json!([]));
+    assert_eq!(report["coverage"][1]["deviceId"], "dev-a");
+    assert_eq!(report["coverage"][1]["sourceId"], "log-2");
+    assert_eq!(report["coverage"][1]["retention"], "unknown");
+    assert_eq!(
+        report["coverage"][1]["missing"],
+        serde_json::json!([{"fromMs": offline_sync, "untilMs": as_of}])
+    );
+    assert_eq!(report["coverage"][2]["deviceId"], "dev-b");
+    assert_eq!(report["coverage"][2]["sourceId"], "log-1");
+    assert_eq!(report["coverage"][2]["retention"], "not_installed");
+    assert_eq!(
+        report["gaps"],
+        serde_json::json!([
+            {"check": "history", "target": "dev-a:log-1", "reasonCode": "retention_short"},
+            {"check": "history", "target": "dev-a:log-2", "reasonCode": "coverage_missing"},
+            {"check": "history", "target": "dev-a:log-2", "reasonCode": "retention_unknown"},
+            {"check": "history", "target": "dev-b:log-1", "reasonCode": "coverage_missing"},
+            {"check": "history", "target": "dev-b:log-1", "reasonCode": "not_installed"}
+        ])
+    );
+
+    let no_sources = run_improvement_json(
+        &dir,
+        "empty_sources.json",
+        &improvement_input_json(as_of, serde_json::json!([])).to_string(),
+    );
+    assert_eq!(no_sources.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&no_sources)).expect("parse json");
+    assert_eq!(
+        report["gaps"],
+        serde_json::json!([{"check": "history", "target": "*", "reasonCode": "no_sources"}])
+    );
+}
+
+#[test]
+fn improvement_invalid_input() {
+    let dir = TempJsonDir::new("invalid");
+    let before = path("improvement/before.json");
+    let board = path("gate_pass/board.json");
+    let usage = path("context/usage.csv");
+
+    let assert_exit_2 = |args: Vec<String>, expected_err: &str| {
+        let out = run(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "stdout must be empty for {args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(expected_err),
+            "expected stderr containing {expected_err:?}, got {err:?}"
+        );
+    };
+
+    let mut bad_schema = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
+    bad_schema["schema"] = serde_json::json!("improvement-input/2");
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("bad_schema.json", &bad_schema.to_string()),
+        )
+        .to_vec(),
+        "unsupported_schema",
+    );
+
+    let inverted = improvement_input_json(
+        1_798_416_000_000,
+        serde_json::json!([{
+            "deviceId": "dev-a",
+            "sourceId": "log-a",
+            "installed": true,
+            "retentionFromMs": 1_795_824_000_000_i64,
+            "lastSyncMs": 1_798_416_000_000_i64,
+            "covered": [{"fromMs": 100, "untilMs": 100}],
+            "cursor": null
+        }]),
+    );
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("inverted.json", &inverted.to_string()),
+        )
+        .to_vec(),
+        "invalid_span",
+    );
+
+    let mut unknown = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
+    unknown["extra"] = serde_json::json!(1);
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("unknown.json", &unknown.to_string()),
+        )
+        .to_vec(),
+        "unknown_field",
+    );
+
+    let dup_key = r#"{"schema":"improvement-input/1","schema":"improvement-input/1","projectId":"p","commit":null,"asOfMs":1798416000000,"environment":"lab-a","inputDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checks":["history"],"sources":[],"samples":[]}"#;
+    assert_exit_2(
+        flag("--improvement", dir.write("dup_key.json", dup_key)).to_vec(),
+        "duplicate_key",
+    );
+
+    let mut unimpl = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
+    unimpl["checks"] = serde_json::json!(["compute"]);
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("unimpl.json", &unimpl.to_string()),
+        )
+        .to_vec(),
+        "unimplemented_check",
+    );
+
+    let mut empty_checks = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
+    empty_checks["checks"] = serde_json::json!([]);
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("empty_checks.json", &empty_checks.to_string()),
+        )
+        .to_vec(),
+        "empty_checks",
+    );
+
+    let mut dup_checks = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
+    dup_checks["checks"] = serde_json::json!(["history", "history"]);
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("dup_checks.json", &dup_checks.to_string()),
+        )
+        .to_vec(),
+        "duplicate_check",
+    );
+
+    let mut bad_digest = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
+    bad_digest["inputDigest"] = serde_json::json!("short");
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("bad_digest.json", &bad_digest.to_string()),
+        )
+        .to_vec(),
+        "invalid_digest",
+    );
+
+    let dup_source = improvement_input_json(
+        1_798_416_000_000,
+        serde_json::json!([
+            {
+                "deviceId": "dev-a",
+                "sourceId": "log-a",
+                "installed": true,
+                "retentionFromMs": null,
+                "lastSyncMs": null,
+                "covered": [],
+                "cursor": null
+            },
+            {
+                "deviceId": "dev-a",
+                "sourceId": "log-a",
+                "installed": true,
+                "retentionFromMs": null,
+                "lastSyncMs": null,
+                "covered": [],
+                "cursor": null
+            }
+        ]),
+    );
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("dup_source.json", &dup_source.to_string()),
+        )
+        .to_vec(),
+        "duplicate_source",
+    );
+
+    assert_exit_2(
+        [
+            flag("--board", board),
+            flag("--improvement", before.clone()),
+        ]
+        .concat(),
+        "conflicting_flag",
+    );
+    assert_exit_2(
+        [
+            flag("--usage", usage),
+            flag("--improvement", before.clone()),
+        ]
+        .concat(),
+        "conflicting_flag",
+    );
+    assert_exit_2(
+        flag("--compare", before.clone()).to_vec(),
+        "missing_improvement",
+    );
+    assert_exit_2(
+        [
+            flag("--improvement", before.clone()),
+            flag("--compare", before.clone()),
+        ]
+        .concat(),
+        "unsupported_flag",
+    );
+    assert_exit_2(
+        [
+            flag("--improvement", before.clone()),
+            flag("--improvement", before),
+        ]
+        .concat(),
+        "duplicate_flag",
+    );
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.0.join("missing.json").display().to_string(),
+        )
+        .to_vec(),
+        "file_read_error",
+    );
+
+    let help = run(&["--help".to_string()]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(!stdout(&help).contains("--compare"));
+
+    let mut unexpected_commit = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
+    unexpected_commit["commit"] = serde_json::json!("b".repeat(40));
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("unexpected_commit.json", &unexpected_commit.to_string()),
+        )
+        .to_vec(),
+        "commit: unexpected_commit",
+    );
+
+    let mut non_empty_samples = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
+    non_empty_samples["samples"] = serde_json::json!([{"secret": "sk-canary-samples-123"}]);
+    let samples_out = run(&flag(
+        "--improvement",
+        dir.write("samples.json", &non_empty_samples.to_string()),
+    ));
+    assert_eq!(samples_out.status.code(), Some(2));
+    assert!(samples_out.stdout.is_empty());
+    let samples_err = String::from_utf8_lossy(&samples_out.stderr);
+    assert!(samples_err.contains("samples: unsupported_samples"));
+    assert!(!samples_err.contains("sk-canary-samples-123"));
+
+    let mut missing_cursor = improvement_input_json(
+        1_798_416_000_000,
+        serde_json::json!([{
+            "deviceId": "dev-a",
+            "sourceId": "log-a",
+            "installed": true,
+            "retentionFromMs": null,
+            "lastSyncMs": null,
+            "covered": []
+        }]),
+    );
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("missing_cursor.json", &missing_cursor.to_string()),
+        )
+        .to_vec(),
+        "sources[0].cursor: missing_field",
+    );
+    missing_cursor["sources"][0]["cursor"] = serde_json::Value::Null;
+    missing_cursor
+        .as_object_mut()
+        .expect("root object")
+        .remove("commit");
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("missing_commit_key.json", &missing_cursor.to_string()),
+        )
+        .to_vec(),
+        "commit: missing_field",
+    );
+
+    let tuple_span = improvement_input_json(
+        1_798_416_000_000,
+        serde_json::json!([{
+            "deviceId": "dev-a",
+            "sourceId": "log-a",
+            "installed": true,
+            "retentionFromMs": null,
+            "lastSyncMs": null,
+            "covered": [[100, 200]],
+            "cursor": null
+        }]),
+    );
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("tuple_span.json", &tuple_span.to_string()),
+        )
+        .to_vec(),
+        "sources[0].covered[0]: expected_object",
+    );
+
+    let canary = "SECRET_CANARY_KEY_987654";
+    let mut unknown_canary = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
+    unknown_canary[canary] = serde_json::json!(true);
+    let unknown_out = run(&flag(
+        "--improvement",
+        dir.write("unknown_canary.json", &unknown_canary.to_string()),
+    ));
+    assert_eq!(unknown_out.status.code(), Some(2));
+    assert!(unknown_out.stdout.is_empty());
+    let unknown_err = String::from_utf8_lossy(&unknown_out.stderr);
+    assert!(unknown_err.contains("root: unknown_field"));
+    assert!(!unknown_err.contains(canary));
+
+    let nested_unknown_canary = improvement_input_json(
+        1_798_416_000_000,
+        serde_json::json!([{
+            "deviceId": "dev-a",
+            "sourceId": "log-a",
+            "installed": true,
+            "retentionFromMs": null,
+            "lastSyncMs": null,
+            "covered": [{"fromMs": 100, "untilMs": 200, canary: 1}],
+            "cursor": null
+        }]),
+    );
+    let nested_unknown_out = run(&flag(
+        "--improvement",
+        dir.write(
+            "nested_unknown_canary.json",
+            &nested_unknown_canary.to_string(),
+        ),
+    ));
+    assert_eq!(nested_unknown_out.status.code(), Some(2));
+    let nested_unknown_err = String::from_utf8_lossy(&nested_unknown_out.stderr);
+    assert!(nested_unknown_err.contains("sources[0].covered[0]: unknown_field"));
+    assert!(!nested_unknown_err.contains(canary));
+
+    let dup_canary = format!(
+        r#"{{"schema":"improvement-input/1","projectId":"p","commit":null,"asOfMs":1798416000000,"environment":"lab-a","inputDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checks":["history"],"sources":[{{"deviceId":"dev-a","sourceId":"log-a","installed":true,"retentionFromMs":null,"lastSyncMs":null,"covered":[],"cursor":null,"{canary}":1,"{canary}":2}}],"samples":[]}}"#
+    );
+    let dup_canary_out = run(&flag(
+        "--improvement",
+        dir.write("dup_canary.json", &dup_canary),
+    ));
+    assert_eq!(dup_canary_out.status.code(), Some(2));
+    assert!(dup_canary_out.stdout.is_empty());
+    let dup_canary_err = String::from_utf8_lossy(&dup_canary_out.stderr);
+    assert!(dup_canary_err.contains("sources[0]: duplicate_key"));
+    assert!(!dup_canary_err.contains(canary));
+
+    let deep_nested = format!(r#"{{"{canary}":{}{}}}"#, "[".repeat(70), "]".repeat(70));
+    let depth_out = run(&flag(
+        "--improvement",
+        dir.write("max_depth.json", &deep_nested),
+    ));
+    assert_eq!(depth_out.status.code(), Some(2));
+    assert!(depth_out.stdout.is_empty());
+    let depth_err = String::from_utf8_lossy(&depth_out.stderr);
+    assert!(depth_err.contains("root: max_depth_exceeded"));
+    assert!(!depth_err.contains(canary));
+
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write(
+                "as_of_oor.json",
+                &improvement_input_json(i64::MAX, serde_json::json!([])).to_string(),
+            ),
+        )
+        .to_vec(),
+        "asOfMs: invalid_timestamp",
+    );
+
+    let retention_future = improvement_input_json(
+        1_798_416_000_000,
+        serde_json::json!([{
+            "deviceId": "dev-a",
+            "sourceId": "log-a",
+            "installed": true,
+            "retentionFromMs": 1_798_416_000_001_i64,
+            "lastSyncMs": null,
+            "covered": [],
+            "cursor": null
+        }]),
+    );
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("retention_future.json", &retention_future.to_string()),
+        )
+        .to_vec(),
+        "sources[0].retentionFromMs: invalid_range",
+    );
+
+    let last_sync_oor = improvement_input_json(
+        1_798_416_000_000,
+        serde_json::json!([{
+            "deviceId": "dev-a",
+            "sourceId": "log-a",
+            "installed": true,
+            "retentionFromMs": null,
+            "lastSyncMs": i64::MAX,
+            "covered": [],
+            "cursor": null
+        }]),
+    );
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("last_sync_oor.json", &last_sync_oor.to_string()),
+        )
+        .to_vec(),
+        "sources[0].lastSyncMs: invalid_timestamp",
+    );
+
+    let span_oor = improvement_input_json(
+        1_798_416_000_000,
+        serde_json::json!([{
+            "deviceId": "dev-a",
+            "sourceId": "log-a",
+            "installed": true,
+            "retentionFromMs": null,
+            "lastSyncMs": null,
+            "covered": [{"fromMs": i64::MIN, "untilMs": i64::MAX}],
+            "cursor": null
+        }]),
+    );
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("span_oor.json", &span_oor.to_string()),
+        )
+        .to_vec(),
+        "sources[0].covered[0].fromMs: invalid_timestamp",
+    );
+
+    let colon_collision = improvement_input_json(
+        1_798_416_000_000,
+        serde_json::json!([
+            {
+                "deviceId": "a:b",
+                "sourceId": "c",
+                "installed": true,
+                "retentionFromMs": null,
+                "lastSyncMs": null,
+                "covered": [],
+                "cursor": null
+            },
+            {
+                "deviceId": "a",
+                "sourceId": "b:c",
+                "installed": true,
+                "retentionFromMs": null,
+                "lastSyncMs": null,
+                "covered": [],
+                "cursor": null
+            }
+        ]),
+    );
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("colon_collision.json", &colon_collision.to_string()),
+        )
+        .to_vec(),
+        "sources[0].deviceId: invalid_identifier",
+    );
+
+    let mut check_priority = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
+    check_priority["checks"] = serde_json::json!(["compute", "magic"]);
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write("check_priority.json", &check_priority.to_string()),
+        )
+        .to_vec(),
+        "checks[1]: unknown_check",
+    );
+
+    let mut tests_missing_commit = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
+    tests_missing_commit["checks"] = serde_json::json!(["tests"]);
+    assert_exit_2(
+        flag(
+            "--improvement",
+            dir.write(
+                "tests_missing_commit.json",
+                &tests_missing_commit.to_string(),
+            ),
+        )
+        .to_vec(),
+        "commit: missing_commit",
+    );
+}

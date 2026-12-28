@@ -1,4 +1,5 @@
 mod classify;
+mod improvement;
 mod usage;
 
 use std::collections::BTreeMap;
@@ -12,7 +13,7 @@ use usage::{
     DROP_CEILING_PERCENT, DROP_MIN_PREV_TOKENS, IDLE_BUCKET_LABELS, ThreadStats, UsageOutcome,
 };
 
-const USAGE: &str = "Usage: af-desk-tools run-outcomes [--board <file>] [--summary <project>/<run>=<file>] [--events <project>/<run>=<file>]... [--after-seq <project>/<run>=<n>] [--cost <project>/<run>=<file>] [--usage <file>]";
+const USAGE: &str = "Usage: af-desk-tools run-outcomes [--board <file>] [--summary <project>/<run>=<file>] [--events <project>/<run>=<file>]... [--after-seq <project>/<run>=<n>] [--cost <project>/<run>=<file>] [--usage <file>] | --improvement <before.json>";
 
 #[derive(Default)]
 struct Options {
@@ -22,6 +23,8 @@ struct Options {
     after_seq: BTreeMap<String, u64>,
     costs: BTreeMap<String, String>,
     usage: Option<String>,
+    improvement: Option<String>,
+    compare: Option<String>,
 }
 
 pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
@@ -37,6 +40,18 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
             return 2;
         }
     };
+    if let Some(path) = options.improvement.as_deref() {
+        return match improvement::run_file(path) {
+            Ok(result) => {
+                let _ = stdout.write_all(result.json_line.as_bytes());
+                result.exit_code
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "ERROR: {err}");
+                2
+            }
+        };
+    }
     match build_report(&options) {
         Ok((report, complete)) => {
             let _ = stdout.write_all(report.as_bytes());
@@ -67,8 +82,26 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
             .filter(|v| !v.is_empty())
             .ok_or_else(|| format!("{flag} 값이 필요하다"))?;
         match flag {
-            "--board" => options.board = Some(value.clone()),
-            "--usage" => options.usage = Some(value.clone()),
+            "--board" => {
+                if options.board.replace(value.clone()).is_some() {
+                    return Err("--board: duplicate_flag".to_string());
+                }
+            }
+            "--usage" => {
+                if options.usage.replace(value.clone()).is_some() {
+                    return Err("--usage: duplicate_flag".to_string());
+                }
+            }
+            "--improvement" => {
+                if options.improvement.replace(value.clone()).is_some() {
+                    return Err("--improvement: duplicate_flag".to_string());
+                }
+            }
+            "--compare" => {
+                if options.compare.replace(value.clone()).is_some() {
+                    return Err("--compare: duplicate_flag".to_string());
+                }
+            }
             "--summary" | "--events" | "--cost" | "--after-seq" => {
                 let (key, rest) = value
                     .split_once('=')
@@ -80,13 +113,26 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
         }
         i += 2;
     }
-    if options.board.is_none() && options.usage.is_none() {
-        return Err("--board와 --usage 가운데 하나는 필요하다".to_string());
-    }
     let per_run = !options.summaries.is_empty()
         || !options.events.is_empty()
         || !options.costs.is_empty()
         || !options.after_seq.is_empty();
+    let has_legacy = options.board.is_some() || options.usage.is_some() || per_run;
+    if options.compare.is_some() && options.improvement.is_none() {
+        return Err("--compare: missing_improvement".to_string());
+    }
+    if options.improvement.is_some() {
+        if has_legacy {
+            return Err("--improvement: conflicting_flag".to_string());
+        }
+        if options.compare.is_some() {
+            return Err("--compare: unsupported_flag".to_string());
+        }
+        return Ok(Some(options));
+    }
+    if options.board.is_none() && options.usage.is_none() {
+        return Err("--board와 --usage 가운데 하나는 필요하다".to_string());
+    }
     if per_run && options.board.is_none() {
         return Err("--summary, --events, --cost, --after-seq는 --board와 함께 쓴다".to_string());
     }

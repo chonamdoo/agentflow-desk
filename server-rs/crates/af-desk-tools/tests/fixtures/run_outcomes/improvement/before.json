@@ -1,0 +1,26 @@
+{
+  "schema": "improvement-input/1",
+  "projectId": "agentflow-desk",
+  "commit": null,
+  "asOfMs": 1798416000000,
+  "environment": "lab-a",
+  "inputDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "checks": ["history"],
+  "sources": [
+    {
+      "deviceId": "dev-a",
+      "sourceId": "log-a",
+      "installed": true,
+      "retentionFromMs": 1795824000000,
+      "lastSyncMs": 1798416000000,
+      "covered": [
+        {
+          "fromMs": 1795824000000,
+          "untilMs": 1798416000000
+        }
+      ],
+      "cursor": null
+    }
+  ],
+  "samples": []
+}

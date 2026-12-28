@@ -14,6 +14,7 @@ pub mod live_surface;
 pub mod lsp_document;
 pub mod pm_delegation;
 pub mod policy;
+pub mod project_improvement;
 pub mod provider_cli_update;
 pub mod provider_login;
 pub mod review_outcomes;
@@ -135,6 +136,13 @@ pub use policy::{
     PolicyModelTarget, ProtectedPathInput, ResolvedModel, StopInput, StopSweepDecision,
     effective_autonomy, effective_policy, has_protected_write_target, is_protected_write_target,
     normalize_provider_key, provider_decision, resolve_model, stop_decision, stop_sweep,
+};
+pub use project_improvement::{
+    CoverageRetention, HistorySource, IMPROVEMENT_CHECK_HISTORY,
+    IMPROVEMENT_COMMIT_REQUIRED_CHECKS, IMPROVEMENT_INPUT_SCHEMA, IMPROVEMENT_LOCAL_CHECKS,
+    IMPROVEMENT_REPORT_SCHEMA, ImprovementFinding, ImprovementGap, ImprovementInput,
+    ImprovementMeasurementRecord, ImprovementReport, ImprovementValidationError, Observation,
+    SourceCoverage, Span, is_full_commit_hex, is_sha256_hex,
 };
 pub use provider_cli_update::{
     ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus,
