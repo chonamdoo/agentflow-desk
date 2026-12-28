@@ -117,6 +117,7 @@ class FourTabShellRealServerE2eTest {
             Log.i("FourTabShellE2E", "PROJECTS_TOPBAR h=${(projectsTopBar.bottom - projectsTopBar.top).value} searchH=${(searchBounds.bottom - searchBounds.top).value}")
             assertTrue("Projects top bar height >= 62dp", (projectsTopBar.bottom - projectsTopBar.top).value >= 61.5f)
             assertTrue("Projects SearchInput height >= 48dp", (searchBounds.bottom - searchBounds.top).value >= 47.5f)
+            composeRule.onAllNodesWithText("전체 대화 검색").assertCountEquals(0)
 
             waitForText("agentflow-desk", 15_000L)
             composeRule.onAllNodesWithText("agentflow-desk").onFirst().performClick()
@@ -163,6 +164,7 @@ class FourTabShellRealServerE2eTest {
             assertTrue("Personal bots section follows the title", personalBounds.top >= botsTopBar.bottom)
             composeRule.closeBotList()
             composeRule.onNodeWithContentDescription("프로젝트 · 대화 이름 검색").assertIsDisplayed()
+            composeRule.onAllNodesWithText("전체 대화 검색").assertCountEquals(0)
         }
     }
 

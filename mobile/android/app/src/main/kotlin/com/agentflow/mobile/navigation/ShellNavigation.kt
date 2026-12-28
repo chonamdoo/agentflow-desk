@@ -48,7 +48,7 @@ internal sealed interface ShellAction {
 }
 
 internal fun shellShortcut(key: Key): ShellAction? = when (key) {
-    Key.K -> ShellAction.Open(AppDestination.Search)
+    Key.K -> ShellAction.Open(AppDestination.Search())
     Key.Comma -> ShellAction.Open(AppDestination.Settings())
     Key.Two -> ShellAction.SelectTab(TopLevelTab.PROJECTS)
     Key.Three -> ShellAction.SelectTab(TopLevelTab.HOME)
@@ -88,7 +88,7 @@ private fun AppDestination.belongsToOneHost(): Boolean = when (this) {
     AppDestination.Home,
     AppDestination.Approvals,
     is AppDestination.Projects,
-    AppDestination.Search,
+    is AppDestination.Search,
     AppDestination.Bots,
     AppDestination.Notifications,
     AppDestination.GlobalHalt,

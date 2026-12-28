@@ -985,7 +985,7 @@ fun AgentFlowAppShell(
                                 push(AppDestination.QaList)
                             },
                             onOpenProjects = { selectTab(TopLevelTab.PROJECTS) },
-                            onOpenSearch = { push(AppDestination.Search) },
+                            onOpenSearch = { push(AppDestination.Search()) },
                             showFollowUps = prefs.followUps,
                             onOpenBots = { push(AppDestination.Bots) },
                             onLoadModels = briefingViewModel::loadModels,
@@ -1097,7 +1097,7 @@ fun AgentFlowAppShell(
                         },
                     )
                 }
-                entry<AppDestination.Search> {
+                entry<AppDestination.Search> { route ->
                     if (activeHost != null && snapshot != null && realtimeConnected) {
                         key(activeHost.id) {
                             TranscriptSearchScreen(
@@ -1106,6 +1106,7 @@ fun AgentFlowAppShell(
                                 workspace = workspace,
                                 onBack = ::pop,
                                 onSession = openSession,
+                                initialQuery = route.initialQuery,
                                 projectlessSessions = snapshot.projectlessSessions,
                                 notifications = snapshot.notifications,
                                 approvals = snapshot.approvals,
@@ -1181,7 +1182,7 @@ fun AgentFlowAppShell(
                                 initiallyRecent = initial == ProjectDrawer.RECENT,
                                 projects = workspaceDisplaySnapshot.projects,
                                 projectlessSessions = workspaceDisplaySnapshot.projectlessSessions,
-                                onSearch = { dismiss(); push(AppDestination.Search) },
+                                onSearch = { dismiss(); push(AppDestination.Search()) },
                                 onSession = { project, session -> dismiss(); openSession(session.sessionId, project.name) },
                                 onOpenApprovals = { dismiss(); selectTab(TopLevelTab.APPROVALS) },
                                 onOpenBots = { dismiss(); push(AppDestination.Bots) },
@@ -1220,7 +1221,8 @@ fun AgentFlowAppShell(
                             scope = actionScope,
                             workspace = workspace,
                             onRefresh = homeViewModel::refresh,
-                            onSearch = { push(AppDestination.Search) },
+                            onSearch = { push(AppDestination.Search()) },
+                            onSearchWithQuery = { searchQuery -> push(AppDestination.Search(searchQuery)) },
                             onRequest = { id ->
                                 briefingViewModel.selectProjectTarget(id)
                                 selectTab(TopLevelTab.HOME)

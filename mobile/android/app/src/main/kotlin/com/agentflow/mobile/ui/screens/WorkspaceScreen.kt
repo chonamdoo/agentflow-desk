@@ -157,6 +157,7 @@ internal fun WorkspaceScreen(
     isReconnecting: Boolean = false,
     onRetryConnection: () -> Unit = onRefresh,
     onFormVisibilityChange: (Boolean) -> Unit = {},
+    onSearchWithQuery: (String) -> Unit = { onSearch() },
 ) {
     val tokens = AgentFlowTokens.colors
     val canRefreshModels = MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
@@ -334,15 +335,39 @@ internal fun WorkspaceScreen(
                                 BackHeader(onBack = ::back, title = start.title, subtitle = "${snapshot.projects.size}개")
                             }
                             connectionLine()
-                        SearchInput("프로젝트 · 대화 이름 검색", query, { query = it })
+                        val trimmedQuery = query.trim()
+                        SearchInput(
+                            label = "프로젝트 · 대화 이름 검색",
+                            query = query,
+                            onChange = { query = it },
+                            onSearch = if (trimmedQuery.isNotEmpty()) {
+                                { onSearchWithQuery(trimmedQuery) }
+                            } else {
+                                null
+                            },
+                        )
+                        if (trimmedQuery.isNotEmpty()) {
+                            NaraRow(
+                                title = "전체 대화에서 '$trimmedQuery' 찾기",
+                                leading = {
+                                    Icon(
+                                        imageVector = DsIcons.Search,
+                                        contentDescription = null,
+                                        tint = tokens.fg2,
+                                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                    )
+                                },
+                                onClick = { onSearchWithQuery(trimmedQuery) },
+                                modifier = Modifier.testTag("project-global-search-action"),
+                            )
+                        }
                         NaraConversationFilterCapsules(
                             selectedFilter = conversationFilter,
                             counts = projection.counts,
                             onSelect = { conversationFilter = it },
                             modifier = Modifier.padding(top = AgentFlowSpacing.s2u),
                         )
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            TextButton(onSearch) { Text("전체 대화 검색") }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                             TextButton(
                                 onClick = { showTools = !showTools },
                                 modifier = Modifier.semantics { stateDescription = if (showTools) "펼쳐짐" else "접힘" },
@@ -354,6 +379,7 @@ internal fun WorkspaceScreen(
                             WorkspaceChoices(ProjectListFilter.entries, filter, { it.label }, { filter = it })
                             Row(Modifier.horizontalScroll(rememberScrollState())) {
                                 TextButton({ show(ProjectForm.ADD) }, enabled = writable && !busy) { Text("프로젝트 추가") }
+                                TextButton(onSearch) { Text("전체 대화 검색") }
                                 TextButton(onAllWork) { Text("전체 작업 · PR") }
                             }
                         }
@@ -931,6 +957,7 @@ internal fun TranscriptSearchScreen(
     onBack: () -> Unit,
     onSession: (String, String) -> Unit,
     modifier: Modifier = Modifier,
+    initialQuery: String = "",
     projectlessSessions: List<ProjectSessionSummary> = emptyList(),
     notifications: List<NotificationEntry> = emptyList(),
     approvals: List<BotApprovalItem> = emptyList(),
@@ -941,7 +968,7 @@ internal fun TranscriptSearchScreen(
     val tokens = AgentFlowTokens.colors
     val providerDirectory = LocalProviderDirectory.current
     val focusManager = LocalFocusManager.current
-    var query by rememberSaveable { mutableStateOf("") }
+    var query by rememberSaveable(initialQuery) { mutableStateOf(initialQuery) }
     var projectId by rememberSaveable { mutableStateOf<String?>(null) }
     var provider by rememberSaveable { mutableStateOf<String?>(null) }
     var statusFilter by rememberSaveable { mutableStateOf(ConversationFilter.ALL) }
