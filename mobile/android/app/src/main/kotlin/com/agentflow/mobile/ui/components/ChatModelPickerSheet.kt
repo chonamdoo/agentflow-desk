@@ -263,8 +263,17 @@ internal fun ChatModelPickerContent(
     val choices = result?.getOrNull().orEmpty()
     val groups = remember(choices, providers) { groupModelsByProvider(choices, providers) }
     val defaultModel = currentModel?.trim()?.takeIf { it.isNotEmpty() }
-    fun isDefault(option: ChatModelOption) = defaultModel != null &&
-        (option.model.equals(defaultModel, ignoreCase = true) || option.label.equals(defaultModel, ignoreCase = true))
+    val defaultOptionKey = remember(choices, defaultModel) {
+        if (defaultModel == null) {
+            null
+        } else {
+            choices.firstOrNull {
+                it.model.equals(defaultModel, ignoreCase = true) || it.label.equals(defaultModel, ignoreCase = true)
+            }?.let { "${it.provider}:${it.accountId}:${it.model}" }
+        }
+    }
+    fun isDefault(option: ChatModelOption) = defaultOptionKey != null &&
+        "${option.provider}:${option.accountId}:${option.model}" == defaultOptionKey
     fun nameOf(option: ChatModelOption) = formatProviderDisplayName(option.provider, option.providerLabel, providers)
     val railProviders = remember(groups, providers) {
         val byId = LinkedHashMap<String, String>()

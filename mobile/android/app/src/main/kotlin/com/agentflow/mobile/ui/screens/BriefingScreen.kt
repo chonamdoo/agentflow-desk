@@ -1189,7 +1189,7 @@ private fun HomeIdleCanvas(
                         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                     ) {
                         Text(
-                            text = session.title,
+                            text = session.displayTitle,
                             style = MaterialTheme.typography.titleMedium,
                             color = tokens.fg,
                             maxLines = 2,
@@ -2103,8 +2103,15 @@ internal fun MobileQuickMenuSheet(
     val pinnedEntries = remember(drawerPinnedState, drawerFilter, unreadSessionIds) {
         drawerPinnedState.visiblePinnedEntries.filter { filterMatches(it.session) }
     }
-    val allDrawerSessions = remember(projects, projectlessSessions) {
+    val term = query.trim()
+    val matchesQuery: (RegisteredProject, ProjectSessionSummary) -> Boolean = { project, session ->
+        term.isEmpty() ||
+            session.displayTitle.contains(term, true) ||
+            (session.projectId.isNotBlank() && project.name.contains(term, true))
+    }
+    val allDrawerSessions = remember(projects, projectlessSessions, term) {
         recentDrawerSessions(projects, projectlessSessions, excludeIds = emptySet(), limit = null)
+            .filter { (project, session) -> matchesQuery(project, session) }
     }
     val drawerFilterCounts = remember(allDrawerSessions, unreadSessionIds) {
         val unique = allDrawerSessions.map { it.second }.distinctBy { it.sessionId }
@@ -2220,6 +2227,9 @@ internal fun MobileQuickMenuSheet(
             )
             if (showPinnedItems) {
                 pinnedEntries.forEach { entry ->
+                    val hasOverflow = (onToggleSessionPin != null && isPinEligible(entry.session)) ||
+                        onRenameSession != null ||
+                        onArchiveSession != null
                     PinnedSessionListRow(
                         title = entry.session.displayTitle,
                         subtitle = entry.projectName,
@@ -2234,7 +2244,7 @@ internal fun MobileQuickMenuSheet(
                         onTogglePin = {
                             onToggleSessionPin?.invoke(entry.session, false)
                         },
-                        onOverflow = { overflowSession = entry.session },
+                        onOverflow = if (hasOverflow) { { overflowSession = entry.session } } else null,
                         modifier = Modifier.testTag("drawer-pinned-row-${entry.session.sessionId}"),
                     )
                 }
@@ -2247,13 +2257,16 @@ internal fun MobileQuickMenuSheet(
             modifier = Modifier.semantics { stateDescription = if (recent) "펼쳐짐" else "접힘" },
         ) { recent = !recent }
         if (recent) {
-            val sessions = remember(projects, projectlessSessions, allPinnedIds, drawerFilter, unreadSessionIds) {
+            val sessions = remember(projects, projectlessSessions, allPinnedIds, drawerFilter, unreadSessionIds, term) {
                 recentDrawerSessions(
                     projects = projects,
                     projectlessSessions = projectlessSessions,
                     excludeIds = allPinnedIds,
                     filter = filterMatches,
+                    limit = null,
                 )
+                    .filter { (project, session) -> matchesQuery(project, session) }
+                    .take(RECENT_DRAWER_LIMIT)
             }
             if (sessions.isEmpty()) {
                 Column(Modifier.padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s2u)) {
@@ -2263,6 +2276,7 @@ internal fun MobileQuickMenuSheet(
             sessions.forEach { (project, session) ->
                 if (onToggleSessionPin != null) {
                     val eligible = isPinEligible(session)
+                    val hasOverflow = eligible || onRenameSession != null || onArchiveSession != null
                     PinnedSessionListRow(
                         title = session.displayTitle,
                         subtitle = if (session.projectId.isNotBlank()) project.name else null,
@@ -2275,7 +2289,7 @@ internal fun MobileQuickMenuSheet(
                             if (nextPinned) pinnedExpanded = true
                             onToggleSessionPin(session, nextPinned)
                         },
-                        onOverflow = { overflowSession = session },
+                        onOverflow = if (hasOverflow) { { overflowSession = session } } else null,
                         modifier = Modifier.testTag("drawer-recent-row-${session.sessionId}"),
                     )
                 } else {

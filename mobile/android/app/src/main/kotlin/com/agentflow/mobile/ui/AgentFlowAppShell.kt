@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -1144,6 +1145,11 @@ fun AgentFlowAppShell(
                             onSession = { project, session -> approvalsDrawerOpen = false; openSession(session.sessionId, project.name) },
                             onOpenApprovals = { approvalsDrawerOpen = false },
                             onOpenBots = { approvalsDrawerOpen = false; push(AppDestination.Bots) },
+                            onOpenBotCatalog = {
+                                approvalsDrawerOpen = false
+                                botCatalogViewModel.load()
+                                push(AppDestination.BotCatalog)
+                            },
                             onSelect = { id ->
                                 approvalsDrawerOpen = false
                                 briefingViewModel.selectProjectTarget(id)
@@ -1163,6 +1169,8 @@ fun AgentFlowAppShell(
                             onToggleSessionPin = toggleSessionPin,
                             pinEnabled = pinAllowed,
                             pendingConfirmCount = pendingConfirmCount,
+                            notifications = snapshot?.notifications.orEmpty(),
+                            lastReadEpochMs = lastRead,
                         )
                     }
                     BoardScreen(
@@ -2564,6 +2572,7 @@ fun AgentFlowAppShell(
                         usageViewModel.load()
                     }
                     var showBudgetDetail by rememberSaveable(activeHost?.id) { mutableStateOf(false) }
+                    BackHandler(enabled = showBudgetDetail) { showBudgetDetail = false }
                     key(activeHost?.id) {
                         if (showBudgetDetail) {
                             UsageScreen(

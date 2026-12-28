@@ -767,7 +767,7 @@ private fun rememberHiltUpdatesBinding(
 
 @Composable
 fun ScopeScreen(host: HostProfile?, onBack: () -> Unit, modifier: Modifier = Modifier, onCloseSettings: (() -> Unit)? = null) {
-    SettingsLayerList(onCloseSettings, modifier, onBack, backLabel = "사용량") {
+    SettingsLayerList(onCloseSettings, modifier, onBack) {
         item { ScreenTitle("권한 범위") }
         item { PermissionSummaryCard(host?.scope) }
         item { ScopeBlockedList() }
@@ -998,7 +998,7 @@ fun IncidentsScreen(
     onCloseSettings: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    SettingsLayerList(onCloseSettings, modifier, onBack, backLabel = "사용량") {
+    SettingsLayerList(onCloseSettings, modifier, onBack) {
         item { ScreenTitle("장애 접수") }
         when (state) {
             Loadable.Idle, Loadable.Loading -> item { Text("불러오는 중", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) }

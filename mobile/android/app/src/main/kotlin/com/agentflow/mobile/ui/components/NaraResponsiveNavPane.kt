@@ -179,6 +179,7 @@ internal fun NaraResponsiveNavPane(
                 )
                 if (showPinnedItems) {
                     pinnedEntries.forEach { entry ->
+                        val hasOverflow = onToggleSessionPin != null && isPinEligible(entry.session)
                         PinnedSessionListRow(
                             title = entry.session.displayTitle.ifBlank { entry.openProjectName },
                             subtitle = entry.projectName,
@@ -190,7 +191,7 @@ internal fun NaraResponsiveNavPane(
                                 onCloseDrawer()
                             },
                             onTogglePin = { onToggleSessionPin?.invoke(entry.session, false) },
-                            onOverflow = { overflowSession = entry.session },
+                            onOverflow = if (hasOverflow) { { overflowSession = entry.session } } else null,
                             modifier = Modifier.testTag("nav-pane-pinned-row-${entry.session.sessionId}"),
                         )
                     }
@@ -238,7 +239,7 @@ internal fun NaraResponsiveNavPane(
                                 if (nextPinned) pinnedExpanded = true
                                 onToggleSessionPin(session, nextPinned)
                             },
-                            onOverflow = { overflowSession = session },
+                            onOverflow = if (eligible) { { overflowSession = session } } else null,
                             modifier = Modifier.testTag("nav-pane-recent-row-${session.sessionId}"),
                         )
                     } else {

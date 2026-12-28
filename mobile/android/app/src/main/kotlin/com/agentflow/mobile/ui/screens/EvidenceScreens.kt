@@ -255,7 +255,7 @@ fun EvidenceListScreen(
                 val session = project.sessions[index]
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                     NaraRow(
-                        title = session.title,
+                        title = session.displayTitle,
                         subtitle = listOfNotNull("대화", session.provider, session.model).joinToString(" · "),
                         trailing = session.statusLabelKo,
                         onClick = { onOpenSession(session, project) },

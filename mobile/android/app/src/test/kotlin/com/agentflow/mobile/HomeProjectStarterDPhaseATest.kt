@@ -1344,7 +1344,7 @@ class HomeProjectStarterDPhaseATest {
                     .performScrollTo()
                     .assertIsDisplayed()
                     .getUnclippedBoundsInRoot()
-                assertTrue((bounds.bottom - bounds.top).value >= 28f)
+                assertTrue((bounds.bottom - bounds.top).value >= 48f)
                 assertTrue(bounds.right.value <= 360.5f)
             }
         }
