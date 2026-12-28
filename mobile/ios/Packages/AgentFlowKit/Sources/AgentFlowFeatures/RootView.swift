@@ -194,6 +194,7 @@ public struct RootView: View {
     }
 
     @State private var layoutState = NaraLayoutFoldState()
+    @State private var shellSize: CGSize = .zero
     @State private var hasExpandedQuestionDock = false
     @State private var sidebarShowingRecent = false
     @State private var sidebarSearching = false
@@ -347,40 +348,58 @@ public struct RootView: View {
     }
 
     public var body: some View {
-        GeometryReader { geometry in
-            let viewport = NaraViewportKey(
-                width: geometry.size.width,
-                height: geometry.size.height,
-                isVerticalSizeCompact: isVerticalSizeCompact
-            )
-            let tier = NaraLayoutTier.resolve(
-                width: viewport.width,
-                height: viewport.height,
-                isVerticalSizeCompact: viewport.isVerticalSizeCompact
-            )
-            let isCompactLandscape = NaraLayoutTier.isCompactLandscape(
-                height: viewport.height,
-                isVerticalSizeCompact: viewport.isVerticalSizeCompact
-            )
-            shell(
-                layout: AgentFlowTabLayout(windowWidth: geometry.size.width),
-                tier: tier,
-                isCompactLandscape: isCompactLandscape,
-                containerSize: geometry.size
-            )
-            .onChange(of: viewport, initial: true) { _, next in
-                layoutState.resize(
-                    width: next.width,
-                    height: next.height,
-                    isVerticalSizeCompact: next.isVerticalSizeCompact,
-                    isOnChat: isOnChat
+        ZStack {
+            GeometryReader { fullGeometry in
+                Color.clear
+                    .onChange(of: fullGeometry.size, initial: true) { _, next in
+                        if next.width > 0, next.height > 0, shellSize != next {
+                            shellSize = next
+                        }
+                    }
+            }
+            .ignoresSafeArea(.keyboard)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+
+            GeometryReader { geometry in
+                let resolvedSize = NaraViewportKey.preferredSize(
+                    ignoringKeyboard: shellSize,
+                    fallback: geometry.size
                 )
+                let viewport = NaraViewportKey(
+                    width: resolvedSize.width,
+                    height: resolvedSize.height,
+                    isVerticalSizeCompact: isVerticalSizeCompact
+                )
+                let tier = NaraLayoutTier.resolve(
+                    width: viewport.width,
+                    height: viewport.height,
+                    isVerticalSizeCompact: viewport.isVerticalSizeCompact
+                )
+                let isCompactLandscape = NaraLayoutTier.isCompactLandscape(
+                    height: viewport.height,
+                    isVerticalSizeCompact: viewport.isVerticalSizeCompact
+                )
+                shell(
+                    layout: AgentFlowTabLayout(windowWidth: resolvedSize.width),
+                    tier: tier,
+                    isCompactLandscape: isCompactLandscape,
+                    containerSize: resolvedSize
+                )
+                .onChange(of: viewport, initial: true) { _, next in
+                    layoutState.resize(
+                        width: next.width,
+                        height: next.height,
+                        isVerticalSizeCompact: next.isVerticalSizeCompact,
+                        isOnChat: isOnChat
+                    )
+                }
+                .onPreferenceChange(NaraExpandedQuestionDockPreferenceKey.self) { expanded in
+                    hasExpandedQuestionDock = expanded
+                }
+                .environment(\.naraLayoutTier, tier)
+                .environment(\.naraIsCompactLandscape, isCompactLandscape)
             }
-            .onPreferenceChange(NaraExpandedQuestionDockPreferenceKey.self) { expanded in
-                hasExpandedQuestionDock = expanded
-            }
-            .environment(\.naraLayoutTier, tier)
-            .environment(\.naraIsCompactLandscape, isCompactLandscape)
         }
         .padding(.top, controlsInset)
         #if os(iOS)

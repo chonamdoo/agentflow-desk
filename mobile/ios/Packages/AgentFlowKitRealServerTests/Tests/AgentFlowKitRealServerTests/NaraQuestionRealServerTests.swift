@@ -5,7 +5,6 @@ import Foundation
 import XCTest
 
 final class NaraQuestionRealServerTests: XCTestCase {
-    private static let defaultServerBinary = "/Users/namdoo/.agentflow-orch/local-preview/af-desk-server"
     private static let testToken = "af_test_token_0123456789abcdef0123456789abcdef"
 
     func testLiveDeskApiClientSessionAndQuestionRefusalFlow() async throws {
@@ -66,7 +65,7 @@ final class NaraQuestionRealServerTests: XCTestCase {
         )
         try await profileStore.saveProfile(profile, bearerToken: Self.testToken)
         _ = try await profileStore.selectProfile(id: profile.id)
-        let repository = LiveAgentFlowRepository(apiClient: apiClient, profileStore: profileStore, signer: StubSigner())
+        let repository = LiveAgentFlowRepository(apiClient: apiClient, profileStore: profileStore, signer: RealServerStubSigner())
 
         let projectsBefore = try await repository.fetchProjects()
         XCTAssertTrue(projectsBefore.isEmpty)
@@ -114,7 +113,7 @@ final class NaraQuestionRealServerTests: XCTestCase {
         )
         try await readonlyStore.saveProfile(readonlyProfile, bearerToken: Self.testToken)
         _ = try await readonlyStore.selectProfile(id: readonlyProfile.id)
-        let readonlyRepository = LiveAgentFlowRepository(apiClient: apiClient, profileStore: readonlyStore, signer: StubSigner())
+        let readonlyRepository = LiveAgentFlowRepository(apiClient: apiClient, profileStore: readonlyStore, signer: RealServerStubSigner())
         do {
             try await readonlyRepository.respondToSessionQuestion(
                 sessionId: "missing-session",
@@ -131,56 +130,84 @@ final class NaraQuestionRealServerTests: XCTestCase {
         createSessionRequest.setValue("Bearer \(Self.testToken)", forHTTPHeaderField: "Authorization")
         createSessionRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         createSessionRequest.httpBody = try JSONSerialization.data(withJSONObject: [
+            "provider": "claude",
+            "role": "worker",
+            "autonomy": "supervised",
+            "cwd": projectDir.path,
             "projectId": createdProjectId,
             "title": "Wave3Probe"
         ])
         let (createSessionData, createSessionResponse) = try await URLSession.shared.data(for: createSessionRequest)
-        if let sessionHTTP = createSessionResponse as? HTTPURLResponse,
-           (200...299).contains(sessionHTTP.statusCode),
-           let sessionJSON = try JSONSerialization.jsonObject(with: createSessionData) as? [String: Any],
-           let sessionObj = sessionJSON["session"] as? [String: Any],
-           let sessionId = sessionObj["id"] as? String {
-            let detail = try await repository.fetchSessionDetail(sessionId: sessionId)
-            XCTAssertEqual(detail.session.id, sessionId)
-            do {
-                try await repository.respondToSessionQuestion(
-                    sessionId: sessionId,
-                    requestId: "missing-request",
-                    response: .cancel
-                )
-                XCTFail("Expected server refusal for missing question request")
-            } catch DomainError.serverRefused(let code, let message) {
-                let phase = SessionQuestionPhase.refusal(code: code, message: message)
-                XCTAssertFalse(phase.acceptsInput)
-                if case .closed = phase {} else {
-                    XCTFail("Expected .closed phase for \(String(describing: code)), got \(phase)")
-                }
+        let sessionHTTP = try XCTUnwrap(createSessionResponse as? HTTPURLResponse)
+        XCTAssertTrue(
+            (200...299).contains(sessionHTTP.statusCode),
+            "POST /api/sessions failed (\(sessionHTTP.statusCode)): \(String(decoding: createSessionData, as: UTF8.self))"
+        )
+        let sessionJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: createSessionData) as? [String: Any])
+        let sessionObj = sessionJSON["session"] as? [String: Any]
+        let sessionId = try XCTUnwrap((sessionJSON["sessionId"] as? String) ?? (sessionObj?["id"] as? String))
+        let detail = try await repository.fetchSessionDetail(sessionId: sessionId)
+        XCTAssertEqual(detail.session.id, sessionId)
+        do {
+            try await repository.respondToSessionQuestion(
+                sessionId: sessionId,
+                requestId: "missing-request",
+                response: .cancel
+            )
+            XCTFail("Expected server refusal for missing question request")
+        } catch DomainError.serverRefused(let code, let message) {
+            let phase = SessionQuestionPhase.refusal(code: code, message: message)
+            XCTAssertFalse(phase.acceptsInput)
+            if case .closed = phase {} else {
+                XCTFail("Expected .closed phase for \(String(describing: code)), got \(phase)")
             }
         }
+    }
+
+    private func locateRepoRoot() -> URL? {
+        var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        for _ in 0..<10 {
+            let candidate = cursor.appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true)
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                return cursor
+            }
+            cursor.deleteLastPathComponent()
+        }
+        return nil
     }
 
     private func resolveServerBinary() throws -> URL {
-        let envPath = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let candidatePath = (envPath?.isEmpty == false ? envPath! : Self.defaultServerBinary)
-        let url = URL(fileURLWithPath: candidatePath)
-        guard FileManager.default.isExecutableFile(atPath: url.path) else {
+        let fm = FileManager.default
+        if let envPath = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envPath.isEmpty {
+            let url = URL(fileURLWithPath: envPath)
+            if fm.isExecutableFile(atPath: url.path) {
+                return url
+            }
             throw NSError(
                 domain: "NaraQuestionRealServerTests",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Executable af-desk-server not found at \(url.path)"]
+                userInfo: [NSLocalizedDescriptionKey: "AFDESK_SERVER_BIN is not executable at \(url.path)"]
             )
         }
-        return url
+        if let repoRoot = locateRepoRoot() {
+            for rel in ["server-rs/target/debug/af-desk-server", "server-rs/target/release/af-desk-server"] {
+                let candidate = repoRoot.appendingPathComponent(rel, isDirectory: false)
+                if fm.isExecutableFile(atPath: candidate.path) {
+                    return candidate
+                }
+            }
+        }
+        throw NSError(
+            domain: "NaraQuestionRealServerTests",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "No af-desk-server binary found via AFDESK_SERVER_BIN or server-rs/target/{debug,release}/af-desk-server"]
+        )
     }
 
     private func resolveMigrationsDirectory() throws -> URL {
-        var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        for _ in 0..<8 {
-            let candidate = cursor.appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true)
-            if FileManager.default.fileExists(atPath: candidate.path) {
-                return candidate
-            }
-            cursor.deleteLastPathComponent()
+        if let repoRoot = locateRepoRoot() {
+            return repoRoot.appendingPathComponent("server-rs/crates/af-desk-db/migrations", isDirectory: true)
         }
         throw NSError(
             domain: "NaraQuestionRealServerTests",

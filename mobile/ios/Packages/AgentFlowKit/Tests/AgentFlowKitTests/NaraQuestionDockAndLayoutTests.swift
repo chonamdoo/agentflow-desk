@@ -1,6 +1,7 @@
 @testable import AgentFlowAGUI
 @testable import AgentFlowDesignSystem
 @testable import AgentFlowDomain
+@testable import AgentFlowFeatures
 import XCTest
 
 final class NaraQuestionDockAndLayoutTests: XCTestCase {
@@ -132,20 +133,130 @@ final class NaraQuestionDockAndLayoutTests: XCTestCase {
         )
         XCTAssertLessThan(cappedBody, portraitBody)
         XCTAssertLessThanOrEqual(cappedBody, 208)
-        XCTAssertLessThanOrEqual(cappedBody, 375 - 176)
+        XCTAssertLessThanOrEqual(
+            cappedBody + NaraQuestionDockState.chromeOverhead(viewportHeight: 375, isCompactLandscape: true),
+            375
+        )
+    }
 
-        let capped = NaraQuestionDockState.maxOptionListHeight(
-            viewportHeight: 375,
+    func testKeyboardOpenViewportPreservesShellTierAndOrientation() {
+        let ipadWideFull = CGSize(width: 1180, height: 820)
+        let ipadWideKeyboard = CGSize(width: 1180, height: 410)
+        let resolvedWide = NaraViewportKey.preferredSize(ignoringKeyboard: ipadWideFull, fallback: ipadWideKeyboard)
+        XCTAssertEqual(NaraLayoutTier.resolve(width: resolvedWide.width, height: resolvedWide.height), .wide)
+        XCTAssertFalse(NaraLayoutTier.isCompactLandscape(height: resolvedWide.height))
+
+        let ipadMediumFull = CGSize(width: 1024, height: 768)
+        let ipadMediumKeyboard = CGSize(width: 1024, height: 380)
+        let resolvedMedium = NaraViewportKey.preferredSize(ignoringKeyboard: ipadMediumFull, fallback: ipadMediumKeyboard)
+        XCTAssertEqual(NaraLayoutTier.resolve(width: resolvedMedium.width, height: resolvedMedium.height), .medium)
+        XCTAssertFalse(NaraLayoutTier.isCompactLandscape(height: resolvedMedium.height))
+
+        let sePortraitFull = CGSize(width: 375, height: 667)
+        let sePortraitKeyboard = CGSize(width: 375, height: 350)
+        let resolvedSE = NaraViewportKey.preferredSize(ignoringKeyboard: sePortraitFull, fallback: sePortraitKeyboard)
+        XCTAssertEqual(NaraLayoutTier.resolve(width: resolvedSE.width, height: resolvedSE.height), .phone)
+        XCTAssertFalse(NaraLayoutTier.isCompactLandscape(height: resolvedSE.height))
+
+        let fallback = NaraViewportKey.preferredSize(ignoringKeyboard: .zero, fallback: ipadWideFull)
+        XCTAssertEqual(fallback, ipadWideFull)
+    }
+
+    func testTightKeyboardHeightBudgetFitsWithoutClippingAndCollapsesWhenFocused() {
+        XCTAssertTrue(NaraQuestionDockState.isTightKeyboard(viewportHeight: 160))
+        XCTAssertTrue(NaraQuestionDockState.isTightKeyboard(viewportHeight: 143))
+        XCTAssertFalse(NaraQuestionDockState.isTightKeyboard(viewportHeight: 340))
+        XCTAssertFalse(NaraQuestionDockState.isTightKeyboard(viewportHeight: 0))
+
+        for (height, compact) in [(160 as CGFloat, true), (143, true), (120, true), (250, false), (340, false)] {
+            let body = NaraQuestionDockState.maxCardBodyHeight(
+                viewportHeight: height,
+                isPhone: true,
+                isCompactLandscape: compact
+            )
+            let overhead = NaraQuestionDockState.chromeOverhead(
+                viewportHeight: height,
+                isCompactLandscape: compact
+            )
+            XCTAssertGreaterThanOrEqual(body, 0)
+            XCTAssertLessThanOrEqual(body + overhead, height, "height=\(height)")
+        }
+
+        XCTAssertTrue(NaraQuestionDockState.shouldCollapseBodyForTightFocus(
+            viewportHeight: 130,
             isPhone: true,
-            isCompactLandscape: true
-        )
-        let portrait = NaraQuestionDockState.maxOptionListHeight(
-            viewportHeight: 844,
+            isCompactLandscape: true,
+            isTextInputFocused: true
+        ))
+        XCTAssertFalse(NaraQuestionDockState.shouldCollapseBodyForTightFocus(
+            viewportHeight: 130,
             isPhone: true,
-            isCompactLandscape: false
+            isCompactLandscape: true,
+            isTextInputFocused: false
+        ))
+        XCTAssertFalse(NaraQuestionDockState.shouldCollapseBodyForTightFocus(
+            viewportHeight: 160,
+            isPhone: true,
+            isCompactLandscape: true,
+            isTextInputFocused: true
+        ))
+    }
+
+    @MainActor
+    func testBottomTabsRestoreOnRootAndStayHiddenOnPushedTaskRoute() {
+        let router = AppRouter()
+        let phoneLayout = AgentFlowTabLayout(windowWidth: 375)
+        XCTAssertEqual(router.shellVisibility(layout: phoneLayout, keyboardVisible: false), .tabs)
+        XCTAssertEqual(router.shellVisibility(layout: phoneLayout, keyboardVisible: true), .hidden)
+
+        var compactState = NaraLayoutFoldState(width: 667, height: 375, isVerticalSizeCompact: true)
+        compactState.resize(width: 667, height: 375, isVerticalSizeCompact: true, isOnChat: true)
+        XCTAssertFalse(compactState.showsBottomTabs(hasExpandedAskOrQuestion: true))
+        XCTAssertTrue(compactState.showsBottomTabs(hasExpandedAskOrQuestion: false))
+
+        router.push(.projectSession(projectId: "p1", sessionId: "s1", projectName: "App", initialTitle: "Chat"))
+        XCTAssertEqual(router.shellDepth, .task)
+        XCTAssertEqual(router.shellVisibility(layout: phoneLayout, keyboardVisible: false), .hidden)
+    }
+
+    func testDismissedQuestionSettlesAsClosedInsteadOfSent() {
+        let item = SessionUserQuestion(
+            id: "u-cancel",
+            requestId: "req-cancel",
+            status: .pending,
+            questions: [SessionQuestion(id: "q0", prompt: "닫을까요?", options: [SessionQuestionOption(id: "a", label: "예")])],
+            mcpServer: "docs"
         )
-        XCTAssertLessThan(capped, portrait)
-        XCTAssertLessThanOrEqual(capped, 140)
+        let reducer = ProjectSessionReducer()
+        let initial = ProjectSessionState(sessionId: "s1", userQuestions: [item])
+        let dismissed = reducer.reduce(state: initial, intent: .dismissQuestion(requestId: "req-cancel"))
+        XCTAssertEqual(dismissed.state.questionPhases["req-cancel"], .sending)
+        XCTAssertEqual(
+            dismissed.effects,
+            [.postQuestionResponse(sessionId: "s1", requestId: "req-cancel", response: .cancel)]
+        )
+        let settled = reducer.reduce(
+            state: dismissed.state,
+            intent: .questionSettled(sessionId: "s1", requestId: "req-cancel", cancelled: true)
+        )
+        XCTAssertEqual(settled.state.questionPhases["req-cancel"], .closed("답하지 않고 닫힌 질문입니다."))
+        XCTAssertFalse(settled.state.questionPhases["req-cancel"]?.acceptsInput ?? true)
+    }
+
+    @MainActor
+    func testQuestionBlockedReasonCoversEstopHostModeAndArchived() {
+        XCTAssertNotNil(SessionQuestionCard.blockedReason(
+            sessionScope: .standard, isConnected: true, estopActive: true, hostMode: nil, isArchived: false
+        ))
+        XCTAssertNotNil(SessionQuestionCard.blockedReason(
+            sessionScope: .standard, isConnected: true, estopActive: false, hostMode: .quarantine, isArchived: false
+        ))
+        XCTAssertNotNil(SessionQuestionCard.blockedReason(
+            sessionScope: .standard, isConnected: true, estopActive: false, hostMode: .adopting, isArchived: false
+        ))
+        XCTAssertNotNil(SessionQuestionCard.blockedReason(
+            sessionScope: .standard, isConnected: true, estopActive: false, hostMode: nil, isArchived: true
+        ))
     }
 
     func testDockKeysIsolateReusedBlockIdsAndDraftSyncsMultiSelectAndSingleSelect() {

@@ -105,7 +105,7 @@ public struct EvidenceListView: View {
             if let activeSelection {
                 pane(selection: activeSelection, projects: projectItems, runs: allRuns, palette: palette)
                     .id(activeSelection)
-            } else if projectListWidth != nil {
+            } else if effectiveProjectListWidth != nil {
                 Color.clear
             }
         }

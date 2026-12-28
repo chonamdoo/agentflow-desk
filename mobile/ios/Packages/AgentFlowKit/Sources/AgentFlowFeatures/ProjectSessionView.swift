@@ -759,6 +759,9 @@ public struct ProjectSessionView: View {
                         .padding(.horizontal, AgentFlowSpace.u4)
                     }
                 }
+                let dockStopAction: (() -> Void)? = (canCompose && !disconnected && !state.accessState.isUnavailable && !state.isInterrupting && isTurnInFlight) ? {
+                    requestStopConfirmation(isTurnInFlight: true)
+                } : nil
                 if let dockedRespond {
                     let respondKey = NaraQuestionDockKey.respond(requestId: dockedRespond.requestId)
                     let respondArchived = (state.session ?? cachedSession)?.isArchived == true
@@ -783,9 +786,7 @@ public struct ProjectSessionView: View {
                         isCompactLandscape: isCompactLandscape,
                         viewportHeight: sessionViewportHeight,
                         isStopping: state.isInterrupting,
-                        onStop: (canCompose && !disconnected && !state.accessState.isUnavailable && !state.isInterrupting && isTurnInFlight) ? {
-                            requestStopConfirmation(isTurnInFlight: true)
-                        } : nil,
+                        onStop: dockStopAction,
                         send: { store.send($0) }
                     )
                     .frame(maxWidth: layoutTier == .phone ? .infinity : AgentFlowComponentSize.composerMaxWidth)
@@ -793,11 +794,14 @@ public struct ProjectSessionView: View {
                     .hidesScrollToEndPill(id: "question-\(dockedRespond.requestId)", while: true)
                 } else if let dockedA2Ui {
                     let a2uiKey = NaraQuestionDockKey.a2ui(messageId: dockedA2Ui.messageId, blockId: dockedA2Ui.payload.id)
-                    let a2uiEditLocked = isReadonlyScope
-                        || estopActive
-                        || hostMode == .quarantine
-                        || hostMode == .adopting
-                        || (state.session ?? cachedSession)?.isArchived == true
+                    let a2uiArchived = (state.session ?? cachedSession)?.isArchived == true
+                    let a2uiScope: MobileScope? = isReadonlyScope ? (sessionScope == nil ? nil : .readonly) : sessionScope
+                    let a2uiEditLocked = SessionQuestionCard.editLocked(
+                        sessionScope: a2uiScope,
+                        estopActive: estopActive,
+                        hostMode: hostMode,
+                        isArchived: a2uiArchived
+                    )
                         || state.accessState.isUnavailable
                         || state.isDeleted
                     let a2uiSendLocked = !canCompose
@@ -805,15 +809,21 @@ public struct ProjectSessionView: View {
                         || isTurnInFlight
                         || state.isDeleted
                         || state.isSendBusy
+                    let a2uiBlockedReason = SessionQuestionCard.blockedReason(
+                        sessionScope: a2uiScope,
+                        isConnected: !disconnected,
+                        estopActive: estopActive,
+                        hostMode: hostMode,
+                        isArchived: a2uiArchived
+                    )
                     NaraQuestionDock(
                         payload: dockedA2Ui.payload,
                         state: questionDockBinding(for: a2uiKey),
                         isLocked: a2uiEditLocked,
                         isSendLocked: a2uiSendLocked,
                         isSending: state.isSendBusy,
-                        blockedReason: a2uiEditLocked
-                            ? (isReadonlyScope ? "보기 전용으로 연결된 기기에서는 질문에 답할 수 없습니다." : nil)
-                            : (disconnected ? "Nara 연결이 끊겨 답을 보낼 수 없습니다. 다시 연결한 뒤 답해 주세요." : nil),
+                        isStopping: state.isInterrupting,
+                        blockedReason: a2uiBlockedReason,
                         isCompactLandscape: isCompactLandscape,
                         viewportHeight: sessionViewportHeight,
                         onSubmit: { result in
@@ -821,7 +831,8 @@ public struct ProjectSessionView: View {
                             pendingChoiceDockKey = a2uiKey
                             pendingChoiceBlockId = dockedA2Ui.messageId
                             store.send(.submitChoice(text))
-                        }
+                        },
+                        onStop: dockStopAction
                     )
                     .frame(maxWidth: layoutTier == .phone ? .infinity : AgentFlowComponentSize.composerMaxWidth)
                     .frame(maxWidth: .infinity)
@@ -2373,119 +2384,122 @@ public struct ProjectSessionView: View {
                 providers: providers
             )
         return NavigationStack {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                if let banner = Self.sideChatBanner(unavailableMessage: unavailableMessage, sideChatError: sideChatError) {
-                    if let identifier = banner.identifier {
-                        RefusalNoticeBanner(title: banner.title, detail: banner.detail)
-                            .accessibilityIdentifier(identifier)
-                    } else {
-                        RefusalNoticeBanner(title: banner.title, detail: banner.detail)
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    if let banner = Self.sideChatBanner(unavailableMessage: unavailableMessage, sideChatError: sideChatError) {
+                        if let identifier = banner.identifier {
+                            RefusalNoticeBanner(title: banner.title, detail: banner.detail)
+                                .accessibilityIdentifier(identifier)
+                        } else {
+                            RefusalNoticeBanner(title: banner.title, detail: banner.detail)
+                        }
                     }
-                }
-                Text("원본 대화 흐름은 그대로 두고 곁에서 따로 질문해요.")
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg3)
-                TextField(
-                    "궁금한 내용을 입력해 주세요",
-                    text: SafeTextInput.binding($sideChatQuestionDraft, isLocked: isCreatingSideChat),
-                    axis: .vertical
-                )
-                    .lineLimit(3...8)
-                    .font(AgentFlowFont.ui)
-                    .foregroundStyle(palette.fg)
-                    .focused($sideChatFieldFocused)
-                    .padding(AgentFlowSpace.u3)
-                    .background(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                            .fill(palette.s2)
+                    Text("원본 대화 흐름은 그대로 두고 곁에서 따로 질문해요.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                    TextField(
+                        "궁금한 내용을 입력해 주세요",
+                        text: SafeTextInput.binding($sideChatQuestionDraft, isLocked: isCreatingSideChat),
+                        axis: .vertical
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                            .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
-                    )
-                    .safeTextInputLocked(isCreatingSideChat, isFocused: sideChatFieldFocused) {
-                        sideChatFieldFocused = false
-                    }
-                    .accessibilityIdentifier("session-side-chat-field")
-                Button {
-                    guard !trimmed.isEmpty, !isCreatingSideChat else { return }
-                    let liveSession = store.state.session ?? cachedSession
-                    let liveDisconnected = isDisconnected(state: store.state)
-                    let liveWritable = canCompose && !liveDisconnected && liveSession?.isArchived != true
-                    let liveCapabilities = projectsStore?.state.serverCapabilities
-                    guard Self.canOpenSideChat(
-                        writable: liveWritable,
-                        hasProjectRepository: projectRepository != nil,
-                        session: liveSession,
-                        capabilities: liveCapabilities,
-                        providers: providers
-                    ), let projectRepository else {
-                        sideChatError = Self.sideChatUnavailableReason(
+                        .lineLimit(3...8)
+                        .font(AgentFlowFont.ui)
+                        .foregroundStyle(palette.fg)
+                        .focused($sideChatFieldFocused)
+                        .padding(AgentFlowSpace.u3)
+                        .background(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                .fill(palette.s2)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
+                        )
+                        .safeTextInputLocked(isCreatingSideChat, isFocused: sideChatFieldFocused) {
+                            sideChatFieldFocused = false
+                        }
+                        .accessibilityIdentifier("session-side-chat-field")
+                    Button {
+                        guard !trimmed.isEmpty, !isCreatingSideChat else { return }
+                        let liveSession = store.state.session ?? cachedSession
+                        let liveDisconnected = isDisconnected(state: store.state)
+                        let liveWritable = canCompose && !liveDisconnected && liveSession?.isArchived != true
+                        let liveCapabilities = projectsStore?.state.serverCapabilities
+                        guard Self.canOpenSideChat(
                             writable: liveWritable,
                             hasProjectRepository: projectRepository != nil,
                             session: liveSession,
                             capabilities: liveCapabilities,
                             providers: providers
+                        ), let projectRepository else {
+                            sideChatError = Self.sideChatUnavailableReason(
+                                writable: liveWritable,
+                                hasProjectRepository: projectRepository != nil,
+                                session: liveSession,
+                                capabilities: liveCapabilities,
+                                providers: providers
+                            )
+                            return
+                        }
+                        sideChatRequestGeneration &+= 1
+                        let requestContext = SideActionRequestContext(
+                            generation: sideChatRequestGeneration,
+                            sessionId: currentEffectiveSessionId,
+                            hostId: currentEffectiveHostId,
+                            authContextKey: currentEffectiveAuthContextKey,
+                            targetId: target.id
                         )
-                        return
-                    }
-                    sideChatRequestGeneration &+= 1
-                    let requestContext = SideActionRequestContext(
-                        generation: sideChatRequestGeneration,
-                        sessionId: currentEffectiveSessionId,
-                        hostId: currentEffectiveHostId,
-                        authContextKey: currentEffectiveAuthContextKey,
-                        targetId: target.id
-                    )
-                    isCreatingSideChat = true
-                    sideChatError = nil
-                    Task {
-                        defer {
-                            if sideChatRequestGeneration == requestContext.generation {
-                                isCreatingSideChat = false
+                        isCreatingSideChat = true
+                        sideChatError = nil
+                        Task {
+                            defer {
+                                if sideChatRequestGeneration == requestContext.generation {
+                                    isCreatingSideChat = false
+                                }
+                            }
+                            do {
+                                let created = try await projectRepository.createSideChat(
+                                    sessionId: requestContext.sessionId,
+                                    turnId: target.turnId,
+                                    question: trimmed
+                                )
+                                guard requestContext.matches(
+                                    currentGeneration: sideChatRequestGeneration,
+                                    currentSessionId: currentEffectiveSessionId,
+                                    currentHostId: currentEffectiveHostId,
+                                    currentAuthContextKey: currentEffectiveAuthContextKey,
+                                    currentTargetId: sideChatTarget?.id,
+                                    isDisconnected: isDisconnected(state: store.state),
+                                    requiresRepair: connectionStore?.state.requiresRepair == true
+                                ) else { return }
+                                sideChatTarget = nil
+                                sideChatQuestionDraft = ""
+                                onOpenSideChat?(created)
+                            } catch {
+                                guard requestContext.matches(
+                                    currentGeneration: sideChatRequestGeneration,
+                                    currentSessionId: currentEffectiveSessionId,
+                                    currentHostId: currentEffectiveHostId,
+                                    currentAuthContextKey: currentEffectiveAuthContextKey,
+                                    currentTargetId: sideChatTarget?.id,
+                                    isDisconnected: isDisconnected(state: store.state),
+                                    requiresRepair: connectionStore?.state.requiresRepair == true
+                                ) else { return }
+                                sideChatError = UserFacingCopy.errorMessageKo(error)
                             }
                         }
-                        do {
-                            let created = try await projectRepository.createSideChat(
-                                sessionId: requestContext.sessionId,
-                                turnId: target.turnId,
-                                question: trimmed
-                            )
-                            guard requestContext.matches(
-                                currentGeneration: sideChatRequestGeneration,
-                                currentSessionId: currentEffectiveSessionId,
-                                currentHostId: currentEffectiveHostId,
-                                currentAuthContextKey: currentEffectiveAuthContextKey,
-                                currentTargetId: sideChatTarget?.id,
-                                isDisconnected: isDisconnected(state: store.state),
-                                requiresRepair: connectionStore?.state.requiresRepair == true
-                            ) else { return }
-                            sideChatTarget = nil
-                            sideChatQuestionDraft = ""
-                            onOpenSideChat?(created)
-                        } catch {
-                            guard requestContext.matches(
-                                currentGeneration: sideChatRequestGeneration,
-                                currentSessionId: currentEffectiveSessionId,
-                                currentHostId: currentEffectiveHostId,
-                                currentAuthContextKey: currentEffectiveAuthContextKey,
-                                currentTargetId: sideChatTarget?.id,
-                                isDisconnected: isDisconnected(state: store.state),
-                                requiresRepair: connectionStore?.state.requiresRepair == true
-                            ) else { return }
-                            sideChatError = UserFacingCopy.errorMessageKo(error)
-                        }
+                    } label: {
+                        Text(isCreatingSideChat ? "만드는 중…" : "곁가지 질문 시작")
+                            .frame(maxWidth: .infinity)
                     }
-                } label: {
-                    Text(isCreatingSideChat ? "만드는 중…" : "곁가지 질문 시작")
-                        .frame(maxWidth: .infinity)
+                    .buttonStyle(AchromaticPrimaryButtonStyle())
+                    .disabled(trimmed.isEmpty || isCreatingSideChat || !sideChatAllowed)
+                    .accessibilityIdentifier("session-side-chat-submit")
                 }
-                .buttonStyle(AchromaticPrimaryButtonStyle())
-                .disabled(trimmed.isEmpty || isCreatingSideChat || !sideChatAllowed)
-                .accessibilityIdentifier("session-side-chat-submit")
-                Spacer(minLength: 0)
+                .padding(AgentFlowSpace.u4)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(AgentFlowSpace.u4)
+            .scrollDismissesKeyboard(.interactively)
             .screenBackground(palette)
             .navigationTitle("곁가지 질문")
             #if os(iOS)

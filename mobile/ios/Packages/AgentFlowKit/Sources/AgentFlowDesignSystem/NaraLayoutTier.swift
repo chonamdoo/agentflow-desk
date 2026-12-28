@@ -273,6 +273,13 @@ public struct NaraViewportKey: Equatable, Sendable {
         self.height = height
         self.isVerticalSizeCompact = isVerticalSizeCompact
     }
+
+    public static func preferredSize(ignoringKeyboard: CGSize, fallback: CGSize) -> CGSize {
+        if ignoringKeyboard.width > 0 && ignoringKeyboard.height > 0 {
+            return ignoringKeyboard
+        }
+        return fallback
+    }
 }
 
 private struct NaraLayoutTierKey: EnvironmentKey {

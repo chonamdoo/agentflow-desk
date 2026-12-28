@@ -126,9 +126,14 @@ public struct SessionQuestionCard: View {
                     let text = values.map(question.displayAnswer).joined(separator: ", ")
                     return NaraQuestionAnswerLine(question: question.prompt, answer: text)
                 }
-                NaraQuestionSummaryCard(lines: lines, note: settledNote)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("session-question-\(item.requestId)")
+                if item.status == .cancelled && lines.allSatisfy({ $0.answer.isEmpty }) {
+                    NaraNote(message: settledNote ?? NaraQuestionDockCopy.closedNotice, tone: .neutral)
+                        .accessibilityIdentifier("session-question-\(item.requestId)")
+                } else {
+                    NaraQuestionSummaryCard(lines: lines, note: settledNote)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("session-question-\(item.requestId)")
+                }
             } else if case .closed(let message) = phase {
                 NaraNote(message: message.isEmpty ? NaraQuestionDockCopy.closedNotice : message, tone: .neutral)
                     .accessibilityIdentifier("session-question-\(item.requestId)")

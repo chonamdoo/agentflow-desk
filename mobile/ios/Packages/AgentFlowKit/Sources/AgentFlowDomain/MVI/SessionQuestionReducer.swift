@@ -52,12 +52,12 @@ extension ProjectSessionReducer {
             }
             return Self.sendQuestionResponse(.cancel, requestId: requestId, in: next)
 
-        case .questionSettled(let settledSessionId, let requestId):
+        case .questionSettled(let settledSessionId, let requestId, let cancelled):
             guard next.sessionId == settledSessionId, next.questionPhases[requestId] == .sending else {
                 return ReduceResult(state: next)
             }
             next.isOffline = false
-            next.questionPhases[requestId] = .sent
+            next.questionPhases[requestId] = cancelled ? .closed("답하지 않고 닫힌 질문입니다.") : .sent
             return Self.scheduleSubagentResync(in: next)
 
         case .questionFailed(let failedSessionId, let requestId, let code, let message):
