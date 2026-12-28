@@ -7,6 +7,7 @@ import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ParityPermissionPolicy
 import com.agentflow.mobile.core.model.ProjectAddReceipt
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ReviewFloorOutcome
 import com.agentflow.mobile.core.model.ReviewFloorValue
 import com.agentflow.mobile.domain.repository.AfParityRepository
@@ -191,6 +192,7 @@ class AfParityViewModel @Inject constructor(
     suspend fun createEmptyProjectAwait(
         name: String,
         parentDir: String? = null,
+        projectMode: ProjectMode? = null,
     ): Result<EmptyProjectOutcome> {
         val host = boundHost ?: return Result.failure(IllegalStateException("연결된 호스트가 없습니다."))
         if (!_state.value.writable) return Result.failure(IllegalStateException("읽기 전용 연결입니다."))
@@ -205,7 +207,7 @@ class AfParityViewModel @Inject constructor(
             )
         }
         return try {
-            repository.createEmptyProject(host, name, parentDir).fold(
+            repository.createEmptyProject(host, name, parentDir, projectMode).fold(
                 onSuccess = { outcome ->
                     if (generation != expectedGen || boundHost != host) {
                         return@fold Result.failure(

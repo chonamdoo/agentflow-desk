@@ -52,6 +52,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ModelServiceTier
 import com.agentflow.mobile.core.model.ProviderDirectory
 import kotlinx.coroutines.ensureActive
 
@@ -89,6 +90,44 @@ internal fun formatEffortCaptionKo(effort: String?): String =
         else -> "선택한 값을 적용합니다"
     }
 
+internal fun activeServiceTiers(option: ChatModelOption?): List<ModelServiceTier> =
+    option?.serviceTiers.orEmpty()
+        .filter { tier ->
+            val id = tier.id.trim().lowercase()
+            id.isNotEmpty() && id != "standard"
+        }
+        .distinctBy { it.id.trim().lowercase() }
+
+internal fun formatServiceTierLabelKo(tierId: String?, fallbackLabel: String? = null): String =
+    when (tierId?.trim()?.lowercase().orEmpty()) {
+        "", "standard" -> "보통"
+        "fast" -> "빠름"
+        "ultrafast" -> "초고속"
+        else -> fallbackLabel?.trim()?.takeIf { it.isNotEmpty() } ?: tierId!!.trim()
+    }
+
+internal fun formatServiceTierSuffixKo(option: ChatModelOption?): String? {
+    val tierId = option?.serviceTier?.trim()?.lowercase()
+        ?.takeIf { it.isNotEmpty() && it != "standard" }
+        ?: return null
+    val matched = activeServiceTiers(option).firstOrNull {
+        it.id.trim().equals(tierId, ignoreCase = true)
+    } ?: return null
+    return formatServiceTierLabelKo(matched.id, matched.label)
+}
+
+internal fun resolveSelectedServiceTier(
+    option: ChatModelOption,
+    currentSelected: ChatModelOption?,
+): String? {
+    val candidate = currentSelected?.serviceTier?.trim()?.lowercase()
+        ?.takeIf { it.isNotEmpty() && it != "standard" }
+        ?: return null
+    return candidate.takeIf { value ->
+        activeServiceTiers(option).any { it.id.trim().equals(value, ignoreCase = true) }
+    }
+}
+
 internal fun groupModelsByProvider(
     models: List<ChatModelOption>,
     providers: ProviderDirectory = ProviderDirectory(),
@@ -108,22 +147,25 @@ internal fun resolveModelSelectionWithEffort(
     option: ChatModelOption,
     currentSelected: ChatModelOption?,
 ): ChatModelOption {
-    if (option.efforts.isEmpty()) {
-        return option.copy(effort = null, clearEffort = false)
+    val nextTier = resolveSelectedServiceTier(option, currentSelected)
+    val shouldClearTier = nextTier == null && currentSelected?.serviceTier != null
+    val withTier = option.copy(serviceTier = nextTier, clearServiceTier = shouldClearTier)
+    if (withTier.efforts.isEmpty()) {
+        return withTier.copy(effort = null, clearEffort = false)
     }
     val preserved = currentSelected
-        ?.takeIf { it.accountId == option.accountId && it.model == option.model }
+        ?.takeIf { it.accountId == withTier.accountId && it.model == withTier.model }
         ?.effort
-        ?.takeIf { candidate -> option.efforts.any { it.equals(candidate, ignoreCase = true) } }
+        ?.takeIf { candidate -> withTier.efforts.any { it.equals(candidate, ignoreCase = true) } }
     if (preserved != null) {
-        return option.withEffort(preserved)
+        return withTier.withEffort(preserved)
     }
-    val fallback = option.defaultEffort
-        ?.takeIf { candidate -> option.efforts.any { it.equals(candidate, ignoreCase = true) } }
+    val fallback = withTier.defaultEffort
+        ?.takeIf { candidate -> withTier.efforts.any { it.equals(candidate, ignoreCase = true) } }
     return if (fallback != null) {
-        option.withEffort(fallback)
+        withTier.withEffort(fallback)
     } else {
-        option.copy(effort = null, clearEffort = false)
+        withTier.copy(effort = null, clearEffort = false)
     }
 }
 
@@ -139,8 +181,15 @@ internal fun reconcileSelectedModelWithCatalog(
     } ?: return selected
     val validEffort = selected.effort
         ?.takeIf { candidate -> matched.efforts.any { it.equals(candidate, ignoreCase = true) } }
-    val shouldClear = validEffort == null && (selected.clearEffort || selected.effort != null)
-    val reconciled = matched.copy(effort = validEffort, clearEffort = shouldClear)
+    val shouldClearEffort = validEffort == null && (selected.clearEffort || selected.effort != null)
+    val validTier = resolveSelectedServiceTier(matched, selected)
+    val shouldClearTier = validTier == null && (selected.clearServiceTier || selected.serviceTier != null)
+    val reconciled = matched.copy(
+        effort = validEffort,
+        clearEffort = shouldClearEffort,
+        serviceTier = validTier,
+        clearServiceTier = shouldClearTier,
+    )
     return reconciled.takeIf { it != selected }
 }
 
@@ -355,21 +404,28 @@ internal fun ChatModelPickerChips(
                 }
                 .trimStart('·', ' ', '-')
                 .ifBlank { rawWithoutProvider }
+            val speedKo = formatServiceTierSuffixKo(selected)
             val effortMeta = if (!showEffort && effortKo != null) {
                 effortKo
             } else {
                 null
             }
+            val pillMeta = when {
+                effortMeta != null && speedKo != null -> "$effortMeta · $speedKo"
+                speedKo != null -> "· $speedKo"
+                else -> effortMeta
+            }
+            val pillAccessibleLabel = if (speedKo != null) "$labelText · $speedKo" else labelText
             ComposerPickerChip(
                 label = modelDisplayTitle,
-                accessibleLabel = labelText,
+                accessibleLabel = pillAccessibleLabel,
                 actionLabel = actionLabel,
                 enabled = enabled,
                 background = Color.Transparent,
                 showShieldWarning = permission?.isFullAllow == true,
                 providerId = selected?.provider,
                 providerName = selectedProviderName,
-                metaLabel = effortMeta,
+                metaLabel = pillMeta,
                 showChevron = false,
                 modifier = Modifier.weight(1f, fill = false),
                 onClick = onOpenModel,

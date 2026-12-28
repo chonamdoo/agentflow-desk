@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.model.BotDashboardSnapshot
 import com.agentflow.mobile.core.model.BotMemoryDraft
 import com.agentflow.mobile.core.model.EmptyProjectOutcome
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ReviewFloorOutcome
 import com.agentflow.mobile.core.model.ReviewFloorValue
@@ -863,6 +864,62 @@ class AndroidParityRepositoriesTest {
             assertEquals("POST /api/bots/b1/dashboard/restore", "${restoreReq.method} ${restoreReq.path}")
             val restoreReloadReq = server.takeRequest()
             assertEquals("GET /api/bots/b1/dashboard", "${restoreReloadReq.method} ${restoreReloadReq.path}")
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun generalEmptyProjectAccepts201WithoutRegistrationAndRejectsMixedOr200() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val h = Harness(server)
+
+            val mixedErr = h.afRepo.createEmptyProject(
+                h.host,
+                "mixed-proj",
+                projectMode = ProjectMode.MIXED,
+            ).exceptionOrNull() as ParityFailureException
+            assertEquals("invalid_request", mixedErr.code)
+            assertEquals(0, server.requestCount)
+
+            server.enqueue(
+                MockResponse().setResponseCode(201).setBody(
+                    """{"project":{"id":"p-gen","path":"/Users/dev/AgentFlow/notes","isGitRepo":false,"projectMode":"general","codeScopeGlobs":null},"created":true}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"projects":[{"id":"p-gen","path":"/Users/dev/AgentFlow/notes","isGitRepo":false,"projectMode":"general","codeScopeGlobs":null}]}""",
+                ),
+            )
+            val created = h.afRepo.createEmptyProject(
+                h.host,
+                "notes",
+                projectMode = ProjectMode.GENERAL,
+            ).getOrThrow() as EmptyProjectOutcome.Created
+            assertEquals("p-gen", created.receipt.projectId)
+            assertEquals("/Users/dev/AgentFlow/notes", created.receipt.projectPath)
+            assertEquals(ProjectMode.GENERAL, created.receipt.projectMode)
+            assertTrue(created.receipt.verifiedInSnapshot)
+            val req = server.takeRequest()
+            assertEquals("POST /api/projects/empty", "${req.method} ${req.path}")
+            assertEquals("""{"name":"notes","projectMode":"general"}""", req.body.readUtf8())
+            assertEquals("/api/snapshot", server.takeRequest().path)
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"code":0,"stdout":"{}","stderr":"","timedOut":false,"registration":{"project":{"id":"p-code","path":"/Users/dev/AgentFlow/notes"}}}""",
+                ),
+            )
+            val badStatus = h.afRepo.createEmptyProject(
+                h.host,
+                "notes",
+                projectMode = ProjectMode.GENERAL,
+            ).exceptionOrNull() as ParityFailureException
+            assertEquals("unexpected_empty_project_status", badStatus.code)
+            server.takeRequest()
         } finally {
             server.shutdown()
         }

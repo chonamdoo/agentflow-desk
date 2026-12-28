@@ -1207,6 +1207,7 @@ private suspend fun dispatchSessionTurn(
             quoteRefs = quoteRefDtos,
             excludeMemoryIds = cleanExcludes,
             clientMessageId = cleanClientMessageId,
+            serviceTier = selection?.serviceTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" },
         ),
     )
     if (response.code() == 401) throw UnauthorizedSessionException()

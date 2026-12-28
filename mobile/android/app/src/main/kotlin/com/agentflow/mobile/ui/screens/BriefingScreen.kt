@@ -261,13 +261,21 @@ fun BriefingScreen(
         hostStatus = hostStatus,
         isOffline = hostOffline,
     )
-    val attentionSection = HomeBriefingHelpers.buildAttentionSection(
-        contentState = contentState,
-        pendingConfirmCount = effectivePendingConfirmCount,
-        pendingQaCount = pendingQaCount,
-        nowMs = nowMs,
-        approvalsAuthoritative = approvalsAuthoritative,
-    )
+    val attentionSection = remember(
+        contentState,
+        effectivePendingConfirmCount,
+        pendingQaCount,
+        nowMs,
+        approvalsAuthoritative,
+    ) {
+        HomeBriefingHelpers.buildAttentionSection(
+            contentState = contentState,
+            pendingConfirmCount = effectivePendingConfirmCount,
+            pendingQaCount = pendingQaCount,
+            nowMs = nowMs,
+            approvalsAuthoritative = approvalsAuthoritative,
+        )
+    }
 
     var showQuickMenu by key(home.activeHost, home.authExpired) {
         rememberSaveable { mutableStateOf(false) }
@@ -385,13 +393,21 @@ fun BriefingScreen(
         val hasConversation = state.messages.isNotEmpty() || state.pendingPrompt != null || state.isAwaitingReply
         val showConnectionGuide = contentState == HomeContentState.Unpaired && !hasConversation &&
             !estopActive && (hostStatus == null || hostStatus.mode == HostMode.NORMAL)
-        val connectionNotice = home.activeHost?.takeIf { hostOffline && !home.authExpired }?.let { host ->
-            HomeBriefingHelpers.resolveConnectionNotice(
-                hostName = host.displayName,
-                isReconnecting = home.isReconnecting,
-                lastSnapshotAt = home.snapshot?.generatedAt,
-                nowMs = nowMs,
-            )
+        val lastSnapshotAt = home.snapshot?.generatedAt
+        val lastSnapshotEpochMs = remember(lastSnapshotAt) {
+            HomeBriefingHelpers.parseTimestampEpochMs(lastSnapshotAt)
+        }
+        val activeHost = home.activeHost
+        val connectionNotice = remember(activeHost, hostOffline, home.authExpired, home.isReconnecting, lastSnapshotEpochMs, nowMs) {
+            activeHost?.takeIf { hostOffline && !home.authExpired }?.let { host ->
+                HomeBriefingHelpers.resolveConnectionNotice(
+                    hostName = host.displayName,
+                    isReconnecting = home.isReconnecting,
+                    lastSnapshotAt = lastSnapshotAt,
+                    nowMs = nowMs,
+                    lastSeenMs = lastSnapshotEpochMs,
+                )
+            }
         }
         HomeTopChrome(
             projectSlot = if (selectedProject == null) targetPicker else null,
@@ -2121,9 +2137,15 @@ internal fun MobileQuickMenuSheet(
             session.displayTitle.contains(term, true) ||
             (session.projectId.isNotBlank() && project.name.contains(term, true))
     }
-    val allDrawerSessions = remember(projects, projectlessSessions, term) {
+    val allSortedDrawerSessions = remember(projects, projectlessSessions) {
         recentDrawerSessions(projects, projectlessSessions, excludeIds = emptySet(), limit = null)
-            .filter { (project, session) -> matchesQuery(project, session) }
+    }
+    val allDrawerSessions = remember(allSortedDrawerSessions, term) {
+        if (term.isEmpty()) {
+            allSortedDrawerSessions
+        } else {
+            allSortedDrawerSessions.filter { (project, session) -> matchesQuery(project, session) }
+        }
     }
     val drawerFilterCounts = remember(allDrawerSessions, unreadSessionIds) {
         val unique = allDrawerSessions.map { it.second }.distinctBy { it.sessionId }
@@ -2270,16 +2292,12 @@ internal fun MobileQuickMenuSheet(
             modifier = Modifier.semantics { stateDescription = if (recent) "펼쳐짐" else "접힘" },
         ) { recent = !recent }
         if (recent) {
-            val sessions = remember(projects, projectlessSessions, allPinnedIds, drawerFilter, unreadSessionIds, term) {
-                recentDrawerSessions(
-                    projects = projects,
-                    projectlessSessions = projectlessSessions,
-                    excludeIds = allPinnedIds,
-                    filter = filterMatches,
-                    limit = null,
-                )
-                    .filter { (project, session) -> matchesQuery(project, session) }
+            val sessions = remember(allDrawerSessions, allPinnedIds, drawerFilter, unreadSessionIds) {
+                allDrawerSessions
+                    .asSequence()
+                    .filter { (_, session) -> session.sessionId !in allPinnedIds && filterMatches(session) }
                     .take(RECENT_DRAWER_LIMIT)
+                    .toList()
             }
             if (sessions.isEmpty()) {
                 Column(Modifier.padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s2u)) {

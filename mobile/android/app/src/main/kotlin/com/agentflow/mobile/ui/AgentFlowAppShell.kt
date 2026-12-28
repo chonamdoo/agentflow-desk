@@ -1445,6 +1445,9 @@ fun AgentFlowAppShell(
                             },
                             onAddProjectAf = afParityViewModel::addProjectAwait,
                             onCreateEmptyProject = afParityViewModel::createEmptyProjectAwait,
+                            onCreateEmptyProjectWithMode = { name, parentDir, mode ->
+                                afParityViewModel.createEmptyProjectAwait(name, parentDir, mode)
+                            },
                             lastReadEpochMs = lastRead,
                             authExpired = homeState.authExpired,
                             onReconnect = { push(AppDestination.Pairing) },

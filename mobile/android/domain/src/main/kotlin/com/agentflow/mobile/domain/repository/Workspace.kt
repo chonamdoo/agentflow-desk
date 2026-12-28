@@ -51,7 +51,9 @@ sealed interface WorkspaceEdit {
         val accountId: String? = null,
         val issue: StarterIssueItem? = null,
         val workKey: String? = null,
+        val serviceTier: String? = null,
     ) : WorkspaceEdit
+    data class ServiceTier(val session: String, val serviceTier: String?) : WorkspaceEdit
     data class Rename(val session: String, val title: String) : WorkspaceEdit
     data class Archive(val session: String, val restore: Boolean) : WorkspaceEdit
     data class DailyAlert(val limit: Double) : WorkspaceEdit

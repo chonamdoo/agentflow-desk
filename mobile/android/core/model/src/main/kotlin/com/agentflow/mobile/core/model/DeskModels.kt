@@ -546,6 +546,14 @@ data class EstopState(
 
 @Immutable
 @Serializable
+data class ModelServiceTier(
+    val id: String,
+    val label: String = "",
+    val description: String? = null,
+)
+
+@Immutable
+@Serializable
 data class ChatModelOption(
     val accountId: String,
     val provider: String,
@@ -556,10 +564,20 @@ data class ChatModelOption(
     val defaultEffort: String? = null,
     val effort: String? = null,
     val clearEffort: Boolean = false,
+    val serviceTiers: List<ModelServiceTier> = emptyList(),
+    val serviceTier: String? = null,
+    val clearServiceTier: Boolean = false,
 ) {
     fun withEffort(selectedEffort: String?): ChatModelOption {
         val cleaned = selectedEffort?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
         return copy(effort = cleaned, clearEffort = cleaned == null)
+    }
+
+    fun withServiceTier(selectedTier: String?): ChatModelOption {
+        val cleaned = selectedTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" }
+        val allowed = cleaned != null && serviceTiers.any { it.id.trim().equals(cleaned, ignoreCase = true) }
+        val nextTier = if (allowed) cleaned else null
+        return copy(serviceTier = nextTier, clearServiceTier = nextTier == null)
     }
 }
 
@@ -583,6 +601,7 @@ data class DeskSnapshot(
     val approvalFeedState: ApprovalFeedState = ApprovalFeedState.Loaded(approvals),
     val parallelReviewAvailable: Boolean = false,
     val projectMaterialsAvailable: Boolean = false,
+    val projectModesAvailable: Boolean = false,
     val liveSurfaceCapabilities: LiveSurfaceCapabilities = LiveSurfaceCapabilities(),
     val sideChatAvailable: Boolean = false,
     val providers: ProviderDirectory = ProviderDirectory(),
@@ -905,6 +924,7 @@ data class ProjectSessionSummary(
     val effectiveAutonomy: String? = null,
     val sessionMode: String? = null,
     val worktreeRemovedAt: String? = null,
+    val serviceTier: String? = null,
 ) {
     val isEverydayMode: Boolean
         get() = sessionMode?.trim()?.lowercase() in EVERYDAY_MODES
@@ -993,6 +1013,22 @@ data class ProjectSessionSummary(
         }
 }
 
+@Serializable
+enum class ProjectMode(val wire: String) {
+    CODING("coding"),
+    GENERAL("general"),
+    MIXED("mixed");
+
+    companion object {
+        fun fromWire(raw: String?): ProjectMode? = when (raw?.trim()?.lowercase()) {
+            "coding" -> CODING
+            "general" -> GENERAL
+            "mixed" -> MIXED
+            else -> null
+        }
+    }
+}
+
 @Immutable
 @Serializable
 data class RegisteredProject(
@@ -1007,6 +1043,8 @@ data class RegisteredProject(
     val defaultEffort: String? = null,
     val autonomy: String? = null,
     val githubConnected: Boolean = false,
+    val projectMode: ProjectMode? = null,
+    val codeScopeGlobs: ImmutableList<String> = persistentListOf(),
 )
 
 @Immutable

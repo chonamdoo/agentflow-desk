@@ -432,6 +432,7 @@ data class ProjectAddReceipt(
     val projectPath: String,
     val projectName: String?,
     val verifiedInSnapshot: Boolean,
+    val projectMode: ProjectMode? = null,
 )
 
 sealed interface EmptyProjectOutcome {

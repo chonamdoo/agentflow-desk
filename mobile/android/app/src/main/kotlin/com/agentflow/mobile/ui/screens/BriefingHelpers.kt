@@ -250,13 +250,16 @@ object HomeBriefingHelpers {
 
     private val EVENT_MARKERS = listOf("행사", "일정", "초대", "모임", "낭독회")
 
+    internal fun parseTimestampEpochMs(raw: String?): Long? =
+        raw?.trim()?.takeIf { it.isNotEmpty() }?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
+
     internal fun resolveConnectionNotice(
         hostName: String,
         isReconnecting: Boolean,
         lastSnapshotAt: String?,
         nowMs: Long,
+        lastSeenMs: Long? = parseTimestampEpochMs(lastSnapshotAt),
     ): HostConnectionNotice {
-        val lastSeenMs = lastSnapshotAt?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
         return HostConnectionNotice(
             label = if (isReconnecting) "에 다시 연결하는 중" else "연결이 끊겼어요",
             lastSeen = lastSeenMs?.let { "${UiFormat.lastSeenLabel(nowMs, it)}까지 받음" },

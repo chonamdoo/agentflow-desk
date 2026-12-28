@@ -96,6 +96,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.FavoriteModel
+import com.agentflow.mobile.core.model.ModelServiceTier
 import com.agentflow.mobile.ui.screens.SearchInput
 
 private const val FAVORITES_TAB = "favorites"
@@ -506,7 +507,13 @@ internal fun ChatModelPickerContent(
 private fun activeModelOption(selected: ChatModelOption, choices: List<ChatModelOption>): ChatModelOption {
     val matched = choices.firstOrNull { it.accountId == selected.accountId && it.model == selected.model } ?: return selected
     val effort = selected.effort?.takeIf { value -> matched.efforts.any { it.equals(value, ignoreCase = true) } }
-    return matched.copy(effort = effort, clearEffort = selected.clearEffort)
+    val serviceTier = resolveSelectedServiceTier(matched, selected)
+    return matched.copy(
+        effort = effort,
+        clearEffort = selected.clearEffort,
+        serviceTier = serviceTier,
+        clearServiceTier = selected.clearServiceTier,
+    )
 }
 
 @Composable
@@ -746,7 +753,12 @@ private fun ModelOptions(
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
     val efforts = active?.efforts.orEmpty()
+    val serviceTiers = activeServiceTiers(active)
+    val selectedTierMeta = active?.serviceTier?.let { currentId ->
+        serviceTiers.firstOrNull { it.id.trim().equals(currentId.trim(), ignoreCase = true) }
+    }
     var effortOpen by remember { mutableStateOf(false) }
+    var speedOpen by remember(active?.accountId, active?.model, serviceTiers.isNotEmpty()) { mutableStateOf(false) }
     var permissionOpen by remember { mutableStateOf(false) }
     Column(
         modifier = modifier
@@ -776,6 +788,27 @@ private fun ModelOptions(
             )
             if (effortOpen && active != null && efforts.isNotEmpty()) {
                 EffortChoices(active.effort, efforts) { onSelectEffort(active.withEffort(it)) }
+            }
+            if (active != null && serviceTiers.isNotEmpty()) {
+                HorizontalDivider(Modifier.padding(start = AgentFlowSpacing.s3u), AgentFlowBorder.hairline, tokens.line)
+                ModelOptionRow(
+                    label = "속도",
+                    value = formatServiceTierLabelKo(active.serviceTier, selectedTierMeta?.label),
+                    icon = if (speedOpen) DsIcons.ChevronUp else DsIcons.ChevronDown,
+                    state = if (speedOpen) "펼쳐짐" else "접힘",
+                    enabled = true,
+                    modifier = Modifier.testTag("model-picker-speed"),
+                    onClick = { speedOpen = !speedOpen },
+                )
+                if (speedOpen) {
+                    SpeedTierChoices(
+                        selectedTier = active.serviceTier,
+                        tiers = serviceTiers,
+                    ) { nextTierId ->
+                        onSelectEffort(active.withServiceTier(nextTierId))
+                        speedOpen = false
+                    }
+                }
             }
             if (permission != null) {
                 HorizontalDivider(Modifier.padding(start = AgentFlowSpacing.s3u), AgentFlowBorder.hairline, tokens.line)
@@ -870,6 +903,75 @@ private fun EffortChoices(
                         maxLines = 1,
                         softWrap = false,
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpeedTierChoices(
+    selectedTier: String?,
+    tiers: List<ModelServiceTier>,
+    onSelect: (String?) -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.md)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = AgentFlowSpacing.s3u, end = AgentFlowSpacing.s3u, bottom = AgentFlowSpacing.s2u)
+            .testTag("model-picker-speed-options"),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+    ) {
+        val options = listOf<ModelServiceTier?>(null) + tiers
+        options.forEach { tier ->
+            val tierId = tier?.id?.trim()?.lowercase()
+            val isSelected = if (tierId == null) {
+                selectedTier.isNullOrBlank() || selectedTier.equals("standard", ignoreCase = true)
+            } else {
+                selectedTier.equals(tierId, ignoreCase = true)
+            }
+            val title = formatServiceTierLabelKo(tierId, tier?.label)
+            val subtitle = tier?.description?.trim()?.takeIf { it.isNotEmpty() }
+            val optionTag = "model-picker-speed-option-${tierId ?: "standard"}"
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = AgentFlowComponentSize.controlMd)
+                    .clip(shape)
+                    .background(if (isSelected) tokens.sel else Color.Transparent, shape)
+                    .testTag(optionTag)
+                    .selectable(
+                        selected = isSelected,
+                        role = Role.RadioButton,
+                        onClick = { onSelect(tierId) },
+                    )
+                    .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                NaraRadioCircle(
+                    selected = isSelected,
+                    modifier = if (isSelected) Modifier.semantics { contentDescription = "선택됨" } else Modifier,
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = AgentFlowTypeScale.uiSize),
+                        color = tokens.fg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (subtitle != null) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.labelMedium.copy(fontSize = AgentFlowTypeScale.xs2Size),
+                            color = tokens.fg3,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }

@@ -9,16 +9,23 @@ import kotlinx.serialization.json.JsonPrimitive
 import retrofit2.Response
 
 internal fun ChatModelOption.toSelectionDto(): ChatModelSelectionDto {
-    val cleaned = effort?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    val cleanedEffort = effort?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
     val effortJson = when {
-        cleaned != null -> JsonPrimitive(cleaned)
+        cleanedEffort != null -> JsonPrimitive(cleanedEffort)
         clearEffort -> JsonNull
+        else -> null
+    }
+    val cleanedTier = serviceTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" }
+    val tierJson = when {
+        cleanedTier != null -> JsonPrimitive(cleanedTier)
+        clearServiceTier -> JsonNull
         else -> null
     }
     return ChatModelSelectionDto(
         accountId = accountId,
         model = model,
         effort = effortJson,
+        serviceTier = tierJson,
     )
 }
 

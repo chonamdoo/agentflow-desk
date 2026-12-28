@@ -49,6 +49,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.EmptyProjectOutcome
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.ProviderId
@@ -95,6 +96,8 @@ internal fun ProjectEditor(
     onRevalidateStarterIssue: (suspend (String, Long, String) -> StarterIssueRevalidationResult)? = null,
     onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
     onCreateEmptyProject: ((name: String) -> Unit)? = null,
+    projectModesAvailable: Boolean = false,
+    onCreateEmptyProjectWithMode: ((name: String, projectMode: ProjectMode) -> Unit)? = null,
     emptyProjectConflict: EmptyProjectOutcome.AlreadyExists? = null,
     onOpenExistingProject: ((String) -> Unit)? = null,
     onEmptyNameChange: (() -> Unit)? = null,
@@ -393,6 +396,8 @@ internal fun ProjectEditor(
                     error = error,
                     emptyProjectConflict = emptyProjectConflict,
                     onCreateEmptyProject = onCreateEmptyProject,
+                    projectModesAvailable = projectModesAvailable,
+                    onCreateEmptyProjectWithMode = onCreateEmptyProjectWithMode,
                     onOpenExistingProject = onOpenExistingProject,
                     onAddLocalProject = { submit(WorkspaceEdit.Add(input, path)) },
                 )
@@ -569,8 +574,13 @@ internal fun ProjectAddFormContent(
     onCreateEmptyProject: ((name: String) -> Unit)?,
     onOpenExistingProject: ((String) -> Unit)?,
     onAddLocalProject: () -> Unit,
+    projectModesAvailable: Boolean = false,
+    onCreateEmptyProjectWithMode: ((name: String, projectMode: ProjectMode) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    var selectedMode by remember { mutableStateOf(ProjectMode.CODING) }
+    val canCreateGeneral = projectModesAvailable && onCreateEmptyProjectWithMode != null
+    val hasEmptyCreate = onCreateEmptyProject != null || canCreateGeneral
     OutlinedTextField(
         value = input,
         onValueChange = onInputChange,
@@ -611,10 +621,50 @@ internal fun ProjectAddFormContent(
             isError = true,
         )
     }
-    if (onCreateEmptyProject != null) {
+    if (hasEmptyCreate) {
+        if (canCreateGeneral) {
+            Column(
+                modifier = Modifier.fillMaxWidth().testTag("empty-project-mode-section"),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            ) {
+                SectionLabel("프로젝트 용도")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                ) {
+                    listOf(
+                        ProjectMode.CODING to "코딩",
+                        ProjectMode.GENERAL to "일반",
+                    ).forEach { (mode, label) ->
+                        val active = selectedMode == mode
+                        if (active) {
+                            PrimaryActionButton(
+                                label = label,
+                                onClick = { selectedMode = mode },
+                                enabled = !busy,
+                                modifier = Modifier.weight(1f).testTag("empty-project-mode-${mode.wire}"),
+                            )
+                        } else {
+                            SecondaryActionButton(
+                                label = label,
+                                onClick = { selectedMode = mode },
+                                enabled = !busy,
+                                modifier = Modifier.weight(1f).testTag("empty-project-mode-${mode.wire}"),
+                            )
+                        }
+                    }
+                }
+            }
+        }
         PrimaryActionButton(
             label = if (busy && busyEmptyProject) "만드는 중" else "빈 프로젝트 만들기",
-            onClick = { onCreateEmptyProject(input) },
+            onClick = {
+                if (canCreateGeneral) {
+                    onCreateEmptyProjectWithMode?.invoke(input, selectedMode)
+                } else {
+                    onCreateEmptyProject?.invoke(input)
+                }
+            },
             modifier = Modifier.fillMaxWidth().testTag("empty-project-submit"),
             enabled = writable && input.isNotBlank() && !busy,
         )
