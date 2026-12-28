@@ -896,6 +896,7 @@ fn main() -> ExitCode {
         ok &= good;
     }
     println!("변이 검출: {n} / {}", muts.len());
+    ok &= run_hybrid_model(show);
     println!(
         "결과: {}",
         if ok {
@@ -909,6 +910,715 @@ fn main() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+const OWNER_NONE: i32 = 0;
+const OWNER_COORD_A: i32 = 1;
+const OWNER_COORD_B: i32 = 2;
+const OWNER_SANDBOX: i32 = 3;
+
+const H_QUEUED: i32 = 0;
+const H_LEASED: i32 = 1;
+const H_RUNNING: i32 = 2;
+const H_UNKNOWN: i32 = 3;
+const H_REPORTED_PASS: i32 = 4;
+const H_REPORTED_BLOCKED: i32 = 5;
+const H_REJECTED: i32 = 6;
+
+const MAC_ONLINE: i32 = 0;
+const MAC_SLEEPING: i32 = 1;
+const MAC_REVOKED: i32 = 2;
+
+const SB_IDLE: i32 = 0;
+const SB_RUNNING: i32 = 1;
+const SB_DONE: i32 = 2;
+
+const SIG_VALID: i32 = 0;
+const SIG_MISSING: i32 = 1;
+const SIG_INVALID: i32 = 2;
+const SIG_STALE_ESTOP: i32 = 3;
+
+const LSIG_VALID: i32 = 0;
+const LSIG_EXPIRED: i32 = 1;
+const LSIG_REVOKED: i32 = 2;
+
+const BIND_NONE: i32 = 0;
+const BIND_APPROVED: i32 = 1;
+const BIND_CHECKOUT: i32 = 2;
+const BIND_INSTALLED: i32 = 3;
+const BIND_RUNID: i32 = 4;
+const BIND_VERIFIED: i32 = 5;
+
+const BF_CLEAN: i32 = 0;
+const BF_BUNDLE_OR_COMMIT: i32 = 1;
+const BF_INSTALL_HASH: i32 = 2;
+const BF_RUN_ID: i32 = 3;
+
+const EV_NONE: i32 = 0;
+const EV_STARTED: i32 = 1;
+const EV_COMMITTED: i32 = 2;
+
+const F13H: [&str; 15] = [
+    "dev_owner",
+    "a_att",
+    "b_att",
+    "mac",
+    "sb",
+    "plan_sig",
+    "lease_sig",
+    "jn_a",
+    "jn_b",
+    "bind_step",
+    "bind_fault",
+    "ev_up",
+    "ev_stale",
+    "side_eff",
+    "af_done",
+];
+
+type State13h = [i32; 15];
+
+#[derive(Clone, Copy, Default)]
+struct Cfg13h {
+    allow_dual_coord_lease: bool,
+    allow_sandbox_shared_device: bool,
+    shared_journal_across_hosts: bool,
+    skip_owner_plan_sig: bool,
+    skip_worker_lease_check: bool,
+    allow_revoked_node_exec: bool,
+    allow_stale_estop_plan: bool,
+    skip_bundle_commit_check: bool,
+    skip_install_hash_check: bool,
+    skip_run_id_check: bool,
+    skip_server_binding_verify: bool,
+    allow_historical_lease_upload: bool,
+    requeue_on_mac_sleep: bool,
+    sleep_aborts_cloud_sandbox: bool,
+    qa_pass_sets_run_done: bool,
+}
+
+const INIT13H: State13h = [
+    OWNER_NONE, H_QUEUED, H_QUEUED, MAC_ONLINE, SB_IDLE, SIG_VALID, LSIG_VALID, 0, 0, BIND_NONE,
+    BF_CLEAN, EV_NONE, 0, 0, 0,
+];
+
+fn active_h(att: i32) -> bool {
+    att == H_LEASED || att == H_RUNNING
+}
+
+fn trans13h(s: &State13h, c: &Cfg13h) -> Vec<Step<State13h>> {
+    let [
+        dev_owner,
+        a_att,
+        b_att,
+        mac,
+        sb,
+        plan_sig,
+        lease_sig,
+        jn_a,
+        jn_b,
+        bind_step,
+        bind_fault,
+        ev_up,
+        ev_stale,
+        side_eff,
+        af_done,
+    ] = *s;
+    let mut out = Vec::new();
+
+    if active_h(a_att) && active_h(b_att) {
+        out.push(Step {
+            label: "check".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol("H1 overlapping active leases across coordinators"),
+        });
+        return out;
+    }
+    if dev_owner == OWNER_SANDBOX && (active_h(a_att) || active_h(b_att)) {
+        out.push(Step {
+            label: "check".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol("H1 cloud_sandbox and mac_qa_node share active target device"),
+        });
+        return out;
+    }
+    if side_eff != 0 {
+        out.push(Step {
+            label: "check".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol("H3 unauthorized dispatch caused side effect"),
+        });
+        return out;
+    }
+    if af_done != 0 {
+        out.push(Step {
+            label: "check".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol("H7 QA PASS falsely emitted run.done"),
+        });
+        return out;
+    }
+
+    let push_env = |out: &mut Vec<Step<State13h>>, label: &str, nx: State13h| {
+        out.push(Step {
+            label: label.to_string(),
+            kind: StepKind::Env,
+            target: Outcome::State(nx),
+        });
+    };
+    let push_prog = |out: &mut Vec<Step<State13h>>, label: &str, nx: State13h| {
+        out.push(Step {
+            label: label.to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::State(nx),
+        });
+    };
+
+    if sb == SB_IDLE {
+        let mut nx = *s;
+        nx[4] = SB_RUNNING;
+        push_env(&mut out, "env:cloud_sandbox_start_isolated", nx);
+    }
+    if sb == SB_RUNNING {
+        let mut nx = *s;
+        nx[4] = SB_DONE;
+        push_prog(&mut out, "prog:cloud_sandbox_finish", nx);
+    }
+    if c.allow_sandbox_shared_device
+        && sb == SB_RUNNING
+        && dev_owner != OWNER_SANDBOX
+        && (active_h(a_att) || active_h(b_att))
+    {
+        let mut nx = *s;
+        nx[0] = OWNER_SANDBOX;
+        push_env(&mut out, "mut:sandbox_claims_shared_device", nx);
+    }
+
+    if a_att == H_QUEUED && bind_step == BIND_NONE {
+        for (ps, label) in [
+            (SIG_MISSING, "env:plan_sig_missing"),
+            (SIG_INVALID, "env:plan_sig_invalid"),
+            (SIG_STALE_ESTOP, "env:plan_sig_stale_estop"),
+        ] {
+            if plan_sig == SIG_VALID {
+                let mut nx = *s;
+                nx[5] = ps;
+                push_env(&mut out, label, nx);
+            }
+        }
+        for (ls, label) in [
+            (LSIG_EXPIRED, "env:lease_sig_expired"),
+            (LSIG_REVOKED, "env:lease_sig_revoked"),
+        ] {
+            if lease_sig == LSIG_VALID {
+                let mut nx = *s;
+                nx[6] = ls;
+                push_env(&mut out, label, nx);
+            }
+        }
+    }
+
+    if mac == MAC_ONLINE {
+        let mut sl = *s;
+        sl[3] = MAC_SLEEPING;
+        if c.sleep_aborts_cloud_sandbox && sb == SB_RUNNING {
+            out.push(Step {
+                label: "mut:mac_sleep_aborts_cloud_sandbox".to_string(),
+                kind: StepKind::Env,
+                target: Outcome::Viol("H6 Mac sleep aborted independent cloud_sandbox task"),
+            });
+        } else {
+            push_env(&mut out, "env:mac_sleep", sl);
+        }
+
+        let mut rv = *s;
+        rv[3] = MAC_REVOKED;
+        if ev_up == EV_STARTED {
+            rv[12] = 1;
+        }
+        push_env(&mut out, "env:mac_node_revoked", rv);
+    } else if mac == MAC_SLEEPING
+        && (a_att == H_UNKNOWN || b_att == H_UNKNOWN || (a_att == H_QUEUED && b_att == H_QUEUED))
+    {
+        let mut wk = *s;
+        wk[3] = MAC_ONLINE;
+        push_env(&mut out, "env:mac_wake", wk);
+    }
+
+    if a_att == H_QUEUED && mac == MAC_ONLINE {
+        let can_claim = dev_owner == OWNER_NONE || c.allow_dual_coord_lease;
+        if can_claim {
+            let mut nx = *s;
+            nx[0] = OWNER_COORD_A;
+            nx[1] = H_LEASED;
+            nx[9] = BIND_APPROVED;
+            push_prog(&mut out, "prog:coord_a_claim_and_bind_step1", nx);
+        }
+    }
+    if b_att == H_QUEUED && mac == MAC_ONLINE && jn_b == 0 {
+        let can_claim = dev_owner == OWNER_NONE || c.allow_dual_coord_lease;
+        if can_claim {
+            let mut nx = *s;
+            nx[0] = OWNER_COORD_B;
+            nx[2] = H_LEASED;
+            push_env(&mut out, "env:coord_b_claim_same_request_id", nx);
+        }
+    }
+
+    if a_att == H_LEASED {
+        let plan_ok = plan_sig == SIG_VALID;
+        let lease_ok = lease_sig == LSIG_VALID;
+        let node_ok = mac == MAC_ONLINE;
+        let estop_ok = plan_sig != SIG_STALE_ESTOP;
+
+        if !plan_ok && plan_sig != SIG_STALE_ESTOP && c.skip_owner_plan_sig {
+            let mut nx = *s;
+            nx[13] = 1;
+            push_prog(&mut out, "mut:exec_without_owner_plan_sig", nx);
+        } else if !estop_ok && c.allow_stale_estop_plan {
+            let mut nx = *s;
+            nx[13] = 1;
+            push_prog(&mut out, "mut:exec_with_stale_estop", nx);
+        } else if !lease_ok && c.skip_worker_lease_check {
+            let mut nx = *s;
+            nx[13] = 1;
+            push_prog(&mut out, "mut:exec_with_bad_worker_lease", nx);
+        } else if mac == MAC_REVOKED && c.allow_revoked_node_exec {
+            let mut nx = *s;
+            nx[13] = 1;
+            push_prog(&mut out, "mut:exec_on_revoked_mac_node", nx);
+        } else if !plan_ok || !lease_ok || !node_ok {
+            let mut nx = *s;
+            nx[1] = H_REJECTED;
+            nx[0] = if active_h(b_att) {
+                OWNER_COORD_B
+            } else {
+                OWNER_NONE
+            };
+            nx[7] = 2;
+            push_prog(&mut out, "prog:coord_a_fail_closed_before_side_effects", nx);
+        } else if c.shared_journal_across_hosts && jn_b != 0 {
+            out.push(Step {
+                label: "mut:journal_collision_with_coord_b".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol("H2 coordinator_host_id journal collision across hosts"),
+            });
+        } else if bind_step == BIND_APPROVED {
+            let mut nx = *s;
+            nx[1] = H_RUNNING;
+            nx[7] = 1;
+            nx[9] = BIND_CHECKOUT;
+            push_prog(&mut out, "prog:coord_a_start_and_bind_step2_checkout", nx);
+            if bind_fault == BF_CLEAN {
+                let mut fb = nx;
+                fb[10] = BF_BUNDLE_OR_COMMIT;
+                push_env(&mut out, "env:fault_bundle_or_commit_mismatch", fb);
+            }
+        }
+    }
+
+    if b_att == H_LEASED {
+        if mac != MAC_ONLINE {
+            let mut nx = *s;
+            nx[2] = H_QUEUED;
+            nx[0] = if active_h(a_att) {
+                OWNER_COORD_A
+            } else {
+                OWNER_NONE
+            };
+            push_prog(&mut out, "prog:coord_b_prestart_lease_requeue", nx);
+        } else if c.shared_journal_across_hosts && jn_a != 0 {
+            out.push(Step {
+                label: "mut:journal_collision_with_coord_a".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol("H2 coordinator_host_id journal collision across hosts"),
+            });
+        } else {
+            let mut nx = *s;
+            nx[2] = H_RUNNING;
+            nx[8] = 1;
+            push_prog(&mut out, "prog:coord_b_start_isolated_journal", nx);
+        }
+    }
+
+    if b_att == H_RUNNING {
+        if mac != MAC_ONLINE {
+            let mut nx = *s;
+            nx[2] = H_UNKNOWN;
+            nx[0] = if active_h(a_att) {
+                OWNER_COORD_A
+            } else {
+                OWNER_NONE
+            };
+            push_prog(&mut out, "prog:coord_b_running_expire_to_unknown", nx);
+        } else {
+            let mut nx = *s;
+            nx[2] = H_REPORTED_PASS;
+            nx[8] = 2;
+            nx[0] = if active_h(a_att) {
+                OWNER_COORD_A
+            } else {
+                OWNER_NONE
+            };
+            push_prog(&mut out, "prog:coord_b_report_and_release", nx);
+        }
+    }
+
+    if a_att == H_RUNNING {
+        if mac != MAC_ONLINE || lease_sig != LSIG_VALID {
+            if mac == MAC_SLEEPING && c.requeue_on_mac_sleep {
+                out.push(Step {
+                    label: "mut:requeue_on_mac_sleep".to_string(),
+                    kind: StepKind::Prog,
+                    target: Outcome::Viol("H6 sleeping Mac running lease auto-requeued"),
+                });
+            } else {
+                let mut nx = *s;
+                nx[1] = H_UNKNOWN;
+                nx[0] = if active_h(b_att) {
+                    OWNER_COORD_B
+                } else {
+                    OWNER_NONE
+                };
+                if ev_up == EV_STARTED {
+                    nx[12] = 1;
+                }
+                push_prog(&mut out, "prog:coord_a_running_expire_to_unknown", nx);
+            }
+        } else if bind_step == BIND_CHECKOUT {
+            if bind_fault == BF_BUNDLE_OR_COMMIT && c.skip_bundle_commit_check {
+                out.push(Step {
+                    label: "mut:skip_bundle_commit_check".to_string(),
+                    kind: StepKind::Prog,
+                    target: Outcome::Viol("H4 git bundle or commit mismatch accepted as PASS"),
+                });
+            } else if bind_fault == BF_BUNDLE_OR_COMMIT {
+                let mut nx = *s;
+                nx[1] = H_REPORTED_BLOCKED;
+                nx[7] = 2;
+                nx[0] = if active_h(b_att) {
+                    OWNER_COORD_B
+                } else {
+                    OWNER_NONE
+                };
+                push_prog(&mut out, "prog:coord_a_blocked_bundle_mismatch", nx);
+            } else {
+                let mut nx = *s;
+                nx[9] = BIND_INSTALLED;
+                push_prog(&mut out, "prog:bind_step3_build_and_install", nx);
+                if bind_fault == BF_CLEAN {
+                    let mut fb = nx;
+                    fb[10] = BF_INSTALL_HASH;
+                    push_env(&mut out, "env:fault_install_hash_mismatch", fb);
+                }
+            }
+        } else if bind_step == BIND_INSTALLED {
+            if bind_fault == BF_INSTALL_HASH && c.skip_install_hash_check {
+                out.push(Step {
+                    label: "mut:skip_install_hash_check".to_string(),
+                    kind: StepKind::Prog,
+                    target: Outcome::Viol(
+                        "H4 artifact vs installed hash mismatch accepted as PASS",
+                    ),
+                });
+            } else if bind_fault == BF_INSTALL_HASH {
+                let mut nx = *s;
+                nx[1] = H_REPORTED_BLOCKED;
+                nx[7] = 2;
+                nx[0] = if active_h(b_att) {
+                    OWNER_COORD_B
+                } else {
+                    OWNER_NONE
+                };
+                push_prog(&mut out, "prog:coord_a_blocked_install_hash_mismatch", nx);
+            } else {
+                let mut nx = *s;
+                nx[9] = BIND_RUNID;
+                push_prog(&mut out, "prog:bind_step4_exclusive_run_id", nx);
+                if bind_fault == BF_CLEAN {
+                    let mut fb = nx;
+                    fb[10] = BF_RUN_ID;
+                    push_env(&mut out, "env:fault_run_id_mismatch", fb);
+                }
+            }
+        } else if bind_step == BIND_RUNID {
+            if c.skip_server_binding_verify {
+                out.push(Step {
+                    label: "mut:skip_server_binding_verify".to_string(),
+                    kind: StepKind::Prog,
+                    target: Outcome::Viol("H4 PASS accepted without step-5 server verification"),
+                });
+            } else if bind_fault == BF_RUN_ID && c.skip_run_id_check {
+                out.push(Step {
+                    label: "mut:skip_run_id_check".to_string(),
+                    kind: StepKind::Prog,
+                    target: Outcome::Viol("H4 app_qa_run_id mismatch accepted as PASS"),
+                });
+            } else if bind_fault != BF_CLEAN {
+                let mut nx = *s;
+                nx[1] = H_REPORTED_BLOCKED;
+                nx[7] = 2;
+                nx[0] = if active_h(b_att) {
+                    OWNER_COORD_B
+                } else {
+                    OWNER_NONE
+                };
+                push_prog(&mut out, "prog:coord_a_blocked_binding_mismatch", nx);
+            } else if ev_up == EV_NONE {
+                let mut nx = *s;
+                nx[11] = EV_STARTED;
+                push_prog(&mut out, "prog:evidence_upload_start_active_lease", nx);
+            } else if ev_up == EV_STARTED && ev_stale == 0 {
+                let mut nx = *s;
+                nx[11] = EV_COMMITTED;
+                nx[9] = BIND_VERIFIED;
+                push_prog(&mut out, "prog:evidence_commit_and_bind_step5_verify", nx);
+            }
+        } else if bind_step == BIND_VERIFIED && ev_up == EV_COMMITTED {
+            let mut nx = *s;
+            nx[1] = H_REPORTED_PASS;
+            nx[7] = 2;
+            nx[0] = if active_h(b_att) {
+                OWNER_COORD_B
+            } else {
+                OWNER_NONE
+            };
+            if c.qa_pass_sets_run_done {
+                nx[14] = 1;
+            }
+            push_prog(
+                &mut out,
+                "prog:coord_a_report_pass_is_af_run_done_false",
+                nx,
+            );
+        }
+    }
+
+    if ev_up == EV_STARTED
+        && (ev_stale == 1 || a_att != H_RUNNING || mac != MAC_ONLINE || lease_sig != LSIG_VALID)
+    {
+        if c.allow_historical_lease_upload {
+            out.push(Step {
+                label: "mut:allow_historical_lease_upload".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol("H5 late evidence upload committed using non-active lease"),
+            });
+        } else {
+            let mut nx = *s;
+            nx[11] = EV_NONE;
+            nx[12] = 0;
+            push_prog(&mut out, "prog:reject_stale_lease_evidence_upload", nx);
+        }
+    }
+
+    out
+}
+
+fn sinks13h(s: &State13h) -> Vec<&'static str> {
+    let [
+        _dev_owner,
+        a_att,
+        _b_att,
+        mac,
+        sb,
+        _plan_sig,
+        lease_sig,
+        _jn_a,
+        _jn_b,
+        bind_step,
+        bind_fault,
+        _ev_up,
+        _ev_stale,
+        side_eff,
+        af_done,
+    ] = *s;
+    let mut bad = Vec::new();
+    if a_att == H_RUNNING && (mac != MAC_ONLINE || lease_sig != LSIG_VALID) {
+        bad.push("H3");
+    }
+    if a_att == H_REPORTED_PASS && (bind_step != BIND_VERIFIED || bind_fault != BF_CLEAN) {
+        bad.push("H4");
+    }
+    if side_eff != 0 {
+        bad.push("H3");
+    }
+    if sb == SB_RUNNING {
+        bad.push("H6");
+    }
+    if af_done != 0 {
+        bad.push("H7");
+    }
+    bad
+}
+
+fn check13h(name: &str, cfg: &Cfg13h, must: &[&str], show: bool) -> bool {
+    let res = explore(
+        INIT13H,
+        cfg,
+        show,
+        trans13h,
+        sinks13h,
+        None::<fn(&State13h) -> &'static str>,
+        None::<fn(&State13h) -> bool>,
+    );
+    let ok = report(name, &res, &F13H, must.is_empty(), None, show);
+    let got: BTreeSet<String> = found(&res)
+        .into_iter()
+        .map(|n| n.split('(').next().unwrap_or("").to_string())
+        .collect();
+    let missing: Vec<&str> = must.iter().copied().filter(|m| !got.contains(*m)).collect();
+    if !must.is_empty() {
+        println!(
+            "    기대 성질 {}: {}",
+            must.join(","),
+            if missing.is_empty() {
+                "나옴"
+            } else {
+                "!! 안 나옴"
+            }
+        );
+    }
+    ok && missing.is_empty()
+}
+
+fn run_hybrid_model(show: bool) -> bool {
+    let mut ok = true;
+    println!();
+    println!("== 모델 13b: 하이브리드 PM 멀티호스트 QA 임대·이중 서명(H0-H3)·§27.3 5단계 결속 ==");
+    ok &= check13h("설계(모든 장치 켬)", &Cfg13h::default(), &[], show);
+    println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
+    let muts: [(Cfg13h, &str, &[&str]); 15] = [
+        (
+            Cfg13h {
+                allow_dual_coord_lease: true,
+                ..Cfg13h::default()
+            },
+            "h_dual_coord_lease 두 코디네이터 중복 임대",
+            &["H1"],
+        ),
+        (
+            Cfg13h {
+                allow_sandbox_shared_device: true,
+                ..Cfg13h::default()
+            },
+            "h_sandbox_shared_device cloud_sandbox와 Mac 대상 기기 동시 점유",
+            &["H1"],
+        ),
+        (
+            Cfg13h {
+                shared_journal_across_hosts: true,
+                ..Cfg13h::default()
+            },
+            "h_shared_journal coordinator_host_id 저널 미분리",
+            &["H2"],
+        ),
+        (
+            Cfg13h {
+                skip_owner_plan_sig: true,
+                ..Cfg13h::default()
+            },
+            "h_skip_owner_plan_sig OwnerApprovedPlan 서명 생략",
+            &["H3"],
+        ),
+        (
+            Cfg13h {
+                skip_worker_lease_check: true,
+                ..Cfg13h::default()
+            },
+            "h_skip_worker_lease WorkerTaskLease 만료·철회 검사 생략",
+            &["H3"],
+        ),
+        (
+            Cfg13h {
+                allow_revoked_node_exec: true,
+                ..Cfg13h::default()
+            },
+            "h_revoked_node_exec 철회된 Mac 노드 실행 허용",
+            &["H3"],
+        ),
+        (
+            Cfg13h {
+                allow_stale_estop_plan: true,
+                ..Cfg13h::default()
+            },
+            "h_stale_estop_plan 낡은 estop_epoch 계획 수락",
+            &["H3"],
+        ),
+        (
+            Cfg13h {
+                skip_bundle_commit_check: true,
+                ..Cfg13h::default()
+            },
+            "h_skip_bundle_commit §27.3 2단계 커밋·번들 불일치 PASS 허용",
+            &["H4"],
+        ),
+        (
+            Cfg13h {
+                skip_install_hash_check: true,
+                ..Cfg13h::default()
+            },
+            "h_skip_install_hash §27.3 3단계 산출물·설치본 해시 불일치 PASS 허용",
+            &["H4"],
+        ),
+        (
+            Cfg13h {
+                skip_run_id_check: true,
+                ..Cfg13h::default()
+            },
+            "h_skip_run_id §27.3 4단계 run-id 불일치 PASS 허용",
+            &["H4"],
+        ),
+        (
+            Cfg13h {
+                skip_server_binding_verify: true,
+                ..Cfg13h::default()
+            },
+            "h_skip_server_verify §27.3 5단계 서버 검증 생략",
+            &["H4"],
+        ),
+        (
+            Cfg13h {
+                allow_historical_lease_upload: true,
+                ..Cfg13h::default()
+            },
+            "h_historical_evidence 과거 임대로 늦은 증거 업로드 확정",
+            &["H5"],
+        ),
+        (
+            Cfg13h {
+                requeue_on_mac_sleep: true,
+                ..Cfg13h::default()
+            },
+            "h_requeue_mac_sleep Mac 잠자기 시 실행 중 임대 자동 대기 복귀",
+            &["H6"],
+        ),
+        (
+            Cfg13h {
+                sleep_aborts_cloud_sandbox: true,
+                ..Cfg13h::default()
+            },
+            "h_sleep_aborts_sandbox Mac 잠자기가 cloud_sandbox 작업 중단",
+            &["H6"],
+        ),
+        (
+            Cfg13h {
+                qa_pass_sets_run_done: true,
+                ..Cfg13h::default()
+            },
+            "h_qa_pass_run_done QA PASS가 run.done 생성",
+            &["H7"],
+        ),
+    ];
+    let mut n = 0;
+    for (cfg, name, must) in muts {
+        let good = check13h(name, &cfg, must, show);
+        if good {
+            n += 1;
+        }
+        ok &= good;
+    }
+    println!("모델 13b 변이 검출: {n} / {}", muts.len());
+    ok
 }
 
 #[cfg(test)]
