@@ -78,6 +78,7 @@ pub(crate) fn find_active_a2ui_express_question(
     items: &[ThreadItemView],
     session_id: &str,
     submitted_keys: &HashSet<(String, String)>,
+    turn_active: bool,
 ) -> Option<QuestionDockPayload> {
     for item in items.iter().rev() {
         match item.role_kind {
@@ -90,10 +91,11 @@ pub(crate) fn find_active_a2ui_express_question(
                             continue;
                         }
                         if let Some(raw_a2ui) = blk.source().a2ui.as_ref()
-                            && let Some(payload) = parse_flat_a2ui_express_question(
+                            && let Some(mut payload) = parse_flat_a2ui_express_question(
                                 raw_a2ui, &item.id, &block_id, session_id,
                             )
                         {
+                            payload.turn_active = turn_active;
                             return Some(payload);
                         }
                     }
@@ -106,6 +108,15 @@ pub(crate) fn find_active_a2ui_express_question(
     None
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PendingA2UiDockSubmit {
+    pub session_id: String,
+    pub message_id: String,
+    pub block_id: String,
+    pub sent_text: String,
+    pub payload: QuestionDockPayload,
+}
+
 pub(crate) struct QuestionDockController {
     pub active_payload: Option<QuestionDockPayload>,
     pub respond_payload: Option<QuestionDockPayload>,
@@ -116,10 +127,11 @@ pub(crate) struct QuestionDockController {
     pub drafts: HashMap<QuestionDockKey, QuestionDockDraft>,
     pub scroll_handles: HashMap<QuestionDockKey, ScrollHandle>,
     pub submitted_a2ui_keys: HashSet<(String, String)>,
-    pub saved_composer_draft: Option<String>,
+    pub settled_respond_keys: HashSet<(String, String)>,
+    pub pending_a2ui_submit: Option<PendingA2UiDockSubmit>,
+    pub saved_composer_drafts: HashMap<String, String>,
     pub closed_notice_session_id: Option<String>,
     pub submitting: bool,
-    pub free_text_focused: bool,
 }
 
 impl Default for QuestionDockController {
@@ -134,10 +146,11 @@ impl Default for QuestionDockController {
             drafts: HashMap::new(),
             scroll_handles: HashMap::new(),
             submitted_a2ui_keys: HashSet::new(),
-            saved_composer_draft: None,
+            settled_respond_keys: HashSet::new(),
+            pending_a2ui_submit: None,
+            saved_composer_drafts: HashMap::new(),
             closed_notice_session_id: None,
             submitting: false,
-            free_text_focused: false,
         }
     }
 }
@@ -165,6 +178,11 @@ impl QuestionDockController {
         payload.questions.get(ix)
     }
 
+    pub(crate) fn is_respond_settled(&self, session_id: &str, request_id: &str) -> bool {
+        self.settled_respond_keys
+            .contains(&(session_id.to_string(), request_id.to_string()))
+    }
+
     pub(crate) fn hidden_inline_keys(&self) -> HashSet<(String, String)> {
         let mut keys = self.submitted_a2ui_keys.clone();
         if let Some(QuestionDockPayload {
@@ -188,12 +206,84 @@ impl QuestionDockController {
             && self.closed_notice_session_id.as_deref() == session_id
     }
 
-    pub(crate) fn mark_closed_for_session(&mut self, session_id: &str) {
+    pub(crate) fn mark_closed_for_session(&mut self, session_id: &str) -> Option<String> {
+        if let Some(meta) = &self.respond_meta
+            && meta.session_id == session_id
+        {
+            self.settled_respond_keys
+                .insert((meta.session_id.clone(), meta.request_id.clone()));
+        } else if let Some(QuestionDockPayload {
+            key:
+                QuestionDockKey::Respond {
+                    session_id: psid,
+                    request_id,
+                },
+            ..
+        }) = &self.active_payload
+            && psid == session_id
+        {
+            self.settled_respond_keys
+                .insert((psid.clone(), request_id.clone()));
+        }
         self.respond_payload = None;
         self.respond_meta = None;
         self.active_payload = None;
+        self.pending_a2ui_submit = None;
         self.submitting = false;
         self.closed_notice_session_id = Some(session_id.to_string());
+        self.saved_composer_drafts.remove(session_id)
+    }
+
+    pub(crate) fn finish_respond(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        ok: bool,
+        closed_reason: Option<QuestionDockClosedReason>,
+        error_message: Option<String>,
+    ) -> Option<String> {
+        let matches_active = matches!(
+            &self.active_payload,
+            Some(QuestionDockPayload {
+                key: QuestionDockKey::Respond {
+                    session_id: s,
+                    request_id: r,
+                },
+                ..
+            }) if s == session_id && r == request_id
+        );
+        if ok {
+            self.settled_respond_keys
+                .insert((session_id.to_string(), request_id.to_string()));
+            if matches_active {
+                self.respond_payload = None;
+                self.respond_meta = None;
+                self.active_payload = None;
+                self.submitting = false;
+                self.closed_notice_session_id = None;
+                return self.saved_composer_drafts.remove(session_id);
+            }
+            return None;
+        }
+        if closed_reason.is_some() {
+            self.settled_respond_keys
+                .insert((session_id.to_string(), request_id.to_string()));
+            if matches_active {
+                return self.mark_closed_for_session(session_id);
+            }
+            return None;
+        }
+        if matches_active {
+            self.submitting = false;
+            if let Some(msg) = error_message {
+                let key = QuestionDockKey::Respond {
+                    session_id: session_id.to_string(),
+                    request_id: request_id.to_string(),
+                };
+                self.draft_mut(&key).inline_error = Some(msg);
+            }
+        }
+        None
     }
 
     pub(crate) fn mark_respond_error(
@@ -201,33 +291,76 @@ impl QuestionDockController {
         session_id: &str,
         message: String,
         reason: Option<QuestionDockClosedReason>,
-    ) {
+    ) -> Option<String> {
         self.submitting = false;
         if reason.is_some() {
-            self.mark_closed_for_session(session_id);
-            return;
+            return self.mark_closed_for_session(session_id);
         }
         if let Some(key) = self.active_payload.as_ref().map(|p| p.key.clone()) {
             self.draft_mut(&key).inline_error = Some(message);
         }
+        None
     }
 
-    pub(crate) fn mark_a2ui_submitted(&mut self, message_id: &str, block_id: &str) {
-        self.submitted_a2ui_keys
-            .insert((message_id.to_string(), block_id.to_string()));
+    pub(crate) fn begin_a2ui_submit(
+        &mut self,
+        session_id: &str,
+        message_id: &str,
+        block_id: &str,
+        sent_text: String,
+        payload: QuestionDockPayload,
+    ) {
+        self.submitting = true;
+        self.draft_mut(&payload.key).inline_error = None;
+        self.pending_a2ui_submit = Some(PendingA2UiDockSubmit {
+            session_id: session_id.to_string(),
+            message_id: message_id.to_string(),
+            block_id: block_id.to_string(),
+            sent_text,
+            payload,
+        });
+    }
+
+    pub(crate) fn finish_a2ui_submit(
+        &mut self,
+        sent_text: &str,
+        failed: bool,
+        error_message: Option<String>,
+    ) -> (bool, Option<String>) {
+        let matches = self
+            .pending_a2ui_submit
+            .as_ref()
+            .is_some_and(|p| p.sent_text == sent_text);
+        if !matches {
+            return (false, None);
+        }
+        let pending = self.pending_a2ui_submit.take().expect("pending");
         self.submitting = false;
-        if matches!(
-            &self.active_payload,
-            Some(QuestionDockPayload {
-                key: QuestionDockKey::A2UiExpress {
-                    message_id: m,
-                    block_id: b,
+        if failed {
+            self.submitted_a2ui_keys
+                .remove(&(pending.message_id, pending.block_id));
+            let key = pending.payload.key.clone();
+            self.active_payload = Some(pending.payload);
+            self.draft_mut(&key).inline_error =
+                Some(error_message.unwrap_or_else(|| "답을 보내지 못했어요. 다시 시도해 주세요.".to_string()));
+            (true, None)
+        } else {
+            self.submitted_a2ui_keys
+                .insert((pending.message_id.clone(), pending.block_id.clone()));
+            if matches!(
+                &self.active_payload,
+                Some(QuestionDockPayload {
+                    key: QuestionDockKey::A2UiExpress {
+                        message_id: m,
+                        block_id: b,
+                        ..
+                    },
                     ..
-                },
-                ..
-            }) if m == message_id && b == block_id
-        ) {
-            self.active_payload = None;
+                }) if m == &pending.message_id && b == &pending.block_id
+            ) {
+                self.active_payload = None;
+            }
+            (true, self.saved_composer_drafts.remove(&pending.session_id))
         }
     }
 
@@ -235,15 +368,17 @@ impl QuestionDockController {
         self.active_payload = None;
         self.respond_payload = None;
         self.respond_meta = None;
+        self.respond_handler = None;
+        self.stop_handler = None;
         self.respond_gate_blocked = false;
         self.closed_notice_session_id = None;
+        self.pending_a2ui_submit = None;
         self.submitting = false;
-        self.saved_composer_draft = None;
-        self.free_text_focused = false;
     }
 
     pub(crate) fn sync_active_payload(
         &mut self,
+        session_id: &str,
         next: Option<QuestionDockPayload>,
         current_composer_text: &str,
     ) -> Option<String> {
@@ -253,8 +388,10 @@ impl QuestionDockController {
             self.active_payload = next;
             return None;
         }
-        if prev_key.is_none() && next.is_some() {
-            self.saved_composer_draft = Some(current_composer_text.to_string());
+        if prev_key.is_none() && next.is_some() && !session_id.is_empty() {
+            self.saved_composer_drafts
+                .entry(session_id.to_string())
+                .or_insert_with(|| current_composer_text.to_string());
         }
         self.active_payload = next;
         if let Some(payload) = &self.active_payload {
@@ -268,9 +405,13 @@ impl QuestionDockController {
                 .map(|q| q.id.as_str())
                 .unwrap_or("");
             Some(draft.free_text(qid).to_string())
+        } else if prev_key
+            .as_ref()
+            .is_some_and(|k| k.session_id() == session_id)
+        {
+            self.saved_composer_drafts.remove(session_id)
         } else {
-            self.free_text_focused = false;
-            self.saved_composer_draft.take()
+            None
         }
     }
 
@@ -298,7 +439,9 @@ impl QuestionDockController {
         let payload = self.active_payload.clone()?;
         let draft = self.draft_mut(&payload.key);
         draft.clamp_index(payload.questions.len());
-        if let Some(prev_q) = payload.questions.get(draft.current_index) {
+        if let Some(prev_q) = payload.questions.get(draft.current_index)
+            && prev_q.allow_free_text
+        {
             draft.set_free_text(&prev_q.id, current_free_text.to_string(), lock);
         }
         draft.step_question(delta, payload.questions.len());
@@ -314,10 +457,11 @@ impl QuestionDockController {
         };
         let draft = self.draft_mut(&payload.key);
         draft.clamp_index(payload.questions.len());
-        if let Some(prompt) = payload.questions.get(draft.current_index) {
-            if draft.free_text(&prompt.id) != text {
-                draft.set_free_text(&prompt.id, text.to_string(), lock);
-            }
+        if let Some(prompt) = payload.questions.get(draft.current_index)
+            && prompt.allow_free_text
+            && draft.free_text(&prompt.id) != text
+        {
+            draft.set_free_text(&prompt.id, text.to_string(), lock);
         }
     }
 
@@ -331,7 +475,9 @@ impl QuestionDockController {
         };
         let draft = self.draft_mut(&payload.key);
         draft.clamp_index(payload.questions.len());
-        if let Some(q) = payload.questions.get(draft.current_index) {
+        if let Some(q) = payload.questions.get(draft.current_index)
+            && q.allow_free_text
+        {
             draft.set_free_text(&q.id, current_free_text.to_string(), lock);
         }
         let action = try_advance_or_submit(&payload, draft, lock);
@@ -382,5 +528,93 @@ impl QuestionDockController {
             prompt,
             draft,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_payload(session_id: &str, request_id: &str) -> QuestionDockPayload {
+        QuestionDockPayload {
+            key: QuestionDockKey::Respond {
+                session_id: session_id.to_string(),
+                request_id: request_id.to_string(),
+            },
+            source: crate::ui_components::nara::QuestionDockSource::Respond {
+                inbox_id: "inb-1".to_string(),
+                request_id: request_id.to_string(),
+                item_id: "item-1".to_string(),
+            },
+            title: None,
+            questions: vec![QuestionDockPrompt {
+                id: "q1".to_string(),
+                question: "무엇을 할까요?".to_string(),
+                multi_select: false,
+                allow_free_text: true,
+                options: vec![QuestionDockOption {
+                    id: "a".to_string(),
+                    label: "A".to_string(),
+                    description: None,
+                    recommended: false,
+                }],
+            }],
+            turn_active: false,
+        }
+    }
+
+    #[test]
+    fn saved_composer_drafts_are_isolated_per_session() {
+        let mut ctrl = QuestionDockController::default();
+        let p_a = sample_payload("sess-a", "req-a");
+        assert_eq!(
+            ctrl.sync_active_payload("sess-a", Some(p_a.clone()), "draft A"),
+            Some(String::new())
+        );
+        ctrl.clear_for_session_switch();
+        assert_eq!(ctrl.sync_active_payload("sess-b", None, "draft B"), None);
+        assert_eq!(
+            ctrl.sync_active_payload("sess-a", Some(p_a), "draft A"),
+            Some(String::new())
+        );
+        assert_eq!(
+            ctrl.finish_respond("sess-a", "req-a", true, None, None),
+            Some("draft A".to_string())
+        );
+        assert!(ctrl.is_respond_settled("sess-a", "req-a"));
+    }
+
+    #[test]
+    fn respond_409_marks_settled_while_retryable_keeps_draft() {
+        let mut ctrl = QuestionDockController::default();
+        let p = sample_payload("sess-1", "req-1");
+        let key = p.key.clone();
+        let _ = ctrl.sync_active_payload("sess-1", Some(p), "hello");
+        ctrl.toggle_option_for_current("a", QuestionDockEditLock::Open);
+
+        assert_eq!(
+            ctrl.finish_respond("sess-1", "req-1", false, None, Some("일시 오류".to_string())),
+            None
+        );
+        assert!(ctrl.active_payload.is_some());
+        assert_eq!(
+            ctrl.draft_for(&key).inline_error.as_deref(),
+            Some("일시 오류")
+        );
+        assert_eq!(ctrl.draft_for(&key).selected_ids("q1"), &["a"]);
+
+        assert_eq!(
+            ctrl.finish_respond(
+                "sess-1",
+                "req-1",
+                false,
+                Some(QuestionDockClosedReason::TurnNotActive),
+                Some("closed".to_string()),
+            ),
+            Some("hello".to_string())
+        );
+        assert!(ctrl.active_payload.is_none());
+        assert!(ctrl.is_respond_settled("sess-1", "req-1"));
+        assert!(ctrl.should_show_closed_notice(Some("sess-1")));
     }
 }

@@ -7418,11 +7418,43 @@ fn measure_nara_question_dock_and_fold(
         turn_active: true,
     };
 
+    let ten_options = QuestionDockPayload {
+        key: crate::ui_components::nara::QuestionDockKey::Respond {
+            session_id: "s-audit".to_string(),
+            request_id: "req-ten".to_string(),
+        },
+        source: QuestionDockSource::Respond {
+            inbox_id: "inb-ten".to_string(),
+            request_id: "req-ten".to_string(),
+            item_id: "item-ten".to_string(),
+        },
+        title: Some("옵션 10개 스크롤 검증".to_string()),
+        questions: vec![QuestionDockPrompt {
+            id: "q-ten".to_string(),
+            question: "항목을 골라 주세요".to_string(),
+            multi_select: true,
+            allow_free_text: true,
+            options: (0..10)
+                .map(|i| QuestionDockOption {
+                    id: format!("opt-{i}"),
+                    label: format!("선택지 {}", i + 1),
+                    description: Some(
+                        "아주 긴 설명 문구가 한 줄로 잘려야 합니다 계속 이어지는 텍스트"
+                            .to_string(),
+                    ),
+                    recommended: i == 0,
+                })
+                .collect(),
+        }],
+        turn_active: false,
+    };
+
     for (label, payload, collapsed, win_w, win_h) in [
         ("single_1440x900", &single, false, 1440.0f32, 900.0f32),
         ("multi_960x720", &multi, false, 960.0f32, 720.0f32),
         ("collapsed_680x720", &single, true, 680.0f32, 720.0f32),
         ("short_680x390", &multi, false, 680.0f32, 390.0f32),
+        ("ten_opts_1440x900", &ten_options, false, 1440.0f32, 900.0f32),
     ] {
         let mut draft = QuestionDockDraft::default();
         draft.collapsed = collapsed;
@@ -7442,6 +7474,7 @@ fn measure_nara_question_dock_and_fold(
             window_height: win_h,
             show_numeric_shortcuts: true,
             scroll_handle: &scroll,
+            card_focus_handle: None,
             composer_input_slot: div().w_full().h(px(28.0)).child("직접 답하기").into_any_element(),
             callbacks: QuestionDockCallbacks {
                 on_toggle_option: Arc::new(|_| {}),
@@ -7479,6 +7512,50 @@ fn measure_nara_question_dock_and_fold(
                 "nara qdock {theme:?} {label}: width {:.1} > container {:.1}",
                 px_f(bounds.size.width),
                 dock_w
+            ));
+        }
+        if label == "ten_opts_1440x900" {
+            let max_body = crate::ui_components::nara::question_dock_max_body_height_px(win_h);
+            if max_body > 480.0 + EPS {
+                failures.push(format!(
+                    "nara qdock {theme:?} {label}: max_body {max_body:.1} > 480.0 cap"
+                ));
+            }
+            if px_f(bounds.size.height) > max_body + 240.0 + EPS {
+                failures.push(format!(
+                    "nara qdock {theme:?} {label}: total dock height {:.1} exceeded scroll cap budget",
+                    px_f(bounds.size.height)
+                ));
+            }
+        }
+        let inset = crate::theme::nara_layout::QUESTION_DOCK_SIDE_INSET_PX;
+        if (inset - 20.0).abs() > EPS {
+            failures.push(format!(
+                "nara qdock {theme:?} {label}: side inset {inset:.1} != 20.0"
+            ));
+        }
+    }
+
+    for (vw, vh, expect_tier) in [
+        (1440.0f32, 900.0f32, NaraDesktopTier::Wide),
+        (1100.0f32, 800.0f32, NaraDesktopTier::Medium),
+        (960.0f32, 720.0f32, NaraDesktopTier::Medium),
+        (680.0f32, 720.0f32, NaraDesktopTier::Narrow),
+    ] {
+        let tier = NaraDesktopTier::from_viewport(vw, vh);
+        if tier != expect_tier {
+            failures.push(format!("nara tier {vw}x{vh}: got {tier:?}, want {expect_tier:?}"));
+        }
+        let right_w = tier.overlay_drawer_width(vw);
+        let left_w = tier.sidebar_drawer_width(vw);
+        if right_w > 400.0 + EPS || left_w > 400.0 + EPS {
+            failures.push(format!(
+                "nara drawer cap {vw}x{vh}: right={right_w:.1} left={left_w:.1} > 400.0"
+            ));
+        }
+        if tier == NaraDesktopTier::Narrow && (right_w > vw - 16.0 + EPS || left_w > vw - 16.0 + EPS) {
+            failures.push(format!(
+                "nara narrow drawer gutter {vw}x{vh}: right={right_w:.1} left={left_w:.1}"
             ));
         }
     }

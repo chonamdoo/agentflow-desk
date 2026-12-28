@@ -526,7 +526,10 @@ pub fn toggle_option(
     if !prompt.options.iter().any(|o| o.id == option_id) {
         return Ok(());
     }
-    if !prompt.multi_select && !draft.free_text(&prompt.id).trim().is_empty() {
+    if prompt.allow_free_text
+        && !prompt.multi_select
+        && !draft.free_text(&prompt.id).trim().is_empty()
+    {
         draft.validation_notice = Some(QUESTION_CLEAR_TEXT_FIRST_KO.to_string());
         return Err(QUESTION_CLEAR_TEXT_FIRST_KO);
     }
@@ -647,7 +650,7 @@ pub fn try_advance_or_submit(
     draft: &mut QuestionDockDraft,
     lock: QuestionDockEditLock,
 ) -> QuestionDockAction {
-    if !lock.can_send() || payload.questions.is_empty() {
+    if !lock.can_edit() || payload.questions.is_empty() {
         return QuestionDockAction::Blocked;
     }
     draft.clamp_index(payload.questions.len());
@@ -659,6 +662,9 @@ pub fn try_advance_or_submit(
         draft.current_index += 1;
         draft.validation_notice = None;
         return QuestionDockAction::Advanced(draft.current_index);
+    }
+    if !lock.can_send() {
+        return QuestionDockAction::Blocked;
     }
     if let Some(missing_ix) = first_unanswered_index(payload, draft) {
         let notice = format!("{}번 질문에 아직 답하지 않았어요", missing_ix + 1);
@@ -720,6 +726,7 @@ pub struct QuestionDockRenderProps<'a> {
     pub window_height: f32,
     pub show_numeric_shortcuts: bool,
     pub scroll_handle: &'a ScrollHandle,
+    pub card_focus_handle: Option<&'a gpui::FocusHandle>,
     pub composer_input_slot: AnyElement,
     pub callbacks: QuestionDockCallbacks,
     pub palette: &'a ThemePalette,
@@ -832,8 +839,19 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Stateful<Div>
     let remaining = remaining_unanswered_count(payload, draft);
     let current_answered =
         prompt.is_some_and(|q| !effective_answers_for_question(q, draft).is_empty());
-    let can_send = props.lock.can_send() && !props.is_submitting && current_answered;
+    let is_last_step = total <= 1 || current_index + 1 >= total;
+    let can_send = if is_last_step {
+        props.lock.can_send() && !props.is_submitting && current_answered
+    } else {
+        props.lock.can_edit() && !props.is_submitting && current_answered
+    };
     let well_bg = question_dock_well_color(palette);
+    let card_focus_for_card = props.card_focus_handle.cloned();
+    let card_focus_for_expand = props.card_focus_handle.cloned();
+    let card_focus_for_prev = props.card_focus_handle.cloned();
+    let card_focus_for_next = props.card_focus_handle.cloned();
+    let card_focus_for_collapse = props.card_focus_handle.cloned();
+    let card_focus_for_opts = props.card_focus_handle.cloned();
 
     let card_section = if let Some(q) = prompt {
         if draft.collapsed {
@@ -841,10 +859,11 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Stateful<Div>
             let on_toggle_collapse = props.callbacks.on_toggle_collapse.clone();
             div()
                 .id(ElementId::Name(format!("qdock-card-{slug}").into()))
+                .when_some(card_focus_for_card, |el, fh| el.track_focus(&fh))
                 .w_full()
                 .rounded_t(px(radius::XL))
                 .bg(rgb(palette.nara_lift()))
-                .px(px(space::S4U))
+                .px(px(space::S2U))
                 .pt(px(space::S0_5U))
                 .pb(px(nara_layout::QUESTION_DOCK_OVERLAP_PX))
                 .child(
@@ -853,14 +872,17 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Stateful<Div>
                         .w_full()
                         .min_h(px(nara_layout::QUESTION_DOCK_COLLAPSED_HEIGHT_PX))
                         .px(px(space::S2U))
-                        .mx(px(-space::S2U))
                         .rounded(px(radius::MD))
                         .flex()
                         .items_center()
                         .gap(px(space::S3U))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(palette.hov)))
-                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(fh) = &card_focus_for_expand {
+                                fh.focus(window);
+                            }
                             on_toggle_collapse();
                         })
                         .child(
@@ -921,7 +943,12 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Stateful<Div>
                             palette,
                         )
                         .when(prev_enabled, |b| {
-                            b.on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            let fh = card_focus_for_prev.clone();
+                            b.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(fh) = &fh {
+                                    fh.focus(window);
+                                }
                                 on_prev(-1);
                             })
                         }),
@@ -934,7 +961,12 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Stateful<Div>
                             palette,
                         )
                         .when(next_enabled, |b| {
-                            b.on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            let fh = card_focus_for_next.clone();
+                            b.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(fh) = &fh {
+                                    fh.focus(window);
+                                }
                                 on_next(1);
                             })
                         }),
@@ -947,14 +979,18 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Stateful<Div>
                         true,
                         palette,
                     )
-                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(fh) = &card_focus_for_collapse {
+                            fh.focus(window);
+                        }
                         on_collapse();
                     }),
                 );
 
             let effective = effective_answers_for_question(q, draft);
             let single_free_text_override =
-                !q.multi_select && !draft.free_text(&q.id).trim().is_empty();
+                q.allow_free_text && !q.multi_select && !draft.free_text(&q.id).trim().is_empty();
             let mut options_col = div().w_full().flex().flex_col().gap(px(space::S1U));
             for (opt_ix, opt) in q.options.iter().enumerate() {
                 let checked = effective.contains(&opt.id);
@@ -1006,6 +1042,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Stateful<Div>
                     text_col = text_col.child(
                         div()
                             .w_full()
+                            .truncate()
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg3))
@@ -1013,6 +1050,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Stateful<Div>
                     );
                 }
 
+                let fh_opt = card_focus_for_opts.clone();
                 let option_row = div()
                     .id(ElementId::Name(format!("qdock-opt-{slug}-{opt_ix}").into()))
                     .w_full()
@@ -1028,7 +1066,11 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Stateful<Div>
                         el.cursor_pointer().hover(|s| s.bg(rgba(palette.hov)))
                     })
                     .when(props.lock.can_edit(), |el| {
-                        el.on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(fh) = &fh_opt {
+                                fh.focus(window);
+                            }
                             on_toggle(opt_id.clone());
                         })
                     })
@@ -1126,8 +1168,16 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Stateful<Div>
                 );
             }
 
+            let fh_card_hit = card_focus_for_card.clone();
             div()
                 .id(ElementId::Name(format!("qdock-card-{slug}").into()))
+                .when_some(card_focus_for_card, |el, fh| el.track_focus(&fh))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(fh) = &fh_card_hit {
+                        fh.focus(window);
+                    }
+                })
                 .w_full()
                 .rounded_t(px(radius::XL))
                 .bg(rgb(palette.nara_lift()))
@@ -1466,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_allows_selection_and_blocks_send_while_readonly_blocks_both() {
+    fn offline_allows_selection_and_advance_blocks_final_send_while_readonly_blocks_all() {
         let payload = parse_flat_a2ui_express_question(&sample_multi_a2ui(), "m1", "b0", "s1")
             .expect("payload");
         let mut draft = QuestionDockDraft::default();
@@ -1474,6 +1524,12 @@ mod tests {
 
         assert!(toggle_option(&mut draft, q0, "web", QuestionDockEditLock::Offline).is_ok());
         draft.set_free_text(&q0.id, "커스텀".to_string(), QuestionDockEditLock::Offline);
+        assert_eq!(
+            try_advance_or_submit(&payload, &mut draft, QuestionDockEditLock::Offline),
+            QuestionDockAction::Advanced(1)
+        );
+        let q1 = &payload.questions[1];
+        assert!(toggle_option(&mut draft, q1, "chat", QuestionDockEditLock::Offline).is_ok());
         assert_eq!(
             try_advance_or_submit(&payload, &mut draft, QuestionDockEditLock::Offline),
             QuestionDockAction::Blocked
@@ -1490,6 +1546,28 @@ mod tests {
         assert_eq!(
             try_advance_or_submit(&payload, &mut ro_draft, QuestionDockEditLock::ReadOnly),
             QuestionDockAction::Blocked
+        );
+
+        let mut locked_q = q0.clone();
+        locked_q.allow_free_text = false;
+        let mut locked_draft = QuestionDockDraft::default();
+        locked_draft.set_free_text(
+            &locked_q.id,
+            "ignored".to_string(),
+            QuestionDockEditLock::Open,
+        );
+        assert!(
+            toggle_option(
+                &mut locked_draft,
+                &locked_q,
+                "mac",
+                QuestionDockEditLock::Open
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            effective_answers_for_question(&locked_q, &locked_draft),
+            vec!["mac"]
         );
     }
 

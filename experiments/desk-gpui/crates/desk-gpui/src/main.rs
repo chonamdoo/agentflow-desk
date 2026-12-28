@@ -3033,6 +3033,15 @@ impl UsagePollGate {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FoldableRightPanel {
+    DiffOrBrowser,
+    ImagePreview,
+    LiveSurface,
+    Workflow,
+    Overview,
+}
+
 pub struct DeskApp {
     args: Args,
     pub(crate) task_pane: Entity<TaskListPane>,
@@ -3060,7 +3069,9 @@ pub struct DeskApp {
     pending_startup_target_resolution: bool,
     show_target_switcher_menu: bool,
     overview_override: Option<(CenterMode, bool)>,
-    nara_fold: ui_components::nara::NaraDesktopFoldState<ActiveRightPanel>,
+    nara_fold: ui_components::nara::NaraDesktopFoldState<FoldableRightPanel>,
+    saved_fold_image_preview: Option<crate::media_preview::ImagePreviewGallery>,
+    saved_fold_workflow_drawer: Option<workflow_progress::WorkflowDrawer>,
     host_row_anchor: overview_rail::HostRowAnchor,
     pub(crate) remote_access: remote_access::RemoteAccess,
     remote_attach_progress: Option<RemoteAttachProgress>,
@@ -6668,6 +6679,8 @@ impl DeskApp {
             show_target_switcher_menu: false,
             overview_override: None,
             nara_fold: ui_components::nara::NaraDesktopFoldState::default(),
+            saved_fold_image_preview: None,
+            saved_fold_workflow_drawer: None,
             host_row_anchor: Default::default(),
             remote_access: remote_access::RemoteAccess::new(cx),
             remote_attach_progress: initial_remote_attach_progress,
@@ -7229,6 +7242,7 @@ impl DeskApp {
         self.last_workspace_mode = self.center_mode;
         self.project_tab = ProjectTab::Chat;
         self.diff_manual_override = None;
+        self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
         if !self.bench_enabled {
             self.right_panel.set_diff_open(false);
@@ -7793,6 +7807,7 @@ impl DeskApp {
                     self.thread_question_notice_session_id = Some(session_id.to_string());
                     self.thread_pane.update(cx, |pane, cx| {
                         pane.error_message = None;
+                        pane.finish_question_dock_respond(session_id, request_id, result);
                         cx.notify();
                     });
                 }
@@ -7804,7 +7819,12 @@ impl DeskApp {
                         .any(|meta| meta.session_id == session_id && meta.request_id == request_id);
                     let pane_error = err.fallback_pane_error(has_matching_card);
                     self.thread_pane.update(cx, |pane, cx| {
-                        pane.error_message = pane_error;
+                        pane.finish_question_dock_respond(session_id, request_id, result);
+                        if !pane.has_active_question_dock() {
+                            pane.error_message = pane_error;
+                        } else {
+                            pane.error_message = None;
+                        }
                         cx.notify();
                     });
                 }
@@ -8346,7 +8366,34 @@ impl DeskApp {
         });
         self.sync_tool_approvals(cx);
         let mut app_changed = self.set_thread_pending_questions(matching_questions.clone());
-        let respond_meta = matching_questions.first().cloned();
+        let expected_session_id = self
+            .thread_pane
+            .read(cx)
+            .session_id
+            .clone()
+            .or_else(|| self.active_session_id.clone());
+        let respond_meta = matching_questions.iter().find(|meta| {
+            if self
+                .thread_pane
+                .read(cx)
+                .question_dock
+                .is_respond_settled(&meta.session_id, &meta.request_id)
+            {
+                return false;
+            }
+            let transcript_item = self
+                .thread_transcript_user_questions
+                .iter()
+                .find(|t| t.id == meta.item_id);
+            meta.verify_for_surface(expected_session_id.as_deref(), transcript_item)
+                .is_ok()
+        }).cloned();
+        let respond_in_flight = respond_meta.as_ref().is_some_and(|meta| {
+            self.shared_question_in_flight
+                .lock()
+                .expect("question_in_flight")
+                .contains(&(meta.session_id.clone(), meta.request_id.clone()))
+        });
         let respond_gate_blocked =
             self.thread_pane.read(cx).session_archived || !self.inbox_pane.read(cx).connection.is_live();
         let respond_turn_active = self.can_interrupt_open_session(cx)
@@ -8358,8 +8405,15 @@ impl DeskApp {
                 pending_queues: self.pending_question_respond_queues.clone(),
             };
             let session_slot_for_q = self.session_slot.clone();
+            let in_flight_for_q = self.shared_question_in_flight.clone();
             let expected_gen = self.quota_connection_generation.load(Ordering::Acquire);
             let expected_sid = Some(meta.session_id.clone());
+            let verified_meta = meta.clone();
+            let verified_transcript = self
+                .thread_transcript_user_questions
+                .iter()
+                .find(|t| t.id == meta.item_id)
+                .cloned();
             let on_respond: crate::session_question_card::SessionQuestionRespondHandler =
                 Arc::new(move |inbox_id, sid, req_id, response| {
                     let live_sid = session_slot_for_q.lock().expect("sid").clone();
@@ -8370,22 +8424,72 @@ impl DeskApp {
                             "현재 열린 대화 세션이 변경되어 응답을 전송할 수 없습니다.".to_string()
                         );
                     }
-                    targets.dispatch(expected_gen, inbox_id, sid, req_id, response)
+                    if let Err(err) = verified_meta.verify_for_surface(
+                        expected_sid.as_deref(),
+                        verified_transcript.as_ref(),
+                    ) {
+                        return Err(err.to_string());
+                    }
+                    let flight_key = (sid.clone(), req_id.clone());
+                    {
+                        let mut guard = in_flight_for_q.lock().expect("question_in_flight");
+                        if !guard.insert(flight_key.clone()) {
+                            return Err("이미 응답을 저장하는 중입니다.".to_string());
+                        }
+                    }
+                    match targets.dispatch(expected_gen, inbox_id, sid, req_id, response) {
+                        Ok(()) => Ok(()),
+                        Err(err) => {
+                            in_flight_for_q
+                                .lock()
+                                .expect("question_in_flight")
+                                .remove(&flight_key);
+                            Err(err)
+                        }
+                    }
                 });
             let stop_targets = SharedQuestionRespondTargets {
                 backend: self.backend.clone(),
                 pending_epochs: self.pending_question_respond_epochs.clone(),
                 pending_queues: self.pending_question_respond_queues.clone(),
             };
+            let stop_in_flight = self.shared_question_in_flight.clone();
             let stop_meta = meta.clone();
+            let stop_expected_sid = Some(meta.session_id.clone());
+            let stop_transcript = self
+                .thread_transcript_user_questions
+                .iter()
+                .find(|t| t.id == meta.item_id)
+                .cloned();
             let on_stop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                let _ = stop_targets.dispatch(
-                    expected_gen,
-                    stop_meta.inbox_id.clone(),
-                    stop_meta.session_id.clone(),
-                    stop_meta.request_id.clone(),
-                    desk_protocol::RuntimeResponse::Cancel,
-                );
+                if stop_meta
+                    .verify_for_surface(stop_expected_sid.as_deref(), stop_transcript.as_ref())
+                    .is_err()
+                {
+                    return;
+                }
+                let flight_key = (stop_meta.session_id.clone(), stop_meta.request_id.clone());
+                {
+                    let mut guard = stop_in_flight.lock().expect("question_in_flight");
+                    if !guard.insert(flight_key.clone()) {
+                        return;
+                    }
+                }
+                if stop_targets
+                    .dispatch(
+                        expected_gen,
+                        stop_meta.inbox_id.clone(),
+                        stop_meta.session_id.clone(),
+                        stop_meta.request_id.clone(),
+                        desk_protocol::RuntimeResponse::Cancel,
+                    )
+                    .is_err()
+                {
+                    stop_in_flight
+                        .lock()
+                        .expect("question_in_flight")
+                        .remove(&flight_key);
+                }
             });
             (Some(on_respond), Some(on_stop))
         } else {
@@ -8396,6 +8500,7 @@ impl DeskApp {
                 respond_meta,
                 respond_turn_active,
                 respond_gate_blocked,
+                respond_in_flight,
                 respond_handler,
                 stop_handler,
             );
@@ -8633,8 +8738,11 @@ impl DeskApp {
 
     fn toggle_diff_drawer(&mut self, cx: &mut Context<Self>) -> bool {
         let next = self.right_panel.toggle_diff_pane();
+        self.clear_saved_fold_panels();
         self.nara_fold.on_manual_right_panel_toggle();
         if next {
+            self.narrow_start_rail_expanded = false;
+            self.nara_fold.set_left_drawer_open(false);
             self.sync_live_surface_slot_collapsed(cx);
         }
         next
@@ -8652,6 +8760,7 @@ impl DeskApp {
         self.clear_thread_questions();
         self.diff_file_count = 0;
         self.diff_manual_override = None;
+        self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
         self.last_active_session_was_running = false;
         self.active_session_usage_sync.clear();
@@ -9942,6 +10051,7 @@ impl DeskApp {
         self.file_content_gen.fetch_add(1, Ordering::Relaxed);
         self.diff_file_count = 0;
         self.diff_manual_override = None;
+        self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
         self.last_active_session_was_running = self
             .sessions_meta
@@ -13153,6 +13263,7 @@ impl DeskApp {
                         .list_af_compositions(generation, project_id.clone());
                 }
                 self.diff_manual_override = None;
+                self.clear_saved_fold_panels();
                 self.nara_fold.on_thread_switch();
                 if !self.bench_enabled {
                     self.right_panel.set_diff_open(false);
@@ -14511,9 +14622,9 @@ impl DeskApp {
                     return;
                 }
                 let should_refresh_thread = result.is_ok()
-                    || result
-                        .as_ref()
-                        .is_err_and(|err| err.is_already_settled || err.is_not_found);
+                    || result.as_ref().is_err_and(|err| {
+                        err.is_already_settled || err.is_turn_not_active || err.is_not_found
+                    });
                 self.inbox_pane.update(cx, |pane, cx| {
                     pane.finish_question_respond(&session_id, &request_id, &result);
                     cx.notify();
@@ -14999,6 +15110,9 @@ impl DeskApp {
                 active_index,
             } => {
                 if self.right_panel.open_image_preview(items, active_index) {
+                    self.clear_saved_fold_panels();
+                    self.narrow_start_rail_expanded = false;
+                    self.nara_fold.set_left_drawer_open(false);
                     self.sync_live_surface_slot_collapsed(cx);
                     cx.notify();
                 }
@@ -15020,6 +15134,9 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenLiveSurfaceRightPanel => {
+                self.clear_saved_fold_panels();
+                self.narrow_start_rail_expanded = false;
+                self.nara_fold.set_left_drawer_open(false);
                 self.right_panel.open_live_surface();
                 cx.notify();
             }
@@ -22204,16 +22321,82 @@ impl DeskApp {
         }
     }
 
+    fn clear_saved_fold_panels(&mut self) {
+        self.saved_fold_image_preview = None;
+        self.saved_fold_workflow_drawer = None;
+    }
+
+    fn current_foldable_right_panel(
+        &self,
+        viewport_width: f32,
+        viewport_height: f32,
+    ) -> Option<FoldableRightPanel> {
+        match self.active_right_panel() {
+            ActiveRightPanel::DiffOrBrowser => return Some(FoldableRightPanel::DiffOrBrowser),
+            ActiveRightPanel::ImagePreview => return Some(FoldableRightPanel::ImagePreview),
+            ActiveRightPanel::LiveSurface => return Some(FoldableRightPanel::LiveSurface),
+            ActiveRightPanel::None => {}
+        }
+        if matches!(
+            self.workflow_drawer,
+            workflow_progress::WorkflowDrawer::Open(..)
+        ) {
+            return Some(FoldableRightPanel::Workflow);
+        }
+        if self.overview_open(viewport_width, viewport_height) {
+            return Some(FoldableRightPanel::Overview);
+        }
+        None
+    }
+
+    fn collapse_open_right_drawers_for_fold(
+        &mut self,
+        preserve_for_restore: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut live_surface_changed = false;
+        if let Some(gallery) = self.right_panel.image_preview.take()
+            && preserve_for_restore
+        {
+            self.saved_fold_image_preview = Some(gallery);
+        }
+        if self.right_panel.live_surface_open {
+            self.right_panel.close_live_surface();
+            live_surface_changed = true;
+        }
+        if self.right_panel.diff_open {
+            self.right_panel.set_diff_open(false);
+        }
+        if matches!(
+            self.workflow_drawer,
+            workflow_progress::WorkflowDrawer::Open(..)
+        ) {
+            let prev = std::mem::replace(
+                &mut self.workflow_drawer,
+                workflow_progress::WorkflowDrawer::Closed,
+            );
+            if preserve_for_restore {
+                self.saved_fold_workflow_drawer = Some(prev);
+            }
+        }
+        self.overview_override = Some((self.center_mode, false));
+        if live_surface_changed {
+            let app = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = app.update(cx, |this, cx| {
+                    this.sync_live_surface_slot_collapsed(cx);
+                });
+            });
+        }
+    }
+
     fn sync_nara_fold(
         &mut self,
         viewport_width: f32,
         viewport_height: f32,
         cx: &mut Context<Self>,
     ) {
-        let active_panel = match self.active_right_panel() {
-            ActiveRightPanel::None => None,
-            other => Some(other),
-        };
+        let active_panel = self.current_foldable_right_panel(viewport_width, viewport_height);
         match self
             .nara_fold
             .observe_viewport(viewport_width, viewport_height, active_panel)
@@ -22221,27 +22404,51 @@ impl DeskApp {
             ui_components::nara::NaraFoldTransition::None => {}
             ui_components::nara::NaraFoldTransition::AutoCollapsed { .. } => {
                 self.narrow_start_rail_expanded = false;
-                self.right_panel.close_image_preview();
-                self.right_panel.close_live_surface();
-                self.right_panel.set_diff_open(false);
-                self.sync_live_surface_slot_collapsed(cx);
+                self.collapse_open_right_drawers_for_fold(true, cx);
             }
             ui_components::nara::NaraFoldTransition::AutoRestored { panel, .. } => {
                 self.narrow_start_rail_expanded = false;
                 match panel {
-                    ActiveRightPanel::DiffOrBrowser => {
+                    FoldableRightPanel::DiffOrBrowser => {
                         self.right_panel.set_diff_open(true);
-                        self.hydrate_diff_if_needed(cx);
+                        let app = cx.weak_entity();
+                        cx.defer(move |cx| {
+                            let _ = app.update(cx, |this, cx| {
+                                this.hydrate_diff_if_needed(cx);
+                            });
+                        });
                     }
-                    ActiveRightPanel::LiveSurface => {
+                    FoldableRightPanel::ImagePreview => {
+                        if let Some(gallery) = self.saved_fold_image_preview.take() {
+                            self.right_panel.image_preview = Some(gallery);
+                        }
+                    }
+                    FoldableRightPanel::LiveSurface => {
                         self.right_panel.open_live_surface();
-                        self.sync_live_surface_slot_collapsed(cx);
+                        let app = cx.weak_entity();
+                        cx.defer(move |cx| {
+                            let _ = app.update(cx, |this, cx| {
+                                this.sync_live_surface_slot_collapsed(cx);
+                            });
+                        });
                     }
-                    ActiveRightPanel::ImagePreview | ActiveRightPanel::None => {}
+                    FoldableRightPanel::Workflow => {
+                        if let Some(drawer) = self.saved_fold_workflow_drawer.take() {
+                            self.workflow_drawer = drawer;
+                        }
+                    }
+                    FoldableRightPanel::Overview => {
+                        self.overview_override = Some((self.center_mode, true));
+                    }
                 }
             }
-            ui_components::nara::NaraFoldTransition::TierChanged { .. } => {
+            ui_components::nara::NaraFoldTransition::TierChanged { from, to } => {
                 self.narrow_start_rail_expanded = false;
+                if from == ui_components::nara::NaraDesktopTier::Medium
+                    && to == ui_components::nara::NaraDesktopTier::Narrow
+                {
+                    self.collapse_open_right_drawers_for_fold(false, cx);
+                }
             }
         }
     }
@@ -22293,14 +22500,7 @@ impl DeskApp {
         } else if NaraDesktopTier::from_viewport(viewport_width, viewport_height)
             == NaraDesktopTier::Narrow
         {
-            if self.narrow_start_rail_expanded {
-                sidebar_width_for_viewport(
-                    theme::nara_layout::BREAKPOINT_NARROW_MAX_PX,
-                    theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX + theme::nara_layout::ONE_PX,
-                )
-            } else {
-                theme::nara_layout::ZERO_PX
-            }
+            theme::nara_layout::ZERO_PX
         } else if self.show_sidebar {
             sidebar_width_for_viewport(viewport_width, viewport_height)
         } else {
@@ -22325,6 +22525,10 @@ impl DeskApp {
             self.narrow_start_rail_expanded = !self.narrow_start_rail_expanded;
             self.nara_fold
                 .set_left_drawer_open(self.narrow_start_rail_expanded);
+            if self.narrow_start_rail_expanded {
+                self.close_right_drawers(cx);
+                self.overview_override = Some((self.center_mode, false));
+            }
         } else {
             self.show_sidebar = !self.show_sidebar;
         }
@@ -26764,6 +26968,9 @@ impl DeskApp {
     }
 
     fn inspect_workflow(&mut self, cx: &mut Context<Self>) {
+        self.clear_saved_fold_panels();
+        self.narrow_start_rail_expanded = false;
+        self.nara_fold.set_left_drawer_open(false);
         self.workflow_drawer = if let Some(progress) = self.selected_workflow() {
             let pin = Arc::new(progress.pin());
             self.right_panel.close_image_preview();
@@ -26816,8 +27023,11 @@ impl DeskApp {
         );
         self.sync_pre_send_readiness_slot(cx);
         self.prune_stale_starter_undo_snapshot(cx);
-        let overview =
-            overview_rail::overview_placement(self.overview_open(viewport_width), viewport_width);
+        let overview = overview_rail::overview_placement(
+            self.overview_open(viewport_width, viewport_height),
+            viewport_width,
+            viewport_height,
+        );
         let mode_workspace_width = available_workspace_width(
             viewport_width,
             self.workspace_rail_width(viewport_width)
@@ -26936,6 +27146,19 @@ impl DeskApp {
                     viewport_width,
                     self.workspace_rail_width(viewport_width),
                 );
+                let wf_tier = ui_components::nara::NaraDesktopTier::from_viewport(
+                    viewport_width,
+                    viewport_height,
+                );
+                if wf_tier != ui_components::nara::NaraDesktopTier::Wide {
+                    return Self::render_overlay_right_drawer(
+                        center,
+                        panel.into_any_element(),
+                        wf_tier,
+                        viewport_width,
+                        palette,
+                    );
+                }
                 return workflow_progress::with_drawer(center, panel, width);
             }
         }
@@ -27059,7 +27282,8 @@ impl DeskApp {
             .max(theme::nara_layout::ZERO_PX);
         let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
         let pip = if is_chat_workspace
-            && viewport_width > theme::nara_layout::BREAKPOINT_OVERLAY_MAX_PX
+            && viewport_width >= theme::nara_layout::NARA_WIDE_MIN_WIDTH_PX
+            && viewport_height >= theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
         {
             self.live_surface_panel
                 .update(cx, |p, cx| p.render_pip(pip_collapsed, palette, cx))
@@ -28865,7 +29089,31 @@ impl Render for DeskApp {
                 }
                 if event.keystroke.key == "escape" {
                     let vw = f32::from(window.viewport_size().width);
-                    if overview_rail::overview_placement(this.overview_open(vw), vw)
+                    let vh = f32::from(window.viewport_size().height);
+                    let tier = ui_components::nara::NaraDesktopTier::from_viewport(vw, vh);
+                    if tier == ui_components::nara::NaraDesktopTier::Narrow
+                        && this.narrow_start_rail_expanded
+                    {
+                        this.narrow_start_rail_expanded = false;
+                        this.nara_fold.set_left_drawer_open(false);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if tier != ui_components::nara::NaraDesktopTier::Wide
+                        && (this.active_right_panel() != ActiveRightPanel::None
+                            || matches!(
+                                this.workflow_drawer,
+                                workflow_progress::WorkflowDrawer::Open(..)
+                            ))
+                    {
+                        this.close_right_drawers(cx);
+                        this.nara_fold.set_right_overlay_open(false);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if overview_rail::overview_placement(this.overview_open(vw, vh), vw, vh)
                         == overview_rail::OverviewPlacement::Overlay
                     {
                         this.overview_override = Some((this.center_mode, false));
@@ -28996,29 +29244,41 @@ impl Render for DeskApp {
             .size_full()
             .bg(rgb(palette.bg))
             .text_color(rgb(palette.fg))
-            .child(
-                render_fill_row_clip()
-                    .when(rail_width > 0., |d| {
-                        let sidebar = if self.center_mode == CenterMode::Settings {
-                            let navigation = self.render_settings_navigation(palette, cx);
-                            self.task_pane
-                                .read(cx)
-                                .sidebar_shell()
-                                .id("settings-sidebar")
-                                .child(navigation)
+            .child({
+                let fold_tier = ui_components::nara::NaraDesktopTier::from_viewport(
+                    viewport_width,
+                    viewport_height,
+                );
+                let show_narrow_sidebar_overlay = fold_tier
+                    == ui_components::nara::NaraDesktopTier::Narrow
+                    && self.narrow_start_rail_expanded
+                    && self.center_mode != CenterMode::Settings;
+                let build_sidebar = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    if this.center_mode == CenterMode::Settings {
+                        let navigation = this.render_settings_navigation(palette, cx);
+                        this.task_pane
+                            .read(cx)
+                            .sidebar_shell()
+                            .id("settings-sidebar")
+                            .child(navigation)
+                            .into_any_element()
+                    } else {
+                        let strip =
+                            this.subscription_strip(&subscriptions, visible, palette, cx);
+                        let connected = this.surface_state.connection.connected;
+                        let all_stopped = this.bots_estop;
+                        this.task_pane.update(cx, |pane, cx| {
+                            pane.connected = connected;
+                            pane.all_stopped = all_stopped;
+                            pane.render_sidebar(window, cx, Some(strip))
                                 .into_any_element()
-                        } else {
-                            let strip =
-                                self.subscription_strip(&subscriptions, visible, palette, cx);
-                            let connected = self.surface_state.connection.connected;
-                            let all_stopped = self.bots_estop;
-                            self.task_pane.update(cx, |pane, cx| {
-                                pane.connected = connected;
-                                pane.all_stopped = all_stopped;
-                                pane.render_sidebar(window, cx, Some(strip))
-                                    .into_any_element()
-                            })
-                        };
+                        })
+                    }
+                };
+                render_fill_row_clip()
+                    .relative()
+                    .when(rail_width > 0., |d| {
+                        let sidebar = build_sidebar(self, window, cx);
                         d.child(
                             div()
                                 .w(px(rail_width))
@@ -29031,8 +29291,30 @@ impl Render for DeskApp {
                                 .child(sidebar),
                         )
                     })
-                    .child(workspace_col),
-            )
+                    .child(workspace_col)
+                    .when(show_narrow_sidebar_overlay, |d| {
+                        let drawer_w = fold_tier.sidebar_drawer_width(viewport_width);
+                        let sidebar = build_sidebar(self, window, cx);
+                        d.child(
+                            gpui::deferred(
+                                div()
+                                    .id("nara-narrow-sidebar-drawer")
+                                    .absolute()
+                                    .top(px(theme::nara_layout::ZERO_PX))
+                                    .left(px(theme::nara_layout::ZERO_PX))
+                                    .bottom(px(theme::nara_layout::ZERO_PX))
+                                    .w(px(drawer_w))
+                                    .max_w(px(theme::nara_layout::NARA_SIDEBAR_DRAWER_MAX_WIDTH_PX))
+                                    .bg(rgb(palette.s1))
+                                    .shadow(palette.lift_2())
+                                    .overflow_hidden()
+                                    .occlude()
+                                    .child(sidebar),
+                            )
+                            .with_priority(1),
+                        )
+                    })
+            })
             .when(footer_height > 0., |root| {
                 root.child(self.render_status_bar(
                     palette,

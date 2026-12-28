@@ -28,10 +28,16 @@ pub(super) enum OverviewPlacement {
     Overlay,
 }
 
-pub(super) fn overview_placement(open: bool, viewport_width: f32) -> OverviewPlacement {
+pub(super) fn overview_placement(
+    open: bool,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> OverviewPlacement {
     if !open {
         OverviewPlacement::Hidden
-    } else if viewport_width >= nara_layout::NARA_WIDE_MIN_WIDTH_PX {
+    } else if viewport_width >= nara_layout::NARA_WIDE_MIN_WIDTH_PX
+        && viewport_height >= nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
+    {
         OverviewPlacement::Side
     } else {
         OverviewPlacement::Overlay
@@ -60,7 +66,7 @@ impl DeskApp {
             || matches!(self.workflow_drawer, WorkflowDrawer::Open(..))
     }
 
-    pub(super) fn overview_open(&self, viewport_width: f32) -> bool {
+    pub(super) fn overview_open(&self, viewport_width: f32, viewport_height: f32) -> bool {
         if self.show_target_switcher_menu {
             return true;
         }
@@ -76,6 +82,7 @@ impl DeskApp {
             }
             _ => {
                 viewport_width >= nara_layout::NARA_WIDE_MIN_WIDTH_PX
+                    && viewport_height >= nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
                     && match self.center_mode {
                         CenterMode::Home | CenterMode::Bots => true,
                         CenterMode::Project => self.project_tab == ProjectTab::Chat,
@@ -85,18 +92,26 @@ impl DeskApp {
         }
     }
 
-    pub(super) fn toggle_overview(&mut self, viewport_width: f32, cx: &mut Context<Self>) {
-        let next = !self.overview_open(viewport_width);
+    pub(super) fn toggle_overview(
+        &mut self,
+        viewport_width: f32,
+        viewport_height: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let next = !self.overview_open(viewport_width, viewport_height);
         if next {
             self.close_right_drawers(cx);
+            self.narrow_start_rail_expanded = false;
+            self.nara_fold.set_left_drawer_open(false);
         }
+        self.clear_saved_fold_panels();
         self.nara_fold.on_manual_right_panel_toggle();
         self.show_target_switcher_menu = false;
         self.overview_override = Some((self.center_mode, next));
         cx.notify();
     }
 
-    fn close_right_drawers(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_right_drawers(&mut self, cx: &mut Context<Self>) {
         self.right_panel.close_image_preview();
         self.right_panel.close_live_surface();
         self.sync_live_surface_slot_collapsed(cx);
@@ -117,11 +132,14 @@ impl DeskApp {
     }
 
     fn toggle_qa_device(&mut self, cx: &mut Context<Self>) {
+        self.clear_saved_fold_panels();
         self.nara_fold.on_manual_right_panel_toggle();
         if self.bots_qa_open() {
             self.right_panel.close_bots_browser();
             self.diff_manual_override = Some(false);
         } else {
+            self.narrow_start_rail_expanded = false;
+            self.nara_fold.set_left_drawer_open(false);
             self.right_panel.open_qa_browser(true);
             self.sync_live_surface_slot_collapsed(cx);
             self.diff_manual_override = Some(true);
@@ -213,7 +231,7 @@ impl DeskApp {
                 ));
             }
         }
-        let overview_open = self.overview_open(viewport_width);
+        let overview_open = self.overview_open(viewport_width, self.last_viewport_height);
         div()
             .flex()
             .flex_shrink_0()
@@ -241,8 +259,9 @@ impl DeskApp {
                     palette,
                 )
                 .when(overview_open, |button| button.bg(rgba(palette.sel)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_overview(viewport_width, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let vh = f32::from(window.viewport_size().height);
+                    this.toggle_overview(viewport_width, vh, cx);
                 })),
             )
             .child(ChoiceMenu {
@@ -518,10 +537,26 @@ mod tests {
 
     #[test]
     fn overview_sits_beside_wide_chats_and_floats_over_narrow_ones() {
-        assert_eq!(overview_placement(false, 1440.), OverviewPlacement::Hidden);
-        assert_eq!(overview_placement(true, 1180.), OverviewPlacement::Side);
-        assert_eq!(overview_placement(true, 1179.), OverviewPlacement::Overlay);
-        assert_eq!(overview_placement(true, 900.), OverviewPlacement::Overlay);
+        assert_eq!(
+            overview_placement(false, 1440., 900.),
+            OverviewPlacement::Hidden
+        );
+        assert_eq!(
+            overview_placement(true, 1180., 480.),
+            OverviewPlacement::Side
+        );
+        assert_eq!(
+            overview_placement(true, 1180., 479.),
+            OverviewPlacement::Overlay
+        );
+        assert_eq!(
+            overview_placement(true, 1179., 900.),
+            OverviewPlacement::Overlay
+        );
+        assert_eq!(
+            overview_placement(true, 900., 720.),
+            OverviewPlacement::Overlay
+        );
     }
 
     #[test]
