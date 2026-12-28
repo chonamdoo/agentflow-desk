@@ -245,6 +245,30 @@ pub fn brand_logo(size_px: f32) -> gpui::Img {
         .flex_shrink_0()
 }
 
+pub fn brand_logo_with_ring(size_px: f32, palette: &crate::theme::ThemePalette) -> Div {
+    let mut wrap = div()
+        .relative()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .child(brand_logo(size_px));
+    if (palette.mkl & 0xff) != 0 {
+        let inset = size_px * (2.0 / 128.0);
+        let corner = (size_px - inset * 2.0) * 0.23;
+        wrap = wrap.child(
+            div()
+                .absolute()
+                .top(px(inset))
+                .right(px(inset))
+                .bottom(px(inset))
+                .left(px(inset))
+                .rounded(px(corner))
+                .border_1()
+                .border_color(gpui::rgba(palette.mkl)),
+        );
+    }
+    wrap
+}
+
 pub fn bot_shape_icon(shape_index: usize, size_px: f32) -> IconName {
     if size_px <= 22.0 {
         IconName::BotCharacterSm

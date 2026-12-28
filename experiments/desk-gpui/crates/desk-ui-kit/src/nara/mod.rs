@@ -3,6 +3,7 @@ mod chat_parts;
 mod copy_labels;
 mod shell_parts;
 mod ui_copy;
+pub mod usage_overlay;
 mod work_parts;
 
 use gpui::{
@@ -10,7 +11,7 @@ use gpui::{
     Stateful, Styled, div, px, rgb, rgba,
 };
 
-use crate::icons::brand_logo;
+use crate::icons::brand_logo_with_ring;
 use crate::theme::{
     ThemePalette, nara_layout, opacity, radius, space, transparent, type_scale, with_alpha,
 };
@@ -37,6 +38,21 @@ pub use shell_parts::{
     nara_rstack_with_pip, nara_running_servers_section, nara_sheet, nara_shell,
 };
 pub use ui_copy::{UiCopyKey, has_hangul, ui_copy};
+pub use usage_overlay::{
+    USAGE_DAILY_BAR_MAX_WIDTH_PX, USAGE_DAILY_CHART_HEIGHT_PX, USAGE_FILTER_MAX_WIDTH_PX,
+    USAGE_FILTER_MENU_WIDTH_PX, USAGE_LIMIT_BAR_HEIGHT_PX, USAGE_LIMIT_TICK_HEIGHT_PX,
+    USAGE_LIMIT_TICK_WIDTH_PX, USAGE_OVERLAY_HEIGHT_PX, USAGE_OVERLAY_MARGIN_PX,
+    USAGE_OVERLAY_WIDTH_PX, UsageDailyPointView, UsageFilterOption, UsageLimitAccountInput,
+    UsageLimitAccountView, UsageLimitWindowInput, UsageLimitWindowView, UsageModelRowView,
+    UsageOverlayRange, UsageOverlayTab, UsageProviderLimitGroup, UsageProviderReportCardView,
+    UsageReportInput, UsageReportSeriesInput, UsageReportView, aggregate_usage_report,
+    compute_pace_tick_ratio, compute_remaining_percent, format_reset_countdown_from_ms,
+    format_tokens_display, format_usd_display, group_limit_accounts, is_near_limit,
+    map_unavailable_status_label, render_usage_cost_bar, render_usage_daily_bars,
+    render_usage_lift_card, render_usage_limit_bar, render_usage_loading_skeleton,
+    render_usage_overlay_shell, render_usage_reset_badge, render_usage_stale_banner,
+    usage_range_dates,
+};
 pub use work_parts::{
     NaraCalItem, NaraFormRow, NaraHistRow, NaraNumCard, NaraPickMenu, NaraRow, NaraSentRow,
     NaraSiftCard, NaraStopControl, NaraViewFrame, nara_cal, nara_cal_with_slots, nara_form,
@@ -774,7 +790,7 @@ pub fn render_nara_brand_mark(palette: &ThemePalette, show_label: bool) -> Div {
         .items_center()
         .gap(px(space::S2U))
         .flex_shrink_0()
-        .child(brand_logo(nara_layout::BRAND_ICON_PX));
+        .child(brand_logo_with_ring(nara_layout::BRAND_ICON_PX, palette));
     if show_label {
         row = row.child(
             div()

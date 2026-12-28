@@ -693,13 +693,13 @@ impl DeskApp {
             "sidebar-footer-usage",
             crate::icons::IconName::History,
             crate::ui_components::nara::UiCopyKey::SidebarUsage.text(lang),
-            self.center_mode == CenterMode::Reports,
+            self.usage_overlay.open || self.center_mode == CenterMode::Reports,
             None,
             palette,
         )
         .track_focus(&self.subscription_focus.usage)
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.switch_session_submode(CenterMode::Reports, window, cx);
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.open_usage_overlay(cx);
         }));
         if groups.is_empty() {
             let status = self.provider_accounts_state.empty_subscription_label();

@@ -343,6 +343,10 @@ pub struct TokenCountsSummary {
     pub cost_usd: f64,
     #[serde(default)]
     pub known_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub resolved_cost_usd: Option<f64>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub cost_status: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub unpriced_turns: i64,
     #[serde(default, deserialize_with = "null_to_default")]
@@ -418,7 +422,33 @@ impl UsageReportQuery {
     }
 }
 
-/// Response payload from `GET /api/usage/report`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSeriesRecord {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub key: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub label: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub resolved_cost_usd: Option<f64>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub cost_status: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub unpriced_turns: i64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub tokens: i64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub turns: i64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub daily_cost_usd: Vec<f64>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub daily_resolved_cost_usd: Vec<Option<f64>>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub daily_tokens: Vec<i64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", from = "RawUsageReportResponse")]
 pub struct UsageReportResponse {
@@ -426,10 +456,16 @@ pub struct UsageReportResponse {
     pub from: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub to: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub days: Vec<String>,
     #[serde(skip)]
     pub has_totals: bool,
     #[serde(default)]
     pub totals: TokenCountsSummary,
+    #[serde(default)]
+    pub previous_totals: TokenCountsSummary,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub series: std::collections::BTreeMap<String, Vec<UsageSeriesRecord>>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub by_day: Vec<UsageBucket>,
     #[serde(default, deserialize_with = "null_to_default")]
@@ -447,8 +483,14 @@ struct RawUsageReportResponse {
     from: String,
     #[serde(default, deserialize_with = "null_to_default")]
     to: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    days: Vec<String>,
     #[serde(default)]
     totals: Option<TokenCountsSummary>,
+    #[serde(default)]
+    previous_totals: Option<TokenCountsSummary>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    series: std::collections::BTreeMap<String, Vec<UsageSeriesRecord>>,
     #[serde(default, deserialize_with = "null_to_default")]
     by_day: Vec<UsageBucket>,
     #[serde(default, deserialize_with = "null_to_default")]
@@ -464,8 +506,11 @@ impl From<RawUsageReportResponse> for UsageReportResponse {
         Self {
             from: raw.from,
             to: raw.to,
+            days: raw.days,
             has_totals: raw.totals.is_some(),
             totals: raw.totals.unwrap_or_default(),
+            previous_totals: raw.previous_totals.unwrap_or_default(),
+            series: raw.series,
             by_day: raw.by_day,
             by_provider: raw.by_provider,
             by_model: raw.by_model,
