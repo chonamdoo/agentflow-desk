@@ -921,6 +921,7 @@ impl FileViewerState {
             path: meta.path,
             etag: meta.etag.trim().to_string(),
         });
+        self.source_raw_in_flight = true;
         self.load_state = FileViewerLoadState::LoadingBody;
         true
     }
@@ -1336,6 +1337,8 @@ impl FileViewerState {
                     };
                     if bytes.len() as u64 > cap {
                         let msg = "파일 크기가 미리보기 제한을 넘었어요".to_string();
+                        self.pending_action = None;
+                        self.status_message = None;
                         self.load_state = FileViewerLoadState::Failed(msg.clone());
                         self.error_message = Some(msg);
                         return (RevocationAction::None, VersionConflictAction::None);
@@ -1368,6 +1371,8 @@ impl FileViewerState {
                     && bytes.len() as u64 > MAX_PDF_PREVIEW_BYTES
                 {
                     let msg = "PDF 미리보기 크기 제한을 넘었어요".to_string();
+                    self.pending_action = None;
+                    self.status_message = None;
                     self.load_state = FileViewerLoadState::Failed(msg.clone());
                     self.error_message = Some(msg);
                     return (RevocationAction::None, VersionConflictAction::None);
@@ -1388,6 +1393,8 @@ impl FileViewerState {
             }
             Err(err) => {
                 self.source_raw_in_flight = false;
+                self.pending_action = None;
+                self.status_message = None;
                 self.load_state = FileViewerLoadState::Failed(err.to_string());
                 self.error_message = Some(err.to_string());
                 (RevocationAction::None, VersionConflictAction::None)
@@ -1432,8 +1439,14 @@ impl FileViewerState {
             }
             Err(err) => {
                 self.source_raw_in_flight = false;
-                self.load_state = FileViewerLoadState::Failed(err.to_string());
-                self.error_message = Some(err.to_string());
+                if self.text_content.is_some() {
+                    self.sanitized_preview = None;
+                    self.load_state = FileViewerLoadState::Ready;
+                    self.error_message = Some(err.to_string());
+                } else {
+                    self.load_state = FileViewerLoadState::Failed(err.to_string());
+                    self.error_message = Some(err.to_string());
+                }
                 (RevocationAction::None, VersionConflictAction::None)
             }
         }
@@ -1556,6 +1569,9 @@ impl FileViewerState {
     pub fn stage_quicklook_temp_copy(&self) -> Result<PathBuf, TempFileError> {
         let meta = self.meta.as_ref().ok_or(TempFileError::BlockedKind)?;
         if !can_quicklook_preview(meta, self.allow_export) {
+            return Err(TempFileError::BlockedKind);
+        }
+        if !self.raw_bytes_is_complete {
             return Err(TempFileError::BlockedKind);
         }
         let bytes = self
@@ -3152,6 +3168,15 @@ mod tests {
             );
 
             assert!(state.approve_current_executable("p1", &meta.path, etag));
+            state.active_tab = FileViewerTab::Source;
+            assert!(state.take_source_tab_raw_request().is_none());
+            let _ = state.apply_raw_result(
+                g,
+                etag,
+                Err(FileViewerClientError::Transport {
+                    message: "retry".to_string(),
+                }),
+            );
             state.load_state = FileViewerLoadState::Ready;
             let req = state
                 .select_tab_source_request(FileViewerTab::Source)
@@ -3494,5 +3519,102 @@ mod tests {
             state.error_message.as_deref(),
             Some("파일 전체를 불러오지 못해 미리보기를 열 수 없어요.")
         );
+    }
+
+    #[test]
+    fn late_preview_error_keeps_ready_when_html_raw_source_loaded() {
+        let mut state = FileViewerState::new(true);
+        let etag = "\"bbbbbbbbbbbbbbbb\"";
+        let mut html_meta = sample_meta(ViewerKind::Html, false, etag);
+        html_meta.path = "web/index.html".to_string();
+        html_meta.previewable = true;
+        let g = state.begin_open("p1".to_string(), html_meta.path.clone());
+        let _ = state.apply_meta_result(g, Ok(html_meta));
+        assert!(
+            state
+                .select_tab_source_request(FileViewerTab::Source)
+                .is_some()
+        );
+
+        let (rev, conflict) =
+            state.apply_raw_result(g, etag, Ok((etag.to_string(), b"<h1>Source</h1>".to_vec())));
+        assert_eq!(rev, RevocationAction::None);
+        assert_eq!(conflict, VersionConflictAction::None);
+        assert_eq!(state.load_state, FileViewerLoadState::Ready);
+        assert_eq!(state.text_content.as_deref(), Some("<h1>Source</h1>"));
+
+        let (rev, conflict) = state.apply_preview_result(
+            g,
+            etag,
+            Err(FileViewerClientError::Transport {
+                message: "preview timeout".to_string(),
+            }),
+        );
+        assert_eq!(rev, RevocationAction::None);
+        assert_eq!(conflict, VersionConflictAction::None);
+        assert_eq!(state.load_state, FileViewerLoadState::Ready);
+        assert_eq!(state.text_content.as_deref(), Some("<h1>Source</h1>"));
+        assert!(state.sanitized_preview.is_none());
+        assert!(state.error_message.is_some());
+    }
+
+    #[test]
+    fn stage_quicklook_temp_copy_rejects_incomplete_raw_bytes() {
+        let mut state = FileViewerState::new(true);
+        let etag = "\"cccccccccccccccc\"";
+        let mut pdf = sample_meta(ViewerKind::Pdf, false, etag);
+        pdf.path = "docs/report.pdf".to_string();
+        pdf.name = "report.pdf".to_string();
+        pdf.mime_type = "application/pdf".to_string();
+        pdf.previewable = true;
+        pdf.size_bytes = 8;
+        let g = state.begin_open("p1".to_string(), pdf.path.clone());
+        let _ = state.apply_meta_result(g, Ok(pdf));
+        state.raw_bytes = Some(b"%PDF".to_vec());
+        state.raw_bytes_is_complete = false;
+        assert_eq!(
+            state.stage_quicklook_temp_copy(),
+            Err(TempFileError::BlockedKind)
+        );
+
+        state.raw_bytes = Some(b"%PDF-1.7".to_vec());
+        state.raw_bytes_is_complete = true;
+        let staged = state
+            .stage_quicklook_temp_copy()
+            .expect("complete raw bytes should stage");
+        assert!(staged.exists());
+        state.close();
+    }
+
+    #[test]
+    fn raw_transport_error_clears_pending_export_and_status_message() {
+        let mut state = FileViewerState::new(true);
+        let etag = "\"dddddddddddddddd\"";
+        let mut meta = sample_meta(ViewerKind::Binary, false, etag);
+        meta.path = "archive.bin".to_string();
+        meta.name = "archive.bin".to_string();
+        meta.size_bytes = 2_048;
+        let g = state.begin_open("p1".to_string(), meta.path.clone());
+        let _ = state.apply_meta_result(g, Ok(meta));
+        state.load_state = FileViewerLoadState::Ready;
+        assert!(matches!(state.plan_export(), ExportPlan::FetchFull { .. }));
+        assert_eq!(state.pending_action, Some(PendingFileAction::Export));
+        assert!(state.status_message.is_some());
+
+        let (rev, conflict, action) = state.apply_raw_result_and_take_pending(
+            g,
+            etag,
+            Err(FileViewerClientError::Transport {
+                message: "network down".to_string(),
+            }),
+            false,
+        );
+        assert_eq!(rev, RevocationAction::None);
+        assert_eq!(conflict, VersionConflictAction::None);
+        assert_eq!(action, None);
+        assert!(state.pending_action.is_none());
+        assert!(state.status_message.is_none());
+        assert!(matches!(state.load_state, FileViewerLoadState::Failed(_)));
+        assert!(state.error_message.is_some());
     }
 }

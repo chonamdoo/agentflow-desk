@@ -15903,7 +15903,7 @@ impl DeskApp {
                     if !ui_components::file_viewer::can_quicklook_preview(&meta, fv.allow_export) {
                         return Some(None);
                     }
-                    if fv.raw_bytes.is_some() {
+                    if fv.raw_bytes_is_complete && fv.raw_bytes.is_some() {
                         return None;
                     }
                     if let Some(pid) = fv.project_id.clone() {
