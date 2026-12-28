@@ -47,7 +47,7 @@ metadata:
    - `mixed` → 일반 문서 패스와 `codeScopeGlobs` 코드 패스를 분리 실행합니다.
 3. **반증 필터링**: [references/refutation.md](references/refutation.md)로 근거 부족·추측·미미한 스타일·반례 존재 후보를 제거합니다.
 4. **보고서 작성**: [references/report-template.md](references/report-template.md) 형식으로 인라인 요약과 오프라인 HTML(외부 CDN·`<script>` 0건)을 만들고, 각 후보에 `scope`(`general` 또는 `coding`), `impact`, 근거, 검증 방법, 위험/비용, 되돌리기 방법을 붙입니다.
-5. **소유자 1건 선택**: 후보 중 **1건**을 고르도록 요청합니다. `coding` 후보는 필요 시 `codebase-design` · `grilling` · `domain-modeling`으로 설계를 확정한 뒤 `delegate-af`로 넘깁니다. 위임 전 직접 편집은 금지합니다.
+5. **소유자 1건 선택**: 반증 점검을 통과한 후보가 1건 이상이면 후보 중 **1건**을 고르도록 요청합니다. 0건이면 선택·승인 요청을 생략하고 `"이번 점검에서 바꿀 만한 항목이 없어요."`라고 보고합니다. `coding` 후보는 필요 시 `codebase-design` · `grilling` · `domain-modeling`으로 설계를 확정한 뒤 `delegate-af`로 넘깁니다. 위임 전 직접 편집은 금지합니다.
 
 ## 4. 기존 스킬 위임 경계
 

@@ -68,11 +68,6 @@ fn contains_skill_tag(text: &str) -> bool {
 }
 
 impl Pin {
-    fn total_size(&self) -> u64 {
-        self.size
-            .saturating_add(self.files.iter().map(|file| file.size).sum::<u64>())
-    }
-
     fn verifies(&self, text: &str) -> bool {
         verifies_bytes(text, self.size, &self.digest)
     }
@@ -209,8 +204,13 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Client<W
         verifies_bytes(&text, size, digest).then_some(text)
     }
 
-    async fn read_skill(&mut self, pin: &Pin, native: bool) -> Option<LoadedSkill> {
-        let mut references = Vec::with_capacity(pin.files.len());
+    async fn read_skill(
+        &mut self,
+        pin: &Pin,
+        refs: &[&PinFile],
+        native: bool,
+    ) -> Option<LoadedSkill> {
+        let mut references = Vec::with_capacity(refs.len());
         let body = if native {
             let mut params = json!({});
             let mut uri = None;
@@ -234,7 +234,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Client<W
             let text = self
                 .read_resource_text(&uri, pin.size, &pin.digest)
                 .await?;
-            for file in &pin.files {
+            for file in refs {
                 let suffix = format!("/{}/{}", pin.name, file.rel);
                 let ref_uri =
                     find_native_resource_uri(&entry["skill"], &suffix, file.size, &file.digest)?
@@ -262,7 +262,7 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Client<W
             if !pin.verifies(&text) {
                 return None;
             }
-            for ref_file in &pin.files {
+            for ref_file in refs {
                 let ref_uri = format!("skill://{}/{}", pin.name, ref_file.rel);
                 let ref_text = self
                     .read_resource_text(&ref_uri, ref_file.size, &ref_file.digest)
@@ -275,7 +275,37 @@ impl<W: tokio::io::AsyncWrite + Unpin, R: tokio::io::AsyncRead + Unpin> Client<W
     }
 }
 
-async fn load(active: &ActiveSkillMcpSession, pins: &[&Pin]) -> Option<Vec<LoadedSkill>> {
+fn plan_ref_loads<'a>(pins: &[&'a Pin], budget: u64) -> Option<Vec<(&'a Pin, Vec<&'a PinFile>)>> {
+    if pins.len() > af_skill_bundle::auto_resolve::DEFAULT_MAX_AUTO_SKILLS {
+        return None;
+    }
+    let body_total = pins
+        .iter()
+        .try_fold(0u64, |acc, pin| acc.checked_add(pin.size))?;
+    if body_total > budget {
+        return None;
+    }
+    let mut remaining = budget - body_total;
+    let planned = pins
+        .iter()
+        .map(|&pin| {
+            let mut refs = Vec::new();
+            for file in &pin.files {
+                if file.size <= remaining {
+                    remaining -= file.size;
+                    refs.push(file);
+                }
+            }
+            (pin, refs)
+        })
+        .collect();
+    Some(planned)
+}
+
+async fn load(
+    active: &ActiveSkillMcpSession,
+    plan: &[(&Pin, Vec<&PinFile>)],
+) -> Option<Vec<LoadedSkill>> {
     let mut child = Command::new(&active.attachment.command)
         .args(&active.attachment.args)
         .env_clear()
@@ -299,8 +329,8 @@ async fn load(active: &ActiveSkillMcpSession, pins: &[&Pin]) -> Option<Vec<Loade
     };
     let native = client.discover().await?;
     let mut bodies = Vec::new();
-    for pin in pins {
-        bodies.push(client.read_skill(pin, native).await?);
+    for (pin, refs) in plan {
+        bodies.push(client.read_skill(pin, refs, native).await?);
     }
     drop(client);
     child.wait().await.ok()?.success().then_some(bodies)
@@ -370,11 +400,11 @@ impl BotSkillContext {
         if pins.is_empty() {
             return;
         }
-        let bodies = if pins.len() <= af_skill_bundle::auto_resolve::DEFAULT_MAX_AUTO_SKILLS
-            && pins.iter().map(|pin| pin.total_size()).sum::<u64>()
-                <= af_skill_bundle::auto_resolve::DEFAULT_AUTO_SKILLS_BYTE_BUDGET as u64
-        {
-            tokio::time::timeout(super::PROBE_TIMEOUT, load(active, &pins))
+        let bodies = if let Some(plan) = plan_ref_loads(
+            &pins,
+            af_skill_bundle::auto_resolve::DEFAULT_AUTO_SKILLS_BYTE_BUDGET as u64,
+        ) {
+            tokio::time::timeout(super::PROBE_TIMEOUT, load(active, &plan))
                 .await
                 .ok()
                 .flatten()
