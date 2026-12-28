@@ -1,7 +1,7 @@
 use crate::theme::{ThemePalette, component_size, radius, settings_layout, space, type_scale};
 use gpui::{
     App, Bounds, ClickEvent, Corner, Div, FocusHandle, IntoElement, Pixels, RenderOnce,
-    ScrollHandle, Stateful, Window, anchored, deferred, div, prelude::*, px, rgb, rgba,
+    ScrollHandle, Stateful, Window, anchored, deferred, div, prelude::*, px, rgb,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -75,10 +75,7 @@ impl RenderOnce for ChoiceMenu {
         let trigger = trigger
             .track_focus(&state.focus)
             .tab_index(0)
-            .focus(|s| {
-                s.bg(rgb(palette.surface_card))
-                    .shadow(palette.settings_outline(rgb(palette.ring).into()))
-            })
+            .focus(|s| s.bg(palette.sidebar_active_bg()))
             .on_key_down(move |event, w, c| {
                 let key = event.keystroke.key.as_str();
                 if !matches!(key, "up" | "down" | "escape")
@@ -152,8 +149,6 @@ impl RenderOnce for ChoiceMenu {
             .overflow_y_scroll()
             .p(px(space::S1U))
             .rounded(px(radius::LG))
-            .border_1()
-            .border_color(rgba(palette.line))
             .bg(rgb(palette.surface_popover))
             .shadow(palette.lift_2())
             .text_size(px(type_scale::BODY))

@@ -15,21 +15,28 @@ export function BrandLogo({
   variant = "ember",
   label,
   className,
+  style,
   ...props
 }: BrandLogoProps) {
   return (
-    <img
-      src="/favicon.svg"
-      alt={label ?? ""}
-      aria-hidden={label === undefined ? true : undefined}
-      width={size}
-      height={size}
-      draggable={false}
-      data-slot="brand-logo"
-      data-variant={variant}
-      className={cn("block shrink-0", className)}
-      {...props}
-    />
+    <span
+      data-slot="brand-mark"
+      style={{ "--n": `${size}px`, ...style } as React.CSSProperties}
+      className={cn("nara-brand-mark relative inline-block shrink-0", className)}
+    >
+      <img
+        src="/favicon.svg"
+        alt={label ?? ""}
+        aria-hidden={label === undefined ? true : undefined}
+        width={size}
+        height={size}
+        draggable={false}
+        data-slot="brand-logo"
+        data-variant={variant}
+        className="block size-full"
+        {...props}
+      />
+    </span>
   );
 }
 

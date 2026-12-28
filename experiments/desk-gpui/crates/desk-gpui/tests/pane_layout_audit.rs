@@ -3179,13 +3179,17 @@ fn sidebar_scroll_callbacks() -> SidebarCallbacks {
     }
 }
 
-const SIDEBAR_NAV_KEYS: [&str; 6] = [
-    "sidebar-nav-home",
+const SIDEBAR_NAV_KEYS: [&str; 4] = [
+    "sidebar-nav-new",
+    "sidebar-nav-search",
     "sidebar-nav-confirm",
-    "sidebar-nav-connections",
-    "sidebar-nav-workflows",
-    "sidebar-nav-schedule",
-    "sidebar-nav-health-studio",
+    "tasks-filter-input",
+];
+
+const SIDEBAR_FOOTER_KEYS: [&str; 3] = [
+    "sidebar-footer-stop",
+    "sidebar-footer-tools",
+    "sidebar-footer-settings",
 ];
 
 fn sidebar_scroll_fixture(pane: &mut TaskListPane) {
@@ -3363,13 +3367,13 @@ fn check_sidebar_region_matrix(
         let footer = top.get("sidebar-footer");
         let footer_end = end.get("sidebar-footer");
         let nav = top.get("sidebar-primary-nav");
-        let last_room_top = top.get("sidebar-room-last");
-        let last_room_end = end.get("sidebar-room-last");
+        let last_row_top = top.get("sidebar-list-last");
+        let last_row_end = end.get("sidebar-list-last");
         let thumb_top = top.map.get("sidebar-scrollbar-thumb").copied();
         let thumb_end = end.map.get("sidebar-scrollbar-thumb").copied();
 
         println!(
-            "[sidebar_scroll] {case}: nav=({:.1}..{:.1}) region=({:.1}..{:.1} h={:.1}) max_offset={max_offset:.1} footer=({:.1}..{:.1}) outer_b={:.1} last_room top=({:.1}..{:.1}) end=({:.1}..{:.1}) thumb top={:?} end={:?}",
+            "[sidebar_scroll] {case}: nav=({:.1}..{:.1}) region=({:.1}..{:.1} h={:.1}) max_offset={max_offset:.1} footer=({:.1}..{:.1}) outer_b={:.1} last_row top=({:.1}..{:.1}) end=({:.1}..{:.1}) thumb top={:?} end={:?}",
             px_f(nav.origin.y),
             bottom_of(nav),
             px_f(region.origin.y),
@@ -3378,10 +3382,10 @@ fn check_sidebar_region_matrix(
             px_f(footer.origin.y),
             bottom_of(footer),
             bottom_of(outer),
-            px_f(last_room_top.origin.y),
-            bottom_of(last_room_top),
-            px_f(last_room_end.origin.y),
-            bottom_of(last_room_end),
+            px_f(last_row_top.origin.y),
+            bottom_of(last_row_top),
+            px_f(last_row_end.origin.y),
+            bottom_of(last_row_end),
             thumb_top.map(|b| (px_f(b.origin.y), bottom_of(b))),
             thumb_end.map(|b| (px_f(b.origin.y), bottom_of(b))),
         );
@@ -3401,16 +3405,18 @@ fn check_sidebar_region_matrix(
                 "{case}: fixture does not overflow the scroll region (max_offset={max_offset:.1})"
             ));
         }
-        if within_vertically(last_room_top, region) {
+        if bottom_of(last_row_top) <= bottom_of(region) + EPS {
             failures.push(format!(
-                "{case}: last group room already visible before scrolling; fixture too small"
+                "{case}: last row already visible before scrolling; fixture too small"
             ));
         }
-        if !within_vertically(last_room_end, region_end) {
+        if bottom_of(last_row_end) <= px_f(region_end.origin.y)
+            || bottom_of(last_row_end) > bottom_of(region_end) + EPS
+        {
             failures.push(format!(
-                "{case}: last group room ({:.1}..{:.1}) not inside scroll region ({:.1}..{:.1}) after scrolling to end",
-                px_f(last_room_end.origin.y),
-                bottom_of(last_room_end),
+                "{case}: last row ({:.1}..{:.1}) not inside scroll region ({:.1}..{:.1}) after scrolling to end",
+                px_f(last_row_end.origin.y),
+                bottom_of(last_row_end),
                 px_f(region_end.origin.y),
                 bottom_of(region_end)
             ));
@@ -3452,17 +3458,31 @@ fn check_sidebar_region_matrix(
             _ => failures.push(format!("{case}: scrollbar thumb missing on overflow")),
         }
 
-        let search = top.get("tasks-filter-input");
-        if px_f(search.size.height) <= 0.0
-            || search != end.get("tasks-filter-input")
-            || bottom_of(search) > px_f(top.get("sidebar-nav-home").origin.y) + EPS
-            || bottom_of(search) > px_f(region.origin.y) + EPS
+        let filter = top.get("tasks-filter-input");
+        let confirm = top.get("sidebar-nav-confirm");
+        if px_f(filter.size.height) <= 0.0
+            || bottom_of(confirm) > px_f(filter.origin.y) + EPS
+            || bottom_of(filter) > px_f(top.get("sidebar-bots-header").origin.y) + EPS
         {
             failures.push(format!(
-                "{case}: search box ({:.1}..{:.1}) is not fixed above the nav and scroll region",
-                px_f(search.origin.y),
-                bottom_of(search)
+                "{case}: filter ({:.1}..{:.1}) is not between the nav and the lists",
+                px_f(filter.origin.y),
+                bottom_of(filter)
             ));
+        }
+
+        let cells = SIDEBAR_FOOTER_KEYS.map(|key| top.get(key));
+        for (ix, cell) in cells.iter().enumerate() {
+            if px_f(cell.size.height) <= 0.0
+                || !within_vertically(*cell, footer)
+                || right_of(*cell) > right_of(footer) + EPS
+                || cells[ix + 1..].iter().any(|other| cell.intersects(other))
+            {
+                failures.push(format!(
+                    "{case}: footer row {} is clipped or overlaps another row",
+                    SIDEBAR_FOOTER_KEYS[ix]
+                ));
+            }
         }
 
         for key in [

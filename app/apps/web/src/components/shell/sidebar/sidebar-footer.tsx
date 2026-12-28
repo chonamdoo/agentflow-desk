@@ -183,6 +183,7 @@ export function SidebarFooter({
   const socket = useConnectionStore((s) => s.socket);
   const setThemePreference = useThemeStore((s) => s.setPreference);
   const openShortcuts = useUiStore((s) => s.setShortcutsOpen);
+  const setUsageOverlayOpen = useUiStore((s) => s.setUsageOverlayOpen);
   const { lang, setLanguage, t } = useI18n();
   const { update } = useSettings();
   const dark = useResolvedTheme() === "dark";
@@ -277,11 +278,16 @@ export function SidebarFooter({
             <Search />
             {t("footer.search")}
           </Button>
-          <Button variant="ghost" className={actionClass} asChild>
-            <Link to="/reports" onClick={() => setOpen(false)}>
-              <ChartPie />
-              {t("footer.usage")}
-            </Link>
+          <Button
+            variant="ghost"
+            className={actionClass}
+            onClick={() => {
+              setOpen(false);
+              setUsageOverlayOpen(true);
+            }}
+          >
+            <ChartPie />
+            {t("footer.usage")}
           </Button>
           {actions}
           <div
@@ -328,26 +334,43 @@ export function SidebarFooter({
       )}
       {actions}
       {compact && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className="size-8 pointer-coarse:size-[var(--sz-control-lg)] shrink-0 rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
-              aria-label={t("footer.settings")}
-              asChild
-            >
-              <Link
-                to="/settings/$section"
-                params={{ section: "general" }}
-                state={{ settingsSessionId: sessionId }}
+        <>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="size-8 pointer-coarse:size-[var(--sz-control-lg)] shrink-0 rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+                aria-label={t("nav.usage")}
+                data-testid="sidebar-rail-usage-btn"
+                onClick={() => setUsageOverlayOpen(true)}
               >
-                <Settings />
-              </Link>
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>{t("footer.settings")}</TooltipContent>
-        </Tooltip>
+                <ChartPie />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="right">{t("nav.usage")}</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="size-8 pointer-coarse:size-[var(--sz-control-lg)] shrink-0 rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+                aria-label={t("footer.settings")}
+                asChild
+              >
+                <Link
+                  to="/settings/$section"
+                  params={{ section: "general" }}
+                  state={{ settingsSessionId: sessionId }}
+                >
+                  <Settings />
+                </Link>
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>{t("footer.settings")}</TooltipContent>
+          </Tooltip>
+        </>
       )}
     </div>
   );

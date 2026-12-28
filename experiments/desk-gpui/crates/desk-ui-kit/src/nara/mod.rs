@@ -12,7 +12,7 @@ use gpui::{
 
 use crate::icons::brand_logo;
 use crate::theme::{
-    ThemePalette, border, nara_layout, opacity, radius, space, transparent, type_scale, with_alpha,
+    ThemePalette, nara_layout, opacity, radius, space, transparent, type_scale, with_alpha,
 };
 
 pub use bot_face::{
@@ -248,10 +248,6 @@ impl RowState {
                 rgb(palette.fg).into()
             }
         }
-    }
-
-    pub fn has_inset_focus_ring(self) -> bool {
-        matches!(self, Self::Focused | Self::FocusedSelected)
     }
 }
 
@@ -762,14 +758,14 @@ pub fn server_subtitle(srv: &RunningServerItem, lang: NaraDisplayLang) -> String
 }
 
 pub fn apply_nara_row_style(base: Div, state: RowState, palette: &ThemePalette) -> Div {
-    base.bg(state.surface_color(palette))
-        .text_color(state.text_color(palette, false))
-        .border(px(border::FOCUS))
-        .border_color(if state.has_inset_focus_ring() {
-            rgb(palette.ring)
-        } else {
-            transparent()
-        })
+    let styled = base
+        .bg(state.surface_color(palette))
+        .text_color(state.text_color(palette, false));
+    if matches!(state, RowState::Focused | RowState::FocusedSelected) {
+        styled.shadow(palette.settings_outline(rgb(palette.fg3).into()))
+    } else {
+        styled
+    }
 }
 
 pub fn render_nara_brand_mark(palette: &ThemePalette, show_label: bool) -> Div {
@@ -856,7 +852,7 @@ pub(crate) fn render_part_label(label: &str, palette: &ThemePalette) -> Div {
 }
 
 pub(crate) fn render_card_shell(palette: &ThemePalette, focused: bool) -> Div {
-    div()
+    let card = div()
         .w_full()
         .min_w(px(nara_layout::ZERO_PX))
         .flex()
@@ -864,13 +860,12 @@ pub(crate) fn render_card_shell(palette: &ThemePalette, focused: bool) -> Div {
         .gap(px(space::S2U))
         .p(px(space::S3U))
         .rounded(px(radius::LG))
-        .bg(rgb(palette.s1))
-        .border(px(border::FOCUS))
-        .border_color(if focused {
-            rgb(palette.ring)
-        } else {
-            rgba(palette.line)
-        })
+        .bg(rgb(palette.nara_lift()));
+    if focused {
+        card.shadow(palette.settings_outline(rgb(palette.fg3).into()))
+    } else {
+        card
+    }
 }
 
 pub fn nara_action_button(

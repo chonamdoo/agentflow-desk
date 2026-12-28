@@ -21,7 +21,7 @@ use crate::icons::DeskAssets;
 #[cfg(feature = "gallery-observe")]
 use crate::project_home_confirm::{PRE_SEND_ACTION_IDS, TargetSuggestion};
 use crate::project_home_confirm::{PreSendReadiness, PreSendTargetKind};
-use crate::project_home_starters::{StarterAction, StarterResolutionMode, home_starter_cards};
+use crate::project_home_starters::{StarterResolutionMode, project_neutral_starter_cards};
 use crate::theme::ThemeMode;
 use crate::thread_pane::can_interrupt_session;
 use crate::ui_components::home_project_request::HomeProjectTarget;
@@ -462,50 +462,19 @@ fn assert_product_header(nodes: &[gpui::observe::ObservedNode], stage: &str, wid
         );
         index
     };
-    let index = control("header-status-pill");
-    let pill = &nodes[index];
-    let mut label_found = false;
-    for node in nodes
-        .iter()
-        .skip(index + 1)
-        .take_while(|node| node.depth > pill.depth)
-    {
-        if let Some(text) = &node.text {
-            label_found |= text.text.chars().any(char::is_alphanumeric);
-            let start = node.bounds.left();
-            let end = start + px(text.width);
-            assert!(
-                text.width > 0.
-                    && text.shown == text.text
-                    && text.lines == 1
-                    && start >= pill.bounds.left()
-                    && end <= pill.bounds.right()
-                    && start >= node.clip.left()
-                    && end <= node.clip.right(),
-                "status text clipped in {stage} at {width}: {start:?}..{end:?} in {:?}",
-                pill.bounds,
-            );
-        }
-    }
-    assert!(label_found, "missing status text in {stage} at {width}");
-    assert!(nodes[control("header-target-switcher-btn")].bounds.right() <= pill.bounds.left());
-    let mut edge = pill.bounds.right();
+    let mut edge = px(0.);
     for id in [
-        "header-toggle-diff-btn",
-        "home-start-fresh-btn",
-        "home-new-task-btn",
-        "header-confirm-bell-btn",
-        "header-search-pill-btn",
+        "header-toggle-sidebar-btn",
+        "header-title",
+        "header-toggle-overview-btn",
+        "header-more-btn",
     ] {
-        if stage == "project" && id.starts_with("home-") {
-            continue;
-        }
-        let button = &nodes[control(id)];
+        let part = &nodes[control(id)];
         assert!(
-            edge <= button.bounds.left(),
+            edge <= part.bounds.left(),
             "overlap with {id} in {stage} at {width}"
         );
-        edge = button.bounds.right();
+        edge = part.bounds.right();
     }
 }
 
@@ -810,6 +779,18 @@ async fn enter_commit_message(
 }
 
 #[cfg(feature = "gallery-observe")]
+async fn toggle_diff_from_header(cx: &mut gpui::AsyncApp, window: AnyWindowHandle) {
+    let shown = observe_frame(cx, window)
+        .iter()
+        .any(|node| node.id.as_deref() == Some("overview-diff-btn"));
+    if !shown {
+        click_node(cx, window, "header-toggle-overview-btn");
+        settle_and_draw(cx, window).await;
+    }
+    click_node(cx, window, "overview-diff-btn");
+}
+
+#[cfg(feature = "gallery-observe")]
 async fn wait_for_hook_file(cx: &mut gpui::AsyncApp, path: &Path, label: &str) {
     let start = Instant::now();
     while !path.exists() {
@@ -869,7 +850,7 @@ async fn verify_code5_scope_persists_after_commit(
     .await;
     settle_and_draw(cx, window).await;
 
-    click_node(cx, window, "header-toggle-diff-btn");
+    toggle_diff_from_header(cx, window).await;
     wait_for_ui(cx, app, "DiffPane open for session A", |cx| {
         app.read_with(cx, |app, cx| {
             let dp = app.diff_pane.read(cx);
@@ -1041,7 +1022,7 @@ async fn verify_code14_double_commit_and_session_switch(
         .read_with(cx, |app, _| app.right_panel.diff_open)
         .expect("read diff_open after switching to session B");
     if !diff_open {
-        click_node(cx, window, "header-toggle-diff-btn");
+        toggle_diff_from_header(cx, window).await;
         wait_for_ui(cx, app, "DiffPane reopened for session B", |cx| {
             app.read_with(cx, |app, _| app.right_panel.diff_open)
                 .expect("read diff_open reopened")
@@ -1609,21 +1590,6 @@ async fn capture_product(
                         );
                     };
                     visible("thread-composer-card");
-                    if stage == "starter" {
-                        visible("project-home-starter-undo");
-                    } else if stage != "home-multi" || width >= 900 {
-                        for card in home_starter_cards() {
-                            visible(card.id);
-                        }
-                    } else {
-                        for card in home_starter_cards() {
-                            assert!(
-                                nodes.iter().any(|node| node.id.as_deref() == Some(card.id)),
-                                "missing {} in {stage} at {width}x{height}",
-                                card.id
-                            );
-                        }
-                    }
                 }
                 let rows=nodes.into_iter().filter(|n| n.id.is_some() || n.text.is_some()).map(|n| json!({"id":n.id,"bounds":rect(n.bounds),"clip":rect(n.clip),"text_node":n.text.is_some()})).collect::<Vec<_>>();
                 (win.observe_render_image().expect("actual Metal frame"),rows)
@@ -1791,6 +1757,39 @@ fn click_review_daily_tab(
     println!("REVIEW_TAB_CLICKED id={id} label={label}");
 }
 
+fn footer_cells(
+    geometry: &std::collections::BTreeMap<&'static str, gpui::Bounds<gpui::Pixels>>,
+    footer: gpui::Bounds<gpui::Pixels>,
+) -> Vec<gpui::Bounds<gpui::Pixels>> {
+    let cells: Vec<_> = [
+        "sidebar-footer-stop",
+        "sidebar-footer-tools",
+        "sidebar-footer-usage",
+        "sidebar-footer-settings",
+    ]
+    .iter()
+    .map(|key| *geometry.get(key).unwrap_or_else(|| panic!("missing {key}")))
+    .collect();
+    for (index, cell) in cells.iter().enumerate() {
+        assert!(
+            cell.size.width >= px(crate::theme::component_size::CONTROL_LG)
+                && cell.size.height >= px(crate::theme::component_size::CONTROL_SM)
+                && cell.left() >= footer.left()
+                && cell.right() <= footer.right()
+                && cell.top() >= footer.top()
+                && cell.bottom() <= footer.bottom(),
+            "footer cell {index} outside the footer: {cell:?} in {footer:?}"
+        );
+        assert!(
+            cells[index + 1..]
+                .iter()
+                .all(|other| !cell.intersects(other)),
+            "footer cell {index} overlaps another one: {cells:?}"
+        );
+    }
+    cells
+}
+
 async fn assert_empty_project_layout(
     cx: &mut gpui::AsyncApp,
     app: &Entity<DeskApp>,
@@ -1891,16 +1890,8 @@ async fn assert_empty_project_layout(
             assert!(
                 (f32::from(footer.size.width) + crate::theme::border::HAIRLINE - rail).abs() < 1.
             );
-            assert_eq!(footer.size.height, px(55.), "footer without a subscription");
-            let usage = geometry["subscription-empty-usage"];
-            let settings = geometry["sidebar-footer-settings"];
-            assert!(usage.left() >= settings.right() && usage.right() <= footer.right());
-            assert!(usage.top() >= footer.top() && usage.bottom() <= footer.bottom());
-            assert!(usage.size.height >= px(crate::theme::component_size::CONTROL_SM));
-            assert!(usage.size.width >= px(crate::theme::component_size::CONTROL_LG));
-            println!(
-                "FOOTER_EMPTY {width}x{height} footer={footer:?} settings={settings:?} usage={usage:?}"
-            );
+            let cells = footer_cells(&geometry, *footer);
+            println!("FOOTER_EMPTY {width}x{height} footer={footer:?} cells={cells:?}");
         }
         let visible = |key| {
             let b = *geometry
@@ -1919,7 +1910,12 @@ async fn assert_empty_project_layout(
         };
         let tabs = visible("project-tabs");
         let problem = visible("project-starter-problem-session-row");
-        let border = crate::theme::border::HAIRLINE;
+        let overview = if width > crate::theme::nara_layout::BREAKPOINT_OVERLAY_MAX_PX {
+            crate::theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+        } else {
+            0.
+        };
+        let workspace = width - rail - overview;
         let composer = visible("thread-composer-card");
         let input = visible("thread-composer-input");
         let send = visible("thread-send-btn");
@@ -1929,9 +1925,10 @@ async fn assert_empty_project_layout(
             0.0
         };
         let effective_width = f32::from(input.size.width)
-            + crate::theme::space::both_sides(crate::theme::composer_layout::INSET + border)
+            + crate::theme::space::both_sides(crate::theme::composer_layout::FIELD_INSET)
             - mic_reserve;
-        let button = crate::composer::ComposerLayout::for_width(effective_width).button();
+        let composer_layout = crate::composer::ComposerLayout::for_width(effective_width);
+        let button = composer_layout.button();
         assert_eq!(
             send.size,
             size(px(button), px(button)),
@@ -1952,7 +1949,7 @@ async fn assert_empty_project_layout(
         let starter = visible("project-starter-card");
         assert_eq!(
             starter.top() < last.top(),
-            (width - rail) < crate::theme::project_home_layout::STARTER_GRID_MIN,
+            workspace < crate::theme::project_home_layout::STARTER_GRID_MIN,
             "responsive starter layout"
         );
         assert!(
@@ -1984,11 +1981,10 @@ async fn assert_empty_project_layout(
         let icon = px(crate::theme::component_size::ICON_LG);
         assert_eq!(arrow.size, size(icon, icon));
         assert!(
-            (f32::from(starter.right() - arrow.right()) - crate::theme::space::S4U - border).abs()
-                <= 1.,
+            (f32::from(starter.right() - arrow.right()) - crate::theme::space::S4U).abs() <= 1.,
             "starter arrow right inset: {starter:?} / {arrow:?}"
         );
-        let inset = crate::theme::space::S4U + border;
+        let inset = crate::theme::space::S4U;
         let near = |actual: gpui::Pixels, expected: f32| (f32::from(actual) - expected).abs() <= 1.;
         let tile = visible("project-starter-icon");
         let avatar = px(crate::theme::component_size::AVATAR_MD);
@@ -2001,7 +1997,7 @@ async fn assert_empty_project_layout(
             near(tile.center().y - arrow.center().y, 0.),
             "starter tile and arrow share a row: {tile:?} / {arrow:?}"
         );
-        if (width - rail) < crate::theme::project_home_layout::STARTER_GRID_MIN {
+        if workspace < crate::theme::project_home_layout::STARTER_GRID_MIN {
             assert!(
                 near(starter.center().y - tile.center().y, 0.),
                 "single-column tile centered: {starter:?} / {tile:?}"
@@ -2022,14 +2018,14 @@ async fn assert_empty_project_layout(
                 "starter title sits on the bottom inset: {starter:?} / {label:?}"
             );
         }
-        let send_pad = if f32::from(composer.size.width) <= crate::theme::voice_toolbar::NARROW {
-            crate::theme::space::legacy::PX9
-        } else {
-            crate::theme::space::S2_5U
-        };
         let send_center = (crate::theme::voice_toolbar::CONTROL - button) / 2.0;
-        let send_bottom = border + border + send_pad + send_center;
-        let send_right = crate::theme::voice_toolbar::FIELD_INSET + border;
+        let pad_bottom = if composer_layout.full {
+            crate::theme::composer_layout::PAD_BOTTOM
+        } else {
+            crate::theme::composer_layout::PAD_BOTTOM_COMPACT
+        };
+        let send_bottom = pad_bottom + send_center;
+        let send_right = crate::theme::composer_layout::INSET;
         assert!(
             near(composer.bottom() - send.bottom(), send_bottom),
             "send bottom inset: {composer:?} / {send:?}"
@@ -2156,6 +2152,7 @@ async fn assert_subscription_layout(
         cx.notify();
     })
     .expect("track subscription footer");
+    let mut empty_height = None;
     for registered in [false, true] {
         if registered {
             let account = runtime
@@ -2201,11 +2198,9 @@ async fn assert_subscription_layout(
             settle_and_draw(cx, window).await;
             let geometry = probe.lock().expect("footer geometry");
             let footer = geometry["sidebar-footer"];
-            assert_eq!(footer.size.height, px(if registered { 89. } else { 55. }));
-            assert_eq!(
-                geometry.contains_key("subscription-empty-usage"),
-                !registered
-            );
+            footer_cells(&geometry, footer);
+            let empty = *empty_height.get_or_insert(footer.size.height);
+            assert_eq!(footer.size.height > empty, registered);
             println!("FOOTER registered={registered} theme={mode:?} bounds={footer:?}");
         }
     }
@@ -2660,25 +2655,38 @@ async fn assert_home_fits_the_login_banner(
             && app.thread_pane.read(cx).shows_login_banner()
     })
     .await;
+    let probe: crate::bots_pane::LayoutProbe = Default::default();
+    app.update(cx, |app, cx| {
+        app.thread_pane.update(cx, |pane, cx| {
+            pane.layout_probe = Some(probe.clone());
+            cx.notify();
+        });
+    })
+    .expect("watch the projectless chat");
     for (width, height) in [(1280.0, 800.0), (900.0, 640.0), (640.0, 640.0)] {
         window
             .update(cx, |_, w, _| w.resize(size(px(width), px(height))))
             .expect("resize Home");
         for _ in 0..4 {
+            probe.lock().expect("clear geometry").clear();
             settle_and_draw(cx, window).await;
         }
-        let (bounds, overflow) = app
-            .read_with(cx, |app, _| {
-                let scroll = &app.home_starter_scroll;
-                (scroll.bounds(), scroll.max_offset().height)
-            })
-            .expect("read Home viewport");
-        println!("LOGIN_BANNER_HOME {width}x{height} viewport={bounds:?} overflow={overflow:?}");
+        let geometry = probe.lock().expect("read geometry");
+        let banner = geometry["composer-login-banner"];
+        let composer = geometry["thread-composer-card"];
+        println!("LOGIN_BANNER_HOME {width}x{height} banner={banner:?} composer={composer:?}");
         assert!(
-            overflow <= px(0.),
-            "{width}x{height}: Home starters clipped by {overflow:?}"
+            banner.size.height > px(0.)
+                && banner.bottom() <= composer.top()
+                && composer.bottom() <= px(height),
+            "{width}x{height}: {banner:?} / {composer:?}"
         );
     }
+    app.update(cx, |app, cx| {
+        app.thread_pane
+            .update(cx, |pane, _| pane.layout_probe = None);
+    })
+    .expect("stop watching the projectless chat");
 }
 
 async fn assert_starters_clear_the_login_banner(
@@ -3201,7 +3209,7 @@ pub fn run() {
 
                 set_thread_draft(cx, &app_entity, "", None);
                 settle_and_draw(cx, any_win).await;
-                let starter = &home_starter_cards()[0];
+                let starter = &project_neutral_starter_cards()[0];
                 #[cfg(feature = "gallery-observe")]
                 {
                     assert_home_bar_state(cx, any_win, &["GPUI 초안 경계 프로젝트"], "home");
@@ -3223,12 +3231,7 @@ pub fn run() {
                     .await;
                     capture_product(cx, &app_entity, any_win, "home").await;
                 }
-                let StarterAction::FillDraft {
-                    prompt: starter_prompt,
-                } = starter.action
-                else {
-                    panic!("expected FillDraft starter card");
-                };
+                let starter_prompt = starter.prompt;
                 app_entity
                     .update(cx, |app, cx| {
                         app.handle_project_home_starter_click(starter, cx);

@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use gpui::{
     App, Div, FocusHandle, FontWeight, Hsla, InteractiveElement, KeyDownEvent, Keystroke,
-    MouseButton, ParentElement, Radians, SharedString, Stateful, Styled, Svg, Transformation,
-    Window, div, prelude::*, px, radians, rgb, rgba,
+    MouseButton, ParentElement, SharedString, Stateful, Styled, Svg, Transformation, Window, div,
+    prelude::*, px, radians, rgb, rgba,
 };
 
 #[cfg(feature = "test-support")]
@@ -22,8 +22,6 @@ pub use crate::thread_pane::chat_send::{Chat, Origin};
 use crate::thread_pane::chat_send::{Chat, Origin};
 use crate::ui_components::{render_modal_scrim, render_secondary_button};
 
-pub const HOME_TITLE: &str = "무엇을 도와드릴까요?";
-pub const HOME_SUBTITLE: &str = "한 줄의 메모부터 함께 시작해요.";
 pub const STARTER_EDIT_HINT: &str = "보내기 전에 내용을 고칠 수 있어요.";
 pub const PROJECT_NEUTRAL_SUBTITLE: &str = "목표나 아이디어를 한 줄로 적어 보세요.";
 pub const DRAFT_PREVIEW_MAX_CHARS: usize = 140;
@@ -43,74 +41,33 @@ pub fn resolve_starter_grid_layout(workspace_width: f32) -> StarterGridLayout {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StarterAction {
-    FillDraft { prompt: &'static str },
-    OpenProjectResumePicker,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StarterCardSpec {
     pub id: &'static str,
     pub title: &'static str,
     pub(crate) icon: IconName,
-    pub action: StarterAction,
+    pub prompt: &'static str,
 }
-
-const HOME_STARTERS: [StarterCardSpec; 3] = [
-    StarterCardSpec {
-        id: "home-starter-polish-writing",
-        title: "글 다듬기",
-        icon: IconName::Pencil,
-        action: StarterAction::FillDraft {
-            prompt: "금요일 오후 3시로 회의가 바뀌었어. 팀에 보낼 공지로 다듬어 줘.",
-        },
-    },
-    StarterCardSpec {
-        id: "home-starter-organize-todos",
-        title: "할 일 정리하기",
-        icon: IconName::Check,
-        action: StarterAction::FillDraft {
-            prompt: "내일 회의 준비를 도와줘. 안건 정리, 자료 공유, 참석자 확인을 할 일로 만들어 줘.",
-        },
-    },
-    StarterCardSpec {
-        id: "home-starter-resume-project",
-        title: "프로젝트 이어가기",
-        icon: IconName::Folder,
-        action: StarterAction::OpenProjectResumePicker,
-    },
-];
 
 const PROJECT_NEUTRAL_STARTERS: [StarterCardSpec; 3] = [
     StarterCardSpec {
         id: "project-starter-first-sentence",
         title: "첫 문장 써 보기",
         icon: IconName::Pencil,
-        action: StarterAction::FillDraft {
-            prompt: "어떤 글을 쓸지 정하는 질문을 해 줘.",
-        },
+        prompt: "어떤 글을 쓸지 정하는 질문을 해 줘.",
     },
     StarterCardSpec {
         id: "project-starter-prioritize",
         title: "순서 정하기",
         icon: IconName::Check,
-        action: StarterAction::FillDraft {
-            prompt: "우선순위를 정할 수 있도록 질문해 줘.",
-        },
+        prompt: "우선순위를 정할 수 있도록 질문해 줘.",
     },
     StarterCardSpec {
         id: "project-starter-collect-ideas",
         title: "아이디어 모으기",
         icon: IconName::Sparkles,
-        action: StarterAction::FillDraft {
-            prompt: "아이디어를 모으려면 무엇부터 정하면 좋을까?",
-        },
+        prompt: "아이디어를 모으려면 무엇부터 정하면 좋을까?",
     },
 ];
-
-pub fn home_starter_cards() -> &'static [StarterCardSpec; 3] {
-    &HOME_STARTERS
-}
 
 pub fn project_neutral_starter_cards() -> &'static [StarterCardSpec; 3] {
     &PROJECT_NEUTRAL_STARTERS
@@ -812,7 +769,6 @@ pub enum StarterTapOutcome {
     BlockedByImeComposition,
     AppliedDirectly,
     NeedsProtectionConfirm(PendingStarterPrompt),
-    OpenProjectPicker,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -887,10 +843,7 @@ pub fn handle_starter_tap(
     if composer.is_composing() {
         return StarterTapOutcome::BlockedByImeComposition;
     }
-    let prompt = match starter.action {
-        StarterAction::OpenProjectResumePicker => return StarterTapOutcome::OpenProjectPicker,
-        StarterAction::FillDraft { prompt } => prompt,
-    };
+    let prompt = starter.prompt;
     let existing = composer.text();
     if !existing.is_empty() || !attachments.is_empty() {
         return StarterTapOutcome::NeedsProtectionConfirm(PendingStarterPrompt {
@@ -1030,35 +983,15 @@ pub(crate) struct DraftProtectionCallbacks {
     pub on_cancel: SimpleWindowAction,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct StarterTrailingGlyph {
-    pub icon: IconName,
-    pub rotation: Radians,
-}
+const STARTER_NORTH_EAST_TURN: f32 = std::f32::consts::FRAC_PI_4;
 
-pub const STARTER_NORTH_EAST_TURN: f32 = std::f32::consts::FRAC_PI_4;
-
-pub fn starter_trailing_glyph(action: StarterAction) -> StarterTrailingGlyph {
-    match action {
-        StarterAction::FillDraft { .. } => StarterTrailingGlyph {
-            icon: IconName::ArrowUp,
-            rotation: radians(STARTER_NORTH_EAST_TURN),
-        },
-        StarterAction::OpenProjectResumePicker => StarterTrailingGlyph {
-            icon: IconName::ChevronRight,
-            rotation: radians(0.),
-        },
-    }
-}
-
-fn render_starter_trailing(action: StarterAction, palette: &'static ThemePalette) -> Svg {
-    let glyph = starter_trailing_glyph(action);
+fn render_starter_trailing(palette: &'static ThemePalette) -> Svg {
     icon_svg(
-        glyph.icon,
+        IconName::ArrowUp,
         component_size::ICON_LG,
         Hsla::from(rgb(palette.fg3)),
     )
-    .with_transformation(Transformation::rotate(glyph.rotation))
+    .with_transformation(Transformation::rotate(radians(STARTER_NORTH_EAST_TURN)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1124,7 +1057,7 @@ fn render_starter_cards_grid(
                 .w_full(),
         }
         .tab_index(index as isize)
-        .focus(|s| s.border_color(rgb(palette.ring)))
+        .focus(|s| s.bg(rgb(palette.s2)))
         .px(px(space::S4U))
         .py(px(match layout {
             StarterGridLayout::ThreeColumn => space::S4U,
@@ -1134,8 +1067,6 @@ fn render_starter_cards_grid(
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
         .hover(|s| s.bg(rgb(palette.s2)))
-        .border_1()
-        .border_color(rgba(palette.line))
         .cursor_pointer()
         .flex()
         .gap(px(space::S3U))
@@ -1175,7 +1106,7 @@ fn render_starter_cards_grid(
                         )),
                 )
                 .when(layout == StarterGridLayout::ThreeColumn, |d| {
-                    d.child(render_starter_trailing(starter.action, palette))
+                    d.child(render_starter_trailing(palette))
                 }),
         )
         .child(
@@ -1191,7 +1122,7 @@ fn render_starter_cards_grid(
             .child(starter.title),
         )
         .when(layout == StarterGridLayout::SingleColumn, |d| {
-            d.child(render_starter_trailing(starter.action, palette))
+            d.child(render_starter_trailing(palette))
         });
 
         grid = grid.child(card);
@@ -1226,7 +1157,7 @@ fn render_starter_label_row(
             div()
                 .id(starter.id)
                 .tab_index(index as isize)
-                .focus(|s| s.border_color(rgb(palette.ring)))
+                .focus(|s| s.bg(rgb(palette.s2)))
                 .flex_1()
                 .min_w_0()
                 .h(px(component_size::CONTROL_MD))
@@ -1237,8 +1168,6 @@ fn render_starter_label_row(
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.s1))
                 .hover(|s| s.bg(rgb(palette.s2)))
-                .border_1()
-                .border_color(rgba(palette.line))
                 .cursor_pointer()
                 .on_click(move |_, window, cx| on_select(starter, window, cx))
                 .child(
@@ -1259,83 +1188,10 @@ pub struct ResumeRowSpec {
     pub tab_index: isize,
 }
 
-pub const HOME_RESUME_ROW: ResumeRowSpec = ResumeRowSpec {
-    id: "home-starter-resume-row",
-    tab_index: 0,
-};
-
 pub const PROJECT_PROBLEM_SESSION_ROW: ResumeRowSpec = ResumeRowSpec {
     id: "project-starter-problem-session-row",
     tab_index: 0,
 };
-
-fn render_resume_row(
-    spec: ResumeRowSpec,
-    hint: &ResumeSessionHint,
-    palette: &'static ThemePalette,
-    on_resume: ResumeSessionAction,
-) -> Stateful<Div> {
-    let sid = hint.session_id.clone();
-    div()
-        .id(spec.id)
-        .tab_index(spec.tab_index)
-        .focus(|s| s.border_color(rgb(palette.ring)))
-        .w_full()
-        .px(px(space::S3_5U))
-        .py(px(space::S2_5U))
-        .rounded(px(radius::LG))
-        .bg(rgb(palette.s1))
-        .hover(|s| s.bg(rgb(palette.s2)))
-        .border_1()
-        .border_color(rgba(palette.line2))
-        .shadow(palette.lift_1())
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(space::S2_5U))
-        .on_click(move |_, window, cx| on_resume(sid.clone(), window, cx))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(space::S0_5U))
-                .child(
-                    div()
-                        .text_size(px(type_scale::UI))
-                        .line_height(px(type_scale::LH_UI))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .truncate()
-                        .child(SharedString::from(hint.title.clone())),
-                )
-                .child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .text_color(rgb(palette.fg3))
-                        .truncate()
-                        .child(SharedString::from(hint.subtitle.clone())),
-                ),
-        )
-        .child(div().flex_shrink_0().child(icon_svg(
-            IconName::ChevronRight,
-            type_scale::UI,
-            Hsla::from(rgb(palette.fg3)),
-        )))
-}
-
-pub fn home_surface_undo_snapshot<'a>(
-    snapshot: Option<&'a DraftUndoSnapshot>,
-    target: &DraftTargetKey,
-) -> Option<&'a DraftUndoSnapshot> {
-    snapshot.filter(|snapshot| {
-        matches!(target, DraftTargetKey::Home | DraftTargetKey::Session(_))
-            && &snapshot.target == target
-    })
-}
 
 pub fn project_surface_undo_snapshot<'a>(
     snapshot: Option<&'a DraftUndoSnapshot>,
@@ -1360,8 +1216,6 @@ fn render_undo_banner(
         .py(px(space::S2U))
         .rounded(px(radius::MD))
         .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
         .flex()
         .items_center()
         .justify_between()
@@ -1385,11 +1239,6 @@ fn render_undo_banner(
         );
     }
     row
-}
-
-fn stacked_home_height(width: f32, resume: bool, undo: bool) -> f32 {
-    let brand = crate::theme::SHELL_METRICS.home_logo_size(width) + space::S1_5U;
-    stacked_starter_height(width, brand, resume, undo)
 }
 
 fn stacked_project_height(width: f32, problem: bool, undo: bool) -> f32 {
@@ -1429,16 +1278,15 @@ const RESUME_BLOCK_HEIGHT: f32 = type_scale::LH_XS2
     + type_scale::LH_UI
     + space::S0_5U
     + type_scale::LH_XS2
-    + 2. * (space::S2_5U + border::HAIRLINE);
-const UNDO_BLOCK_HEIGHT: f32 = component_size::CONTROL_MD + 2. * (space::S2U + border::HAIRLINE);
+    + 2. * space::S2_5U;
+const UNDO_BLOCK_HEIGHT: f32 = component_size::CONTROL_MD + 2. * space::S2U;
 
 fn starter_cards_height(width: f32, row_padding: f32) -> f32 {
     match resolve_starter_grid_layout(width) {
         StarterGridLayout::ThreeColumn => project_home_layout::STARTER_HEIGHT,
         StarterGridLayout::SingleColumn => {
-            let count = home_starter_cards().len() as f32;
-            count * (component_size::AVATAR_MD + 2. * (row_padding + border::HAIRLINE))
-                + (count - 1.) * space::S2U
+            let count = project_neutral_starter_cards().len() as f32;
+            count * (component_size::AVATAR_MD + 2. * row_padding) + (count - 1.) * space::S2U
         }
     }
 }
@@ -1489,137 +1337,6 @@ impl StarterSpace {
             StarterDensity::Condensed
         }
     }
-}
-
-pub(crate) fn render_home_starter_surface(
-    space: StarterSpace,
-    resume_hint: Option<&ResumeSessionHint>,
-    undo_snapshot: Option<&DraftUndoSnapshot>,
-    active_target: &DraftTargetKey,
-    palette: &'static ThemePalette,
-    callbacks: StarterSurfaceCallbacks,
-) -> Div {
-    let workspace_width = space.width;
-    let layout = resolve_starter_grid_layout(workspace_width);
-    let undo = home_surface_undo_snapshot(undo_snapshot, active_target);
-    let resume = resume_hint.zip(callbacks.on_resume_session);
-    let density = space.density(
-        stacked_home_height(workspace_width, resume.is_some(), undo.is_some()),
-        resume.is_some(),
-        undo.is_some(),
-    );
-    let condensed = density != StarterDensity::Roomy;
-    let compact_vertical = condensed || workspace_width < project_home_layout::DESKTOP_RAIL_MIN;
-    let shows_title = density.shows_title(resume.is_some(), undo.is_some());
-    let vertical_gap = if condensed {
-        space::S1U
-    } else if compact_vertical {
-        space::S2U
-    } else {
-        space::S3_5U
-    };
-    let top_pad = if condensed {
-        space::S1U
-    } else if compact_vertical {
-        space::S2U
-    } else {
-        space::S4U
-    };
-    let mut inner = div()
-        .w_full()
-        .max_w(px(project_home_layout::CONTENT_MAX))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(vertical_gap))
-        .when(shows_title, |d| {
-            d.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .when(condensed, |d| d.flex_row().justify_center())
-                    .when(!condensed, |d| d.flex_col())
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .child(
-                        crate::icons::brand_logo(if condensed {
-                            crate::theme::SHELL_METRICS.sidebar.logo
-                        } else {
-                            crate::theme::SHELL_METRICS.home_logo_size(workspace_width)
-                        })
-                        .id("home-brand-logo"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(if compact_vertical {
-                                type_scale::DISPLAY
-                            } else {
-                                project_home_layout::HEADLINE
-                            }))
-                            .line_height(px(type_scale::LH_HERO))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(HOME_TITLE),
-                    )
-                    .when(!compact_vertical, |row| {
-                        row.child(
-                            div()
-                                .text_size(px(type_scale::BODY))
-                                .line_height(px(type_scale::LH_BODY))
-                                .text_color(rgb(palette.fg3))
-                                .child(HOME_SUBTITLE),
-                        )
-                    }),
-            )
-        });
-
-    if let Some((hint, on_resume)) = resume {
-        inner = inner.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(space::S1_5U))
-                .child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg3))
-                        .child("이어서 하기"),
-                )
-                .child(render_resume_row(HOME_RESUME_ROW, hint, palette, on_resume)),
-        );
-    }
-
-    inner = inner
-        .child(render_starter_cards_grid(
-            density,
-            home_starter_cards(),
-            layout,
-            palette,
-            callbacks.on_select_starter,
-            None,
-        ))
-        .when(shows_title && density != StarterDensity::Tight, |d| {
-            d.child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .line_height(px(type_scale::LH_XS2))
-                    .text_color(rgb(palette.fg3))
-                    .child(STARTER_EDIT_HINT),
-            )
-        });
-
-    if let Some(snapshot) = undo {
-        inner = inner.child(render_undo_banner(
-            snapshot,
-            palette,
-            callbacks.on_undo_starter,
-        ));
-    }
-
-    render_starter_surface_frame(top_pad, inner, None)
 }
 
 fn render_starter_surface_frame(
@@ -1715,9 +1432,6 @@ pub(crate) fn render_project_starter_surface(
                                 .justify_center()
                                 .rounded(px(radius::LG))
                                 .bg(rgb(palette.s1))
-                                .border_1()
-                                .border_color(rgba(palette.line2))
-                                .shadow(palette.lift_1())
                                 .child(icon_svg(
                                     IconName::Folder,
                                     space::S5U,
@@ -2046,14 +1760,7 @@ pub(crate) fn render_draft_protection_modal(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn home_height_accounts_for_resume_undo_and_card_columns() {
-        let narrow = stacked_home_height(640., true, false);
-        assert!(narrow > 387. && narrow <= 427.);
-        assert!(stacked_home_height(640., false, false) < narrow);
-        assert!(stacked_home_height(640., true, true) > narrow);
-        assert!(stacked_home_height(900., true, false) > 313.);
-        assert!(stacked_home_height(900., true, false) < narrow);
-        assert!(stacked_home_height(1280., true, false) <= 473.);
+    fn starters_condense_when_the_viewport_is_short() {
         for width in [640., 900., 1280.] {
             let roomy = stacked_project_height(width, true, false);
             let condensed = condensed_starter_height(width, true, false);
@@ -2330,7 +2037,7 @@ mod tests {
         let mut composer = ComposerBuffer::new();
         let attachments: Vec<ComposerAttachment> = Vec::new();
         let mut undo_slot = None;
-        let starter = &home_starter_cards()[0];
+        let starter = &project_neutral_starter_cards()[0];
 
         let outcome = handle_starter_tap(
             DraftTargetKey::Home,
@@ -2341,148 +2048,9 @@ mod tests {
         );
 
         assert_eq!(outcome, StarterTapOutcome::AppliedDirectly);
-        assert_eq!(
-            composer.text(),
-            "금요일 오후 3시로 회의가 바뀌었어. 팀에 보낼 공지로 다듬어 줘."
-        );
+        assert_eq!(composer.text(), "어떤 글을 쓸지 정하는 질문을 해 줘.");
         assert_eq!(composer.cursor_utf8(), composer.text().len());
         assert!(undo_slot.is_some());
-    }
-
-    #[test]
-    fn home_surface_shows_undo_for_regular_session_owner_and_never_for_foreign_kinds() {
-        let mut composer = ComposerBuffer::new();
-        let mut undo_slot = None;
-        let owner = resolve_thread_draft_owner(false, None, Some("sess-a"), Some("orch"), false);
-        assert_eq!(owner, DraftTargetKey::Session("sess-a".into()));
-
-        let outcome = handle_starter_tap(
-            owner.clone(),
-            &home_starter_cards()[0],
-            &mut composer,
-            &[],
-            &mut undo_slot,
-        );
-        assert_eq!(outcome, StarterTapOutcome::AppliedDirectly);
-        let snapshot = undo_slot.as_ref().expect("session undo snapshot");
-        assert!(snapshot.matches_current_draft(&owner, composer.text(), &[]));
-        assert_eq!(
-            home_surface_undo_snapshot(undo_slot.as_ref(), &owner).map(|s| &s.target),
-            Some(&owner)
-        );
-
-        let home_owner = resolve_thread_draft_owner(false, None, Some("orch"), Some("orch"), false);
-        assert_eq!(home_owner, DraftTargetKey::Home);
-        let mut home_snapshot = snapshot.clone();
-        home_snapshot.target = home_owner.clone();
-        assert_eq!(
-            home_surface_undo_snapshot(Some(&home_snapshot), &home_owner).map(|s| &s.target),
-            Some(&DraftTargetKey::Home)
-        );
-
-        for foreign in [
-            DraftTargetKey::Project("proj-a".into()),
-            DraftTargetKey::Bot("bot-a".into()),
-            DraftTargetKey::Room("room-a".into()),
-        ] {
-            let mut foreign_snapshot = snapshot.clone();
-            foreign_snapshot.target = foreign.clone();
-            assert_eq!(
-                home_surface_undo_snapshot(Some(&foreign_snapshot), &foreign),
-                None
-            );
-            assert_eq!(
-                home_surface_undo_snapshot(Some(&foreign_snapshot), &owner),
-                None
-            );
-        }
-        assert_eq!(home_surface_undo_snapshot(None, &owner), None);
-
-        assert!(undo_last_starter_apply(
-            &owner,
-            &mut composer,
-            &[],
-            &mut undo_slot,
-        ));
-        assert_eq!(composer.text(), "");
-        assert_eq!(home_surface_undo_snapshot(undo_slot.as_ref(), &owner), None);
-    }
-
-    #[test]
-    fn home_surface_undo_requires_exact_active_target_even_when_draft_matches() {
-        let session_a = DraftTargetKey::Session("sess-a".into());
-        let session_b = DraftTargetKey::Session("sess-b".into());
-        let attachments = vec![sample_attachment("att-1")];
-        let mut composer = ComposerBuffer::new();
-        let mut undo_slot = None;
-
-        let outcome = handle_starter_tap(
-            session_a.clone(),
-            &home_starter_cards()[0],
-            &mut composer,
-            &attachments,
-            &mut undo_slot,
-        );
-        let pending = match outcome {
-            StarterTapOutcome::NeedsProtectionConfirm(p) => p,
-            other => panic!("expected protection confirm for attachment-only draft, got {other:?}"),
-        };
-        assert_eq!(pending.target, session_a);
-        assert!(pending.existing_text_empty);
-        assert_eq!(pending.attachment_count, 1);
-        assert!(undo_slot.is_none());
-
-        let mut pending_slot = Some(pending.clone());
-        assert_eq!(
-            resolve_pending_starter_slot(
-                &mut pending_slot,
-                &session_a,
-                Some(StarterResolutionMode::Overwrite),
-                &mut composer,
-                &attachments,
-                &mut undo_slot,
-            ),
-            StarterModalResolveOutcome::Applied
-        );
-        assert!(pending_slot.is_none());
-        assert_eq!(composer.text(), pending.prompt);
-        assert_eq!(attachments.len(), 1);
-        let snapshot = undo_slot.as_ref().expect("session a undo snapshot");
-        assert_eq!(snapshot.target, session_a);
-        assert_eq!(snapshot.previous_attachment_count, 1);
-        assert_eq!(
-            snapshot.applied_attachment_ids,
-            attachment_fingerprints(&attachments)
-        );
-        assert!(snapshot.matches_current_draft(&session_a, composer.text(), &attachments));
-        assert!(!snapshot.matches_current_draft(&session_b, composer.text(), &attachments));
-
-        assert_eq!(
-            home_surface_undo_snapshot(Some(snapshot), &session_a).map(|s| &s.target),
-            Some(&session_a)
-        );
-        assert_eq!(home_surface_undo_snapshot(Some(snapshot), &session_b), None);
-        assert_eq!(
-            home_surface_undo_snapshot(Some(snapshot), &DraftTargetKey::Home),
-            None
-        );
-
-        let mut home_snapshot = snapshot.clone();
-        home_snapshot.target = DraftTargetKey::Home;
-        assert!(home_snapshot.matches_current_draft(
-            &DraftTargetKey::Home,
-            composer.text(),
-            &attachments
-        ));
-        assert_eq!(
-            home_surface_undo_snapshot(Some(&home_snapshot), &DraftTargetKey::Home)
-                .map(|s| &s.target),
-            Some(&DraftTargetKey::Home)
-        );
-        assert_eq!(
-            home_surface_undo_snapshot(Some(&home_snapshot), &session_a),
-            None
-        );
     }
 
     #[test]
@@ -2508,47 +2076,6 @@ mod tests {
     }
 
     #[test]
-    fn resume_rows_are_keyboard_focusable_like_starter_cards() {
-        assert_eq!(HOME_RESUME_ROW.id, "home-starter-resume-row");
-        assert_eq!(
-            PROJECT_PROBLEM_SESSION_ROW.id,
-            "project-starter-problem-session-row"
-        );
-        for spec in [HOME_RESUME_ROW, PROJECT_PROBLEM_SESSION_ROW] {
-            assert!(spec.tab_index >= 0);
-            assert!(
-                home_starter_cards()
-                    .iter()
-                    .chain(project_neutral_starter_cards().iter())
-                    .all(|card| card.id != spec.id)
-            );
-        }
-        assert_ne!(HOME_RESUME_ROW.id, PROJECT_PROBLEM_SESSION_ROW.id);
-    }
-
-    #[test]
-    fn project_resume_starter_opens_picker_without_mutating_draft() {
-        let mut composer = ComposerBuffer::new();
-        composer.replace_text_in_range(None, "기존 메모");
-        let attachments = vec![sample_attachment("memo.txt")];
-        let mut undo_slot = None;
-        let resume_starter = &home_starter_cards()[2];
-
-        let outcome = handle_starter_tap(
-            DraftTargetKey::Home,
-            resume_starter,
-            &mut composer,
-            &attachments,
-            &mut undo_slot,
-        );
-
-        assert_eq!(outcome, StarterTapOutcome::OpenProjectPicker);
-        assert_eq!(composer.text(), "기존 메모");
-        assert_eq!(attachments.len(), 1);
-        assert!(undo_slot.is_none());
-    }
-
-    #[test]
     fn append_preserves_leading_trailing_whitespace_newlines_and_sets_cursor_end() {
         let mut composer = ComposerBuffer::new();
         let existing = "  첫 줄 메모\n둘째 줄   ";
@@ -2556,7 +2083,7 @@ mod tests {
         composer.set_cursor_utf8(2);
         let attachments = vec![sample_attachment("note.txt"), sample_attachment("plan.md")];
         let mut undo_slot = None;
-        let starter = &home_starter_cards()[1];
+        let starter = &project_neutral_starter_cards()[1];
 
         let outcome = handle_starter_tap(
             DraftTargetKey::Home,
@@ -2668,22 +2195,13 @@ mod tests {
 
         let outcome = handle_starter_tap(
             DraftTargetKey::Home,
-            &home_starter_cards()[0],
+            &project_neutral_starter_cards()[0],
             &mut composer,
             &attachments,
             &mut undo_slot,
         );
         assert_eq!(outcome, StarterTapOutcome::BlockedByImeComposition);
         assert_eq!(composer.text(), "한");
-
-        let picker_outcome = handle_starter_tap(
-            DraftTargetKey::Home,
-            &home_starter_cards()[2],
-            &mut composer,
-            &attachments,
-            &mut undo_slot,
-        );
-        assert_eq!(picker_outcome, StarterTapOutcome::BlockedByImeComposition);
 
         let pending = PendingStarterPrompt {
             target: DraftTargetKey::Home,
@@ -2773,7 +2291,7 @@ mod tests {
         composer.replace_text_in_range(None, "기존 메모");
         let attachments: Vec<ComposerAttachment> = Vec::new();
         let mut undo_slot = None;
-        let starter = &home_starter_cards()[0];
+        let starter = &project_neutral_starter_cards()[0];
         let pending = match handle_starter_tap(
             DraftTargetKey::Home,
             starter,
@@ -2837,7 +2355,7 @@ mod tests {
         let mut composer = ComposerBuffer::new();
         let mut attachments = vec![sample_attachment("a.txt")];
         let mut undo_slot = None;
-        let starter = &home_starter_cards()[0];
+        let starter = &project_neutral_starter_cards()[0];
 
         let outcome = handle_starter_tap(
             DraftTargetKey::Home,
@@ -3414,35 +2932,6 @@ mod tests {
             resolve_starter_grid_layout(699.0),
             StarterGridLayout::SingleColumn
         );
-    }
-
-    #[test]
-    fn draft_starter_arrows_point_north_east_and_resume_keeps_chevron() {
-        let north_east = StarterTrailingGlyph {
-            icon: IconName::ArrowUp,
-            rotation: radians(std::f32::consts::FRAC_PI_4),
-        };
-        let chevron = StarterTrailingGlyph {
-            icon: IconName::ChevronRight,
-            rotation: radians(0.),
-        };
-        let glyphs = |cards: &[StarterCardSpec; 3]| {
-            cards
-                .iter()
-                .map(|c| starter_trailing_glyph(c.action))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            glyphs(home_starter_cards()),
-            vec![north_east, north_east, chevron]
-        );
-        assert_eq!(glyphs(project_neutral_starter_cards()), vec![north_east; 3]);
-        let up = gpui::point(0., -1.);
-        let turned = gpui::point(
-            up.x * north_east.rotation.0.cos() - up.y * north_east.rotation.0.sin(),
-            up.x * north_east.rotation.0.sin() + up.y * north_east.rotation.0.cos(),
-        );
-        assert!(turned.x > 0. && turned.y < 0. && (turned.x + turned.y).abs() < 1e-6);
     }
 
     #[test]

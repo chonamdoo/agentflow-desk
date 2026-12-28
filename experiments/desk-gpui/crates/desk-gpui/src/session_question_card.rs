@@ -1781,12 +1781,12 @@ fn render_question_card_with_origin<V: 'static>(
                 .flex_shrink_0()
                 .w_full()
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S2U))
+                .flex_col()
+                .gap(px(space::S1_5U))
                 .child(
                     div()
                         .flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap(px(space::S1_5U))
                         .child(
@@ -1805,9 +1805,9 @@ fn render_question_card_with_origin<V: 'static>(
                 )
                 .child(
                     div()
-                        .flex_1()
+                        .w_full()
                         .min_w_0()
-                        .truncate()
+                        .flex_shrink_0()
                         .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
@@ -1843,7 +1843,12 @@ fn render_question_card_with_origin<V: 'static>(
     let active_body_scroll = body_scroll.as_ref().filter(|_| can_interact);
     let active_last_revealed = last_revealed.as_ref().filter(|_| can_interact);
     let mut body_focus_handles: Vec<FocusHandle> = Vec::new();
-    let mut questions_col = div().w_full().flex().flex_col().gap(px(space::S2_5U));
+    let mut questions_col = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S3U));
 
     for (q_ix, question) in meta.questions.iter().enumerate() {
         let q_draft = draft
@@ -1856,12 +1861,10 @@ fn render_question_card_with_origin<V: 'static>(
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(space::S2U))
-            .p(px(space::S2_5U))
+            .gap(px(space::S3U))
+            .p(px(space::S3U))
             .rounded(px(radius::MD))
-            .bg(rgb(palette.s2))
-            .border_1()
-            .border_color(rgba(palette.line));
+            .bg(rgb(palette.s2));
 
         if let Some(header) = question
             .header
@@ -1897,7 +1900,12 @@ fn render_question_card_with_origin<V: 'static>(
             })
             .collect();
 
-        let mut options_col = div().w_full().flex().flex_col().gap(px(space::S1_5U));
+        let mut options_col = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U));
         for (opt_ix, opt) in question.options.iter().enumerate() {
             let selected = q_draft.selected_option_ids.iter().any(|id| id == &opt.id);
             let opt_id_click = opt.id.clone();
@@ -1930,12 +1938,6 @@ fn render_question_card_with_origin<V: 'static>(
                 } else {
                     rgb(palette.s1)
                 })
-                .border_1()
-                .border_color(if selected {
-                    palette.active_border()
-                } else {
-                    rgba(palette.line)
-                })
                 .flex()
                 .flex_col()
                 .gap(px(space::S0_5U))
@@ -1943,7 +1945,7 @@ fn render_question_card_with_origin<V: 'static>(
                     d.track_focus(&opt_focus)
                         .tab_stop(true)
                         .tab_index(0)
-                        .focus(|s| s.border_color(palette.active_border()).bg(rgb(palette.s3)))
+                        .focus(|s| s.bg(rgb(palette.s3)))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(palette.s3)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -2080,12 +2082,6 @@ fn render_question_card_with_origin<V: 'static>(
                         } else {
                             rgb(palette.s1)
                         })
-                        .border_1()
-                        .border_color(if custom_open {
-                            palette.active_border()
-                        } else {
-                            rgba(palette.line2)
-                        })
                         .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg2))
@@ -2093,9 +2089,7 @@ fn render_question_card_with_origin<V: 'static>(
                             d.track_focus(&toggle_focus)
                                 .tab_stop(true)
                                 .tab_index(0)
-                                .focus(|s| {
-                                    s.border_color(palette.active_border()).bg(rgb(palette.s3))
-                                })
+                                .focus(|s| s.bg(rgb(palette.s3)))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(palette.s3)))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -2293,6 +2287,7 @@ fn render_question_card_with_origin<V: 'static>(
         .flex_shrink_0()
         .w_full()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_end()
         .gap(px(space::S2U));
@@ -2321,6 +2316,8 @@ fn render_question_card_with_origin<V: 'static>(
         actions_row = actions_row.child(
             div()
                 .id(session_question_cancel_id(config.surface, &meta.request_id))
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .px(px(space::S3U))
                 .py(px(space::S2U))
                 .rounded(px(radius::MD))
@@ -2334,10 +2331,7 @@ fn render_question_card_with_origin<V: 'static>(
                     d.track_focus(&cancel_focus)
                         .tab_stop(true)
                         .tab_index(0)
-                        .focus(|s| {
-                            s.border_color(palette.active_border())
-                                .shadow(palette.lift_2())
-                        })
+                        .focus(|s| s.shadow(palette.lift_2()))
                         .cursor_pointer()
                         .hover(|s| s.shadow(palette.lift_2()))
                         .active(|s| s.shadow(palette.lift_1()))
@@ -2385,6 +2379,8 @@ fn render_question_card_with_origin<V: 'static>(
     actions_row = actions_row.child(
         div()
             .id(session_question_submit_id(config.surface, &meta.request_id))
+            .flex_shrink_0()
+            .whitespace_nowrap()
             .px(px(space::S3_5U))
             .py(px(space::S2U))
             .rounded(px(radius::MD))
@@ -2397,11 +2393,7 @@ fn render_question_card_with_origin<V: 'static>(
                 d.track_focus(&submit_focus)
                     .tab_stop(true)
                     .tab_index(0)
-                    .focus(|s| {
-                        s.border_1()
-                            .border_color(palette.active_border())
-                            .shadow(palette.lift_2())
-                    })
+                    .focus(|s| s.shadow(palette.lift_2()))
                     .cursor_pointer()
                     .hover(|s| s.shadow(palette.lift_2()))
                     .active(|s| s.shadow(palette.lift_1()))

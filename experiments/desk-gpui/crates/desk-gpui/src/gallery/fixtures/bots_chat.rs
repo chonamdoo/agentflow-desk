@@ -419,6 +419,7 @@ fn demo_bot() -> BotListItemView {
         role: "개발".to_string(),
         origin_template_id: None,
         conversation_id: Some(CONVERSATION_ID.to_string()),
+        project_id: None,
         avatar_seed: None,
         exec_host_id: None,
         state: "idle".to_string(),
