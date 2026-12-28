@@ -1,4 +1,4 @@
-import { Bookmark, ChevronLeft } from "lucide-react";
+import { Bookmark, ChevronLeft, ListOrdered, X } from "lucide-react";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -17,6 +18,8 @@ import {
   EARLIER_SLOT_HEIGHT,
   fisheyeOpacity,
   fisheyeWidth,
+  MIN_RAIL_HEIGHT,
+  MOBILE_RAIL_BREAKPOINT,
   pickBucketRepresentativeIndex,
   pointerYToSlot,
   pointInHoverTriangle,
@@ -36,10 +39,41 @@ import {
 } from "@/stores/turn-bookmarks";
 
 const EXIT_GRACE_MS = 150;
+const SPEAKER_BADGE_ROW_HEIGHT = 28;
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function isEditableTarget(node: EventTarget | Node | null): boolean {
+  const el = node instanceof HTMLElement ? node : node instanceof Node ? node.parentElement : null;
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  if (el.closest("input, textarea, select")) return true;
+  const editable = el.closest("[contenteditable]");
+  if (!editable) return false;
+  const attr = editable.getAttribute("contenteditable");
+  return attr !== null && attr.toLowerCase() !== "false";
+}
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => !el.hidden && el.closest('[hidden], [aria-hidden="true"]') === null,
+  );
+}
 
 function isTouchOnlyDevice(): boolean {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
   return window.matchMedia("(hover: none) and (pointer: coarse)").matches;
+}
+
+function isMobileRailViewport(width: number): boolean {
+  if (isTouchOnlyDevice()) return true;
+  if (typeof window === "undefined") return false;
+  if (width <= 0 || width >= MOBILE_RAIL_BREAKPOINT) return false;
+  if (window.innerWidth > 0 && window.innerWidth < MOBILE_RAIL_BREAKPOINT) return true;
+  if (typeof window.matchMedia === "function") {
+    return window.matchMedia(`(max-width: ${MOBILE_RAIL_BREAKPOINT - 1}px)`).matches;
+  }
+  return false;
 }
 
 function measureViewport({
@@ -60,6 +94,7 @@ function measureViewport({
       topInset: 0,
       bottomInset: 0,
       columnLeft: undefined as number | undefined,
+      mobileViewport: isMobileRailViewport(0),
     };
   }
   const parentEl = host.parentElement;
@@ -138,7 +173,14 @@ function measureViewport({
     topInset = Math.max(0, visibleTop - baseRect.top);
     bottomInset = Math.max(0, baseRect.bottom - visibleBottom);
   }
-  return { width, height, topInset, bottomInset, columnLeft };
+  return {
+    width,
+    height,
+    topInset,
+    bottomInset,
+    columnLeft,
+    mobileViewport: isMobileRailViewport(width),
+  };
 }
 
 export interface TurnJumpRailProps {
@@ -177,9 +219,13 @@ function TurnJumpRailInner({
 }: TurnJumpRailProps) {
   const { t } = useI18n();
   const helpId = useId();
+  const drawerId = useId();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const sliderRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLFieldSetElement | null>(null);
+  const mobileTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const mobileDrawerRef = useRef<HTMLDivElement | null>(null);
+  const mobileCloseRef = useRef<HTMLButtonElement | null>(null);
   const openerFocusRef = useRef<HTMLElement | null>(null);
   const exitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rafRef = useRef<number | null>(null);
@@ -200,20 +246,28 @@ function TurnJumpRailInner({
     topInset: number;
     bottomInset: number;
     columnLeft?: number;
-  }>({
+    mobileViewport: boolean;
+  }>(() => ({
     width: 0,
     height: 0,
     topInset: 0,
     bottomInset: 0,
     columnLeft: undefined,
-  });
+    mobileViewport: isMobileRailViewport(0),
+  }));
   const [rangeStack, setRangeStack] = useState<readonly (readonly [number, number])[]>([]);
   const [exploreState, setExploreState] = useState<{
     readonly slotIndex: number;
     readonly itemId: string;
     readonly open: boolean;
   } | null>(null);
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [bookmarkedOnly, setBookmarkedOnly] = useState(false);
   const [localAnnouncement, setLocalAnnouncement] = useState("");
+  const [measuredCard, setMeasuredCard] = useState<{
+    readonly key: string;
+    readonly height: number;
+  } | null>(null);
 
   const bookmarkKeys = useTurnBookmarksStore((s) => s.keys);
   const bookmarkProfileId = useTurnBookmarksStore((s) => s.profileId);
@@ -250,12 +304,10 @@ function TurnJumpRailInner({
     [clearExitTimer],
   );
 
-  const scheduleMeasure = useCallback(() => {
-    if (rafRef.current !== null) return;
-    rafRef.current = requestAnimationFrame(() => {
-      rafRef.current = null;
+  const applyMetrics = useCallback(
+    (node: HTMLDivElement | null) => {
       const next = measureViewport({
-        host: hostRef.current,
+        host: node,
         scrollElement,
         contentElement,
         leftInset,
@@ -265,36 +317,29 @@ function TurnJumpRailInner({
         prev.height === next.height &&
         prev.topInset === next.topInset &&
         prev.bottomInset === next.bottomInset &&
-        prev.columnLeft === next.columnLeft
+        prev.columnLeft === next.columnLeft &&
+        prev.mobileViewport === next.mobileViewport
           ? prev
           : next,
       );
+    },
+    [contentElement, leftInset, scrollElement],
+  );
+
+  const scheduleMeasure = useCallback(() => {
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      applyMetrics(hostRef.current);
     });
-  }, [contentElement, leftInset, scrollElement]);
+  }, [applyMetrics]);
 
   const attachHost = useCallback(
     (node: HTMLDivElement | null) => {
       hostRef.current = node;
       if (!node) return;
       const unbindSync = bindTurnBookmarksSync();
-      const readNow = () => {
-        const next = measureViewport({
-          host: node,
-          scrollElement,
-          contentElement,
-          leftInset,
-        });
-        setMetrics((prev) =>
-          prev.width === next.width &&
-          prev.height === next.height &&
-          prev.topInset === next.topInset &&
-          prev.bottomInset === next.bottomInset &&
-          prev.columnLeft === next.columnLeft
-            ? prev
-            : next,
-        );
-      };
-      readNow();
+      applyMetrics(node);
       const observer =
         typeof ResizeObserver === "function" ? new ResizeObserver(() => scheduleMeasure()) : null;
       if (node.parentElement) observer?.observe(node.parentElement);
@@ -323,10 +368,10 @@ function TurnJumpRailInner({
       };
     },
     [
+      applyMetrics,
       clearExitTimer,
       closePreviewImmediately,
       contentElement,
-      leftInset,
       scheduleMeasure,
       scrollElement,
     ],
@@ -371,7 +416,7 @@ function TurnJumpRailInner({
     return found >= 0 ? found : items.length - 1;
   }, [activeId, items, jumpId]);
 
-  const touchOnly = isTouchOnlyDevice();
+  const mobileViewport = metrics.mobileViewport;
   const geometry = useMemo(
     () =>
       computeRailLayout({
@@ -447,15 +492,21 @@ function TurnJumpRailInner({
     );
   }, [exploreGlobalIndex, exploreState, slots]);
 
-  const isVisible =
-    !touchOnly && items.length >= 2 && geometry.mode !== "hidden" && vertical.visible;
-  const hardHidden = touchOnly || items.length < 2 || geometry.mode === "hidden";
+  const mobileVisible = mobileViewport && items.length >= 2 && metrics.height >= MIN_RAIL_HEIGHT;
+  const desktopVisible =
+    !mobileViewport && items.length >= 2 && geometry.mode !== "hidden" && vertical.visible;
+  const isVisible = desktopVisible;
+  const renderedMode = mobileVisible ? "mobile" : desktopVisible ? geometry.mode : "hidden";
+  const hardHidden = mobileViewport || items.length < 2 || geometry.mode === "hidden";
 
-  if (exploreState?.open && (exploreGlobalIndex < 0 || !isVisible)) {
+  if (exploreState?.open && (exploreGlobalIndex < 0 || !desktopVisible)) {
     setExploreState(null);
   }
   if (rangeStack.length > 0 && (hardHidden || drilldownCollapsed)) {
     setRangeStack([]);
+  }
+  if (mobileOpen && !mobileVisible) {
+    setMobileOpen(false);
   }
 
   const popRange = useCallback(() => {
@@ -480,12 +531,111 @@ function TurnJumpRailInner({
     }
   }, [exploreGlobalIndex, exploreState, hasMoreBefore, items.length, metrics.height, rangeStack]);
 
-  const hasOpenOverlay = Boolean((activeExploreSlot && exploreItem) || rangeStack.length > 0);
-  const escHandlerRef = useRef<((event: KeyboardEvent) => void) | null>(null);
-  escHandlerRef.current = (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
-    if (event.defaultPrevented) return;
-    const target = event.target as Node | null;
+  const hasOpenOverlay = Boolean(
+    (activeExploreSlot && exploreItem) || rangeStack.length > 0 || mobileOpen,
+  );
+  const closeMobileDrawer = useCallback((restoreFocus: boolean) => {
+    setMobileOpen(false);
+    if (restoreFocus && mobileTriggerRef.current?.isConnected) {
+      mobileTriggerRef.current.focus({ preventScroll: true });
+    }
+  }, []);
+  const attachMobileDrawer = useCallback((node: HTMLDivElement | null) => {
+    mobileDrawerRef.current = node;
+    if (!node) return;
+    const focusTarget = mobileCloseRef.current ?? getFocusableElements(node)[0] ?? node;
+    if (focusTarget.isConnected) {
+      focusTarget.focus({ preventScroll: true });
+    }
+  }, []);
+  const globalKeyHandlerRef = useRef<((event: KeyboardEvent) => void) | null>(null);
+  globalKeyHandlerRef.current = (event: KeyboardEvent) => {
+    if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+    const target = event.target instanceof Node ? event.target : null;
+    if (
+      event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      (event.key === "ArrowUp" || event.key === "ArrowDown") &&
+      (desktopVisible || mobileVisible) &&
+      items.length >= 2
+    ) {
+      if (isEditableTarget(target) || isEditableTarget(document.activeElement)) return;
+      if (
+        target instanceof Element &&
+        target.closest('dialog[open], [role="dialog"], [role="alertdialog"]') &&
+        !mobileDrawerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      const current = exploreGlobalIndex >= 0 ? exploreGlobalIndex : Math.max(0, activeGlobalIndex);
+      const nextIdx =
+        event.key === "ArrowUp"
+          ? Math.max(0, current - 1)
+          : Math.min(items.length - 1, current + 1);
+      const targetItem = items[nextIdx];
+      if (!targetItem) return;
+      setRangeStack([]);
+      if (mobileOpen) closeMobileDrawer(true);
+      else closePreviewImmediately(false);
+      setLocalAnnouncement(
+        t("turnRail.valueText", { index: nextIdx + 1, total: items.length }),
+      );
+      onJump(targetItem);
+      return;
+    }
+    if (event.key === "Tab" && mobileOpen) {
+      const drawer = mobileDrawerRef.current;
+      if (!drawer) return;
+      if (
+        target instanceof Element &&
+        target.closest('dialog[open], [role="dialog"], [role="alertdialog"]') &&
+        !drawer.contains(target)
+      ) {
+        return;
+      }
+      const focusables = getFocusableElements(drawer);
+      const first = focusables[0];
+      const last = focusables.at(-1);
+      const active = document.activeElement;
+      if (!first || !last) {
+        event.preventDefault();
+        drawer.focus({ preventScroll: true });
+        return;
+      }
+      if (!(active instanceof Node) || !drawer.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus({ preventScroll: true });
+        return;
+      }
+      if (event.shiftKey && (active === first || active === drawer)) {
+        event.preventDefault();
+        last.focus({ preventScroll: true });
+        return;
+      }
+      if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus({ preventScroll: true });
+        return;
+      }
+      return;
+    }
+    if (event.key !== "Escape") return;
+    if (!hasOpenOverlay) return;
+    if (mobileOpen) {
+      if (
+        target instanceof Element &&
+        target.closest('dialog[open], [role="dialog"], [role="alertdialog"]') &&
+        !mobileDrawerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      closeMobileDrawer(true);
+      return;
+    }
     if (target && sliderRef.current?.contains(target)) return;
     if (target && cardRef.current?.contains(target)) {
       event.preventDefault();
@@ -500,18 +650,20 @@ function TurnJumpRailInner({
     ) {
       return;
     }
-    event.preventDefault();
+    if (isEditableTarget(target) || isEditableTarget(document.activeElement)) return;
     if (activeExploreSlot && exploreItem) {
+      event.preventDefault();
       suppressedUntilInputRef.current = true;
       closePreviewImmediately(false);
     } else if (rangeStack.length > 0) {
+      event.preventDefault();
       popRange();
     }
   };
-  const attachEscListener = useCallback((node: HTMLSpanElement | null) => {
+  const attachGlobalKeyListener = useCallback((node: HTMLSpanElement | null) => {
     if (!node) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      escHandlerRef.current?.(event);
+      globalKeyHandlerRef.current?.(event);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => {
@@ -519,15 +671,55 @@ function TurnJumpRailInner({
     };
   }, []);
 
+  const cardMeasureKey =
+    activeExploreSlot && exploreItem
+      ? `${exploreItem.id}\0${geometry.cardWidth}\0${geometry.cardHeight}\0${activeExploreSlot.isBucket ? "b" : "s"}`
+      : "";
+  const attachCard = useCallback(
+    (node: HTMLFieldSetElement | null) => {
+      cardRef.current = node;
+      if (!node || !cardMeasureKey) return;
+      const measure = () => {
+        const rectHeight = node.getBoundingClientRect().height;
+        const nextHeight = rectHeight > 0 ? rectHeight : node.offsetHeight;
+        if (nextHeight <= 0) return;
+        const rounded = Math.ceil(nextHeight);
+        setMeasuredCard((prev) =>
+          prev && prev.key === cardMeasureKey && prev.height === rounded
+            ? prev
+            : { key: cardMeasureKey, height: rounded },
+        );
+      };
+      measure();
+      const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : null;
+      observer?.observe(node);
+      return () => {
+        observer?.disconnect();
+        if (cardRef.current === node) cardRef.current = null;
+      };
+    },
+    [cardMeasureKey],
+  );
+  const estimatedCardHeight =
+    geometry.cardHeight + (exploreItem?.speakers?.length ? SPEAKER_BADGE_ROW_HEIGHT : 0);
+  const maxCardHeight = Math.max(geometry.cardHeight, metrics.height - VERTICAL_SAFE_MARGIN * 2);
+  const measuredCardHeight =
+    measuredCard && measuredCard.key === cardMeasureKey && measuredCard.height > 0
+      ? measuredCard.height
+      : null;
+  const effectiveCardHeight = Math.max(
+    geometry.cardHeight,
+    Math.min(maxCardHeight, measuredCardHeight ?? estimatedCardHeight),
+  );
   const cardTop = useMemo(() => {
     if (!activeExploreSlot) return VERTICAL_SAFE_MARGIN;
-    const desired = activeExploreSlot.centerY - geometry.cardHeight / 2;
+    const desired = activeExploreSlot.centerY - effectiveCardHeight / 2;
     const maxTop = Math.max(
       VERTICAL_SAFE_MARGIN,
-      metrics.height - VERTICAL_SAFE_MARGIN - geometry.cardHeight,
+      metrics.height - VERTICAL_SAFE_MARGIN - effectiveCardHeight,
     );
     return Math.max(VERTICAL_SAFE_MARGIN, Math.min(maxTop, desired));
-  }, [activeExploreSlot, geometry.cardHeight, metrics.height]);
+  }, [activeExploreSlot, effectiveCardHeight, metrics.height]);
 
   const handleSliderPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     const waiting = waitPointerMoveRef.current;
@@ -557,7 +749,7 @@ function TurnJumpRailInner({
           prev.y,
           cardLocalLeft,
           cardTop,
-          cardTop + geometry.cardHeight,
+          cardTop + effectiveCardHeight,
         )
       ) {
         return;
@@ -615,6 +807,15 @@ function TurnJumpRailInner({
   const handleSliderKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (items.length === 0) return;
+    if (
+      event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      (event.key === "ArrowUp" || event.key === "ArrowDown")
+    ) {
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       if (rangeStack.length > 0) {
@@ -666,21 +867,28 @@ function TurnJumpRailInner({
     }
   };
 
+  const toggleItemBookmark = useCallback(
+    (item: TurnRailItem | null | undefined) => {
+      if (!item?.bookmarkRef) {
+        setLocalAnnouncement(t("turnRail.bookmarkLocked"));
+        return;
+      }
+      const result = toggleBookmark(item.bookmarkRef);
+      if (result.ok) {
+        setLocalAnnouncement(
+          result.bookmarked ? t("turnRail.bookmarkSaved") : t("turnRail.bookmarkRemoved"),
+        );
+      } else if (result.reason === "locked") {
+        setLocalAnnouncement(t("turnRail.bookmarkLocked"));
+      } else if (result.reason === "failed") {
+        setLocalAnnouncement(t("turnRail.bookmarkFailed"));
+      }
+    },
+    [t, toggleBookmark],
+  );
+
   const handleBookmarkClick = () => {
-    if (!exploreItem?.bookmarkRef) {
-      setLocalAnnouncement(t("turnRail.bookmarkLocked"));
-      return;
-    }
-    const result = toggleBookmark(exploreItem.bookmarkRef);
-    if (result.ok) {
-      setLocalAnnouncement(
-        result.bookmarked ? t("turnRail.bookmarkSaved") : t("turnRail.bookmarkRemoved"),
-      );
-    } else if (result.reason === "locked") {
-      setLocalAnnouncement(t("turnRail.bookmarkLocked"));
-    } else if (result.reason === "failed") {
-      setLocalAnnouncement(t("turnRail.bookmarkFailed"));
-    }
+    toggleItemBookmark(exploreItem);
   };
 
   const activeValueIndex = useMemo(() => {
@@ -688,6 +896,13 @@ function TurnJumpRailInner({
     return Math.max(0, activeGlobalIndex);
   }, [activeGlobalIndex, exploreGlobalIndex]);
 
+  const mobileFilteredItems = useMemo(
+    () =>
+      items
+        .map((item, index) => ({ item, index }))
+        .filter(({ item }) => !bookmarkedOnly || isBookmarked(item)),
+    [bookmarkedOnly, isBookmarked, items],
+  );
   const activeValueItem = items[activeValueIndex];
   const valueTextParts = [
     t("turnRail.valueText", { index: activeValueIndex + 1, total: items.length }),
@@ -701,29 +916,199 @@ function TurnJumpRailInner({
   const announceText = externalAnnouncement || localAnnouncement;
   const bridgeOffsetX = geometry.cardX - geometry.railX - 8;
   const cardOffsetX = geometry.cardX - geometry.railX;
+  const hostVisible = desktopVisible || mobileVisible;
+  const hostClassName = mobileVisible
+    ? className
+      ? `turn-rail-mobile-host ${className}`
+      : "turn-rail-mobile-host"
+    : className
+      ? `turn-rail-nav ${className}`
+      : "turn-rail-nav";
 
   return (
     <div
       ref={attachHost}
       data-testid="turn-jump-rail"
-      data-mode={isVisible ? geometry.mode : "hidden"}
-      aria-hidden={!isVisible || undefined}
-      className={className ? `turn-rail-nav ${className}` : "turn-rail-nav"}
+      data-mode={renderedMode}
+      aria-hidden={!hostVisible || undefined}
+      className={hostClassName}
       style={{
-        left: `${geometry.railX}px`,
+        left: mobileVisible ? "0px" : `${geometry.railX}px`,
         top: `${metrics.topInset}px`,
         bottom: `${metrics.bottomInset}px`,
-        display: isVisible ? undefined : "none",
+        display: hostVisible ? undefined : "none",
       }}
     >
-      {isVisible && (
+      {hostVisible && (
         <>
-          {hasOpenOverlay && <span ref={attachEscListener} hidden aria-hidden="true" />}
-          <span id={helpId} className="sr-only">
-            {t("turnRail.help")}
-          </span>
+          <span ref={attachGlobalKeyListener} hidden aria-hidden="true" />
           <span aria-live="polite" className="sr-only" data-testid="turn-rail-announce">
             {announceText}
+          </span>
+        </>
+      )}
+      {mobileVisible && (
+        <>
+          <button
+            ref={mobileTriggerRef}
+            type="button"
+            data-testid="turn-rail-mobile-trigger"
+            className="turn-rail-mobile-trigger"
+            aria-label={t("turnRail.mobileOpen", {
+              index: activeValueIndex + 1,
+              total: items.length,
+            })}
+            aria-expanded={mobileOpen}
+            aria-controls={drawerId}
+            onClick={() => setMobileOpen((prev) => !prev)}
+          >
+            <ListOrdered className="size-4" aria-hidden="true" />
+            <span className="tabular-nums">
+              {activeValueIndex + 1}/{items.length}
+            </span>
+          </button>
+          {mobileOpen &&
+            typeof document !== "undefined" &&
+            createPortal(
+              <>
+                <div
+                  aria-hidden="true"
+                  data-testid="turn-rail-mobile-backdrop"
+                  className="turn-rail-mobile-backdrop"
+                  onClick={() => closeMobileDrawer(true)}
+                />
+                <div
+                  ref={attachMobileDrawer}
+                  id={drawerId}
+                  role="dialog"
+                  tabIndex={-1}
+                  aria-modal="true"
+                  aria-label={t("turnRail.navLabel")}
+                  data-testid="turn-rail-mobile-drawer"
+                  className="turn-rail-mobile-drawer"
+                >
+                  <div className="turn-rail-mobile-header">
+                    <div className="turn-rail-mobile-title-wrap">
+                      <span className="turn-rail-mobile-title">{t("turnRail.navLabel")}</span>
+                      <span className="turn-rail-mobile-count tabular-nums">
+                        {mobileFilteredItems.length}/{items.length}
+                      </span>
+                    </div>
+                    <div className="turn-rail-mobile-actions">
+                      <Button
+                        type="button"
+                        variant={bookmarkedOnly ? "secondary" : "ghost"}
+                        size="sm"
+                        data-testid="turn-rail-filter-bookmarked"
+                        aria-pressed={bookmarkedOnly}
+                        className="turn-rail-mobile-control"
+                        onClick={() => setBookmarkedOnly((prev) => !prev)}
+                      >
+                        <Bookmark
+                          className="size-3.5"
+                          aria-hidden="true"
+                          fill={bookmarkedOnly ? "currentColor" : "none"}
+                        />
+                        <span>{t("turnRail.filterBookmarked")}</span>
+                      </Button>
+                      <Button
+                        ref={mobileCloseRef}
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        data-testid="turn-rail-mobile-close"
+                        aria-label={t("turnRail.close")}
+                        className="turn-rail-mobile-control"
+                        onClick={() => closeMobileDrawer(true)}
+                      >
+                        <X className="size-4" aria-hidden="true" />
+                      </Button>
+                    </div>
+                  </div>
+                  {mobileFilteredItems.length === 0 ? (
+                    <p data-testid="turn-rail-filter-empty" className="turn-rail-mobile-empty">
+                      {t("turnRail.filterEmpty")}
+                    </p>
+                  ) : (
+                    <ul className="turn-rail-mobile-list" aria-label={t("turnRail.navLabel")}>
+                      {mobileFilteredItems.map(({ item, index }) => {
+                        const itemBookmarked = isBookmarked(item);
+                        const isCurrent = item.id === activeId;
+                        return (
+                          <li
+                            key={item.id}
+                            data-active={isCurrent || undefined}
+                            className="turn-rail-mobile-row"
+                          >
+                            <button
+                              type="button"
+                              data-testid={`turn-rail-mobile-item-${index}`}
+                              aria-current={isCurrent ? "true" : undefined}
+                              aria-label={`${t("turnRail.jumpToTurn", { index: index + 1 })}: ${item.title}`}
+                              className="turn-rail-mobile-jump"
+                              onClick={() => {
+                                closeMobileDrawer(true);
+                                onJump(item);
+                              }}
+                            >
+                              <span className="turn-rail-mobile-item-head">
+                                <span className="turn-rail-mobile-index tabular-nums">
+                                  {index + 1}
+                                </span>
+                                <span className="turn-rail-mobile-item-title">{item.title}</span>
+                                {item.streaming && (
+                                  <span
+                                    aria-label={t("turnRail.streaming")}
+                                    className="turn-rail-mobile-stream-dot"
+                                  />
+                                )}
+                              </span>
+                              {item.speakers && item.speakers.length > 0 && (
+                                <span
+                                  className="turn-rail-card-speakers"
+                                  aria-label={t("turnRail.speakers")}
+                                >
+                                  {item.speakers.map((speaker) => (
+                                    <span key={speaker} className="turn-rail-speaker-badge">
+                                      {speaker}
+                                    </span>
+                                  ))}
+                                </span>
+                              )}
+                              <span className="turn-rail-mobile-item-preview">{item.preview}</span>
+                            </button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              data-testid={`turn-rail-mobile-bookmark-${index}`}
+                              aria-label={t("turnRail.bookmark")}
+                              aria-pressed={itemBookmarked}
+                              disabled={!item.bookmarkRef || bookmarkLocked}
+                              className="turn-rail-mobile-control shrink-0"
+                              onClick={() => toggleItemBookmark(item)}
+                            >
+                              <Bookmark
+                                className="size-4"
+                                aria-hidden="true"
+                                fill={itemBookmarked ? "currentColor" : "none"}
+                              />
+                            </Button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              </>,
+              document.body,
+            )}
+        </>
+      )}
+      {isVisible && (
+        <>
+          <span id={helpId} className="sr-only">
+            {t("turnRail.help")}
           </span>
           {hasDrilldown ? (
             <button
@@ -859,13 +1244,13 @@ function TurnJumpRailInner({
                 style={{
                   left: `${bridgeOffsetX}px`,
                   top: `${cardTop}px`,
-                  height: `${geometry.cardHeight}px`,
+                  height: `${effectiveCardHeight}px`,
                 }}
                 onPointerEnter={clearExitTimer}
                 onPointerLeave={scheduleExitClose}
               />
               <fieldset
-                ref={cardRef}
+                ref={attachCard}
                 data-testid="turn-rail-preview-card"
                 data-mode={geometry.mode}
                 aria-label={
@@ -880,7 +1265,8 @@ function TurnJumpRailInner({
                 className="turn-rail-card"
                 style={{
                   width: `${geometry.cardWidth}px`,
-                  height: `${geometry.cardHeight}px`,
+                  minHeight: `${geometry.cardHeight}px`,
+                  maxHeight: `${maxCardHeight}px`,
                   transform: `translate3d(${cardOffsetX}px, ${cardTop}px, 0)`,
                 }}
                 onPointerEnter={clearExitTimer}
@@ -937,6 +1323,19 @@ function TurnJumpRailInner({
                     />
                   </Button>
                 </div>
+                {previewItem.speakers && previewItem.speakers.length > 0 && (
+                  <div
+                    data-testid="turn-rail-speaker-badges"
+                    aria-label={t("turnRail.speakers")}
+                    className="turn-rail-card-speakers"
+                  >
+                    {previewItem.speakers.map((speaker) => (
+                      <span key={speaker} className="turn-rail-speaker-badge">
+                        {speaker}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 <p
                   className="turn-rail-card-body"
                   style={{ WebkitLineClamp: geometry.previewLines }}

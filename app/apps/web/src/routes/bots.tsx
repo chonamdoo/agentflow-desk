@@ -124,7 +124,7 @@ import {
   useComposerDraftAuthEpoch,
 } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
-import { useTurnBookmarksStore } from "@/stores/turn-bookmarks";
+import { deriveProfileId, useTurnBookmarksStore } from "@/stores/turn-bookmarks";
 
 const FIND_MESSAGE_PAGES = 10;
 const LIVE_BOT_EVENT_DEDUP_MS = 1_000;
@@ -1693,8 +1693,12 @@ function ScopedBotsPage({
 
   const handleEndRoom = useCallback(
     async (roomId: string) => {
+      const conn = useConnectionStore.getState();
+      const targetProfileId = deriveProfileId(conn.draftScope, conn.auth === "ok");
       const result = await postEndBotRoom(roomId);
-      if (!result.ok || !mountedRef.current) return result;
+      if (!result.ok) return result;
+      useTurnBookmarksStore.getState().deleteRoom(roomId, targetProfileId);
+      if (!mountedRef.current) return result;
       setRooms((prev) => prev.filter((room) => room.roomId !== roomId));
       if (selectedRoomIdRef.current === roomId) {
         selectedRoomIdRef.current = null;
@@ -2533,6 +2537,43 @@ function ScopedBotsPage({
                     {composer}
                   </div>
                 ) : null}
+              </div>
+            </>
+          )}
+        />
+      ) : activeView === "room" ? (
+        <BotWorkspace
+          {...botWorkspaceProps}
+          renderBotChrome={({ thread, rail }) => (
+            <>
+              <BotsUnifiedHeader
+                view="room"
+                botsCount={bots.length}
+                activeBot={activeBotItem}
+                activeRoom={activeRoomItem}
+                status={status}
+                viewOnly={viewOnly}
+                lastDispatchedTicket={lastDispatchedTicket}
+                estopButton={estopButton}
+                statusMenuRef={statusMenuRef}
+                openCreateRoomTriggerRef={openCreateRoomTriggerRef}
+                actionsTriggerRef={ambientActionsTriggerRef}
+                openingDialogRef={headerOpeningDialogRef}
+                onOpenCreateRoom={openRoomCreate}
+                onOpenCreateBot={openCreateBotModal}
+                onBackToList={handleBackToList}
+              />
+              {dispatchErrorBanner}
+              {collapsibleWorkBoard}
+              <div className="relative flex min-h-0 flex-1 flex-col">
+                <div
+                  ref={pageScrollRef}
+                  className="flex min-h-0 flex-1 flex-col gap-[var(--s5u)] overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin *:shrink-0 px-[var(--s3_5u)] pt-[var(--s3_5u)] pb-[var(--s3u)] md:pb-0"
+                  data-testid="bots-content-scroll"
+                >
+                  {thread}
+                </div>
+                {rail}
               </div>
             </>
           )}
