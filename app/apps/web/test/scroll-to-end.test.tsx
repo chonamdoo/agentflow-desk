@@ -419,9 +419,9 @@ describe("scroll-to-end", () => {
 
     fireEvent.click(screen.getByTestId("question-dock-toggle"));
     await waitFor(() => {
-      expect(screen.getByTestId("nara-question-dock").getAttribute("data-question-dock-expanded")).toBe(
-        "false",
-      );
+      expect(
+        screen.getByTestId("nara-question-dock").getAttribute("data-question-dock-expanded"),
+      ).toBe("false");
       const scrollBtn = screen.getByTestId("scroll-to-bottom-button") as HTMLButtonElement;
       expect(scrollBtn.disabled).toBe(false);
       expect(scrollBtn.tabIndex).toBe(0);
@@ -477,5 +477,158 @@ describe("scroll-to-end", () => {
     onAwayFromEndChange.mockClear();
     view.unmount();
     expect(onAwayFromEndChange).toHaveBeenCalledWith(false);
+  });
+
+  it("cancels pending 150ms search realign when jumping via the turn rail", () => {
+    vi.useFakeTimers();
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    const flushRaf = () => {
+      act(() => {
+        const batch = rafCallbacks.splice(0, rafCallbacks.length);
+        for (const cb of batch) {
+          cb(16);
+        }
+      });
+    };
+    const scrollToSpy = vi.fn();
+    const originalScrollTo = Element.prototype.scrollTo;
+    Element.prototype.scrollTo = scrollToSpy;
+    try {
+      const transcript = {
+        sessionId: "sess-rail-cancel",
+        rootThreadId: "th-1",
+        threads: {
+          "th-1": { id: "th-1", itemIds: ["u-1", "a-1", "u-2", "a-2"], turnIds: ["t-1", "t-2"] },
+        },
+        turns: {
+          "t-1": {
+            id: "t-1",
+            threadId: "th-1",
+            sessionId: "sess-rail-cancel",
+            status: "completed",
+            kind: "work",
+            startedAt: TS,
+            completedAt: TS,
+            error: null,
+          },
+          "t-2": {
+            id: "t-2",
+            threadId: "th-1",
+            sessionId: "sess-rail-cancel",
+            status: "completed",
+            kind: "work",
+            startedAt: TS,
+            completedAt: TS,
+            error: null,
+          },
+        },
+        items: {
+          "u-1": {
+            sessionId: "sess-rail-cancel",
+            threadId: "th-1",
+            turnId: "t-1",
+            position: 0,
+            createdAt: TS,
+            updatedAt: TS,
+            item: {
+              id: "u-1",
+              kind: "user_message",
+              status: "completed",
+              input: { text: "First question", attachments: [] },
+            },
+          },
+          "a-1": {
+            sessionId: "sess-rail-cancel",
+            threadId: "th-1",
+            turnId: "t-1",
+            position: 1,
+            createdAt: TS,
+            updatedAt: TS,
+            item: {
+              id: "a-1",
+              kind: "assistant_message",
+              status: "completed",
+              text: "First reply",
+            },
+          },
+          "u-2": {
+            sessionId: "sess-rail-cancel",
+            threadId: "th-1",
+            turnId: "t-2",
+            position: 2,
+            createdAt: TS,
+            updatedAt: TS,
+            item: {
+              id: "u-2",
+              kind: "user_message",
+              status: "completed",
+              input: { text: "Second question", attachments: [] },
+            },
+          },
+          "a-2": {
+            sessionId: "sess-rail-cancel",
+            threadId: "th-1",
+            turnId: "t-2",
+            position: 3,
+            createdAt: TS,
+            updatedAt: TS,
+            item: {
+              id: "a-2",
+              kind: "assistant_message",
+              status: "completed",
+              text: "Second reply",
+            },
+          },
+        },
+        lastSeq: 4,
+      } as unknown as Parameters<typeof Transcript>[0]["transcript"];
+      const view = renderWithClient(
+        <Transcript
+          transcript={transcript}
+          threadId="th-1"
+          sessionId="sess-rail-cancel"
+          focusItemId="u-1"
+        />,
+        createMockClient(),
+      );
+      const scroller = screen.getByTestId("transcript-scroll");
+      setMetrics(scroller, { scrollHeight: 1600, clientHeight: 600, scrollTop: 0 });
+      Object.defineProperty(scroller, "clientWidth", { configurable: true, value: 1200 });
+      scroller.getBoundingClientRect = () =>
+        ({
+          left: 0,
+          top: 0,
+          right: 1200,
+          bottom: 600,
+          width: 1200,
+          height: 600,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      fireEvent(window, new Event("resize"));
+      flushRaf();
+      const slider = screen.getByTestId("turn-rail-slider");
+      scrollToSpy.mockClear();
+      fireEvent.focus(slider);
+      fireEvent.keyDown(slider, { key: "End" });
+      fireEvent.keyDown(slider, { key: "Enter" });
+      flushRaf();
+      expect(scrollToSpy).toHaveBeenCalled();
+      scrollToSpy.mockClear();
+      act(() => {
+        vi.advanceTimersByTime(150);
+      });
+      expect(scrollToSpy).not.toHaveBeenCalled();
+      view.unmount();
+    } finally {
+      Element.prototype.scrollTo = originalScrollTo;
+      vi.useRealTimers();
+    }
   });
 });

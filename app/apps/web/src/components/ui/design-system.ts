@@ -216,3 +216,4 @@ export {
   SelectValue,
 } from "@/components/ui/select";
 export { Textarea } from "@/components/ui/textarea";
+export { TurnJumpRail } from "@/components/ui/turn-jump-rail";

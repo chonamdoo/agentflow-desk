@@ -1,4 +1,10 @@
-import type { ItemOf, MaterialRef, RuntimeResponse, Snapshot, UserInputInit } from "@codeden/contracts";
+import type {
+  ItemOf,
+  MaterialRef,
+  RuntimeResponse,
+  Snapshot,
+  UserInputInit,
+} from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Sparkles } from "lucide-react";
@@ -443,13 +449,7 @@ export function ThreadView({
   const respondMutation = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: ({
-      requestId,
-      response,
-    }: {
-      requestId: string;
-      response: RuntimeResponse;
-    }) => {
+    mutationFn: ({ requestId, response }: { requestId: string; response: RuntimeResponse }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
@@ -661,6 +661,7 @@ export function ThreadView({
               : undefined
           }
           earlier={history ? undefined : earlier}
+          hideTurnRail={Boolean(history)}
           showTimestamps={session.role === "pm" || session.role === "orchestrator"}
           scrollToBottomSignal={history ? undefined : scrollSignal}
           hideScrollToEnd={
@@ -686,9 +687,7 @@ export function ThreadView({
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
           <FirstMessage input={firstMessage} status={session.status} />
           {requestCards && (
-            <div className="mx-auto w-full max-w-[680px] px-6 pb-6 max-md:px-4">
-              {requestCards}
-            </div>
+            <div className="mx-auto w-full max-w-[680px] px-6 pb-6 max-md:px-4">{requestCards}</div>
           )}
         </div>
       ) : isLoading || !transcript || !threadId ? (
@@ -699,9 +698,7 @@ export function ThreadView({
         <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin">
           {empty}
           {requestCards && (
-            <div className="mx-auto w-full max-w-[680px] px-6 pb-6 max-md:px-4">
-              {requestCards}
-            </div>
+            <div className="mx-auto w-full max-w-[680px] px-6 pb-6 max-md:px-4">{requestCards}</div>
           )}
         </div>
       )}
@@ -726,7 +723,12 @@ export function ThreadView({
                 onOpenDevices={liveSurfaces.openDefault}
                 onOpenAgents={() => setAgentsSheetOpen(true)}
                 showScrollToBottom={Boolean(
-                  !error && hasItems && visibleTranscript && threadId && awayFromEnd && !suppressFollowups,
+                  !error &&
+                    hasItems &&
+                    visibleTranscript &&
+                    threadId &&
+                    awayFromEnd &&
+                    !suppressFollowups,
                 )}
                 onScrollToBottom={() => scrollToEndRef.current?.()}
                 hidden={Boolean(dockedPayload && questionExpanded)}
@@ -753,9 +755,7 @@ export function ThreadView({
                   <NaraQuestionDock
                     key={activeDockKey ?? `${dockedPayload.via}:${dockedPayload.id}`}
                     payload={dockedPayload}
-                    initialSelections={
-                      activeExpressQuestion?.initialSelections
-                    }
+                    initialSelections={activeExpressQuestion?.initialSelections}
                     pending={
                       respondMutation.isPending ||
                       expressReplyMutation.isPending ||

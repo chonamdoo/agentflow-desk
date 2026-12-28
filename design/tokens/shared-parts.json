@@ -181,6 +181,21 @@
           "exclude_prefixes": ["mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"]
         }
       }
+    },
+    {
+      "id": "turn_jump_rail",
+      "label": "Conversation Turn Jump Rail",
+      "forbidden_suffixes": [
+        "TurnJumpRail"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/turn-jump-rail.tsx",
+          "symbol": "TurnJumpRail",
+          "search_roots": ["app/apps/web/src"],
+          "exclude_prefixes": ["app/apps/web/src/components/ui/turn-jump-rail.tsx"]
+        }
+      }
     }
   ]
 }
