@@ -3,7 +3,6 @@ server-rs/crates/af-desk-server/tests/af_op_permissions_e2e.rs	spawns own test b
 server-rs/crates/af-desk-server/tests/agent_config_unified_api.rs	spawns own test binary with --exact
 server-rs/crates/af-desk-server/tests/agy_pm_sandbox_e2e.rs	spawns own test binary with --exact
 server-rs/crates/af-desk-server/tests/combo_e2e_matrix.rs	submodules under tests/combo_e2e_matrix/ reference crate::
-server-rs/crates/af-desk-server/tests/completion_checks_e2e.rs	heavy_subprocess group in server-rs/.config/nextest.toml; pending merge into tests/suite/all.rs
 server-rs/crates/af-desk-server/tests/derived_sessions_e2e.rs	spawns own test binary with --exact
 server-rs/crates/af-desk-server/tests/git_dir_isolation.rs	spawns own test binary with --exact
 server-rs/crates/af-desk-server/tests/lsp_manager_ls2_e2e.rs	spawns own test binary with --exact

@@ -26,9 +26,9 @@ filter = 'binary_id(=af-arch-lint::rust_module_graph_adapter) | binary_id(=af-ar
 priority = 100
 
 [[profile.default.overrides]]
-filter = 'binary_id(=af-desk-server::af_op_permissions_e2e) | binary_id(=af-desk-server::completion_checks_e2e) | binary_id(=af-desk-server::derived_sessions_e2e) | binary_id(=af-desk-server::s8_bundle_5) | (binary_id(=af-desk-server::all) & (test(/^s8_bundle_5::/) | test(/^g1_wiring_gate::/) | test(/^property_suite::wiring::/)))'
+filter = 'binary_id(=af-desk-server::af_op_permissions_e2e) | binary_id(=af-desk-server::completion_checks_e2e) | binary_id(=af-desk-server::derived_sessions_e2e) | binary_id(=af-desk-server::s8_bundle_5) | (binary_id(=af-desk-server::all) & (test(/^completion_checks_e2e::/) | test(/^s8_bundle_5::/) | test(/^g1_wiring_gate::/) | test(/^property_suite::wiring::/)))'
 priority = 90
 
 [[profile.default.overrides]]
-filter = 'binary_id(=af-desk-server::completion_checks_e2e) | binary_id(=af-desk-tools::release_audit_gate) | binary_id(=af-desk-tools::settings_effect_gate) | binary_id(=af-desk-tools::prebuilt_test_binaries) | binary_id(=af-qa-node::qa_node_cli_e2e)'
+filter = 'binary_id(=af-desk-server::completion_checks_e2e) | (binary_id(=af-desk-server::all) & test(/^completion_checks_e2e::/)) | binary_id(=af-desk-tools::release_audit_gate) | binary_id(=af-desk-tools::settings_effect_gate) | binary_id(=af-desk-tools::prebuilt_test_binaries) | binary_id(=af-qa-node::qa_node_cli_e2e)'
 test-group = "heavy_subprocess"
