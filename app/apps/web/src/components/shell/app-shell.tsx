@@ -292,7 +292,10 @@ function Workspace() {
       data-settings-shell={isSettingsRoute ? "true" : undefined}
       style={
         virtualViewport.keyboardOpen
-          ? ({ "--app-vvh": `${virtualViewport.visualViewportHeight}px` } as CSSProperties)
+          ? ({
+              "--app-vvh": `${virtualViewport.visualViewportHeight}px`,
+              "--app-vvt": `${virtualViewport.visualViewportOffsetTop}px`,
+            } as CSSProperties)
           : undefined
       }
       className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--fg)]"

@@ -13,6 +13,7 @@ import {
   formatA2UiMessagesReply,
   fromUserQuestionItem,
   initialSelectionsFromA2Ui,
+  matchesA2UiExpressReply,
   NaraQuestionClosedNotice,
   NaraQuestionDock,
   NaraRun,
@@ -235,25 +236,53 @@ export function ThreadView({
     let approvalWaiting = false;
     const subagents: ItemOf<"subagent">[] = [];
     let lastUserMessageIdx = -1;
+    const userMessages: Array<{ idx: number; text: string }> = [];
     for (let i = 0; i < ids.length; i += 1) {
       const item = transcript.items[ids[i] ?? ""]?.item;
       if (!item) continue;
-      if (item.kind === "user_message") lastUserMessageIdx = i;
+      if (item.kind === "user_message") {
+        lastUserMessageIdx = i;
+        if (item.input.text) userMessages.push({ idx: i, text: item.input.text });
+      }
       if (item.status !== "in_progress") continue;
       if (item.kind === "user_question" && item.questions.length > 0) latestQuestion = item;
       else if (item.kind === "approval_request") approvalWaiting = true;
       else if (item.kind === "subagent") subagents.push(item);
     }
     const answeredByMsg = new Map<string, Set<string>>();
-    if (lastUserMessageIdx > 0) {
+    if (userMessages.length > 0) {
+      const candidates: Array<{
+        idx: number;
+        messageId: string;
+        blockId: string;
+        payload: QuestionDockPayload;
+        matched: boolean;
+      }> = [];
       for (let i = 0; i < lastUserMessageIdx; i += 1) {
         const item = transcript.items[ids[i] ?? ""]?.item;
         if (item?.kind !== "assistant_message" || !item.genuiBlocks) continue;
         for (const entry of item.genuiBlocks) {
-          if (parseA2UiExpressQuestionCard(entry.a2ui)) {
-            const set = answeredByMsg.get(item.id) ?? new Set<string>();
-            set.add(entry.blockId);
-            answeredByMsg.set(item.id, set);
+          const parsed = parseA2UiExpressQuestionCard(entry.a2ui);
+          if (parsed) {
+            candidates.push({
+              idx: i,
+              messageId: item.id,
+              blockId: entry.blockId,
+              payload: parsed,
+              matched: false,
+            });
+          }
+        }
+      }
+      for (const userMsg of userMessages) {
+        for (let c = candidates.length - 1; c >= 0; c -= 1) {
+          const candidate = candidates[c]!;
+          if (candidate.matched || candidate.idx >= userMsg.idx) continue;
+          if (matchesA2UiExpressReply(candidate.payload, userMsg.text)) {
+            candidate.matched = true;
+            const set = answeredByMsg.get(candidate.messageId) ?? new Set<string>();
+            set.add(candidate.blockId);
+            answeredByMsg.set(candidate.messageId, set);
             break;
           }
         }
@@ -674,7 +703,7 @@ export function ThreadView({
             <div className="nara-foot-wrap shrink-0 pt-4 pb-2">
               {aboveComposer}
               {showClosedNotice && (
-                <div className="mx-auto w-full max-w-[var(--sz-composer-max-width)] px-6 pb-2 max-md:px-3">
+                <div className="mx-auto w-full max-w-[var(--sz-composer-max-width)] px-6 pb-2 max-[599.98px]:px-3">
                   <NaraQuestionClosedNotice />
                 </div>
               )}

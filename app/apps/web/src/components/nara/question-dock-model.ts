@@ -51,7 +51,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export function decisionBlockKey(messageId: string, blockId: string): string {
-  return `${messageId}:${blockId}`;
+  return JSON.stringify([messageId, blockId]);
 }
 
 function readOwn<T>(record: Readonly<Record<string, T>>, key: string): T | undefined {
@@ -176,7 +176,7 @@ export function parseA2UiExpressQuestionCard(raw: unknown): QuestionDockPayload 
     const valueBinding = isRecord(picker.value) ? picker.value : null;
     const path = typeof valueBinding?.["@path"] === "string" ? valueBinding["@path"] : null;
     const dmKey = path ? path.replace(/^\//, "") : pickerId;
-    const dmValue = dataModel[dmKey];
+    const dmValue = readOwn(dataModel, dmKey);
     const multiSelect = Array.isArray(dmValue) || picker.variant === "multipleSelection";
     if (!Array.isArray(picker.options) || picker.options.length === 0) return null;
 
@@ -237,8 +237,7 @@ export function initialSelectionsFromA2Ui(
   raw: unknown,
   payload: QuestionDockPayload,
 ): Record<string, string[]> {
-  const result: Record<string, string[]> = {};
-  if (!isRecord(raw) || !Array.isArray(raw.components)) return result;
+  if (!isRecord(raw) || !Array.isArray(raw.components)) return {};
   const dataModel = isRecord(raw.dataModel) ? raw.dataModel : {};
   const byId = new Map<string, Record<string, unknown>>();
   for (const entry of raw.components) {
@@ -246,22 +245,23 @@ export function initialSelectionsFromA2Ui(
       byId.set(entry.id, entry);
     }
   }
+  const entries: Array<[string, string[]]> = [];
   for (const q of payload.questions) {
     const picker = byId.get(q.id);
     const valueBinding = picker && isRecord(picker.value) ? picker.value : null;
     const path = typeof valueBinding?.["@path"] === "string" ? valueBinding["@path"] : null;
     const key = path ? path.replace(/^\//, "") : q.id;
-    const dmValue = dataModel[key];
+    const dmValue = readOwn(dataModel, key);
     const items = Array.isArray(dmValue)
       ? dmValue.filter((v): v is string => typeof v === "string" && v.length > 0)
       : typeof dmValue === "string" && dmValue.length > 0
         ? [dmValue]
         : [];
     if (items.length > 0) {
-      result[q.id] = items;
+      entries.push([q.id, items]);
     }
   }
-  return result;
+  return Object.fromEntries(entries);
 }
 
 export function effectiveQuestionAnswer(
@@ -351,6 +351,36 @@ export function formatA2UiMessagesReply(
     return `${q.question}: ${labels.join(", ")}`;
   });
   return [payload.title, ...lines].filter(Boolean).join("\n");
+}
+
+export function matchesA2UiExpressReply(
+  payload: QuestionDockPayload,
+  userText: string,
+): boolean {
+  const normalized = userText.replace(/\r\n/g, "\n").trim();
+  if (!normalized || payload.questions.length === 0) return false;
+  const lines = normalized.split("\n");
+  let startLine = 0;
+  if (payload.title) {
+    if (lines[0]?.trim() !== payload.title.trim()) return false;
+    startLine = 1;
+  }
+  const body = lines.slice(startLine).join("\n");
+  if (!body) return false;
+  let valueStart = 0;
+  for (let i = 0; i < payload.questions.length; i += 1) {
+    const prefix = `${payload.questions[i]!.question}: `;
+    if (i === 0) {
+      if (!body.startsWith(prefix)) return false;
+      valueStart = prefix.length;
+    } else {
+      const markerIdx = body.indexOf(`\n${prefix}`, valueStart);
+      if (markerIdx < 0) return false;
+      if (body.slice(valueStart, markerIdx).trim().length === 0) return false;
+      valueStart = markerIdx + 1 + prefix.length;
+    }
+  }
+  return body.slice(valueStart).trim().length > 0;
 }
 
 export interface ShortcutTargetLike {

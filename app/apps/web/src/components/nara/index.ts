@@ -37,6 +37,7 @@ export {
   fromUserQuestionItem,
   getQuestionFormatError,
   initialSelectionsFromA2Ui,
+  matchesA2UiExpressReply,
   parseA2UiExpressQuestionCard,
   type QuestionAnswerMap,
   type QuestionDockItem,

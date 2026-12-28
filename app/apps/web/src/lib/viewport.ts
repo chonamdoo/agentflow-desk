@@ -87,6 +87,7 @@ export function useResponsiveSnapshot(): ResponsiveSnapshot {
 
 export interface VirtualViewportState {
   readonly visualViewportHeight: number;
+  readonly visualViewportOffsetTop: number;
   readonly keyboardOpen: boolean;
 }
 
@@ -95,36 +96,126 @@ const VIRTUAL_VIEWPORT_MAX_SCALE = 1.05;
 const VIRTUAL_VIEWPORT_THROTTLE_MS = 32;
 const VIRTUAL_VIEWPORT_RECHECK_MS = 120;
 
+const NON_TEXT_INPUT_TYPES = new Set([
+  "button",
+  "checkbox",
+  "color",
+  "file",
+  "image",
+  "radio",
+  "range",
+  "reset",
+  "submit",
+]);
+
 const SERVER_VIRTUAL_VIEWPORT: VirtualViewportState = {
   visualViewportHeight: 900,
+  visualViewportOffsetTop: 0,
   keyboardOpen: false,
 };
+
+function isEditableElementFocused(): boolean {
+  if (typeof document === "undefined") return false;
+  const el = document.activeElement;
+  if (!el) return false;
+  if ((el as HTMLElement).isContentEditable) return true;
+  const tag = el.tagName.toUpperCase();
+  if (tag === "SELECT") return !(el as HTMLSelectElement).disabled;
+  if (tag === "TEXTAREA") {
+    const textarea = el as HTMLTextAreaElement;
+    return !textarea.disabled && !textarea.readOnly;
+  }
+  if (tag === "INPUT") {
+    const input = el as HTMLInputElement;
+    return (
+      !input.disabled &&
+      !input.readOnly &&
+      !NON_TEXT_INPUT_TYPES.has(input.type.toLowerCase())
+    );
+  }
+  return false;
+}
 
 export function computeVirtualViewportState({
   innerHeight,
   visualHeight,
+  visualOffsetTop = 0,
+  restingHeight,
+  editableFocused = false,
   scale,
   isPhoneOrCoarse,
 }: {
   readonly innerHeight: number;
   readonly visualHeight: number;
+  readonly visualOffsetTop?: number;
+  readonly restingHeight?: number;
+  readonly editableFocused?: boolean;
   readonly scale: number;
   readonly isPhoneOrCoarse: boolean;
 }): VirtualViewportState {
   const safeInner = Number.isFinite(innerHeight) && innerHeight > 0 ? Math.round(innerHeight) : 900;
+  const safeOffsetTop =
+    Number.isFinite(visualOffsetTop) && visualOffsetTop > 0 ? Math.round(visualOffsetTop) : 0;
   if (!Number.isFinite(scale) || scale > VIRTUAL_VIEWPORT_MAX_SCALE) {
-    return { visualViewportHeight: safeInner, keyboardOpen: false };
+    return { visualViewportHeight: safeInner, visualViewportOffsetTop: 0, keyboardOpen: false };
   }
   const safeVisual =
     Number.isFinite(visualHeight) && visualHeight > 0
       ? Math.min(Math.round(visualHeight), safeInner)
       : safeInner;
-  const keyboardOpen =
-    isPhoneOrCoarse && safeInner - safeVisual >= VIRTUAL_KEYBOARD_THRESHOLD_PX;
+  const safeResting =
+    restingHeight !== undefined && Number.isFinite(restingHeight) && restingHeight > 0
+      ? Math.max(Math.round(restingHeight), safeInner)
+      : safeInner;
+  const iosShrunk = safeInner - safeVisual >= VIRTUAL_KEYBOARD_THRESHOLD_PX;
+  const androidShrunk =
+    editableFocused && safeResting - safeVisual >= VIRTUAL_KEYBOARD_THRESHOLD_PX;
+  const keyboardOpen = isPhoneOrCoarse && (iosShrunk || androidShrunk);
   return {
     visualViewportHeight: keyboardOpen ? safeVisual : safeInner,
+    visualViewportOffsetTop: keyboardOpen ? safeOffsetTop : 0,
     keyboardOpen,
   };
+}
+
+let cachedVirtualViewport: VirtualViewportState = SERVER_VIRTUAL_VIEWPORT;
+let vvRestingWidth: number | null = null;
+let vvRestingHeight: number | null = null;
+let vvSubscribers = new Set<() => void>();
+let vvCleanup: (() => void) | null = null;
+let vvThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+let vvRecheckTimer: ReturnType<typeof setTimeout> | null = null;
+let vvLastEmitAt = 0;
+
+function resolveRestingHeight(
+  width: number,
+  height: number,
+  editableFocused: boolean,
+  wasKeyboardOpen: boolean,
+): number {
+  const safeWidth = Math.round(width);
+  const safeHeight = Math.round(height);
+  if (vvRestingWidth === null || vvRestingWidth !== safeWidth || vvRestingHeight === null) {
+    vvRestingWidth = safeWidth;
+    vvRestingHeight = safeHeight;
+    return safeHeight;
+  }
+  if (!editableFocused) {
+    if (!wasKeyboardOpen || safeHeight >= vvRestingHeight) {
+      vvRestingHeight = safeHeight;
+    }
+  } else if (safeHeight > vvRestingHeight) {
+    vvRestingHeight = safeHeight;
+  }
+  return vvRestingHeight;
+}
+
+function sameVirtualViewport(a: VirtualViewportState, b: VirtualViewportState): boolean {
+  return (
+    a.visualViewportHeight === b.visualViewportHeight &&
+    a.visualViewportOffsetTop === b.visualViewportOffsetTop &&
+    a.keyboardOpen === b.keyboardOpen
+  );
 }
 
 function readVirtualViewportRaw(): VirtualViewportState {
@@ -133,29 +224,29 @@ function readVirtualViewportRaw(): VirtualViewportState {
   const width = readWidth();
   const height = readHeight();
   const coarse = readCoarse();
+  const editableFocused = isEditableElementFocused();
+  const restingHeight = resolveRestingHeight(
+    width,
+    height,
+    editableFocused,
+    cachedVirtualViewport.keyboardOpen,
+  );
   const snapshot = resolveResponsiveSnapshot({ width, height, coarse });
   return computeVirtualViewportState({
     innerHeight: height,
     visualHeight: vv ? vv.height : height,
+    visualOffsetTop: vv ? vv.offsetTop : 0,
+    restingHeight,
+    editableFocused,
     scale: vv ? vv.scale : 1,
     isPhoneOrCoarse: snapshot.isPhone || coarse,
   });
 }
 
-let cachedVirtualViewport: VirtualViewportState = SERVER_VIRTUAL_VIEWPORT;
-let vvSubscribers = new Set<() => void>();
-let vvCleanup: (() => void) | null = null;
-let vvThrottleTimer: ReturnType<typeof setTimeout> | null = null;
-let vvRecheckTimer: ReturnType<typeof setTimeout> | null = null;
-let vvLastEmitAt = 0;
-
 function flushVirtualViewport() {
   vvLastEmitAt = Date.now();
   const next = readVirtualViewportRaw();
-  if (
-    next.visualViewportHeight === cachedVirtualViewport.visualViewportHeight &&
-    next.keyboardOpen === cachedVirtualViewport.keyboardOpen
-  ) {
+  if (sameVirtualViewport(next, cachedVirtualViewport)) {
     return;
   }
   cachedVirtualViewport = next;
@@ -215,6 +306,8 @@ function subscribeVirtualViewport(onChange: () => void): () => void {
         clearTimeout(vvRecheckTimer);
         vvRecheckTimer = null;
       }
+      vvRestingWidth = null;
+      vvRestingHeight = null;
     };
   }
   return () => {
@@ -229,10 +322,7 @@ function subscribeVirtualViewport(onChange: () => void): () => void {
 function getVirtualViewportSnapshot(): VirtualViewportState {
   if (typeof window === "undefined") return SERVER_VIRTUAL_VIEWPORT;
   const next = readVirtualViewportRaw();
-  if (
-    next.visualViewportHeight !== cachedVirtualViewport.visualViewportHeight ||
-    next.keyboardOpen !== cachedVirtualViewport.keyboardOpen
-  ) {
+  if (!sameVirtualViewport(next, cachedVirtualViewport)) {
     cachedVirtualViewport = next;
   }
   return cachedVirtualViewport;

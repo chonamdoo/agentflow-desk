@@ -333,14 +333,16 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     expect(mobileOverflow).toBeLessThanOrEqual(0);
 
     await page.evaluate(() => {
+      const origDesc = Object.getOwnPropertyDescriptor(window, "visualViewport");
+      (window as unknown as { __origVvDesc?: PropertyDescriptor }).__origVvDesc = origDesc;
       const target = new EventTarget();
       const vv = {
         height: 460,
         width: 390,
         scale: 1,
-        offsetTop: 0,
+        offsetTop: 64,
         offsetLeft: 0,
-        pageTop: 0,
+        pageTop: 64,
         pageLeft: 0,
         addEventListener: target.addEventListener.bind(target),
         removeEventListener: target.removeEventListener.bind(target),
@@ -358,24 +360,61 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       "data-keyboard-open",
       "true",
     );
-    const shellVvHeight = await page
+    const shellVvRect = await page
       .locator("[data-e810-shell='true']")
-      .evaluate((el) => el.getBoundingClientRect().height);
-    expect(Math.round(shellVvHeight)).toBe(460);
+      .evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          top: Math.round(rect.top),
+          height: Math.round(rect.height),
+          position: getComputedStyle(el).position,
+        };
+      });
+    expect(shellVvRect).toEqual({ top: 64, height: 460, position: "fixed" });
     const vvComposerBox = await page.getByTestId("question-dock-composer").boundingBox();
     const vvSubmitBox = await page.getByTestId("question-dock-submit").boundingBox();
     expect(vvComposerBox).not.toBeNull();
     expect(vvSubmitBox).not.toBeNull();
-    expect(vvComposerBox!.y + vvComposerBox!.height).toBeLessThanOrEqual(460);
-    expect(vvSubmitBox!.y + vvSubmitBox!.height).toBeLessThanOrEqual(460);
+    expect(vvComposerBox!.y).toBeGreaterThanOrEqual(64);
+    expect(vvComposerBox!.y + vvComposerBox!.height).toBeLessThanOrEqual(524);
+    expect(vvSubmitBox!.y + vvSubmitBox!.height).toBeLessThanOrEqual(524);
     await page.evaluate(() => {
-      const vv = (window as unknown as { __e2eVV?: { height: number; dispatchEvent: (e: Event) => boolean } }).__e2eVV;
-      if (vv) {
-        vv.height = 844;
-        vv.dispatchEvent(new Event("resize"));
+      const win = window as unknown as {
+        __e2eVV?: { height: number; offsetTop: number; pageTop: number; dispatchEvent: (e: Event) => boolean };
+        __origVvDesc?: PropertyDescriptor;
+      };
+      if (win.__e2eVV) {
+        win.__e2eVV.height = 844;
+        win.__e2eVV.offsetTop = 0;
+        win.__e2eVV.pageTop = 0;
+        win.__e2eVV.dispatchEvent(new Event("resize"));
       }
       window.dispatchEvent(new Event("resize"));
+      if (win.__origVvDesc) {
+        Object.defineProperty(window, "visualViewport", win.__origVvDesc);
+      } else {
+        delete (window as unknown as { visualViewport?: unknown }).visualViewport;
+      }
     });
+    await expect(page.locator("[data-e810-shell='true']")).not.toHaveAttribute(
+      "data-keyboard-open",
+      "true",
+    );
+
+    await page.getByTestId("question-dock-input").focus();
+    await page.setViewportSize({ width: 390, height: 460 });
+    await expect(page.locator("[data-e810-shell='true']")).toHaveAttribute(
+      "data-keyboard-open",
+      "true",
+    );
+    const androidComposerBox = await page.getByTestId("question-dock-composer").boundingBox();
+    const androidSubmitBox = await page.getByTestId("question-dock-submit").boundingBox();
+    expect(androidComposerBox).not.toBeNull();
+    expect(androidSubmitBox).not.toBeNull();
+    expect(androidComposerBox!.y + androidComposerBox!.height).toBeLessThanOrEqual(460);
+    expect(androidSubmitBox!.y + androidSubmitBox!.height).toBeLessThanOrEqual(460);
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.locator("[data-e810-shell='true']")).not.toHaveAttribute(
       "data-keyboard-open",
       "true",
@@ -388,6 +427,10 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     expect(submitBox).not.toBeNull();
     expect(landscapeBox!.y + landscapeBox!.height).toBeLessThanOrEqual(375);
     expect(submitBox!.y + submitBox!.height).toBeLessThanOrEqual(375);
+    const landscapeFontSize = await page
+      .getByTestId("question-dock-input")
+      .evaluate((el) => getComputedStyle(el).fontSize);
+    expect(landscapeFontSize).toBe("16px");
     await expect(page.getByTestId("nara-question-title")).toBeHidden();
     await page.getByTestId("question-dock-toggle").click();
     await expect(dock).toHaveAttribute("data-question-dock-expanded", "false");
@@ -429,6 +472,28 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     expect(postedTexts[0]).toBe(
       "앱 화면 맞추기\n어느 앱부터 맞출까요?: 웹\n어느 화면을 넣을까요?: 대화, 확인\n결과는 언제 알려 드릴까요?: 모두 끝난 뒤 한 번에",
     );
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${server.url}/new`);
+    await expect(page.getByTestId("mobile-bottom-nav")).toBeVisible();
+    const newComposer = page.locator("textarea").first();
+    await newComposer.focus();
+    await page.setViewportSize({ width: 390, height: 460 });
+    await expect(page.locator("[data-e810-shell='true']")).toHaveAttribute(
+      "data-keyboard-open",
+      "true",
+    );
+    await expect(page.getByTestId("mobile-bottom-nav")).toBeHidden();
+    const newComposerBox = await newComposer.boundingBox();
+    expect(newComposerBox).not.toBeNull();
+    expect(newComposerBox!.y + newComposerBox!.height).toBeLessThanOrEqual(460);
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator("[data-e810-shell='true']")).not.toHaveAttribute(
+      "data-keyboard-open",
+      "true",
+    );
+    await expect(page.getByTestId("mobile-bottom-nav")).toBeVisible();
 
     await page.setViewportSize({ width: 667, height: 375 });
     await page.goto(`${server.url}/inbox`);

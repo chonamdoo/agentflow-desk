@@ -1,30 +1,42 @@
-import { type ItemOf, UserQuestion } from "@codeden/contracts";
+import {
+  type AssistantGenuiBlock,
+  type Item,
+  type ItemOf,
+  type SessionSnapshot,
+  type Snapshot,
+  UserQuestion,
+} from "@codeden/contracts";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { A2UiComposableCard } from "@/components/a2ui/composable-card";
 import {
   buildAllQuestionAnswers,
   classifyRespondError,
+  decisionBlockKey,
   effectiveQuestionAnswer,
   formatA2UiMessagesReply,
   fromUserQuestionItem,
   initialSelectionsFromA2Ui,
+  matchesA2UiExpressReply,
   NaraQuestionDock,
   parseA2UiExpressQuestionCard,
   shouldHandleQuestionShortcut,
   stripRecommendedLabel,
 } from "@/components/nara";
 import { QuestionCard } from "@/components/thread/cards/question-card";
+import { ThreadView } from "@/components/thread/thread-view";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
+import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import {
   type ResponsiveFoldState,
   resolveResponsiveSnapshot,
   resolveWidthTier,
   stepResponsiveShellFold,
 } from "@/lib/responsive-tier";
-import { computeVirtualViewportState } from "@/lib/viewport";
+import { computeVirtualViewportState, useVirtualViewport } from "@/lib/viewport";
 import { useLayoutStore } from "@/stores/layout";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
 
 const FLAT_MULTI_EXPRESS: Record<string, unknown> & {
@@ -211,6 +223,79 @@ describe("question-dock-model", () => {
       order: ["mac"],
       screens: ["chat", "ask"],
     });
+  });
+
+  it("uses collision-free decisionBlockKey and __proto__-safe initialSelectionsFromA2Ui", () => {
+    expect(decisionBlockKey("a:b", "c")).not.toBe(decisionBlockKey("a", "b:c"));
+
+    const protoDataModel: Record<string, unknown> = {};
+    Object.defineProperty(protoDataModel, "__proto__", {
+      value: ["opt1"],
+      enumerable: true,
+      configurable: true,
+    });
+    const protoCard = {
+      version: "1.0",
+      surfaceId: "proto-s",
+      catalogId: "agentflow.a2ui.v1",
+      root: "root",
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["__proto__", "toString", "btn"] },
+        {
+          id: "__proto__",
+          component: "ChoicePicker",
+          label: "Proto?",
+          options: [{ id: "opt1", label: "One" }],
+          value: { "@path": "/__proto__" },
+          variant: "multipleSelection",
+        },
+        {
+          id: "toString",
+          component: "ChoicePicker",
+          label: "Inherited?",
+          options: [{ id: "opt2", label: "Two" }],
+          value: { "@path": "/toString" },
+        },
+        {
+          id: "btn",
+          component: "Button",
+          label: "보내기",
+          action: { event: { name: "choice.submit", context: {} } },
+        },
+      ],
+      dataModel: protoDataModel,
+    };
+    const parsed = parseA2UiExpressQuestionCard(protoCard);
+    expect(parsed).not.toBeNull();
+    const selections = initialSelectionsFromA2Ui(protoCard, parsed!);
+    expect(Object.getPrototypeOf(selections)).toBe(Object.prototype);
+    expect(Object.hasOwn(selections, "__proto__")).toBe(true);
+    expect(selections["__proto__"]).toEqual(["opt1"]);
+    expect(Object.hasOwn(selections, "toString")).toBe(false);
+    expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
+  });
+
+  it("matches only structured Express replies and ignores unrelated user messages", () => {
+    const parsed = parseA2UiExpressQuestionCard(FLAT_MULTI_EXPRESS)!;
+    const reply = formatA2UiMessagesReply(
+      parsed,
+      { order: ["web"], screens: ["chat", "ask"], when: ["all"] },
+    );
+    expect(matchesA2UiExpressReply(parsed, reply)).toBe(true);
+    expect(
+      matchesA2UiExpressReply(
+        parsed,
+        "앱 화면 맞추기\n어느 앱부터 맞출까요?: 직접\n입력\n어느 화면을 넣을까요?: 대화\n결과는 언제 알려 드릴까요?: 모두 끝난 뒤 한 번에",
+      ),
+    ).toBe(true);
+    expect(matchesA2UiExpressReply(parsed, "그냥 먼저 진행해 주세요")).toBe(false);
+    expect(
+      matchesA2UiExpressReply(
+        parsed,
+        "앱 화면 맞추기\n어느 앱부터 맞출까요?: \n어느 화면을 넣을까요?: 대화\n결과는 언제 알려 드릴까요?: 모두 끝난 뒤 한 번에",
+      ),
+    ).toBe(false);
   });
 
   it("handles free-text override on single-select, append on multi-select, and visible labels in messages reply", () => {
@@ -425,7 +510,7 @@ describe("NaraQuestionDock interaction", () => {
     });
   });
 
-  it("keeps option selection and typing enabled while offline and blocks both when read-only", () => {
+  it("allows local next-step advance while offline and blocks only final submit and read-only actions", () => {
     const onSubmit = vi.fn();
     const payload = parseA2UiExpressQuestionCard(FLAT_MULTI_EXPRESS)!;
     const { rerender } = render(
@@ -442,7 +527,19 @@ describe("NaraQuestionDock interaction", () => {
 
     fireEvent.click(opt0);
     expect(opt0.getAttribute("aria-checked")).toBe("true");
-    expect(submit.disabled).toBe(true);
+    expect(submit.textContent).toBe("다음");
+    expect(submit.disabled).toBe(false);
+
+    fireEvent.click(submit);
+    expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 2 / 3");
+    fireEvent.click(screen.getByTestId("question-dock-option-0"));
+    fireEvent.click(screen.getByTestId("question-dock-submit"));
+
+    expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 3 / 3");
+    expect(screen.getByTestId("question-dock-submit").textContent).toBe("보내기");
+    fireEvent.click(screen.getByTestId("question-dock-option-0"));
+    expect((screen.getByTestId("question-dock-submit") as HTMLButtonElement).disabled).toBe(true);
+    expect(onSubmit).not.toHaveBeenCalled();
 
     rerender(
       <NaraQuestionDock
@@ -456,6 +553,205 @@ describe("NaraQuestionDock interaction", () => {
     );
     expect((screen.getByTestId("question-dock-input") as HTMLTextAreaElement).disabled).toBe(true);
     expect((screen.getByTestId("question-dock-submit") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("keeps older unsubmitted Express cards visible after an unrelated message and hides matched replies", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const sessionId = "s-express-visibility";
+    const threadId = `th-${sessionId}`;
+    const ts = "2026-12-28T05:00:00.000Z";
+    const session = makeSession({
+      id: sessionId,
+      projectId: baseSnap.projects[0]?.id ?? "p-storefront",
+      role: "agent",
+      status: "idle",
+      provider: "codex",
+      purpose: "Express inline visibility",
+      workKey: `issue:${sessionId}`,
+      rootThreadId: threadId,
+    });
+    const record = (position: number, item: Item): SessionSnapshot["items"][number] => ({
+      sessionId,
+      threadId,
+      turnId: "t-1",
+      position,
+      createdAt: ts,
+      updatedAt: ts,
+      item,
+    });
+    const answeredCard = {
+      ...structuredClone(FLAT_MULTI_EXPRESS),
+      surfaceId: "express-answered",
+    };
+    const unansweredCard = {
+      ...structuredClone(FLAT_MULTI_EXPRESS),
+      surfaceId: "express-open",
+      components: [
+        { id: "root", component: "Card", child: "c1" },
+        { id: "c1", component: "Column", children: ["title", "pick", "send"] },
+        { id: "title", component: "Text", text: "보류된 질문", variant: "h3" },
+        {
+          id: "pick",
+          component: "ChoicePicker",
+          label: "어떤 방식으로 둘까요?",
+          options: [
+            { id: "keep", label: "그대로 두기" },
+            { id: "later", label: "나중에 결정" },
+          ],
+          value: { "@path": "/pick" },
+        },
+        {
+          id: "send",
+          component: "Button",
+          label: "보내기",
+          action: { event: { name: "choice.submit", context: { pick: { "@path": "/pick" } } } },
+        },
+      ],
+      dataModel: { pick: "" },
+    };
+    const client = {
+      ...baseClient,
+      getSnapshot: async (): Promise<Snapshot> => ({
+        ...baseSnap,
+        sessions: [session, ...baseSnap.sessions],
+      }),
+      getSessionSnapshot: async (): Promise<SessionSnapshot> => ({
+        session,
+        seq: 4,
+        earlierTurns: 0,
+        threads: [
+          {
+            id: threadId,
+            sessionId,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: ts,
+          },
+        ],
+        turns: [
+          {
+            id: "t-1",
+            threadId,
+            sessionId,
+            status: "completed",
+            kind: "work",
+            startedAt: ts,
+            completedAt: ts,
+            error: null,
+          },
+        ],
+        items: [
+          record(0, {
+            id: "a-answered",
+            kind: "assistant_message",
+            status: "completed",
+            text: "첫 질문입니다.",
+            genuiBlocks: [
+              {
+                blockId: "b-answered",
+                fenceIndex: 0,
+                block: {
+                  kind: "choice_list",
+                  title: "앱 화면 맞추기",
+                  options: [{ id: "web", label: "웹" }],
+                },
+                a2ui: answeredCard as unknown as AssistantGenuiBlock["a2ui"],
+              },
+            ],
+          }),
+          record(1, {
+            id: "u-answer",
+            kind: "user_message",
+            status: "completed",
+            input: {
+              text: "앱 화면 맞추기\n어느 앱부터 맞출까요?: 웹\n어느 화면을 넣을까요?: 대화, 확인\n결과는 언제 알려 드릴까요?: 모두 끝난 뒤 한 번에",
+              attachments: [],
+            },
+          }),
+          record(2, {
+            id: "a-unanswered",
+            kind: "assistant_message",
+            status: "completed",
+            text: "둘째 질문입니다.",
+            genuiBlocks: [
+              {
+                blockId: "b-open",
+                fenceIndex: 0,
+                block: {
+                  kind: "choice_list",
+                  title: "보류된 질문",
+                  options: [
+                    { id: "keep", label: "그대로 두기" },
+                    { id: "later", label: "나중에 결정" },
+                  ],
+                },
+                a2ui: unansweredCard as unknown as AssistantGenuiBlock["a2ui"],
+              },
+            ],
+          }),
+          record(3, {
+            id: "u-unrelated",
+            kind: "user_message",
+            status: "completed",
+            input: { text: "잠깐 다른 이야기부터 할게요", attachments: [] },
+          }),
+        ],
+      }),
+    };
+
+    const origRO = globalThis.ResizeObserver;
+    const rect = {
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: 800,
+      bottom: 900,
+      width: 800,
+      height: 900,
+      toJSON: () => ({}),
+    } as DOMRect;
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(rect);
+    const clientHeightSpy = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockReturnValue(900);
+    globalThis.ResizeObserver = class {
+      constructor(private readonly cb: ResizeObserverCallback) {}
+      observe(target: Element) {
+        this.cb(
+          [{ target, contentRect: rect } as ResizeObserverEntry],
+          this as unknown as ResizeObserver,
+        );
+      }
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    try {
+      renderWithClient(<ThreadView sessionId={sessionId} />, client, { withRouter: true });
+      await waitFor(() => {
+        expect(screen.getByText("둘째 질문입니다.")).toBeTruthy();
+      });
+      await waitFor(() => {
+        expect(screen.getAllByTestId("session-inline-decision")).toHaveLength(1);
+      });
+      expect(screen.getByText("보류된 질문")).toBeTruthy();
+      expect(screen.queryByText("앱 화면 맞추기")).toBeNull();
+    } finally {
+      globalThis.ResizeObserver = origRO;
+      clientHeightSpy.mockRestore();
+      rectSpy.mockRestore();
+      useTranscriptsStore.setState({
+        byId: {},
+        subagentStopStatus: {},
+        lruOrder: [],
+        activeSessionId: null,
+        pinnedIds: {},
+        evictedCount: 0,
+      });
+    }
   });
 });
 
@@ -563,32 +859,127 @@ describe("responsive-tier state machine", () => {
     expect(useLayoutStore.getState().savedRightPanel).toBeNull();
   });
 
-  it("detects virtual keyboard height only on phone or coarse viewports without pinch-zoom", () => {
+  it("detects both iOS Safari and Android resizes-content keyboards and reports visualViewportOffsetTop", () => {
     expect(
       computeVirtualViewportState({
         innerHeight: 844,
         visualHeight: 480,
+        visualOffsetTop: 64,
         scale: 1,
         isPhoneOrCoarse: true,
       }),
-    ).toEqual({ visualViewportHeight: 480, keyboardOpen: true });
+    ).toEqual({ visualViewportHeight: 480, visualViewportOffsetTop: 64, keyboardOpen: true });
+
+    expect(
+      computeVirtualViewportState({
+        innerHeight: 480,
+        visualHeight: 480,
+        visualOffsetTop: 0,
+        restingHeight: 844,
+        editableFocused: true,
+        scale: 1,
+        isPhoneOrCoarse: true,
+      }),
+    ).toEqual({ visualViewportHeight: 480, visualViewportOffsetTop: 0, keyboardOpen: true });
+
+    expect(
+      computeVirtualViewportState({
+        innerHeight: 480,
+        visualHeight: 480,
+        restingHeight: 844,
+        editableFocused: false,
+        scale: 1,
+        isPhoneOrCoarse: true,
+      }),
+    ).toEqual({ visualViewportHeight: 480, visualViewportOffsetTop: 0, keyboardOpen: false });
 
     expect(
       computeVirtualViewportState({
         innerHeight: 844,
         visualHeight: 480,
+        visualOffsetTop: 64,
         scale: 1.5,
         isPhoneOrCoarse: true,
       }),
-    ).toEqual({ visualViewportHeight: 844, keyboardOpen: false });
+    ).toEqual({ visualViewportHeight: 844, visualViewportOffsetTop: 0, keyboardOpen: false });
 
     expect(
       computeVirtualViewportState({
         innerHeight: 844,
         visualHeight: 480,
+        visualOffsetTop: 32,
         scale: 1,
         isPhoneOrCoarse: false,
       }),
-    ).toEqual({ visualViewportHeight: 844, keyboardOpen: false });
+    ).toEqual({ visualViewportHeight: 844, visualViewportOffsetTop: 0, keyboardOpen: false });
+  });
+
+  it("tracks restingHeight per width in useVirtualViewport and resets on width change", () => {
+    const origWidth = Object.getOwnPropertyDescriptor(window, "innerWidth");
+    const origHeight = Object.getOwnPropertyDescriptor(window, "innerHeight");
+    const origVv = Object.getOwnPropertyDescriptor(window, "visualViewport");
+    const vvTarget = new EventTarget();
+    const vv = {
+      height: 844,
+      width: 390,
+      scale: 1,
+      offsetTop: 0,
+      offsetLeft: 0,
+      pageTop: 0,
+      pageLeft: 0,
+      addEventListener: vvTarget.addEventListener.bind(vvTarget),
+      removeEventListener: vvTarget.removeEventListener.bind(vvTarget),
+      dispatchEvent: vvTarget.dispatchEvent.bind(vvTarget),
+    };
+    const setSize = (w: number, h: number) => {
+      Object.defineProperty(window, "innerWidth", { configurable: true, get: () => w });
+      Object.defineProperty(window, "innerHeight", { configurable: true, get: () => h });
+      vv.width = w;
+      vv.height = h;
+    };
+    setSize(390, 844);
+    Object.defineProperty(window, "visualViewport", { configurable: true, get: () => vv });
+
+    function Probe() {
+      const state = useVirtualViewport();
+      return (
+        <div>
+          <span data-testid="vv-open">{String(state.keyboardOpen)}</span>
+          <span data-testid="vv-h">{state.visualViewportHeight}</span>
+          <span data-testid="vv-top">{state.visualViewportOffsetTop}</span>
+          <textarea data-testid="vv-input" />
+        </div>
+      );
+    }
+
+    vi.useFakeTimers();
+    try {
+      render(<Probe />);
+      expect(screen.getByTestId("vv-open").textContent).toBe("false");
+
+      const input = screen.getByTestId("vv-input") as HTMLTextAreaElement;
+      act(() => {
+        input.focus();
+        setSize(390, 460);
+        vv.dispatchEvent(new Event("resize"));
+        window.dispatchEvent(new Event("resize"));
+        vi.advanceTimersByTime(150);
+      });
+      expect(screen.getByTestId("vv-open").textContent).toBe("true");
+      expect(screen.getByTestId("vv-h").textContent).toBe("460");
+
+      act(() => {
+        setSize(844, 390);
+        vv.dispatchEvent(new Event("resize"));
+        window.dispatchEvent(new Event("resize"));
+        vi.advanceTimersByTime(150);
+      });
+      expect(screen.getByTestId("vv-open").textContent).toBe("false");
+    } finally {
+      vi.useRealTimers();
+      if (origWidth) Object.defineProperty(window, "innerWidth", origWidth);
+      if (origHeight) Object.defineProperty(window, "innerHeight", origHeight);
+      if (origVv) Object.defineProperty(window, "visualViewport", origVv);
+    }
   });
 });

@@ -242,6 +242,7 @@ export function NaraQuestionDock({
   const isLastStep = safeStep === payload.questions.length - 1;
   const locked = pending || Boolean(disabledReason);
   const submitBlocked = locked || offline;
+  const primaryBlocked = locked || (isLastStep && offline);
 
   const currentSelected = currentQuestion
     ? (selectedByQuestion.get(currentQuestion.id) ?? [])
@@ -315,7 +316,7 @@ export function NaraQuestionDock({
   );
 
   const handleAdvanceOrSubmit = useCallback(() => {
-    if (submitBlocked || !currentQuestion) return;
+    if (locked || !currentQuestion) return;
     if (currentEffective.length === 0 || currentFormatError) return;
     if (!isLastStep) {
       goToStep(safeStep + 1);
@@ -325,6 +326,7 @@ export function NaraQuestionDock({
       });
       return;
     }
+    if (offline) return;
     const missingIndex = findFirstUnansweredIndex(payload, selectedRecord, freeTextRecord);
     if (missingIndex >= 0) {
       goToStep(missingIndex);
@@ -343,12 +345,13 @@ export function NaraQuestionDock({
     freeTextRecord,
     goToStep,
     isLastStep,
+    locked,
+    offline,
     onExpandedChange,
     onSubmit,
     payload,
     safeStep,
     selectedRecord,
-    submitBlocked,
   ]);
 
   shortcutHandlerRef.current = (event: globalThis.KeyboardEvent) => {
@@ -729,7 +732,7 @@ export function NaraQuestionDock({
           )}
           <button
             type="button"
-            disabled={submitBlocked || !canAdvance}
+            disabled={primaryBlocked || !canAdvance}
             onClick={handleAdvanceOrSubmit}
             data-testid="question-dock-submit"
             className="nara-qsn nara-focus-inset"

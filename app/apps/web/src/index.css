@@ -3588,42 +3588,6 @@
     }
   }
 
-  @media (max-height: 380px) {
-    [data-e810-shell="true"]:has([data-question-dock-expanded="true"]) .mobile-bottom-nav,
-    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
-      .mobile-bottom-nav,
-    [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
-      [data-testid="queued-messages"],
-    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
-      [data-testid="queued-messages"],
-    [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
-      [data-testid="live-surface-chip"],
-    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
-      [data-testid="live-surface-chip"],
-    [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
-      [data-testid="nara-question-title"],
-    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
-      [data-testid="nara-question-title"],
-    [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
-      [data-testid="host-resource-alert"],
-    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
-      [data-testid="host-resource-alert"],
-    [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
-      [data-testid="subagent-wait-strip"],
-    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
-      [data-testid="subagent-wait-strip"] {
-      display: none;
-    }
-  }
-
-  [data-e810-shell="true"][data-keyboard-open="true"] .mobile-bottom-nav,
-  [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="queued-messages"],
-  [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="live-surface-chip"],
-  [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="nara-question-title"],
-  [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="subagent-wait-strip"] {
-    display: none;
-  }
-
   @media (max-width: 599.98px), (pointer: coarse) {
     [data-testid="transcript-scroll"] {
       position: relative;
@@ -5276,7 +5240,6 @@
       min-height: var(--sz-control-lg);
       max-height: var(--s8u);
       padding: var(--s2_5u) var(--s2u);
-      font-size: var(--t-body);
     }
 
     .nara-qsi-bar {
@@ -5289,10 +5252,47 @@
     .nara-qdk[data-question-dock-expanded="true"] .nara-qsq {
       max-height: min(208px, calc(100dvh - 116px));
     }
+
+    [data-e810-shell="true"]:has([data-question-dock-expanded="true"]) .mobile-bottom-nav,
+    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
+      .mobile-bottom-nav,
+    [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
+      [data-testid="queued-messages"],
+    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
+      [data-testid="queued-messages"],
+    [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
+      [data-testid="live-surface-chip"],
+    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
+      [data-testid="live-surface-chip"],
+    [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
+      [data-testid="nara-question-title"],
+    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
+      [data-testid="nara-question-title"],
+    [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
+      [data-testid="host-resource-alert"],
+    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
+      [data-testid="host-resource-alert"],
+    [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
+      [data-testid="subagent-wait-strip"],
+    [data-e810-shell="true"]:has([data-part="ask"][data-state="waiting"]:not([data-collapsed="true"]))
+      [data-testid="subagent-wait-strip"] {
+      display: none;
+    }
   }
 
   [data-e810-shell="true"][data-keyboard-open="true"] {
+    position: fixed;
+    inset-inline: 0;
+    top: var(--app-vvt, 0px);
     height: var(--app-vvh, 100dvh);
+  }
+
+  [data-e810-shell="true"][data-keyboard-open="true"] .mobile-bottom-nav,
+  [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="queued-messages"],
+  [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="live-surface-chip"],
+  [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="nara-question-title"],
+  [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="subagent-wait-strip"] {
+    display: none;
   }
 
   [data-e810-shell="true"][data-keyboard-open="true"] .nara-foot-wrap:has([data-question-dock-expanded="true"]) {
