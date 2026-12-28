@@ -9,6 +9,7 @@ members = [
     "crates/af-policy",
     "crates/af-protocol",
     "crates/af-redact",
+    "crates/af-remote-secure",
     "crates/af-vault",
     "crates/af-shadow-verifier",
     "crates/af-skill-bundle",
