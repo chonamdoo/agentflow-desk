@@ -27,21 +27,14 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
-import {
-  useEnabledProviders,
-  useRecheckSetup,
-  useSession,
-  useSetupStatus,
-  useSnapshotData,
-} from "@/lib/queries";
+import { useEnabledProviders, useSession, useSetupStatus, useSnapshotData } from "@/lib/queries";
 import { useReviewBlocked } from "@/lib/session-actions";
-import { matchesCombo } from "@/lib/shortcuts";
 import { useUiStore } from "@/stores/ui";
 import { initialHandoffChoice } from "./handoff-dialog";
+import { SessionTargetFields } from "./session-target-fields";
 
 /**
  * The provider and model a review starts with: the one asked for, else the first other provider
@@ -157,7 +150,6 @@ function ReviewForm({
   const [focus, setFocus] = useState("");
   const review = useReviewSession(session);
   const blocked = useReviewBlocked(session);
-  const recheck = useRecheckSetup();
   const target = providers.find((p) => p.id === choice.provider);
   const name = target?.displayName ?? choice.provider;
   const availability = providerAvailability(choice.provider, checks);
@@ -206,58 +198,19 @@ function ReviewForm({
             </p>
           )}
         </div>
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor="review-focus">
-            What should it focus on?{" "}
-            <span className="font-normal text-muted-foreground">Optional</span>
-          </Label>
-          <Textarea
-            id="review-focus"
-            value={focus}
-            maxLength={REVIEW_FOCUS_MAX}
-            rows={3}
-            placeholder="Correctness, tests, security and the project's conventions"
-            disabled={review.isPending}
-            onChange={(e) => setFocus(e.target.value)}
-            onKeyDown={(e) => {
-              if (matchesCombo(e.nativeEvent, "mod+enter")) {
-                e.preventDefault();
-                if (e.repeat) return;
-                submit();
-              }
-            }}
-          />
-        </div>
-        {problem && (
-          <p className="text-xs text-status-waiting" role="status">
-            {problem}
-          </p>
-        )}
-        {target && !blocked && !availability.ready && (
-          <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
-            <span>
-              {availability.command ? (
-                <>
-                  Run{" "}
-                  <code className="rounded bg-muted px-1 py-0.5 font-mono">
-                    {availability.command}
-                  </code>{" "}
-                  in a terminal, then check again.
-                </>
-              ) : (
-                "Set it up, then check again."
-              )}
-            </span>
-            <Button
-              variant="outline"
-              size="xs"
-              disabled={recheck.isPending}
-              onClick={() => recheck.mutate()}
-            >
-              {recheck.isPending ? "Checking…" : "Check again"}
-            </Button>
-          </div>
-        )}
+        <SessionTargetFields
+          id="review-focus"
+          label="What should it focus on?"
+          value={focus}
+          maxLength={REVIEW_FOCUS_MAX}
+          placeholder="Correctness, tests, security and the project's conventions"
+          disabled={review.isPending}
+          onChange={setFocus}
+          onSubmit={submit}
+          problem={problem}
+          showRecheck={Boolean(target && !blocked && !availability.ready)}
+          recheckCommand={availability.command}
+        />
       </div>
       <DialogFooter>
         <Button variant="ghost" onClick={onDone}>
