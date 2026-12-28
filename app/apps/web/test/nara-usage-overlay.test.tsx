@@ -694,4 +694,209 @@ describe("NaraUsageOverlay rendering contract", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("prioritizes unmetered state over unavailableReason and localizes fetch_failed and unknown codes", () => {
+    const inputs: MultiHostLimitsInput[] = [
+      {
+        hostId: "mac",
+        hostName: "집 Mac",
+        data: {
+          summary: {
+            refreshAfterSeconds: 60,
+            entries: [
+              {
+                provider: "openai",
+                accountId: "u1",
+                displayName: "OpenAI",
+                accountLabel: "API",
+                source: "host",
+                state: "unmetered",
+                remainingPercent: null,
+                observedAt: null,
+                resetsAt: null,
+                windowId: null,
+                unavailableReason: "not_supported",
+              },
+              {
+                provider: "claude",
+                accountId: "f1",
+                displayName: "Claude",
+                accountLabel: "첫 계정",
+                source: "host",
+                state: "unknown",
+                remainingPercent: null,
+                observedAt: null,
+                resetsAt: null,
+                windowId: null,
+                unavailableReason: "fetch_failed",
+              },
+              {
+                provider: "claude",
+                accountId: "f2",
+                displayName: "Claude",
+                accountLabel: "둘째 계정",
+                source: "account",
+                state: "unknown",
+                remainingPercent: null,
+                observedAt: null,
+                resetsAt: null,
+                windowId: null,
+                unavailableReason: "upstream_timeout_code",
+              },
+            ],
+          },
+          windows: [],
+          warnPercent: 80,
+          billing: { openai: "api", claude: "subscription" },
+        },
+      },
+    ];
+
+    render(
+      <NaraUsageOverlay
+        open
+        onClose={vi.fn()}
+        limitsInputs={inputs}
+        hosts={[{ id: "mac", name: "집 Mac" }]}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    const openaiGroup = screen
+      .getAllByTestId("usage-provider-group")
+      .find((el) => el.getAttribute("data-provider") === "openai");
+    expect(openaiGroup?.textContent).toContain("한도가 없어요. 쓴 만큼만 잡혀요.");
+    expect(openaiGroup?.textContent).not.toContain("한도 조회 미지원");
+
+    const primary = screen.getByTestId("usage-account-primary");
+    expect(primary.textContent).toContain("지금은 사용량을 확인할 수 없어요.");
+    expect(primary.textContent).not.toContain("fetch_failed");
+
+    const collapsed = screen.getByTestId("usage-account-collapsed-status");
+    expect(collapsed.textContent).toBe("아직 몰라요");
+    expect(collapsed.textContent).not.toContain("upstream_timeout_code");
+  });
+
+  it("prefers login status on collapsed signed-out accounts with stale cached windows and shows login prompt when expanded", () => {
+    const inputs: MultiHostLimitsInput[] = [
+      {
+        hostId: "mac",
+        hostName: "집 Mac",
+        data: {
+          summary: {
+            refreshAfterSeconds: 60,
+            entries: [
+              {
+                provider: "claude",
+                accountId: "a1",
+                displayName: "Claude",
+                accountLabel: "기본 계정",
+                source: "host",
+                state: "available",
+                remainingPercent: 80,
+                observedAt: "2026-12-28T11:55:00.000Z",
+                resetsAt: "2026-12-28T14:30:00.000Z",
+                windowId: "5h",
+              },
+              {
+                provider: "claude",
+                accountId: "a2",
+                displayName: "Claude",
+                accountLabel: "로그아웃 계정",
+                source: "account",
+                state: "needs_login",
+                remainingPercent: null,
+                observedAt: "2026-12-28T10:00:00.000Z",
+                resetsAt: "2026-12-28T14:30:00.000Z",
+                windowId: "5h",
+                unavailableReason: "auth_failed",
+              },
+            ],
+          },
+          windows: [
+            makeWindow({ accountId: "a1", accountLabel: "기본 계정", usedPercent: 20 }),
+            makeWindow({
+              accountId: "a2",
+              accountLabel: "로그아웃 계정",
+              usedPercent: 30,
+              stale: true,
+              status: "stale",
+            }),
+          ],
+          warnPercent: 80,
+          billing: { claude: "subscription" },
+        },
+      },
+    ];
+
+    render(
+      <NaraUsageOverlay
+        open
+        onClose={vi.fn()}
+        limitsInputs={inputs}
+        hosts={[{ id: "mac", name: "집 Mac" }]}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    const collapsed = screen.getByTestId("usage-account-collapsed-status");
+    expect(collapsed.textContent).toBe("로그인 필요");
+    expect(collapsed.textContent).not.toContain("70% 남음");
+
+    fireEvent.click(screen.getByTestId("usage-account-accordion-toggle"));
+    expect(screen.getByTestId("usage-account-login-prompt").textContent).toContain(
+      "로그인이 필요해요",
+    );
+  });
+
+  it("shows unpriced label instead of $0.00 when previousTotals is unpriced on cost tab", () => {
+    const report = makeReport({
+      previousTotals: {
+        ...makeReport().previousTotals,
+        costUsd: 0,
+        resolvedCostUsd: null,
+        costStatus: "unknown",
+        unpricedTurns: 2,
+      },
+    });
+
+    render(
+      <NaraUsageOverlay
+        open
+        onClose={vi.fn()}
+        limitsInputs={[]}
+        hosts={[{ id: "mac", name: "집 Mac" }]}
+        tab="cost"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        report={report}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    const costPanel = screen.getByTestId("usage-cost-panel");
+    expect(costPanel.textContent).toContain("지난주 가격 모름");
+    expect(costPanel.textContent).not.toContain("$0.00");
+  });
 });

@@ -145,6 +145,56 @@ test("mobile 390x844 usage sheet keeps AI filter menu inside viewport with zero 
   }
 });
 
+test("landscape phone 667x375 keeps both host and AI filter menus inside viewport", async ({
+  page,
+}) => {
+  const server = await startE2eServer({
+    pinPath: true,
+    env: (base, env) => withClaudeDiscovery(base, env),
+  });
+  try {
+    await completeSetup(page, server);
+    await page.setViewportSize({ width: 667, height: 375 });
+    await page.goto(server.launchUrl);
+
+    await page.getByTestId("mobile-nav-button").click();
+    await page.getByTestId("mobile-nav").getByTestId("sidebar-usage-btn").click();
+    const overlay = page.getByTestId("usage-overlay");
+    await expect(overlay).toBeVisible();
+    await expect(overlay).toHaveAttribute("data-mobile", "true");
+
+    await overlay.getByTestId("usage-mobile-filter-toggle").click();
+    await expect(overlay.getByTestId("usage-mobile-filters")).toBeVisible();
+
+    await overlay.getByTestId("usage-filter-host").click();
+    const hostMenu = overlay.getByTestId("usage-filter-host-menu");
+    await expect(hostMenu).toBeVisible();
+    const hostBox = await hostMenu.boundingBox();
+    expect(hostBox).not.toBeNull();
+    if (hostBox) {
+      expect(hostBox.x).toBeGreaterThanOrEqual(0);
+      expect(hostBox.x + hostBox.width).toBeLessThanOrEqual(667);
+    }
+
+    await page.keyboard.press("Escape");
+    await overlay.getByTestId("usage-filter-provider").click();
+    const aiMenu = overlay.getByTestId("usage-filter-provider-menu");
+    await expect(aiMenu).toBeVisible();
+    const aiBox = await aiMenu.boundingBox();
+    expect(aiBox).not.toBeNull();
+    if (aiBox) {
+      expect(aiBox.x).toBeGreaterThanOrEqual(0);
+      expect(aiBox.x + aiBox.width).toBeLessThanOrEqual(667);
+    }
+    const overflowX = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflowX).toBeLessThanOrEqual(0);
+  } finally {
+    await server.stop();
+  }
+});
+
 test("/usage direct route mounts a single overlay and navigates cleanly without reopening", async ({
   page,
 }) => {
@@ -231,6 +281,34 @@ test("BrandLogo keeps square aspect ratio in both light and dark themes", async 
         expect(geometry.afterBg).not.toBe("rgba(0, 0, 0, 0)");
       }
     }
+
+    await page.getByRole("button", { name: /사이드바 접기|Collapse sidebar/i }).click();
+    const rail = page.getByTestId("app-sidebar-rail");
+    await expect(rail).toBeVisible();
+    const railGeometry = await rail
+      .locator('[data-slot="brand-mark"]')
+      .first()
+      .evaluate((el) => {
+        const markRect = el.getBoundingClientRect();
+        const img = el.querySelector('img[data-slot="brand-logo"]');
+        const imgRect = img?.getBoundingClientRect();
+        const afterStyle = getComputedStyle(el, "::after");
+        return {
+          markW: markRect.width,
+          markH: markRect.height,
+          imgW: imgRect?.width ?? 0,
+          imgH: imgRect?.height ?? 0,
+          afterW: Number.parseFloat(afterStyle.width),
+          afterH: Number.parseFloat(afterStyle.height),
+        };
+      });
+
+    expect(railGeometry.markW).toBeCloseTo(22, 1);
+    expect(railGeometry.markH).toBeCloseTo(22, 1);
+    expect(railGeometry.imgW).toBeCloseTo(22, 1);
+    expect(railGeometry.imgH).toBeCloseTo(22, 1);
+    expect(railGeometry.afterW).toBeCloseTo(22, 1);
+    expect(railGeometry.afterH).toBeCloseTo(22, 1);
   } finally {
     await server.stop();
   }

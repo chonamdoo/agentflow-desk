@@ -362,23 +362,38 @@ function ProviderLimitGroup({
                   (lang === "ko" ? "아직 몰라요" : "Unknown")}
               </p>
             ) : (
-              <div
-                className={cn(
-                  "grid grid-cols-[repeat(auto-fill,minmax(min(100%,280px),1fr))]",
-                  mobile ? "mt-3 gap-x-6 gap-y-4" : "mt-1 gap-2",
+              <>
+                {account.needsLogin && (
+                  <p
+                    data-testid="usage-account-login-prompt"
+                    className={cn(
+                      "text-[length:var(--t-2xs)] font-medium text-[var(--failed)]",
+                      mobile ? "mt-2" : "mt-1 px-1",
+                    )}
+                  >
+                    {lang === "ko"
+                      ? "로그인이 필요해요. 다시 로그인하면 최신 한도를 보여 줘요."
+                      : "Sign in required. Sign in again to refresh these limits."}
+                  </p>
                 )}
-              >
-                {account.windows.map((row) => (
-                  <LimitRowCard
-                    key={row.key}
-                    row={row}
-                    measuredAtLabel={measuredClock}
-                    mobile={mobile}
-                    nowMs={nowMs}
-                    lang={lang}
-                  />
-                ))}
-              </div>
+                <div
+                  className={cn(
+                    "grid grid-cols-[repeat(auto-fill,minmax(min(100%,280px),1fr))]",
+                    mobile ? "mt-3 gap-x-6 gap-y-4" : "mt-1 gap-2",
+                  )}
+                >
+                  {account.windows.map((row) => (
+                    <LimitRowCard
+                      key={row.key}
+                      row={row}
+                      measuredAtLabel={measuredClock}
+                      mobile={mobile}
+                      nowMs={nowMs}
+                      lang={lang}
+                    />
+                  ))}
+                </div>
+              </>
             );
 
           if (isFirst) {
@@ -405,15 +420,19 @@ function ProviderLimitGroup({
             );
           }
 
-          const hasLimitedWindow = account.windows.some((r) => r.isLimited);
           const collapsedLabel =
-            !hasLimitedWindow && account.lowestRemainingPercent !== null
+            account.statusLabel ??
+            (account.lowestRemainingPercent !== null
               ? lang === "ko"
                 ? `${account.lowestRemainingPercent}% 남음`
                 : `${account.lowestRemainingPercent}% left`
-              : (account.statusLabel ?? (lang === "ko" ? "아직 몰라요" : "Unknown"));
+              : lang === "ko"
+                ? "아직 몰라요"
+                : "Unknown");
           const showLowBadge =
-            !hasLimitedWindow && account.lowestRemainingPercent !== null && account.isLowestLow;
+            account.statusLabel === null &&
+            account.lowestRemainingPercent !== null &&
+            account.isLowestLow;
 
           return (
             <div key={account.key} className="mt-2" data-testid="usage-account-accordion">
@@ -474,6 +493,7 @@ function FilterMenu({
   onSelect,
   testId,
   align,
+  mobile,
 }: {
   label: string;
   value: string;
@@ -483,10 +503,11 @@ function FilterMenu({
   onSelect: (id: string) => void;
   testId: string;
   align: "host" | "provider";
+  mobile: boolean;
 }) {
   const current = options.find((o) => o.id === value) ?? options[0];
   return (
-    <div className="relative min-w-0 flex-1 sm:flex-none">
+    <div className={cn("relative min-w-0", mobile ? "flex-1" : "flex-none")}>
       <button
         type="button"
         data-testid={testId}
@@ -494,7 +515,10 @@ function FilterMenu({
         aria-expanded={open}
         aria-label={`${label}, ${current?.name ?? ""}`}
         onClick={onToggle}
-        className="nara-focus-inset flex min-h-9 w-full max-w-[160px] items-center gap-1 rounded-[var(--r-md)] bg-[var(--lift)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg2)] hover:bg-[var(--s2)] hover:text-[var(--fg)] aria-expanded:bg-[var(--s2)] aria-expanded:text-[var(--fg)] max-md:min-h-11 max-md:max-w-none"
+        className={cn(
+          "nara-focus-inset flex w-full items-center gap-1 rounded-[var(--r-md)] bg-[var(--lift)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg2)] hover:bg-[var(--s2)] hover:text-[var(--fg)] aria-expanded:bg-[var(--s2)] aria-expanded:text-[var(--fg)]",
+          mobile ? "min-h-11 max-w-none" : "min-h-9 max-w-[160px]",
+        )}
       >
         <span className="min-w-0 flex-1 truncate text-left" title={current?.name}>
           {current?.name}
@@ -507,9 +531,7 @@ function FilterMenu({
           data-testid={`${testId}-menu`}
           className={cn(
             "nara-usage-filter-menu absolute top-[calc(100%+4px)] z-20 w-60 max-w-[80vw] rounded-[var(--r-lg)] bg-[var(--card)] p-1 shadow-[var(--lift-2)]",
-            align === "provider"
-              ? "right-0 left-auto"
-              : "right-auto left-0 sm:right-0 sm:left-auto",
+            mobile && align === "host" ? "right-auto left-0" : "right-0 left-auto",
           )}
         >
           {options.map((opt) => {
@@ -522,7 +544,8 @@ function FilterMenu({
                 aria-checked={selected}
                 onClick={() => onSelect(opt.id)}
                 className={cn(
-                  "nara-focus-inset flex min-h-9 w-full items-center gap-2 rounded-[var(--r-md)] px-2.5 text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)] max-md:min-h-11",
+                  "nara-focus-inset flex w-full items-center gap-2 rounded-[var(--r-md)] px-2.5 text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
+                  mobile ? "min-h-11" : "min-h-9",
                   selected && "bg-[var(--sel)] font-medium text-[var(--fg)]",
                 )}
               >
@@ -853,6 +876,7 @@ export function NaraUsageOverlay({
         }}
         testId="usage-filter-host"
         align="host"
+        mobile={isMobile}
       />
       <FilterMenu
         label={lang === "ko" ? "AI 고르기" : "Select AI"}
@@ -866,6 +890,7 @@ export function NaraUsageOverlay({
         }}
         testId="usage-filter-provider"
         align="provider"
+        mobile={isMobile}
       />
     </>
   );
@@ -1025,6 +1050,7 @@ export function NaraUsageOverlay({
     }
 
     const allUnpriced = mode === "cost" && isAllUsageUnpriced(report.totals);
+    const prevAllUnpriced = mode === "cost" && isAllUsageUnpriced(report.previousTotals);
     const isSeriesUnpriced = (entry: {
       costUsd: number;
       estimatedCostUsd: number;
@@ -1081,7 +1107,9 @@ export function NaraUsageOverlay({
                   : `${prevLabel} ${
                       mode === "tokens"
                         ? formatCompactTokens(prevTokValue, lang)
-                        : money(prevCostValue, report.previousTotals.estimatedCostUsd > 0)
+                        : prevAllUnpriced
+                          ? unpricedShortLabel
+                          : money(prevCostValue, report.previousTotals.estimatedCostUsd > 0)
                     }`}
               </span>
             )}

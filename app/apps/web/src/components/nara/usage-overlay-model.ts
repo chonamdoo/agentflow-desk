@@ -56,6 +56,7 @@ export interface UsageAccountGroupView {
   readonly hostId: string;
   readonly hostName: string;
   readonly billingInactive: boolean;
+  readonly needsLogin: boolean;
   readonly stale: boolean;
   readonly unavailableReason: string | null;
   readonly statusLabel: string | null;
@@ -237,15 +238,30 @@ function statusKeyText(key: MessageKey, lang: UiLanguage): string {
   if (key === "subscriptions.notSupported") {
     return lang === "ko" ? "한도 조회 미지원" : "Limit check not supported";
   }
+  if (key === "subscriptions.failed") {
+    return lang === "ko" ? "지금은 사용량을 확인할 수 없어요." : "Usage unavailable";
+  }
   return lang === "ko" ? "아직 몰라요" : "Unknown";
 }
 
 function resolveUnavailableReason(entry: RateLimitSummaryEntry, lang: UiLanguage): string {
+  if (entry.state === "unmetered") return statusKeyText("subscriptions.unmetered", lang);
   const raw = entry.unavailableReason?.trim();
   if (raw === "auth_failed") return statusKeyText("subscriptions.login", lang);
   if (raw === "manual_only") return statusKeyText("subscriptions.manualOnly", lang);
   if (raw === "not_supported") return statusKeyText("subscriptions.notSupported", lang);
-  if (raw) return raw;
+  if (raw === "fetch_failed") return statusKeyText("subscriptions.failed", lang);
+  if (raw === "rate_limited") {
+    return lang === "ko"
+      ? "조회 빈도 제한으로 잠시 후 다시 확인할 수 있어요."
+      : "Rate limited. Try again shortly.";
+  }
+  if (raw === "identity_unverified") {
+    return lang === "ko"
+      ? "계정 신원을 확인한 뒤 사용량을 확인할 수 있어요."
+      : "Verify account identity to view usage.";
+  }
+  if (raw && !/^[a-z0-9_-]+$/.test(raw)) return raw;
   const key = accountStatusKey({
     id: entry.accountId,
     label: entry.accountLabel ?? entry.displayName,
@@ -403,8 +419,9 @@ export function groupUsageLimitProviders(
             ? "내 계정"
             : "Host account"
           : entry.displayName);
+      const needsLogin = entry.state === "needs_login" || entry.unavailableReason === "auth_failed";
       const unavailableReason =
-        rowViews.length === 0 || entry.unavailableReason?.trim()
+        rowViews.length === 0 || needsLogin || entry.unavailableReason?.trim()
           ? resolveUnavailableReason(entry, lang)
           : null;
       const { statusLabel, statusCritical } = resolveAccountWorstStatus(
@@ -423,6 +440,7 @@ export function groupUsageLimitProviders(
         hostId,
         hostName,
         billingInactive: entry.state === "billing_inactive",
+        needsLogin,
         stale,
         unavailableReason,
         statusLabel,
@@ -467,6 +485,7 @@ export function groupUsageLimitProviders(
         hostId,
         hostName,
         billingInactive: false,
+        needsLogin: false,
         stale,
         unavailableReason: null,
         statusLabel,
