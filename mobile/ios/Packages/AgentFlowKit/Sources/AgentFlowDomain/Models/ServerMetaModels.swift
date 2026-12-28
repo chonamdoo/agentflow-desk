@@ -18,15 +18,6 @@ public struct SessionAutonomy: Codable, Sendable, Equatable, Hashable {
         default: return "확인 안 된 권한"
         }
     }
-
-    public var line: String? {
-        if let effective, !effective.isEmpty {
-            let capped = requested.map { !$0.isEmpty && $0 != effective } ?? false
-            return "권한 · \(Self.label(effective))" + (capped ? " · 상한 적용" : "")
-        }
-        guard let requested, !requested.isEmpty else { return nil }
-        return "설정한 권한 · \(Self.label(requested))"
-    }
 }
 
 public struct SessionDetailSupplements: Codable, Sendable, Equatable, Hashable {

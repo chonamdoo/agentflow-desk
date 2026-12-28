@@ -173,6 +173,24 @@ final class HostedScreen {
         return true
     }
 
+    func click(_ point: NSPoint) {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(
+                with: type,
+                location: point,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: type == .leftMouseDown ? 1 : 0
+            ) else { return XCTFail("누르기 이벤트를 만들 수 없습니다") }
+            window.sendEvent(event)
+        }
+        settle()
+    }
+
     @discardableResult
     func press(label: String) -> Bool {
         settle()

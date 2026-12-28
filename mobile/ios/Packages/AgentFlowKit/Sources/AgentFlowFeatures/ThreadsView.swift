@@ -1083,6 +1083,21 @@ public struct BotLiveRunView: View {
         isKnownBot ? "\(botName)에게 말하기" : "봇에게 말하기"
     }
 
+    nonisolated static func botComposerAutonomy(_ bot: BotSummary?) -> SessionAutonomy? {
+        guard let raw = bot?.writeMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return nil
+        }
+        switch raw {
+        case "read_only":
+            return SessionAutonomy(requested: "read_only")
+        case "workspace_write":
+            return SessionAutonomy(requested: "auto")
+        default:
+            return nil
+        }
+    }
+
     public nonisolated static func shouldAnchorToBottom(
         persistedCount: Int,
         streamCount: Int,
@@ -1595,6 +1610,7 @@ public struct BotLiveRunView: View {
                             repository: repo,
                             target: .bot(botId),
                             currentModel: currentModel,
+                            autonomy: Self.botComposerAutonomy(botSummary),
                             selection: $selectedModel,
                             isDisabled: !canCompose || sending
                         )

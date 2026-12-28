@@ -89,7 +89,6 @@ struct HomeTopChrome: View {
                     .foregroundStyle(palette.fg)
                     .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
                     .background(palette.s2, in: Circle())
-                    .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                     .overlay {
                         Circle()
                             .fill(estopActive ? palette.failed : pillTint)
@@ -168,8 +167,7 @@ struct StarterSuggestionCard: View {
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.vertical, compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, minHeight: supportingText == nil ? minHeight : max(AgentFlowSpace.u9, AgentFlowComponentSize.controlLg), alignment: .leading)
-            .background(containerShape.fill(supportingText == nil ? palette.s1 : palette.s2))
-            .overlay(containerShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .background(containerShape.fill(palette.hov))
             .contentShape(containerShape)
         }
         .buttonStyle(TactileCardButtonStyle())
@@ -253,11 +251,6 @@ struct HomeStartSection: View {
                     .background(
                         Capsule(style: .continuous)
                             .fill(palette.s2)
-                    )
-                    .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                     )
                     .frame(minHeight: 44)
                     .contentShape(Capsule(style: .continuous))
@@ -352,10 +345,6 @@ struct HomeStarterDraftProtectionSheet: View {
                         .background(
                             RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
                                 .fill(palette.s2)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                                .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                         )
                     }
 
@@ -459,72 +448,10 @@ struct HomeStarterUndoStrip: View {
             .accessibilityIdentifier("starter-draft-undo")
         }
         .padding(.horizontal, AgentFlowSpace.u3)
-        .background(shape.fill(palette.s1))
-        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+        .background(shape.fill(palette.hov))
         .padding(.horizontal, AgentFlowSpace.u4)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("starter-draft-undo-strip")
-    }
-}
-
-struct HomeIdleHero: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let greeting: String
-    let idlePill: HomeConnectionPillState?
-    let onTapPill: (HomeConnectionPillAction) -> Void
-
-    var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let isDark = colorScheme == .dark
-
-        VStack(spacing: AgentFlowSpace.u4) {
-            BrandLogoView(size: 38, showTile: true)
-            Text(greeting)
-                .font(AgentFlowFont.display)
-                .foregroundStyle(palette.fg)
-                .multilineTextAlignment(.center)
-                .accessibilityAddTraits(.isHeader)
-
-            if let idlePill {
-                let tint = palette.color(for: idlePill.tone)
-                let textColor = idlePill.tone == .idle
-                    ? palette.fg2
-                    : palette.badgeTextColor(for: idlePill.tone, isDark: isDark)
-                Button {
-                    onTapPill(idlePill.action)
-                } label: {
-                    HStack(spacing: AgentFlowSpace.u1_5) {
-                        Circle()
-                            .fill(tint)
-                            .frame(width: 7, height: 7)
-                        Text(idlePill.title)
-                            .font(AgentFlowFont.xxs.weight(.semibold))
-                            .foregroundStyle(textColor)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .semibold))
-                            .foregroundStyle(palette.fg3)
-                    }
-                    .padding(.horizontal, AgentFlowSpace.u3_5)
-                    .frame(minHeight: 36)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(palette.s2)
-                    )
-                    .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
-                    )
-                    .frame(minHeight: 44)
-                    .contentShape(Capsule(style: .continuous))
-                }
-                .buttonStyle(TactilePillButtonStyle())
-                .accessibilityLabel(idlePill.accessibilityLabel)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, AgentFlowSpace.u4)
     }
 }
 
@@ -553,13 +480,7 @@ struct HomeUserBubble: View {
                     .textSelection(.enabled)
                     .padding(.horizontal, AgentFlowSpace.u3_5)
                     .padding(.vertical, AgentFlowSpace.u2_5)
-                    .background(shape.fill(isMuted ? palette.s1 : palette.s2))
-                    .overlay {
-                        if !isMuted {
-                            TopHighlightOverlay(cornerRadius: AgentFlowRadius.xl, color: palette.hl)
-                        }
-                    }
-                    .overlay(shape.strokeBorder(isMuted ? palette.line : palette.line2, lineWidth: AgentFlowBorder.hairline))
+                    .background(shape.fill(isMuted ? palette.hov : palette.s2))
                 if let caption {
                     Text(caption)
                         .font(AgentFlowFont.xxs)
@@ -644,11 +565,13 @@ struct HomeAssistantProse: View {
                 case .fence(let fenceIndex):
                     if let core = partitioned.others.first(where: { $0.fenceIndex == fenceIndex }) {
                         genUiCard(for: core)
+                            .padding(.vertical, AgentFlowLayout.decisionCardGap - AgentFlowSpace.u2)
                     }
                 }
             }
             ForEach(trailingBlocks) { core in
                 genUiCard(for: core)
+                    .padding(.vertical, AgentFlowLayout.decisionCardGap - AgentFlowSpace.u2)
             }
         }
         .padding(.vertical, AgentFlowSpace.u1)

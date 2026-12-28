@@ -20,8 +20,6 @@ final class HomeProjectStartPhaseATests: XCTestCase {
 
     func testHomeStartCopyAndThreeSingleColumnStarterItemsMatchDOption() {
         XCTAssertEqual(HomeStartCopy.title, "무엇을 도와드릴까요?")
-        XCTAssertEqual(HomeStartCopy.subtitle, "한 줄의 메모부터 함께 시작해요.")
-        XCTAssertEqual(HomeStartCopy.editBeforeSendHint, "보내기 전에 내용을 고칠 수 있어요.")
 
         let items = HomeStarterItem.defaultItems
         XCTAssertEqual(items.count, 3)
@@ -408,7 +406,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(blockedSelected.state.attachments, [att1])
         XCTAssertEqual(
             blockedSelected.state.errorMessage,
-            "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 홈에서 먼저 보내 주세요."
+            "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 받는 곳을 ‘프로젝트 없이’로 바꿔 보내 주세요."
         )
 
         var directiveState = reducer.reduce(state: OrchestratorState(), intent: .updateComposer("/pm Alpha 이슈 확인해 줘")).state
@@ -420,7 +418,7 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         XCTAssertEqual(blockedDirective.state.attachments, [att1])
         XCTAssertEqual(
             blockedDirective.state.errorMessage,
-            "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 홈에서 먼저 보내 주세요."
+            "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 받는 곳을 ‘프로젝트 없이’로 바꿔 보내 주세요."
         )
 
         XCTAssertTrue(

@@ -1327,8 +1327,7 @@ public struct LiveSurfaceMirrorChip: View {
             }
             .padding(.horizontal, AgentFlowSpace.u3)
             .frame(minHeight: AgentFlowComponentSize.controlMd)
-            .background(palette.s1, in: Capsule())
-            .overlay(Capsule().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .background(palette.hov, in: Capsule())
         }
         .buttonStyle(TactilePillButtonStyle())
         .accessibilityIdentifier("live-surface-open-chip")
