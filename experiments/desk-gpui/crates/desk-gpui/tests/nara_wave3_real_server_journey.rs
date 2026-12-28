@@ -1158,6 +1158,13 @@ pub fn run() {
                 })
                 .expect("verify pin rollback state");
 
+                assert_eq!(crate::task_pane::normalize_session_title("..."), "새 작업");
+                assert_eq!(crate::task_pane::normalize_session_title("…"), "새 작업");
+                assert_eq!(
+                    crate::task_pane::normalize_session_title("운동 저장할 때 앱이 죽음"),
+                    "운동 저장할 때 앱이 죽음"
+                );
+
                 cx.update_window(window, |_, window, cx| {
                     window.draw(cx).clear();
                 })

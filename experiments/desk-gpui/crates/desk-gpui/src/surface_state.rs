@@ -192,7 +192,7 @@ impl Default for Model12Mutants {
 
 use desk_ui_kit::nara::{
     HostAlertSnoozeStore, HostPressureKind, HostResourceNotice, HostResourcesSnapshot,
-    host_resource_notice_copy_for_device,
+    RunningServerItem, ServerSourceKind, host_resource_notice_copy_for_device,
 };
 
 /// Pure Model 12 screen state machine and host-mode gatekeeper (zero GPUI dependencies).
@@ -204,6 +204,7 @@ pub struct SurfaceState {
     pub connection: ConnectionHealth,
     pub host_mode: HostModeState,
     pub host_resources: Option<HostResourcesSnapshot>,
+    pub running_servers: Option<Vec<RunningServerItem>>,
     pub host_alert_snooze: HostAlertSnoozeStore,
     pub host_alert_menu_open: bool,
     pub deadline_ms: u64,
@@ -220,6 +221,7 @@ impl Default for SurfaceState {
             connection: ConnectionHealth::default(),
             host_mode: HostModeState::default(),
             host_resources: None,
+            running_servers: None,
             host_alert_snooze: HostAlertSnoozeStore::default(),
             host_alert_menu_open: false,
             deadline_ms: DEFAULT_ABORT_REQUEST_DEADLINE_MS,
@@ -250,6 +252,26 @@ pub fn convert_protocol_host_resources(
     }
 }
 
+pub fn convert_protocol_host_servers(
+    servers: Vec<desk_protocol::HostLocalServer>,
+) -> Vec<RunningServerItem> {
+    servers
+        .into_iter()
+        .map(|server| RunningServerItem {
+            host: server.host,
+            port: server.port,
+            url: server.url,
+            label: server.label,
+            source: match server.source {
+                desk_protocol::HostServerSource::Project => ServerSourceKind::Project,
+                desk_protocol::HostServerSource::Agent => ServerSourceKind::Agent,
+                desk_protocol::HostServerSource::Host => ServerSourceKind::Host,
+            },
+            project_id: server.project_id,
+        })
+        .collect()
+}
+
 impl SurfaceState {
     pub fn observe_host_resources(&mut self, device_id: &str, now_ms: i64) {
         if !self.connection.connected {
@@ -277,9 +299,14 @@ impl SurfaceState {
     ) {
         self.host_resources = snapshot;
         if self.host_resources.is_none() {
+            self.running_servers = None;
             self.host_alert_menu_open = false;
         }
         self.observe_host_resources(device_id, now_ms);
+    }
+
+    pub fn set_running_servers(&mut self, servers: Option<Vec<RunningServerItem>>) {
+        self.running_servers = servers;
     }
 
     pub fn host_alert_expiry_delay_ms(&self, device_id: &str, now_ms: i64) -> Option<u64> {
@@ -606,6 +633,7 @@ impl SurfaceState {
             self.connection.connected = false;
             self.connection.disconnect_reason = Some("heartbeat timeout".to_string());
             self.host_resources = None;
+            self.running_servers = None;
             self.host_alert_menu_open = false;
             self.host_alert_snooze.reset_calm_window();
             self.demote_pending_durability_on_disconnect();
@@ -618,6 +646,7 @@ impl SurfaceState {
         self.connection.disconnect_reason = Some(reason.into());
         self.host_mode.resume_in_flight = false;
         self.host_resources = None;
+        self.running_servers = None;
         self.host_alert_menu_open = false;
         self.host_alert_snooze.reset_calm_window();
         self.demote_pending_durability_on_disconnect();
@@ -1368,7 +1397,19 @@ mod tests {
             s.visible_host_resource_notice("dev-proto", expired_at)
                 .is_some()
         );
+        let converted_servers = convert_protocol_host_servers(vec![desk_protocol::HostLocalServer {
+            port: 5173,
+            host: "127.0.0.1".into(),
+            url: "http://127.0.0.1:5173".into(),
+            label: "vite".into(),
+            source: desk_protocol::HostServerSource::Project,
+            project_id: Some("proj-1".into()),
+        }]);
+        assert_eq!(converted_servers[0].source, ServerSourceKind::Project);
+        s.set_running_servers(Some(converted_servers));
+        assert_eq!(s.running_servers.as_ref().map(Vec::len), Some(1));
         s.on_transport_closed("offline");
+        assert!(s.running_servers.is_none());
         assert!(s.host_resources.is_none());
         assert!(!s.host_alert_menu_open);
         assert!(

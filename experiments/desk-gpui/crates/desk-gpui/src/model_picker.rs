@@ -1050,13 +1050,10 @@ pub(crate) fn render_sized_model_picker_trigger_with_options(
                             }))
                         })
                         .truncate()
+                        .text_size(px(type_scale::UI))
+                        .text_color(rgb(if disabled { palette.fg4 } else { palette.fg3 }))
                         .child(label),
                 )
-                .child(icon_svg(
-                    IconName::ChevronDown,
-                    type_scale::XS2,
-                    Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg3 })),
-                ))
             })
             .when(full_access, |d| {
                 let shield = if is_thread_picker {
@@ -1115,6 +1112,7 @@ fn resolve_active_popover_provider<'a>(
     }
 }
 
+#[cfg(test)]
 fn should_render_popover_header(
     provider_count: usize,
     has_refresh: bool,
@@ -1532,18 +1530,22 @@ fn render_model_row_item(
         })
         .child(
             div()
-                .size(px(component_size::ICON_MD))
+                .size(px(component_size::ICON_LG))
                 .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
+                .rounded_full()
                 .when(is_selected, |d| {
-                    d.child(icon_svg(
+                    d.bg(rgb(palette.nara_mine())).child(icon_svg(
                         IconName::Check,
                         component_size::ICON_SM,
-                        Hsla::from(rgb(palette.fg)),
+                        Hsla::from(rgb(palette.on_accent())),
                     ))
-                }),
+                })
+                .when(!is_selected, |d| {
+                    d.border_1().border_color(rgba(palette.line2))
+                })
+                .flex()
+                .items_center()
+                .justify_center(),
         )
         .child(
             div()
@@ -1698,16 +1700,20 @@ pub fn render_model_picker_popover_full(
         })
         .w(px(nara_layout::MODEL_PICKER_WIDE_WIDTH_PX))
         .max_w(px(nara_layout::MODEL_PICKER_WIDE_WIDTH_PX))
-        .rounded(px(radius::LG))
+        .h(px(nara_layout::MODEL_PICKER_HEIGHT_PX))
+        .overflow_hidden()
+        .rounded(px(radius::XL))
         .bg(rgb(palette.surface_popover))
         .shadow(palette.lift_2())
-        .p(px(space::S2_5U))
+        .p(px(space::S2U))
         .flex()
         .flex_col()
         .gap(px(space::S2U));
 
     let mut rail = div()
         .w(px(nara_layout::MODEL_PICKER_RAIL_WIDTH_PX))
+        .h_full()
+        .min_h_0()
         .flex_shrink_0()
         .flex()
         .flex_col()
@@ -1838,13 +1844,13 @@ pub fn render_model_picker_popover_full(
         .id((id_prefix, 80usize))
         .flex_1()
         .min_w_0()
-        .h(px(component_size::CONTROL_SM))
-        .px(px(space::S2U))
-        .rounded(px(radius::SM))
-        .bg(rgb(palette.s2))
+        .h(px(space::legacy::PX40))
+        .px(px(space::S3U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.sunk))
         .flex()
         .items_center()
-        .gap(px(space::S1_5U))
+        .gap(px(space::S2U))
         .when_some(extras.search_focus.clone(), |d, handle| {
             let focus_handle = handle.clone();
             d.track_focus(&handle).on_mouse_down(
@@ -2358,7 +2364,9 @@ pub fn render_model_picker_popover_full(
 
     let center_col = div()
         .flex_1()
+        .h_full()
         .min_w_0()
+        .min_h_0()
         .flex()
         .flex_col()
         .gap(px(space::S2U))
@@ -2366,10 +2374,9 @@ pub fn render_model_picker_popover_full(
         .child(
             div()
                 .id((id_prefix, 1usize))
-                .block()
+                .flex_1()
+                .min_h_0()
                 .w_full()
-                .min_h(px(nara_layout::MODEL_PICKER_BODY_MIN_HEIGHT_PX))
-                .max_h(px(nara_layout::MODEL_PICKER_LIST_MAX_HEIGHT_PX))
                 .overflow_y_scroll()
                 .child(list_inner),
         );
@@ -2378,6 +2385,8 @@ pub fn render_model_picker_popover_full(
         .or_else(|| selected_provider_id.and_then(|pid| providers.iter().find(|p| p.id == pid)));
     let mut effort_col = div()
         .w(px(nara_layout::MODEL_PICKER_EFFORT_WIDTH_PX))
+        .h_full()
+        .min_h_0()
         .flex_shrink_0()
         .pl(px(space::S2U))
         .border_l_1()
@@ -2429,29 +2438,18 @@ pub fn render_model_picker_popover_full(
                 div()
                     .id((id_prefix, 400 + ix))
                     .w_full()
+                    .h(px(component_size::CONTROL_MD))
                     .px(px(space::S2U))
-                    .py(px(space::S1_5U))
-                    .rounded(px(radius::SM))
-                    .bg(if is_active {
-                        rgba(palette.sel)
-                    } else {
-                        crate::theme::transparent()
-                    })
-                    .hover(|s| {
-                        if is_active {
-                            s.bg(rgba(palette.sel))
-                        } else {
-                            s.bg(rgba(palette.hov))
-                        }
-                    })
+                    .rounded(px(radius::MD))
+                    .hover(|s| s.bg(rgba(palette.hov)))
                     .tab_index(0)
                     .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
                     .flex()
                     .items_center()
-                    .gap(px(space::S1_5U))
-                    .text_size(px(type_scale::XS2))
+                    .gap(px(space::S2U))
+                    .text_size(px(type_scale::BODY))
                     .font_weight(if is_active {
-                        FontWeight::SEMIBOLD
+                        FontWeight::MEDIUM
                     } else {
                         FontWeight::NORMAL
                     })
@@ -2490,8 +2488,9 @@ pub fn render_model_picker_popover_full(
 
     let body = div()
         .w_full()
+        .flex_1()
+        .min_h_0()
         .flex()
-        .items_start()
         .gap(px(space::S2U))
         .child(rail)
         .child(center_col)

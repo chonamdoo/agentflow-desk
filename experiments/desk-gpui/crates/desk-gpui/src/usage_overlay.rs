@@ -2310,8 +2310,8 @@ fn render_desktop_limit_card(
     }
 
     render_usage_lift_card(id, palette)
-        .flex_1()
-        .min_w(px(nara_layout::USAGE_CARD_MIN_WIDTH_PX))
+        .w(px(crate::theme::dim::legacy::D360))
+        .max_w_full()
         .child(header)
         .child(value_row)
         .children(render_usage_limit_bar(

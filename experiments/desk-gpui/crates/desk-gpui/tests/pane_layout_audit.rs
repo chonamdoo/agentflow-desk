@@ -3076,7 +3076,7 @@ fn measure_task_pane(
             px_f(footer.origin.y),
         );
 
-        if px_f(rooms_hdr.origin.y) + EPS < bottom_of(bots_hdr) {
+        if !empty_rooms && px_f(rooms_hdr.origin.y) + EPS < bottom_of(bots_hdr) {
             failures.push(format!(
                 "task_pane_sections {w:.0}x{h:.0} ({theme:?}): rooms header top {:.1} < bots header bottom {:.1}",
                 px_f(rooms_hdr.origin.y),
@@ -3111,24 +3111,17 @@ fn measure_task_pane(
             ));
         }
         if collapsed {
-            let bots_cnt = smap.get("sidebar-bots-count").copied().unwrap_or_default();
             let rooms_cnt = smap.get("sidebar-rooms-count").copied().unwrap_or_default();
-            if px_f(bots_cnt.size.width) <= 0.0 || px_f(rooms_cnt.size.width) <= 0.0 {
+            if px_f(rooms_cnt.size.width) <= 0.0 {
                 failures.push(format!(
                     "task_pane_sections {w:.0}x{h:.0} ({theme:?}): collapsed count badge missing"
                 ));
             }
         } else {
-            let b0_title = smap.get("sidebar-bot-0-title").copied().unwrap_or_default();
-            let b0_trail = smap
-                .get("sidebar-bot-0-trailing")
-                .copied()
-                .unwrap_or_default();
-            if right_of(b0_title) > px_f(b0_trail.origin.x) + EPS {
+            let b0 = smap.get("sidebar-bot-0").copied().unwrap_or_default();
+            if px_f(b0.size.width) <= 0.0 || px_f(b0.size.height) <= 0.0 {
                 failures.push(format!(
-                    "task_pane_sections {w:.0}x{h:.0} ({theme:?}): bot-0 title {:.1} overlaps trailing {:.1}",
-                    right_of(b0_title),
-                    px_f(b0_trail.origin.x)
+                    "task_pane_sections {w:.0}x{h:.0} ({theme:?}): bot-0 cell missing or empty"
                 ));
             }
             if !empty_rooms {
@@ -3180,18 +3173,19 @@ fn sidebar_scroll_callbacks() -> SidebarCallbacks {
     }
 }
 
-const SIDEBAR_NAV_KEYS: [&str; 4] = [
+const SIDEBAR_NAV_KEYS: [&str; 3] = [
     "sidebar-nav-new",
     "sidebar-nav-search",
     "sidebar-nav-confirm",
-    "tasks-filter-input",
 ];
 
-const SIDEBAR_FOOTER_KEYS: [&str; 3] = [
+const SIDEBAR_FOOTER_REQUIRED_KEYS: [&str; 3] = [
     "sidebar-footer-stop",
     "sidebar-footer-tools",
     "sidebar-footer-settings",
 ];
+
+const SIDEBAR_FOOTER_OPTIONAL_KEY: &str = "sidebar-footer-usage";
 
 fn sidebar_scroll_fixture(pane: &mut TaskListPane) {
     pane.projects = (0..8)
@@ -3460,29 +3454,35 @@ fn check_sidebar_region_matrix(
             _ => failures.push(format!("{case}: scrollbar thumb missing on overflow")),
         }
 
-        let filter = top.get("tasks-filter-input");
         let confirm = top.get("sidebar-nav-confirm");
-        if px_f(filter.size.height) <= 0.0
-            || bottom_of(confirm) > px_f(filter.origin.y) + EPS
-            || bottom_of(filter) > px_f(top.get("sidebar-bots-header").origin.y) + EPS
+        let is_split_scroll = px_f(confirm.origin.y) + EPS < px_f(region.origin.y) || px_f(region.origin.y) > 60.0;
+        if is_split_scroll
+            && (px_f(confirm.size.height) <= 0.0
+                || bottom_of(confirm) > px_f(region.origin.y) + EPS)
         {
             failures.push(format!(
-                "{case}: filter ({:.1}..{:.1}) is not between the nav and the lists",
-                px_f(filter.origin.y),
-                bottom_of(filter)
+                "{case}: confirm ({:.1}..{:.1}) is not above the scrolling region (top {:.1})",
+                px_f(confirm.origin.y),
+                bottom_of(confirm),
+                px_f(region.origin.y)
             ));
         }
 
-        let cells = SIDEBAR_FOOTER_KEYS.map(|key| top.get(key));
-        for (ix, cell) in cells.iter().enumerate() {
+        let mut cells: Vec<(&str, Bounds<Pixels>)> = SIDEBAR_FOOTER_REQUIRED_KEYS
+            .into_iter()
+            .map(|key| (key, top.get(key)))
+            .collect();
+        if let Some(usage) = top.map.get(SIDEBAR_FOOTER_OPTIONAL_KEY).copied() {
+            cells.push((SIDEBAR_FOOTER_OPTIONAL_KEY, usage));
+        }
+        for (ix, (key, cell)) in cells.iter().enumerate() {
             if px_f(cell.size.height) <= 0.0
                 || !within_vertically(*cell, footer)
                 || right_of(*cell) > right_of(footer) + EPS
-                || cells[ix + 1..].iter().any(|other| cell.intersects(other))
+                || cells[ix + 1..].iter().any(|(_, other)| cell.intersects(other))
             {
                 failures.push(format!(
-                    "{case}: footer row {} is clipped or overlaps another row",
-                    SIDEBAR_FOOTER_KEYS[ix]
+                    "{case}: footer row {key} is clipped or overlaps another row"
                 ));
             }
         }
@@ -6283,7 +6283,6 @@ fn measure_settings_all_tabs(
             root_bounds,
             &probed,
             &[
-                "settings-header[0]",
                 "settings-tabs[0]",
                 "settings-tabs[1]",
                 "settings-tabs[2]",

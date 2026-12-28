@@ -340,10 +340,11 @@ impl DeskApp {
                 }
             })
             .child(
-                host_row(
+                host_row_for_lang(
                     self.is_cloud_target_selected(),
                     self.show_target_switcher_menu,
                     self.host_place(),
+                    self.display_lang,
                     palette,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_host_menu(cx))),
@@ -369,18 +370,77 @@ impl DeskApp {
     ) -> Div {
         let lang = self.display_lang;
         let badge = |count: usize, tone| (count > 0).then(|| (count.min(99).to_string(), tone));
+        let running_servers_section = if !self.surface_state.connection.connected {
+            div()
+                .id("overview-running-servers-offline")
+                .w_full()
+                .px(px(space::S2U))
+                .py(px(space::S1_5U))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(lang.text("실행 중인 서버 · 연결 끊김", "Running servers · Offline"))
+        } else if let Some(raw_servers) = self.surface_state.running_servers.as_ref() {
+            let mut servers = raw_servers.clone();
+            crate::ui_components::nara::sort_running_servers(
+                &mut servers,
+                self.active_project().map(|p| p.id.as_str()),
+            );
+            div()
+                .id("overview-running-servers-toggle")
+                .w_full()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.running_servers_expanded = !this.running_servers_expanded;
+                    cx.notify();
+                }))
+                .child(crate::ui_components::nara::nara_running_servers_section(
+                    &servers,
+                    self.running_servers_expanded,
+                    lang,
+                    palette,
+                ))
+        } else if self.surface_state.host_resources.is_none() {
+            div()
+                .id("overview-running-servers-loading")
+                .w_full()
+                .px(px(space::S2U))
+                .py(px(space::S1_5U))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(lang.text("실행 중인 서버 · 불러오는 중", "Running servers · Loading"))
+        } else {
+            div()
+                .id("overview-running-servers-unavailable")
+                .w_full()
+                .px(px(space::S2U))
+                .py(px(space::S1_5U))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(lang.text(
+                    "실행 중인 서버 · 확인 불가",
+                    "Running servers · Unavailable",
+                ))
+        };
         let mut content = div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(space::S0_5U))
-            .child(self.render_host_row(palette, cx));
-        if holds_conversation(self.center_mode) {
+            .gap(px(space::S2U))
+            .child(self.render_host_row(palette, cx))
+            .child(div().w_full().h(px(nara_layout::ONE_PX)).bg(rgba(palette.line)))
+            .child(running_servers_section)
+            .child(div().w_full().h(px(nara_layout::ONE_PX)).bg(rgba(palette.line)));
+        let mut has_summary_rows = false;
+        if holds_conversation(self.center_mode) && self.diff_file_count > 0 {
+            has_summary_rows = true;
             content = content.child(
                 render_primary_sidebar_row(
                     "overview-diff-btn",
                     IconName::Diff,
-                    UiCopyKey::ShellDiffPr.text(lang),
+                    lang.text("Diff", "Diff"),
                     false,
                     badge(self.diff_file_count, StatusTone::Running),
                     palette,
@@ -390,6 +450,7 @@ impl DeskApp {
             );
         }
         if self.center_mode == CenterMode::Bots {
+            has_summary_rows = true;
             content = content.child(
                 render_primary_sidebar_row(
                     "overview-qa-device-btn",
@@ -404,10 +465,11 @@ impl DeskApp {
             );
         }
         if confirm_count > 0 {
+            has_summary_rows = true;
             content = content.child(
                 render_primary_sidebar_row(
                     "overview-confirm-btn",
-                    IconName::Check,
+                    IconName::Shield,
                     UiCopyKey::ShellConfirm.text(lang),
                     false,
                     badge(confirm_count, StatusTone::Needs),
@@ -422,7 +484,19 @@ impl DeskApp {
         if self.center_mode == CenterMode::Project
             && let Some(branch) = self.active_project().and_then(|p| p.branch.clone())
         {
+            has_summary_rows = true;
             content = content.child(branch_row(branch, lang, palette));
+        }
+        if !has_summary_rows {
+            content = content.child(
+                div()
+                    .w_full()
+                    .px(px(space::S2U))
+                    .py(px(space::S2U))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg4))
+                    .child(lang.text("결과가 나오면 여기에 모여요.", "Results will appear here.")),
+            );
         }
         let stack_height = (viewport_height - nara_layout::HEADER_HEIGHT_PX - space::S4U)
             .max(nara_layout::ZERO_PX);
@@ -486,10 +560,21 @@ impl DeskApp {
     }
 }
 
+#[cfg(feature = "gallery")]
 pub(crate) fn host_row(
     remote: bool,
     open: bool,
     place: String,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    host_row_for_lang(remote, open, place, NaraDisplayLang::Ko, palette)
+}
+
+pub(crate) fn host_row_for_lang(
+    remote: bool,
+    open: bool,
+    place: String,
+    lang: NaraDisplayLang,
     palette: &ThemePalette,
 ) -> Stateful<Div> {
     div()
@@ -519,15 +604,28 @@ pub(crate) fn host_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_size(px(type_scale::UI))
-                .line_height(px(type_scale::LH_UI))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg))
-                .child(place),
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg3))
+                        .child(place),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg4))
+                        .child(lang.text("실행 컴퓨터", "Execution host")),
+                ),
         )
         .child(icon_svg(
-            IconName::ChevronDown,
+            IconName::ChevronRight,
             target_switcher::CHEVRON_ICON_PX,
             Hsla::from(rgb(palette.fg3)),
         ))

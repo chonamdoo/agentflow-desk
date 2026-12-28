@@ -86,8 +86,8 @@ pub fn nara_msg(msg: NaraMessage, palette: &ThemePalette) -> Div {
         }));
 
     let mut body = div()
-        .text_size(px(type_scale::BODY))
-        .line_height(px(type_scale::LH_BODY))
+        .text_size(px(type_scale::MESSAGE))
+        .line_height(px(type_scale::LH_MESSAGE))
         .text_color(if msg.is_queued {
             rgb(palette.fg3)
         } else {
@@ -97,8 +97,8 @@ pub fn nara_msg(msg: NaraMessage, palette: &ThemePalette) -> Div {
 
     if msg.is_user {
         body = body
-            .px(px(space::S3U))
-            .py(px(space::S2U))
+            .px(px(space::S4U))
+            .py(px(space::S2_5U))
             .rounded(px(radius::LG))
             .bg(if msg.is_queued {
                 rgba(palette.hov)
@@ -288,8 +288,8 @@ pub fn nara_ask(ask: NaraAskCard, palette: &ThemePalette) -> Div {
             div()
                 .flex_1()
                 .min_w(px(nara_layout::ZERO_PX))
-                .text_size(px(type_scale::BODY))
-                .line_height(px(type_scale::LH_BODY))
+                .text_size(px(type_scale::H2))
+                .line_height(px(type_scale::LH_H2))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
                 .child(ask.question),
@@ -321,7 +321,7 @@ pub fn nara_ask(ask: NaraAskCard, palette: &ThemePalette) -> Div {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .justify_end()
+            .justify_start()
             .gap(px(space::S2U))
             .child(slot),
         None => div()
@@ -329,23 +329,25 @@ pub fn nara_ask(ask: NaraAskCard, palette: &ThemePalette) -> Div {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .justify_end()
+            .justify_start()
             .gap(px(space::S2U))
             .child(render_action_button(
-                &ask.secondary_label,
-                false,
+                &ask.primary_label,
+                true,
                 locked,
                 palette,
             ))
             .child(render_action_button(
-                &ask.primary_label,
-                true,
+                &ask.secondary_label,
+                false,
                 locked,
                 palette,
             )),
     };
 
     render_card_shell(palette, false)
+        .p(px(space::S4U))
+        .rounded(px(radius::XL))
         .gap(px(space::S3U))
         .child(header)
         .child(body_node)

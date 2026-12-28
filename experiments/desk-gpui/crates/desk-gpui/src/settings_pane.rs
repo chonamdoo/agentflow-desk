@@ -1,6 +1,6 @@
 use crate::theme::{component_size, dim};
 use crate::ui_components::{
-    render_fill_column_wide, render_fixed_column_md, render_row_between, render_section_stack,
+    render_fill_column_wide, render_fixed_column_md, render_section_stack,
     render_wrap_row, render_wrap_row_between, render_wrap_row_between_clamped,
     render_wrap_row_between_tight_clamped, render_wrap_row_tight_clamped,
 };
@@ -3069,18 +3069,14 @@ impl SettingsPane {
         title: &'static str,
         description: Option<&str>,
     ) -> gpui::Div {
-        let mut card = div()
+        div()
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .p(px(space::S4U))
-            .rounded(px(radius::LG))
-            .bg(rgb(palette.s1))
-            .border(px(border::HAIRLINE))
-            .border_color(rgba(palette.line))
+            .py(px(space::S2U))
             .flex()
             .flex_col()
-            .gap(px(space::S3U))
+            .gap(px(space::S1U))
             .child(
                 div()
                     .w_full()
@@ -3090,29 +3086,24 @@ impl SettingsPane {
                     .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_size(px(type_scale::BODY))
-                            .line_height(px(type_scale::LH_BODY))
+                            .px(px(space::S2U))
+                            .text_size(px(type_scale::UI))
+                            .line_height(px(type_scale::LH_UI))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
+                            .text_color(rgb(palette.fg3))
                             .child(title),
                     )
                     .when_some(description.map(ToOwned::to_owned), |d, desc| {
                         d.child(
                             div()
+                                .px(px(space::S2U))
                                 .text_size(px(type_scale::XS2))
                                 .line_height(px(type_scale::LH_XS2))
-                                .text_color(rgb(palette.fg3))
+                                .text_color(rgb(palette.fg4))
                                 .child(desc),
                         )
                     }),
-            );
-        card = card.child(
-            div()
-                .w_full()
-                .h(px(border::HAIRLINE))
-                .bg(rgba(palette.line)),
-        );
-        card
+            )
     }
 
     fn render_setting_row(
@@ -7832,25 +7823,11 @@ this.spawn_update_action(cx, async move {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .w_full()
-            .max_w(px(crate::theme::settings_layout::CARD_MAX_WIDTH_PX))
+            .max_w(px(crate::theme::thread_layout::READING_MAX_WIDTH_PX))
             .min_w_0()
             .flex()
             .flex_col()
             .gap(px(space::S3U))
-            .child(
-                self.probe_children(
-                    "settings-header",
-                    render_row_between().child(
-                        div()
-                            .text_size(px(type_scale::BODY))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(
-                                lang.text("환경 및 상세 설정", "Environment and advanced settings"),
-                            ),
-                    ),
-                ),
-            )
             .when(!self.grouped_navigation, |root| {
                 root.child(self.probe_children("settings-tabs", tabs_bar))
             })

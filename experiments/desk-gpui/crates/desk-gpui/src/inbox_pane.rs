@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use desk_protocol::{
     AfAttachRetryRequest, BotApprovalCard, SessionToolApprovalRecord, ToolApprovalStatus,
 };
+use desk_ui_kit::lang_format;
 use gpui::{
     Animation, AnimationExt, App, Context, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, ParentElement, ScrollHandle, Styled, Window, div, prelude::*,
@@ -51,10 +52,12 @@ pub enum InboxViewMode {
 }
 
 impl InboxViewMode {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Sift => "모아 정하기",
-            Self::Sent => "보낸 것",
+    pub const fn label_for(self, lang: NaraDisplayLang) -> &'static str {
+        match (self, lang) {
+            (Self::Sift, NaraDisplayLang::Ko) => "모아 정하기",
+            (Self::Sift, NaraDisplayLang::En) => "Sift",
+            (Self::Sent, NaraDisplayLang::Ko) => "보낸 것",
+            (Self::Sent, NaraDisplayLang::En) => "Sent",
         }
     }
 }
@@ -223,12 +226,17 @@ pub(crate) fn is_sift_item_eligible(
     item.is_open() && item.can_approve_deny() && !item.is_question() && !is_question && !is_busy
 }
 
-pub(crate) fn sent_tab_label_for(count: usize) -> String {
+pub(crate) fn sent_tab_label_for_lang(count: usize, lang: NaraDisplayLang) -> String {
     if count == 0 {
-        InboxViewMode::Sent.label().to_string()
+        InboxViewMode::Sent.label_for(lang).to_string()
     } else {
-        format!("{} {count}", InboxViewMode::Sent.label())
+        format!("{} {count}", InboxViewMode::Sent.label_for(lang))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn sent_tab_label_for(count: usize) -> String {
+    sent_tab_label_for_lang(count, NaraDisplayLang::Ko)
 }
 
 pub(crate) fn normalize_sent_session_id(session_id: Option<&str>) -> Option<String> {
@@ -754,7 +762,7 @@ impl InboxPane {
     }
 
     pub fn sent_tab_label(&self) -> String {
-        sent_tab_label_for(self.sent_items.len())
+        sent_tab_label_for_lang(self.sent_items.len(), self.display_lang)
     }
 
     pub fn with_bot_question_answer_handler(mut self, handler: BotQuestionAnswerHandler) -> Self {
@@ -1144,77 +1152,24 @@ impl Render for InboxPane {
             self.visible_tool_approvals().to_vec();
         let visible_tool_count = visible_tool_cards.len();
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-        let (action_bg, action_fg) = primary_action_style(palette, true);
+        let (action_bg, _) = primary_action_style(palette, true);
 
-        let heading_text = if actionable > 0 {
-            format!("결정 {actionable}건이 기다립니다")
-        } else {
-            "확인이 필요한 항목이 없습니다".to_string()
-        };
-
-        let mut filter_row = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(space::S2U));
+        let mut filter_row = crate::ui_components::render_segmented_toggle_group(palette).w_full();
         for (ix, filter) in InboxFilter::ALL.iter().copied().enumerate() {
             let is_active = self.active_filter == filter;
-            let bot_matches = match filter {
-                InboxFilter::All | InboxFilter::Approval => bot_total_count + tool_total_count,
-                InboxFilter::Review | InboxFilter::Blocked => 0,
-            };
-            let count_for_filter = self
-                .open_items
-                .iter()
-                .filter(|item| filter.matches(item))
-                .count()
-                + bot_matches;
-            if filter != InboxFilter::All && count_for_filter == 0 && !is_active {
-                continue;
-            }
-            let chip_label = format!("{} {}", filter.label(), count_for_filter);
             filter_row = filter_row.child(
-                div()
-                    .id(("inbox-filter-pill", ix))
-                    .relative()
-                    .px(px(space::S3U))
-                    .py(px(space::legacy::PX5))
-                    .rounded_full()
-                    .bg(if is_active {
-                        action_bg
-                    } else {
-                        rgb(palette.s2)
-                    })
-                    .hover(|s| {
-                        if is_active {
-                            s.shadow(palette.lift_2())
-                        } else {
-                            s.bg(rgb(palette.s3)).shadow(palette.lift_2())
-                        }
-                    })
-                    .active(|s| s.shadow(palette.lift_1()))
-                    .border_1()
-                    .border_color(if is_active {
-                        action_bg
-                    } else {
-                        rgba(palette.line2)
-                    })
-                    .shadow(palette.lift_1())
-                    .text_size(px(type_scale::legacy::T11_5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if is_active {
-                        action_fg
-                    } else {
-                        rgb(palette.fg2)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_filter = filter;
-                        cx.notify();
-                    }))
-                    .child(chip_label),
+                crate::ui_components::render_segmented_toggle_item(
+                    ("inbox-filter-pill", ix),
+                    filter.label(),
+                    is_active,
+                    palette,
+                )
+                .flex_1()
+                .min_w_0()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.active_filter = filter;
+                    cx.notify();
+                })),
             );
         }
 
@@ -1223,79 +1178,115 @@ impl Render for InboxPane {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(space::S1_5U))
+            .justify_between()
+            .gap(px(space::S2U))
             .child(
-                nara_action_button(
-                    "inbox-mode-sift",
-                    InboxViewMode::Sift.label(),
-                    self.view_mode == InboxViewMode::Sift,
-                    false,
-                    palette,
-                )
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.view_mode = InboxViewMode::Sift;
-                    cx.notify();
-                })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        nara_action_button(
+                            "inbox-mode-sift",
+                            InboxViewMode::Sift.label_for(self.display_lang),
+                            self.view_mode == InboxViewMode::Sift,
+                            false,
+                            palette,
+                        )
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_mode = InboxViewMode::Sift;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        nara_action_button(
+                            "inbox-mode-sent",
+                            &self.sent_tab_label(),
+                            self.view_mode == InboxViewMode::Sent,
+                            false,
+                            palette,
+                        )
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_mode = InboxViewMode::Sent;
+                            if let Some(refresh) = &this.on_refresh_sent {
+                                refresh();
+                            }
+                            cx.notify();
+                        })),
+                    ),
             )
             .child(
-                nara_action_button(
-                    "inbox-mode-sent",
-                    &self.sent_tab_label(),
-                    self.view_mode == InboxViewMode::Sent,
-                    false,
-                    palette,
-                )
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.view_mode = InboxViewMode::Sent;
-                    if let Some(refresh) = &this.on_refresh_sent {
-                        refresh();
-                    }
-                    cx.notify();
-                })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .when(self.view_mode == InboxViewMode::Sift && actionable > 0, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(action_bg)
+                                .child(lang_format!(
+                                    self.display_lang,
+                                    "대기 {actionable}건",
+                                    "{actionable} pending"
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("inbox-refresh-btn")
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S1U))
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .cursor_pointer()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.view_mode == InboxViewMode::Sent {
+                                    if let Some(refresh) = &this.on_refresh_sent {
+                                        refresh();
+                                    }
+                                } else {
+                                    (this.on_recheck)();
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon_svg(
+                                IconName::Refresh,
+                                component_size::ICON_SM,
+                                Hsla::from(rgb(palette.fg2)),
+                            ))
+                            .child(self.display_lang.text("새로고침", "Refresh")),
+                    ),
             );
-
         let header = div()
             .flex_shrink_0()
+            .w_full()
             .flex()
-            .flex_col()
-            .gap(px(space::S3U))
+            .justify_center()
             .px(px(space::S6U))
-            .pt(px(space::S5U))
-            .pb(px(space::S3_5U))
+            .pt(px(space::S4U))
+            .pb(px(space::S4U))
             .child(
                 div()
                     .w_full()
-                    .min_w_0()
+                    .max_w(px(crate::theme::thread_layout::READING_MAX_WIDTH_PX))
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
                     .gap(px(space::S3U))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .max_w_full()
-                            .text_size(px(type_scale::legacy::T22))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(heading_text),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .text_color(rgb(palette.fg3))
-                            .child("승인 · 질문 · 충돌 · 병합 결정"),
+                    .child(mode_tabs)
+                    .when(
+                        self.view_mode == InboxViewMode::Sift && combined_total > 0,
+                        |d| d.child(filter_row),
                     ),
-            )
-            .child(mode_tabs)
-            .when(
-                self.view_mode == InboxViewMode::Sift && combined_total > 0,
-                |d| d.child(filter_row),
             );
 
         let mut root = div()
@@ -1507,7 +1498,16 @@ impl Render for InboxPane {
                     .child(crate::ui_components::render_block_scroll_viewport(
                         "inbox-items-list",
                         &self.scroll_handle,
-                        queue_col,
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(crate::theme::thread_layout::READING_MAX_WIDTH_PX))
+                                    .child(queue_col),
+                            ),
                     )),
             );
         }
@@ -1641,7 +1641,16 @@ fn render_sent_items_view(
         .child(crate::ui_components::render_block_scroll_viewport(
             "inbox-sent-list",
             &pane.scroll_handle,
-            col,
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(crate::theme::thread_layout::READING_MAX_WIDTH_PX))
+                        .child(col),
+                ),
         ))
 }
 
@@ -3613,6 +3622,9 @@ mod tests {
 
         assert_eq!(sent_tab_label_for(0), "보낸 것");
         assert_eq!(sent_tab_label_for(3), "보낸 것 3");
+        assert_eq!(sent_tab_label_for_lang(0, NaraDisplayLang::En), "Sent");
+        assert_eq!(sent_tab_label_for_lang(3, NaraDisplayLang::En), "Sent 3");
+        assert_eq!(InboxViewMode::Sift.label_for(NaraDisplayLang::En), "Sift");
     }
 
     #[test]

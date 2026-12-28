@@ -10,6 +10,13 @@ use super::{
     render_card_shell, render_part_label, render_skeleton_bar,
 };
 
+pub enum NaraRowLeading {
+    None,
+    StatusDot,
+    Icon(IconName),
+    Element(AnyElement),
+}
+
 pub struct NaraRow {
     pub title: String,
     pub subtitle: String,
@@ -21,12 +28,20 @@ pub struct NaraRow {
 }
 
 pub fn nara_row(row: NaraRow, palette: &ThemePalette) -> Div {
+    nara_row_with_leading(row, NaraRowLeading::StatusDot, palette)
+}
+
+pub fn nara_row_with_leading(
+    row: NaraRow,
+    leading: NaraRowLeading,
+    palette: &ThemePalette,
+) -> Div {
     if row.part_state == PartState::Loading {
         return div()
             .w_full()
-            .min_h(px(nara_layout::HOST_SERVER_ROW_HEIGHT_PX))
-            .px(px(space::S2_5U))
-            .py(px(space::S1_5U))
+            .min_h(px(component_size::CONTROL_MD))
+            .px(px(space::S2U))
+            .py(px(space::S2U))
             .flex()
             .items_center()
             .child(render_skeleton_bar(palette));
@@ -35,8 +50,8 @@ pub fn nara_row(row: NaraRow, palette: &ThemePalette) -> Div {
         Some(slot) => div().flex_shrink_0().child(slot),
         None => div()
             .flex_shrink_0()
-            .text_size(px(type_scale::XS2))
-            .line_height(px(type_scale::LH_XS2))
+            .text_size(px(type_scale::UI))
+            .line_height(px(type_scale::LH_UI))
             .text_color(if row.waiting {
                 rgb(palette.needs)
             } else {
@@ -44,17 +59,9 @@ pub fn nara_row(row: NaraRow, palette: &ThemePalette) -> Div {
             })
             .child(row.trailing),
     };
-    let base = div()
-        .w_full()
-        .min_h(px(nara_layout::HOST_SERVER_ROW_HEIGHT_PX))
-        .px(px(space::S2_5U))
-        .py(px(space::S1_5U))
-        .rounded(px(radius::SM))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(space::S2U))
-        .child(
+    let leading_el = match leading {
+        NaraRowLeading::None => None,
+        NaraRowLeading::StatusDot => Some(
             div()
                 .size(px(nara_layout::STATUS_DOT_PX))
                 .flex_shrink_0()
@@ -65,33 +72,77 @@ pub fn nara_row(row: NaraRow, palette: &ThemePalette) -> Div {
                     rgb(palette.needs)
                 } else {
                     rgb(palette.fg4)
-                }),
-        )
+                })
+                .into_any_element(),
+        ),
+        NaraRowLeading::Icon(icon) => Some(
+            div()
+                .size(px(component_size::ICON_LG))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon_svg(
+                    icon,
+                    component_size::ICON_MD,
+                    Hsla::from(rgb(if row.part_state == PartState::Failed {
+                        palette.failed
+                    } else {
+                        palette.fg3
+                    })),
+                ))
+                .into_any_element(),
+        ),
+        NaraRowLeading::Element(el) => Some(
+            div()
+                .size(px(component_size::ICON_LG))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(el)
+                .into_any_element(),
+        ),
+    };
+    let has_subtitle = !row.subtitle.is_empty();
+    let mut text_col = div()
+        .flex_1()
+        .min_w(px(nara_layout::ZERO_PX))
+        .flex()
+        .flex_col()
         .child(
             div()
-                .flex_1()
-                .min_w(px(nara_layout::ZERO_PX))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(type_scale::UI))
-                        .line_height(px(type_scale::LH_UI))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(row.state.text_color(palette, row.waiting))
-                        .child(row.title),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .text_color(rgb(palette.fg4))
-                        .child(row.subtitle),
-                ),
-        )
-        .child(trailing_el);
+                .truncate()
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(row.state.text_color(palette, row.waiting))
+                .child(row.title),
+        );
+    if has_subtitle {
+        text_col = text_col.child(
+            div()
+                .truncate()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .text_color(rgb(palette.fg3))
+                .child(row.subtitle),
+        );
+    }
+    let mut base = div()
+        .w_full()
+        .min_h(px(component_size::CONTROL_MD))
+        .px(px(space::S2U))
+        .py(px(if has_subtitle { space::S2U } else { space::S1U }))
+        .rounded(px(radius::MD))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S3U));
+    if let Some(el) = leading_el {
+        base = base.child(el);
+    }
+    let base = base.child(text_col).child(trailing_el);
     apply_nara_row_style(base, row.state, palette)
 }
 

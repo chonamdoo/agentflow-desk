@@ -40,7 +40,6 @@ actions!(desk_global_search, [GlobalSearchPaste]);
 
 const SEARCH_DEBOUNCE_MS: u64 = 220;
 const SEARCH_PAGE_LIMIT: u32 = 50;
-const MODAL_MAX_WIDTH_PX: f32 = dim::legacy::D760;
 const MODAL_MAX_HEIGHT_PX: f32 = dim::legacy::D580;
 const SNIPPET_MAX_CHARS: usize = 180;
 
@@ -103,6 +102,7 @@ pub fn hit_kind_label(kind: &str, tool_kind: Option<&str>, lang: NaraDisplayLang
     }
 }
 
+#[cfg(test)]
 pub fn hit_kind_label_ko(kind: &str, tool_kind: Option<&str>) -> &'static str {
     hit_kind_label(kind, tool_kind, NaraDisplayLang::Ko)
 }
@@ -115,6 +115,7 @@ pub fn role_label(role: &str, lang: NaraDisplayLang) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub fn role_label_ko(role: &str) -> &'static str {
     role_label(role, NaraDisplayLang::Ko)
 }
@@ -213,6 +214,7 @@ pub fn filter_search_hits<'a>(
     filter_search_hits_with_archived(hits, sessions, provider_filter, kind_filter, true)
 }
 
+#[cfg(test)]
 pub fn filter_search_hits_with_archived<'a>(
     hits: &'a [ServerTranscriptSearchHit],
     sessions: &HashMap<String, SearchSessionMeta>,
@@ -255,6 +257,7 @@ pub fn session_matches_status_filter(
     }
 }
 
+#[cfg(test)]
 pub fn filter_search_hits_with_lang<'a>(
     hits: &'a [ServerTranscriptSearchHit],
     sessions: &HashMap<String, SearchSessionMeta>,
@@ -328,6 +331,7 @@ pub fn collect_location_counts(
     collect_location_counts_with_archived(hits, sessions, provider_filter, true)
 }
 
+#[cfg(test)]
 pub fn collect_location_counts_with_archived(
     hits: &[ServerTranscriptSearchHit],
     sessions: &HashMap<String, SearchSessionMeta>,
@@ -2183,12 +2187,12 @@ pub fn build_global_search_card_shell(
 ) -> Div {
     div()
         .w_full()
-        .max_w(px(MODAL_MAX_WIDTH_PX))
+        .max_w(px(crate::theme::thread_layout::READING_MAX_WIDTH_PX))
         .h_full()
         .max_h(px(MODAL_MAX_HEIGHT_PX))
         .min_h(px(dim::legacy::D260))
         .rounded(px(radius::XL))
-        .bg(rgb(palette.s1))
+        .bg(rgb(palette.bg))
         .border_1()
         .border_color(rgba(palette.line2))
         .shadow(palette.lift_3())
@@ -2208,7 +2212,7 @@ pub fn build_global_search_card_shell(
                 .gap(px(space::S2_5U))
                 .child(icon_svg(
                     IconName::Search,
-                    15.0,
+                    component_size::ICON_MD,
                     Hsla::from(rgb(palette.fg3)),
                 ))
                 .child(header_input_row),

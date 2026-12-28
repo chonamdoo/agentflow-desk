@@ -15,7 +15,7 @@ use gpui::{
 
 use crate::icons::brand_logo_with_ring;
 use crate::theme::{
-    ThemePalette, nara_layout, opacity, radius, space, transparent, type_scale, with_alpha,
+    ThemePalette, nara_layout, radius, space, transparent, type_scale, with_alpha,
 };
 
 pub use bot_face::{
@@ -25,9 +25,9 @@ pub use bot_face::{
 };
 pub use chat_parts::{
     NaraAskCard, NaraFlowStep, NaraInputBar, NaraMessage, NaraNote, NaraOutputTile, NaraRunLine,
-    nara_ask, nara_flow, nara_input, nara_msg, nara_note, nara_note_with_actions,
-    nara_note_with_detail_and_actions, nara_out, nara_out_with_slots, nara_run,
-    should_show_queued_after_turn,
+    nara_ask, nara_flow, nara_input, nara_msg, nara_note,
+    nara_note_with_actions, nara_note_with_detail_and_actions, nara_out, nara_out_with_slots,
+    nara_run, should_show_queued_after_turn,
 };
 pub use copy_labels::{
     NaraAutonomyLevel, NaraLimitResumeReason, NaraSentItem, NaraSentStatus, NaraStalledReason,
@@ -74,11 +74,12 @@ pub use usage_overlay::{
     usage_range_dates,
 };
 pub use work_parts::{
-    NaraCalItem, NaraFormRow, NaraHistRow, NaraNumCard, NaraPickMenu, NaraRow, NaraSentRow,
-    NaraSiftCard, NaraStopControl, NaraViewFrame, nara_cal, nara_cal_with_slots, nara_form,
-    nara_form_with_slot, nara_hist, nara_hist_with_actions, nara_num, nara_num_with_body,
-    nara_pick, nara_pick_with_slot, nara_row, nara_sent, nara_sent_with_actions, nara_sift,
-    nara_sift_with_actions, nara_stop, nara_stop_inline, nara_view, nara_view_with_slots,
+    NaraCalItem, NaraFormRow, NaraHistRow, NaraNumCard, NaraPickMenu, NaraRow, NaraRowLeading,
+    NaraSentRow, NaraSiftCard, NaraStopControl, NaraViewFrame, nara_cal, nara_cal_with_slots,
+    nara_form, nara_form_with_slot, nara_hist, nara_hist_with_actions, nara_num,
+    nara_num_with_body, nara_pick, nara_pick_with_slot, nara_row, nara_row_with_leading,
+    nara_sent, nara_sent_with_actions, nara_sift, nara_sift_with_actions, nara_stop,
+    nara_stop_inline, nara_view, nara_view_with_slots,
 };
 
 pub use crate::theme::nara_layout::{
@@ -829,8 +830,22 @@ pub fn render_scroll_fade_overlay(
     edges: ScrollFadeEdges,
     palette: &ThemePalette,
 ) -> Vec<AnyElement> {
+    render_scroll_fade_overlay_with_heights(
+        edges,
+        nara_layout::TOP_FADE_HEIGHT_PX,
+        nara_layout::BOTTOM_FADE_HEIGHT_PX,
+        palette.bg,
+    )
+}
+
+pub fn render_scroll_fade_overlay_with_heights(
+    edges: ScrollFadeEdges,
+    top_height_px: f32,
+    bottom_height_px: f32,
+    surface_bg: u32,
+) -> Vec<AnyElement> {
     let mut overlays = Vec::new();
-    let fade_top = with_alpha(palette.bg, (opacity::SCRIM * 255.0) as u8);
+    let fade_edge = with_alpha(surface_bg, 0xff);
     if edges.top {
         overlays.push(
             div()
@@ -838,10 +853,10 @@ pub fn render_scroll_fade_overlay(
                 .top(px(nara_layout::ZERO_PX))
                 .left(px(nara_layout::ZERO_PX))
                 .right(px(nara_layout::ZERO_PX))
-                .h(px(nara_layout::TOP_FADE_HEIGHT_PX))
+                .h(px(top_height_px))
                 .bg(gpui::linear_gradient(
                     180.0,
-                    gpui::linear_color_stop(fade_top, 0.0),
+                    gpui::linear_color_stop(fade_edge, 0.0),
                     gpui::linear_color_stop(transparent(), 1.0),
                 ))
                 .into_any_element(),
@@ -854,10 +869,10 @@ pub fn render_scroll_fade_overlay(
                 .bottom(px(nara_layout::ZERO_PX))
                 .left(px(nara_layout::ZERO_PX))
                 .right(px(nara_layout::ZERO_PX))
-                .h(px(nara_layout::BOTTOM_FADE_HEIGHT_PX))
+                .h(px(bottom_height_px))
                 .bg(gpui::linear_gradient(
                     0.0,
-                    gpui::linear_color_stop(fade_top, 0.0),
+                    gpui::linear_color_stop(fade_edge, 0.0),
                     gpui::linear_color_stop(transparent(), 1.0),
                 ))
                 .into_any_element(),

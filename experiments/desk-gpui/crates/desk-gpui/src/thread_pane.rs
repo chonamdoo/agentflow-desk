@@ -58,7 +58,7 @@ use session_tool_approvals::{
 use crate::a2ui_card_view::render_unstored_card;
 use crate::completion_check;
 use crate::composer::{
-    COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerChrome, ComposerDragState,
+    ComposerAttachment, ComposerBuffer, ComposerChrome, ComposerDragState,
     ComposerSendButton, ComposerToolHost, CursorBlink, add_composer_attachments,
     add_composer_clipboard_images, build_composer_text_runs, clamp_composer_scroll,
     cleanup_clipboard_temp_attachment, clipboard_item_images, composer_chrome,
@@ -10080,9 +10080,14 @@ impl gpui::Element for ComposerInputHook {
                         }
                     }
                 };
-                let height = (shaped_height + px(space::both_sides(THREAD_COMPOSER_PAD_Y_PX)))
+        let max_h = crate::composer::composer_max_height_px(
+            f32::from(window.viewport_size().height),
+            THREAD_COMPOSER_MIN_HEIGHT_PX,
+            200.0,
+        );
+        let height = (shaped_height + px(space::both_sides(THREAD_COMPOSER_PAD_Y_PX)))
                     .max(px(THREAD_COMPOSER_MIN_HEIGHT_PX))
-                    .min(px(COMPOSER_MAX_HEIGHT_PX));
+                    .min(px(max_h));
                 size(width, height)
             },
         );
@@ -11779,40 +11784,122 @@ impl Render for ThreadPane {
                 .text_color(rgb(palette.fg3))
                 .child("기록 불러오는 중…")
         } else if item_count == 0 {
-            let (empty_heading, empty_hint) = if self.is_search_filtering() {
-                (
-                    "일치하는 대화가 없습니다".to_string(),
-                    "다른 검색어를 입력하거나 Esc로 검색을 닫아 보세요.",
-                )
-            } else if self.new_task_draft {
-                new_task_empty_copy(self.new_task_project_name.as_deref())
+            if self.is_search_filtering() {
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(space::S1_5U))
+                    .px(px(space::S6U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child("일치하는 대화가 없습니다"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .text_color(rgb(palette.fg4))
+                            .child("다른 검색어를 입력하거나 Esc로 검색을 닫아 보세요."),
+                    )
             } else {
-                (
-                    "대화 기록이 아직 없습니다".to_string(),
-                    "아래 입력창에 지시를 입력해 바로 시작하세요.",
-                )
-            };
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(space::S1_5U))
-                .px(px(space::S6U))
-                .child(
-                    div()
-                        .text_size(px(type_scale::legacy::T14_5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg2))
-                        .child(empty_heading),
-                )
-                .child(
-                    div()
-                        .text_size(px(type_scale::UI))
-                        .text_color(rgb(palette.fg4))
-                        .child(empty_hint),
-                )
+                let lang = self.display_lang;
+                let (empty_title, empty_subtitle) = if self.new_task_draft {
+                    new_task_empty_copy(self.new_task_project_name.as_deref())
+                } else {
+                    (
+                        lang.text("무엇을 할까요?", "What should we do?").to_string(),
+                        lang.text(
+                            "말로 적으면 돼요. 코딩이 아니어도 괜찮아요.",
+                            "Just describe it in plain words. It doesn't have to be coding.",
+                        ),
+                    )
+                };
+                let prompts = [
+                    lang.text(
+                        "저장할 때 앱이 죽는 원인 찾기",
+                        "Find why the app crashes when saving",
+                    ),
+                    lang.text(
+                        "이번 주 미납 정리하기",
+                        "Organize unpaid invoices this week",
+                    ),
+                    lang.text("10분 영상으로 줄이기", "Trim this down to a 10-minute video"),
+                ];
+                let mut pills = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .pt(px(space::S6U));
+                for (ix, prompt) in prompts.iter().enumerate() {
+                    let prompt_text = (*prompt).to_string();
+                    pills = pills.child(
+                        div()
+                            .id(("thread-empty-prompt", ix))
+                            .h(px(component_size::CONTROL_SM))
+                            .px(px(space::S2_5U))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(type_scale::UI))
+                            .text_color(rgb(palette.fg2))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if !this.can_send() || this.is_turn_active() {
+                                    return;
+                                }
+                                if this.has_unsent_draft() {
+                                    this.merge_composer_prefill(&prompt_text, cx);
+                                } else {
+                                    this.write_composer_text(&prompt_text, cx);
+                                }
+                                this.focus_handle.focus(window);
+                                cx.notify();
+                            }))
+                            .child(*prompt),
+                    );
+                }
+                div()
+                    .flex_1()
+                    .w_full()
+                    .pt(px(space::S9U + space::S4U))
+                    .px(px(space::S6U))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::H2))
+                                    .line_height(px(type_scale::LH_H2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(empty_title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::BODY))
+                                    .line_height(px(type_scale::LH_BODY))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(empty_subtitle),
+                            )
+                            .child(pills),
+                    )
+            }
         } else {
             let pane_entity = cx.entity().clone();
             let (top, bottom) = if self.visible_subagents().is_some()
@@ -11823,6 +11910,20 @@ impl Render for ThreadPane {
             } else {
                 (space::S4U, spacing::CHAT_TAIL_BREATHING_PX)
             };
+            let active_list = self.active_list_state();
+            let top_scroll = active_list.logical_scroll_top();
+            let center_fade_edges = crate::ui_components::nara::ScrollFadeEdges {
+                top: top_scroll.item_ix > 0
+                    || f32::from(top_scroll.offset_in_item)
+                        > crate::theme::nara_layout::OVERFLOW_FADE_THRESHOLD_PX,
+                bottom: show_jump,
+            };
+            let center_fades = crate::ui_components::nara::render_scroll_fade_overlay_with_heights(
+                center_fade_edges,
+                crate::theme::nara_layout::CENTER_TOP_FADE_HEIGHT_PX,
+                crate::theme::nara_layout::CENTER_BOTTOM_FADE_HEIGHT_PX,
+                palette.bg,
+            );
             render_fill_column_clip()
                 .when_some(self.layout_probe.clone(), |el, probe| {
                     el.on_children_prepainted(move |children, _, _| {
@@ -11839,7 +11940,12 @@ impl Render for ThreadPane {
                     })
                 })
                 .child(
-                    list(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(top + bottom))
+                        .w_full()
+                        .child(list(
                         self.active_list_state().clone(),
                         move |visible_ix, _window, cx| {
                             let (
@@ -12062,11 +12168,11 @@ impl Render for ThreadPane {
                             }
                         },
                     )
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
+                    .size_full()
                     .pt(px(top))
                     .pb(px(bottom)),
+                    )
+                    .children(center_fades),
                 )
                 .when(show_jump, |body| {
                     body.child(
@@ -12670,14 +12776,8 @@ impl Render for ThreadPane {
                 text: self.composer.text().to_string(),
                 placeholder: if let Some(prompt) = self.question_dock.current_prompt() {
                     crate::ui_components::nara::question_dock_placeholder(prompt).into()
-                } else if self.new_task_draft {
-                    if self.new_task_project_name.is_some() {
-                        "이 프로젝트 PM에게 새 작업을 지시하세요…".into()
-                    } else {
-                        "PM에게 새 작업을 지시하세요…".into()
-                    }
                 } else {
-                    "메시지 또는 작업을 입력하세요…".into()
+                    self.display_lang.text("이어서 시키기", "Ask to follow up").into()
                 },
                 selected: self.composer.selected_range(),
                 cursor_utf8: self.composer.cursor_utf8(),
@@ -13013,19 +13113,43 @@ impl Render for ThreadPane {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .justify_end()
+                        .justify_start()
                         .gap(px(space::S2U))
                         .child(
                             div()
+                                .id(("thread-inline-approve", ix))
+                                .h(px(component_size::CONTROL_MD))
+                                .flex_shrink_0()
+                                .px(px(space::S3_5U))
+                                .rounded(px(radius::MD))
+                                .bg(approve_bg)
+                                .when(can_approve, |s| {
+                                    s.hover(|h| h.opacity(crate::theme::opacity::HOVER))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.answer_approval_card(&approve_card, true, cx);
+                                        }))
+                                })
+                                .when(!can_approve, |s| s.opacity(crate::theme::opacity::DISABLED))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(type_scale::UI))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(approve_fg)
+                                .whitespace_nowrap()
+                                .child("승인"),
+                        )
+                        .child(
+                            div()
                                 .id(("thread-inline-reject", ix))
-                                .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                .h(px(component_size::CONTROL_MD))
                                 .flex_shrink_0()
                                 .px(px(space::S3_5U))
                                 .rounded(px(radius::MD))
                                 .bg(reject_bg)
                                 .when(can_reject, |s| {
-                                    s.hover(|h| h.shadow(palette.lift_2()))
-                                        .active(|a| a.shadow(palette.lift_1()))
+                                    s.hover(|h| h.opacity(crate::theme::opacity::HOVER))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.answer_approval_card(&reject_card, false, cx);
@@ -13037,38 +13161,11 @@ impl Render for ThreadPane {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(type_scale::legacy::T12))
+                                .text_size(px(type_scale::UI))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(reject_fg)
                                 .whitespace_nowrap()
                                 .child("거절"),
-                        )
-                        .child(
-                            div()
-                                .id(("thread-inline-approve", ix))
-                                .h(px(component_size::INLINE_ACTION_HEIGHT))
-                                .flex_shrink_0()
-                                .px(px(space::S3_5U))
-                                .rounded(px(radius::MD))
-                                .bg(approve_bg)
-                                .when(can_approve, |s| {
-                                    s.hover(|h| h.shadow(palette.lift_2()))
-                                        .active(|a| a.shadow(palette.lift_1()))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.answer_approval_card(&approve_card, true, cx);
-                                        }))
-                                })
-                                .when(!can_approve, |s| s.opacity(crate::theme::opacity::DISABLED))
-                                .shadow(palette.lift_1())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(type_scale::legacy::T12))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(approve_fg)
-                                .whitespace_nowrap()
-                                .child("승인"),
                         );
                     let card = crate::ui_components::nara::nara_ask(
                         crate::ui_components::nara::NaraAskCard {

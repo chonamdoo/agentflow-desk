@@ -22,6 +22,10 @@ use crate::theme::{
 
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 pub const COMPOSER_MAX_HEIGHT_PX: f32 = 160.0;
+
+pub fn composer_max_height_px(viewport_height_px: f32, min_height_px: f32, cap_px: f32) -> f32 {
+    (viewport_height_px * 0.32).clamp(min_height_px, cap_px)
+}
 pub const DEFAULT_COMPOSER_MAX_BYTES: usize = 256 * 1024;
 pub const MAX_SINGLE_LINE_CANVAS_BYTES: usize = 4 * 1024;
 pub const MAX_MULTILINE_CANVAS_BYTES: usize = 64 * 1024;
@@ -2080,7 +2084,7 @@ impl ComposerLayout {
         div()
             .size(px(self.button()))
             .flex_shrink_0()
-            .rounded(px(radius::LG))
+            .rounded_full()
             .flex()
             .items_center()
             .justify_center()
@@ -2354,7 +2358,7 @@ pub(crate) fn render_composer_card(palette: &ThemePalette, layout: ComposerLayou
         .max_w(px(crate::theme::thread_layout::READING_MAX_WIDTH_PX))
         .px(px(layout::INSET))
         .pt(px(if layout.full {
-            layout::PAD_TOP
+            space::legacy::PX15
         } else {
             layout::PAD_TOP_COMPACT
         }))
@@ -2647,7 +2651,7 @@ pub(crate) fn render_attach_button(
                 IconName::Plus
             },
             component_size::ICON_LG,
-            Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg })),
+            Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg3 })),
         ));
     if !disabled {
         let on_click = Rc::new(on_click);
