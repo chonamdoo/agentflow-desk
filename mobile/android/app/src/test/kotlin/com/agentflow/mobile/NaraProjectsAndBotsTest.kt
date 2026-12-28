@@ -237,6 +237,7 @@ class NaraProjectsAndBotsTest {
         val workspace = WorkspaceViewModel(StubWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
         val opened = mutableListOf<Pair<String, String>>()
         val drawers = mutableListOf<ProjectDrawer>()
+        var searchClicks = 0
         var selected by mutableStateOf<String?>(null)
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
@@ -250,7 +251,7 @@ class NaraProjectsAndBotsTest {
                     scope = host.scope,
                     workspace = workspace,
                     onRefresh = {},
-                    onSearch = {},
+                    onSearch = { searchClicks++ },
                     onRequest = {},
                     onSession = { id, name -> opened += id to name },
                     onEvidence = {},
@@ -265,6 +266,13 @@ class NaraProjectsAndBotsTest {
 
         compose.onNodeWithTag("project-drawer-button").assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals(listOf(ProjectDrawer.MENU), drawers) }
+        compose.onAllNodesWithText("전체 대화 검색").assertCountEquals(0)
+        compose.onNodeWithContentDescription("프로젝트 · 대화 이름 검색").assertIsDisplayed()
+        compose.onNodeWithText("필터 및 작업").performClick()
+        compose.onNodeWithText("전체 대화 검색").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(1, searchClicks) }
+        compose.onNodeWithText("필터 및 작업").performClick()
+        compose.onAllNodesWithText("전체 대화 검색").assertCountEquals(0)
         compose.onNodeWithTag("project-filter-all").assertIsDisplayed()
         compose.onNodeWithTag("project-filter-running").assertIsDisplayed()
         compose.onNodeWithTag("project-filter-waiting").assertIsDisplayed()
@@ -278,6 +286,8 @@ class NaraProjectsAndBotsTest {
 
         compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasSetTextAction())
         compose.onNode(hasSetTextAction()).performTextInput("승인 대화 3")
+        compose.onNodeWithText("전체 대화에서 '승인 대화 3' 찾기").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(2, searchClicks) }
         compose.onNodeWithText("확인 필요 1").assertIsDisplayed()
         compose.onNodeWithTag("project-group-needs-you-toggle").assertDoesNotExist()
 

@@ -335,14 +335,29 @@ internal fun WorkspaceScreen(
                             }
                             connectionLine()
                         SearchInput("프로젝트 · 대화 이름 검색", query, { query = it })
+                        val trimmedQuery = query.trim()
+                        if (trimmedQuery.isNotEmpty()) {
+                            NaraRow(
+                                title = "전체 대화에서 '$trimmedQuery' 찾기",
+                                leading = {
+                                    Icon(
+                                        imageVector = DsIcons.Search,
+                                        contentDescription = null,
+                                        tint = tokens.fg2,
+                                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                    )
+                                },
+                                onClick = onSearch,
+                                modifier = Modifier.testTag("project-global-search-action"),
+                            )
+                        }
                         NaraConversationFilterCapsules(
                             selectedFilter = conversationFilter,
                             counts = projection.counts,
                             onSelect = { conversationFilter = it },
                             modifier = Modifier.padding(top = AgentFlowSpacing.s2u),
                         )
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            TextButton(onSearch) { Text("전체 대화 검색") }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                             TextButton(
                                 onClick = { showTools = !showTools },
                                 modifier = Modifier.semantics { stateDescription = if (showTools) "펼쳐짐" else "접힘" },
@@ -354,6 +369,7 @@ internal fun WorkspaceScreen(
                             WorkspaceChoices(ProjectListFilter.entries, filter, { it.label }, { filter = it })
                             Row(Modifier.horizontalScroll(rememberScrollState())) {
                                 TextButton({ show(ProjectForm.ADD) }, enabled = writable && !busy) { Text("프로젝트 추가") }
+                                TextButton(onSearch) { Text("전체 대화 검색") }
                                 TextButton(onAllWork) { Text("전체 작업 · PR") }
                             }
                         }
