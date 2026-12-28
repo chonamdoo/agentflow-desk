@@ -102,22 +102,12 @@ pub fn hit_kind_label(kind: &str, tool_kind: Option<&str>, lang: NaraDisplayLang
     }
 }
 
-#[cfg(test)]
-pub fn hit_kind_label_ko(kind: &str, tool_kind: Option<&str>) -> &'static str {
-    hit_kind_label(kind, tool_kind, NaraDisplayLang::Ko)
-}
-
 pub fn role_label(role: &str, lang: NaraDisplayLang) -> &'static str {
     match role.trim().to_ascii_lowercase().as_str() {
         "orchestrator" => lang.text("새 일반 대화", "General chat"),
         "pm" => "PM",
         _ => lang.text("에이전트", "Agent"),
     }
-}
-
-#[cfg(test)]
-pub fn role_label_ko(role: &str) -> &'static str {
-    role_label(role, NaraDisplayLang::Ko)
 }
 
 /// Maps a provider identifier to its canonical display name from the registry.

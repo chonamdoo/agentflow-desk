@@ -2878,6 +2878,66 @@ impl McpPreviewCache {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct GalleryInFlightKey {
+    connection_gen: u64,
+    project_id: String,
+    dir: String,
+}
+
+struct GalleryInFlightEntry {
+    request_id: u64,
+    latest_generation: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct GalleryInFlightState {
+    next_request_id: u64,
+    entries: HashMap<GalleryInFlightKey, GalleryInFlightEntry>,
+}
+
+struct GalleryInFlightGuard {
+    state: Arc<Mutex<GalleryInFlightState>>,
+    key: GalleryInFlightKey,
+    request_id: u64,
+    latest_generation: Arc<AtomicU64>,
+    active: bool,
+}
+
+impl GalleryInFlightGuard {
+    fn finish(&mut self) -> (bool, u64) {
+        self.active = false;
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let removed = if guard
+            .entries
+            .get(&self.key)
+            .is_some_and(|entry| entry.request_id == self.request_id)
+        {
+            guard.entries.remove(&self.key);
+            true
+        } else {
+            false
+        };
+        (removed, self.latest_generation.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for GalleryInFlightGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard
+            .entries
+            .get(&self.key)
+            .is_some_and(|entry| entry.request_id == self.request_id)
+        {
+            guard.entries.remove(&self.key);
+        }
+    }
+}
+
 pub struct BackendController {
     pub runtime: Arc<Runtime>,
     pub ui_tx: async_channel::Sender<BackendMsg>,
@@ -2919,6 +2979,7 @@ pub struct BackendController {
     last_bot_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
     last_bot_model_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
     in_flight_script_approvals: Arc<Mutex<HashSet<(u64, String)>>>,
+    in_flight_file_viewer_galleries: Arc<Mutex<GalleryInFlightState>>,
     read_only_script_conn_gen: Arc<Mutex<Option<u64>>>,
     computer_stream_slot: Arc<Mutex<Option<ComputerStream>>>,
     mcp_preview_cache: Arc<Mutex<McpPreviewCache>>,
@@ -3299,6 +3360,7 @@ impl BackendController {
             last_bot_patch_completed_at,
             last_bot_model_patch_completed_at,
             in_flight_script_approvals: Arc::new(Mutex::new(HashSet::new())),
+            in_flight_file_viewer_galleries: Arc::new(Mutex::new(GalleryInFlightState::default())),
             read_only_script_conn_gen: Arc::new(Mutex::new(None)),
             computer_stream_slot,
             mcp_preview_cache: Arc::new(Mutex::new(McpPreviewCache::default())),
@@ -3880,6 +3942,7 @@ impl BackendController {
         let attempt_gen = self.discovery_attempt_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.stop_managed_server_supervisor();
         self.trigger_manual_reconnect_reset();
+        self.clear_in_flight_file_viewer_galleries();
         let prev_mode = {
             let mut slot = self.client_slot.lock().expect("client slot");
             self.realtime_gen.fetch_add(1, Ordering::AcqRel);
@@ -4402,18 +4465,70 @@ impl BackendController {
         });
     }
 
+    pub fn clear_in_flight_file_viewer_galleries(&self) {
+        self.in_flight_file_viewer_galleries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .clear();
+    }
+
     pub fn load_file_viewer_gallery(&self, project_id: String, dir: String, generation: u64) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            return;
+        let (client, connection_gen) = {
+            let slot = self.client_slot.lock().expect("client");
+            let Some(client) = slot.clone() else {
+                return;
+            };
+            (client, self.realtime_gen.load(Ordering::Acquire))
         };
+        let key = GalleryInFlightKey {
+            connection_gen,
+            project_id: project_id.clone(),
+            dir: dir.clone(),
+        };
+        let (request_id, latest_generation) = {
+            let mut state = self
+                .in_flight_file_viewer_galleries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = state.entries.get_mut(&key) {
+                entry
+                    .latest_generation
+                    .fetch_max(generation, Ordering::AcqRel);
+                return;
+            }
+            state.next_request_id = state.next_request_id.wrapping_add(1);
+            let request_id = state.next_request_id;
+            let latest_generation = Arc::new(AtomicU64::new(generation));
+            state.entries.insert(
+                key.clone(),
+                GalleryInFlightEntry {
+                    request_id,
+                    latest_generation: Arc::clone(&latest_generation),
+                },
+            );
+            (request_id, latest_generation)
+        };
+        let mut guard = GalleryInFlightGuard {
+            state: self.in_flight_file_viewer_galleries.clone(),
+            key,
+            request_id,
+            latest_generation,
+            active: true,
+        };
+        let realtime_gen = self.realtime_gen.clone();
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client.file_viewer_gallery(&project_id, &dir).await;
+            let (_was_active, emit_generation) = guard.finish();
+            if realtime_gen.load(Ordering::Acquire) != connection_gen {
+                return;
+            }
             let _ = tx
                 .send(BackendMsg::FileViewerGalleryLoaded {
                     project_id,
                     dir,
-                    generation,
+                    generation: emit_generation,
                     result: res,
                 })
                 .await;
@@ -14059,6 +14174,7 @@ impl BackendController {
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         self.stop_managed_server_supervisor();
+        self.clear_in_flight_file_viewer_galleries();
         {
             let mut slot = self.client_slot.lock().expect("client slot");
             self.realtime_gen.fetch_add(1, Ordering::AcqRel);
@@ -26972,6 +27088,289 @@ Idle: 2
             assert!(rx.try_recv().is_err());
             assert_eq!(hits.load(Ordering::Acquire), 2);
         });
+
+        server.abort();
+        drop(backend);
+    }
+
+    #[test]
+    fn gallery_in_flight_coalesces_same_dir_and_clears_on_error_403_and_conn_change() {
+        use serde_json::json;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let third_started = Arc::new(tokio::sync::Notify::new());
+        let release_third = Arc::new(tokio::sync::Notify::new());
+        let cleared_started = Arc::new(tokio::sync::Notify::new());
+        let release_cleared = Arc::new(tokio::sync::Notify::new());
+        let stale_started = Arc::new(tokio::sync::Notify::new());
+        let release_stale = Arc::new(tokio::sync::Notify::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let requested_dirs = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let first_started_srv = first_started.clone();
+        let release_first_srv = release_first.clone();
+        let third_started_srv = third_started.clone();
+        let release_third_srv = release_third.clone();
+        let cleared_started_srv = cleared_started.clone();
+        let release_cleared_srv = release_cleared.clone();
+        let stale_started_srv = stale_started.clone();
+        let release_stale_srv = release_stale.clone();
+        let hits_srv = hits.clone();
+        let dirs_srv = requested_dirs.clone();
+        let (addr, server) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let first_started_c = first_started_srv.clone();
+                    let release_first_c = release_first_srv.clone();
+                    let third_started_c = third_started_srv.clone();
+                    let release_third_c = release_third_srv.clone();
+                    let cleared_started_c = cleared_started_srv.clone();
+                    let release_cleared_c = release_cleared_srv.clone();
+                    let stale_started_c = stale_started_srv.clone();
+                    let release_stale_c = release_stale_srv.clone();
+                    let hits_c = hits_srv.clone();
+                    let dirs_c = dirs_srv.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let dir = req
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .and_then(|path| path.split_once("dir="))
+                            .map(|(_, d)| d.split('&').next().unwrap_or(d).to_string())
+                            .unwrap_or_default();
+                        dirs_c.lock().expect("dirs").push(dir.clone());
+                        let hit = hits_c.fetch_add(1, Ordering::AcqRel) + 1;
+                        let (status, body) = if dir == "imgs" && hit == 1 {
+                            first_started_c.notify_one();
+                            release_first_c.notified().await;
+                            (
+                                "200 OK",
+                                json!({"dir": "imgs", "items": [], "truncated": false}).to_string(),
+                            )
+                        } else if dir == "other" {
+                            (
+                                "200 OK",
+                                json!({"dir": "other", "items": [], "truncated": false}).to_string(),
+                            )
+                        } else if dir == "err" {
+                            ("500 Internal Server Error", "boom".to_string())
+                        } else if dir == "revoked" {
+                            third_started_c.notify_one();
+                            release_third_c.notified().await;
+                            ("403 Forbidden", "denied".to_string())
+                        } else if dir == "cleared" {
+                            cleared_started_c.notify_one();
+                            release_cleared_c.notified().await;
+                            (
+                                "200 OK",
+                                json!({"dir": "cleared", "items": [], "truncated": false})
+                                    .to_string(),
+                            )
+                        } else if dir == "stale_conn" {
+                            stale_started_c.notify_one();
+                            release_stale_c.notified().await;
+                            (
+                                "200 OK",
+                                json!({"dir": "stale_conn", "items": [], "truncated": false})
+                                    .to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                json!({"dir": dir, "items": [], "truncated": false}).to_string(),
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (addr, server)
+        });
+
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&rt), tx);
+        let client =
+            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "t".repeat(32)).expect("c"))
+                .expect("client");
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+
+        rt.block_on(async {
+            backend.load_file_viewer_gallery("proj-1".into(), "imgs".into(), 1);
+            tokio::time::timeout(Duration::from_secs(3), first_started.notified())
+                .await
+                .expect("first gallery started");
+            backend.load_file_viewer_gallery("proj-1".into(), "imgs".into(), 3);
+            backend.load_file_viewer_gallery("proj-1".into(), "other".into(), 4);
+
+            let other_msg = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("other gallery msg")
+                .expect("msg");
+            assert!(matches!(
+                &other_msg,
+                BackendMsg::FileViewerGalleryLoaded { dir, generation: 4, result: Ok(_), .. }
+                    if dir == "other"
+            ));
+
+            release_first.notify_one();
+            let imgs_msg = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("imgs gallery msg")
+                .expect("msg");
+            assert!(matches!(
+                &imgs_msg,
+                BackendMsg::FileViewerGalleryLoaded { dir, generation: 3, result: Ok(_), .. }
+                    if dir == "imgs"
+            ));
+            assert!(rx.try_recv().is_err());
+
+            backend.load_file_viewer_gallery("proj-1".into(), "imgs".into(), 5);
+            let imgs_refetch = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("imgs refetch msg")
+                .expect("msg");
+            assert!(matches!(
+                &imgs_refetch,
+                BackendMsg::FileViewerGalleryLoaded { dir, generation: 5, result: Ok(_), .. }
+                    if dir == "imgs"
+            ));
+
+            backend.load_file_viewer_gallery("proj-1".into(), "err".into(), 6);
+            let err_msg = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("err gallery msg")
+                .expect("msg");
+            assert!(matches!(
+                &err_msg,
+                BackendMsg::FileViewerGalleryLoaded { dir, generation: 6, result: Err(_), .. }
+                    if dir == "err"
+            ));
+            backend.load_file_viewer_gallery("proj-1".into(), "err".into(), 7);
+            let err_retry = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("err retry msg")
+                .expect("msg");
+            assert!(matches!(
+                &err_retry,
+                BackendMsg::FileViewerGalleryLoaded { dir, generation: 7, result: Err(_), .. }
+                    if dir == "err"
+            ));
+
+            backend.load_file_viewer_gallery("proj-1".into(), "revoked".into(), 8);
+            tokio::time::timeout(Duration::from_secs(3), third_started.notified())
+                .await
+                .expect("revoked gallery started");
+            backend.clear_in_flight_file_viewer_galleries();
+            release_third.notify_one();
+            let revoked_msg = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("revoked gallery msg")
+                .expect("msg");
+            assert!(matches!(
+                &revoked_msg,
+                BackendMsg::FileViewerGalleryLoaded {
+                    dir,
+                    generation: 8,
+                    result: Err(desk_protocol::file_viewer::FileViewerClientError::AuthRevoked {
+                        status: 403,
+                        ..
+                    }),
+                    ..
+                } if dir == "revoked"
+            ));
+
+            backend.load_file_viewer_gallery("proj-1".into(), "cleared".into(), 11);
+            tokio::time::timeout(Duration::from_secs(3), cleared_started.notified())
+                .await
+                .expect("cleared gallery started");
+            backend.load_file_viewer_gallery("proj-1".into(), "cleared".into(), 12);
+            backend.clear_in_flight_file_viewer_galleries();
+            assert!(
+                backend
+                    .in_flight_file_viewer_galleries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entries
+                    .is_empty()
+            );
+            release_cleared.notify_one();
+            let cleared_msg = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("cleared gallery msg")
+                .expect("msg");
+            assert!(matches!(
+                &cleared_msg,
+                BackendMsg::FileViewerGalleryLoaded { dir, generation: 12, result: Ok(_), .. }
+                    if dir == "cleared"
+            ));
+
+            backend.load_file_viewer_gallery("proj-1".into(), "stale_conn".into(), 9);
+            tokio::time::timeout(Duration::from_secs(3), stale_started.notified())
+                .await
+                .expect("stale_conn started");
+            backend.realtime_gen.fetch_add(1, Ordering::AcqRel);
+            backend.clear_in_flight_file_viewer_galleries();
+            assert!(
+                backend
+                    .in_flight_file_viewer_galleries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entries
+                    .is_empty()
+            );
+            release_stale.notify_one();
+            backend.load_file_viewer_gallery("proj-1".into(), "imgs".into(), 10);
+            let fresh_conn_msg = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("fresh conn msg")
+                .expect("msg");
+            assert!(matches!(
+                &fresh_conn_msg,
+                BackendMsg::FileViewerGalleryLoaded { dir, generation: 10, result: Ok(_), .. }
+                    if dir == "imgs"
+            ));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(rx.try_recv().is_err());
+        });
+
+        let dirs = requested_dirs.lock().expect("dirs").clone();
+        assert_eq!(
+            dirs.iter().filter(|d| d.as_str() == "imgs").count(),
+            3,
+            "unexpected dirs: {dirs:?}"
+        );
+        assert_eq!(dirs.iter().filter(|d| d.as_str() == "other").count(), 1);
+        assert_eq!(dirs.iter().filter(|d| d.as_str() == "err").count(), 2);
+        assert_eq!(dirs.iter().filter(|d| d.as_str() == "revoked").count(), 1);
+        assert_eq!(dirs.iter().filter(|d| d.as_str() == "cleared").count(), 1);
+        assert_eq!(
+            dirs.iter().filter(|d| d.as_str() == "stale_conn").count(),
+            1
+        );
 
         server.abort();
         drop(backend);

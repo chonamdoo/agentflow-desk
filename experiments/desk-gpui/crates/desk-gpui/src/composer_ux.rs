@@ -808,21 +808,6 @@ impl ComposerInlineState {
         spans
     }
 
-    pub fn is_empty_for_shortcut(
-        &self,
-        raw_text_len: usize,
-        attachment_count: usize,
-        pending_attachments: usize,
-        selection_collapsed: bool,
-        ime_composing: bool,
-    ) -> bool {
-        raw_text_len == 0
-            && attachment_count == 0
-            && pending_attachments == 0
-            && selection_collapsed
-            && !ime_composing
-    }
-
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
@@ -1591,14 +1576,6 @@ impl ShortcutOs {
         match self {
             Self::Mac => "⇧↑",
             Self::Windows => "Shift+↑",
-        }
-    }
-
-    pub fn format_model_effort_hint(self, model_and_effort: &str, can_cycle: bool) -> String {
-        if can_cycle {
-            format!("{model_and_effort}  {}", self.effort_cycle_label())
-        } else {
-            model_and_effort.to_string()
         }
     }
 }
