@@ -46,7 +46,7 @@ async function createProjectlessClient(
     inbox: [],
     sessions: buildSessions(template),
     roleSessions: { orchestrator: null, pms: {} },
-    af: { projects: [] },
+    af: { projects: [], cards: [], runs: [] },
   };
   return {
     ...baseClient,

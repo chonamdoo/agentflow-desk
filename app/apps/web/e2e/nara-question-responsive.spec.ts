@@ -635,7 +635,75 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       .evaluate((el) => el.getBoundingClientRect().height);
     expect(boxHeight).toBeLessThanOrEqual(84);
 
+    const newLandscapeOverlaps = await page
+      .locator(".message-tools")
+      .first()
+      .evaluate((el) => {
+        const rects = Array.from(el.querySelectorAll("button"))
+          .map((btn) => btn.getBoundingClientRect())
+          .filter((r) => r.width > 0 && r.height > 0);
+        let overlaps = 0;
+        for (let i = 0; i < rects.length; i += 1) {
+          for (let j = i + 1; j < rects.length; j += 1) {
+            const a = rects[i]!;
+            const b = rects[j]!;
+            if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1) {
+              overlaps += 1;
+            }
+          }
+        }
+        return { count: rects.length, overlaps };
+      });
+    expect(newLandscapeOverlaps.count).toBeGreaterThanOrEqual(3);
+    expect(newLandscapeOverlaps.overlaps).toBe(0);
+
+    const projectless = await api<{ status: string; sessionId: string }>("POST", "/sessions", {
+      provider: "codex",
+      role: "agent",
+      purpose: "General chat E2E",
+      input: { text: "hello general" },
+    });
+    expect(projectless.status).toBe("started");
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${server.url}/sessions/${projectless.sessionId}`);
+    const generalSection = page.getByTestId("sidebar-general-chats-section");
+    await expect(generalSection).toBeVisible({ timeout: 20_000 });
+    await expect(generalSection).toContainText("General chat E2E");
+
+    await page.setViewportSize({ width: 667, height: 375 });
+    await expect(page.locator('[data-e810-shell="true"]')).toHaveAttribute(
+      "data-phone-landscape",
+      "true",
+    );
+    const sessionLandscapeOverlaps = await page
+      .locator(".message-tools")
+      .first()
+      .evaluate((el) => {
+        const rects = Array.from(el.querySelectorAll("button"))
+          .map((btn) => btn.getBoundingClientRect())
+          .filter((r) => r.width > 0 && r.height > 0);
+        let overlaps = 0;
+        for (let i = 0; i < rects.length; i += 1) {
+          for (let j = i + 1; j < rects.length; j += 1) {
+            const a = rects[i]!;
+            const b = rects[j]!;
+            if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1) {
+              overlaps += 1;
+            }
+          }
+        }
+        return { count: rects.length, overlaps };
+      });
+    expect(sessionLandscapeOverlaps.count).toBeGreaterThanOrEqual(3);
+    expect(sessionLandscapeOverlaps.overlaps).toBe(0);
+
     await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByTestId("mobile-nav-button").click();
+    await expect(page.getByTestId("sidebar-general-chats-section")).toBeVisible();
+    await expect(page.getByTestId("sidebar-general-chats-section")).toContainText("General chat E2E");
+    await page.keyboard.press("Escape");
+
     await page.goto(`${server.url}/search`);
     const searchInput = page.locator('input[type="search"]').first();
     await expect(searchInput).toBeVisible();
