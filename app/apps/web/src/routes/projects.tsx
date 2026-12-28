@@ -1,4 +1,4 @@
-import { isSideChatSession, type Session } from "@codeden/contracts";
+import type { Session } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { ChevronRight, Folder, FolderPlus, MessageSquare, Pin, PinOff, Plus, Search } from "lucide-react";
 import { StatusDot } from "@/components/common/status-dot";
@@ -6,10 +6,13 @@ import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { Button } from "@/components/ui/button";
 import { ageShort } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 import { useSnapshotData } from "@/lib/queries";
 import { useSessionActions } from "@/lib/session-actions";
-import { comparePinnedSessions, isSessionPinned } from "@/lib/session-filter";
+import {
+  comparePinnedSessions,
+  isActiveConversation,
+  isSessionPinned,
+} from "@/lib/session-filter";
 import { useUiStore } from "@/stores/ui";
 
 function PinnedProjectConversationRow({
@@ -67,15 +70,9 @@ export function ProjectsListPage() {
   const sessions = useSnapshotData((s) => s.sessions, []);
   const projectNames = new Map(projects.map((p) => [p.id, p.name]));
 
-  const activeConversations = sessions.filter(
-    (s) =>
-      (s.role === "agent" || s.role === "pm") &&
-      !s.archivedAt &&
-      !isSideChatSession(s) &&
-      !isWorkTaskSession(s),
-  );
-  const pinnedProjectConversations = activeConversations
-    .filter((s) => isSessionPinned(s) && s.projectId && projectNames.has(s.projectId))
+  const activeConversations = sessions.filter(isActiveConversation);
+  const pinnedConversations = activeConversations
+    .filter(isSessionPinned)
     .sort(comparePinnedSessions);
   const generalSessions = activeConversations
     .filter((s) => (!s.projectId || s.projectId.trim().length === 0) && !isSessionPinned(s))
@@ -126,7 +123,7 @@ export function ProjectsListPage() {
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto scroll-thin pb-[calc(var(--s8u)+var(--s4u))]">
-        {pinnedProjectConversations.length > 0 && (
+        {pinnedConversations.length > 0 && (
           <section
             aria-label={t("nav.pinnedConversations")}
             data-testid="projects-pinned-conversations-section"
@@ -134,14 +131,17 @@ export function ProjectsListPage() {
           >
             <div className="flex h-9 items-center gap-1.5 px-4 text-[length:var(--t-2xs)] font-medium text-[var(--fg3)]">
               <Pin className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>{`${t("nav.pinned")} · ${pinnedProjectConversations.length}`}</span>
+              <span>{`${t("nav.pinned")} · ${pinnedConversations.length}`}</span>
             </div>
             <div>
-              {pinnedProjectConversations.map((session) => (
+              {pinnedConversations.map((session) => (
                 <PinnedProjectConversationRow
                   key={session.id}
                   session={session}
-                  projectName={projectNames.get(session.projectId ?? "") ?? ""}
+                  projectName={
+                    (session.projectId ? projectNames.get(session.projectId) : undefined) ??
+                    t("nav.generalChats")
+                  }
                 />
               ))}
             </div>

@@ -6,6 +6,7 @@ import type {
   ReasoningEffort,
   SetupCheck,
 } from "@codeden/contracts";
+import { translate } from "@/lib/i18n";
 import { useLocaleStore } from "@/stores/locale";
 import { aliasFor, DEFAULT_MODEL_ID } from "./alias";
 
@@ -590,13 +591,29 @@ const normalize = (s: string) =>
 
 /** Lower is better; null when a search token matches nothing. */
 function scoreRow(row: ModelRow, tokens: string[], phrase: string): number | null {
+  const lang = isKoLocale() ? "ko" : "en";
   const label = normalize(row.model.label);
-  if (phrase === label || phrase === normalize(row.model.id)) return -100;
+  const localizedLabel =
+    lang === "ko"
+      ? normalize(localizeModelLabel(row.model.label, lang, (key, vars) => translate(lang, key, vars)))
+      : label;
+  const rawDescription = normalize(row.model.description ?? "");
+  const localizedDescription =
+    row.model.description && lang === "ko"
+      ? normalize(localizeModelDescription(row.model.description, lang))
+      : rawDescription;
+  if (phrase === label || phrase === localizedLabel || phrase === normalize(row.model.id)) {
+    return -100;
+  }
   const fields = [
     label,
     normalize(row.model.id),
     normalize(row.provider.displayName),
-    normalize(row.model.description ?? ""),
+    rawDescription,
+    ...(localizedLabel !== label ? [localizedLabel] : []),
+    ...(localizedDescription && localizedDescription !== rawDescription
+      ? [localizedDescription]
+      : []),
   ];
   let score = 0;
   for (const token of tokens) {

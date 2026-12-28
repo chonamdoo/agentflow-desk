@@ -1,5 +1,5 @@
 import {
-  type Session,
+  isSideChatSession,
   searchTerms,
   type TranscriptSearchHit,
   type TranscriptSearchRole,
@@ -39,12 +39,14 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { ageShort, ago } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
+import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 import { useProject, useSession, useSessionLookups, useSnapshotData } from "@/lib/queries";
 import { getRecallCopy } from "@/lib/recall";
 import {
   hitKindLabel,
   hitLinkSearch,
   roleBadge,
+  sessionMatchesSearchStatus,
   type TranscriptSearchFilters,
   type TranscriptSearchStatusFilter,
   useDebouncedValue,
@@ -55,7 +57,7 @@ import { glassDialogStyle, shellMetrics } from "@/lib/shell-metrics";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
-import { isSessionUnread, type PersistedReadState, useSessionReadStore } from "@/stores/session-read";
+import { useSessionReadStore } from "@/stores/session-read";
 import { useResolvedTheme } from "@/stores/theme";
 import { PageHeader } from "./page-header";
 
@@ -72,19 +74,6 @@ const STATUS_OPTIONS: { value: TranscriptSearchStatusFilter; labelKey: MessageKe
   { value: "waiting", labelKey: "nav.filterWaiting" },
   { value: "unread", labelKey: "nav.filterUnread" },
 ];
-
-function sessionMatchesStatus(
-  session: Session | undefined,
-  status: TranscriptSearchStatusFilter | undefined,
-  waitingIds: ReadonlySet<string>,
-  readState: PersistedReadState,
-): boolean {
-  if (!status) return true;
-  if (!session) return false;
-  if (status === "running") return session.status === "running" || session.status === "starting";
-  if (status === "waiting") return session.status === "waiting" || waitingIds.has(session.id);
-  return isSessionUnread(session, undefined, readState);
-}
 
 function useSearchProviderOptions() {
   const providers = useSnapshotData((s) => s.runner.providers, []);
@@ -209,11 +198,12 @@ function RecentConversations({
 
   const recent = sessions
     .filter((s) => {
+      if (isSideChatSession(s) || isWorkTaskSession(s)) return false;
       if (filters.includeArchived === false && s.archivedAt) return false;
       if (filters.projectId && s.projectId !== filters.projectId) return false;
       if (filters.role && s.role !== filters.role) return false;
       if (activeProvider && s.provider !== activeProvider) return false;
-      if (!sessionMatchesStatus(s, filters.status, waitingIds, readState)) return false;
+      if (!sessionMatchesSearchStatus(s, filters.status, waitingIds, readState)) return false;
       return true;
     })
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
@@ -259,7 +249,7 @@ function RecentConversations({
             <div className="min-w-0 flex-1">
               <div className="flex min-w-0 items-center gap-1.5">
                 {projectName && (
-                  <span className="shrink-0 rounded-[var(--r-sm)] bg-[var(--s2)] px-1.5 py-0.5 text-[length:var(--t-3xs)] text-[var(--fg3)]">
+                  <span className="min-w-0 truncate rounded-[var(--r-sm)] bg-[var(--s2)] px-1.5 py-0.5 text-[length:var(--t-3xs)] text-[var(--fg3)]">
                     {projectName}
                   </span>
                 )}
@@ -273,7 +263,7 @@ function RecentConversations({
                 )}
               </div>
               <div className="mt-0.5 line-clamp-2 text-[length:var(--t-ui)] font-medium text-[var(--fg)]">
-                {session.title ?? session.purpose}
+                {session.title?.trim() || session.purpose}
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-2">
@@ -331,14 +321,18 @@ function Results({
     ? pageHits?.filter((hit) => {
         const rec = records.get(hit.sessionId);
         if (activeProvider && rec?.provider !== activeProvider) return false;
-        if (activeStatus && !sessionMatchesStatus(rec, activeStatus, waitingIds, readState)) {
+        if (activeStatus && !sessionMatchesSearchStatus(rec, activeStatus, waitingIds, readState)) {
           return false;
         }
         return true;
       })
     : pageHits;
-  const unresolved =
-    Boolean(activeProvider) && pageHits?.some((hit) => !records.get(hit.sessionId)?.provider);
+  const unresolvedProvider =
+    Boolean(activeProvider) &&
+    Boolean(pageHits?.some((hit) => !records.get(hit.sessionId)?.provider));
+  const unresolvedStatus =
+    Boolean(activeStatus) && Boolean(pageHits?.some((hit) => !records.get(hit.sessionId)));
+  const unresolved = unresolvedProvider || unresolvedStatus;
   const scopeKey = `${activeProvider ?? ""}\0${activeStatus ?? ""}\0${q}\0${filters.projectId ?? ""}\0${filters.role ?? ""}\0${filters.includeArchived === false ? "0" : "1"}`;
   const [locationState, setLocationState] = useState<{ scopeKey: string; value: string }>({
     scopeKey,
@@ -407,14 +401,14 @@ function Results({
 
   return (
     <div className={searching ? "opacity-70 transition-opacity" : undefined}>
-      {provider && hasMore && (
+      {Boolean(activeProvider || activeStatus) && hasMore && (
         <p role="status" className="text-xs text-fg3">
           {t("search.loadedOnly")}
         </p>
       )}
       {unresolved && (
         <p role="status" className="text-xs text-fg3">
-          {t("search.unknownProvider")}
+          {unresolvedProvider ? t("search.unknownProvider") : t("search.unknownSession")}
         </p>
       )}
       {locationCounts.size > 0 && (
@@ -692,6 +686,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
     void navigate({ to: "/" });
   };
 
+  const waitingIds = useWaitingSessionIds();
   const resultsContent =
     q === text.trim() &&
     (filters.speaker === "owner" && q.trim() ? (
@@ -699,6 +694,9 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
         q={q}
         filters={{ projectId: filters.projectId, includeArchived: filters.includeArchived }}
         terms={searchTerms(q)}
+        provider={filters.provider}
+        status={filters.status}
+        waitingIds={waitingIds}
       />
     ) : (
       <Results q={q} filters={filters} />
@@ -735,7 +733,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
               onChange={(e) => setText(e.target.value)}
               placeholder={t("search.mobilePlaceholder")}
               aria-label={t("search.title")}
-              className="h-9 rounded-[var(--r-pill)] border-0 bg-[var(--s2)] pr-3 pl-[calc(var(--s7u)+var(--s1u))] text-sm shadow-none focus-visible:border-0 focus-visible:bg-[var(--s3)] focus-visible:ring-0"
+              className="h-11 min-h-[var(--sz-control-lg)] rounded-[var(--r-pill)] border-0 bg-[var(--s2)] pr-3 pl-[calc(var(--s7u)+var(--s1u))] text-sm shadow-none focus-visible:border-0 focus-visible:bg-[var(--s3)] focus-visible:ring-0"
             />
           </div>
           <Button

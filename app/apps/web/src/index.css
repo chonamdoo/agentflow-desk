@@ -3541,7 +3541,7 @@
   [data-e810-shell="true"] [data-testid="mobile-bottom-nav-pill"] :is(a, button) {
     flex: 1 1 0%;
     min-width: 0;
-    height: 52px;
+    height: calc(var(--sz-control-lg) + var(--s2u));
     min-height: var(--sz-control-lg);
     display: flex;
     flex-direction: column;
@@ -3618,24 +3618,6 @@
 
   [data-e810-shell="true"] [data-testid="mobile-nav"] fieldset button:hover {
     background: var(--hov);
-  }
-
-  [data-e810-shell="true"] [data-mobile-topbar="true"] :is(button, a)[data-size^="icon"],
-  [data-e810-shell="true"] [data-mobile-topbar="true"] [data-testid="mobile-nav-button"] {
-    background-color: transparent;
-    border-color: transparent;
-    box-shadow: none;
-  }
-
-  [data-e810-shell="true"] [data-mobile-topbar="true"] :is(button, a)[data-size^="icon"]:is(:hover, [aria-expanded="true"]),
-  [data-e810-shell="true"] [data-mobile-topbar="true"] [data-testid="mobile-nav-button"]:is(:hover, [aria-expanded="true"]) {
-    background-color: var(--hov);
-    color: var(--fg);
-  }
-
-  [data-e810-shell="true"] [data-mobile-topbar="true"] :is(button, a)[data-size^="icon"]:active,
-  [data-e810-shell="true"] [data-mobile-topbar="true"] [data-testid="mobile-nav-button"]:active {
-    background-color: var(--sel);
   }
 
   .message-dock {
@@ -5599,6 +5581,25 @@
     width: 100%;
     padding: var(--s1u) var(--s3u);
     border-bottom: var(--border-hairline) solid var(--line);
+  }
+
+  [data-e810-shell="true"] [data-mobile-topbar="true"] :is(button, a)[data-size^="icon"],
+  [data-e810-shell="true"] [data-mobile-topbar="true"] [data-testid="mobile-nav-button"] {
+    background-color: transparent;
+    border-width: 0;
+    border-color: transparent;
+    box-shadow: none;
+  }
+
+  [data-e810-shell="true"] [data-mobile-topbar="true"] :is(button, a)[data-size^="icon"]:is(:hover, [aria-expanded="true"]),
+  [data-e810-shell="true"] [data-mobile-topbar="true"] [data-testid="mobile-nav-button"]:is(:hover, [aria-expanded="true"]) {
+    background-color: var(--hov);
+    color: var(--fg);
+  }
+
+  [data-e810-shell="true"] [data-mobile-topbar="true"] :is(button, a)[data-size^="icon"]:active,
+  [data-e810-shell="true"] [data-mobile-topbar="true"] [data-testid="mobile-nav-button"]:active {
+    background-color: var(--sel);
   }
 
   [data-e810-shell="true"][data-keyboard-open="true"] .nara-qdk[data-question-dock-expanded="true"] .nara-qsq {

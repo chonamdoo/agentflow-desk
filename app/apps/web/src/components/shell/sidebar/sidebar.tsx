@@ -1,4 +1,4 @@
-import { isSideChatSession, type Session } from "@codeden/contracts";
+import type { Session } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
@@ -29,10 +29,9 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { serverOrigin, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
-import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
-import { isSessionPinned } from "@/lib/session-filter";
+import { isActiveConversation, isSessionPinned } from "@/lib/session-filter";
 import { sidebarPalette } from "@/lib/shell-metrics";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
@@ -122,7 +121,7 @@ function SectionCollapseButton({
       aria-expanded={!collapsed}
       aria-label={ariaLabel}
       data-testid={testId}
-      className="flex min-w-0 flex-1 items-center gap-1 rounded-[var(--r-xs)] py-0.5 pr-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:text-foreground focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
+      className="flex min-w-0 flex-1 items-center gap-1 rounded-[var(--r-xs)] py-0.5 pr-1 text-left text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:text-foreground focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] max-md:min-h-[var(--sz-control-lg)] pointer-coarse:min-h-[var(--sz-control-lg)]"
     >
       {collapsed ? (
         <ChevronRight className="size-3 shrink-0" />
@@ -255,13 +254,7 @@ export function Sidebar({
       waitingSessionIds.add(item.sessionId);
     }
   }
-  const activeConversations = allSessions.filter(
-    (s) =>
-      (s.role === "agent" || s.role === "pm") &&
-      !s.archivedAt &&
-      !isSideChatSession(s) &&
-      !isWorkTaskSession(s),
-  );
+  const activeConversations = allSessions.filter(isActiveConversation);
   const matchesStatus = (s: Session, mode: SidebarStatusFilter): boolean => {
     if (mode === "all") return true;
     if (mode === "running") return s.status === "running" || s.status === "starting";
@@ -319,7 +312,7 @@ export function Sidebar({
     statusFilter === "all"
       ? null
       : new Set(
-          visibleSessions
+          dedupedVisibleSessions
             .map((s) => s.projectId)
             .filter((id): id is string => typeof id === "string" && id.trim().length > 0),
         );
@@ -421,18 +414,14 @@ export function Sidebar({
             {pinnedConversationTasks.length > 0 &&
               (() => {
                 const canCollapsePinned = pinnedConversationTasks.length >= 5;
-                const effectivePinnedCollapsed =
-                  canCollapsePinned &&
-                  pinnedConversationsCollapsed &&
-                  !term &&
-                  statusFilter === "all";
+                const effectivePinnedCollapsed = canCollapsePinned && pinnedConversationsCollapsed;
                 return (
                   <section
                     aria-label={t("nav.pinnedConversations")}
                     data-testid="sidebar-pinned-conversations-section"
                     className="flex min-w-0 flex-col gap-0.5"
                   >
-                    <div className="flex h-7 min-w-0 items-center gap-1 pl-2">
+                    <div className="flex min-h-7 min-w-0 items-center gap-1 pl-2">
                       {canCollapsePinned ? (
                         <SectionCollapseButton
                           label={
@@ -477,7 +466,8 @@ export function Sidebar({
                 </div>
                 <SortableProjectGroup
                   projects={pinned}
-                  sessions={dedupedVisibleSessions}
+                  sessions={visibleSessions}
+                  hiddenSessionIds={pinnedIdSet}
                   label={t("nav.pinnedProjects")}
                   fixedOrder={Boolean(term) || statusFilter !== "all"}
                   forceExpand={statusFilter !== "all"}
@@ -537,7 +527,8 @@ export function Sidebar({
               </div>
               <SortableProjectGroup
                 projects={others}
-                sessions={dedupedVisibleSessions}
+                sessions={visibleSessions}
+                hiddenSessionIds={pinnedIdSet}
                 label={t("nav.projects")}
                 fixedOrder={fixedOrder || Boolean(term) || folded || statusFilter !== "all"}
                 forceExpand={statusFilter !== "all"}

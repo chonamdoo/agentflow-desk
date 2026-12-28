@@ -67,6 +67,7 @@ import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
  * the session; the draft (text, options, work key) is kept in the browser until then.
  */
 export function ProjectlessNewSessionPage() {
+  const { t } = useI18n();
   const { phone } = useViewport();
   const viewportWidth = useWindowWidth();
   const showRightHost = !phone && viewportWidth >= 1180;
@@ -91,8 +92,8 @@ export function ProjectlessNewSessionPage() {
               </section>
             }
             sections={[]}
-            expandLabel={(count) => `더 보기 (${count})`}
-            collapseLabel="접기"
+            expandLabel={(count) => t("newSession.overviewExpand", { count })}
+            collapseLabel={t("newSession.overviewCollapse")}
           />
         </NaraRightStack>
       )}

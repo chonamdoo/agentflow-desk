@@ -709,6 +709,8 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await page.goto(`${server.url}/search`);
     const searchInput = page.locator('input[type="search"]').first();
     await expect(searchInput).toBeVisible();
+    const inputHeight = await searchInput.evaluate((el) => el.getBoundingClientRect().height);
+    expect(inputHeight).toBeGreaterThanOrEqual(44);
     const headerHeight = await searchInput.evaluate((el) => {
       const bar = el.closest("header") ?? el.parentElement?.parentElement;
       return bar ? bar.getBoundingClientRect().height : 0;
@@ -806,6 +808,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
               headerOverflow: 0,
               overlaps: 0,
               smallIconButtons: [] as Array<{ label: string; width: number; height: number }>,
+              styledIconButtons: [] as Array<{ label: string; bg: string; borderTop: string; borderRight: string; borderBottom: string; borderLeft: string }>,
             };
           }
           const hr = topHeader.getBoundingClientRect();
@@ -851,6 +854,31 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
               };
             })
             .filter((item) => item.width < 44 || item.height < 44);
+          const styledIconButtons = controls
+            .filter(
+              (el) =>
+                el.getAttribute("data-testid") === "mobile-nav-button" ||
+                (el.getAttribute("data-size") ?? "").startsWith("icon"),
+            )
+            .map((el) => {
+              const cs = window.getComputedStyle(el);
+              return {
+                label: el.getAttribute("aria-label") ?? el.getAttribute("data-testid") ?? "icon-btn",
+                bg: cs.backgroundColor,
+                borderTop: cs.borderTopWidth,
+                borderRight: cs.borderRightWidth,
+                borderBottom: cs.borderBottomWidth,
+                borderLeft: cs.borderLeftWidth,
+              };
+            })
+            .filter(
+              (item) =>
+                item.bg !== "rgba(0, 0, 0, 0)" ||
+                item.borderTop !== "0px" ||
+                item.borderRight !== "0px" ||
+                item.borderBottom !== "0px" ||
+                item.borderLeft !== "0px",
+            );
           return {
             found: true,
             top: Math.round(hr.top * 10) / 10,
@@ -859,6 +887,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
             headerOverflow: Math.round((topHeader.scrollWidth - topHeader.clientWidth) * 10) / 10,
             overlaps,
             smallIconButtons,
+            styledIconButtons,
           };
         });
         expect(result.found, `${vp.width}x${vp.height} ${route} header found`).toBe(true);
@@ -873,6 +902,10 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
         expect(
           result.smallIconButtons,
           `${vp.width}x${vp.height} ${route} icon buttons >= 44px`,
+        ).toEqual([]);
+        expect(
+          result.styledIconButtons,
+          `${vp.width}x${vp.height} ${route} icon buttons transparent & borderless at rest`,
         ).toEqual([]);
         heights.push(result.height);
       }

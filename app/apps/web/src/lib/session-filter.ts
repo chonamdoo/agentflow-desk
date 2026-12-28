@@ -1,11 +1,21 @@
-import type { Session, Snapshot } from "@codeden/contracts";
+import { isSideChatSession, type Session, type Snapshot } from "@codeden/contracts";
 import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 
-/** Which of a project's sessions the project home lists. */
 export type SessionView = "active" | "archived";
 
 export function isWorkSession(session: Pick<Session, "role">): boolean {
   return session.role === "agent" || session.role === "worker";
+}
+
+export function isActiveConversation(
+  session: Pick<Session, "role" | "archivedAt" | "forkedFrom" | "purpose">,
+): boolean {
+  return (
+    (session.role === "agent" || session.role === "pm") &&
+    !session.archivedAt &&
+    !isSideChatSession(session) &&
+    !isWorkTaskSession(session)
+  );
 }
 
 /**

@@ -616,17 +616,14 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                 })}
               </div>
               {!drawerNav && (
-                <div
-                  className={cn(
-                    "mb-3 flex flex-wrap items-center justify-between gap-2",
-                    filter !== "all" && "sr-only",
-                  )}
-                >
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <h1 className="sr-only">{t("inbox.title")}</h1>
-                  <span className="text-[length:var(--set-small-size)] tracking-[var(--set-tracking)] text-fg3">
-                    {t("inbox.summary")}
-                  </span>
-                  <div className="flex items-center gap-2">
+                  {filter === "all" && (
+                    <span className="text-[length:var(--set-small-size)] tracking-[var(--set-tracking)] text-fg3">
+                      {t("inbox.summary")}
+                    </span>
+                  )}
+                  <div className="ml-auto flex items-center gap-2">
                     <span className="sr-only">{meta}</span>
                     {!empty && <DismissView items={viewItems} alsoStaying={alsoStaying} />}
                   </div>

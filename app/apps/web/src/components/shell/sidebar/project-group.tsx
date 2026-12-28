@@ -533,6 +533,7 @@ export interface ProjectDrag {
 interface ProjectGroupProps {
   project: Project;
   sessions: Session[];
+  hiddenSessionIds?: ReadonlySet<string>;
   waitingCount?: number;
   drag?: ProjectDrag;
   position: GroupPosition;
@@ -543,6 +544,7 @@ function sameProjectGroupProps(a: ProjectGroupProps, b: ProjectGroupProps): bool
   return (
     a.project === b.project &&
     a.sessions === b.sessions &&
+    a.hiddenSessionIds === b.hiddenSessionIds &&
     a.waitingCount === b.waitingCount &&
     a.position.index === b.position.index &&
     a.position.count === b.position.count &&
@@ -557,6 +559,7 @@ function sameProjectGroupProps(a: ProjectGroupProps, b: ProjectGroupProps): bool
 export const ProjectGroup = memo(function ProjectGroup({
   project,
   sessions,
+  hiddenSessionIds,
   waitingCount: waitingCountProp,
   drag,
   position,
@@ -601,7 +604,10 @@ export const ProjectGroup = memo(function ProjectGroup({
     (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s) && !isWorkTaskSession(s),
   );
   const pmSessions = forceExpand ? sessions.filter((s) => s.role === "pm" && !s.archivedAt) : [];
-  const childTasks = buildChildTasks(project.id, [...agents, ...pmSessions], runs, afCards);
+  const childSessions = hiddenSessionIds
+    ? [...agents, ...pmSessions].filter((s) => !hiddenSessionIds.has(s.id))
+    : [...agents, ...pmSessions];
+  const childTasks = buildChildTasks(project.id, childSessions, runs, afCards);
   const hasChildTasks = childTasks.length > 0;
   const waitingSessions = agents.filter((s) => s.status === "waiting").length;
   const needsCardCount = afCards.filter((c) => c.card_state === "NEEDS_YOU").length;

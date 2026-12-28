@@ -5,14 +5,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   localizeModelDescription,
   localizeModelLabel,
+  searchRows,
 } from "@/components/composer/model-picker/logic";
 import { ModelList } from "@/components/composer/model-picker/model-list";
 import { PickerTrigger } from "@/components/composer/model-picker/trigger";
 import { SessionsList } from "@/components/project/lists";
+import { ArchiveProjectDialog } from "@/components/shell/sidebar/archive-project-dialog";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { createMockClient } from "@/lib/api/mock";
 import { providers as mockProviders } from "@/lib/api/mock/fixtures/world";
-import { activeSessions, comparePinnedSessions } from "@/lib/session-filter";
+import { snapshotKey } from "@/lib/queries";
+import { type SessionActions, useSessionActions } from "@/lib/session-actions";
+import {
+  activeSessions,
+  comparePinnedSessions,
+  isActiveConversation,
+} from "@/lib/session-filter";
+import { InboxPage } from "@/routes/inbox";
 import { ProjectsListPage } from "@/routes/projects";
 import { SearchPage } from "@/routes/search";
 import { useLocaleStore } from "@/stores/locale";
@@ -247,7 +256,7 @@ describe("Conversation Pin Option C & Web Parity", () => {
     expect(within(sheet).getByTestId("search-filter-provider")).toBeTruthy();
   });
 
-  it("renders dedicated mobile projects list page with pinned project conversations only", async () => {
+  it("renders dedicated mobile projects list page with pinned project and projectless conversations", async () => {
     const { client, makeProject, makeSession, makeSnapshot } = await loadBaseSnapshot();
     const p1 = makeProject("p1", "Alpha");
     const pinnedProj = makeSession({
@@ -269,8 +278,288 @@ describe("Conversation Pin Option C & Web Parity", () => {
     renderWithClient(<ProjectsListPage />, client, { withRouter: true });
     const pinnedSection = await screen.findByTestId("projects-pinned-conversations-section");
     expect(within(pinnedSection).getByTestId("projects-pinned-row-s-pp")).toBeTruthy();
-    expect(within(pinnedSection).queryByTestId("projects-pinned-row-s-pg")).toBeNull();
+    const pinnedGenRow = within(pinnedSection).getByTestId("projects-pinned-row-s-pg");
+    expect(pinnedGenRow.textContent).toContain("일반 대화");
     expect(screen.getByTestId("projects-list-item-p1")).toBeTruthy();
+  });
+
+  it("excludes orchestrator, worker, side chat, work task, and archived sessions from pin eligibility", async () => {
+    const { makeSession } = await loadBaseSnapshot();
+    expect(isActiveConversation(makeSession({ id: "a1", role: "agent" }))).toBe(true);
+    expect(isActiveConversation(makeSession({ id: "pm1", role: "pm" }))).toBe(true);
+    expect(isActiveConversation(makeSession({ id: "o1", role: "orchestrator" }))).toBe(false);
+    expect(isActiveConversation(makeSession({ id: "w1", role: "worker" }))).toBe(false);
+    expect(
+      isActiveConversation(
+        makeSession({ id: "ar1", role: "agent", archivedAt: "2026-12-28T00:00:00Z" }),
+      ),
+    ).toBe(false);
+    expect(
+      isActiveConversation(
+        makeSession({
+          id: "sc1",
+          role: "agent",
+          forkedFrom: { sessionId: "a1", checkpoint: null, kind: "side_chat" },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isActiveConversation(
+        makeSession({ id: "wt1", role: "agent", purpose: "work_task" }),
+      ),
+    ).toBe(false);
+  });
+
+  it("rolls back only the target session pinnedAt on error and does not clobber other sessions", async () => {
+    const { client, makeProject, makeSession, makeSnapshot } = await loadBaseSnapshot();
+    const p1 = makeProject("p1", "Alpha");
+    const target = makeSession({ id: "s-target", projectId: "p1", pinnedAt: null });
+    const other = makeSession({
+      id: "s-other",
+      projectId: "p1",
+      title: "Original Other",
+      pinnedAt: null,
+    });
+    const initialSnap = makeSnapshot([p1], [target, other]);
+    vi.spyOn(client, "getSnapshot").mockResolvedValue(initialSnap);
+    let rejectPin!: (err: Error) => void;
+    vi.spyOn(client, "updateSession").mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectPin = reject;
+        }),
+    );
+
+    let actions!: SessionActions;
+    function Probe({ s }: { s: Session }) {
+      actions = useSessionActions(s);
+      return <span>probe</span>;
+    }
+
+    const view = renderWithClient(<Probe s={target} />, client, { withRouter: true });
+    view.queryClient.setQueryData(snapshotKey, initialSnap);
+    await screen.findByText("probe");
+
+    actions.togglePin();
+    await vi.waitFor(() => {
+      const snap = view.queryClient.getQueryData<Snapshot>(snapshotKey);
+      expect(snap?.sessions.find((s) => s.id === "s-target")?.pinnedAt).toBeTruthy();
+    });
+
+    view.queryClient.setQueryData<Snapshot>(snapshotKey, (snap) =>
+      snap
+        ? {
+            ...snap,
+            sessions: snap.sessions.map((s) =>
+              s.id === "s-other" ? { ...s, title: "Updated Other" } : s,
+            ),
+          }
+        : snap,
+    );
+
+    rejectPin(new Error("pin failed"));
+    await vi.waitFor(() => {
+      const snap = view.queryClient.getQueryData<Snapshot>(snapshotKey);
+      expect(snap?.sessions.find((s) => s.id === "s-target")?.pinnedAt).toBeNull();
+      expect(snap?.sessions.find((s) => s.id === "s-other")?.title).toBe("Updated Other");
+    });
+  });
+
+  it("keeps project status badge and ArchiveProjectDialog aware of pinned running sessions while deduplicating child rows", async () => {
+    const { client, makeProject, makeSession, makeSnapshot } = await loadBaseSnapshot();
+    const p1 = makeProject("p1", "Alpha");
+    const pinnedRunning = makeSession({
+      id: "s-pin-run",
+      projectId: "p1",
+      title: "Pinned Running Task",
+      status: "running",
+      pinnedAt: "2026-12-28T12:00:00Z",
+    });
+    const idleTask = makeSession({
+      id: "s-idle",
+      projectId: "p1",
+      title: "Idle Task",
+      status: "idle",
+      pinnedAt: null,
+    });
+    vi.spyOn(client, "getSnapshot").mockResolvedValue(
+      makeSnapshot([p1], [pinnedRunning, idleTask]),
+    );
+
+    renderWithClient(<Sidebar width={260} enableLiveBots={false} />, client, { withRouter: true });
+
+    const pinnedSection = await screen.findByTestId("sidebar-pinned-conversations-section");
+    expect(within(pinnedSection).getByTestId("sidebar-project-task-s-pin-run")).toBeTruthy();
+    const projectTasks = screen.getByTestId("sidebar-project-tasks-p1");
+    expect(within(projectTasks).queryByTestId("sidebar-project-task-s-pin-run")).toBeNull();
+    expect(within(projectTasks).getByTestId("sidebar-project-task-s-idle")).toBeTruthy();
+
+    const statusBadge = screen.getByTestId("sidebar-project-status");
+    expect(statusBadge.getAttribute("data-status")).toBe("working");
+    expect(statusBadge.textContent).toContain("1");
+
+    fireEvent.click(screen.getByTestId("sidebar-filter-running"));
+    expect(screen.queryByTestId("sidebar-project-tasks-p1")).toBeNull();
+
+    cleanup();
+    renderWithClient(
+      <ArchiveProjectDialog
+        project={p1}
+        sessions={[pinnedRunning, idleTask]}
+        open
+        onOpenChange={() => {}}
+      />,
+      client,
+      { withRouter: true },
+    );
+    const confirmBtn = await screen.findByTestId("archive-project-confirm-p1");
+    expect((confirmBtn as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("filters owner-only search results by provider/status and shows unresolved notice for missing status records", async () => {
+    const { client, makeProject, makeSession, makeSnapshot } = await loadBaseSnapshot();
+    const p1 = makeProject("p1", "Alpha");
+    const sRun = makeSession({ id: "s-run", projectId: "p1", provider: "claude", status: "running" });
+    const sIdle = makeSession({ id: "s-idle", projectId: "p1", provider: "codex", status: "idle" });
+    const snap = {
+      ...makeSnapshot([p1], [sRun, sIdle]),
+      capabilities: {
+        ...((await client.getSnapshot()).capabilities ?? {}),
+        "sessions.conversation_quote": { state: "available" as const },
+      },
+    };
+    vi.spyOn(client, "getSnapshot").mockResolvedValue(snap as Snapshot);
+    vi.spyOn(client, "getSessions").mockResolvedValue([sRun]);
+    client.recall = {
+      searchOwner: vi.fn().mockResolvedValue({
+        hits: [
+          {
+            sessionId: "s-run",
+            itemId: "i-1",
+            projectId: "p1",
+            snippet: "deploy check",
+            createdAt: "2026-12-28T10:00:00Z",
+          },
+          {
+            sessionId: "s-idle",
+            itemId: "i-2",
+            projectId: "p1",
+            snippet: "deploy check",
+            createdAt: "2026-12-28T09:00:00Z",
+          },
+        ],
+        nextCursor: "c-next",
+      }),
+      source: vi.fn(),
+      listMemories: vi.fn(),
+      approveMemory: vi.fn(),
+      revokeMemory: vi.fn(),
+    } as NonNullable<typeof client.recall>;
+
+    renderWithClient(
+      <SearchPage
+        q="deploy"
+        filters={{ speaker: "owner", provider: "claude", status: "running" }}
+      />,
+      client,
+      { withRouter: true },
+    );
+
+    const list = await screen.findByTestId("recall-owner-results");
+    expect(within(list).getByTestId("recall-owner-hit-i-1")).toBeTruthy();
+    expect(within(list).queryByTestId("recall-owner-hit-i-2")).toBeNull();
+    expect(screen.getByRole("status")).toBeTruthy();
+
+    cleanup();
+    vi.spyOn(client, "getSessions").mockResolvedValue([]);
+    vi.spyOn(client, "searchTranscripts").mockResolvedValue({
+      query: "deploy",
+      hits: [
+        {
+          sessionId: "s-missing",
+          itemId: "i-miss",
+          threadId: "t-1",
+          anchorItemId: "i-miss",
+          kind: "user_message",
+          snippet: "deploy missing",
+          createdAt: "2026-12-28T09:00:00Z",
+        },
+      ],
+      nextCursor: null,
+    });
+    renderWithClient(
+      <SearchPage q="deploy" filters={{ status: "running" }} />,
+      client,
+      { withRouter: true },
+    );
+    expect(await screen.findByRole("status")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toContain("상태를 확인할 수 없는 결과");
+  });
+
+  it("keeps desktop inbox DismissView visible when filter is not all", async () => {
+    const client = createMockClient();
+    const base = await client.getSnapshot();
+    const prItem = base.inbox.find((entry) => entry.id === "ib-pr")!;
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({ ...base, inbox: [prItem] });
+    vi.spyOn(client, "listConflicts").mockResolvedValue([]);
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ approvals: [] })));
+
+    renderWithClient(<InboxPage />, client, { withRouter: true });
+    const reviewsBtn = await screen.findByRole("button", { name: /^리뷰/ });
+    fireEvent.click(reviewsBtn);
+
+    const dismissBtn = await screen.findByRole("button", { name: "Dismiss 1" });
+    let el: HTMLElement | null = dismissBtn;
+    while (el) {
+      expect(el.className).not.toContain("sr-only");
+      el = el.parentElement;
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it("matches localized model labels in searchRows and allows long names to truncate", () => {
+    const baseProvider = mockProviders[0] as ProviderInfo;
+    const provider: ProviderInfo = {
+      ...baseProvider,
+      id: "claude",
+      displayName: "Claude",
+      models: [
+        {
+          id: "default",
+          label: "Default (recommended)",
+          description: "Best for everyday, complex tasks",
+          efforts: ["low", "high"],
+          isDefault: true,
+        },
+        {
+          id: "very-long",
+          label: "Very Long Model Label That Should Truncate Safely",
+          efforts: ["low"],
+        },
+      ],
+    };
+
+    useLocaleStore.getState().setLanguage("ko");
+    const matched = searchRows([provider], "기본 (권장)");
+    expect(matched.map((r) => r.model.id)).toEqual(["default"]);
+
+    renderWithClient(
+      <ModelList
+        inputRef={createRef<HTMLInputElement>()}
+        query=""
+        onQueryChange={() => {}}
+        rows={[{ key: "claude:very-long", provider, model: provider.models[1]! }]}
+        selectedKey={null}
+        highlight="claude:very-long"
+        onHighlight={() => {}}
+        onPick={() => {}}
+      />,
+      createMockClient(),
+    );
+    const labelEl = screen.getByText("Very Long Model Label That Should Truncate Safely");
+    expect(labelEl.className).toContain("shrink");
+    expect(labelEl.className).not.toContain("shrink-0");
+    expect(labelEl.className).toContain("truncate");
   });
 
   it("localizes model labels, descriptions, and badges across ko and en modes", () => {

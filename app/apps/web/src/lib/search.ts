@@ -2,6 +2,7 @@ import type { Session, TranscriptSearchHit, TranscriptSearchRole } from "@codede
 import { onlineManager, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { useConnectionStore } from "@/stores/connection";
+import { isSessionUnread, type PersistedReadState } from "@/stores/session-read";
 import { useClient } from "./api";
 import { snapshotKey } from "./snapshot-inbox";
 
@@ -21,6 +22,19 @@ export function useDebouncedValue<T>(value: T, ms: number): T {
 
 /** Which sessions a transcript search looks in. */
 export type TranscriptSearchStatusFilter = "running" | "waiting" | "unread";
+
+export function sessionMatchesSearchStatus(
+  session: Session | undefined,
+  status: TranscriptSearchStatusFilter | undefined,
+  waitingIds: ReadonlySet<string>,
+  readState: PersistedReadState,
+): boolean {
+  if (!status) return true;
+  if (!session) return false;
+  if (status === "running") return session.status === "running" || session.status === "starting";
+  if (status === "waiting") return session.status === "waiting" || waitingIds.has(session.id);
+  return isSessionUnread(session, undefined, readState);
+}
 
 export interface TranscriptSearchFilters {
   projectId?: string;
