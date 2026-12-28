@@ -30,6 +30,7 @@ pub mod cloud_targets;
 pub(crate) mod completion_check;
 pub(crate) mod composer;
 pub(crate) mod composer_usage;
+pub mod composer_ux;
 pub(crate) mod connect_wizard_modal;
 mod connection_status;
 pub(crate) mod connections_pane;
@@ -2463,6 +2464,80 @@ pub(crate) fn apply_session_autonomy_patch_failed(
     apply_session_autonomy_patch_confirmed(pending, session_id, patch_gen)
 }
 
+pub(crate) fn finish_autonomy_patch_id(
+    matched_autonomy: bool,
+    pending_ids: &mut HashSet<(String, u64)>,
+    session_id: &str,
+    patch_gen: u64,
+) -> bool {
+    let removed_id = pending_ids.remove(&(session_id.to_string(), patch_gen));
+    matched_autonomy || removed_id
+}
+
+type PendingEffortPatchEntry = (crate::composer_ux::EffortTarget, u64, bool);
+
+fn promote_pending_effort_overrides(
+    pending_effort: &mut HashMap<(String, u64), PendingEffortPatchEntry>,
+    session_id: &str,
+) {
+    for ((sid, _), (_, _, was_explicit)) in pending_effort.iter_mut() {
+        if sid == session_id {
+            *was_explicit = true;
+        }
+    }
+}
+
+pub(crate) fn record_session_model_change_effort(
+    pending_effort: &mut HashMap<(String, u64), PendingEffortPatchEntry>,
+    session_id: &str,
+    patch_gen: u64,
+    was_explicit_override: bool,
+    effort_dispatch: Option<(crate::composer_ux::EffortTarget, u64)>,
+) {
+    if let Some((effort_target, effort_req_id)) = effort_dispatch {
+        let inherited_absent = pending_effort
+            .iter()
+            .any(|((s, _), (_, _, prior))| s == session_id && !*prior);
+        pending_effort.insert(
+            (session_id.to_string(), patch_gen),
+            (
+                effort_target,
+                effort_req_id,
+                was_explicit_override && !inherited_absent,
+            ),
+        );
+    } else {
+        promote_pending_effort_overrides(pending_effort, session_id);
+    }
+}
+
+pub(crate) fn confirm_session_model_effort_patch(
+    pending_effort: &mut HashMap<(String, u64), PendingEffortPatchEntry>,
+    session_id: &str,
+    patch_gen: u64,
+    promote_remaining: bool,
+) -> Option<PendingEffortPatchEntry> {
+    let removed = pending_effort.remove(&(session_id.to_string(), patch_gen));
+    if removed.is_some() || promote_remaining {
+        promote_pending_effort_overrides(pending_effort, session_id);
+    }
+    removed
+}
+
+pub(crate) fn fail_session_model_effort_patch(
+    pending_effort: &mut HashMap<(String, u64), PendingEffortPatchEntry>,
+    session_id: &str,
+    patch_gen: u64,
+    matched: bool,
+) -> (Option<PendingEffortPatchEntry>, bool) {
+    let effort_failed = pending_effort.remove(&(session_id.to_string(), patch_gen));
+    let clear_explicit_override = matched
+        && effort_failed
+            .as_ref()
+            .is_some_and(|(_, _, was_explicit)| !*was_explicit);
+    (effort_failed, clear_explicit_override)
+}
+
 pub(crate) fn apply_turn_failure_auth_expiry(
     accounts: &mut ProviderAccountsViewState,
     provider: &str,
@@ -3204,8 +3279,11 @@ pub struct DeskApp {
     draft_models_by_project: Arc<Mutex<HashMap<String, ModelSelection>>>,
     pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>>,
     pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>>,
+    pending_effort_patch_ids:
+        Arc<Mutex<HashMap<(String, u64), (crate::composer_ux::EffortTarget, u64, bool)>>>,
     pending_session_autonomy_patches:
         Arc<Mutex<HashMap<String, (u64, ui_components::nara::NaraAutonomyLevel)>>>,
+    pending_autonomy_patch_ids: Arc<Mutex<HashSet<(String, u64)>>>,
     session_model_patch_gen: Arc<AtomicU64>,
     limit_switch_modal: limit_switch_modal::LimitSwitchModal,
     usage_overlay: usage_overlay::UsageOverlayState,
@@ -4318,9 +4396,14 @@ impl DeskApp {
         let pending_start_submit: Arc<Mutex<Option<NewSessionSubmit>>> = Arc::new(Mutex::new(None));
         let pending_session_model_patches: Arc<Mutex<HashMap<String, (u64, ModelSelection)>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pending_effort_patch_ids: Arc<
+            Mutex<HashMap<(String, u64), (crate::composer_ux::EffortTarget, u64, bool)>>,
+        > = Arc::new(Mutex::new(HashMap::new()));
         let pending_session_autonomy_patches: Arc<
             Mutex<HashMap<String, (u64, ui_components::nara::NaraAutonomyLevel)>>,
         > = Arc::new(Mutex::new(HashMap::new()));
+        let pending_autonomy_patch_ids: Arc<Mutex<HashSet<(String, u64)>>> =
+            Arc::new(Mutex::new(HashSet::new()));
         let session_model_patch_gen = Arc::new(AtomicU64::new(0));
         let session_roles_slot: Arc<Mutex<HashMap<String, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -4547,7 +4630,9 @@ impl DeskApp {
         let draft_project_for_change = draft_project_slot.clone();
         let session_providers_for_change = session_providers_slot.clone();
         let pending_model_patches_for_change = pending_session_model_patches.clone();
+        let pending_effort_patch_ids_for_change = pending_effort_patch_ids.clone();
         let pending_autonomy_patches_for_change = pending_session_autonomy_patches.clone();
+        let pending_autonomy_patch_ids_for_change = pending_autonomy_patch_ids.clone();
         let model_patch_gen_for_change = session_model_patch_gen.clone();
         let backend_for_thread_decide = backend.clone();
         let thread_new_task_tx = backend.ui_tx.clone();
@@ -4885,9 +4970,10 @@ impl DeskApp {
                 backend_for_work_items_history.load_session_work_item_history(sid);
             }));
             let explicit_override_for_change = explicit_model_override_sessions.clone();
+            let pending_effort_dispatch_for_change = pane.pending_effort_dispatch_slot();
             pane.set_on_change_model(Arc::new(move |session_id, selection| {
                 if let Some(sid) = session_id {
-                    explicit_override_for_change
+                    let was_explicit_override = !explicit_override_for_change
                         .lock()
                         .expect("explicit_model_override")
                         .insert(sid.clone());
@@ -4896,6 +4982,22 @@ impl DeskApp {
                         .lock()
                         .expect("pending_model_patches")
                         .insert(sid.clone(), (patch_gen, selection.clone()));
+                    let effort_dispatch = pending_effort_dispatch_for_change
+                        .lock()
+                        .expect("pending_effort_dispatch")
+                        .take();
+                    {
+                        let mut effort_guard = pending_effort_patch_ids_for_change
+                            .lock()
+                            .expect("pending_effort_patch_ids");
+                        record_session_model_change_effort(
+                            &mut effort_guard,
+                            &sid,
+                            patch_gen,
+                            was_explicit_override,
+                            effort_dispatch,
+                        );
+                    }
                     let mut providers_guard = session_providers_for_change
                         .lock()
                         .expect("session_providers");
@@ -4997,6 +5099,10 @@ impl DeskApp {
                         .lock()
                         .expect("pending_autonomy_patches")
                         .insert(sid.clone(), (patch_gen, level));
+                    pending_autonomy_patch_ids_for_change
+                        .lock()
+                        .expect("pending_autonomy_patch_ids")
+                        .insert((sid.clone(), patch_gen));
                     let registry = thread_autonomy_registry
                         .lock()
                         .expect("provider_registry")
@@ -6844,7 +6950,9 @@ impl DeskApp {
             draft_models_by_project,
             pending_start_submit,
             pending_session_model_patches,
+            pending_effort_patch_ids,
             pending_session_autonomy_patches,
+            pending_autonomy_patch_ids,
             session_model_patch_gen,
             limit_switch_modal: limit_switch_modal::LimitSwitchModal::new(cx),
             usage_overlay: usage_overlay::UsageOverlayState::default(),
@@ -7673,10 +7781,18 @@ impl DeskApp {
             .lock()
             .expect("pending_model_patches")
             .remove(session_id);
+        self.pending_effort_patch_ids
+            .lock()
+            .expect("pending_effort_patch_ids")
+            .retain(|(sid, _), _| sid != session_id);
         self.pending_session_autonomy_patches
             .lock()
             .expect("pending_autonomy_patches")
             .remove(session_id);
+        self.pending_autonomy_patch_ids
+            .lock()
+            .expect("pending_autonomy_patch_ids")
+            .retain(|(sid, _)| sid != session_id);
         self.task_pane.update(cx, |pane, _| {
             pane.sessions.retain(|s| s.id != session_id);
         });
@@ -11548,9 +11664,17 @@ impl DeskApp {
                 .lock()
                 .expect("pending model patches")
                 .clear();
+            self.pending_effort_patch_ids
+                .lock()
+                .expect("pending_effort_patch_ids")
+                .clear();
             self.pending_session_autonomy_patches
                 .lock()
                 .expect("pending autonomy patches")
+                .clear();
+            self.pending_autonomy_patch_ids
+                .lock()
+                .expect("pending_autonomy_patch_ids")
                 .clear();
             self.session_model_context_slot
                 .lock()
@@ -16953,17 +17077,29 @@ impl DeskApp {
                         patch.clone(),
                     )
                 };
-                {
+                let matched_autonomy = {
                     let mut pending_autonomy_guard = self
                         .pending_session_autonomy_patches
                         .lock()
                         .expect("pending_autonomy_patches");
-                    let _ = apply_session_autonomy_patch_confirmed(
+                    apply_session_autonomy_patch_confirmed(
                         &mut pending_autonomy_guard,
                         &session_id,
                         patch_gen,
-                    );
-                }
+                    )
+                };
+                let is_autonomy_patch = {
+                    let mut pending_autonomy_ids_guard = self
+                        .pending_autonomy_patch_ids
+                        .lock()
+                        .expect("pending_autonomy_patch_ids");
+                    finish_autonomy_patch_id(
+                        matched_autonomy,
+                        &mut pending_autonomy_ids_guard,
+                        &session_id,
+                        patch_gen,
+                    )
+                };
                 if let Some(meta) = self.sessions_meta.get(&session_id) {
                     self.session_model_context_slot
                         .lock()
@@ -16999,6 +17135,23 @@ impl DeskApp {
                             );
                         }
                     }
+                }
+                let confirmed_effort = {
+                    let mut effort_guard = self
+                        .pending_effort_patch_ids
+                        .lock()
+                        .expect("pending_effort_patch_ids");
+                    confirm_session_model_effort_patch(
+                        &mut effort_guard,
+                        &session_id,
+                        patch_gen,
+                        !is_autonomy_patch,
+                    )
+                };
+                if let Some((effort_target, effort_req_id, _)) = confirmed_effort {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.apply_effort_patch_response(&effort_target, effort_req_id, true, cx);
+                    });
                 }
                 if self.active_session_id.as_deref() == Some(session_id.as_str()) {
                     self.sync_thread_model_picker(cx);
@@ -17044,6 +17197,41 @@ impl DeskApp {
                         patch_gen,
                     )
                 };
+                {
+                    let mut pending_autonomy_ids_guard = self
+                        .pending_autonomy_patch_ids
+                        .lock()
+                        .expect("pending_autonomy_patch_ids");
+                    finish_autonomy_patch_id(
+                        matched_autonomy,
+                        &mut pending_autonomy_ids_guard,
+                        &session_id,
+                        patch_gen,
+                    );
+                }
+                let (effort_failed, clear_explicit_override) = {
+                    let mut effort_guard = self
+                        .pending_effort_patch_ids
+                        .lock()
+                        .expect("pending_effort_patch_ids");
+                    fail_session_model_effort_patch(
+                        &mut effort_guard,
+                        &session_id,
+                        patch_gen,
+                        matched,
+                    )
+                };
+                if let Some((effort_target, effort_req_id, _)) = effort_failed {
+                    if clear_explicit_override {
+                        self.explicit_model_override_sessions
+                            .lock()
+                            .expect("explicit_model_override")
+                            .remove(&session_id);
+                    }
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.apply_effort_patch_response(&effort_target, effort_req_id, false, cx);
+                    });
+                }
                 let is_limit_switch =
                     self.fail_limit_switch_patch(&session_id, patch_gen, &message, cx);
                 if matched_autonomy
@@ -39085,6 +39273,259 @@ mod tests {
         );
         assert!(cleared);
         assert_eq!(sessions_meta["s1"].service_tier, None);
+    }
+
+    #[test]
+    fn manual_model_patch_preserves_explicit_override_across_effort_failures() {
+        let target = |generation: u64| crate::composer_ux::EffortTarget {
+            scope: "s1".to_string(),
+            account: "a1".to_string(),
+            model: "m1".to_string(),
+            generation,
+        };
+        let registry = desk_protocol::ProviderRegistry::default();
+        let selection = ModelSelection {
+            provider: "acme".to_string(),
+            model: Some("m1".to_string()),
+            effort: None,
+            service_tier: None,
+        };
+        let mut sessions_meta = HashMap::new();
+        sessions_meta.insert(
+            "s1".to_string(),
+            SessionModelMeta {
+                role: "worker".to_string(),
+                provider: "acme".to_string(),
+                model: Some("m1".to_string()),
+                effort: None,
+                service_tier: None,
+                account_id: None,
+                autonomy: None,
+                effective_autonomy: None,
+                project_id: None,
+                cwd: String::new(),
+                branch: None,
+                worktree_path: None,
+                status: "idle".to_string(),
+                archived: false,
+            },
+        );
+        let mut session_providers = HashMap::new();
+        let mut pending_models = HashMap::new();
+        let mut pending_effort = HashMap::new();
+        let mut explicit_overrides = HashSet::new();
+
+        let dispatch =
+            |pending_models: &mut HashMap<String, (u64, ModelSelection)>,
+             pending_effort: &mut HashMap<(String, u64), PendingEffortPatchEntry>,
+             explicit_overrides: &mut HashSet<String>,
+             patch_gen: u64,
+             effort: Option<(crate::composer_ux::EffortTarget, u64)>| {
+                let was_explicit = !explicit_overrides.insert("s1".to_string());
+                pending_models.insert("s1".to_string(), (patch_gen, selection.clone()));
+                record_session_model_change_effort(
+                    pending_effort,
+                    "s1",
+                    patch_gen,
+                    was_explicit,
+                    effort,
+                );
+            };
+
+        dispatch(
+            &mut pending_models,
+            &mut pending_effort,
+            &mut explicit_overrides,
+            1,
+            Some((target(1), 10)),
+        );
+        dispatch(
+            &mut pending_models,
+            &mut pending_effort,
+            &mut explicit_overrides,
+            2,
+            None,
+        );
+        dispatch(
+            &mut pending_models,
+            &mut pending_effort,
+            &mut explicit_overrides,
+            3,
+            Some((target(2), 11)),
+        );
+
+        let matched_a = apply_session_model_patch_failed(
+            &registry,
+            &mut pending_models,
+            &sessions_meta,
+            &mut session_providers,
+            "s1",
+            1,
+        );
+        let (_, clear_a) = fail_session_model_effort_patch(&mut pending_effort, "s1", 1, matched_a);
+        if clear_a {
+            explicit_overrides.remove("s1");
+        }
+        assert!(explicit_overrides.contains("s1"));
+
+        let _ = apply_session_model_patch_confirmed(
+            &registry,
+            &mut pending_models,
+            &mut sessions_meta,
+            &mut session_providers,
+            ConfirmedSessionModelPatch {
+                session_id: "s1",
+                patch_gen: 2,
+                provider: "acme",
+                model: Some("m1".to_string()),
+                effort: None,
+                service_tier: None,
+                account_id: None,
+            },
+        );
+        confirm_session_model_effort_patch(&mut pending_effort, "s1", 2, true);
+
+        let matched_c = apply_session_model_patch_failed(
+            &registry,
+            &mut pending_models,
+            &sessions_meta,
+            &mut session_providers,
+            "s1",
+            3,
+        );
+        let (_, clear_c) = fail_session_model_effort_patch(&mut pending_effort, "s1", 3, matched_c);
+        if clear_c {
+            explicit_overrides.remove("s1");
+        }
+        assert!(matched_c);
+        assert!(explicit_overrides.contains("s1"));
+
+        pending_models.clear();
+        pending_effort.clear();
+        explicit_overrides.clear();
+
+        dispatch(
+            &mut pending_models,
+            &mut pending_effort,
+            &mut explicit_overrides,
+            4,
+            Some((target(3), 12)),
+        );
+        dispatch(
+            &mut pending_models,
+            &mut pending_effort,
+            &mut explicit_overrides,
+            5,
+            Some((target(4), 13)),
+        );
+
+        let matched_a2 = apply_session_model_patch_failed(
+            &registry,
+            &mut pending_models,
+            &sessions_meta,
+            &mut session_providers,
+            "s1",
+            4,
+        );
+        let (_, clear_a2) =
+            fail_session_model_effort_patch(&mut pending_effort, "s1", 4, matched_a2);
+        if clear_a2 {
+            explicit_overrides.remove("s1");
+        }
+        assert!(explicit_overrides.contains("s1"));
+
+        let matched_c2 = apply_session_model_patch_failed(
+            &registry,
+            &mut pending_models,
+            &sessions_meta,
+            &mut session_providers,
+            "s1",
+            5,
+        );
+        let (_, clear_c2) =
+            fail_session_model_effort_patch(&mut pending_effort, "s1", 5, matched_c2);
+        if clear_c2 {
+            explicit_overrides.remove("s1");
+        }
+        assert!(matched_c2);
+        assert!(!explicit_overrides.contains("s1"));
+
+        pending_models.clear();
+        pending_effort.clear();
+        explicit_overrides.clear();
+        dispatch(
+            &mut pending_models,
+            &mut pending_effort,
+            &mut explicit_overrides,
+            6,
+            Some((target(5), 14)),
+        );
+        confirm_session_model_effort_patch(&mut pending_effort, "s1", 7, false);
+        assert!(!pending_effort[&("s1".to_string(), 6)].2);
+        confirm_session_model_effort_patch(&mut pending_effort, "s1", 8, true);
+        assert!(pending_effort[&("s1".to_string(), 6)].2);
+        let (_, clear_after_confirm) =
+            fail_session_model_effort_patch(&mut pending_effort, "s1", 6, true);
+        assert!(!clear_after_confirm);
+
+        pending_models.clear();
+        pending_effort.clear();
+        explicit_overrides.clear();
+        let mut pending_autonomy = HashMap::new();
+        let mut pending_autonomy_ids = HashSet::new();
+
+        dispatch(
+            &mut pending_models,
+            &mut pending_effort,
+            &mut explicit_overrides,
+            9,
+            Some((target(6), 15)),
+        );
+        pending_autonomy.insert(
+            "s1".to_string(),
+            (10, ui_components::nara::NaraAutonomyLevel::Supervised),
+        );
+        pending_autonomy_ids.insert(("s1".to_string(), 10));
+        pending_autonomy.insert(
+            "s1".to_string(),
+            (11, ui_components::nara::NaraAutonomyLevel::Auto),
+        );
+        pending_autonomy_ids.insert(("s1".to_string(), 11));
+
+        let matched_b = apply_session_autonomy_patch_confirmed(&mut pending_autonomy, "s1", 10);
+        assert!(!matched_b);
+        let is_b_autonomy =
+            finish_autonomy_patch_id(matched_b, &mut pending_autonomy_ids, "s1", 10);
+        assert!(is_b_autonomy);
+        assert!(!pending_autonomy_ids.contains(&("s1".to_string(), 10)));
+        assert!(pending_autonomy_ids.contains(&("s1".to_string(), 11)));
+        confirm_session_model_effort_patch(&mut pending_effort, "s1", 10, !is_b_autonomy);
+        assert!(!pending_effort[&("s1".to_string(), 9)].2);
+
+        let matched_a3 = apply_session_model_patch_failed(
+            &registry,
+            &mut pending_models,
+            &sessions_meta,
+            &mut session_providers,
+            "s1",
+            9,
+        );
+        let (_, clear_a3) =
+            fail_session_model_effort_patch(&mut pending_effort, "s1", 9, matched_a3);
+        if clear_a3 {
+            explicit_overrides.remove("s1");
+        }
+        assert!(matched_a3);
+        assert!(!explicit_overrides.contains("s1"));
+
+        let matched_c_autonomy =
+            apply_session_autonomy_patch_failed(&mut pending_autonomy, "s1", 11);
+        assert!(matched_c_autonomy);
+        let is_c_autonomy =
+            finish_autonomy_patch_id(matched_c_autonomy, &mut pending_autonomy_ids, "s1", 11);
+        assert!(is_c_autonomy);
+        assert!(pending_autonomy.is_empty());
+        assert!(pending_autonomy_ids.is_empty());
     }
 
     #[test]

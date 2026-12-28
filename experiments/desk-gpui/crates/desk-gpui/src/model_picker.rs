@@ -990,6 +990,7 @@ pub(crate) struct ModelPickerTriggerOptions {
     pub full_access: bool,
     pub lang: NaraDisplayLang,
     pub layout: Option<crate::composer::ComposerLayout>,
+    pub effort_cycle_hint: Option<&'static str>,
 }
 
 pub(crate) fn render_sized_model_picker_trigger_with_hint(
@@ -1013,6 +1014,7 @@ pub(crate) fn render_sized_model_picker_trigger_with_hint(
             full_access: false,
             lang: NaraDisplayLang::Ko,
             layout,
+            effort_cycle_hint: None,
         },
         palette,
         trigger_bounds,
@@ -1034,6 +1036,7 @@ pub(crate) fn render_sized_model_picker_trigger_with_options(
         full_access,
         lang,
         layout,
+        effort_cycle_hint,
     } = options;
     let id_shared: SharedString = id.into();
     let is_thread_picker = id_shared.as_ref() == "thread-model-picker-btn";
@@ -1156,6 +1159,34 @@ pub(crate) fn render_sized_model_picker_trigger_with_options(
                         .child(label),
                 )
             })
+            .when_some(
+                effort_cycle_hint.filter(|_| !compact && !icon_only && !disabled),
+                |d, hint| {
+                    d.child(
+                        div()
+                            .id("effort-cycle-hint")
+                            .flex_shrink_0()
+                            .h(px(space::S5U))
+                            .px(px(space::S1U))
+                            .rounded(px(radius::XS))
+                            .bg(rgb(palette.s2))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg2))
+                            .tooltip(crate::bots_pane::build_room_hint_tooltip(
+                                lang.text(
+                                    "빈 입력창에서 생각하는 정도 변경",
+                                    "Change reasoning effort on empty input",
+                                ),
+                                palette,
+                            ))
+                            .child(hint),
+                    )
+                },
+            )
             .when(full_access, |d| {
                 let shield = if is_thread_picker {
                     div().id("thread-full-access-indicator")
@@ -3496,6 +3527,7 @@ mod tests {
                     full_access: true,
                     lang: NaraDisplayLang::En,
                     layout: None,
+                    effort_cycle_hint: None,
                 },
                 palette,
                 Arc::new(Mutex::new(None)),

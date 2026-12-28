@@ -215,12 +215,28 @@ impl ComposerBuffer {
     }
 
     pub fn replace_text_in_range(&mut self, range_utf16: Option<Range<usize>>, new_text: &str) {
+        let _ = self.replace_text_in_range_tracked(range_utf16, new_text);
+    }
+
+    pub fn replace_text_in_range_tracked(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+    ) -> (Range<usize>, String) {
         let range = self.resolve_utf8_range(range_utf16);
-        let inserted = self.splice_text(range.clone(), new_text);
-        let end = range.start + inserted;
-        self.selected_range = end..end;
+        let start = self
+            .text
+            .floor_char_boundary(range.start.min(self.text.len()));
+        let end = self
+            .text
+            .floor_char_boundary(range.end.min(self.text.len()).max(start));
+        let inserted = self.splice_text(start..end, new_text);
+        let replaced = self.text[start..start + inserted].to_string();
+        let new_end = start + inserted;
+        self.selected_range = new_end..new_end;
         self.selection_reversed = false;
         self.marked_range = None;
+        (start..end, replaced)
     }
 
     pub fn replace_and_mark_text_in_range(
@@ -229,81 +245,121 @@ impl ComposerBuffer {
         new_text: &str,
         new_selected_range_utf16: Option<Range<usize>>,
     ) {
+        let _ = self.replace_and_mark_text_in_range_tracked(
+            range_utf16,
+            new_text,
+            new_selected_range_utf16,
+        );
+    }
+
+    pub fn replace_and_mark_text_in_range_tracked(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+    ) -> (Range<usize>, String) {
         let range = self.resolve_utf8_range(range_utf16);
-        let inserted = self.splice_text(range.clone(), new_text);
+        let start = self
+            .text
+            .floor_char_boundary(range.start.min(self.text.len()));
+        let end = self
+            .text
+            .floor_char_boundary(range.end.min(self.text.len()).max(start));
+        let inserted = self.splice_text(start..end, new_text);
+        let replaced = self.text[start..start + inserted].to_string();
         self.selection_reversed = false;
 
         if inserted == 0 {
             self.marked_range = None;
-            self.selected_range = range.start..range.start;
-            return;
+            self.selected_range = start..start;
+            return (start..end, replaced);
         }
 
-        let marked_end = range.start + inserted;
-        self.marked_range = Some(range.start..marked_end);
+        let marked_end = start + inserted;
+        self.marked_range = Some(start..marked_end);
 
         self.selected_range = match new_selected_range_utf16 {
             Some(rel) => {
-                let slice = &self.text[range.start..marked_end];
-                let s = range.start + offset_from_utf16(slice, rel.start.min(utf16_len(slice)));
-                let e = range.start + offset_from_utf16(slice, rel.end.min(utf16_len(slice)));
+                let slice = &self.text[start..marked_end];
+                let s = start + offset_from_utf16(slice, rel.start.min(utf16_len(slice)));
+                let e = start + offset_from_utf16(slice, rel.end.min(utf16_len(slice)));
                 s..e.max(s)
             }
             None => marked_end..marked_end,
         };
+        (start..end, replaced)
     }
 
     pub fn insert_newline(&mut self) {
+        let _ = self.insert_newline_tracked();
+    }
+
+    pub fn insert_newline_tracked(&mut self) -> (Range<usize>, String) {
         self.unmark_text();
-        let range = self.selected_range.clone();
-        let inserted = self.splice_text(range.clone(), "\n");
-        let end = range.start + inserted;
-        self.selected_range = end..end;
+        let start = self
+            .text
+            .floor_char_boundary(self.selected_range.start.min(self.text.len()));
+        let end = self
+            .text
+            .floor_char_boundary(self.selected_range.end.min(self.text.len()).max(start));
+        let inserted = self.splice_text(start..end, "\n");
+        let replaced = self.text[start..start + inserted].to_string();
+        let new_end = start + inserted;
+        self.selected_range = new_end..new_end;
         self.selection_reversed = false;
+        (start..end, replaced)
     }
 
     pub fn backspace(&mut self) -> bool {
+        self.backspace_tracked().is_some()
+    }
+
+    pub fn backspace_tracked(&mut self) -> Option<Range<usize>> {
         if self.is_composing() {
-            return false;
+            return None;
         }
         if !self.selected_range.is_empty() {
             let range = self.selected_range.clone();
             self.splice_text(range.clone(), "");
             self.selected_range = range.start..range.start;
             self.selection_reversed = false;
-            return true;
+            return Some(range);
         }
         let cursor = self.selected_range.start;
         if cursor == 0 {
-            return false;
+            return None;
         }
         let prev = prev_char_boundary(&self.text, cursor);
         self.splice_text(prev..cursor, "");
         self.selected_range = prev..prev;
         self.selection_reversed = false;
-        true
+        Some(prev..cursor)
     }
 
     pub fn delete(&mut self) -> bool {
+        self.delete_tracked().is_some()
+    }
+
+    pub fn delete_tracked(&mut self) -> Option<Range<usize>> {
         if self.is_composing() {
-            return false;
+            return None;
         }
         if !self.selected_range.is_empty() {
             let range = self.selected_range.clone();
             self.splice_text(range.clone(), "");
             self.selected_range = range.start..range.start;
             self.selection_reversed = false;
-            return true;
+            return Some(range);
         }
         let cursor = self.selected_range.start;
         if cursor >= self.text.len() {
-            return false;
+            return None;
         }
         let next = next_char_boundary(&self.text, cursor);
         self.splice_text(cursor..next, "");
         self.selected_range = cursor..cursor;
         self.selection_reversed = false;
-        true
+        Some(cursor..next)
     }
 
     pub fn move_left(&mut self) {
@@ -487,12 +543,16 @@ impl ComposerBuffer {
     }
 
     pub fn cut_selected(&mut self) -> Option<String> {
+        self.cut_selected_tracked().map(|(text, _)| text)
+    }
+
+    pub fn cut_selected_tracked(&mut self) -> Option<(String, Range<usize>)> {
         if self.is_composing() {
             return None;
         }
         let selected = self.selected_text()?;
-        self.backspace();
-        Some(selected)
+        let range = self.backspace_tracked()?;
+        Some((selected, range))
     }
 
     pub fn selected_text(&self) -> Option<String> {

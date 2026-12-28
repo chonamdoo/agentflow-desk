@@ -2659,6 +2659,14 @@ pub struct ThreadPane {
     expanded_file_records: HashSet<String>,
     collapsed_inline_reports: HashSet<String>,
     pub composer: ComposerBuffer,
+    pub(crate) effort_cycle: crate::composer_ux::EffortCycleState,
+    effort_target_generation: u64,
+    pending_effort_selection: Option<(
+        crate::composer_ux::EffortTarget,
+        u64,
+        Option<ModelSelection>,
+    )>,
+    pending_effort_dispatch: Arc<Mutex<Option<(crate::composer_ux::EffortTarget, u64)>>>,
     dictation: Option<dictation::Session>,
     pub(crate) dictation_owner: Option<gpui::WeakEntity<crate::DeskApp>>,
     pub pending_attachments: Vec<ComposerAttachment>,
@@ -2992,6 +3000,10 @@ impl ThreadPane {
             expanded_file_records: HashSet::new(),
             collapsed_inline_reports: HashSet::new(),
             composer: ComposerBuffer::new(),
+            effort_cycle: crate::composer_ux::EffortCycleState::new(),
+            effort_target_generation: 0,
+            pending_effort_selection: None,
+            pending_effort_dispatch: Arc::new(Mutex::new(None)),
             dictation: None,
             dictation_owner: None,
             pending_attachments: Vec::new(),
@@ -5472,6 +5484,8 @@ impl ThreadPane {
     pub fn suspend_send(&mut self) {
         self.dictation = None;
         self.outbox.sync_recall(None, false, false);
+        self.invalidate_effort_target("");
+        self.effort_cycle.on_blur();
         self.send_ready = false;
         self.displayed_session_id = None;
         self.items.clear();
@@ -5524,6 +5538,27 @@ impl ThreadPane {
         self.dictation = None;
         self.outbox.recall = None;
         self.composer_drag.end_drag();
+        self.effort_target_generation = self.effort_target_generation.wrapping_add(1);
+        let next_effort_target = crate::composer_ux::EffortTarget {
+            scope: match &next {
+                Some(origin) => match &origin.chat {
+                    Chat::Existing(sid) => format!("session:{sid}"),
+                    Chat::New(_) => "draft".to_string(),
+                },
+                None => "draft".to_string(),
+            },
+            account: self.active_account_label.clone().unwrap_or_default(),
+            model: self
+                .current_effort_descriptor()
+                .2
+                .and_then(|s| s.model)
+                .unwrap_or_default(),
+            generation: self.effort_target_generation,
+        };
+        self.effort_cycle
+            .invalidate_on_target_change(&next_effort_target);
+        self.pending_effort_selection = None;
+        self.effort_cycle.on_blur();
         self.expanded_send_files = None;
         if self.outbox.active.is_none() {
             self.outbox.active = next;
@@ -6532,11 +6567,19 @@ impl ThreadPane {
         can_switch_new_session: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.active_account_label != account_label
-            || self.can_switch_account_new_session != can_switch_new_session
-        {
+        let account_changed = self.active_account_label != account_label;
+        if account_changed || self.can_switch_account_new_session != can_switch_new_session {
             self.active_account_label = account_label;
             self.can_switch_account_new_session = can_switch_new_session;
+            if account_changed {
+                let model = self
+                    .model_picker
+                    .model_selection
+                    .as_ref()
+                    .and_then(|s| s.model.clone())
+                    .unwrap_or_default();
+                self.invalidate_effort_target(&model);
+            }
             cx.notify();
         }
     }
@@ -6570,18 +6613,176 @@ impl ThreadPane {
     }
 
     pub fn select_model_option(&mut self, next: ModelSelection, cx: &mut Context<Self>) {
+        self.apply_model_selection(next, true, cx);
+    }
+
+    fn invalidate_effort_target(&mut self, model: &str) {
+        self.effort_target_generation = self.effort_target_generation.wrapping_add(1);
+        let next_target = crate::composer_ux::EffortTarget {
+            scope: self
+                .session_id
+                .as_deref()
+                .map(|s| format!("session:{s}"))
+                .unwrap_or_else(|| "draft".to_string()),
+            account: self.active_account_label.clone().unwrap_or_default(),
+            model: model.to_string(),
+            generation: self.effort_target_generation,
+        };
+        self.effort_cycle.invalidate_on_target_change(&next_target);
+        self.pending_effort_selection = None;
+        if let Ok(mut slot) = self.pending_effort_dispatch.lock() {
+            *slot = None;
+        }
+    }
+
+    fn apply_model_selection(
+        &mut self,
+        next: ModelSelection,
+        invalidate_effort: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if invalidate_effort {
+            let next_model = next.model.clone().unwrap_or_default();
+            self.invalidate_effort_target(&next_model);
+        } else if let Some((target, req_id, _)) = self.pending_effort_selection.as_ref()
+            && let Ok(mut slot) = self.pending_effort_dispatch.lock()
+        {
+            *slot = Some((target.clone(), *req_id));
+        }
         self.model_picker
             .select_option(self.session_id.clone(), next);
+        if let Ok(mut slot) = self.pending_effort_dispatch.lock() {
+            *slot = None;
+        }
         self.model_picker_search.clear();
         cx.emit(ModelPickerSelectionUpdated);
         cx.notify();
     }
 
+    pub(crate) fn pending_effort_dispatch_slot(
+        &self,
+    ) -> Arc<Mutex<Option<(crate::composer_ux::EffortTarget, u64)>>> {
+        self.pending_effort_dispatch.clone()
+    }
+
+    pub(crate) fn apply_effort_patch_response(
+        &mut self,
+        target: &crate::composer_ux::EffortTarget,
+        request_id: u64,
+        ok: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(_resolved_effort) = self.effort_cycle.apply_response(target, request_id, ok)
+        else {
+            return;
+        };
+        let rollback = self
+            .pending_effort_selection
+            .take()
+            .filter(|(t, id, _)| t == target && *id == request_id)
+            .map(|(_, _, old_sel)| old_sel);
+        if !ok && let Some(old_sel) = rollback {
+            match old_sel.clone() {
+                Some(sel) => {
+                    self.model_picker
+                        .choices
+                        .insert(self.model_picker.scope.clone(), Some(sel));
+                }
+                None => {
+                    self.model_picker.choices.remove(&self.model_picker.scope);
+                }
+            }
+            self.model_picker.model_selection = old_sel;
+        }
+        cx.notify();
+    }
+
     pub fn reset_model_to_default(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_effort_target("");
         self.model_picker.close();
         self.model_picker_search.clear();
         cx.emit(ModelPickerResetToDefault);
         cx.notify();
+    }
+
+    fn current_effort_descriptor(&self) -> (Vec<String>, Option<String>, Option<ModelSelection>) {
+        let sel_owned = self
+            .model_picker
+            .model_selection
+            .clone()
+            .or_else(|| self.effective_resolved_model().and_then(|r| r.selection));
+        let Some(sel) = sel_owned else {
+            return (Vec::new(), None, None);
+        };
+        let Some(provider) = self
+            .model_picker
+            .picker_providers
+            .iter()
+            .find(|p| p.id == sel.provider && p.supports_effort)
+        else {
+            return (Vec::new(), None, None);
+        };
+        let Some(model) =
+            crate::model_picker::resolve_selected_model(provider, sel.model.as_deref())
+        else {
+            return (Vec::new(), None, None);
+        };
+        let levels = crate::composer_ux::filter_supported_effort_levels(&model.efforts);
+        let current = sel
+            .effort
+            .clone()
+            .or_else(|| model.default_effort.clone())
+            .or_else(|| {
+                if levels.iter().any(|l| l == "medium") {
+                    Some("medium".to_string())
+                } else {
+                    levels.first().cloned()
+                }
+            });
+        (levels, current, Some(sel))
+    }
+
+    fn effort_cycle_context(&self, editor_focused: bool) -> crate::composer_ux::EffortCycleContext {
+        let (supported_levels, current_effort, sel) = self.current_effort_descriptor();
+        let overlay_open = self.model_picker.model_picker_open
+            || self.composer_tools_open
+            || self.work_item_menu.is_some()
+            || self.context_panel_expanded
+            || self.context_menu.is_some()
+            || self.search_open
+            || self.question_dock.active_payload.is_some()
+            || self.active_mention_popup().is_some()
+            || self.active_slash_popup().is_some()
+            || self.visible_followup_suggestion().is_some();
+        let locked = self.draft_scope_locked
+            || self.is_session_archived()
+            || self.is_turn_active()
+            || self.is_compact_pending()
+            || !self.connected
+            || self.dictation.is_some();
+        crate::composer_ux::EffortCycleContext {
+            os: crate::composer_ux::ShortcutOs::current(),
+            editor_focused,
+            overlay_open,
+            ime_composing: self.composer.is_composing(),
+            locked,
+            raw_text_len: self.composer.text().len(),
+            attachment_count: self.pending_attachments.len(),
+            pending_attachments: self.pending_attachments.len(),
+            selection_collapsed: self.composer.selected_range().is_empty(),
+            supported_levels,
+            current_effort,
+            target: crate::composer_ux::EffortTarget {
+                scope: self
+                    .session_id
+                    .as_deref()
+                    .map(|s| format!("session:{s}"))
+                    .unwrap_or_else(|| "draft".to_string()),
+                account: self.active_account_label.clone().unwrap_or_default(),
+                model: sel.and_then(|s| s.model).unwrap_or_default(),
+                generation: self.effort_target_generation,
+            },
+        }
     }
 
     fn build_model_picker_popover(
@@ -9923,6 +10124,48 @@ impl ThreadPane {
                 if dock_card_only_focused || self.composer.is_composing() {
                     return;
                 }
+                let effort_ctx = self.effort_cycle_context(self.focus_handle.is_focused(window));
+                let key_input = crate::composer_ux::EffortKeyInput {
+                    key: ks.key.clone(),
+                    shift: ks.modifiers.shift,
+                    ctrl: ks.modifiers.control,
+                    meta: ks.modifiers.platform,
+                    alt: ks.modifiers.alt,
+                    alt_graph: false,
+                    repeat: event.is_held,
+                    handled: false,
+                    composition_signal: self.composer.is_composing(),
+                };
+                if let crate::composer_ux::EffortCycleDecision::Cycled {
+                    next_effort,
+                    request_id,
+                    target,
+                    ..
+                } = self.effort_cycle.on_key_down(&effort_ctx, &key_input)
+                    && let (_, _, Some(old_sel)) = self.current_effort_descriptor()
+                {
+                    let old_effort = effort_ctx.current_effort.unwrap_or_default();
+                    let prev_explicit = self.model_picker.model_selection.clone();
+                    let mut next_sel = old_sel.clone();
+                    next_sel.effort = Some(next_effort.clone());
+                    self.effort_cycle.begin_pending(
+                        target.clone(),
+                        request_id,
+                        old_effort,
+                        next_effort,
+                    );
+                    if self.session_id.is_some() {
+                        self.pending_effort_selection =
+                            Some((target.clone(), request_id, prev_explicit));
+                        self.apply_model_selection(next_sel, false, cx);
+                    } else {
+                        self.apply_model_selection(next_sel, false, cx);
+                        self.effort_cycle.apply_response(&target, request_id, true);
+                        self.pending_effort_selection = None;
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 self.move_composer_vertical(-1, ks.modifiers.shift);
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
@@ -11480,6 +11723,9 @@ impl Render for ThreadPane {
         self.text_selection.borrow_mut().begin_frame();
         let is_focused = self.focus_handle.is_focused(window);
         let composer_focused = is_focused && !self.search_focused && !self.in_work_item_form();
+        if (!composer_focused || !window.is_window_active()) && self.effort_cycle.held {
+            self.effort_cycle.on_blur();
+        }
         let palette = ThemePalette::for_mode(self.theme_mode);
         let item_count = self.visible_item_count();
         if !self.is_search_filtering() && self.is_following_latest() {
@@ -11523,6 +11769,9 @@ impl Render for ThreadPane {
             .on_action(cx.listener(Self::on_select_all))
             .on_action(cx.listener(Self::on_find_in_chat))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, _| {
+                this.effort_cycle.on_key_up(event.keystroke.key.as_str());
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.add_attachment_paths(paths.paths(), cx);
@@ -13192,6 +13441,13 @@ impl Render for ThreadPane {
                                                 full_access,
                                                 lang: self.display_lang,
                                                 layout: Some(layout),
+                                                effort_cycle_hint: self
+                                                    .effort_cycle_context(composer_focused)
+                                                    .can_show_hint()
+                                                    .then(|| {
+                                                        crate::composer_ux::ShortcutOs::current()
+                                                            .effort_cycle_label()
+                                                    }),
                                             },
                                             palette,
                                             trigger_bounds,

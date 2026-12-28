@@ -4134,6 +4134,7 @@ impl Render for NewSessionModal {
                                                 ),
                                             lang: self.display_lang,
                                             layout: None,
+                                            effort_cycle_hint: None,
                                         },
                                         palette,
                                         trigger_bounds,
