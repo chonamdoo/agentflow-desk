@@ -702,6 +702,7 @@ pub struct TaskListPane {
     pub rooms_overflow_expanded: bool,
     pub runs: Vec<TaskRunItem>,
     pub sessions: Vec<TaskSessionItem>,
+    pub side_chat_session_ids: BTreeSet<String>,
     pub conversation_filter: ConversationFilter,
     pub unread_session_ids: BTreeSet<String>,
     pub session_last_seen_updated_at: BTreeMap<String, String>,
@@ -759,6 +760,7 @@ impl TaskListPane {
             rooms_overflow_expanded: false,
             runs: Vec::new(),
             sessions: Vec::new(),
+            side_chat_session_ids: BTreeSet::new(),
             conversation_filter: ConversationFilter::All,
             unread_session_ids: BTreeSet::new(),
             session_last_seen_updated_at: BTreeMap::new(),
@@ -981,6 +983,13 @@ impl TaskListPane {
         );
         self.sessions = sessions;
         self.active_session_id = active_session_id;
+    }
+
+    pub fn set_side_chat_sessions(&mut self, ids: BTreeSet<String>, cx: &mut Context<Self>) {
+        if self.side_chat_session_ids != ids {
+            self.side_chat_session_ids = ids;
+            cx.notify();
+        }
     }
 
     pub fn mark_session_read(&mut self, session_id: &str) {
@@ -2612,6 +2621,8 @@ impl TaskListPane {
                 s.project_id
                     .as_deref()
                     .is_none_or(|pid| pid.trim().is_empty())
+                    && !s.status.trim().eq_ignore_ascii_case("archived")
+                    && !self.side_chat_session_ids.contains(&s.id)
             })
             .cloned()
             .collect();
@@ -2718,100 +2729,48 @@ impl TaskListPane {
             }
         }
 
-        let projects_chevron = if self.projects_section_collapsed {
-            IconName::ChevronRight
-        } else {
-            IconName::ChevronDown
-        };
-        let projects_count_label =
-            sidebar_section_collapsed_count_label(self.projects_section_collapsed, self.projects.len());
-        let mut projects_toggle = div()
-            .id("sidebar-projects-section-toggle")
+        let lang = self.display_lang;
+        let add_project_btn = div()
+            .id("sidebar-add-project-btn")
             .flex_shrink_0()
+            .size(px(space::legacy::PX22))
+            .rounded(px(radius::legacy::R6))
+            .hover(|s| s.bg(rgb(palette.s2)))
+            .active(|s| s.bg(rgb(palette.s3)))
             .flex()
             .items_center()
-            .gap(px(space::S1U))
-            .py(px(space::S0_5U))
-            .pr(px(space::S1U))
-            .rounded(px(radius::SM))
-            .hover(|s| s.bg(palette.sidebar_hover_bg()))
-            .active(|s| s.bg(palette.sidebar_active_bg()))
+            .justify_center()
             .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(move |_, _, _| {
+                on_add_project();
+            })
+            .child(icon_svg(
+                IconName::Plus,
+                component_size::ICON_SM,
+                Hsla::from(rgb(palette.fg3)),
+            ));
+        flat_nav = flat_nav.child(render_collapsible_section_header_with_action(
+            CollapsibleSectionHeaderSpec {
+                toggle_id: "sidebar-projects-section-toggle",
+                action_id: "sidebar-add-project-btn",
+                title: lang.text("프로젝트", "Projects"),
+                count: self.projects.len(),
+                collapsed: self.projects_section_collapsed,
+                show_action: true,
+                top_margin_px: density.section_top_margin_px,
+                header_probe_key: "sidebar-projects-header",
+                toggle_probe_key: "sidebar-projects-toggle",
+                title_probe_key: "sidebar-projects-title",
+                count_probe_key: "sidebar-projects-count",
+                action_probe_key: "sidebar-projects-add-action",
+            },
+            palette,
+            None,
+            cx.listener(|this, _, _, cx| {
                 this.toggle_projects_section_collapse(cx);
-            }))
-            .child(
-                div()
-                    .size(px(space::legacy::PX18))
-                    .flex_shrink_0()
-                    .rounded(px(radius::XS))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon_svg(
-                        projects_chevron,
-                        11.0,
-                        Hsla::from(rgb(palette.fg3)),
-                    )),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg4))
-                    .child("프로젝트"),
-            );
-        if let Some(label) = projects_count_label {
-            projects_toggle = projects_toggle.child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(space::legacy::PX5_5))
-                    .py(px(space::legacy::PX1))
-                    .rounded_full()
-                    .bg(rgba(palette.hov))
-                    .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(type_scale::XS3))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg3))
-                    .whitespace_nowrap()
-                    .child(label),
-            );
-        }
-        flat_nav = flat_nav.child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .mt(px(density.section_top_margin_px))
-                .mb(px(space::S1U))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S1_5U))
-                .child(projects_toggle)
-                .child(
-                    div()
-                        .id("sidebar-add-project-btn")
-                        .flex_shrink_0()
-                        .size(px(space::legacy::PX22))
-                        .rounded(px(radius::legacy::R6))
-                        .hover(|s| s.bg(rgb(palette.s2)))
-                        .active(|s| s.bg(rgb(palette.s3)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| {
-                            on_add_project();
-                        })
-                        .child(icon_svg(
-                            IconName::Plus,
-                            component_size::ICON_SM,
-                            Hsla::from(rgb(palette.fg3)),
-                        )),
-                ),
-        );
+            }),
+            add_project_btn,
+        ));
 
         if !self.projects_section_collapsed && self.projects.is_empty() {
             flat_nav = flat_nav.child(
@@ -2820,7 +2779,7 @@ impl TaskListPane {
                     .py(px(space::S1_5U))
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg4))
-                    .child("등록된 프로젝트가 없습니다"),
+                    .child(lang.text("등록된 프로젝트가 없습니다", "No projects registered")),
             );
         } else if !self.projects_section_collapsed {
             let active_sid = self.active_session_id.clone();
@@ -3240,6 +3199,33 @@ fn render_collapsible_section_header(
     on_toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     on_action: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Div {
+    let action_btn = div()
+        .id(spec.action_id)
+        .flex_shrink_0()
+        .size(px(space::legacy::PX22))
+        .rounded(px(radius::legacy::R6))
+        .hover(|s| s.bg(rgb(palette.s2)))
+        .active(|s| s.bg(rgb(palette.s3)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_click(on_action)
+        .child(icon_svg(
+            IconName::Plus,
+            component_size::ICON_SM,
+            Hsla::from(rgb(palette.fg3)),
+        ));
+    render_collapsible_section_header_with_action(spec, palette, probe, on_toggle, action_btn)
+}
+
+fn render_collapsible_section_header_with_action(
+    spec: CollapsibleSectionHeaderSpec,
+    palette: &'static ThemePalette,
+    probe: Option<crate::bots_pane::LayoutProbe>,
+    on_toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    action_btn: gpui::Stateful<gpui::Div>,
+) -> gpui::Div {
     let chevron_icon = if spec.collapsed {
         IconName::ChevronRight
     } else {
@@ -3340,27 +3326,7 @@ fn render_collapsible_section_header(
         .justify_between()
         .gap(px(space::S1_5U))
         .child(toggle)
-        .when(spec.show_action, |d| {
-            d.child(
-                div()
-                    .id(spec.action_id)
-                    .flex_shrink_0()
-                    .size(px(space::legacy::PX22))
-                    .rounded(px(radius::legacy::R6))
-                    .hover(|s| s.bg(rgb(palette.s2)))
-                    .active(|s| s.bg(rgb(palette.s3)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(on_action)
-                    .child(icon_svg(
-                        IconName::Plus,
-                        component_size::ICON_SM,
-                        Hsla::from(rgb(palette.fg3)),
-                    )),
-            )
-        });
+        .when(spec.show_action, |d| d.child(action_btn));
 
     probe_single_child(probe, spec.header_probe_key, header)
 }

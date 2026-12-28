@@ -5702,6 +5702,18 @@ impl ThreadPane {
         self.subagents.as_ref()
     }
 
+    pub fn subagent_counts(&self) -> (usize, usize) {
+        let Some(coord) = self.visible_subagents() else {
+            return (0, 0);
+        };
+        let children = &coord.projection().children;
+        let active = children
+            .iter()
+            .filter(|c| c.status == desk_protocol::ItemStatus::InProgress)
+            .count();
+        (active, children.len())
+    }
+
     #[cfg(feature = "test-support")]
     pub fn subagent_row_models(&self) -> Vec<crate::working_card::SubagentRowRenderModel> {
         self.visible_subagents()

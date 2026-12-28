@@ -29,6 +29,7 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, border, is_primary_shortcut_modifier,
     kbd_chip, neutral_chip, primary_action_style, radius, space, status_pill, type_scale,
 };
+use crate::lang_format;
 use crate::ui_components::nara::NaraDisplayLang;
 use crate::ui_components::{
     format_provider_display_name, render_block_scroll_viewport, render_provider_label,
@@ -100,7 +101,6 @@ pub fn hit_kind_label(kind: &str, tool_kind: Option<&str>, lang: NaraDisplayLang
     }
 }
 
-/// Maps a raw hit `kind` and optional `tool_kind` to a plain Korean location label.
 pub fn hit_kind_label_ko(kind: &str, tool_kind: Option<&str>) -> &'static str {
     hit_kind_label(kind, tool_kind, NaraDisplayLang::Ko)
 }
@@ -113,7 +113,6 @@ pub fn role_label(role: &str, lang: NaraDisplayLang) -> &'static str {
     }
 }
 
-/// Maps a session role string to a concise Korean label.
 pub fn role_label_ko(role: &str) -> &'static str {
     role_label(role, NaraDisplayLang::Ko)
 }
@@ -1501,23 +1500,33 @@ impl GlobalSearchModal {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let lang = self.display_lang;
         let count = directory.matches.len();
         let header = render_fill_row()
             .child(div().flex_1().min_w_0().overflow_hidden().child(input))
             .when(!self.query_buffer.text().is_empty(), |row| {
                 row.child(
-                    render_filter_pill("directory-clear", "지우기", false, palette).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.query_buffer.clear();
-                            this.refilter_directory();
-                            cx.notify();
-                        }),
-                    ),
+                    render_filter_pill(
+                        "directory-clear",
+                        lang.text("지우기", "Clear"),
+                        false,
+                        palette,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.query_buffer.clear();
+                        this.refilter_directory();
+                        cx.notify();
+                    })),
                 )
             })
             .child(
-                render_filter_pill("directory-close", "닫기", false, palette)
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_directory(cx))),
+                render_filter_pill(
+                    "directory-close",
+                    lang.text("닫기", "Close"),
+                    false,
+                    palette,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_directory(cx))),
             );
         let heading = div()
             .w_full()
@@ -1530,7 +1539,7 @@ impl GlobalSearchModal {
                 if directory.load.is_some() || directory.load_error.is_some() {
                     directory.title.to_string()
                 } else {
-                    format!("{} · {count}개", directory.title)
+                    lang_format!(lang, "{} · {}개", "{} · {}", directory.title, count)
                 },
             );
         let restored = directory
@@ -1544,15 +1553,21 @@ impl GlobalSearchModal {
         let body = div().flex_1().min_h_0().w_full().overflow_hidden();
         let body = if count == 0 {
             let message = if directory.load.is_some() {
-                "보관한 대화를 불러오는 중입니다."
+                lang.text(
+                    "보관한 대화를 불러오는 중입니다.",
+                    "Loading archived chats.",
+                )
             } else if let Some(error) = directory.load_error {
                 error
             } else if directory.entries.is_empty() && directory.restore.is_some() {
-                "보관한 대화가 없어요."
+                lang.text("보관한 대화가 없어요.", "No archived chats.")
             } else if directory.entries.is_empty() {
-                "표시할 항목이 없습니다."
+                lang.text("표시할 항목이 없습니다.", "No items to show.")
             } else {
-                "일치하는 항목이 없어요. 다른 이름이나 이름의 일부를 입력하세요."
+                lang.text(
+                    "일치하는 항목이 없어요. 다른 이름이나 이름의 일부를 입력하세요.",
+                    "No matching items. Try another name or part of a name.",
+                )
             };
             body.flex()
                 .items_center()
@@ -1663,7 +1678,10 @@ impl GlobalSearchModal {
                     entry.title
                 )))
             })
-            .child("↑ ↓ 이동    Home 처음    End 마지막    Enter 선택    Esc 돌아가기");
+            .child(lang.text(
+                "↑ ↓ 이동    Home 처음    End 마지막    Enter 선택    Esc 돌아가기",
+                "↑ ↓ Move    Home First    End Last    Enter Select    Esc Back",
+            ));
         build_global_search_card_shell(palette, header, heading, body, footer)
     }
 

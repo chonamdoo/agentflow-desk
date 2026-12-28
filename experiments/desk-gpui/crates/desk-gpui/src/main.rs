@@ -10181,6 +10181,10 @@ impl DeskApp {
                 self.display_lang,
             )
         });
+        let side_chat_ids = self.side_chat_sessions.iter().cloned().collect();
+        self.task_pane.update(cx, |pane, cx| {
+            pane.set_side_chat_sessions(side_chat_ids, cx);
+        });
         let workflow_btw_priority = self.selected_workflow().is_some();
         self.thread_pane.update(cx, |pane, cx| {
             pane.set_side_chat_context(is_side_chat, workflow_btw_priority, cx);
@@ -23847,7 +23851,8 @@ impl DeskApp {
             .sessions
             .iter()
             .find(|s| s.id == sid)
-            .and_then(|s| s.project_id.clone());
+            .and_then(|s| s.project_id.clone())
+            .filter(|p| !p.trim().is_empty());
         if self.orchestrator_session_id.as_deref() == Some(sid.as_str()) {
             self.preserved_session_id = None;
             self.center_mode = CenterMode::Home;
@@ -23866,20 +23871,8 @@ impl DeskApp {
             });
         } else {
             self.preserved_session_id = should_persist.then(|| sid.clone());
-            if matches!(
-                self.center_mode,
-                CenterMode::Setup
-                    | CenterMode::WorkspaceEmpty
-                    | CenterMode::Confirm
-                    | CenterMode::Bots
-                    | CenterMode::Connections
-                    | CenterMode::AgentConfig
-                    | CenterMode::Schedule
-                    | CenterMode::HealthStudio
-                    | CenterMode::Reports
-                    | CenterMode::StudiosThink
-                    | CenterMode::Settings
-            ) {
+            self.active_project_id = None;
+            if self.center_mode != CenterMode::Home {
                 self.center_mode = CenterMode::Home;
                 self.last_workspace_mode = CenterMode::Home;
             }
@@ -27312,7 +27305,11 @@ impl DeskApp {
             );
         }
 
+        let modals_open = self.root_modal_open() || self.usage_overlay.open;
         if active_right_panel == ActiveRightPanel::LiveSurface {
+            self.live_surface_panel.update(cx, |p, _| {
+                p.set_menu_suppressed(modals_open);
+            });
             let panel = self
                 .live_surface_panel
                 .update(cx, |p, cx| p.render_right_panel(palette, cx))
@@ -27341,9 +27338,8 @@ impl DeskApp {
         let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S7U)
             .max(theme::nara_layout::ZERO_PX);
         let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
-        let show_overview_pip = is_chat_workspace
-            && viewport_width >= theme::nara_layout::NARA_WIDE_MIN_WIDTH_PX
-            && viewport_height >= theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX;
+        let show_overview_pip =
+            is_chat_workspace && overview == overview_rail::OverviewPlacement::Side;
         let pip = if show_overview_pip {
             self.live_surface_panel
                 .update(cx, |p, cx| p.render_pip(pip_collapsed, palette, cx))
@@ -27351,12 +27347,125 @@ impl DeskApp {
         } else {
             None
         };
-        let floating_device_pill = if is_chat_workspace && !show_overview_pip {
-            self.live_surface_panel
-                .update(cx, |p, cx| p.render_floating_device_pill(palette, cx))
-                .map(IntoElement::into_any_element)
+        let floating_pill = if is_chat_workspace && !show_overview_pip && !modals_open {
+            let device_parts = self.live_surface_panel.read(cx).floating_pill_parts();
+            let (active_subagents, total_subagents) = self.thread_pane.read(cx).subagent_counts();
+            if let Some((pill_id, _label, device_count, tone)) = device_parts {
+                if active_subagents > 0 && total_subagents > 0 {
+                    let dot_color = palette.tone_hex(tone);
+                    Some(
+                        div()
+                            .id("concurrent-activity-pill")
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.surface_card))
+                            .shadow(palette.lift_2())
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id(pill_id)
+                                    .cursor_pointer()
+                                    .px(px(space::S3U))
+                                    .py(px(space::S1_5U))
+                                    .hover(|s| s.bg(rgb(palette.s2)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .child(features::live_surface::panel::render_device_glyph(
+                                        palette.text_secondary,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::XS2))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(palette.text_primary))
+                                            .whitespace_nowrap()
+                                            .child(device_count.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .size(px(space::S1_5U))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(rgb(dot_color)),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.live_surface_panel
+                                            .update(cx, |p, cx| p.expand_to_right_panel(cx));
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(border::HAIRLINE))
+                                    .h(px(space::S3U))
+                                    .flex_shrink_0()
+                                    .bg(rgb(palette.border_subtle)),
+                            )
+                            .child(
+                                div()
+                                    .id("concurrent-subagents-pill")
+                                    .cursor_pointer()
+                                    .px(px(space::S3U))
+                                    .py(px(space::S1_5U))
+                                    .hover(|s| s.bg(rgb(palette.s2)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .child(icon_svg(
+                                        IconName::Bots,
+                                        space::S3U,
+                                        rgb(palette.text_secondary).into(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::XS2))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(palette.text_primary))
+                                            .whitespace_nowrap()
+                                            .child(format!("{active_subagents}/{total_subagents}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .size(px(space::S1_5U))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(rgb(palette.running)),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.overview_override = Some((this.center_mode, true));
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element(),
+                    )
+                } else {
+                    self.live_surface_panel
+                        .update(cx, |p, cx| p.render_floating_device_pill(palette, cx))
+                        .map(IntoElement::into_any_element)
+                }
+            } else {
+                None
+            }
         } else {
             None
+        };
+        let center = if let Some(pill) = floating_pill {
+            render_fill_column()
+                .child(center)
+                .child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(space::S3U))
+                        .pt(px(space::S1U))
+                        .pb(px(space::S2U))
+                        .flex()
+                        .justify_center()
+                        .child(pill),
+                )
+        } else {
+            center
         };
         let overview_card = self.render_overview(
             confirm_count,
@@ -27366,25 +27475,9 @@ impl DeskApp {
             palette,
             cx,
         );
-        let mut row = render_fill_row_clip()
+        render_fill_row_clip()
             .relative()
-            .child(Self::place_overview(center, overview_card, overview));
-        if let Some(pill) = floating_device_pill {
-            row = row.child(
-                gpui::deferred(
-                    div()
-                        .absolute()
-                        .bottom(px(space::S4U))
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
-                        .child(pill),
-                )
-                .with_priority(1),
-            );
-        }
-        row
+            .child(Self::place_overview(center, overview_card, overview))
     }
 
     fn total_working_count(&self) -> usize {
@@ -29180,6 +29273,11 @@ impl Render for DeskApp {
                     {
                         this.narrow_start_rail_expanded = false;
                         this.nara_fold.set_left_drawer_open(false);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if this.live_surface_panel.update(cx, |p, _| p.close_menu()) {
                         cx.stop_propagation();
                         cx.notify();
                         return;

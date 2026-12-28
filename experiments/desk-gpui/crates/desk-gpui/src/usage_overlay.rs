@@ -1405,7 +1405,7 @@ impl DeskApp {
                 this.close_usage_overlay(cx);
             }));
 
-        let is_narrow = viewport_w <= 760.0;
+        let is_narrow = viewport_w <= nara_layout::NARA_USAGE_OVERLAY_NARROW_WRAP_PX;
         let title = div()
             .flex_1()
             .min_w(px(nara_layout::ZERO_PX))
@@ -1505,6 +1505,8 @@ impl DeskApp {
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.close_usage_overlay(cx);
+                    this.reports_pane
+                        .update(cx, |pane, cx| pane.focus_spend_section(cx));
                     this.switch_session_submode(crate::CenterMode::Reports, window, cx);
                 })),
             )
@@ -1515,6 +1517,8 @@ impl DeskApp {
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.close_usage_overlay(cx);
+                    this.reports_pane
+                        .update(cx, |pane, cx| pane.focus_budgets_section(cx));
                     this.switch_session_submode(crate::CenterMode::Reports, window, cx);
                 })),
             )

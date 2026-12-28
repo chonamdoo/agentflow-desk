@@ -202,6 +202,7 @@ impl LiveSurfacePanel {
         self.reconnect_attempts = 0;
         self.menu_open = false;
         self.text_field_open = false;
+        self.state.text_notice = None;
         self.text_field
             .update(cx, |field, cx| field.set_text("", cx));
         self.state
@@ -250,9 +251,22 @@ impl LiveSurfacePanel {
         cx.notify();
     }
 
+    pub fn close_menu(&mut self) -> bool {
+        let was_open = self.menu_open;
+        self.menu_open = false;
+        was_open
+    }
+
+    pub fn set_menu_suppressed(&mut self, suppressed: bool) {
+        if suppressed {
+            self.menu_open = false;
+        }
+    }
+
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.menu_open = false;
         self.text_field_open = false;
+        self.state.text_notice = None;
         self.teardown_stream(cx);
         self.state.dismiss();
         if let Some(callback) = self.on_collapse.clone() {
@@ -965,11 +979,7 @@ impl LiveSurfacePanel {
         }
     }
 
-    pub fn render_floating_device_pill(
-        &self,
-        palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
+    pub fn floating_pill_parts(&self) -> Option<(&'static str, String, usize, StatusTone)> {
         let lang = self.display_lang;
         if !self.state.has_live_surface_capability() {
             return None;
@@ -983,8 +993,21 @@ impl LiveSurfacePanel {
         } else {
             "live-surface-floating-pill"
         };
-        let label = self.device_pill_label(lang);
-        let dot_color = palette.tone_hex(self.status_tone());
+        Some((
+            pill_id,
+            self.device_pill_label(lang),
+            self.state.surfaces.len(),
+            self.status_tone(),
+        ))
+    }
+
+    pub fn render_floating_device_pill(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let (pill_id, label, _, tone) = self.floating_pill_parts()?;
+        let dot_color = palette.tone_hex(tone);
         Some(
             div()
                 .id(pill_id)
@@ -1149,6 +1172,15 @@ impl LiveSurfacePanel {
                 .text_color(rgb(palette.text_secondary))
                 .text_center()
                 .child(self.state.placeholder_text())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.menu_open {
+                            this.menu_open = false;
+                            cx.notify();
+                        }
+                    }),
+                )
         };
 
         let card = div()
@@ -1334,6 +1366,9 @@ impl LiveSurfacePanel {
                 .occlude()
                 .w(px(dim::legacy::D248))
                 .max_w_full()
+                .max_h(px(dim::legacy::D360))
+                .min_h_0()
+                .overflow_y_scroll()
                 .p(px(space::S1_5U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.surface_card))
@@ -1363,6 +1398,7 @@ impl LiveSurfacePanel {
                         div()
                             .id(item_id)
                             .w_full()
+                            .flex_shrink_0()
                             .px(px(space::S2U))
                             .py(px(space::S1_5U))
                             .rounded(px(radius::SM))
@@ -1422,10 +1458,12 @@ impl LiveSurfacePanel {
                         false,
                         palette,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.menu_open = false;
-                        this.toggle_control(cx);
-                    })),
+                    .when(control_enabled, |el| {
+                        el.on_click(cx.listener(|this, _, _, cx| {
+                            this.menu_open = false;
+                            this.toggle_control(cx);
+                        }))
+                    }),
                 )
                 .child(
                     menu_action_row(
@@ -1511,6 +1549,9 @@ impl LiveSurfacePanel {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.menu_open = false;
                         this.text_field_open = !this.text_field_open;
+                        if !this.text_field_open {
+                            this.state.text_notice = None;
+                        }
                         cx.notify();
                     })),
                 );
@@ -1552,14 +1593,12 @@ impl LiveSurfacePanel {
                     })),
                 );
 
-            gpui::deferred(
-                div()
-                    .absolute()
-                    .top(px(space::S8U + space::S3U))
-                    .right(px(space::S2_5U))
-                    .child(menu),
-            )
-            .with_priority(2)
+            div()
+                .absolute()
+                .top(px(space::S8U + space::S3U))
+                .right(px(space::S2U))
+                .occlude()
+                .child(menu)
         });
 
         let error_banner = self.state.error_message.as_ref().map(|msg| {
@@ -1633,6 +1672,15 @@ impl LiveSurfacePanel {
                 .text_color(rgb(palette.text_secondary))
                 .text_center()
                 .child(self.state.placeholder_text())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.menu_open {
+                            this.menu_open = false;
+                            cx.notify();
+                        }
+                    }),
+                )
         };
 
         let show_text_bar = remote_control_allowed
@@ -1696,7 +1744,7 @@ impl LiveSurfacePanel {
     }
 }
 
-fn render_device_glyph(color_hex: u32) -> Div {
+pub(crate) fn render_device_glyph(color_hex: u32) -> Div {
     div()
         .w(px(space::S2_5U))
         .h(px(space::S3_5U))
@@ -1736,6 +1784,7 @@ fn menu_action_row(
     div()
         .id(id)
         .w_full()
+        .flex_shrink_0()
         .px(px(space::S2U))
         .py(px(space::S1_5U))
         .rounded(px(radius::SM))
