@@ -1,3 +1,5 @@
+#[path = "abort_model/agy_cancel_permission.rs"]
+mod agy_cancel_permission;
 #[path = "abort_model/d22_orchestration.rs"]
 mod d22_orchestration;
 #[path = "abort_model/encrypted_remote.rs"]
@@ -4423,6 +4425,8 @@ fn main() -> ExitCode {
     allok &= d22_orchestration::check(tr);
     println!();
     allok &= encrypted_remote::check(tr);
+    println!();
+    allok &= agy_cancel_permission::check(tr);
     println!();
     println!(
         "결과: {}",
