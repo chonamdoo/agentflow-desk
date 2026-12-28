@@ -79,6 +79,9 @@ public actor RemoteProfileStore: ConnectionRepository {
     public func saveProfile(_ profile: RemoteHostProfile, bearerToken: String?) async throws {
         let oldProfile = profiles.first(where: { $0.id == profile.id })
         let oldToken = self.bearerToken(for: profile.id)
+        if let bearerToken, !bearerToken.isEmpty {
+            try tokenStore.saveToken(bearerToken, forKey: "token.\(profile.id)")
+        }
         if let idx = profiles.firstIndex(where: { $0.id == profile.id }) {
             profiles[idx] = profile
         } else {
@@ -88,9 +91,6 @@ public actor RemoteProfileStore: ConnectionRepository {
             activeId = profile.id
         }
         persist()
-        if let bearerToken, !bearerToken.isEmpty {
-            try tokenStore.saveToken(bearerToken, forKey: "token.\(profile.id)")
-        }
         let tokenChanged = bearerToken.map { !$0.isEmpty && $0 != oldToken } ?? false
         let routeChanged = oldProfile.map { $0.baseURL != profile.baseURL } ?? false
         let scopeChanged = oldProfile.map { $0.scope != profile.scope } ?? false

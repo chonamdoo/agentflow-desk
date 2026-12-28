@@ -1274,7 +1274,8 @@ public struct RootView: View {
                         onAction: { router.isPairingPresented = true }
                     )
                     .padding(.horizontal, AgentFlowSpace.u3)
-                    .padding(.vertical, AgentFlowSpace.u1_5)
+                    .padding(.top, router.isShowingSettings ? AgentFlowSpace.u1 : AgentFlowSpace.u1_5)
+                    .padding(.bottom, router.isShowingSettings ? 0 : AgentFlowSpace.u1_5)
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("connection-expired-note")
                 } else if isHostLinkLineVisible {

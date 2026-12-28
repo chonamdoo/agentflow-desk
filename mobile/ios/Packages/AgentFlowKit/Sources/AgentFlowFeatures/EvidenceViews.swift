@@ -197,17 +197,23 @@ public struct EvidenceListView: View {
                                 choosing = true
                             }
                         } label: {
-                            Text("프로젝트 목록")
-                                .font(AgentFlowFont.title.weight(.bold))
-                                .foregroundStyle(palette.fg)
-                                .frame(minHeight: AgentFlowComponentSize.composerButton)
+                            HStack(spacing: AgentFlowSpace.u1) {
+                                Text("프로젝트 목록")
+                                    .font(AgentFlowFont.title.weight(.bold))
+                                    .foregroundStyle(palette.fg)
+                                Image(systemName: "chevron.down")
+                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                    .foregroundStyle(palette.fg2)
+                                    .accessibilityHidden(true)
+                            }
+                            .frame(minHeight: AgentFlowComponentSize.composerButton)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("프로젝트 선택 · \(projectItems.count)개")
                         .accessibilityIdentifier("project-list-switch")
                         Spacer(minLength: 0)
                         if onOpenSession != nil, projects != nil {
-                            AgentFlowCircleIconButton(systemName: "clock", accessibilityLabel: "대화 찾기") {
+                            AgentFlowCircleIconButton(systemName: "magnifyingglass", accessibilityLabel: "대화 찾기") {
                                 if NaraSheetSlotHelper.acquire(id: "evidence-transcript-search", coordinator: sheetCoordinator) {
                                     searching = true
                                 }
@@ -246,7 +252,7 @@ public struct EvidenceListView: View {
                                     choosing = true
                                 }
                             } else if onOpenSession != nil, projects != nil {
-                                AgentFlowCircleIconButton(systemName: "clock", accessibilityLabel: "대화 찾기") {
+                                AgentFlowCircleIconButton(systemName: "magnifyingglass", accessibilityLabel: "대화 찾기") {
                                     searching = true
                                 }
                                 .keyboardShortcut("k")

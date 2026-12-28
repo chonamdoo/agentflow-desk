@@ -23,8 +23,22 @@ public extension SecureTokenStore {
     }
 }
 
-public enum KeychainStoreError: Error, Sendable, Equatable {
+public enum KeychainStoreError: Error, LocalizedError, Sendable, Equatable {
     case unhandledStatus(OSStatus)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unhandledStatus(let status):
+            return Self.userFacingMessageKo(for: status)
+        }
+    }
+
+    public static func userFacingMessageKo(for status: OSStatus) -> String {
+        if status == errSecInteractionNotAllowed {
+            return "기기 잠금을 해제한 뒤 다시 시도해 주세요."
+        }
+        return "보안 저장소(Keychain)에 접근하지 못했습니다. 앱 서명 또는 기기 설정을 확인해 주세요."
+    }
 }
 
 public struct KeychainOperations: Sendable {

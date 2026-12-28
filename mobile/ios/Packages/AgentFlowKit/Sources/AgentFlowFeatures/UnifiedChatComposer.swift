@@ -1118,6 +1118,7 @@ struct UnifiedChatComposer: View {
                     MobileSubscriptionServices(selected: modelConfig?.selection.wrappedValue?.accountId)
                 }
                 .padding(.horizontal, AgentFlowSpace.u3)
+                .padding(.top, AgentFlowSpace.u3)
                 .frame(maxWidth: .infinity, minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .leading)
             }
             quickToolRows(extraActions)

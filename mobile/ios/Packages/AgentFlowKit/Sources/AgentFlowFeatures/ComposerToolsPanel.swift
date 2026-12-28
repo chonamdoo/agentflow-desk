@@ -38,7 +38,7 @@ struct ComposerToolsPanel<Content: View>: View {
                         .ignoresSafeArea()
                         .onTapGesture(perform: close)
                         .accessibilityHidden(true)
-                    panel(palette)
+                    panel(palette, showsGrabber: true)
                         .frame(height: size.isAccessibilitySize ? available : min(available, max(0, desired)))
                         .background(
                             palette.sheetBg.clipShape(UnevenRoundedRectangle(
@@ -57,8 +57,15 @@ struct ComposerToolsPanel<Content: View>: View {
         #endif
     }
 
-    private func panel(_ palette: AgentFlowPalette) -> some View {
+    private func panel(_ palette: AgentFlowPalette, showsGrabber: Bool) -> some View {
         VStack(spacing: 0) {
+            if showsGrabber {
+                Capsule()
+                    .fill(palette.line2)
+                    .frame(width: 36, height: 5)
+                    .padding(.top, AgentFlowSpace.u2)
+                    .accessibilityHidden(true)
+            }
             HStack(spacing: AgentFlowSpace.u2) {
                 Text("입력 도구")
                     .font(.system(size: titleSize, weight: .bold))
@@ -77,7 +84,7 @@ struct ComposerToolsPanel<Content: View>: View {
             }
             .padding(.leading, ComposerLayoutMetrics.toolInset + AgentFlowSpace.u1)
             .padding(.trailing, ComposerLayoutMetrics.toolInset)
-            .padding(.top, ComposerLayoutMetrics.toolTopInset)
+            .padding(.top, showsGrabber ? AgentFlowSpace.u1 : ComposerLayoutMetrics.toolTopInset)
             .contentShape(Rectangle())
             .simultaneousGesture(DragGesture().onEnded { value in
                 if value.translation.height > ComposerLayoutMetrics.buttonTouchTarget &&
@@ -97,13 +104,13 @@ struct ComposerToolsPanel<Content: View>: View {
     }
 
     private func sheetPanel(_ palette: AgentFlowPalette) -> some View {
-        panel(palette)
+        panel(palette, showsGrabber: false)
         .background(palette.sheetBg)
         .presentationBackground(palette.sheetBg)
         .presentationDetents([.fraction(AgentFlowLayout.composerToolsFraction), .large])
         .presentationContentInteraction(.scrolls)
         .presentationCornerRadius(AgentFlowRadius.xl2)
-        .presentationDragIndicator(.hidden)
+        .presentationDragIndicator(.visible)
     }
 }
 
