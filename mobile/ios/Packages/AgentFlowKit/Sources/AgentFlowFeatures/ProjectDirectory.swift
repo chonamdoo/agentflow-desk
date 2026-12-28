@@ -506,27 +506,65 @@ extension NaraPrioritySessionGroupsView where RowFooter == EmptyView {
 
 @MainActor
 final class ConversationPinCoordinator {
+    private final class WeakBox<Value: AnyObject> {
+        weak var value: Value?
+
+        init(_ value: Value) {
+            self.value = value
+        }
+    }
+
     private struct SessionEntry {
         var generation: UInt64
         var confirmedPinnedAt: String?
+        var sessionId: String?
         var tailTask: Task<Void, Never>?
+        var projectStores: [WeakBox<ProjectsStore>] = []
+        var sessionStores: [WeakBox<ProjectSessionStore>] = []
     }
 
     static let shared = ConversationPinCoordinator()
 
     private var entries: [String: SessionEntry] = [:]
 
+    private static func record<Value: AnyObject>(_ value: Value?, in boxes: inout [WeakBox<Value>]) {
+        boxes.removeAll { $0.value == nil }
+        guard let value else { return }
+        let identifier = ObjectIdentifier(value)
+        if !boxes.contains(where: { $0.value.map(ObjectIdentifier.init) == identifier }) {
+            boxes.append(WeakBox(value))
+        }
+    }
+
+    private static func apply(
+        pinnedAt: String?,
+        sessionId: String?,
+        projectStores: [WeakBox<ProjectsStore>],
+        sessionStores: [WeakBox<ProjectSessionStore>]
+    ) {
+        guard let sessionId else { return }
+        for box in projectStores {
+            box.value?.send(.sessionPinUpdated(sessionId: sessionId, pinnedAt: pinnedAt))
+        }
+        for box in sessionStores {
+            box.value?.send(.realtimePinnedUpdated(sessionId: sessionId, pinnedAt: pinnedAt))
+        }
+    }
+
     func submit(
         key: String,
+        sessionId: String? = nil,
+        projects: ProjectsStore? = nil,
+        sessionStore: ProjectSessionStore? = nil,
         currentPinnedAt: String?,
         optimisticPinnedAt: String?,
         applyOptimistic: (String?) -> Void,
         perform: @escaping @MainActor () async throws -> String?,
         isAccepted: @escaping @MainActor () -> Bool,
         isErrorAccepted: @escaping @MainActor (Error) -> Bool,
-        onCommit: @escaping @MainActor (String?) -> Void,
-        onRollback: @escaping @MainActor (String?) -> Void,
-        onError: @escaping @MainActor (Error) -> Void
+        onCommit: @escaping @MainActor (String?) -> Void = { _ in },
+        onRollback: @escaping @MainActor (String?) -> Void = { _ in },
+        onError: @escaping @MainActor (Error) -> Void = { _ in }
     ) {
         let nextGeneration: UInt64
         let previousTask: Task<Void, Never>?
@@ -534,15 +572,24 @@ final class ConversationPinCoordinator {
             existing.generation &+= 1
             nextGeneration = existing.generation
             previousTask = existing.tailTask
+            if let sessionId {
+                existing.sessionId = sessionId
+            }
+            Self.record(projects, in: &existing.projectStores)
+            Self.record(sessionStore, in: &existing.sessionStores)
             entries[key] = existing
         } else {
             nextGeneration = 1
             previousTask = nil
-            entries[key] = SessionEntry(
+            var entry = SessionEntry(
                 generation: 1,
                 confirmedPinnedAt: currentPinnedAt,
+                sessionId: sessionId,
                 tailTask: nil
             )
+            Self.record(projects, in: &entry.projectStores)
+            Self.record(sessionStore, in: &entry.sessionStores)
+            entries[key] = entry
         }
         applyOptimistic(optimisticPinnedAt)
         let task = Task { @MainActor [weak self] in
@@ -566,6 +613,12 @@ final class ConversationPinCoordinator {
                 }
                 self.entries[key] = nil
                 guard isAccepted() else { return }
+                Self.apply(
+                    pinnedAt: confirmed,
+                    sessionId: entry.sessionId,
+                    projectStores: entry.projectStores,
+                    sessionStores: entry.sessionStores
+                )
                 onCommit(confirmed)
             } catch {
                 guard let entry = self.entries[key] else { return }
@@ -573,6 +626,12 @@ final class ConversationPinCoordinator {
                 let rollbackPinnedAt = entry.confirmedPinnedAt
                 self.entries[key] = nil
                 guard isErrorAccepted(error) else { return }
+                Self.apply(
+                    pinnedAt: rollbackPinnedAt,
+                    sessionId: entry.sessionId,
+                    projectStores: entry.projectStores,
+                    sessionStores: entry.sessionStores
+                )
                 onRollback(rollbackPinnedAt)
                 onError(error)
             }
@@ -602,6 +661,9 @@ enum ConversationPinActions {
         let key = "\(connection.state.activeProfile?.id ?? ""):\(connection.state.pairingAttemptId):\(session.id)"
         coordinator.submit(
             key: key,
+            sessionId: session.id,
+            projects: projects,
+            sessionStore: sessionStore,
             currentPinnedAt: session.pinnedAt,
             optimisticPinnedAt: optimisticPinnedAt,
             applyOptimistic: { value in
@@ -614,14 +676,6 @@ enum ConversationPinActions {
             },
             isAccepted: { request.accepts(connection) },
             isErrorAccepted: { error in request.accepts(connection, error: error) },
-            onCommit: { confirmed in
-                projects?.send(.sessionPinUpdated(sessionId: session.id, pinnedAt: confirmed))
-                sessionStore?.send(.realtimePinnedUpdated(sessionId: session.id, pinnedAt: confirmed))
-            },
-            onRollback: { rollback in
-                projects?.send(.sessionPinUpdated(sessionId: session.id, pinnedAt: rollback))
-                sessionStore?.send(.realtimePinnedUpdated(sessionId: session.id, pinnedAt: rollback))
-            },
             onError: { error in
                 onError?((error as? DomainError)?.userFacingMessageKo ?? "고정 상태를 바꾸지 못했어요. 다시 시도해 주세요.")
             }

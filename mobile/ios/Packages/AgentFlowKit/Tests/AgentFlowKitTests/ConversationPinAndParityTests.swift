@@ -467,6 +467,112 @@ final class ConversationPinAndParityTests: XCTestCase {
         XCTAssertNil(staleState)
         XCTAssertTrue(staleErrors.isEmpty)
     }
+
+    @MainActor
+    func testConversationPinCoordinatorRollsBackAllTouchedStores() async {
+        let coordinator = ConversationPinCoordinator()
+        let session = ProjectSessionSummary(id: "s-1", projectId: "p-1", title: "One", status: "idle", pinnedAt: nil)
+        let project = ProjectSummary(id: "p-1", name: "Alpha", path: "/alpha", activeSessions: 1, needsYouCount: 0, cardState: .idle, sessions: [session])
+        let directory = ProjectsStore(
+            initialState: ProjectsState(projects: [project]),
+            reducer: ProjectsReducer()
+        ) { _, _ in }
+        let store = ProjectSessionStore(
+            initialState: ProjectSessionState(sessionId: "s-1", session: session),
+            reducer: ProjectSessionReducer()
+        ) { _, _ in }
+
+        var directoryEvents: [String?] = []
+        directory.onReduced = { intent, _ in
+            if case .sessionPinUpdated("s-1", let value) = intent {
+                directoryEvents.append(value)
+            }
+        }
+        var storeEvents: [String?] = []
+        store.onReduced = { intent, _ in
+            if case .realtimePinnedUpdated("s-1", let value) = intent {
+                storeEvents.append(value)
+            }
+        }
+
+        var errors: [String] = []
+        var firstContinuation: CheckedContinuation<String?, Error>?
+        var secondContinuation: CheckedContinuation<String?, Error>?
+        var firstStarted: CheckedContinuation<Void, Never>?
+        var secondStarted: CheckedContinuation<Void, Never>?
+        let firstReady = Task { @MainActor in
+            await withCheckedContinuation { cont in firstStarted = cont }
+        }
+        let secondReady = Task { @MainActor in
+            await withCheckedContinuation { cont in secondStarted = cont }
+        }
+
+        let optimisticPin = "2026-12-28T10:00:00Z"
+        coordinator.submit(
+            key: "host:1:s-1",
+            sessionId: "s-1",
+            projects: directory,
+            sessionStore: store,
+            currentPinnedAt: nil,
+            optimisticPinnedAt: optimisticPin,
+            applyOptimistic: { value in
+                directory.send(.sessionPinUpdated(sessionId: "s-1", pinnedAt: value))
+                store.send(.realtimePinnedUpdated(sessionId: "s-1", pinnedAt: value))
+            },
+            perform: {
+                firstStarted?.resume()
+                firstStarted = nil
+                return try await withCheckedThrowingContinuation { cont in
+                    firstContinuation = cont
+                }
+            },
+            isAccepted: { true },
+            isErrorAccepted: { _ in true },
+            onError: { errors.append($0.localizedDescription) }
+        )
+        await firstReady.value
+
+        coordinator.submit(
+            key: "host:1:s-1",
+            sessionId: "s-1",
+            projects: directory,
+            sessionStore: nil,
+            currentPinnedAt: directory.state.projects.first?.sessions.first?.pinnedAt,
+            optimisticPinnedAt: nil,
+            applyOptimistic: { value in
+                directory.send(.sessionPinUpdated(sessionId: "s-1", pinnedAt: value))
+            },
+            perform: {
+                secondStarted?.resume()
+                secondStarted = nil
+                return try await withCheckedThrowingContinuation { cont in
+                    secondContinuation = cont
+                }
+            },
+            isAccepted: { true },
+            isErrorAccepted: { _ in true },
+            onError: { errors.append($0.localizedDescription) }
+        )
+
+        XCTAssertNil(directory.state.projects.first?.sessions.first?.pinnedAt)
+        XCTAssertEqual(store.state.session?.pinnedAt, optimisticPin)
+
+        firstContinuation?.resume(throwing: URLError(.cannotConnectToHost))
+        await secondReady.value
+        XCTAssertTrue(errors.isEmpty)
+        XCTAssertEqual(store.state.session?.pinnedAt, optimisticPin)
+
+        secondContinuation?.resume(throwing: URLError(.timedOut))
+        for _ in 0..<20 where errors.isEmpty {
+            await Task.yield()
+        }
+
+        XCTAssertNil(directory.state.projects.first?.sessions.first?.pinnedAt)
+        XCTAssertNil(store.state.session?.pinnedAt)
+        XCTAssertEqual(directoryEvents, [optimisticPin, nil, nil])
+        XCTAssertEqual(storeEvents, [optimisticPin, nil])
+        XCTAssertEqual(errors.count, 1)
+    }
 }
 
 private final class PinParityTokenStore: SecureTokenStore, @unchecked Sendable {

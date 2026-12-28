@@ -3458,37 +3458,67 @@ private struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
         uiViewController.enableInteractivePop()
     }
 
+    static func dismantleUIViewController(_ uiViewController: Controller, coordinator: ()) {
+        uiViewController.restoreInteractivePop()
+    }
+
     final class Controller: UIViewController, UIGestureRecognizerDelegate {
         private weak var attachedNavigationController: UINavigationController?
         private weak var previousDelegate: UIGestureRecognizerDelegate?
+        private var isAppeared = false
+        private var didAttach = false
+        private var previousIsEnabled: Bool?
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
+            isAppeared = true
             enableInteractivePop()
         }
 
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
-            if let nav = attachedNavigationController,
-               let gesture = nav.interactivePopGestureRecognizer,
-               gesture.delegate === self {
-                gesture.delegate = previousDelegate
-            }
-            attachedNavigationController = nil
-            previousDelegate = nil
+            isAppeared = false
+            restoreInteractivePop()
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            isAppeared = false
+            restoreInteractivePop()
         }
 
         func enableInteractivePop() {
-            guard let nav = navigationController,
+            guard isAppeared,
+                  let nav = navigationController,
                   let gesture = nav.interactivePopGestureRecognizer else {
                 return
             }
-            if attachedNavigationController !== nav {
-                previousDelegate = gesture.delegate
+            if !didAttach {
+                if gesture.delegate !== self {
+                    previousDelegate = gesture.delegate
+                    previousIsEnabled = gesture.isEnabled
+                }
                 attachedNavigationController = nav
             }
             gesture.delegate = self
             gesture.isEnabled = true
+            didAttach = true
+        }
+
+        func restoreInteractivePop() {
+            guard didAttach else { return }
+            if let gesture = (attachedNavigationController ?? navigationController)?.interactivePopGestureRecognizer {
+                if gesture.delegate === self || gesture.delegate == nil {
+                    gesture.delegate = previousDelegate
+                }
+                if let previousIsEnabled {
+                    gesture.isEnabled = previousIsEnabled
+                }
+            }
+            attachedNavigationController = nil
+            previousDelegate = nil
+            previousIsEnabled = nil
+            didAttach = false
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
