@@ -70,10 +70,22 @@ impl HistorySource {
                 "empty_field",
             ));
         }
+        if !is_valid_alias(&self.device_id) {
+            return Err(ImprovementValidationError::new(
+                format!("{field}.deviceId"),
+                "invalid_identifier",
+            ));
+        }
         if self.source_id.trim().is_empty() {
             return Err(ImprovementValidationError::new(
                 format!("{field}.sourceId"),
                 "empty_field",
+            ));
+        }
+        if !is_valid_alias(&self.source_id) {
+            return Err(ImprovementValidationError::new(
+                format!("{field}.sourceId"),
+                "invalid_identifier",
             ));
         }
         for (idx, span) in self.covered.iter().enumerate() {
@@ -120,11 +132,6 @@ impl ImprovementInput {
                 "invalid_digest",
             ));
         }
-        if let Some(commit) = self.commit.as_deref()
-            && !is_full_commit_hex(commit)
-        {
-            return Err(ImprovementValidationError::new("commit", "invalid_commit"));
-        }
         if self.checks.is_empty() {
             return Err(ImprovementValidationError::new("checks", "empty_checks"));
         }
@@ -141,15 +148,34 @@ impl ImprovementInput {
             if IMPROVEMENT_COMMIT_REQUIRED_CHECKS.contains(&check.as_str()) {
                 needs_commit = true;
             }
+        }
+        if needs_commit && self.commit.is_none() {
+            return Err(ImprovementValidationError::new("commit", "missing_commit"));
+        }
+        if !needs_commit && self.commit.is_some() {
+            return Err(ImprovementValidationError::new(
+                "commit",
+                "unexpected_commit",
+            ));
+        }
+        if let Some(commit) = self.commit.as_deref()
+            && !is_full_commit_hex(commit)
+        {
+            return Err(ImprovementValidationError::new("commit", "invalid_commit"));
+        }
+        for (idx, check) in self.checks.iter().enumerate() {
             if check != IMPROVEMENT_CHECK_HISTORY {
                 return Err(ImprovementValidationError::new(
-                    field,
+                    format!("checks[{idx}]"),
                     "unimplemented_check",
                 ));
             }
         }
-        if needs_commit && self.commit.is_none() {
-            return Err(ImprovementValidationError::new("commit", "missing_commit"));
+        if !self.samples.is_empty() {
+            return Err(ImprovementValidationError::new(
+                "samples",
+                "unsupported_samples",
+            ));
         }
         let mut seen_sources = BTreeSet::new();
         for (idx, source) in self.sources.iter().enumerate() {
@@ -362,6 +388,10 @@ pub fn is_full_commit_hex(value: &str) -> bool {
     (value.len() == 40 || value.len() == 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn is_valid_alias(value: &str) -> bool {
+    value.trim() == value && !value.contains(':') && !value.chars().any(char::is_control)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,6 +501,70 @@ mod tests {
         assert_eq!(
             dup_source.validate().unwrap_err().reason_code,
             "duplicate_source"
+        );
+
+        let mut unexpected_commit = valid_input();
+        unexpected_commit.commit = Some("b".repeat(40));
+        assert_eq!(
+            unexpected_commit.validate().unwrap_err().reason_code,
+            "unexpected_commit"
+        );
+
+        let mut bad_priority_unknown = valid_input();
+        bad_priority_unknown.checks = vec!["compute".to_string(), "magic".to_string()];
+        assert_eq!(
+            bad_priority_unknown.validate().unwrap_err().reason_code,
+            "unknown_check"
+        );
+
+        let mut bad_priority_dup = valid_input();
+        bad_priority_dup.checks = vec!["tests".to_string(), "tests".to_string()];
+        assert_eq!(
+            bad_priority_dup.validate().unwrap_err().reason_code,
+            "duplicate_check"
+        );
+
+        let mut missing_commit = valid_input();
+        missing_commit.checks = vec!["tests".to_string()];
+        assert_eq!(
+            missing_commit.validate().unwrap_err().reason_code,
+            "missing_commit"
+        );
+
+        let mut bad_commit = valid_input();
+        bad_commit.checks = vec!["tests".to_string()];
+        bad_commit.commit = Some("not-hex".to_string());
+        assert_eq!(
+            bad_commit.validate().unwrap_err().reason_code,
+            "invalid_commit"
+        );
+
+        let mut with_samples = valid_input();
+        with_samples.samples = vec![json!({"kind": "compute"})];
+        assert_eq!(
+            with_samples.validate().unwrap_err().reason_code,
+            "unsupported_samples"
+        );
+
+        let mut colon_device = valid_input();
+        colon_device.sources[0].device_id = "a:b".to_string();
+        assert_eq!(
+            colon_device.validate().unwrap_err().reason_code,
+            "invalid_identifier"
+        );
+
+        let mut colon_source = valid_input();
+        colon_source.sources[0].source_id = "b:c".to_string();
+        assert_eq!(
+            colon_source.validate().unwrap_err().reason_code,
+            "invalid_identifier"
+        );
+
+        let mut ctrl_device = valid_input();
+        ctrl_device.sources[0].device_id = "dev\na".to_string();
+        assert_eq!(
+            ctrl_device.validate().unwrap_err().reason_code,
+            "invalid_identifier"
         );
     }
 

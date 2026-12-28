@@ -13,7 +13,7 @@ use usage::{
     DROP_CEILING_PERCENT, DROP_MIN_PREV_TOKENS, IDLE_BUCKET_LABELS, ThreadStats, UsageOutcome,
 };
 
-const USAGE: &str = "Usage: af-desk-tools run-outcomes [--board <file>] [--summary <project>/<run>=<file>] [--events <project>/<run>=<file>]... [--after-seq <project>/<run>=<n>] [--cost <project>/<run>=<file>] [--usage <file>] | --improvement <before.json> [--compare <after.json>]";
+const USAGE: &str = "Usage: af-desk-tools run-outcomes [--board <file>] [--summary <project>/<run>=<file>] [--events <project>/<run>=<file>]... [--after-seq <project>/<run>=<n>] [--cost <project>/<run>=<file>] [--usage <file>] | --improvement <before.json>";
 
 #[derive(Default)]
 struct Options {

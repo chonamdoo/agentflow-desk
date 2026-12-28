@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
@@ -12,6 +13,27 @@ use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
 const MAX_JSON_DEPTH: usize = 64;
+const ROOT_KEYS: [&str; 9] = [
+    "schema",
+    "projectId",
+    "commit",
+    "asOfMs",
+    "environment",
+    "inputDigest",
+    "checks",
+    "sources",
+    "samples",
+];
+const SOURCE_KEYS: [&str; 7] = [
+    "deviceId",
+    "sourceId",
+    "installed",
+    "retentionFromMs",
+    "lastSyncMs",
+    "covered",
+    "cursor",
+];
+const SPAN_KEYS: [&str; 2] = ["fromMs", "untilMs"];
 
 pub struct ImprovementRun {
     pub json_line: String,
@@ -34,6 +56,7 @@ pub fn run_file(path: &str) -> Result<ImprovementRun, ImprovementValidationError
 
 pub fn build_report_from_json(raw: &str) -> Result<ImprovementReport, ImprovementValidationError> {
     let value = parse_json_no_duplicate_keys(raw)?;
+    validate_input_shape(&value)?;
     let input: ImprovementInput = serde_json::from_value(value).map_err(map_serde_error)?;
     build_report(&input)
 }
@@ -70,6 +93,28 @@ pub fn build_report(
                     return Err(ImprovementValidationError::new(
                         format!("sources[{idx}].retentionFromMs"),
                         "invalid_range",
+                    ));
+                }
+            }
+            if let Some(last_sync_ms) = source.last_sync_ms
+                && DateTime::from_timestamp_millis(last_sync_ms).is_none()
+            {
+                return Err(ImprovementValidationError::new(
+                    format!("sources[{idx}].lastSyncMs"),
+                    "invalid_timestamp",
+                ));
+            }
+            for (span_idx, span) in source.covered.iter().enumerate() {
+                if DateTime::from_timestamp_millis(span.from_ms).is_none() {
+                    return Err(ImprovementValidationError::new(
+                        format!("sources[{idx}].covered[{span_idx}].fromMs"),
+                        "invalid_timestamp",
+                    ));
+                }
+                if DateTime::from_timestamp_millis(span.until_ms).is_none() {
+                    return Err(ImprovementValidationError::new(
+                        format!("sources[{idx}].covered[{span_idx}].untilMs"),
+                        "invalid_timestamp",
                     ));
                 }
             }
@@ -207,22 +252,151 @@ fn compute_missing_spans(target: Span, covered: &[Span]) -> Vec<Span> {
     missing
 }
 
+fn validate_input_shape(value: &Value) -> Result<(), ImprovementValidationError> {
+    let root = value
+        .as_object()
+        .ok_or_else(|| ImprovementValidationError::new("root", "expected_object"))?;
+    check_object_keys(root, "root", &ROOT_KEYS)?;
+    expect_string(root.get("schema"), "schema")?;
+    expect_string(root.get("projectId"), "projectId")?;
+    expect_optional_string(root.get("commit"), "commit")?;
+    expect_i64(root.get("asOfMs"), "asOfMs")?;
+    expect_string(root.get("environment"), "environment")?;
+    expect_string(root.get("inputDigest"), "inputDigest")?;
+    let checks = expect_array(root.get("checks"), "checks")?;
+    for (idx, item) in checks.iter().enumerate() {
+        expect_string(Some(item), &format!("checks[{idx}]"))?;
+    }
+    let sources = expect_array(root.get("sources"), "sources")?;
+    for (idx, source_value) in sources.iter().enumerate() {
+        let source_path = format!("sources[{idx}]");
+        let source = source_value
+            .as_object()
+            .ok_or_else(|| ImprovementValidationError::new(&source_path, "expected_object"))?;
+        check_object_keys(source, &source_path, &SOURCE_KEYS)?;
+        expect_string(source.get("deviceId"), &format!("{source_path}.deviceId"))?;
+        expect_string(source.get("sourceId"), &format!("{source_path}.sourceId"))?;
+        expect_optional_bool(source.get("installed"), &format!("{source_path}.installed"))?;
+        expect_optional_i64(
+            source.get("retentionFromMs"),
+            &format!("{source_path}.retentionFromMs"),
+        )?;
+        expect_optional_i64(
+            source.get("lastSyncMs"),
+            &format!("{source_path}.lastSyncMs"),
+        )?;
+        let covered = expect_array(source.get("covered"), &format!("{source_path}.covered"))?;
+        for (span_idx, span_value) in covered.iter().enumerate() {
+            let span_path = format!("{source_path}.covered[{span_idx}]");
+            let span = span_value
+                .as_object()
+                .ok_or_else(|| ImprovementValidationError::new(&span_path, "expected_object"))?;
+            check_object_keys(span, &span_path, &SPAN_KEYS)?;
+            expect_i64(span.get("fromMs"), &format!("{span_path}.fromMs"))?;
+            expect_i64(span.get("untilMs"), &format!("{span_path}.untilMs"))?;
+        }
+        expect_optional_string(source.get("cursor"), &format!("{source_path}.cursor"))?;
+    }
+    expect_array(root.get("samples"), "samples")?;
+    Ok(())
+}
+
+fn check_object_keys(
+    map: &Map<String, Value>,
+    container: &str,
+    allowed: &[&str],
+) -> Result<(), ImprovementValidationError> {
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ImprovementValidationError::new(container, "unknown_field"));
+        }
+    }
+    for &required in allowed {
+        if !map.contains_key(required) {
+            let field = if container == "root" {
+                required.to_string()
+            } else {
+                format!("{container}.{required}")
+            };
+            return Err(ImprovementValidationError::new(field, "missing_field"));
+        }
+    }
+    Ok(())
+}
+
+fn expect_string(value: Option<&Value>, field: &str) -> Result<(), ImprovementValidationError> {
+    if value.is_some_and(Value::is_string) {
+        Ok(())
+    } else {
+        Err(ImprovementValidationError::new(field, "invalid_type"))
+    }
+}
+
+fn expect_optional_string(
+    value: Option<&Value>,
+    field: &str,
+) -> Result<(), ImprovementValidationError> {
+    if value.is_some_and(|v| v.is_null() || v.is_string()) {
+        Ok(())
+    } else {
+        Err(ImprovementValidationError::new(field, "invalid_type"))
+    }
+}
+
+fn expect_optional_bool(
+    value: Option<&Value>,
+    field: &str,
+) -> Result<(), ImprovementValidationError> {
+    if value.is_some_and(|v| v.is_null() || v.is_boolean()) {
+        Ok(())
+    } else {
+        Err(ImprovementValidationError::new(field, "invalid_type"))
+    }
+}
+
+fn expect_i64(value: Option<&Value>, field: &str) -> Result<(), ImprovementValidationError> {
+    if value.and_then(Value::as_i64).is_some() {
+        Ok(())
+    } else {
+        Err(ImprovementValidationError::new(field, "invalid_type"))
+    }
+}
+
+fn expect_optional_i64(
+    value: Option<&Value>,
+    field: &str,
+) -> Result<(), ImprovementValidationError> {
+    if value.is_some_and(|v| v.is_null() || v.as_i64().is_some()) {
+        Ok(())
+    } else {
+        Err(ImprovementValidationError::new(field, "invalid_type"))
+    }
+}
+
+fn expect_array<'a>(
+    value: Option<&'a Value>,
+    field: &str,
+) -> Result<&'a Vec<Value>, ImprovementValidationError> {
+    value
+        .and_then(Value::as_array)
+        .ok_or_else(|| ImprovementValidationError::new(field, "invalid_type"))
+}
+
 fn parse_json_no_duplicate_keys(raw: &str) -> Result<Value, ImprovementValidationError> {
     let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let error = RefCell::new(None);
     let value = StrictValueSeed {
-        path: String::new(),
+        path: "root".to_string(),
+        scope: SafeScope::Root,
         depth: 0,
+        error: &error,
     }
     .deserialize(&mut deserializer)
-    .map_err(|err| {
-        let msg = err.to_string();
-        if let Some((field, _)) = msg.split_once(": duplicate_key") {
-            return ImprovementValidationError::new(field.trim(), "duplicate_key");
-        }
-        if let Some((field, _)) = msg.split_once(": max_depth_exceeded") {
-            return ImprovementValidationError::new(field.trim(), "max_depth_exceeded");
-        }
-        ImprovementValidationError::new("improvement", "invalid_json")
+    .map_err(|_| {
+        error
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| ImprovementValidationError::new("improvement", "invalid_json"))
     })?;
     deserializer
         .end()
@@ -230,27 +404,57 @@ fn parse_json_no_duplicate_keys(raw: &str) -> Result<Value, ImprovementValidatio
     Ok(value)
 }
 
-fn map_serde_error(err: serde_json::Error) -> ImprovementValidationError {
-    let msg = err.to_string();
-    if let Some(rest) = msg.strip_prefix("unknown field `")
-        && let Some((field, _)) = rest.split_once('`')
-    {
-        return ImprovementValidationError::new(field, "unknown_field");
-    }
-    if let Some(rest) = msg.strip_prefix("missing field `")
-        && let Some((field, _)) = rest.split_once('`')
-    {
-        return ImprovementValidationError::new(field, "missing_field");
-    }
+fn map_serde_error(_err: serde_json::Error) -> ImprovementValidationError {
     ImprovementValidationError::new("improvement", "invalid_schema")
 }
 
-struct StrictValueSeed {
-    path: String,
-    depth: usize,
+#[derive(Clone, Copy)]
+enum SafeScope {
+    Root,
+    Source,
+    Span,
+    Opaque,
 }
 
-impl<'de> DeserializeSeed<'de> for StrictValueSeed {
+impl SafeScope {
+    fn child_map_field(self, parent: &str, key: &str) -> (String, Self) {
+        match self {
+            Self::Root if ROOT_KEYS.contains(&key) => {
+                if key == "sources" {
+                    (key.to_string(), Self::Source)
+                } else {
+                    (key.to_string(), Self::Opaque)
+                }
+            }
+            Self::Source if SOURCE_KEYS.contains(&key) => {
+                let path = format!("{parent}.{key}");
+                if key == "covered" {
+                    (path, Self::Span)
+                } else {
+                    (path, Self::Opaque)
+                }
+            }
+            Self::Span if SPAN_KEYS.contains(&key) => (format!("{parent}.{key}"), Self::Opaque),
+            _ => (parent.to_string(), Self::Opaque),
+        }
+    }
+
+    fn child_seq_elem(self, parent: &str, idx: usize) -> (String, Self) {
+        match self {
+            Self::Source | Self::Span => (format!("{parent}[{idx}]"), self),
+            Self::Root | Self::Opaque => (parent.to_string(), Self::Opaque),
+        }
+    }
+}
+
+struct StrictValueSeed<'a> {
+    path: String,
+    scope: SafeScope,
+    depth: usize,
+    error: &'a RefCell<Option<ImprovementValidationError>>,
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for StrictValueSeed<'a> {
     type Value = Value;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
@@ -258,26 +462,32 @@ impl<'de> DeserializeSeed<'de> for StrictValueSeed {
         D: de::Deserializer<'de>,
     {
         if self.depth > MAX_JSON_DEPTH {
-            let label = if self.path.is_empty() {
-                "$"
-            } else {
-                &self.path
-            };
-            return Err(de::Error::custom(format!("{label}: max_depth_exceeded")));
+            let mut slot = self.error.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(ImprovementValidationError::new(
+                    self.path,
+                    "max_depth_exceeded",
+                ));
+            }
+            return Err(de::Error::custom("rejected"));
         }
         deserializer.deserialize_any(StrictValueVisitor {
             path: self.path,
+            scope: self.scope,
             depth: self.depth,
+            error: self.error,
         })
     }
 }
 
-struct StrictValueVisitor {
+struct StrictValueVisitor<'a> {
     path: String,
+    scope: SafeScope,
     depth: usize,
+    error: &'a RefCell<Option<ImprovementValidationError>>,
 }
 
-impl<'de> Visitor<'de> for StrictValueVisitor {
+impl<'de, 'a> Visitor<'de> for StrictValueVisitor<'a> {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -327,10 +537,15 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
     {
         let mut values = Vec::new();
         let mut idx = 0usize;
-        while let Some(elem) = seq.next_element_seed(StrictValueSeed {
-            path: format!("{}[{idx}]", self.path),
-            depth: self.depth + 1,
-        })? {
+        while let Some(elem) = {
+            let (child_path, child_scope) = self.scope.child_seq_elem(&self.path, idx);
+            seq.next_element_seed(StrictValueSeed {
+                path: child_path,
+                scope: child_scope,
+                depth: self.depth + 1,
+                error: self.error,
+            })?
+        } {
             values.push(elem);
             idx += 1;
         }
@@ -344,17 +559,22 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
         let mut object = Map::new();
         let mut seen = BTreeSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            let child_path = if self.path.is_empty() {
-                key.clone()
-            } else {
-                format!("{}.{}", self.path, key)
-            };
             if !seen.insert(key.clone()) {
-                return Err(de::Error::custom(format!("{child_path}: duplicate_key")));
+                let mut slot = self.error.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(ImprovementValidationError::new(
+                        self.path.clone(),
+                        "duplicate_key",
+                    ));
+                }
+                return Err(de::Error::custom("rejected"));
             }
+            let (child_path, child_scope) = self.scope.child_map_field(&self.path, &key);
             let value = map.next_value_seed(StrictValueSeed {
                 path: child_path,
+                scope: child_scope,
                 depth: self.depth + 1,
+                error: self.error,
             })?;
             object.insert(key, value);
         }
