@@ -1819,9 +1819,6 @@ pub fn render_user_message_bubble(
         .rounded(px(style.corner_radius_px))
         .rounded_br(px(5.0))
         .bg(rgb(palette.s2))
-        .border_1()
-        .border_color(rgba(palette.line2))
-        .shadow(palette.lift_1())
         .text_size(px(style.text_size_px))
         .line_height(px(style.line_height_px))
         .text_color(rgb(palette.fg))
@@ -2044,10 +2041,7 @@ pub(crate) fn render_toolbar_icon_button(
         .justify_center()
         .cursor_pointer()
         .hover(|s| s.bg(palette.sidebar_hover_bg()))
-        .focus(|s| {
-            s.bg(rgb(palette.surface_card))
-                .shadow(palette.settings_outline(rgb(palette.ring).into()))
-        })
+        .focus(|s| s.bg(palette.sidebar_active_bg()))
         .tooltip(crate::ui_components::build_room_hint_tooltip(
             label, palette,
         ))
@@ -2147,7 +2141,7 @@ pub(crate) fn render_navigation_item(
         .items_center()
         .rounded(px(radius::MD))
         .when(!selected, |d| d.hover(|s| s.bg(palette.sidebar_hover_bg())))
-        .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
+        .focus(|s| s.bg(palette.sidebar_active_bg()))
         .cursor_pointer()
         .child(
             div()
@@ -2178,7 +2172,7 @@ pub(crate) fn render_settings_button(
 ) -> Stateful<Div> {
     render_secondary_button(id, title, palette)
         .tab_index(0)
-        .focus(|style| style.border_color(palette.active_border()))
+        .focus(|style| style.bg(rgb(palette.s3)))
 }
 
 pub(crate) fn render_settings_switch(
@@ -2315,11 +2309,7 @@ pub fn render_pill_toggle_button(
             })
         })
         .border_1()
-        .border_color(if active {
-            palette.active_border()
-        } else {
-            rgba(palette.line2)
-        })
+        .border_color(crate::theme::transparent())
         .text_size(px(type_scale::XS2))
         .line_height(px(type_scale::LH_XS2))
         .font_weight(if active {
@@ -2445,9 +2435,6 @@ pub fn render_mcp_preview_tray(
     }
     let mut row = div()
         .w_full()
-        .px(px(space::S3_5U))
-        .pt(px(space::S2U))
-        .pb(px(space::S1U))
         .flex()
         .items_center()
         .flex_wrap()
@@ -3124,6 +3111,7 @@ pub fn render_approval_reason_callout(
     div()
         .w_full()
         .min_w_0()
+        .flex_shrink_0()
         .px(px(space::S2_5U))
         .py(px(space::S2U))
         .rounded(px(radius::MD))

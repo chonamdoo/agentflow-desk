@@ -374,15 +374,17 @@ fn render_tool_approval_inbox_card(
     amber_rimmed_card(palette)
         .w_full()
         .min_w_0()
+        .flex_shrink_0()
         .p(px(space::S3_5U))
         .flex()
         .flex_col()
-        .gap(px(space::S2U))
+        .gap(px(space::S3U))
         .child(
             div()
                 .w_full()
+                .flex_shrink_0()
                 .flex()
-                .items_center()
+                .items_start()
                 .justify_between()
                 .gap(px(space::S2U))
                 .child(
@@ -392,10 +394,9 @@ fn render_tool_approval_inbox_card(
                         .text_size(px(type_scale::UI))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
-                        .truncate()
                         .child(format!("도구 승인 · {}", approval.tool_name)),
                 )
-                .child(status_pill(
+                .child(div().flex_shrink_0().child(status_pill(
                     palette,
                     if needs_check { NEEDS_CHECK.glyph } else { "" },
                     if needs_check {
@@ -404,12 +405,13 @@ fn render_tool_approval_inbox_card(
                         risk_label
                     },
                     StatusTone::Needs,
-                )),
+                ))),
         )
         .child(
             div()
                 .w_full()
                 .min_w_0()
+                .flex_shrink_0()
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg2))
                 .child(input_preview),
@@ -423,13 +425,17 @@ fn render_tool_approval_inbox_card(
         .child(
             div()
                 .w_full()
+                .flex_shrink_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_end()
                 .gap(px(space::S2U))
                 .child(
                     div()
                         .id(("inbox-tool-approval-deny", ix))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(space::S3U))
                         .py(px(space::S1U))
                         .rounded(px(radius::MD))
@@ -455,6 +461,8 @@ fn render_tool_approval_inbox_card(
                 .child(
                     div()
                         .id(("inbox-tool-approval-approve", ix))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(space::S3U))
                         .py(px(space::S1U))
                         .rounded(px(radius::MD))
@@ -2869,7 +2877,7 @@ fn render_bot_approval_inbox_card(
         .pb(px(space::S3_5U))
         .flex()
         .flex_col()
-        .gap(px(space::S2_5U))
+        .gap(px(space::S3U))
         .child(
             div()
                 .w_full()
@@ -2917,6 +2925,7 @@ fn render_bot_approval_inbox_card(
             div()
                 .w_full()
                 .min_w_0()
+                .flex_shrink_0()
                 .text_size(px(type_scale::UI))
                 .line_height(px(type_scale::legacy::LH_19))
                 .font_weight(FontWeight::MEDIUM)
@@ -2935,6 +2944,7 @@ fn render_bot_approval_inbox_card(
         let mut context_panel = div()
             .w_full()
             .min_w_0()
+            .flex_shrink_0()
             .p(px(space::legacy::PX11))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
@@ -2971,16 +2981,9 @@ fn render_bot_approval_inbox_card(
                 let pill_bg = if controls_disabled {
                     palette.s1
                 } else if is_selected {
-                    palette.s2
+                    palette.s3
                 } else {
                     palette.s1
-                };
-                let pill_border = if controls_disabled {
-                    rgba(palette.line)
-                } else if is_selected {
-                    palette.active_border()
-                } else {
-                    rgba(palette.line2)
                 };
                 let pill_fg = if controls_disabled {
                     rgb(palette.fg4)
@@ -2996,8 +2999,6 @@ fn render_bot_approval_inbox_card(
                     .py(px(space::S1U))
                     .rounded(px(radius::SM))
                     .bg(rgb(pill_bg))
-                    .border_1()
-                    .border_color(pill_border)
                     .shadow(palette.lift_1())
                     .flex()
                     .items_center()
@@ -3039,7 +3040,7 @@ fn render_bot_approval_inbox_card(
             div()
                 .w_full()
                 .flex_shrink_0()
-                .pt(px(space::S1U))
+                .pt(px(space::S3U))
                 .border_t_1()
                 .border_color(rgba(palette.line))
                 .text_size(px(type_scale::XS2))
@@ -3060,16 +3061,18 @@ fn render_bot_approval_inbox_card(
             div()
                 .w_full()
                 .flex_shrink_0()
-                .pt(px(space::S1U))
+                .pt(px(space::S3U))
                 .border_t_1()
                 .border_color(rgba(palette.line))
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(space::S2U))
+                .gap(px(space::S3U))
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .max_w_full()
                         .flex()
                         .flex_wrap()
                         .items_center()

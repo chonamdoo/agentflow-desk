@@ -1360,7 +1360,7 @@ pub enum BackendMsg {
     OpenAddAccountModal(u64),
     OpenAccountLogin(u64, String),
     OpenComposerLogin,
-    OpenComposerHostPicker,
+    RequestToggleStopAll,
     OpenRenameAliasModal(u64, String),
     CloseAddAccountModal(u64),
     OpenSettingsFromToast,

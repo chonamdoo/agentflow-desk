@@ -306,7 +306,6 @@ pub fn nara_rstack(
         .w_full()
         .min_h(px(nara_layout::ZERO_PX))
         .max_h(px(layout.overview_max_height))
-        .flex_1()
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -320,7 +319,7 @@ pub fn nara_rstack(
     }
 
     let mut stack = div()
-        .w(px(nara_layout::HOST_ALERT_WIDTH_PX + space::S4U))
+        .w(px(nara_layout::OVERVIEW_CARD_WIDTH_PX))
         .h_full()
         .min_h(px(nara_layout::ZERO_PX))
         .flex()

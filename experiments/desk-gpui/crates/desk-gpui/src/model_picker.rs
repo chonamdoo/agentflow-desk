@@ -749,19 +749,12 @@ pub(crate) fn render_sized_model_picker_trigger_with_hint(
                 rgb(palette.s2)
             })
             .when(!disabled, |d| d.hover(|s| s.bg(rgb(palette.s3))))
-            .border_1()
-            .border_color(if open {
-                palette.active_border()
-            } else {
-                rgba(palette.line2)
-            })
             .when(layout.is_some(), |d| {
                 d.bg(if open {
                     rgb(palette.s3)
                 } else {
                     rgb(palette.s1)
                 })
-                .border_0()
                 .tooltip(crate::bots_pane::build_room_hint_tooltip(
                     tooltip_text,
                     palette,
@@ -925,6 +918,122 @@ pub struct ModelPickerPopover<'a> {
     pub auth_needed_providers: Option<&'a HashSet<String>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionFooter {
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub capped_note: Option<String>,
+    pub full_access: bool,
+}
+
+pub struct AccountFooter {
+    pub label: String,
+    pub on_switch: Option<ModelPickerCloseHandler>,
+}
+
+fn render_account_footer(footer: AccountFooter, palette: &'static ThemePalette) -> AnyElement {
+    div()
+        .id("model-picker-account")
+        .w_full()
+        .flex_shrink_0()
+        .px(px(space::S1_5U))
+        .py(px(space::S1U))
+        .rounded(px(radius::SM))
+        .flex()
+        .items_center()
+        .gap(px(space::S1_5U))
+        .text_size(px(type_scale::XS2))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(rgb(palette.fg3))
+                .child("계정"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .truncate()
+                .text_right()
+                .text_color(rgb(palette.fg2))
+                .child(footer.label),
+        )
+        .when_some(footer.on_switch, |row, on_switch| {
+            row.cursor_pointer()
+                .hover(|s| s.bg(rgba(palette.hov)))
+                .on_click(move |_, window, app| on_switch(window, app))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("전환"),
+                )
+        })
+        .into_any_element()
+}
+
+fn render_permission_footer(
+    id_prefix: &'static str,
+    footer: PermissionFooter,
+    palette: &'static ThemePalette,
+) -> AnyElement {
+    let tone = if footer.full_access {
+        palette.needs
+    } else {
+        palette.fg2
+    };
+    div()
+        .id((id_prefix, 600usize))
+        .w_full()
+        .flex_shrink_0()
+        .pt(px(space::S2U))
+        .border_t_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(icon_svg(
+                    IconName::Shield,
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(tone)),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child("실행 권한"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(tone))
+                        .child(footer.label),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .text_size(px(type_scale::legacy::T10_5))
+                .text_color(rgb(palette.fg3))
+                .child(
+                    footer
+                        .capped_note
+                        .unwrap_or_else(|| footer.hint.to_string()),
+                ),
+        )
+        .into_any_element()
+}
+
 pub struct ModelPickerHandlers {
     pub on_switch_tab: ModelTabSwitchHandler,
     pub on_select: ModelSelectHandler,
@@ -937,7 +1046,7 @@ pub fn render_model_picker_popover(
     popover: ModelPickerPopover<'_>,
     handlers: ModelPickerHandlers,
 ) -> AnyElement {
-    render_model_picker_popover_with_meta(popover, handlers, None, None)
+    render_model_picker_popover_with_meta(popover, handlers, None, None, None, None)
 }
 
 pub fn render_model_picker_popover_with_meta(
@@ -961,6 +1070,8 @@ pub fn render_model_picker_popover_with_meta(
     }: ModelPickerHandlers,
     resolved_meta: Option<&ResolvedModelSelection>,
     on_reset_default: Option<ModelPickerCloseHandler>,
+    account: Option<AccountFooter>,
+    permission: Option<PermissionFooter>,
 ) -> AnyElement {
     let active_provider = resolve_active_popover_provider(
         providers,
@@ -993,8 +1104,6 @@ pub fn render_model_picker_popover_with_meta(
         .max_w(px(dim::legacy::D370))
         .rounded(px(radius::LG))
         .bg(rgb(palette.surface_popover))
-        .border_1()
-        .border_color(rgba(palette.line2))
         .shadow(palette.lift_2())
         .p(px(space::S2_5U))
         .flex()
@@ -1049,12 +1158,6 @@ pub fn render_model_picker_popover_with_meta(
                         })
                         .when(!is_active && !is_locked_other, |d| {
                             d.hover(|s| s.bg(rgb(palette.s2)))
-                        })
-                        .border_1()
-                        .border_color(if is_active {
-                            palette.active_border()
-                        } else {
-                            rgba(palette.line)
                         })
                         .text_size(px(type_scale::XS2))
                         .font_weight(if is_active {
@@ -1113,8 +1216,6 @@ pub fn render_model_picker_popover_with_meta(
                     .justify_center()
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(rgba(palette.line))
                     .cursor_pointer()
                     .on_click(move |_, win, app| {
                         cb(pid.clone(), win, app);
@@ -1407,7 +1508,7 @@ pub fn render_model_picker_popover_with_meta(
                             .text_size(px(type_scale::legacy::T10_5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg3))
-                            .child("추론 강도"),
+                            .child("생각하는 정도"),
                     );
                 let mut pills = div().w_full().flex().flex_wrap().gap(px(space::S1U));
                 for (ix, effort) in model_for_effort.efforts.iter().enumerate() {
@@ -1430,12 +1531,6 @@ pub fn render_model_picker_popover_with_meta(
                                 rgb(palette.s2)
                             })
                             .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(if is_active {
-                                palette.tint_border(palette.ember)
-                            } else {
-                                rgba(palette.line)
-                            })
                             .text_size(px(type_scale::XS2))
                             .font_weight(if is_active {
                                 FontWeight::SEMIBOLD
@@ -1550,8 +1645,6 @@ pub fn render_model_picker_popover_with_meta(
                                 .rounded(px(radius::SM))
                                 .bg(rgb(palette.s2))
                                 .hover(|s| s.bg(rgb(palette.s3)))
-                                .border_1()
-                                .border_color(rgba(palette.line))
                                 .text_size(px(type_scale::XS3))
                                 .text_color(rgb(palette.fg2))
                                 .cursor_pointer()
@@ -1592,6 +1685,13 @@ pub fn render_model_picker_popover_with_meta(
             );
         }
         card = card.child(meta_box);
+    }
+
+    if let Some(footer) = account {
+        card = card.child(render_account_footer(footer, palette));
+    }
+    if let Some(footer) = permission {
+        card = card.child(render_permission_footer(id_prefix, footer, palette));
     }
 
     card.into_any_element()

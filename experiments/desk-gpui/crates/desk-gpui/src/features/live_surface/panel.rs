@@ -965,8 +965,6 @@ impl LiveSurfacePanel {
                     .px(px(space::S2_5U))
                     .py(px(space::S1_5U))
                     .rounded(px(radius::PILL))
-                    .border_1()
-                    .border_color(rgb(palette.card_border))
                     .bg(rgb(palette.surface_card))
                     .shadow(palette.lift_2())
                     .text_size(px(type_scale::XS2))
@@ -1018,8 +1016,6 @@ impl LiveSurfacePanel {
             .flex_col()
             .overflow_hidden()
             .rounded(px(radius::LG))
-            .border_1()
-            .border_color(rgb(palette.card_border))
             .bg(rgb(palette.surface_card))
             .shadow(palette.lift_2())
             .child(

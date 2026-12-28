@@ -249,10 +249,6 @@ impl RowState {
             }
         }
     }
-
-    pub fn has_inset_focus_ring(self) -> bool {
-        matches!(self, Self::Focused | Self::FocusedSelected)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -764,12 +760,6 @@ pub fn server_subtitle(srv: &RunningServerItem, lang: NaraDisplayLang) -> String
 pub fn apply_nara_row_style(base: Div, state: RowState, palette: &ThemePalette) -> Div {
     base.bg(state.surface_color(palette))
         .text_color(state.text_color(palette, false))
-        .border(px(border::FOCUS))
-        .border_color(if state.has_inset_focus_ring() {
-            rgb(palette.ring)
-        } else {
-            transparent()
-        })
 }
 
 pub fn render_nara_brand_mark(palette: &ThemePalette, show_label: bool) -> Div {

@@ -2,20 +2,19 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use gpui::prelude::*;
-use gpui::{Context, Div, Entity, Hsla, Stateful, Window, div, px, rgb, rgba};
+use gpui::{Context, Div, Entity, Window, div, px, rgb};
 
 use crate::backend::BackendMsg;
 use crate::cloud_targets::{CloudHostProfile, normalized_ssh_port};
 use crate::host_onboarding_modal::{
     HostOnboardingEvent, HostOnboardingModal, HostOnboardingRequest,
 };
-use crate::icons::{IconName, icon_svg};
 use crate::remote_login_modal::{
     CANCELLED_NOTICE, HostAccounts, LoginAccount, LoginChoice, LoginHost, LoginOrigin,
     RemoteLoginEvent, RemoteLoginModal, RemoteLoginRequest, StartReadiness, login_account_for,
     login_session_available, start_readiness,
 };
-use crate::theme::{ThemePalette, dim, radius, space, target_switcher, type_scale};
+use crate::theme::{ThemePalette, dim, radius, space, type_scale};
 use crate::ui_components::{render_modal_scrim, render_primary_button};
 use crate::{CenterMode, DeskApp, ProjectTab};
 
@@ -31,7 +30,7 @@ pub(crate) struct RemoteAccess {
     pub(crate) login: Entity<RemoteLoginModal>,
     pub(crate) onboarding: Entity<HostOnboardingModal>,
     pub(crate) login_session_supported: Option<bool>,
-    pub(crate) picking_from_composer: bool,
+    pub(crate) keeps_new_draft: bool,
     pending_focus: bool,
     modal_open: bool,
     carried: Option<CarriedDraft>,
@@ -47,6 +46,13 @@ pub(crate) struct ComposerStart {
     host_label: String,
     is_remote: bool,
     readiness: StartReadiness,
+}
+
+pub(crate) fn host_place_label(remote: bool, computer: Option<&str>) -> String {
+    if !remote {
+        return "로컬 · 이 Mac".to_string();
+    }
+    computer.map_or_else(|| "원격".to_string(), |name| format!("원격 · {name}"))
 }
 
 impl ComposerStart {
@@ -66,51 +72,6 @@ impl ComposerStart {
         self.readiness.shows_banner(self.is_remote)
     }
 
-    pub(crate) fn chip(
-        &self,
-        palette: &'static ThemePalette,
-        tx: async_channel::Sender<BackendMsg>,
-    ) -> Stateful<Div> {
-        div()
-            .id("composer-host-chip")
-            .flex_shrink_0()
-            .max_w(px(dim::legacy::D150))
-            .flex()
-            .items_center()
-            .gap(px(space::S1U))
-            .px(px(space::S2U))
-            .py(px(space::S1U))
-            .rounded(px(radius::SM))
-            .bg(rgb(palette.s2))
-            .hover(|style| style.bg(rgb(palette.s3)))
-            .cursor_pointer()
-            .on_click(move |_, _, _| {
-                let _ = tx.try_send(BackendMsg::OpenComposerHostPicker);
-            })
-            .child(icon_svg(
-                if self.is_remote {
-                    IconName::BotCloud
-                } else {
-                    IconName::Home
-                },
-                target_switcher::HEADER_ICON_PX,
-                Hsla::from(rgb(palette.fg2)),
-            ))
-            .child(
-                div()
-                    .truncate()
-                    .text_size(px(type_scale::XS2))
-                    .line_height(px(type_scale::LH_XS2))
-                    .text_color(rgb(palette.fg2))
-                    .child(self.host_label.clone()),
-            )
-            .child(icon_svg(
-                IconName::ChevronDown,
-                target_switcher::CHEVRON_ICON_PX,
-                Hsla::from(rgb(palette.fg3)),
-            ))
-    }
-
     pub(crate) fn banner(
         &self,
         palette: &'static ThemePalette,
@@ -127,8 +88,6 @@ impl ComposerStart {
                 .py(px(space::S2_5U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.s2))
-                .border_1()
-                .border_color(rgba(palette.line))
                 .child(
                     div()
                         .flex_1()
@@ -188,7 +147,7 @@ impl RemoteAccess {
             login,
             onboarding,
             login_session_supported: None,
-            picking_from_composer: false,
+            keeps_new_draft: false,
             pending_focus: false,
             modal_open: false,
             carried: None,
@@ -499,21 +458,21 @@ impl DeskApp {
                 self.cloud_hosts_registry = registry.clone();
                 self.cloud_hosts_load_error = None;
                 if *switch {
-                    self.leave_host_from_composer(cx);
+                    self.leave_host(cx);
                     self.switch_to_cloud_profile(profile.as_ref().clone(), cx);
                 } else {
-                    self.remote_access.picking_from_composer = false;
+                    self.remote_access.keeps_new_draft = false;
                     self.action_notice =
                         Some((format!("{} 컴퓨터를 저장했어요", profile.label), false));
                     self.schedule_workspace_focus();
                 }
             }
             HostOnboardingEvent::AskPm(prompt) => {
-                self.remote_access.picking_from_composer = false;
+                self.remote_access.keeps_new_draft = false;
                 self.put_in_new_conversation(prompt, cx);
             }
             HostOnboardingEvent::Closed => {
-                self.remote_access.picking_from_composer = false;
+                self.remote_access.keeps_new_draft = false;
                 self.schedule_workspace_focus();
             }
         }
@@ -544,18 +503,18 @@ impl DeskApp {
                 || (self.new_task_draft_mode && self.active_session_id.is_none()))
     }
 
-    pub(crate) fn open_composer_host_picker(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open_host_picker(&mut self, cx: &mut Context<Self>) {
         self.reload_cloud_hosts_registry();
-        self.remote_access.picking_from_composer = true;
+        self.remote_access.keeps_new_draft = self.new_conversation_visible(cx);
         self.show_target_switcher_menu = true;
         cx.notify();
     }
 
-    pub(crate) fn leave_host_from_composer(&mut self, cx: &mut Context<Self>) {
-        let from_composer = std::mem::take(&mut self.remote_access.picking_from_composer);
+    pub(crate) fn leave_host(&mut self, cx: &mut Context<Self>) {
+        let keeps_draft = std::mem::take(&mut self.remote_access.keeps_new_draft);
         let text = self.thread_pane.read(cx).composer.text();
         self.remote_access.carried =
-            (from_composer && !text.trim().is_empty()).then(|| CarriedDraft {
+            (keeps_draft && !text.trim().is_empty()).then(|| CarriedDraft {
                 text: text.to_string(),
                 left_connection: self.backend.connection_generation(),
             });

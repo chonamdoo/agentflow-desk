@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, FixedOffset};
 use desk_protocol::{Session, SessionSnapshot, SessionStatus, Turn, TurnStatus};
 use gpui::prelude::*;
-use gpui::{Div, Hsla, SharedString, div, px, rgb, rgba};
+use gpui::{Div, Hsla, SharedString, div, px, rgb};
 
 use crate::icons::{IconName, icon_svg};
 use crate::project_home_starters::{
@@ -767,9 +767,6 @@ pub(crate) fn render_problem_card(
         .pr(px(space::S2U))
         .rounded(px(radius::LG))
         .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line2))
-        .shadow(palette.lift_1())
         .child(
             div()
                 .id(PROJECT_PROBLEM_SESSION_ROW.id)

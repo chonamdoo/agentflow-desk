@@ -484,6 +484,8 @@ pub mod nara_layout {
     pub const TOP_FADE_HEIGHT_PX: f32 = space::S6U;
     pub const BOTTOM_FADE_HEIGHT_PX: f32 = space::legacy::PX56;
     pub const HOST_ALERT_WIDTH_PX: f32 = dim::legacy::D240;
+    pub const OVERVIEW_CARD_WIDTH_PX: f32 = HOST_ALERT_WIDTH_PX + space::S4U;
+    pub const OVERVIEW_RAIL_WIDTH_PX: f32 = OVERVIEW_CARD_WIDTH_PX + space::S3U;
     pub const HOST_BAR_HEIGHT_PX: f32 = space::legacy::PX44;
     pub const HOST_BAR_MAX_WIDTH_PX: f32 = dim::legacy::D680;
     pub const HOST_SERVER_HEADER_HEIGHT_PX: f32 = space::legacy::PX36;
@@ -660,16 +662,12 @@ pub mod voice_toolbar {
     pub const NARROW: f32 = 500.0;
     pub const TEXT_MIN: f32 = 65.0;
     pub const LINE_HEIGHT: f32 = 25.0;
-    pub const FIELD_INSET: f32 = space::S4U;
-    pub const CHIP_LIMIT: f32 = 0.47;
-    pub const REMOVE_WIDTH: f32 = component_size::COMPOSER_COMPACT_BUTTON;
 
     pub struct Colors {
         pub foreground: u32,
         pub secondary: u32,
         pub panel: u32,
         pub chip: u32,
-        pub line: u32,
     }
 
     pub fn colors(mode: ThemeMode) -> Colors {
@@ -678,14 +676,12 @@ pub mod voice_toolbar {
                 foreground: super::generated_tokens::palette::LIGHT.fg,
                 secondary: super::generated_tokens::palette::LIGHT.fg3,
                 panel: super::generated_tokens::palette::LIGHT.s1,
-                line: super::generated_tokens::palette::LIGHT.line >> 8,
                 chip: super::generated_tokens::palette::LIGHT.s2,
             },
             ThemeMode::Dark => Colors {
                 foreground: super::generated_tokens::palette::DARK.fg,
                 secondary: super::generated_tokens::palette::DARK.fg3,
                 panel: super::generated_tokens::palette::DARK.s1,
-                line: super::generated_tokens::palette::DARK.line >> 8,
                 chip: super::generated_tokens::palette::DARK.s2,
             },
         }
@@ -700,6 +696,16 @@ pub mod composer_layout {
     pub const TEXT_MIN: f32 = COMPACT_SEND;
     pub const ACTION_GAP: f32 = space::S1_5U;
     pub const INSET: f32 = space::S3_5U;
+    pub const TEXT_INSET: f32 = space::S1U;
+    pub const FIELD_INSET: f32 = INSET + TEXT_INSET;
+    pub const PAD_TOP: f32 = space::S4U;
+    pub const PAD_TOP_COMPACT: f32 = space::S3U;
+    pub const PAD_BOTTOM: f32 = space::S3U;
+    pub const PAD_BOTTOM_COMPACT: f32 = space::S2U;
+    pub const SECTION_GAP: f32 = space::S3U;
+    pub const TOOLBAR_GAP: f32 = space::S2U;
+    pub const CHIP_HEIGHT: f32 = component_size::COMPOSER_COMPACT_BUTTON;
+    pub const CHIP_MAX_WIDTH: f32 = super::dim::legacy::D260;
     pub const FULL: f32 = 557.0;
     pub const INLINE_TOOLS: f32 = FULL + COMPACT_SEND * 4.0;
     pub const PERCENT: f32 = 337.0;
@@ -849,9 +855,6 @@ pub mod recovery_layout {
 
 pub mod target_switcher {
     pub const MENU_WIDTH_PX: f32 = 320.0;
-    pub const MENU_TOP_OFFSET_PX: f32 = 46.0;
-    pub const MENU_LEFT_OFFSET_PX: f32 = 14.0;
-    pub const PILL_MAX_WIDTH_PX: f32 = 188.0;
     pub const HEADER_ICON_PX: f32 = 12.5;
     pub const CHEVRON_ICON_PX: f32 = 10.5;
     pub const CHECK_ICON_PX: f32 = 12.0;
@@ -2040,7 +2043,7 @@ mod tests {
     }
 
     #[test]
-    fn composer_and_search_focus_use_ring_without_recoloring_idle_borders_or_badges() {
+    fn search_focus_uses_ring_without_recoloring_idle_borders_or_badges() {
         for p in [DARK_PALETTE, LIGHT_PALETTE] {
             assert_eq!(p.field_border(true), rgb(p.ring));
             assert_eq!(p.field_border(false), rgba(p.line2));

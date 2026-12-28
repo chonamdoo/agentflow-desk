@@ -1,4 +1,3 @@
-use crate::theme::dim;
 use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -8,9 +7,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{FileAttachmentSource, ImageAttachmentSource, MessageAttachment};
 use gpui::{
-    App, Bounds, ClipboardEntry, ClipboardItem, Context, Div, ElementId, FontWeight, Hsla, Image,
-    ImageFormat, MouseButton, Pixels, Point, Rgba, Stateful, Task, TextRun, UnderlineStyle, Window,
-    WrappedLine, div, prelude::*, px, rgb, rgba, size,
+    AnyElement, App, Bounds, ClipboardEntry, ClipboardItem, Context, Div, ElementId, ExternalPaths,
+    FontWeight, Hsla, Image, ImageFormat, MouseButton, Pixels, Point, Rgba, Stateful, Task,
+    TextRun, UnderlineStyle, Window, WrappedLine, div, prelude::*, px, rgb, rgba, size,
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -1972,11 +1971,12 @@ pub(crate) struct ComposerLayout {
 impl ComposerLayout {
     pub fn from_input(bounds: Option<Bounds<Pixels>>) -> Self {
         let width = bounds
-            .map(|b| {
-                f32::from(b.size.width) + layout::INSET * 2.0 + crate::theme::border::HAIRLINE * 2.0
-            })
+            .map(|b| Self::card_width(b))
             .unwrap_or(component_size::COMPOSER_MAX_WIDTH);
         Self::for_width(width)
+    }
+    pub fn card_width(input: Bounds<Pixels>) -> f32 {
+        f32::from(input.size.width) + space::both_sides(layout::FIELD_INSET)
     }
     pub fn for_width(width: f32) -> Self {
         Self {
@@ -2040,8 +2040,7 @@ impl ComposerLayout {
             div()
                 .w_full()
                 .min_w_0()
-                .px(px(layout::INSET))
-                .pb(px(space::S1U))
+                .pt(px(layout::TOOLBAR_GAP))
                 .child(content.when_some(pick, |d, pick| {
                     d.child(
                         div()
@@ -2052,9 +2051,7 @@ impl ComposerLayout {
                             .text_color(rgb(palette.fg))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(Hsla::transparent_black())
-                            .focus(|s| s.border_color(rgb(palette.ring)))
+                            .focus(|s| s.bg(rgb(palette.s3)))
                             .cursor_pointer()
                             .px(px(space::S2U))
                             .py(px(space::S1U))
@@ -2074,18 +2071,10 @@ impl ComposerLayout {
             .items_center()
             .justify_between()
             .gap(px(if self.full { space::S2U } else { space::S0_5U }))
-            .px(px(layout::INSET))
-            .pt(px(space::S0_5U))
-            .pb(px(space::S3U))
+            .min_h(px(crate::theme::voice_toolbar::CONTROL))
     }
     pub fn field(self) -> Div {
-        div()
-            .w_full()
-            .min_w(px(0.))
-            .border_0()
-            .px(px(layout::INSET))
-            .pt(px(space::S3U))
-            .pb(px(space::S1U))
+        div().w_full().min_w(px(0.)).px(px(layout::TEXT_INSET))
     }
     pub fn submit(self) -> Div {
         div()
@@ -2117,9 +2106,7 @@ impl ComposerLayout {
         div()
             .id("thread-context-toggle")
             .tab_index(0)
-            .border_1()
-            .border_color(Hsla::transparent_black())
-            .focus(|s| s.border_color(rgb(palette.ring)))
+            .focus(|s| s.bg(rgb(palette.s3)))
             .relative()
             .child(
                 gpui::canvas(
@@ -2237,7 +2224,7 @@ pub(crate) fn context_card<T: 'static>(
     cx: &mut Context<T>,
     close_panel: fn(&mut T),
 ) -> (Stateful<Div>, Pixels) {
-    let width = (bounds.size.width + px(crate::theme::composer_layout::INSET) * 2.)
+    let width = (bounds.size.width + px(crate::theme::composer_layout::FIELD_INSET) * 2.)
         .min(px(crate::theme::composer_layout::PANEL));
     let top = bounds.top() - px(space::S6U);
     let top = top.min(window.viewport_size().height);
@@ -2349,7 +2336,7 @@ pub(crate) fn place_context_card(
         gpui::anchored()
             .anchor(gpui::Corner::BottomRight)
             .position(gpui::point(
-                bounds.right() + px(crate::theme::composer_layout::INSET),
+                bounds.right() + px(crate::theme::composer_layout::FIELD_INSET),
                 top,
             ))
             .snap_to_window_with_margin(px(space::S2U))
@@ -2359,19 +2346,134 @@ pub(crate) fn place_context_card(
     .into_any_element()
 }
 
-pub(crate) fn render_composer_card(palette: &ThemePalette, focused: bool) -> Div {
+pub(crate) fn render_composer_card(palette: &ThemePalette, layout: ComposerLayout) -> Div {
     div()
         .relative()
         .w_full()
+        .min_w(px(crate::theme::nara_layout::ZERO_PX))
         .flex()
         .flex_col()
         .min_h(px(layout::MIN_HEIGHT))
         .max_w(px(crate::theme::thread_layout::READING_MAX_WIDTH_PX))
+        .px(px(layout::INSET))
+        .pt(px(if layout.full {
+            layout::PAD_TOP
+        } else {
+            layout::PAD_TOP_COMPACT
+        }))
+        .pb(px(if layout.full {
+            layout::PAD_BOTTOM
+        } else {
+            layout::PAD_BOTTOM_COMPACT
+        }))
         .rounded(px(component_size::COMPOSER_RADIUS))
         .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(palette.field_border(focused))
-        .shadow(palette.lift_2())
+}
+
+pub(crate) type ComposerDropAction = Rc<dyn Fn(&ExternalPaths, &mut Window, &mut App)>;
+
+pub(crate) struct ComposerChrome {
+    pub layout: ComposerLayout,
+    pub notices: Vec<AnyElement>,
+    pub attachments: Option<Stateful<Div>>,
+    pub field: Div,
+    pub tray: Option<Div>,
+    pub toolbar: Div,
+    pub on_drop: Option<ComposerDropAction>,
+}
+
+pub(crate) fn composer_chrome(
+    id: &'static str,
+    parts: ComposerChrome,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    let ComposerChrome {
+        layout,
+        notices,
+        attachments,
+        field,
+        tray,
+        toolbar,
+        on_drop,
+    } = parts;
+    render_composer_card(palette, layout)
+        .id(id)
+        .when_some(on_drop, |card, on_drop| {
+            let drop_bg = palette.tint_bg(palette.ember);
+            card.drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_bg))
+                .on_drop::<ExternalPaths>(move |paths, window, cx| on_drop(paths, window, cx))
+        })
+        .when(!notices.is_empty(), |card| {
+            card.child(
+                div()
+                    .w_full()
+                    .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                    .flex()
+                    .flex_col()
+                    .gap(px(layout::TOOLBAR_GAP))
+                    .pb(px(layout::SECTION_GAP))
+                    .children(notices),
+            )
+        })
+        .when_some(attachments, |card, strip| {
+            card.child(
+                div()
+                    .w_full()
+                    .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                    .flex_shrink_0()
+                    .pb(px(layout::SECTION_GAP))
+                    .child(strip),
+            )
+        })
+        .child(field.flex_shrink_0())
+        .children(tray)
+        .child(toolbar.flex_shrink_0().mt(px(layout::TOOLBAR_GAP)))
+}
+
+pub(crate) fn composer_tool_button(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    enabled: bool,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .tab_index(0)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(space::S2_5U))
+        .py(px(space::S1U))
+        .rounded(px(radius::PILL))
+        .bg(rgb(if active { palette.s3 } else { palette.s2 }))
+        .hover(|s| s.bg(rgb(palette.s3)))
+        .focus(|s| s.bg(rgb(palette.s3)))
+        .flex()
+        .items_center()
+        .gap(px(space::S1U))
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(rgb(match (enabled, active) {
+            (false, _) => palette.fg4,
+            (true, true) => palette.fg,
+            (true, false) => palette.fg2,
+        }))
+        .cursor_pointer()
+        .when(active, |d| {
+            d.child(
+                div()
+                    .size(px(space::S1_5U))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgb(palette.ember)),
+            )
+        })
+        .child(label)
 }
 
 fn render_attachment_badge(palette: &ThemePalette, label: &'static str) -> Div {
@@ -2388,85 +2490,84 @@ fn render_attachment_badge(palette: &ThemePalette, label: &'static str) -> Div {
         .child(label)
 }
 
-pub(crate) fn render_thread_attachments(
+pub(crate) fn render_attachment_strip(
+    id_prefix: &'static str,
     attachments: &[ComposerAttachment],
     palette: &'static ThemePalette,
-    narrow: bool,
+    disabled: bool,
     on_remove: impl Fn(PathBuf, &mut Window, &mut App) + Clone + 'static,
-) -> Option<Div> {
-    use crate::theme::voice_toolbar as voice;
+) -> Option<Stateful<Div>> {
     use crate::ui_components::build_room_hint_tooltip;
     if attachments.is_empty() {
         return None;
     }
-    let colors = voice::colors(palette.mode);
     let mut strip = div()
+        .id(ElementId::Name(format!("{id_prefix}-strip").into()))
         .w_full()
-        .px(px(if narrow {
-            space::S3U
-        } else {
-            space::legacy::PX13
-        }))
-        .pt(px(if narrow {
-            space::legacy::PX11
-        } else {
-            space::S3U
-        }))
+        .min_w(px(crate::theme::nara_layout::ZERO_PX))
         .flex()
-        .flex_wrap()
+        .flex_nowrap()
         .items_center()
-        .gap(px(space::S2U));
+        .gap(px(space::S2U))
+        .overflow_x_scroll();
     for (idx, att) in attachments.iter().enumerate() {
-        let remove = on_remove.clone();
-        let path = att.path.clone();
-        let key_remove = remove.clone();
-        let key_path = path.clone();
-        let detail = format!(
-            "{} · {} · {}",
-            att.name,
-            att.media_type,
-            format_attachment_size(att.size_bytes)
-        );
-        let pill = div()
-            .id(("thread-attach", idx))
-            .max_w(gpui::relative(voice::CHIP_LIMIT))
-            .min_w_0()
-            .whitespace_nowrap()
-            .h(px(voice::CONTROL))
+        let kind_badge = if let Some(badge_label) = attachment_chip_badge_label(att) {
+            render_attachment_badge(palette, badge_label)
+        } else {
+            div().flex_shrink_0().child(icon_svg(
+                IconName::File,
+                component_size::ICON_MD,
+                Hsla::from(rgb(palette.fg3)),
+            ))
+        };
+        let size_label = format_attachment_size(att.size_bytes);
+        let detail = format!("{} · {} · {size_label}", att.name, att.media_type);
+        let mut pill = div()
+            .id((id_prefix, idx))
+            .flex_shrink_0()
+            .max_w(px(layout::CHIP_MAX_WIDTH))
+            .h(px(layout::CHIP_HEIGHT))
             .overflow_hidden()
-            .pl(px(if narrow {
-                space::S2U
-            } else {
-                space::legacy::PX11
-            }))
+            .whitespace_nowrap()
+            .pl(px(space::S2_5U))
+            .pr(px(if disabled { space::S2_5U } else { space::S1U }))
             .rounded(px(radius::LG))
-            .bg(rgb(colors.chip))
+            .bg(rgb(palette.s2))
             .tooltip(build_room_hint_tooltip(detail, palette))
             .flex()
             .items_center()
-            .gap(px(if narrow { space::S0_5U } else { space::S1U }))
-            .child(icon_svg(
-                IconName::File,
-                component_size::ICON_MD,
-                rgb(colors.foreground).into(),
-            ))
+            .gap(px(space::S1_5U))
+            .child(kind_badge)
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
-                    .whitespace_nowrap()
                     .truncate()
                     .text_size(px(type_scale::UI))
-                    .font_family(type_scale::FONT_SANS)
+                    .line_height(px(type_scale::LH_UI))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(colors.foreground))
-                    .child(att.name.clone()),
+                    .text_color(rgb(palette.fg))
+                    .child(truncate_attachment_name(&att.name, 18)),
             )
             .child(
                 div()
-                    .id(ElementId::Name(format!("thread-attach-rm-{idx}").into()))
-                    .w(px(voice::REMOVE_WIDTH))
-                    .h(px(voice::CONTROL))
                     .flex_shrink_0()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(size_label),
+            );
+        if !disabled {
+            let path = att.path.clone();
+            let key_path = path.clone();
+            let remove = on_remove.clone();
+            let key_remove = on_remove.clone();
+            pill = pill.child(
+                div()
+                    .id(ElementId::Name(format!("{id_prefix}-rm-{idx}").into()))
+                    .flex_shrink_0()
+                    .size(px(component_size::CONTROL_SM))
+                    .rounded(px(radius::MD))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2477,8 +2578,8 @@ pub(crate) fn render_thread_attachments(
                         format!("{} 삭제", att.name),
                         palette,
                     ))
-                    .focus(|s| s.bg(rgb(palette.s3)))
                     .hover(|s| s.bg(rgb(palette.s3)))
+                    .focus(|s| s.bg(rgb(palette.s3)))
                     .on_key_down(move |event, window, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                             cx.stop_propagation();
@@ -2490,117 +2591,12 @@ pub(crate) fn render_thread_attachments(
                     .child(icon_svg(
                         IconName::Close,
                         component_size::ICON_MD,
-                        rgb(colors.secondary).into(),
-                    )),
-            );
-        strip = strip.child(pill);
-    }
-    Some(strip)
-}
-
-pub fn render_attachment_chips(
-    id_prefix: &'static str,
-    attachments: &[ComposerAttachment],
-    palette: &'static ThemePalette,
-    disabled: bool,
-    on_remove: impl Fn(PathBuf, &mut Window, &mut App) + Clone + 'static,
-) -> Option<Div> {
-    if attachments.is_empty() {
-        return None;
-    }
-    let mut strip = div()
-        .w_full()
-        .px(px(space::S3_5U))
-        .pt(px(space::S2_5U))
-        .pb(px(space::S0_5U))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(space::S1_5U));
-
-    for (idx, att) in attachments.iter().enumerate() {
-        let remove_path = att.path.clone();
-        let remove_cb = on_remove.clone();
-        let kind_badge = if let Some(badge_label) = attachment_chip_badge_label(att) {
-            render_attachment_badge(palette, badge_label)
-        } else {
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon_svg(
-                    IconName::Folder,
-                    12.0,
-                    Hsla::from(rgb(palette.fg3)),
-                ))
-        };
-
-        let mut pill = div()
-            .id((id_prefix, idx))
-            .min_w(px(crate::theme::space::S8U))
-            .max_w(px(dim::legacy::D260))
-            .overflow_hidden()
-            .px(px(space::S2U))
-            .py(px(space::legacy::PX4_5))
-            .rounded(px(radius::MD))
-            .bg(rgb(palette.s2))
-            .border_1()
-            .border_color(rgba(palette.line2))
-            .flex()
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(kind_badge)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(type_scale::legacy::T11_5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg))
-                    .whitespace_nowrap()
-                    .child(truncate_attachment_name(&att.name, 18)),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(type_scale::XS3))
-                    .text_color(rgb(palette.fg4))
-                    .whitespace_nowrap()
-                    .child(format_attachment_size(att.size_bytes)),
-            );
-
-        if !disabled {
-            pill = pill.child(
-                div()
-                    .id(ElementId::Name(format!("{id_prefix}-rm-{idx}").into()))
-                    .flex_shrink_0()
-                    .size(px(space::legacy::PX18))
-                    .rounded(px(radius::XS))
-                    .hover(|s| s.bg(rgb(palette.s3)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(move |_, window, cx| {
-                        remove_cb(remove_path.clone(), window, cx);
-                    })
-                    .child(icon_svg(
-                        IconName::Close,
-                        10.0,
                         Hsla::from(rgb(palette.fg3)),
                     )),
             );
         }
-
         strip = strip.child(pill);
     }
-
     Some(strip)
 }
 
@@ -2638,12 +2634,7 @@ pub(crate) fn render_attach_button(
         .flex_shrink_0()
         .size(px(layout.button()))
         .rounded(px(radius::MD))
-        .bg(rgb(palette.s2))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .when(expanded, |d| {
-            d.bg(rgb(palette.s3)).border_color(palette.active_border())
-        })
+        .bg(rgb(if expanded { palette.s3 } else { palette.s2 }))
         .flex()
         .items_center()
         .justify_center()
@@ -2663,7 +2654,7 @@ pub(crate) fn render_attach_button(
         btn = btn
             .focusable()
             .tab_index(0)
-            .focus(|s| s.border_color(rgb(palette.ring)))
+            .focus(|s| s.bg(rgb(palette.s3)))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(palette.s3)))
             .on_key_down(move |event, window, cx| {
@@ -2686,17 +2677,12 @@ pub(crate) fn render_attach_button(
 pub(crate) struct ComposerSendButtonColors {
     pub bg: Rgba,
     pub fg: Rgba,
-    pub border: Option<Rgba>,
 }
 
 impl ComposerSendButtonColors {
     pub fn primary(palette: &ThemePalette, enabled: bool) -> Self {
         let (bg, fg) = primary_action_style(palette, enabled);
-        Self {
-            bg,
-            fg,
-            border: None,
-        }
+        Self { bg, fg }
     }
 }
 
@@ -2753,11 +2739,8 @@ pub(crate) fn render_composer_send_button(
         .id(spec.id)
         .focusable()
         .tab_index(0)
-        .focus(|s| s.border_1().border_color(rgb(palette.ring)))
+        .focus(|s| s.shadow(palette.lift_2()))
         .bg(spec.colors.bg)
-        .when_some(spec.colors.border, |el, border_color| {
-            el.border_1().border_color(border_color)
-        })
         .hover(|s| s.shadow(palette.lift_2()))
         .active(|s| s.shadow(palette.lift_1()))
         .shadow(palette.lift_1())

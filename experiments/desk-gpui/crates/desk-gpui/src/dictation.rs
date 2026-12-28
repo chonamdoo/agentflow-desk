@@ -1,6 +1,6 @@
 use super::*;
 use crate::composer::ComposerLayout;
-use crate::theme::{border, voice_toolbar as voice};
+use crate::theme::voice_toolbar as voice;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 
@@ -259,10 +259,7 @@ pub(crate) fn thread_layout(bounds: Option<Bounds<Pixels>>) -> ComposerLayout {
 }
 
 pub(crate) fn narrow_toolbar(bounds: Option<Bounds<Pixels>>) -> bool {
-    bounds.is_some_and(|bounds| {
-        let insets = voice::FIELD_INSET + border::HAIRLINE;
-        f32::from(bounds.size.width) + insets * 2.0 <= voice::NARROW
-    })
+    bounds.is_some_and(|bounds| ComposerLayout::card_width(bounds) <= voice::NARROW)
 }
 
 fn waveform(levels: [f32; 128], color: Hsla) -> impl IntoElement {
@@ -531,19 +528,22 @@ fn voice_button<H: DictationHost>(
         }));
     let colors = voice::colors(palette.mode);
     let fg = Hsla::from(rgb(colors.foreground));
+    let (fill, raised) = if matches!(action, Action::Send) {
+        (colors.foreground, colors.foreground)
+    } else {
+        (colors.chip, palette.s3)
+    };
     let button = button.when(!matches!(action, Action::Start), |button| {
         button
             .size(px(voice::CONTROL))
-            .border_1()
-            .border_color(rgb(colors.line))
-            .focus(move |style| style.border_color(rgb(palette.ring)))
+            .bg(rgb(fill))
+            .hover(move |style| style.bg(rgb(raised)))
+            .focus(move |style| style.bg(rgb(raised)))
     });
     match action {
         Action::Start => button
-            .border_1()
-            .border_color(Hsla::transparent_black())
             .hover(move |style| style.bg(rgb(palette.s2)))
-            .focus(move |style| style.border_color(rgb(palette.ring)))
+            .focus(move |style| style.bg(rgb(palette.s2)))
             .child(icon_svg(
                 IconName::Mic,
                 component_size::ICON_LG,
@@ -556,7 +556,7 @@ fn voice_button<H: DictationHost>(
                 .rounded(px(radius::legacy::R2))
                 .bg(fg),
         ),
-        Action::Send => button.border_color(fg).bg(fg).child(icon_svg(
+        Action::Send => button.child(icon_svg(
             IconName::ArrowUp,
             voice::ICON,
             rgb(colors.panel).into(),
@@ -597,11 +597,6 @@ pub(crate) fn toolbar<H: DictationHost>(
 ) -> Div {
     let recording = session.is_recording();
     let narrow = narrow_toolbar(host.voice_bounds());
-    let inset = if narrow {
-        space::legacy::PX9
-    } else {
-        space::S2_5U
-    };
     let secondary = Hsla::from(rgb(voice::colors(palette.mode).secondary));
     let center = div()
         .flex_1()
@@ -624,9 +619,6 @@ pub(crate) fn toolbar<H: DictationHost>(
     layout
         .toolbar()
         .gap(px(if narrow { space::S1U } else { space::S1_5U }))
-        .px(px(inset))
-        .pt(px(border::HAIRLINE))
-        .pb(px(inset + border::HAIRLINE))
         .child(voice_button(Action::Cancel, narrow, layout, palette, cx))
         .child(center)
         .when(recording, |bar| {
@@ -675,15 +667,15 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_breakpoint_counts_field_padding_and_card_border() {
+    fn toolbar_breakpoint_counts_card_and_field_padding() {
         let bounds = |width| {
             Some(Bounds::new(
                 gpui::point(px(0.), px(0.)),
                 size(px(width), px(0.)),
             ))
         };
-        assert!(narrow_toolbar(bounds(466.)));
-        assert!(!narrow_toolbar(bounds(467.)));
+        assert!(narrow_toolbar(bounds(464.)));
+        assert!(!narrow_toolbar(bounds(465.)));
         assert!(!narrow_toolbar(None));
     }
 
