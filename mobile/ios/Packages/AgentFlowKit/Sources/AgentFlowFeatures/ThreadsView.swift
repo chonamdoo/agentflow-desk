@@ -619,6 +619,7 @@ public struct BotLiveRunView: View {
     }
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.deskRealtimeSignals) private var realtimeSignals
     @Environment(\.naraMotionPausedAt) private var linkPausedAt
     private let botId: String
@@ -665,6 +666,7 @@ public struct BotLiveRunView: View {
     private let resumableNotice: String?
     private let resumableError: String?
     private let sessionScope: MobileScope?
+    private let requiresRepair: Bool
     private let estopActive: Bool
     private let hostMode: HostMode?
     private let browserCapabilities: BotBrowserCapabilities
@@ -809,6 +811,7 @@ public struct BotLiveRunView: View {
         resumableNotice: String? = nil,
         resumableError: String? = nil,
         sessionScope: MobileScope? = .standard,
+        requiresRepair: Bool = false,
         estopActive: Bool = false,
         hostMode: HostMode? = nil,
         browserCapabilities: BotBrowserCapabilities = BotBrowserCapabilities(),
@@ -910,6 +913,7 @@ public struct BotLiveRunView: View {
         self.resumableNotice = resumableNotice
         self.resumableError = resumableError
         self.sessionScope = sessionScope
+        self.requiresRepair = requiresRepair
         self.estopActive = estopActive
         self.hostMode = hostMode
         self.browserCapabilities = browserCapabilities
@@ -1096,7 +1100,10 @@ public struct BotLiveRunView: View {
         )
         let badge = Self.headerBadge(for: header.card, isKnownBot: botSummary != nil)
         let connection = Self.connection(state.connectionStatus, hasAttemptedConnect: viewModel.hasAttemptedConnect)
-        let transcript = ScrollView {
+        let botTurnScopeId = activeConversationId.flatMap { $0.isEmpty ? nil : "\(botId):\($0)" } ?? botId
+        let botTurnItems = TurnJumpRailItem.fromBotMessages(chatMessages, botName: botName)
+        let transcript = ScrollViewReader { proxy in
+            ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 HStack(spacing: AgentFlowSpace.u3) {
                     NaraBotFace(
@@ -1470,10 +1477,12 @@ public struct BotLiveRunView: View {
 
                 ForEach(chatMessages) { message in
                     botChatMessageCard(message, sessionState: state, palette: palette)
+                        .id(message.messageId)
                 }
 
                 ForEach(unpersistedStreamMessages(in: state)) { message in
                     BotProseCard(agentName: botName, text: message.text)
+                        .id(message.id)
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
@@ -1492,6 +1501,23 @@ public struct BotLiveRunView: View {
             )
             #endif
         }
+        .overlay(alignment: .trailing) {
+            TurnJumpRail(
+                scope: .bot(botTurnScopeId),
+                items: botTurnItems,
+                isAuthRevoked: requiresRepair,
+                isScopeRevoked: sessionScope == nil,
+                onJump: { item in
+                    if reduceMotion {
+                        proxy.scrollTo(item.id, anchor: .top)
+                    } else {
+                        withAnimation(.easeOut(duration: AgentFlowDuration.d2)) {
+                            proxy.scrollTo(item.id, anchor: .top)
+                        }
+                    }
+                }
+            )
+        }
         .scrollToEndPill(scrollToEndOverride ?? scrollToEnd, gap: 0)
         .task(id: viewModel.cardQuery) {
             await viewModel.refreshSavedCards()
@@ -1509,6 +1535,7 @@ public struct BotLiveRunView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        }
 
         VStack(spacing: AgentFlowSpace.u2) {
             transcript

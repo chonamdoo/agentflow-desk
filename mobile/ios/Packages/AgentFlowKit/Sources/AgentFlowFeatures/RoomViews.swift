@@ -442,6 +442,7 @@ public struct EditRoomMembersSheetView: View {
 /// `@bot` mention composer, follow-up messaging after `COMPLETED`, member editing, and stop control.
 public struct RoomDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.providerDirectory) private var providers
     @Environment(\.naraMotionPausedAt) private var linkPausedAt
     private let roomId: String
@@ -501,6 +502,21 @@ public struct RoomDetailView: View {
 
     private var botById: [String: BotSummary] {
         Dictionary(uniqueKeysWithValues: allBots.map { ($0.id, $0) })
+    }
+
+    static func turnJumpRailItems(
+        room: RoomSummary?,
+        roomId: String,
+        botById: [String: BotSummary]
+    ) -> [TurnJumpRailItem] {
+        guard let currentRoom = room, currentRoom.id == roomId else {
+            return []
+        }
+        return TurnJumpRailItem.fromRoomMessages(currentRoom.messages) { message in
+            let id = message.senderBotId ?? "bot"
+            let detail = currentRoom.memberDetails.first { $0.botId == id }
+            return detail?.displayName ?? botById[id]?.displayName ?? id
+        }
     }
 
     nonisolated static func canReplyToMessage(
@@ -605,6 +621,7 @@ public struct RoomDetailView: View {
                     .accessibilityIdentifier("room-error-banner")
             }
 
+            ScrollViewReader { proxy in
             ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
 
@@ -736,6 +753,7 @@ public struct RoomDetailView: View {
                             }
                             ForEach(room.messages) { message in
                                 messageCard(message, room: room, palette: palette)
+                                    .id(message.messageId)
                                 if let progress = room.replyProgress {
                                     ForEach(progress.pairs.filter { $0.originMessageId == message.messageId }, id: \.recipientId) { pair in
                                         let name = candidates.first { $0.botId == pair.recipientId }?.displayName ?? pair.recipientId
@@ -820,11 +838,34 @@ public struct RoomDetailView: View {
             .background(ChatBottomAnchor(tracker: scrollToEnd))
             #endif
         }
+            .overlay(alignment: .trailing) {
+                let roomTurnItems = Self.turnJumpRailItems(
+                    room: room,
+                    roomId: roomId,
+                    botById: botById
+                )
+                TurnJumpRail(
+                    scope: .room(roomId),
+                    items: roomTurnItems,
+                    isAuthRevoked: requiresRepair,
+                    isScopeRevoked: sessionScope == nil,
+                    onJump: { item in
+                        if reduceMotion {
+                            proxy.scrollTo(item.id, anchor: .top)
+                        } else {
+                            withAnimation(.easeOut(duration: AgentFlowDuration.d2)) {
+                                proxy.scrollTo(item.id, anchor: .top)
+                            }
+                        }
+                    }
+                )
+            }
             .scrollToEndPill(scrollToEnd)
             .refreshable {
                 store.send(.refresh)
             }
             .scrollDismissesKeyboard(.immediately)
+            }
         }
         .screenBackground(palette)
         #if os(iOS)

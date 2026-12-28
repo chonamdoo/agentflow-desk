@@ -287,6 +287,16 @@
           "exclude_prefixes": [
             "experiments/desk-gpui/crates/desk-gpui/src/ui_components/turn_jump_rail.rs"
           ]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/TurnJumpRail.swift",
+          "symbol": "TurnJumpRail",
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
+          ]
         }
       }
     },
