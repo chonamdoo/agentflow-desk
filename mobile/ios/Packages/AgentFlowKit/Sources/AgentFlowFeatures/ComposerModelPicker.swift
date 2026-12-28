@@ -532,8 +532,11 @@ struct ComposerModelSheet: View {
                 ForEach(groups, id: \.provider) { group in
                     let name = providerName(group)
                     railButton(.provider(group.provider), isSelected: tab == .provider(group.provider), label: name, palette: palette) {
-                        Text(String(name.prefix(1)))
-                            .font(.system(size: AgentFlowTypeSize.ui, weight: .bold))
+                        ProviderBrandBadge(
+                            providerId: group.provider,
+                            displayName: name,
+                            size: AgentFlowComponentSize.avatarSm
+                        )
                     }
                     .accessibilityIdentifier("composer-model-rail-\(group.provider)")
                 }

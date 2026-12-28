@@ -382,12 +382,13 @@ final class LiveSurfaceDevicesTests: XCTestCase {
             XCTAssertEqual(view.headActions(surface: item, isReadonly: false, isDisconnected: false).map(\.id), ["live-surface-key-home"])
         }
         let menu = view.overflowActions(surface: forged, isReadonly: false, isDisconnected: false)
-        XCTAssertEqual(menu.map(\.label), ["글자 입력", "기기 바꾸기", "닫기"])
-        XCTAssertEqual(menu[1].choices.map(\.label), ["iPhone 17", "Pixel 10", "Chrome"])
+        XCTAssertEqual(menu.map(\.label), ["스트림 다시 불러오기", "최근 앱", "화면 회전", "글자 입력", "기기 전환", "기기 끄기"])
+        XCTAssertEqual(menu[1].isEnabled, false)
+        XCTAssertEqual(menu[4].choices.map(\.label), ["iPhone 17", "Pixel 10", "Chrome"])
 
         await model.load(sessionId: "s-1", contextKey: "desk", scope: .readonly, capabilities: allTools, client: stub)
         await model.openDevices(client: stub)
-        XCTAssertEqual(view.overflowActions(surface: forged, isReadonly: true, isDisconnected: false).map(\.label), ["닫기"])
+        XCTAssertEqual(view.overflowActions(surface: forged, isReadonly: true, isDisconnected: false).map(\.label), ["스트림 다시 불러오기", "화면 회전"])
         model.close()
     }
 
@@ -583,7 +584,7 @@ final class LiveSurfaceDevicesTests: XCTestCase {
 
                 let mirror = HostedScreen(LiveSurfaceStageView(viewModel: model, client: stub), colorScheme: scheme, width: width, height: 700)
                 let controls = try [
-                    "live-surface-close", "nara-head-title-menu", "live-surface-key-home", "live-surface-key-back"
+                    "live-surface-close", "live-surface-device-name", "live-surface-key-home", "live-surface-menu"
                 ].map { try XCTUnwrap(mirror.frame($0), "\($0) \(mirror.identifiers())") }
                 for (left, right) in zip(controls, controls.dropFirst()) {
                     XCTAssertLessThanOrEqual(left.maxX, right.minX + 1, name)

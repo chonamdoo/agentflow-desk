@@ -41,6 +41,9 @@ let package = Package(
                 "AgentFlowDomain",
                 .product(name: "Nuke", package: "Nuke"),
                 .product(name: "NukeUI", package: "Nuke")
+            ],
+            resources: [
+                .process("Resources")
             ]
         ),
         .target(

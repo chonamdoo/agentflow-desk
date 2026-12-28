@@ -1,5 +1,6 @@
 #if os(macOS)
 @testable import AgentFlowData
+@testable import AgentFlowDesignSystem
 import AgentFlowDomain
 @testable import AgentFlowFeatures
 import Foundation
@@ -520,6 +521,32 @@ final class LiveSurfaceRealServerTests: XCTestCase {
 
             vmA.closeOverlay(client: clientA)
             vmB.closeOverlay(client: clientB)
+
+            let pillState = NaraLiveActivityState.resolve(
+                deviceCount: vmA.surfaces.count,
+                activeDeviceName: vmA.activeDeviceName,
+                deviceIconName: vmA.activeSurface?.kind.systemIconName ?? "iphone",
+                deviceStatusDot: vmA.statusDot,
+                activeAgentCount: 1,
+                totalAgentCount: 2
+            )
+            if case .both(let count, _, _, _, let active, let total, _) = pillState {
+                XCTAssertEqual(count, 1)
+                XCTAssertEqual(active, 1)
+                XCTAssertEqual(total, 2)
+            } else {
+                XCTFail("Expected concurrent pill state, got \(pillState)")
+            }
+
+            let claudeMark = ProviderBrandResolver.resolve(providerId: "claude", displayName: "Claude")
+            let codexMark = ProviderBrandResolver.resolve(providerId: "codex", displayName: "Codex")
+            XCTAssertNotNil(claudeMark)
+            XCTAssertNotNil(codexMark)
+            XCTAssertNotEqual(claudeMark, codexMark)
+            XCTAssertEqual(ProjectSessionView.composerPlaceholder(projectId: nil), "메시지 보내기")
+
+            await vmA.stopActiveSurface(client: clientA)
+            XCTAssertTrue(vmA.surfaces.isEmpty)
         }
     }
 }

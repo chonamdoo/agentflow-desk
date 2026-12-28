@@ -703,6 +703,7 @@ public struct NaraUsageFilterChips: View {
                         chip(
                             title: option.label,
                             isSelected: selectedProvider == option.id,
+                            providerId: option.id,
                             identifier: "nara-usage-filter-provider-\(option.id)"
                         ) {
                             selectedProvider = selectedProvider == option.id ? nil : option.id
@@ -718,20 +719,32 @@ public struct NaraUsageFilterChips: View {
     private func chip(
         title: String,
         isSelected: Bool,
+        providerId: String? = nil,
         identifier: String,
         action: @escaping () -> Void
     ) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let hasBrandIcon = providerId.flatMap { ProviderBrandResolver.resolve(providerId: $0, displayName: title) } != nil
         return Button(action: action) {
-            Text(verbatim: title)
-                .font(AgentFlowFont.xxs.weight(isSelected ? .semibold : .medium))
-                .foregroundStyle(isSelected ? palette.fg : palette.fg2)
-                .padding(.horizontal, AgentFlowSpace.u3)
-                .frame(minHeight: AgentFlowComponentSize.controlMd)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(isSelected ? palette.sel : palette.lift)
-                )
+            HStack(spacing: AgentFlowSpace.u1_5) {
+                if let providerId, hasBrandIcon {
+                    ProviderBrandBadge(
+                        providerId: providerId,
+                        displayName: title,
+                        size: 16,
+                        showTile: false
+                    )
+                }
+                Text(verbatim: title)
+                    .font(AgentFlowFont.xxs.weight(isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? palette.fg : palette.fg2)
+            }
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .frame(minHeight: AgentFlowComponentSize.controlMd)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(isSelected ? palette.sel : palette.lift)
+            )
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -740,25 +753,30 @@ public struct NaraUsageFilterChips: View {
 }
 
 public struct NaraUsageProviderBadge: View {
-    @Environment(\.colorScheme) private var colorScheme
     private let name: String
+    private let providerId: String
+    private let size: CGFloat
+    private let showTile: Bool
 
-    public init(name: String) {
+    public init(
+        name: String,
+        providerId: String = "",
+        size: CGFloat = AgentFlowComponentSize.iconLg,
+        showTile: Bool = true
+    ) {
         self.name = name
+        self.providerId = providerId
+        self.size = size
+        self.showTile = showTile
     }
 
     public var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let initial = name.trimmingCharacters(in: .whitespacesAndNewlines).first.map { String($0).uppercased() } ?? "?"
-        Text(verbatim: initial)
-            .font(AgentFlowFont.xxxs.weight(.bold))
-            .foregroundStyle(palette.bg)
-            .frame(width: AgentFlowComponentSize.iconLg, height: AgentFlowComponentSize.iconLg)
-            .background(
-                RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                    .fill(palette.fg)
-            )
-            .accessibilityHidden(true)
+        ProviderBrandBadge(
+            providerId: providerId,
+            displayName: name,
+            size: size,
+            showTile: showTile
+        )
     }
 }
 
@@ -1048,13 +1066,16 @@ public struct NaraUsageAccountAccordionRow: View {
 
 public struct NaraUsageProviderCard<Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
+    private let providerId: String
     private let providerName: String
     private let content: Content
 
     public init(
+        providerId: String = "",
         providerName: String,
         @ViewBuilder content: () -> Content
     ) {
+        self.providerId = providerId
         self.providerName = providerName
         self.content = content()
     }
@@ -1064,7 +1085,7 @@ public struct NaraUsageProviderCard<Content: View>: View {
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl2, style: .continuous)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             HStack(spacing: AgentFlowSpace.u2) {
-                NaraUsageProviderBadge(name: providerName)
+                NaraUsageProviderBadge(name: providerName, providerId: providerId)
                 Text(verbatim: providerName)
                     .font(AgentFlowFont.ui.weight(.semibold))
                     .foregroundStyle(palette.fg)
@@ -1171,6 +1192,7 @@ public struct NaraUsageDailyBars: View {
 
 public struct NaraUsageBreakdownCard: View {
     @Environment(\.colorScheme) private var colorScheme
+    private let providerId: String
     private let providerName: String
     private let totalLabel: String
     private let shareFraction: Double?
@@ -1178,12 +1200,14 @@ public struct NaraUsageBreakdownCard: View {
     private let showsBadge: Bool
 
     public init(
+        providerId: String = "",
         providerName: String,
         totalLabel: String,
         shareFraction: Double? = nil,
         rows: [(label: String, value: String)] = [],
         showsBadge: Bool = true
     ) {
+        self.providerId = providerId
         self.providerName = providerName
         self.totalLabel = totalLabel
         self.shareFraction = shareFraction
@@ -1197,7 +1221,7 @@ public struct NaraUsageBreakdownCard: View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u2) {
                 if showsBadge {
-                    NaraUsageProviderBadge(name: providerName)
+                    NaraUsageProviderBadge(name: providerName, providerId: providerId)
                 }
                 Text(verbatim: providerName)
                     .font(AgentFlowFont.ui.weight(.medium))

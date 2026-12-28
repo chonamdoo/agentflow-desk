@@ -25,6 +25,7 @@ struct ComposerToolsPanel<Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var size
     @ScaledMetric(relativeTo: .headline) private var titleSize = AgentFlowTypeSize.title
+    @State private var expandedToLarge = false
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -32,20 +33,27 @@ struct ComposerToolsPanel<Content: View>: View {
         if UIDevice.current.userInterfaceIdiom == .phone {
             GeometryReader { proxy in
                 let available = proxy.size.height
-                let desired = ComposerLayoutMetrics.toolPanelHeight - proxy.safeAreaInsets.bottom
+                let desired = max(ComposerLayoutMetrics.toolPanelHeight, available * 0.72)
+                let targetHeight = (size.isAccessibilitySize || expandedToLarge)
+                    ? available
+                    : min(available, desired)
                 ZStack(alignment: .bottom) {
                     Color.black.opacity(AgentFlowOpacity.scrim)
                         .ignoresSafeArea()
                         .onTapGesture(perform: close)
                         .accessibilityHidden(true)
-                    panel(palette, showsGrabber: true)
-                        .frame(height: size.isAccessibilitySize ? available : min(available, max(0, desired)))
-                        .background(
-                            palette.sheetBg.clipShape(UnevenRoundedRectangle(
-                                topLeadingRadius: AgentFlowRadius.xl2, topTrailingRadius: AgentFlowRadius.xl2
-                            )).ignoresSafeArea(edges: .bottom)
-                        )
-                        .accessibilityAction(.escape, close)
+                    panel(
+                        palette,
+                        showsGrabber: true,
+                        bottomPadding: proxy.safeAreaInsets.bottom + AgentFlowSpace.u6
+                    )
+                    .frame(height: max(0, targetHeight))
+                    .background(
+                        palette.sheetBg.clipShape(UnevenRoundedRectangle(
+                            topLeadingRadius: AgentFlowRadius.xl2, topTrailingRadius: AgentFlowRadius.xl2
+                        )).ignoresSafeArea(edges: .bottom)
+                    )
+                    .accessibilityAction(.escape, close)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             }
@@ -57,7 +65,7 @@ struct ComposerToolsPanel<Content: View>: View {
         #endif
     }
 
-    private func panel(_ palette: AgentFlowPalette, showsGrabber: Bool) -> some View {
+    private func panel(_ palette: AgentFlowPalette, showsGrabber: Bool, bottomPadding: CGFloat) -> some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 if showsGrabber {
@@ -89,8 +97,21 @@ struct ComposerToolsPanel<Content: View>: View {
             }
             .contentShape(Rectangle())
             .simultaneousGesture(DragGesture().onEnded { value in
-                if value.translation.height > ComposerLayoutMetrics.buttonTouchTarget &&
-                    abs(value.translation.width) < value.translation.height { close() }
+                if value.translation.height < -ComposerLayoutMetrics.buttonTouchTarget &&
+                    abs(value.translation.width) < abs(value.translation.height) {
+                    withAnimation(AgentFlowMotion.quickSpring) {
+                        expandedToLarge = true
+                    }
+                } else if value.translation.height > ComposerLayoutMetrics.buttonTouchTarget &&
+                    abs(value.translation.width) < value.translation.height {
+                    if expandedToLarge {
+                        withAnimation(AgentFlowMotion.quickSpring) {
+                            expandedToLarge = false
+                        }
+                    } else {
+                        close()
+                    }
+                }
             })
             ScrollView {
                 VStack(alignment: .leading, spacing: ComposerLayoutMetrics.toolGap) {
@@ -98,7 +119,7 @@ struct ComposerToolsPanel<Content: View>: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, ComposerLayoutMetrics.toolInset)
-                .padding(.bottom, AgentFlowSpace.u4)
+                .padding(.bottom, bottomPadding)
             }
         }
         .foregroundStyle(palette.fg)
@@ -106,7 +127,7 @@ struct ComposerToolsPanel<Content: View>: View {
     }
 
     private func sheetPanel(_ palette: AgentFlowPalette) -> some View {
-        panel(palette, showsGrabber: false)
+        panel(palette, showsGrabber: false, bottomPadding: AgentFlowSpace.u6)
         .background(palette.sheetBg)
         .presentationBackground(palette.sheetBg)
         .presentationDetents([.fraction(AgentFlowLayout.composerToolsFraction), .large])

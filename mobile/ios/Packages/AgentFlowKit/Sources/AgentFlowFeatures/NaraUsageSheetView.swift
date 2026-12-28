@@ -470,7 +470,7 @@ public struct NaraUsageContentView: View {
         now: Date,
         palette: AgentFlowPalette
     ) -> some View {
-        NaraUsageProviderCard(providerName: group.displayName) {
+        NaraUsageProviderCard(providerId: group.provider, providerName: group.displayName) {
             if group.accounts.isEmpty {
                 Text(verbatim: NaraUsageGrouping.unavailableCopy(for: group.unavailableReason))
                     .font(AgentFlowFont.xxs)
@@ -810,6 +810,7 @@ public struct NaraUsageContentView: View {
                             return summary.costUsd / totalValue
                         }()
                         NaraUsageBreakdownCard(
+                            providerId: series.provider ?? series.key,
                             providerName: series.label,
                             totalLabel: formatted,
                             shareFraction: share
