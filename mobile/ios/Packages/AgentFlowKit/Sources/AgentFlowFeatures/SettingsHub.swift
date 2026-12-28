@@ -282,7 +282,7 @@ struct SettingsHub: View {
     }
 
     private func select(_ item: DeskPreference) {
-        if item == .usage { router.push(.usage) }
+        if item == .usage { router.isUsagePresented = true }
         else { page = item }
     }
 }

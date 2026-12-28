@@ -143,7 +143,7 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
         try await profileStore.executeIsolated { context in
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = .current
-            let from = calendar.date(byAdding: .day, value: -29, to: now) ?? now
+            let from = calendar.date(byAdding: .day, value: -61, to: now) ?? now
             let fromString = Self.dayString(from: from, calendar: calendar)
             let toString = Self.dayString(from: now, calendar: calendar)
             async let reportTask: UsageReportDTO = apiClient.get(

@@ -875,7 +875,7 @@ struct HomeQuickAccessSheet: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                         Button { onSelect(.usage) } label: {
                             HStack(spacing: AgentFlowSpace.u1) {
-                                Text("내 사용량")
+                                Text("사용량")
                                 Image(systemName: "chevron.right")
                             }
                             .frame(minHeight: AgentFlowComponentSize.composerButton)
