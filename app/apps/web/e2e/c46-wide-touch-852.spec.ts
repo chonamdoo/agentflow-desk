@@ -198,7 +198,7 @@ test("back navigation keeps a read-only device read-only with no side effects (#
       await expect(sheet.getByTestId("work-items-readonly-banner")).toBeVisible();
       await expect(sheet.getByTestId("work-item-create-btn")).toBeDisabled();
       await capture(page, `4-readonly-${label.replaceAll(" ", "-")}`);
-      await sheet.getByRole("button", { name: "Close panel" }).tap();
+      await sheet.getByRole("button", { name: /^(Close panel|패널 닫기)$/ }).tap();
       await expect(sheet).toBeHidden();
     };
 
@@ -216,7 +216,7 @@ test("back navigation keeps a read-only device read-only with no side effects (#
       await expect(sheet.getByTestId("work-item-title-input"), label).toBeDisabled();
       await expect(sheet.getByTestId("work-item-create-btn"), label).toBeDisabled();
       await capture(page, `4-readonly-${label.replaceAll(" ", "-")}`);
-      await sheet.getByRole("button", { name: "Close panel" }).tap();
+      await sheet.getByRole("button", { name: /^(Close panel|패널 닫기)$/ }).tap();
       await expect(sheet).toBeHidden();
     };
 

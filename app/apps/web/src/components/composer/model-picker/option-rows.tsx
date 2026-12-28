@@ -1,6 +1,6 @@
 import type { AutonomyLevel, ReasoningEffort } from "@codeden/contracts";
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { AUTONOMY, AUTONOMY_LEVELS } from "@/components/thread/autonomy";
 import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";
@@ -26,6 +26,7 @@ type MobilePane = "main" | "effort" | "permissions";
 
 function EffortSegmented({ levels, value, defaultEffort, onPick }: PickerEffort) {
   const { t } = useI18n();
+  const groupName = useId();
   if (levels.length === 0 || value === null) return null;
   return (
     <div
@@ -43,23 +44,26 @@ function EffortSegmented({ levels, value, defaultEffort, onPick }: PickerEffort)
         {levels.map((level, i) => {
           const checked = level === value;
           return (
-            <button
+            <label
               key={level}
-              type="button"
-              role="radio"
-              aria-checked={checked}
-              onClick={() => onPick(level)}
               title={level === defaultEffort ? t("composer.effort.default") : undefined}
               className={cn(
-                "nara-focus-inset inline-flex min-h-7 items-center gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2u)] text-[length:var(--t-2xs)] font-medium transition-colors",
+                "relative inline-flex min-h-7 cursor-pointer items-center gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2u)] text-[length:var(--t-2xs)] font-medium transition-colors has-[:focus-visible]:outline-[length:var(--border-focus)] has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-[var(--fg3)]",
                 checked
                   ? "bg-[var(--card)] text-[var(--fg)] shadow-[var(--lift-1)]"
                   : "text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
               )}
             >
+              <input
+                type="radio"
+                name={groupName}
+                checked={checked}
+                onChange={() => onPick(level)}
+                className="absolute inset-0 m-0 size-full cursor-pointer opacity-0"
+              />
               <EffortGlyph level={i + 1} of={levels.length} />
               <span>{t(`composer.effort.${level}`)}</span>
-            </button>
+            </label>
           );
         })}
       </div>
@@ -75,6 +79,7 @@ function PermissionsSegmented({
   onChange,
 }: PickerPermissions) {
   const { t } = useI18n();
+  const groupName = useId();
   const cap = useOwnerCap();
   const capNote = useCapNote(cap);
   return (
@@ -101,31 +106,34 @@ function PermissionsSegmented({
             const disabled = unavailable || (lockedReason !== undefined && level !== "read_only");
             const checked = level === value;
             const lowered = capNote(level);
+            const hint = unavailable
+              ? t("composer.noReadOnly")
+              : lowered
+                ? `${t(`composer.levelHint.${level}`)} ${lowered}`
+                : t(`composer.levelHint.${level}`);
             return (
-              <button
+              <label
                 key={level}
-                type="button"
-                role="radio"
-                aria-checked={checked}
-                disabled={disabled}
-                title={
-                  unavailable
-                    ? t("composer.noReadOnly")
-                    : lowered
-                      ? `${t(`composer.levelHint.${level}`)} ${lowered}`
-                      : t(`composer.levelHint.${level}`)
-                }
-                onClick={() => onChange(level)}
+                title={hint}
                 className={cn(
-                  "nara-focus-inset inline-flex min-h-7 items-center gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2u)] text-[length:var(--t-2xs)] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+                  "relative inline-flex min-h-7 cursor-pointer items-center gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2u)] text-[length:var(--t-2xs)] font-medium transition-colors has-[:focus-visible]:outline-[length:var(--border-focus)] has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-[var(--fg3)] has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-40",
                   checked
                     ? "bg-[var(--card)] text-[var(--fg)] shadow-[var(--lift-1)]"
                     : "text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
                 )}
               >
+                <input
+                  type="radio"
+                  name={groupName}
+                  checked={checked}
+                  disabled={disabled}
+                  title={hint}
+                  onChange={() => onChange(level)}
+                  className="absolute inset-0 m-0 size-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
+                />
                 <option.icon aria-hidden="true" className={cn("size-3.5 shrink-0", option.tone)} />
                 <span>{t(`composer.level.${level}`)}</span>
-              </button>
+              </label>
             );
           })}
         </div>
@@ -139,10 +147,7 @@ function PermissionsSegmented({
         </p>
       )}
       {cap !== "full" && (
-        <p
-          className="text-[length:var(--t-2xs)] text-[var(--fg3)]"
-          data-testid="permissions-cap"
-        >
+        <p className="text-[length:var(--t-2xs)] text-[var(--fg3)]" data-testid="permissions-cap">
           {t("composer.capNote", { level: t(`composer.level.${cap}`) })}
         </p>
       )}
@@ -160,6 +165,8 @@ export function PickerOptions({
   compact?: boolean;
 }) {
   const { t } = useI18n();
+  const effortGroupName = useId();
+  const permissionsGroupName = useId();
   const cap = useOwnerCap();
   const capNote = useCapNote(cap);
   const [pane, setPane] = useState<MobilePane>("main");
@@ -190,20 +197,25 @@ export function PickerOptions({
             {effort.levels.map((level, i) => {
               const checked = level === effort.value;
               return (
-                <button
+                <label
                   key={level}
-                  type="button"
-                  role="radio"
-                  aria-checked={checked}
-                  onClick={() => {
-                    effort.onPick(level);
-                    setPane("main");
-                  }}
                   className={cn(
-                    "nara-focus-inset flex min-h-[var(--sz-control-lg)] items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s3u)] text-left text-[length:var(--t-ui)] transition-colors",
-                    checked ? "bg-[var(--sel)] font-medium text-[var(--fg)]" : "text-[var(--fg2)] hover:bg-[var(--hov)]",
+                    "relative flex min-h-[var(--sz-control-lg)] cursor-pointer items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s3u)] text-left text-[length:var(--t-ui)] transition-colors has-[:focus-visible]:outline-[length:var(--border-focus)] has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-[var(--fg3)]",
+                    checked
+                      ? "bg-[var(--sel)] font-medium text-[var(--fg)]"
+                      : "text-[var(--fg2)] hover:bg-[var(--hov)]",
                   )}
                 >
+                  <input
+                    type="radio"
+                    name={effortGroupName}
+                    checked={checked}
+                    onChange={() => {
+                      effort.onPick(level);
+                      setPane("main");
+                    }}
+                    className="absolute inset-0 m-0 size-full cursor-pointer opacity-0"
+                  />
                   <EffortGlyph level={i + 1} of={effort.levels.length} />
                   <span className="min-w-0 flex-1">{t(`composer.effort.${level}`)}</span>
                   {level === effort.defaultEffort && (
@@ -211,7 +223,7 @@ export function PickerOptions({
                       {t("composer.effort.default")}
                     </span>
                   )}
-                </button>
+                </label>
               );
             })}
           </div>
@@ -259,22 +271,30 @@ export function PickerOptions({
               const checked = level === permissions.value;
               const lowered = capNote(level);
               return (
-                <button
+                <label
                   key={level}
-                  type="button"
-                  role="radio"
-                  aria-checked={checked}
-                  disabled={disabled}
-                  onClick={() => {
-                    permissions.onChange(level);
-                    setPane("main");
-                  }}
                   className={cn(
-                    "nara-focus-inset flex min-h-[var(--sz-control-lg)] items-start gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s3u)] py-[var(--s2u)] text-left transition-colors disabled:opacity-40",
-                    checked ? "bg-[var(--sel)] text-[var(--fg)]" : "text-[var(--fg2)] hover:bg-[var(--hov)]",
+                    "relative flex min-h-[var(--sz-control-lg)] cursor-pointer items-start gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s3u)] py-[var(--s2u)] text-left transition-colors has-[:focus-visible]:outline-[length:var(--border-focus)] has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-[var(--fg3)] has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-40",
+                    checked
+                      ? "bg-[var(--sel)] text-[var(--fg)]"
+                      : "text-[var(--fg2)] hover:bg-[var(--hov)]",
                   )}
                 >
-                  <option.icon aria-hidden="true" className={cn("mt-0.5 size-4 shrink-0", option.tone)} />
+                  <input
+                    type="radio"
+                    name={permissionsGroupName}
+                    checked={checked}
+                    disabled={disabled}
+                    onChange={() => {
+                      permissions.onChange(level);
+                      setPane("main");
+                    }}
+                    className="absolute inset-0 m-0 size-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
+                  />
+                  <option.icon
+                    aria-hidden="true"
+                    className={cn("mt-0.5 size-4 shrink-0", option.tone)}
+                  />
                   <span className="min-w-0 flex-1">
                     <span className="block text-[length:var(--t-ui)] font-medium">
                       {t(`composer.level.${level}`)}
@@ -288,7 +308,7 @@ export function PickerOptions({
                       </span>
                     )}
                   </span>
-                </button>
+                </label>
               );
             })}
             {cap !== "full" && (

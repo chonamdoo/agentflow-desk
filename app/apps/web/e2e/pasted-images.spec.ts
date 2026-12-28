@@ -76,7 +76,7 @@ async function pasteImage(page: Page) {
       new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
     );
   }, PNG_B64);
-  await expect(page.getByRole("button", { name: "Remove image.png" })).toBeAttached();
+  await expect(page.getByRole("button", { name: "image.png 제거" })).toBeAttached();
 }
 
 async function settle(page: Page) {

@@ -392,12 +392,12 @@ test("github-kind project reads only starter issues before sync and never posts 
     await page.locator('button[data-composer-picker="model"]').click();
     const permissions = page.locator('[data-composer-picker="permissions"]');
     const menu = page.getByTestId("permissions-menu");
+    const radios = menu.getByRole("radio");
     for (const index of [1, 2]) {
-      const before = (await permissions.textContent()) ?? "";
-      await permissions.click();
-      await menu.getByRole("menuitem").nth(index).click();
-      await expect(menu).toHaveCount(0);
-      await expect(permissions).not.toHaveText(before);
+      const before = (await permissions.getAttribute("data-permission-level")) ?? "";
+      await radios.nth(index).click();
+      await expect(radios.nth(index)).toBeChecked();
+      await expect(permissions).not.toHaveAttribute("data-permission-level", before);
       await expect(status).toHaveAttribute("data-issue-status", "never_synced");
     }
     await page.keyboard.press("Escape");
@@ -596,7 +596,7 @@ process.exit(1);
                 mimeType: "text/plain",
                 buffer: Buffer.from("keep-before-nav-1009", "utf8"),
               });
-            await expect(page.getByRole("button", { name: "Remove draft-keep.txt" })).toBeVisible();
+            await expect(page.getByRole("button", { name: "draft-keep.txt 제거" })).toBeVisible();
             await expect(link).toBeVisible();
             expect(sessionPosts).toEqual([]);
             expect(sessionDiffReads).toEqual([]);
@@ -616,7 +616,7 @@ process.exit(1);
             await expect(page.locator("textarea").first()).toHaveValue(
               "실패 대화 이동 전 유지 초안",
             );
-            await expect(page.getByRole("button", { name: "Remove draft-keep.txt" })).toBeVisible();
+            await expect(page.getByRole("button", { name: "draft-keep.txt 제거" })).toBeVisible();
 
             await page.goto(`${server.url}/projects/${projectB.id}/new`, {
               waitUntil: "networkidle",
@@ -771,7 +771,7 @@ test("github-kind project suppresses starter issues on code -> manuscript materi
         mimeType: "text/plain",
         buffer: Buffer.from("raw-attachment-742a", "utf8"),
       });
-    await expect(page.getByRole("button", { name: "Remove notes.txt" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "notes.txt 제거" })).toBeVisible();
 
     await page.getByTestId("starter-reopen").click();
     await page.getByTestId("starter-card-run_project").click();
@@ -784,14 +784,14 @@ test("github-kind project suppresses starter issues on code -> manuscript materi
 
     const appended = await ta.inputValue();
     expect(appended.startsWith("원고 초안 메모   \n")).toBe(true);
-    await expect(page.getByRole("button", { name: "Remove notes.txt" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "notes.txt 제거" })).toBeVisible();
 
     await page.getByTestId("starter-undo-replace").click();
     await expect(ta).toHaveValue("원고 초안 메모   ");
-    await expect(page.getByRole("button", { name: "Remove notes.txt" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "notes.txt 제거" })).toBeVisible();
 
     await ta.fill("");
-    await page.getByRole("button", { name: "Remove notes.txt" }).click();
+    await page.getByRole("button", { name: "notes.txt 제거" }).click();
     await page.getByTestId(`new-session-materials-select-${codeMat?.materialId}`).click();
     await page.getByTestId("starter-reopen").click();
     await expect(page.getByTestId("starter-issue-status")).toBeVisible();

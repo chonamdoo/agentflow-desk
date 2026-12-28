@@ -142,7 +142,7 @@ test("a closed side chat can be opened again while the factory PM chat sheet sta
         .click();
       const brief = page.getByTestId("child-thread-brief");
       await expect(brief).toContainText(HELPER_SUMMARY);
-      await page.getByRole("button", { name: "Close panel" }).click();
+      await page.getByRole("button", { name: "패널 닫기" }).click();
       await expect(brief).toHaveCount(0);
       await expect(page.getByRole("dialog")).toHaveCount(1);
       const box = page.getByRole("combobox", { name: "메시지" });

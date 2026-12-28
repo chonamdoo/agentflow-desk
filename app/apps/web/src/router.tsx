@@ -413,7 +413,11 @@ const healthStudioRoute = createRoute({
 const routeTree = rootRoute.addChildren([
   shell.addChildren([
     createRoute({ getParentRoute: () => shell, path: "/", component: LastConversationPage }),
-    createRoute({ getParentRoute: () => shell, path: "/new", component: ProjectlessNewSessionPage }),
+    createRoute({
+      getParentRoute: () => shell,
+      path: "/new",
+      component: ProjectlessNewSessionPage,
+    }),
     createRoute({
       getParentRoute: () => shell,
       path: "/home",

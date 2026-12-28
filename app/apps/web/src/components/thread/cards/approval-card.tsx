@@ -18,11 +18,7 @@ import {
   buildApprovalScopeKey,
   extractApprovalEvidence,
 } from "@/components/inbox/approval-review-model";
-import {
-  AskCardActions,
-  AskCardHeader,
-  AskCardSurface,
-} from "@/components/nara/nara-ask";
+import { AskCardActions, AskCardHeader, AskCardSurface } from "@/components/nara/nara-ask";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,

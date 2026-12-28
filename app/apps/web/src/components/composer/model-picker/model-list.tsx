@@ -2,6 +2,7 @@ import { Command as CommandPrimitive } from "cmdk";
 import { ArrowRight, Check, Eye, EyeOff, Search, Star, TriangleAlert } from "lucide-react";
 import type { KeyboardEvent, ReactNode, RefObject } from "react";
 import { ProviderMark } from "@/components/common/bits";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { ModelRow, ProviderConnectionNotice, ProviderConnectionTarget } from "./logic";
 
@@ -18,6 +19,8 @@ export function SetupNotice({
   notice: ProviderConnectionNotice;
   onNavigate: (target: ProviderConnectionTarget) => void;
 }) {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
   return (
     <div
       className="mb-1.5 flex flex-col items-start gap-1 rounded-md border border-status-waiting/25 bg-status-waiting/[0.06] px-2.5 py-2 text-xs"
@@ -30,8 +33,18 @@ export function SetupNotice({
       {notice.detail && <p className="text-muted-foreground">{notice.detail}</p>}
       {notice.command && (
         <p className="text-muted-foreground">
-          Run <code className="rounded bg-muted px-1 py-0.5 font-mono">{notice.command}</code> in a
-          terminal, then check again.
+          {isKo ? (
+            <>
+              터미널에서{" "}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono">{notice.command}</code> 실행
+              후 다시 확인하세요.
+            </>
+          ) : (
+            <>
+              Run <code className="rounded bg-muted px-1 py-0.5 font-mono">{notice.command}</code>{" "}
+              in a terminal, then check again.
+            </>
+          )}
         </p>
       )}
       <div className="mt-1 flex flex-wrap items-center gap-1.5">
@@ -139,6 +152,8 @@ function Row({
   onToggleFavorite?: (row: ModelRow) => void;
   onToggleHidden?: (row: ModelRow) => void;
 }) {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
   const { model, provider } = row;
   return (
     <CommandPrimitive.Item
@@ -175,7 +190,13 @@ function Row({
       {onToggleHidden && (
         <RowAction
           label={
-            hidden ? `Show ${model.label} in the picker` : `Hide ${model.label} from the picker`
+            hidden
+              ? isKo
+                ? `${model.label} 목록에 다시 보이기`
+                : `Show ${model.label} in the picker`
+              : isKo
+                ? `${model.label} 목록에서 숨기기`
+                : `Hide ${model.label} from the picker`
           }
           pressed={hidden}
           focusable={highlighted}
@@ -192,7 +213,13 @@ function Row({
       {onToggleFavorite && (
         <RowAction
           label={
-            favorite ? `Remove ${model.label} from favourites` : `Add ${model.label} to favourites`
+            favorite
+              ? isKo
+                ? `${model.label} 즐겨찾기에서 빼기`
+                : `Remove ${model.label} from favourites`
+              : isKo
+                ? `${model.label} 즐겨찾기에 추가`
+                : `Add ${model.label} to favourites`
           }
           pressed={favorite}
           focusable={highlighted}
@@ -263,6 +290,8 @@ export function ModelList({
   onFocusRail?: () => void;
   onFocusEffort?: () => void;
 }) {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.altKey || e.ctrlKey || e.metaKey || e.nativeEvent.isComposing) return;
     const input = e.currentTarget;
@@ -285,7 +314,7 @@ export function ModelList({
       loop
       value={highlight}
       onValueChange={onHighlight}
-      label="Models"
+      label={isKo ? "모델" : "Models"}
       className="flex min-h-0 min-w-0 flex-1 flex-col"
     >
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border px-3">
@@ -301,7 +330,7 @@ export function ModelList({
         />
       </div>
       <CommandPrimitive.List
-        label="Models"
+        label={isKo ? "모델" : "Models"}
         className="min-h-0 flex-1 overflow-y-auto p-1.5 scroll-thin"
       >
         {notice}
@@ -340,8 +369,12 @@ export function ModelList({
               <Eye className="size-3.5" aria-hidden />
             )}
             {hiddenToggle.shown
-              ? "Hide hidden models again"
-              : `Show ${hiddenToggle.count} hidden model${hiddenToggle.count === 1 ? "" : "s"}`}
+              ? isKo
+                ? "숨긴 모델 다시 감추기"
+                : "Hide hidden models again"
+              : isKo
+                ? `숨긴 모델 ${hiddenToggle.count}개 보기`
+                : `Show ${hiddenToggle.count} hidden model${hiddenToggle.count === 1 ? "" : "s"}`}
           </CommandPrimitive.Item>
         )}
       </CommandPrimitive.List>

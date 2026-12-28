@@ -164,11 +164,43 @@ export function BotModelPicker({
     void activeClient.cancelQueries({ queryKey });
   };
 
+  const handleMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") {
+      return;
+    }
+    const items = Array.from(
+      e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'),
+    );
+    if (items.length === 0) return;
+    e.preventDefault();
+    const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement);
+    let nextIndex = 0;
+    if (e.key === "ArrowDown") {
+      nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % items.length;
+    } else if (e.key === "ArrowUp") {
+      nextIndex = currentIndex <= 0 ? items.length - 1 : currentIndex - 1;
+    } else if (e.key === "Home") {
+      nextIndex = 0;
+    } else if (e.key === "End") {
+      nextIndex = items.length - 1;
+    }
+    items[nextIndex]?.focus();
+  };
+
   return (
     <ModelPicker
       providers={[]}
       accounts={[]}
-      value={value ? { provider: value.provider, accountId: value.accountId, model: value.model, effort: null } : null}
+      value={
+        value
+          ? {
+              provider: value.provider,
+              accountId: value.accountId,
+              model: value.model,
+              effort: null,
+            }
+          : null
+      }
       accountLabelOverride={selectedAccount}
       placeholder={trimmedDefault || t("composer.model.defaultShort")}
       disabled={disabled}
@@ -180,7 +212,11 @@ export function BotModelPicker({
       onOpenChange={handleOpenChange}
       onChange={() => undefined}
       bodyContent={
-        <div role="menu" className="max-h-80 w-72 max-w-[calc(100vw-1rem)] overflow-y-auto p-1">
+        <div
+          role="menu"
+          onKeyDown={handleMenuKeyDown}
+          className="max-h-80 w-72 max-w-[calc(100vw-1rem)] overflow-y-auto p-1 max-sm:w-full"
+        >
           {allowDefault ? (
             <button
               type="button"

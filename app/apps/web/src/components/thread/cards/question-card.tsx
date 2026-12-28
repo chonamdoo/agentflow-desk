@@ -1,5 +1,4 @@
 import {
-  answerFormatName,
   type ItemOf,
   type ItemStatus,
   parseNumberAnswer,
@@ -11,11 +10,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, MessageCircleQuestion, Minus, X } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import {
-  AskCardActions,
-  AskCardHeader,
-  AskCardSurface,
-} from "@/components/nara/nara-ask";
+import { AskCardActions, AskCardHeader, AskCardSurface } from "@/components/nara/nara-ask";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
@@ -139,10 +134,12 @@ export function QuestionCard({
     );
   const complete = item.questions.every((q) => (final()[q.id]?.length ?? 0) > 0);
   /** What's wrong with a typed answer to a number field, while it doesn't fit. */
+  const formatLabel = (format: NonNullable<UserQuestion["format"]>) =>
+    format === "integer" ? "정수" : "숫자";
   const problem = (q: UserQuestion): string | undefined => {
     const text = freeText[q.id]?.trim();
     if (!q.format || !text || parseNumberAnswer(text, q.format) !== undefined) return undefined;
-    return `${answerFormatName(q.format)} 형식으로 입력하세요 (예: ${q.format === "integer" ? "3 또는 1,000" : "2.5 또는 1,000"})`;
+    return `${formatLabel(q.format)} 형식으로 입력하세요 (예: ${q.format === "integer" ? "3 또는 1,000" : "2.5 또는 1,000"})`;
   };
   const invalid = item.questions.some((q) => problem(q) !== undefined);
   const actionDisabled = submit.isPending || submit.isSuccess || Boolean(blockedReason);
@@ -212,7 +209,7 @@ export function QuestionCard({
             {q.allowFreeText && (
               <Input
                 placeholder={
-                  q.format ? `${answerFormatName(q.format)} 입력…` : "직접 답을 적을 수 있어요…"
+                  q.format ? `${formatLabel(q.format)} 입력…` : "직접 답을 적을 수 있어요…"
                 }
                 value={freeText[q.id] ?? ""}
                 onChange={(e) => setFreeText((p) => ({ ...p, [q.id]: e.target.value }))}

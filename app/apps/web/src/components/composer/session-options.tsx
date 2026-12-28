@@ -18,6 +18,7 @@ import {
 import { t } from "@/lib/i18n";
 import { sessionRecordKey, snapshotKey, useEnabledProviders } from "@/lib/queries";
 import { NOT_A_REPO_ACTION_REASON, useHandoffBlocked } from "@/lib/session-actions";
+import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 import { ChecksToggle } from "./checks-toggle";
 import { ContextWindow } from "./context-window";
@@ -28,16 +29,25 @@ import { PlanToggle } from "./pickers";
 import { applySession, switchAccount } from "./session-account";
 
 function changeSummary(patch: UpdateSessionRequest): string {
+  const isKo = useLocaleStore.getState().language === "ko";
   if (patch.planMode !== undefined)
     return t(patch.planMode ? "composer.planOn" : "composer.planOff");
-  if (patch.untilChecksPass === false) return "Keep going until checks pass: off";
+  if (patch.untilChecksPass === false) {
+    return isKo ? "검사 통과까지 계속: 끄기" : "Keep going until checks pass: off";
+  }
   if (patch.untilChecksPass !== undefined || patch.checkRounds !== undefined) {
+    if (isKo) {
+      return `검사 통과까지 계속${patch.checkRounds ? ` (최대 ${patch.checkRounds}회)` : ""}`;
+    }
     return `Keep going until checks pass${patch.checkRounds ? `, up to ${patch.checkRounds} ${patch.checkRounds === 1 ? "round" : "rounds"}` : ""}`;
   }
   if (patch.autonomy !== undefined)
     return `${t("composer.permissions")}: ${t(`composer.level.${patch.autonomy}`)}`;
-  if (patch.model !== undefined && patch.effort !== undefined) return "Model and effort changed";
-  return patch.model !== undefined ? "Model changed" : "Effort changed";
+  if (patch.model !== undefined && patch.effort !== undefined) {
+    return isKo ? "모델과 생각하는 정도를 바꿨어요" : "Model and effort changed";
+  }
+  if (patch.model !== undefined) return isKo ? "모델을 바꿨어요" : "Model changed";
+  return isKo ? "생각하는 정도를 바꿨어요" : "Effort changed";
 }
 
 /**
@@ -51,12 +61,15 @@ export function appliesFrom(
   liveAutonomy: boolean,
 ): string | undefined {
   if (!running) return undefined;
+  const isKo = useLocaleStore.getState().language === "ko";
   if (patch.untilChecksPass !== undefined || patch.checkRounds !== undefined) {
-    return "Applies when this turn ends.";
+    return isKo ? "이번 답변이 끝난 뒤 적용돼요." : "Applies when this turn ends.";
   }
   const live = patch.autonomy !== undefined || patch.planMode !== undefined;
-  if (live && liveAutonomy) return "Applies from the next tool call.";
-  return "Applies from the next turn.";
+  if (live && liveAutonomy) {
+    return isKo ? "다음 도구 실행부터 적용돼요." : "Applies from the next tool call.";
+  }
+  return isKo ? "다음 답변부터 적용돼요." : "Applies from the next turn.";
 }
 
 /**

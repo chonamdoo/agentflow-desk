@@ -56,7 +56,7 @@ describe("SessionOptions autonomy (§11.2)", () => {
     updateSession.mockClear();
     renderWithClient(<FromSnapshot id="s-checkout" />, client);
     await openPicker();
-    expect(screen.getByRole("radio", { name: /Auto/ }).getAttribute("aria-checked")).toBe("true");
+    expect((screen.getByRole("radio", { name: /Auto/ }) as HTMLInputElement).checked).toBe(true);
     expect(screen.queryByTestId("model-full-access")).toBeNull();
 
     toast.success.mockClear();
@@ -71,7 +71,7 @@ describe("SessionOptions autonomy (§11.2)", () => {
       }),
     );
     await waitFor(() =>
-      expect(screen.getByRole("radio", { name: /Full/ }).getAttribute("aria-checked")).toBe("true"),
+      expect((screen.getByRole("radio", { name: /Full/ }) as HTMLInputElement).checked).toBe(true),
     );
     expect(await screen.findByTestId("model-full-access")).toBeTruthy();
   });

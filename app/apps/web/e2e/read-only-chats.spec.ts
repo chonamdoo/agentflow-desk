@@ -58,12 +58,14 @@ test("a side chat cannot pick a higher permission, other chats can", async ({ pa
 
     await page.goto(server.launchUrl);
     const menu = page.getByTestId("permissions-menu");
-    const item = (name: string) => menu.getByRole("menuitem", { name: new RegExp(`^${name}`) });
-    const open = async (id: string) => {
+    const item = (name: string) => menu.getByRole("radio", { name: new RegExp(`^${name}`) });
+    const open = async (id: string, width: number) => {
       await page.goto(`${server.url}/sessions/${id}`);
-      await expect(page.getByRole("button", { name: "실행 권한", exact: true })).toHaveCount(0);
+      await expect(page.locator('[data-composer-picker="permissions"]')).toHaveCount(0);
       await page.locator('button[data-composer-picker="model"]').click();
-      await page.getByRole("button", { name: "실행 권한", exact: true }).click();
+      if (width < 700) {
+        await page.locator('button[data-composer-picker="permissions"]').click();
+      }
       await expect(menu).toBeVisible();
     };
 
@@ -73,17 +75,17 @@ test("a side chat cannot pick a higher permission, other chats can", async ({ pa
     ] as const) {
       await api("PATCH", "/settings", { appearance: { theme } });
       await page.setViewportSize({ width, height });
-      await open(side.sessionId);
+      await open(side.sessionId, width);
       await expect(menu).toContainText("읽기 전용 대화라 권한을 올릴 수 없어요.");
-      for (const level of ["승인 후 실행", "자동", "전체 허용"]) {
-        await expect(item(level)).toHaveAttribute("aria-disabled", "true");
+      for (const level of ["먼저 묻기", "자동", "전체 허용"]) {
+        await expect(item(level)).toBeDisabled();
       }
       await page.screenshot({ path: info.outputPath(`read-only-${width}-${theme}.png`) });
       await page.keyboard.press("Escape");
     }
 
     await page.setViewportSize({ width: 1440, height: 900 });
-    await open(session.id);
+    await open(session.id, 1440);
     await expect(menu).not.toContainText("읽기 전용 대화라");
     await item("전체 허용").click();
     await expect

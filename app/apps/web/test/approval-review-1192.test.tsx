@@ -733,8 +733,8 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       />,
       createMockClient(),
     );
-    expect(
-      (screen.getByRole("button", { name: "계획 승인" }) as HTMLButtonElement).disabled,
-    ).toBe(true);
+    expect((screen.getByRole("button", { name: "계획 승인" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
   });
 });

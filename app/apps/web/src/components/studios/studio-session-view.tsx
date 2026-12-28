@@ -294,20 +294,30 @@ export function StudioSessionView({
   };
 
   const hasSelectedModel = !isNotExecuted && selectedModel.trim().length > 0;
+  const scopedModels = availableModels.filter(
+    (item) => !item.provider || item.provider === session.provider,
+  );
+  const effectiveModels = scopedModels.length > 0 ? scopedModels : availableModels;
   const modelChoices = isNotExecuted
     ? []
-    : !hasSelectedModel || availableModels.some((item) => item.id === selectedModel)
-      ? availableModels
+    : !hasSelectedModel || effectiveModels.some((item) => item.id === selectedModel)
+      ? effectiveModels
       : [
           { id: selectedModel, label: selectedModel, provider: session.provider },
-          ...availableModels,
+          ...effectiveModels,
         ];
   const studioProviders = useMemo<ProviderInfo[]>(() => {
     const groups = new Map<string, ProviderInfo>();
     const entries =
       modelChoices.length > 0
         ? modelChoices
-        : [{ id: selectedModel || "default", label: selectedModel || "기본 모델", provider: session.provider }];
+        : [
+            {
+              id: selectedModel || "default",
+              label: selectedModel || "기본 모델",
+              provider: session.provider,
+            },
+          ];
     for (const choice of entries) {
       const pid = choice.provider || session.provider;
       const existing = groups.get(pid);
@@ -768,6 +778,7 @@ export function StudioSessionView({
               <ModelPicker
                 providers={studioProviders}
                 accounts={[]}
+                lockedProvider={session.provider}
                 value={{
                   provider: session.provider,
                   model: selectedModel || null,
@@ -778,11 +789,7 @@ export function StudioSessionView({
                 emptyState={{ message: "선택할 모델이 없어요.", hideConnectShortcut: true }}
                 onChange={(next) => {
                   if (next.model) setSelectedModel(next.model);
-                  if (
-                    next.effort === "low" ||
-                    next.effort === "medium" ||
-                    next.effort === "high"
-                  ) {
+                  if (next.effort === "low" || next.effort === "medium" || next.effort === "high") {
                     setSelectedEffort(next.effort);
                   }
                 }}

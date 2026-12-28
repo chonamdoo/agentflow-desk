@@ -5,6 +5,7 @@ import { ArrowRight } from "lucide-react";
 import {
   type KeyboardEvent,
   type ReactNode,
+  type RefObject,
   useContext,
   useEffect,
   useEffectEvent,
@@ -119,10 +120,105 @@ export function ModelPicker(props: ModelPickerProps) {
   return <ConnectedModelPicker {...props} />;
 }
 
+function focusFirstMenuitemOrInput(
+  inputRef: RefObject<HTMLInputElement | null>,
+  contentRef: RefObject<HTMLDivElement | null>,
+) {
+  if (inputRef.current) {
+    inputRef.current.focus();
+    return;
+  }
+  contentRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled])')?.focus();
+}
+
+function ModelPickerShell({
+  compact,
+  open,
+  onOpenChange,
+  disabled,
+  align,
+  contentTestId,
+  triggerRef,
+  contentRef,
+  inputRef,
+  trigger,
+  pickerBody,
+  onKeyDownCapture,
+}: {
+  compact: boolean;
+  open: boolean;
+  onOpenChange: (next: boolean) => void;
+  disabled?: boolean;
+  align: "start" | "end";
+  contentTestId: string;
+  triggerRef: RefObject<HTMLButtonElement | null>;
+  contentRef: RefObject<HTMLDivElement | null>;
+  inputRef: RefObject<HTMLInputElement | null>;
+  trigger: ReactNode;
+  pickerBody: ReactNode;
+  onKeyDownCapture?: (e: KeyboardEvent<HTMLDivElement>) => void;
+}) {
+  if (compact) {
+    return (
+      <>
+        {trigger}
+        <Sheet open={open} onOpenChange={onOpenChange}>
+          <SheetContent
+            ref={contentRef}
+            side="bottom"
+            showCloseButton={false}
+            data-testid={contentTestId}
+            onOpenAutoFocus={(e) => {
+              e.preventDefault();
+              focusFirstMenuitemOrInput(inputRef, contentRef);
+            }}
+            onCloseAutoFocus={(e) => {
+              e.preventDefault();
+              triggerRef.current?.focus();
+            }}
+            onKeyDownCapture={onKeyDownCapture}
+            className="max-h-[82dvh] gap-0 overflow-y-auto rounded-t-[var(--r-xl)] border-t-0 bg-[var(--card)] p-0 pb-[max(var(--s4u),env(safe-area-inset-bottom))] shadow-[var(--lift-2)]"
+          >
+            <div className="mx-auto mt-2 mb-1 h-1 w-9 shrink-0 rounded-full bg-[var(--s3)]" />
+            <SheetTitle className="sr-only">모델 선택</SheetTitle>
+            <SheetDescription className="sr-only">
+              프로바이더, 모델, 생각하는 정도와 실행 권한을 고릅니다.
+            </SheetDescription>
+            {pickerBody}
+          </SheetContent>
+        </Sheet>
+      </>
+    );
+  }
+
+  return (
+    <Popover open={open} onOpenChange={onOpenChange}>
+      <PopoverTrigger asChild disabled={disabled}>
+        {trigger}
+      </PopoverTrigger>
+      <PopoverContent
+        ref={contentRef}
+        align={align}
+        collisionPadding={8}
+        className="max-h-(--radix-popover-content-available-height) w-auto max-w-[calc(100vw-1rem)] gap-0 overflow-y-auto p-0"
+        onOpenAutoFocus={(e) => {
+          e.preventDefault();
+          focusFirstMenuitemOrInput(inputRef, contentRef);
+        }}
+        onKeyDownCapture={onKeyDownCapture}
+        data-testid={contentTestId}
+      >
+        {pickerBody}
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 function StandaloneModelPicker({
-  providers,
+  providers: listed,
   value,
   onChange,
+  lockedProvider,
   effort: offerEffort = true,
   disabled,
   placeholder = "모델 선택",
@@ -144,8 +240,10 @@ function StandaloneModelPicker({
   const open = controlledOpen ?? internalOpen;
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState("");
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const providers = lockedProvider ? listed.filter((p) => p.id === lockedProvider) : listed;
   const provider = providers.find((p) => p.id === value?.provider);
   const resolved = resolveModel(provider, value?.model ?? null);
   const { levels, defaultEffort } = value
@@ -164,8 +262,12 @@ function StandaloneModelPicker({
   };
   const trigger = (
     <PickerTrigger
+      ref={triggerRef}
       triggerVariant={triggerVariant}
       {...(triggerAriaLabel ? { "aria-label": triggerAriaLabel } : {})}
+      {...(compact
+        ? { "aria-expanded": open, "aria-haspopup": bodyContent ? "menu" : "dialog" }
+        : {})}
       permission={permissions ? (permissions.effective ?? permissions.value) : undefined}
       providerId={value?.provider ?? null}
       accountLabel={accountLabelOverride ?? null}
@@ -250,52 +352,26 @@ function StandaloneModelPicker({
         />
       )}
       {footer && (
-        <div className="flex items-center gap-2 px-2 py-1.5">{footer(() => setOpenState(false))}</div>
+        <div className="flex items-center gap-2 px-2 py-1.5">
+          {footer(() => setOpenState(false))}
+        </div>
       )}
     </>
   );
-  if (compact) {
-    return (
-      <>
-        {trigger}
-        <Sheet open={open} onOpenChange={setOpenState}>
-          <SheetContent
-            ref={contentRef}
-            side="bottom"
-            showCloseButton={false}
-            data-testid={contentTestId}
-            className="max-h-[82dvh] gap-0 overflow-y-auto rounded-t-[var(--r-xl)] border-t-0 bg-[var(--card)] p-0 pb-[max(var(--s4u),env(safe-area-inset-bottom))] shadow-[var(--lift-2)]"
-          >
-            <div className="mx-auto mt-2 mb-1 h-1 w-9 shrink-0 rounded-full bg-[var(--s3)]" />
-            <SheetTitle className="sr-only">모델 선택</SheetTitle>
-            <SheetDescription className="sr-only">
-              프로바이더, 모델, 생각하는 정도와 실행 권한을 고릅니다.
-            </SheetDescription>
-            {pickerBody}
-          </SheetContent>
-        </Sheet>
-      </>
-    );
-  }
   return (
-    <Popover open={open} onOpenChange={setOpenState}>
-      <PopoverTrigger asChild disabled={disabled}>
-        {trigger}
-      </PopoverTrigger>
-      <PopoverContent
-        ref={contentRef}
-        align={align}
-        collisionPadding={8}
-        className="max-h-(--radix-popover-content-available-height) w-auto max-w-[calc(100vw-1rem)] gap-0 overflow-y-auto p-0"
-        onOpenAutoFocus={(e) => {
-          e.preventDefault();
-          inputRef.current?.focus();
-        }}
-        data-testid={contentTestId}
-      >
-        {pickerBody}
-      </PopoverContent>
-    </Popover>
+    <ModelPickerShell
+      compact={compact}
+      open={open}
+      onOpenChange={setOpenState}
+      disabled={disabled}
+      align={align}
+      contentTestId={contentTestId}
+      triggerRef={triggerRef}
+      contentRef={contentRef}
+      inputRef={inputRef}
+      trigger={trigger}
+      pickerBody={pickerBody}
+    />
   );
 }
 
@@ -344,6 +420,7 @@ function ConnectedModelPicker({
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState("");
   const [showHidden, setShowHidden] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
 
@@ -566,8 +643,12 @@ function ConnectedModelPicker({
 
   const trigger = (
     <PickerTrigger
+      ref={triggerRef}
       triggerVariant={triggerVariant}
       {...(triggerAriaLabel ? { "aria-label": triggerAriaLabel } : {})}
+      {...(compact
+        ? { "aria-expanded": open, "aria-haspopup": bodyContent ? "menu" : "dialog" }
+        : {})}
       permission={permissions ? (permissions.effective ?? permissions.value) : undefined}
       providerId={shown?.provider ?? null}
       accountLabel={
@@ -611,64 +692,65 @@ function ConnectedModelPicker({
           ))}
         </ul>
       )}
-      {bodyContent ?? (openTabs.length === 0 ? (
-        <div className="flex w-72 flex-col items-center gap-2 px-4 py-6 text-center text-xs text-muted-foreground max-sm:w-full">
-          {roleBlocked.length === 0 && (
-            <p data-testid="model-picker-empty-message">
-              {emptyState?.message ?? "연결된 프로바이더가 없어요. 러너 상태를 확인해 주세요."}
-            </p>
-          )}
-          {!emptyState?.hideConnectShortcut && (
-            <button
-              type="button"
-              data-testid="model-picker-connect-shortcut"
-              onClick={() => navigateToConnection("setup")}
-              className="nara-focus-inset inline-flex items-center gap-1 rounded-[var(--r-md)] px-2 py-1 font-medium text-[var(--fg)] outline-none hover:bg-[var(--hov)]"
-            >
-              프로바이더 연결 <ArrowRight className="size-3" aria-hidden />
-            </button>
-          )}
-        </div>
-      ) : (
-        <div className="flex h-80 min-h-0 max-sm:h-auto max-sm:flex-col">
-          <div className="flex min-h-0 max-sm:h-64">
-            {!searching && (
-              <ProviderRail
-                tabs={tabs}
-                selectedId={tab?.id ?? ""}
-                onSelect={(id) => showTab(id, false)}
-                onFocusSearch={() => inputRef.current?.focus()}
-                onHandoff={
-                  handoff
-                    ? (id) => {
-                        openPicker(false);
-                        handoff.onHandoff(id);
-                      }
-                    : undefined
-                }
-                refresh={refresh}
-              />
+      {bodyContent ??
+        (openTabs.length === 0 ? (
+          <div className="flex w-72 flex-col items-center gap-2 px-4 py-6 text-center text-xs text-muted-foreground max-sm:w-full">
+            {roleBlocked.length === 0 && (
+              <p data-testid="model-picker-empty-message">
+                {emptyState?.message ?? "연결된 프로바이더가 없어요. 러너 상태를 확인해 주세요."}
+              </p>
             )}
-            <div className="flex w-80 min-w-0 flex-col max-sm:w-auto max-sm:flex-1">
-              <ModelList
-                inputRef={inputRef}
-                query={query}
-                onQueryChange={(q) => {
-                  setQuery(q);
-                  setHighlight(rowsFor(q, tab)[0]?.key ?? "");
-                }}
-                rows={rows}
-                selectedKey={selectedKey}
-                highlight={highlight}
-                onHighlight={setHighlight}
-                notice={notice}
-                empty={
-                  tab?.kind === "favorites"
-                    ? "즐겨찾기한 모델이 아직 없어요. 별을 눌러 고정해 보세요."
-                    : notice
-                      ? ""
+            {!emptyState?.hideConnectShortcut && (
+              <button
+                type="button"
+                data-testid="model-picker-connect-shortcut"
+                onClick={() => navigateToConnection("setup")}
+                className="nara-focus-inset inline-flex items-center gap-1 rounded-[var(--r-md)] px-2 py-1 font-medium text-[var(--fg)] outline-none hover:bg-[var(--hov)]"
+              >
+                프로바이더 연결 <ArrowRight className="size-3" aria-hidden />
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="flex h-80 min-h-0 max-sm:h-auto max-sm:flex-col">
+            <div className="flex min-h-0 max-sm:h-64">
+              {!searching && (
+                <ProviderRail
+                  tabs={tabs}
+                  selectedId={tab?.id ?? ""}
+                  onSelect={(id) => showTab(id, false)}
+                  onFocusSearch={() => inputRef.current?.focus()}
+                  onHandoff={
+                    handoff
+                      ? (id) => {
+                          openPicker(false);
+                          handoff.onHandoff(id);
+                        }
                       : undefined
-                }
+                  }
+                  refresh={refresh}
+                />
+              )}
+              <div className="flex w-80 min-w-0 flex-col max-sm:w-auto max-sm:flex-1">
+                <ModelList
+                  inputRef={inputRef}
+                  query={query}
+                  onQueryChange={(q) => {
+                    setQuery(q);
+                    setHighlight(rowsFor(q, tab)[0]?.key ?? "");
+                  }}
+                  rows={rows}
+                  selectedKey={selectedKey}
+                  highlight={highlight}
+                  onHighlight={setHighlight}
+                  notice={notice}
+                  empty={
+                    tab?.kind === "favorites"
+                      ? "즐겨찾기한 모델이 아직 없어요. 별을 눌러 고정해 보세요."
+                      : notice
+                        ? ""
+                        : undefined
+                  }
                   isFavorite={(row) => starred.has(row.key)}
                   isHidden={(row) => isHidden(hidden, row.provider.id, row.model.id)}
                   isCustom={(row) =>
@@ -715,7 +797,8 @@ function ConnectedModelPicker({
             )}
           </div>
         ))}
-        {!hideFooterOptions && (providerAccounts.length > 1 ||
+      {!hideFooterOptions &&
+        (providerAccounts.length > 1 ||
           (sessionAccount && (accountId || providerAccounts.length > 0))) && (
           <div className="space-y-[var(--s1u)] px-[var(--s3u)] py-[var(--s1_5u)] text-xs">
             <div className="flex items-center gap-[var(--s2u)]">
@@ -798,67 +881,37 @@ function ConnectedModelPicker({
             )}
           </div>
         )}
-        {!hideFooterOptions && (
-          <PickerOptions
-            compact={compact}
-            effort={
-              compact && showColumn
-                ? { levels, value: effort, defaultEffort, onPick: pickEffort }
-                : undefined
-            }
-            permissions={permissions}
-          />
-        )}
-        {footer && (
-          <div className="flex items-center gap-2 px-2 py-1.5">{footer(() => openPicker(false))}</div>
-        )}
+      {!hideFooterOptions && (
+        <PickerOptions
+          compact={compact}
+          effort={
+            compact && showColumn
+              ? { levels, value: effort, defaultEffort, onPick: pickEffort }
+              : undefined
+          }
+          permissions={permissions}
+        />
+      )}
+      {footer && (
+        <div className="flex items-center gap-2 px-2 py-1.5">{footer(() => openPicker(false))}</div>
+      )}
     </>
   );
 
-  if (compact) {
-    return (
-      <>
-        {trigger}
-        <Sheet open={open} onOpenChange={openPicker}>
-          <SheetContent
-            ref={contentRef}
-            side="bottom"
-            showCloseButton={false}
-            data-testid={contentTestId}
-            onKeyDownCapture={onContentKeyDown}
-            className="max-h-[82dvh] gap-0 overflow-y-auto rounded-t-[var(--r-xl)] border-t-0 bg-[var(--card)] p-0 pb-[max(var(--s4u),env(safe-area-inset-bottom))] shadow-[var(--lift-2)]"
-          >
-            <div className="mx-auto mt-2 mb-1 h-1 w-9 shrink-0 rounded-full bg-[var(--s3)]" />
-            <SheetTitle className="sr-only">모델 선택</SheetTitle>
-            <SheetDescription className="sr-only">
-              프로바이더, 모델, 생각하는 정도와 실행 권한을 고릅니다.
-            </SheetDescription>
-            {pickerBody}
-          </SheetContent>
-        </Sheet>
-      </>
-    );
-  }
-
   return (
-    <Popover open={open} onOpenChange={openPicker}>
-      <PopoverTrigger asChild disabled={disabled}>
-        {trigger}
-      </PopoverTrigger>
-      <PopoverContent
-        ref={contentRef}
-        align={align}
-        collisionPadding={8}
-        className="max-h-(--radix-popover-content-available-height) w-auto max-w-[calc(100vw-1rem)] gap-0 overflow-y-auto p-0"
-        onOpenAutoFocus={(e) => {
-          e.preventDefault();
-          inputRef.current?.focus();
-        }}
-        onKeyDownCapture={onContentKeyDown}
-        data-testid={contentTestId}
-      >
-        {pickerBody}
-      </PopoverContent>
-    </Popover>
+    <ModelPickerShell
+      compact={compact}
+      open={open}
+      onOpenChange={openPicker}
+      disabled={disabled}
+      align={align}
+      contentTestId={contentTestId}
+      triggerRef={triggerRef}
+      contentRef={contentRef}
+      inputRef={inputRef}
+      trigger={trigger}
+      pickerBody={pickerBody}
+      onKeyDownCapture={onContentKeyDown}
+    />
   );
 }

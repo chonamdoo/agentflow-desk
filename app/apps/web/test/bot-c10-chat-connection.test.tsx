@@ -1474,7 +1474,9 @@ describe("C10 1:1 bot chat instructions, tone, live progress, and speaker separa
     const picker = () => {
       const trigger = screen
         .getByTestId("bot-run-form")
-        .querySelector<HTMLButtonElement>('.message-role-options button[data-composer-picker="model"]');
+        .querySelector<HTMLButtonElement>(
+          '.message-role-options button[data-composer-picker="model"]',
+        );
       if (!trigger) throw new Error("expected the model picker");
       return trigger;
     };

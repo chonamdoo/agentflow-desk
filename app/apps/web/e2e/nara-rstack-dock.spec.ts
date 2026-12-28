@@ -247,7 +247,7 @@ test("nara rstack header width, dock width alignment, live browser pip flow, and
   await expect(pip).toHaveCount(0);
 
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.getByRole("button", { name: "Close panel" }).click();
+  await page.getByRole("button", { name: /^(Close panel|패널 닫기)$/ }).click();
   await page.getByTestId("nara-overview-toggle-changes").click();
   await expect(page.getByText("nara-check-7.txt")).toBeVisible();
   await expect(page.getByText("nara-check-11.txt")).toBeVisible();

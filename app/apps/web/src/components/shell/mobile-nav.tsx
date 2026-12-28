@@ -106,7 +106,7 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
     >
       <div data-testid="mobile-bottom-nav-pill">
         <Link
-          to="/"
+          to="/new"
           data-testid="mobile-tab-conversations"
           data-active={isConversations ? "true" : "false"}
           aria-current={isConversations ? "page" : undefined}

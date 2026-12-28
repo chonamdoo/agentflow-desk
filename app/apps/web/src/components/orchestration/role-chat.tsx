@@ -857,7 +857,10 @@ export function RoleChat({
       onCompositionEnd={() => setComposingState({ key: activeDraftKey, active: false })}
     >
       {showHeader && (
-        <header className="flex h-12 shrink-0 items-center gap-2.5 bg-[var(--s1,var(--card))]/70 px-4">
+        <header
+          data-chat-header="true"
+          className="flex h-12 shrink-0 items-center gap-2.5 bg-[var(--s1,var(--card))]/70 px-4"
+        >
           <MobileNavButton />
           <RoleBadge role={role} />
           <h1 className="truncate text-[length:var(--t-body)] font-medium tracking-[-0.01em] text-[var(--fg,var(--foreground))]">

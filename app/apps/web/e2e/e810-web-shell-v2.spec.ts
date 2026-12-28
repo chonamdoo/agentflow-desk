@@ -230,7 +230,9 @@ touchTest(
     await expect(projects).toHaveAttribute("aria-current", "page");
     await expect(page.getByTestId("ambient-footer")).toHaveCount(0);
     await conversations.tap();
+    await expect(page).toHaveURL(`${env("CODEDEN_E2E_URL")}/new`);
     await expect(conversations).toHaveAttribute("aria-current", "page");
+    await expect(pill).toBeVisible();
     await page.setViewportSize({ width: 767, height: 1024 });
     await expect(pill.locator(">a,>button")).toHaveText(["대화", "확인", "프로젝트"]);
     await expect(conversations).toHaveAttribute("aria-current", "page");
@@ -238,6 +240,7 @@ touchTest(
     await expect(conversations).toHaveAttribute("aria-current", "page");
     await expect(conversations).toBeInViewport({ ratio: 1 });
     await page.goBack();
+    await expect(page).toHaveURL(`${env("CODEDEN_E2E_URL")}/projects/${id}`);
     await expect(projects).toHaveAttribute("aria-current", "page");
     await expect(projects).toHaveAttribute("href", `/projects/${id}`);
     await page.setViewportSize({ width: 1280, height: 800 });

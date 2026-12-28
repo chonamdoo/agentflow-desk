@@ -6,7 +6,10 @@ import type {
   ReasoningEffort,
   SetupCheck,
 } from "@codeden/contracts";
+import { useLocaleStore } from "@/stores/locale";
 import { aliasFor, DEFAULT_MODEL_ID } from "./alias";
+
+const isKoLocale = () => useLocaleStore.getState().language === "ko";
 
 /**
  * Pure rules behind the provider, model and effort picker. Nothing here branches on a provider
@@ -181,15 +184,26 @@ export function providerAvailability(
   ) {
     return READY;
   }
+  const isKo = isKoLocale();
   const reason = !check.installed
     ? check.broken?.length
-      ? "Installed but broken"
-      : "Not installed"
+      ? isKo
+        ? "설치되었으나 손상됨"
+        : "Installed but broken"
+      : isKo
+        ? "설치되지 않음"
+        : "Not installed"
     : check.loggedIn === false
-      ? "Not signed in"
+      ? isKo
+        ? "로그인 필요"
+        : "Not signed in"
       : check.fix?.kind === "upgrade"
-        ? TOO_OLD
-        : "Not ready";
+        ? isKo
+          ? "버전이 오래됨"
+          : TOO_OLD
+        : isKo
+          ? "준비되지 않음"
+          : "Not ready";
   return { ready: false, reason, detail: check.message, command: check.fix?.command ?? null };
 }
 
@@ -206,19 +220,20 @@ export interface ProviderConnectionNotice {
 function accountAuthIssueReason(
   authState: ProviderAccountWithStatus["status"]["authState"],
 ): string {
+  const isKo = isKoLocale();
   switch (authState) {
     case "needs_login":
-      return "Not signed in";
+      return isKo ? "로그인 필요" : "Not signed in";
     case "missing_key":
-      return "API key missing";
+      return isKo ? "API 키 없음" : "API key missing";
     case "expiring":
-      return "Session expiring";
+      return isKo ? "세션 만료 예정" : "Session expiring";
     case "error":
-      return "Connection error";
+      return isKo ? "연결 오류" : "Connection error";
     case "not_connected":
-      return "Not connected";
+      return isKo ? "연결되지 않음" : "Not connected";
     default:
-      return "Authentication required";
+      return isKo ? "인증 필요" : "Authentication required";
   }
 }
 
@@ -227,6 +242,7 @@ export function providerConnectionNotice(
   availability: Availability,
   accounts?: readonly ProviderAccountWithStatus[],
 ): ProviderConnectionNotice | null {
+  const isKo = isKoLocale();
   const matchingAccounts = (accounts ?? []).filter(
     (entry) =>
       entry.account.enabled &&
@@ -240,42 +256,64 @@ export function providerConnectionNotice(
       : undefined;
 
   if (!availability.ready) {
-    const needsAuth = availability.reason === "Not signed in" || Boolean(firstUnreadyAccount);
+    const needsAuth =
+      availability.reason === "Not signed in" ||
+      availability.reason === "로그인 필요" ||
+      Boolean(firstUnreadyAccount);
     return {
-      reason: availability.reason ?? "Not ready",
+      reason: availability.reason ?? (isKo ? "준비되지 않음" : "Not ready"),
       detail: availability.detail,
       command: availability.command,
-      primaryAction: { label: "Open setup", target: "setup" },
-      ...(needsAuth ? { secondaryAction: { label: "Connect account", target: "providers" } } : {}),
+      primaryAction: { label: isKo ? "설정 열기" : "Open setup", target: "setup" },
+      ...(needsAuth
+        ? {
+            secondaryAction: {
+              label: isKo ? "계정 연결" : "Connect account",
+              target: "providers",
+            },
+          }
+        : {}),
     };
   }
 
   if (firstUnreadyAccount) {
+    const needsConnect =
+      firstUnreadyAccount.status.authState === "not_connected" ||
+      firstUnreadyAccount.status.authState === "missing_key";
     return {
       reason: accountAuthIssueReason(firstUnreadyAccount.status.authState),
       detail:
         firstUnreadyAccount.status.errorMessage?.trim() ||
-        "Connect or re-authenticate an account to use this provider.",
+        (isKo
+          ? "이 프로바이더를 사용하려면 계정을 연결하거나 다시 인증하세요."
+          : "Connect or re-authenticate an account to use this provider."),
       command: null,
       primaryAction: {
-        label:
-          firstUnreadyAccount.status.authState === "not_connected" ||
-          firstUnreadyAccount.status.authState === "missing_key"
-            ? "Connect account"
+        label: needsConnect
+          ? isKo
+            ? "계정 연결"
+            : "Connect account"
+          : isKo
+            ? "계정 다시 연결"
             : "Reconnect account",
         target: "providers",
       },
-      secondaryAction: { label: "Open setup", target: "setup" },
+      secondaryAction: { label: isKo ? "설정 열기" : "Open setup", target: "setup" },
     };
   }
 
   if (provider.models.length === 0) {
     return {
-      reason: "No connected models",
-      detail: "Connect an account or run setup to load available models.",
+      reason: isKo ? "연결된 모델 없음" : "No connected models",
+      detail: isKo
+        ? "계정을 연결하거나 초기 설정을 실행해 모델을 불러오세요."
+        : "Connect an account or run setup to load available models.",
       command: null,
-      primaryAction: { label: `Connect ${provider.displayName}`, target: "providers" },
-      secondaryAction: { label: "Open setup", target: "setup" },
+      primaryAction: {
+        label: isKo ? `${provider.displayName} 연결` : `Connect ${provider.displayName}`,
+        target: "providers",
+      },
+      secondaryAction: { label: isKo ? "설정 열기" : "Open setup", target: "setup" },
     };
   }
 
@@ -301,6 +339,10 @@ export const ROLE_PROVIDER_SETTING = "Settings → Providers → Defaults per ro
  * default in settings, and changing that starts a fresh session (§8.1).
  */
 export function roleSwitchHint(role: "orchestrator" | "pm"): string {
+  if (isKoLocale()) {
+    const who = role === "orchestrator" ? "총괄" : "프로젝트 매니저";
+    return `${who} 역할의 프로바이더는 설정 → 모델 · 계정 → 역할별 기본값에서 바꿀 수 있어요. 바꾸면 다음 메시지부터 새 대화가 시작돼요.`;
+  }
   const who = role === "orchestrator" ? "The orchestrator" : "A project manager";
   return `${who} runs on its role's provider: change it in ${ROLE_PROVIDER_SETTING}, and the next message starts a fresh conversation there.`;
 }
@@ -347,19 +389,33 @@ function lockedTab(
   switchHint: string | undefined,
 ): Pick<ProviderTab, "lockedReason" | "handoff"> {
   if (!lockedProvider || provider.id === lockedProvider) return { lockedReason: null };
+  const isKo = isKoLocale();
   const name = provider.displayName;
-  const newSession = "Start a new session to switch providers.";
+  const newSession = isKo
+    ? "프로바이더를 바꾸려면 새 대화를 시작하세요."
+    : "Start a new session to switch providers.";
   if (!handoff) {
-    return { lockedReason: `${name} can't be used in this session. ${switchHint ?? newSession}` };
+    return {
+      lockedReason: isKo
+        ? `${name}은(는) 이 대화에서 쓸 수 없어요. ${switchHint ?? newSession}`
+        : `${name} can't be used in this session. ${switchHint ?? newSession}`,
+    };
   }
   if (!handoff.blocked) {
-    return { lockedReason: `Continue in a new ${name} session`, handoff: "ready" };
+    return {
+      lockedReason: isKo ? `새 ${name} 대화에서 이어하기` : `Continue in a new ${name} session`,
+      handoff: "ready",
+    };
   }
-  const reason = lowerFirst(handoff.blocked);
+  const reason = isKo ? handoff.blocked : lowerFirst(handoff.blocked);
   return {
     lockedReason: handoff.lasting
-      ? `Can't hand off to ${name}: ${reason}. ${newSession}`
-      : `Continue in a new ${name} session. Not available now: ${reason}.`,
+      ? isKo
+        ? `${name}으로 넘길 수 없어요: ${reason}. ${newSession}`
+        : `Can't hand off to ${name}: ${reason}. ${newSession}`
+      : isKo
+        ? `새 ${name} 대화에서 이어하기. 지금은 사용할 수 없어요: ${reason}.`
+        : `Continue in a new ${name} session. Not available now: ${reason}.`,
     handoff: "blocked",
   };
 }
@@ -534,7 +590,7 @@ export function searchRows(
  */
 export function triggerText(provider: ProviderInfo | undefined, resolved: ResolvedModel) {
   const name = modelName(resolved);
-  if (!provider) return name ?? "Choose a model";
+  if (!provider) return name ?? (isKoLocale() ? "모델 선택" : "Choose a model");
   if (!name) return provider.displayName;
   return provider.models.length <= 1 && !resolved.missing
     ? `${provider.displayName} · ${name}`

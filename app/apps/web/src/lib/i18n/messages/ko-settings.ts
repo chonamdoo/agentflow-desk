@@ -19,7 +19,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.cap.desc": "대화, 자동화, 봇이 이 상한을 넘지 못해요. 바꾸면 다음 답변부터 적용돼요.",
   "settings.cap.coding":
     "코딩 작업도 이 상한을 넘겨 시작하지 않아요. 상한을 낮추면 줄 서 있던 작업도 낮춰서 시작하고, 이미 시작한 작업은 그대로예요.",
-  "settings.cap.codingReadOnly": "읽기 전용은 코딩 작업에서 ‘승인 후 실행’과 같아요.",
+  "settings.cap.codingReadOnly": "읽기 전용은 코딩 작업에서 ‘먼저 묻기’와 같아요.",
   "settings.cap.project":
     "지금 상한은 {level}이에요. 프로젝트 권한이 더 높아도 코딩 작업과 대화는 상한을 넘겨 시작하지 않아요.",
   "settings.cap.lowerOnly": "더 높은 권한을 골라도 실행할 때 이 상한으로 낮춰요.",
@@ -40,8 +40,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.cap.recommended": "추천",
   "settings.risky.label": "위험한 작업",
   "settings.risky.help":
-    "승인 후 실행만 먼저 물어요. 묻는 기능이 없는 프로바이더는 묻는 대신 파일을 고치지 않아요. 자동과 전체 허용은 강제 푸시나 브랜치 삭제도 묻지 않아요.",
-  "settings.risky.value": "승인 후 실행에서만 물어요",
+    "먼저 묻기만 실행 전에 물어요. 묻는 기능이 없는 프로바이더는 묻는 대신 파일을 고치지 않아요. 자동과 전체 허용은 강제 푸시나 브랜치 삭제도 묻지 않아요.",
+  "settings.risky.value": "먼저 묻기에서만 물어요",
   "settings.cap.openTitle": "열려 있는 대화",
   "settings.cap.differs": "대화 {count}개의 권한이 상한과 달라요",
   "settings.cap.namesMore": "{names} 외 {count}개",

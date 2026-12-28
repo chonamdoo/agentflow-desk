@@ -36,16 +36,16 @@ describe("QuestionCard for an MCP server's form", () => {
     const client = createMockClient();
     const respond = vi.spyOn(client, "respond").mockResolvedValue();
     renderWithClient(<QuestionCard item={form} sessionId="s1" />, client);
-    const input = screen.getByPlaceholderText(/정수 입력|a whole number/);
+    const input = screen.getByPlaceholderText(/정수 입력/);
     const send = screen.getByRole("button", { name: "답변 보내기" }) as HTMLButtonElement;
 
     fireEvent.change(input, { target: { value: "five" } });
-    expect(screen.getByText(/형식으로 입력하세요/)).toBeTruthy();
+    expect(screen.getByText(/정수 형식으로 입력하세요/)).toBeTruthy();
     expect(input.getAttribute("aria-invalid")).toBe("true");
     expect(send.disabled).toBe(true);
 
     fireEvent.change(input, { target: { value: "1,000" } });
-    expect(screen.queryByText(/형식으로 입력하세요/)).toBeNull();
+    expect(screen.queryByText(/정수 형식으로 입력하세요/)).toBeNull();
     expect(input.getAttribute("aria-invalid")).toBe("false");
     fireEvent.click(send);
     await waitFor(() =>
@@ -61,7 +61,7 @@ describe("QuestionCard for an MCP server's form", () => {
     const respond = vi.spyOn(client, "respond");
     const { queryClient } = renderWithClient(<QuestionCard item={form} sessionId="s1" />, client);
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
-    const input = screen.getByPlaceholderText(/정수 입력|a whole number/) as HTMLInputElement;
+    const input = screen.getByPlaceholderText(/정수 입력/) as HTMLInputElement;
     const dismiss = screen.getByRole("button", { name: "닫기" }) as HTMLButtonElement;
     const send = screen.getByRole("button", { name: "답변 보내기" }) as HTMLButtonElement;
     fireEvent.change(input, { target: { value: "42" } });

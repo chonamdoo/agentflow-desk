@@ -1,5 +1,6 @@
 import type { AutonomyLevel, ForkOrigin, Session } from "@codeden/contracts";
 import { ApiRequestError } from "@/lib/api/http";
+import { useLocaleStore } from "@/stores/locale";
 
 /**
  * How a fork describes where it came from (§9): `upTo` finishes "the conversation and the code
@@ -82,10 +83,21 @@ export const isReadOnlyRefusal = (error: unknown) =>
  * thread header ("Fork of …", "Handed off from …", "Review of …", "Side chat of …").
  */
 export function forkOriginLabel(origin: ForkOrigin): { from: string; chip: string } {
-  if (origin.kind === "handoff") return { from: "Handed off from", chip: "Handed off from" };
-  if (origin.kind === "review") return { from: "Review of", chip: "Review of" };
-  if (origin.kind === "side_chat") return { from: "Side chat from", chip: "Side chat of" };
-  return { from: "Forked from", chip: "Fork of" };
+  const isKo = useLocaleStore.getState().language === "ko";
+  if (origin.kind === "handoff") {
+    return isKo
+      ? { from: "핸드오프 출발", chip: "핸드오프" }
+      : { from: "Handed off from", chip: "Handed off from" };
+  }
+  if (origin.kind === "review") {
+    return isKo ? { from: "리뷰 대상", chip: "리뷰" } : { from: "Review of", chip: "Review of" };
+  }
+  if (origin.kind === "side_chat") {
+    return isKo
+      ? { from: "보조 대화 출발", chip: "보조 대화" }
+      : { from: "Side chat from", chip: "Side chat of" };
+  }
+  return isKo ? { from: "분기 출발", chip: "분기" } : { from: "Forked from", chip: "Fork of" };
 }
 
 /** How a session is related to the one whose diff is open. */

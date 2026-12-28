@@ -269,7 +269,7 @@ test("FilesPanel (755C): pathEncoding=raw keeps quoted, plain, Korean, leading-s
       await expect(attachBtn).toBeVisible({ timeout: 10_000 });
       await attachBtn.click();
       const removeChipBtn = page.getByRole("button", {
-        name: `Remove ${f.expectedAttachName.trim()}`,
+        name: `${f.expectedAttachName.trim()} 제거`,
       });
       await expect(removeChipBtn).toBeVisible({ timeout: 10_000 });
 

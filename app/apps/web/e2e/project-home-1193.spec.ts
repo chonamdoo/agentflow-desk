@@ -510,7 +510,7 @@ for (const theme of ["dark", "light"] as const) {
         const originalDraft = "  첫 줄 메모\n둘째 줄 메모  ";
         await composer.fill(originalDraft);
         await pasteNote(composer);
-        await expect(page.getByRole("button", { name: "Remove note.png" })).toBeVisible();
+        await expect(page.getByRole("button", { name: "note.png 제거" })).toBeVisible();
 
         await page.getByTestId("pm-starter-writing").click();
         const dialog = page.getByTestId("starter-overwrite-dialog");
@@ -528,7 +528,7 @@ for (const theme of ["dark", "light"] as const) {
         await expect(composer).toHaveValue(
           `${originalDraft}\n다음에 할 일을 정리해 줘. 지금 확인해야 할 순서와 빠진 점을 먼저 알려 줘.`,
         );
-        await expect(page.getByRole("button", { name: "Remove note.png" })).toBeVisible();
+        await expect(page.getByRole("button", { name: "note.png 제거" })).toBeVisible();
 
         const undo = page.getByTestId("starter-undo-replace");
         await expect(undo).toBeInViewport({ ratio: 1 });
@@ -536,7 +536,7 @@ for (const theme of ["dark", "light"] as const) {
         await captureOtherSizes("undo", () => undo.scrollIntoViewIfNeeded());
         await undo.click();
         await expect(composer).toHaveValue(originalDraft);
-        await expect(page.getByRole("button", { name: "Remove note.png" })).toBeVisible();
+        await expect(page.getByRole("button", { name: "note.png 제거" })).toBeVisible();
 
         await page.getByTestId("pm-starter-writing").click();
         await expect(dialog).toBeVisible();
@@ -546,7 +546,7 @@ for (const theme of ["dark", "light"] as const) {
         );
         await page.getByTestId("starter-undo-replace").click();
         await expect(composer).toHaveValue(originalDraft);
-        await page.getByRole("button", { name: "Remove note.png" }).click();
+        await page.getByRole("button", { name: "note.png 제거" }).click();
         await composer.fill("");
         expect(writeRequests).toHaveLength(0);
       });
@@ -909,7 +909,7 @@ for (const theme of ["dark", "light"] as const) {
         await expect(name).toContainText(project.name);
         const tools = page.locator(".message-tools");
         const model = tools.locator('button[data-composer-picker="model"]');
-        const permissions = page.getByRole("button", { name: "실행 권한", exact: true });
+        const permissions = page.locator('button[data-composer-picker="permissions"]');
         const draft = page.locator("textarea").first();
         await draft.fill("보내기 전 권한 확인");
         const submit = page.getByRole("button", { name: "전송", exact: true });
@@ -929,11 +929,8 @@ for (const theme of ["dark", "light"] as const) {
         await draft.clear();
         await model.tap();
         await permissions.tap();
-        await page
-          .getByTestId("permissions-menu")
-          .getByText("승인 후 실행", { exact: true })
-          .click();
-        await expect(permissions).toContainText("승인 후 실행");
+        await page.getByTestId("permissions-menu").getByText("먼저 묻기", { exact: true }).click();
+        await expect(permissions).toContainText("먼저 묻기");
         await page.keyboard.press("Escape");
         await expect(permissions).toBeHidden();
         await name.press("Enter");
@@ -944,7 +941,7 @@ for (const theme of ["dark", "light"] as const) {
         await openOrchestratorChat(page, server);
         const message = page.getByLabel("메시지", { exact: true });
         await pasteNote(message);
-        const remove = page.getByRole("button", { name: "Remove note.png" });
+        const remove = page.getByRole("button", { name: "note.png 제거" });
         await expect(remove).toBeVisible();
         await expect(page.getByTestId("home-project-target-picker")).toHaveCount(0);
         await message.fill("/project");

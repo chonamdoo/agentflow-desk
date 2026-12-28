@@ -39,10 +39,7 @@ export function AskCardActions({ className, ...props }: React.ComponentProps<"di
   return (
     <div
       data-ask-actions=""
-      className={cn(
-        "flex shrink-0 flex-wrap items-center gap-[var(--s2u)]",
-        className,
-      )}
+      className={cn("flex shrink-0 flex-wrap items-center gap-[var(--s2u)]", className)}
       {...props}
     />
   );

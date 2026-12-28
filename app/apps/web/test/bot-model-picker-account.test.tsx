@@ -219,4 +219,43 @@ describe("BotModelPicker account display", () => {
     expect(trigger.textContent).not.toContain("Work");
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
+
+  it("focuses the first menuitem on open and supports ArrowDown/ArrowUp/Home/End navigation", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (requestUrl(input).endsWith("/api/bots/bot-1/chat-models")) {
+        return jsonResponse(TWO_ACCOUNT_MODELS, 200);
+      }
+      return jsonResponse({ error: "Unexpected request" }, 404);
+    });
+    const onChange = vi.fn<(next: BotModelSelection | null) => void>();
+
+    renderWithClient(<ControlledBotModelPicker initialBotId="bot-1" onChangeSpy={onChange} />);
+
+    const trigger = screen.getByRole("button");
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+
+    const menu = await screen.findByRole("menu");
+    const defaultItem = screen.getByRole("menuitem", { name: /Bot default|봇 기본값/ });
+    const personalItem = await screen.findByRole("menuitem", { name: "Personal · claude-xyz" });
+    const workItem = await screen.findByRole("menuitem", { name: "Work · claude-xyz" });
+
+    await waitFor(() => {
+      expect(document.activeElement).toBe(defaultItem);
+    });
+
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(personalItem);
+
+    fireEvent.keyDown(menu, { key: "End" });
+    expect(document.activeElement).toBe(workItem);
+
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(defaultItem);
+
+    fireEvent.keyDown(menu, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(workItem);
+
+    fireEvent.keyDown(menu, { key: "Home" });
+    expect(document.activeElement).toBe(defaultItem);
+  });
 });

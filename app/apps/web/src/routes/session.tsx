@@ -112,7 +112,8 @@ function ForkedEmpty({ origin }: { origin: ForkOrigin }) {
         >
           {source ? (source.title ?? source.purpose) : "다른 대화"}
         </Link>
-        에서 이어진 읽기 전용 곁대화예요. 원래 대화나 작업 공간을 바꾸지 않고 가볍게 물어볼 수 있어요.
+        에서 이어진 읽기 전용 곁대화예요. 원래 대화나 작업 공간을 바꾸지 않고 가볍게 물어볼 수
+        있어요.
       </EmptyState>
     );
   }
