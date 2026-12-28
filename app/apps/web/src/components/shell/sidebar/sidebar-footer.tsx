@@ -183,6 +183,7 @@ export function SidebarFooter({
   const socket = useConnectionStore((s) => s.socket);
   const setThemePreference = useThemeStore((s) => s.setPreference);
   const openShortcuts = useUiStore((s) => s.setShortcutsOpen);
+  const setUsageOverlayOpen = useUiStore((s) => s.setUsageOverlayOpen);
   const { lang, setLanguage, t } = useI18n();
   const { update } = useSettings();
   const dark = useResolvedTheme() === "dark";
@@ -277,11 +278,16 @@ export function SidebarFooter({
             <Search />
             {t("footer.search")}
           </Button>
-          <Button variant="ghost" className={actionClass} asChild>
-            <Link to="/reports" onClick={() => setOpen(false)}>
-              <ChartPie />
-              {t("footer.usage")}
-            </Link>
+          <Button
+            variant="ghost"
+            className={actionClass}
+            onClick={() => {
+              setOpen(false);
+              setUsageOverlayOpen(true);
+            }}
+          >
+            <ChartPie />
+            {t("footer.usage")}
           </Button>
           {actions}
           <div

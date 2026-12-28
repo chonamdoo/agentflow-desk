@@ -10,10 +10,12 @@ import {
   Outlet,
   type RouterHistory,
   redirect,
+  useNavigate,
 } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { PanelLoading, ReloadPrompt } from "@/components/common/lazy-component";
 import { FactoryGuideHost } from "@/components/factory/factory-guide-host";
+import { NaraUsageOverlayHost } from "@/components/nara";
 import { AppShell } from "@/components/shell/app-shell";
 import { AppToaster } from "@/components/shell/app-toaster";
 import { UnauthorizedScreen } from "@/components/shell/unauthorized";
@@ -364,6 +366,22 @@ const reportsRoute = createRoute({
   }),
 });
 
+const usageRoute = createRoute({
+  getParentRoute: () => shell,
+  path: "/usage",
+  component: function UsageOverlayRoute() {
+    const navigate = useNavigate();
+    return (
+      <NaraUsageOverlayHost
+        forceOpen
+        onCloseOverride={() => {
+          void navigate({ to: "/" });
+        }}
+      />
+    );
+  },
+});
+
 const botsRoute = createRoute({
   getParentRoute: () => shell,
   path: "/bots",
@@ -429,6 +447,7 @@ const routeTree = rootRoute.addChildren([
     createRoute({ getParentRoute: () => shell, path: "/think", component: ThinkPage }),
     createRoute({ getParentRoute: () => shell, path: "/incidents", component: IncidentsPage }),
     reportsRoute,
+    usageRoute,
     searchRoute,
     sessionRoute,
     projectRoute,

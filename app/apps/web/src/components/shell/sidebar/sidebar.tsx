@@ -2,6 +2,7 @@ import { isSideChatSession, type Session } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
+  ChartPie,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -151,6 +152,7 @@ export function Sidebar({
   const queryClient = useQueryClient();
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar);
   const openAddProject = useUiStore((s) => s.setAddProjectOpen);
+  const setUsageOverlayOpen = useUiStore((s) => s.setUsageOverlayOpen);
   const attemptedPmEnsureRef = useRef<Set<string>>(new Set());
   const { projectId, sessionId } = useParams({ strict: false });
   const [filter, setFilter] = useState("");
@@ -611,7 +613,28 @@ export function Sidebar({
 
       <SidebarUpdateNotice />
 
-      <div className="flex shrink-0 items-center gap-[var(--s1u)] px-[var(--s3u)] py-[var(--s2u)] has-[+fieldset]:pt-[var(--s1u)] has-[+fieldset]:pb-[var(--s0_5u)]">
+      <div className="flex shrink-0 flex-col gap-[var(--s0_5u)] px-[var(--s3u)] pt-[var(--s2u)] has-[+fieldset]:pt-[var(--s1u)]">
+        <button
+          type="button"
+          data-sidebar-row=""
+          data-testid="sidebar-usage-btn"
+          onClick={() => {
+            onClose?.();
+            setUsageOverlayOpen(true);
+          }}
+          className={cn(
+            rowBase,
+            "gap-[calc(var(--s3u)-var(--shell-stroke))] text-fg2 hover:bg-[var(--hov)] hover:text-fg",
+          )}
+        >
+          <ChartPie
+            className="size-[calc(var(--sz-icon-lg)-var(--shell-stroke))] shrink-0"
+            aria-hidden="true"
+          />
+          <span className="min-w-0 flex-1 truncate text-left">{t("nav.usage")}</span>
+        </button>
+      </div>
+      <div className="flex shrink-0 items-center gap-[var(--s1u)] px-[var(--s3u)] pt-[var(--s0_5u)] pb-[var(--s2u)] has-[+fieldset]:pb-[var(--s0_5u)]">
         <NavRow
           href="/settings"
           className="flex-1 gap-[calc(var(--s3u)-var(--shell-stroke))] text-fg2"

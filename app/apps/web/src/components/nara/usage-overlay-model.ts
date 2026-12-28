@@ -1,0 +1,538 @@
+import type {
+  BillingMode,
+  RateLimitSummaryEntry,
+  RateLimitsResponse,
+  RateLimitWindow,
+  UiLanguage,
+  UsageReport,
+  UsageSeries,
+  UsageTotals,
+} from "@codeden/contracts";
+import { localToday, resolveProviderDisplayName, shiftDay } from "@/components/usage/format";
+
+export type UsageOverlayTab = "limits" | "cost" | "tokens";
+export type UsageOverlayRange = "day" | "week" | "month";
+export type UsagePaceKind = "relaxed" | "steady" | "fast";
+
+export interface UsageHostOption {
+  readonly id: string;
+  readonly name: string;
+  readonly isLocal?: boolean;
+  readonly offline?: boolean;
+  readonly lastObservedAt?: string | null;
+}
+
+export interface UsageProviderDescriptor {
+  readonly id: string;
+  readonly displayName?: string;
+}
+
+export interface UsageLimitRowView {
+  readonly key: string;
+  readonly windowId: string;
+  readonly label: string;
+  readonly remainingPercent: number | null;
+  readonly usedPercent: number | null;
+  readonly resetsAt: string | null;
+  readonly windowMinutes: number | null;
+  readonly remainingTimePercent: number | null;
+  readonly paceKind: UsagePaceKind | null;
+  readonly paceLabel: string | null;
+  readonly isLow: boolean;
+  readonly isExhausted: boolean;
+  readonly isStale: boolean;
+  readonly measuredAt: string;
+}
+
+export interface UsageAccountGroupView {
+  readonly key: string;
+  readonly provider: string;
+  readonly accountId: string;
+  readonly accountLabel: string;
+  readonly hostId: string;
+  readonly hostName: string;
+  readonly billingInactive: boolean;
+  readonly stale: boolean;
+  readonly unavailableReason: string | null;
+  readonly measuredAt: string | null;
+  readonly nextFetchAllowedAt: string | null;
+  readonly lowestRemainingPercent: number | null;
+  readonly isLowestLow: boolean;
+  readonly windows: readonly UsageLimitRowView[];
+  readonly active: boolean;
+}
+
+export interface UsageProviderGroupView {
+  readonly provider: string;
+  readonly displayName: string;
+  readonly billing: BillingMode;
+  readonly unmeteredReason: string | null;
+  readonly accounts: readonly UsageAccountGroupView[];
+}
+
+export interface UsageReportProviderCard {
+  readonly key: string;
+  readonly displayName: string;
+  readonly costUsd: number;
+  readonly tokens: number;
+  readonly ratio: number;
+  readonly models: readonly UsageSeries[];
+}
+
+export function computeRemainingTimePercent(
+  resetsAt: string | null | undefined,
+  windowMinutes: number | null | undefined,
+  nowMs: number,
+): number | null {
+  if (!resetsAt) return null;
+  if (typeof windowMinutes !== "number" || !Number.isFinite(windowMinutes) || windowMinutes <= 0) {
+    return null;
+  }
+  const resetMs = Date.parse(resetsAt);
+  if (!Number.isFinite(resetMs)) return null;
+  const remainingMs = Math.max(0, resetMs - nowMs);
+  const windowMs = windowMinutes * 60_000;
+  const ratio = Math.min(1, remainingMs / windowMs);
+  return Math.round(ratio * 1000) / 10;
+}
+
+export function computePaceKind(
+  remainingPercent: number | null | undefined,
+  remainingTimePercent: number | null | undefined,
+): UsagePaceKind | null {
+  if (
+    typeof remainingPercent !== "number" ||
+    !Number.isFinite(remainingPercent) ||
+    typeof remainingTimePercent !== "number" ||
+    !Number.isFinite(remainingTimePercent)
+  ) {
+    return null;
+  }
+  const diff = remainingPercent - remainingTimePercent;
+  if (diff > 5) return "relaxed";
+  if (diff < -5) return "fast";
+  return "steady";
+}
+
+export function paceLabelText(pace: UsagePaceKind | null, lang: UiLanguage = "ko"): string | null {
+  if (!pace) return null;
+  if (lang === "ko") {
+    if (pace === "relaxed") return "여유 있음";
+    if (pace === "fast") return "빠른 소진";
+    return "적정 속도";
+  }
+  if (pace === "relaxed") return "Ahead";
+  if (pace === "fast") return "Fast burn";
+  return "On pace";
+}
+
+export function isLowRemaining(
+  remainingPercent: number | null | undefined,
+  warnPercent: number,
+): boolean {
+  if (typeof remainingPercent !== "number" || !Number.isFinite(remainingPercent)) {
+    return false;
+  }
+  if (remainingPercent <= 0) return false;
+  const warnRemaining = Math.max(0, Math.min(100, 100 - warnPercent));
+  return remainingPercent <= warnRemaining;
+}
+
+function windowRemainingPercent(window: RateLimitWindow): number | null {
+  if (window.usedPercent == null || !Number.isFinite(window.usedPercent)) return null;
+  return Math.max(0, Math.min(100, 100 - Math.round(window.usedPercent)));
+}
+
+function toLimitRowView(
+  window: RateLimitWindow,
+  warnPercent: number,
+  nowMs: number,
+  lang: UiLanguage,
+): UsageLimitRowView {
+  const remainingPercent = windowRemainingPercent(window);
+  const resetsAt = window.resetsAt ?? null;
+  const windowMinutes =
+    typeof window.windowMinutes === "number" &&
+    Number.isFinite(window.windowMinutes) &&
+    window.windowMinutes > 0
+      ? window.windowMinutes
+      : null;
+  const remainingTimePercent =
+    remainingPercent !== null ? computeRemainingTimePercent(resetsAt, windowMinutes, nowMs) : null;
+  const paceKind = computePaceKind(remainingPercent, remainingTimePercent);
+  const isStale = Boolean(window.stale || window.status === "stale" || window.status === "expired");
+  const isExhausted = remainingPercent === 0;
+  return {
+    key: `${window.provider}:${window.accountId ?? ""}:${window.windowId}`,
+    windowId: window.windowId,
+    label: window.label,
+    remainingPercent,
+    usedPercent: window.usedPercent ?? null,
+    resetsAt,
+    windowMinutes,
+    remainingTimePercent,
+    paceKind,
+    paceLabel: paceLabelText(paceKind, lang),
+    isLow: isLowRemaining(remainingPercent, warnPercent),
+    isExhausted,
+    isStale,
+    measuredAt: (window.usedPercent !== null ? window.usedPercentAt : null) ?? window.observedAt,
+  };
+}
+
+function pickLowestRemaining(rows: readonly UsageLimitRowView[]): number | null {
+  let lowest: number | null = null;
+  for (const row of rows) {
+    if (row.remainingPercent === null) continue;
+    if (lowest === null || row.remainingPercent < lowest) {
+      lowest = row.remainingPercent;
+    }
+  }
+  return lowest;
+}
+
+function unavailableReasonText(entry: RateLimitSummaryEntry, lang: UiLanguage): string | null {
+  if (entry.state !== "unmetered") return null;
+  return lang === "ko"
+    ? "한도가 없어요. 쓴 만큼만 잡혀요."
+    : "No subscription limit for this provider.";
+}
+
+export interface GroupUsageLimitsOptions {
+  readonly hostId: string;
+  readonly hostName: string;
+  readonly hostOffline?: boolean;
+  readonly hostFilter: string;
+  readonly providerFilter: string;
+  readonly activeAccountId?: string | null;
+  readonly providers?: readonly UsageProviderDescriptor[];
+  readonly nowMs: number;
+  readonly lang?: UiLanguage;
+}
+
+export interface MultiHostLimitsInput {
+  readonly hostId: string;
+  readonly hostName: string;
+  readonly hostOffline?: boolean;
+  readonly data: RateLimitsResponse;
+}
+
+export function groupUsageLimitProviders(
+  inputs: readonly MultiHostLimitsInput[],
+  options: Omit<GroupUsageLimitsOptions, "hostId" | "hostName" | "hostOffline">,
+): UsageProviderGroupView[] {
+  const lang = options.lang ?? "ko";
+  const providerOrder: string[] = [];
+  const providerMap = new Map<
+    string,
+    {
+      displayName: string;
+      billing: BillingMode;
+      unmeteredReason: string | null;
+      accounts: UsageAccountGroupView[];
+    }
+  >();
+
+  const ensureProvider = (provider: string, billing: BillingMode, displayName?: string) => {
+    const existing = providerMap.get(provider);
+    if (existing) {
+      if (existing.billing === "unknown" && billing !== "unknown") {
+        existing.billing = billing;
+      }
+      return existing;
+    }
+    const created = {
+      displayName: displayName || resolveProviderDisplayName(provider, options.providers),
+      billing,
+      unmeteredReason: null,
+      accounts: [],
+    };
+    providerOrder.push(provider);
+    providerMap.set(provider, created);
+    return created;
+  };
+
+  for (const input of inputs) {
+    if (options.hostFilter && options.hostFilter !== input.hostId) continue;
+    const { data, hostId, hostName, hostOffline } = input;
+    const warnPercent = data.warnPercent ?? 85;
+    const entries = data.summary?.entries ?? [];
+    const windowsByAccount = new Map<string, RateLimitWindow[]>();
+
+    for (const window of data.windows) {
+      if (options.providerFilter && options.providerFilter !== window.provider) continue;
+      const acctKey = `${window.provider}::${window.accountId ?? ""}`;
+      const list = windowsByAccount.get(acctKey);
+      if (list) list.push(window);
+      else windowsByAccount.set(acctKey, [window]);
+    }
+
+    const handledAccounts = new Set<string>();
+
+    for (const entry of entries) {
+      if (options.providerFilter && options.providerFilter !== entry.provider) continue;
+      const bucket = ensureProvider(
+        entry.provider,
+        data.billing[entry.provider] ?? "unknown",
+        entry.displayName,
+      );
+      const acctKey = `${entry.provider}::${entry.accountId}`;
+      handledAccounts.add(acctKey);
+      const rawWindows = windowsByAccount.get(acctKey) ?? [];
+      const rowViews = rawWindows.map((w) => toLimitRowView(w, warnPercent, options.nowMs, lang));
+      if (entry.state === "unmetered" && rowViews.length === 0) {
+        bucket.unmeteredReason = unavailableReasonText(entry, lang);
+        continue;
+      }
+      const lowestRemainingPercent = pickLowestRemaining(rowViews);
+      const stale = Boolean(
+        hostOffline ||
+          entry.state === "stale" ||
+          entry.state === "expired" ||
+          entry.validity === "stale" ||
+          entry.validity === "expired" ||
+          rowViews.some((r) => r.isStale),
+      );
+      const accountLabel =
+        entry.accountLabel?.trim() ||
+        (entry.source === "host"
+          ? lang === "ko"
+            ? "내 계정"
+            : "Host account"
+          : entry.displayName);
+      bucket.accounts.push({
+        key: `${hostId}::${acctKey}`,
+        provider: entry.provider,
+        accountId: entry.accountId,
+        accountLabel,
+        hostId,
+        hostName,
+        billingInactive: entry.state === "billing_inactive",
+        stale,
+        unavailableReason: entry.unavailableReason ?? null,
+        measuredAt: entry.observedAt ?? entry.fetchedAt ?? rowViews[0]?.measuredAt ?? null,
+        nextFetchAllowedAt: entry.nextFetchAllowedAt ?? null,
+        lowestRemainingPercent,
+        isLowestLow: isLowRemaining(lowestRemainingPercent, warnPercent),
+        windows: rowViews,
+        active: Boolean(options.activeAccountId && options.activeAccountId === entry.accountId),
+      });
+    }
+
+    for (const [acctKey, rawWindows] of windowsByAccount.entries()) {
+      if (handledAccounts.has(acctKey)) continue;
+      const first = rawWindows[0];
+      if (!first) continue;
+      const bucket = ensureProvider(first.provider, data.billing[first.provider] ?? "unknown");
+      const rowViews = rawWindows.map((w) => toLimitRowView(w, warnPercent, options.nowMs, lang));
+      const lowestRemainingPercent = pickLowestRemaining(rowViews);
+      const accountId = first.accountId ?? "";
+      const accountLabel =
+        first.accountLabel?.trim() ||
+        (accountId && !accountId.startsWith("default:")
+          ? accountId
+          : lang === "ko"
+            ? "내 계정"
+            : "Account");
+      bucket.accounts.push({
+        key: `${hostId}::${acctKey}`,
+        provider: first.provider,
+        accountId,
+        accountLabel,
+        hostId,
+        hostName,
+        billingInactive: false,
+        stale: Boolean(hostOffline || rowViews.some((r) => r.isStale)),
+        unavailableReason: null,
+        measuredAt: rowViews[0]?.measuredAt ?? null,
+        nextFetchAllowedAt: null,
+        lowestRemainingPercent,
+        isLowestLow: isLowRemaining(lowestRemainingPercent, warnPercent),
+        windows: rowViews,
+        active: Boolean(options.activeAccountId && options.activeAccountId === accountId),
+      });
+    }
+  }
+
+  return providerOrder
+    .map((provider): UsageProviderGroupView | null => {
+      const bucket = providerMap.get(provider);
+      if (!bucket) return null;
+      const accounts = [...bucket.accounts].sort((a, b) => Number(b.active) - Number(a.active));
+      if (accounts.length === 0 && !bucket.unmeteredReason) return null;
+      return {
+        provider,
+        displayName: bucket.displayName,
+        billing: bucket.billing,
+        unmeteredReason: bucket.unmeteredReason,
+        accounts,
+      };
+    })
+    .filter((entry): entry is UsageProviderGroupView => entry !== null);
+}
+
+export function collectStaleUsageTargets(
+  groups: readonly UsageProviderGroupView[],
+  offline: boolean,
+  extraFailedTargets: readonly string[] = [],
+): string[] {
+  if (offline) return [];
+  const seen = new Set<string>();
+  const targets: string[] = [];
+  const add = (label: string) => {
+    const trimmed = label.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    targets.push(trimmed);
+  };
+  for (const label of extraFailedTargets) {
+    add(label);
+  }
+  for (const group of groups) {
+    for (const account of group.accounts) {
+      if (account.stale && !account.billingInactive) {
+        add(account.hostName || group.displayName);
+      }
+    }
+  }
+  return targets;
+}
+
+export function buildUsageProviderOptions(
+  inputs: readonly MultiHostLimitsInput[],
+  report: UsageReport | undefined,
+  providers: readonly UsageProviderDescriptor[],
+): UsageProviderDescriptor[] {
+  const seen = new Set<string>();
+  const list: UsageProviderDescriptor[] = [];
+  const push = (id: string, displayName?: string) => {
+    const trimmed = id.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    list.push({
+      id: trimmed,
+      displayName: displayName || resolveProviderDisplayName(trimmed, providers),
+    });
+  };
+  for (const p of providers) {
+    push(p.id, p.displayName);
+  }
+  for (const input of inputs) {
+    for (const entry of input.data.summary?.entries ?? []) {
+      push(entry.provider, entry.displayName);
+    }
+    for (const window of input.data.windows) {
+      push(window.provider);
+    }
+  }
+  for (const s of report?.series.provider ?? []) {
+    push(s.key, s.label);
+  }
+  return list;
+}
+
+export function formatUsageRangeDates(
+  range: UsageOverlayRange,
+  now = new Date(),
+): { from: string; to: string } {
+  const to = localToday(now);
+  if (range === "day") return { from: to, to };
+  if (range === "week") return { from: shiftDay(to, -6), to };
+  return { from: `${to.slice(0, 8)}01`, to };
+}
+
+export function formatCompactTokens(n: number, lang: UiLanguage = "ko"): string {
+  if (lang === "ko") {
+    if (n < 10_000) return Math.round(n).toLocaleString("ko-KR");
+    const man = n / 10_000;
+    const digits = n < 1_000_000 ? 1 : 0;
+    return `${man.toFixed(digits).replace(/\.0$/, "")}만`;
+  }
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M`;
+  if (n >= 1e3) return `${Math.round(n / 1e3)}k`;
+  return String(Math.round(n));
+}
+
+export function resolveTotalsTokens(totals: UsageTotals): number {
+  if (typeof totals.totalTokens === "number" && Number.isFinite(totals.totalTokens)) {
+    return totals.totalTokens;
+  }
+  return (
+    totals.inputTokens + totals.outputTokens + totals.cacheReadTokens + totals.cacheWriteTokens
+  );
+}
+
+export function isAllUsageUnpriced(totals: UsageTotals): boolean {
+  if (totals.costStatus === "unknown") return true;
+  return (
+    (totals.resolvedCostUsd === null || totals.resolvedCostUsd === undefined) &&
+    totals.costUsd === 0 &&
+    totals.unpricedTurns > 0
+  );
+}
+
+export function computeTokenBreakdown(totals: UsageTotals) {
+  return {
+    input: totals.inputTokens,
+    output: totals.outputTokens,
+    cache: totals.cacheReadTokens + totals.cacheWriteTokens,
+  };
+}
+
+export function computeProviderReportGroups(
+  report: UsageReport,
+  providers: readonly UsageProviderDescriptor[],
+  providerFilter: string,
+): UsageReportProviderCard[] {
+  const providerSeries = (report.series.provider ?? []).filter(
+    (s) => !providerFilter || s.key === providerFilter,
+  );
+  const totalCost = providerSeries.reduce((sum, s) => sum + s.costUsd, 0);
+  const totalTokens = providerSeries.reduce((sum, s) => sum + s.tokens, 0);
+  const models = report.series.model ?? [];
+
+  return providerSeries.map((entry) => ({
+    key: entry.key,
+    displayName: entry.label || resolveProviderDisplayName(entry.key, providers),
+    costUsd: entry.costUsd,
+    tokens: entry.tokens,
+    ratio:
+      totalCost > 0 ? entry.costUsd / totalCost : totalTokens > 0 ? entry.tokens / totalTokens : 0,
+    models: providerFilter ? models : [],
+  }));
+}
+
+export function computeEarliestCooldownSeconds(
+  groups: readonly UsageProviderGroupView[],
+  nowMs: number,
+): number | null {
+  let minSeconds: number | null = null;
+  let hasAny = false;
+  for (const group of groups) {
+    for (const account of group.accounts) {
+      if (account.billingInactive) continue;
+      hasAny = true;
+      const allowedAt = account.nextFetchAllowedAt ? Date.parse(account.nextFetchAllowedAt) : 0;
+      const remainingMs = Number.isFinite(allowedAt) ? allowedAt - nowMs : 0;
+      if (remainingMs <= 0) return 0;
+      const secs = Math.ceil(remainingMs / 1000);
+      if (minSeconds === null || secs < minSeconds) {
+        minSeconds = secs;
+      }
+    }
+  }
+  return hasAny ? minSeconds : null;
+}
+
+export function formatShortClock(iso: string | null | undefined, lang: UiLanguage = "ko"): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const text = new Date(ms).toLocaleTimeString(lang === "ko" ? "ko-KR" : "en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  return lang === "ko" ? `${text}에 잼` : `measured ${text}`;
+}
