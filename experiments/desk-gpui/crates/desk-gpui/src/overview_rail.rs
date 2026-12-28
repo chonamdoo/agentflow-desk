@@ -138,6 +138,7 @@ impl DeskApp {
     pub(super) fn render_header_actions(
         &self,
         viewport_width: f32,
+        sidebar_open: bool,
         confirm_count: usize,
         unread: bool,
         palette: &'static ThemePalette,
@@ -216,6 +217,20 @@ impl DeskApp {
             .flex_shrink_0()
             .items_center()
             .gap(px(space::S1U))
+            .when(!sidebar_open, |row| {
+                row.child(
+                    render_toolbar_icon_button(
+                        "header-usage-btn",
+                        IconName::History,
+                        UiCopyKey::SidebarUsage.text(lang),
+                        palette,
+                    )
+                    .when(self.usage_overlay.open, |button| button.bg(rgba(palette.sel)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_usage_overlay(cx);
+                    })),
+                )
+            })
             .child(
                 render_toolbar_icon_button(
                     "header-toggle-overview-btn",
@@ -280,7 +295,7 @@ impl DeskApp {
             )
     }
 
-    fn host_place(&self) -> String {
+    pub(super) fn host_place(&self) -> String {
         let computer = self
             .active_host_profile()
             .map(|profile| profile.label.as_str())

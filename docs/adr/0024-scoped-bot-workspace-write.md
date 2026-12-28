@@ -1,11 +1,11 @@
 # ADR-0024: 범위 지정 봇 작업 폴더 쓰기(B+ 계획) 및 격리 작업 공간 경계
 
 - **상태**: 채택 (Accepted)
-- **날짜**: 2026-12-05 (2026-12-08 개정: 저장소 트리 `cwd`의 봇 쓰기를 닫음, §2.5)
+- **날짜**: 2026-12-05 (2026-12-08 개정: 저장소 트리 `cwd`의 봇 쓰기를 닫음, §2.5 · 2026-12-28 부분 개정: 비-Git 프로젝트 연결 폴더의 봇 쓰기를 닫고 격리 출처를 강제, P0-00a)
 - **적용 범위**: `server-rs` (`af-desk-db`, `af-desk-server`), Mac GPUI (`desk-protocol`, `desk-gpui`), Web (`app/apps/web`, `app/packages/contracts`)
 - **관련 ADR**: [`ADR-0001`](0001-coding-and-design-principles.md), [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0008`](0008-design-system-ssot-and-shared-components.md), [`ADR-0012`](0012-unified-agent-instructions-and-workspace-permission-defaults.md), [`ADR-0023`](0023-large-codebase-context-scoping-and-harness-boundaries.md), [`ADR-0027`](0027-desk-capability-flags-and-fail-closed-gate.md), [`ADR-0033`](0033-agent-shapes-measurement-first-adoption.md)
 
-**결정 한 줄:** 봇의 파일 수정 권한은 기본 닫힘(`read_only`)과 작업 폴더 한정 쓰기(`workspace_write`) 2단계(`BotWriteMode`)로만 노출하고, 실제 쓰기 허용 여부와 작업 디렉터리 격리·단일 쓰기 잠금은 `server-rs` Class A 코어(`ResolvedPermission::for_bot_turn`, `workspace_isolation`)가 결정적으로 강제한다. `cwd`가 저장소 트리이거나 종류를 확인하지 못한 턴에는 `workspace_write` 봇에도 쓰기를 주지 않는다(`resolve_bot_turn_permission`, 2026-12-08 개정, §2.5).
+**결정 한 줄:** 봇의 파일 수정 권한은 기본 닫힘(`read_only`)과 작업 폴더 한정 쓰기(`workspace_write`) 2단계(`BotWriteMode`)로만 노출하고, 실제 쓰기 허용 여부와 작업 디렉터리 격리·단일 쓰기 잠금은 `server-rs` Class A 코어(`ResolvedPermission::for_bot_turn`, `workspace_isolation`)가 결정적으로 강제한다. `cwd`가 저장소 트리이거나 프로젝트에 연결된 비-Git 폴더이거나 서버가 배정한 격리 공간임이 확인되지 않은 턴에는 `workspace_write` 봇에도 쓰기를 주지 않는다(`resolve_bot_turn_permission`, 2026-12-08 · 2026-12-28 개정, §2.5).
 
 ---
 
@@ -51,7 +51,7 @@ Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션
 `BotWriteMode::WorkspaceWrite`가 설정된 봇이라도 다음 컨텍스트는 무조건 `TurnPermissionPolicy::ReadOnly`로 강제 하향(fail-closed)한다.
 
 - **항상 `ReadOnly`**: `Routine`(예약 실행), `DeepDrillPass1`, `DeepDrillPass2`, `Subagent`, `Session`의 `plan_mode == true` 또는 세션 자체가 읽기 전용인 경우, `Room`의 비타깃 다중 홉(`targeted_single == false`) 또는 딥드릴.
-- **`BotWorkspaceWrite` 허용**: `Direct` 1:1 대화, 쓰기 가능 세션의 `@봇` 핸드오프(`plan_mode == false`), 그룹 룸의 단일 타깃 비딥드릴 턴(`targeted_single == true && !is_deep_drill`). 세 경우 모두 `cwd` 종류가 `Isolated`일 때만이다. `RepoTree`나 `Unverified`이면 `ReadOnly`로 내린다(2026-12-08 개정, §2.5).
+- **`BotWorkspaceWrite` 허용**: `Direct` 1:1 대화, 쓰기 가능 세션의 `@봇` 핸드오프(`plan_mode == false`), 그룹 룸의 단일 타깃 비딥드릴 턴(`targeted_single == true && !is_deep_drill`). 세 경우 모두 `cwd` 종류가 서버가 해당 봇·방·세션에 배정한 실제 격리 공간(`Isolated`)일 때만이다. `RepoTree`, 비-Git 프로젝트 연결 폴더, 출처 미확인 또는 `Unverified`이면 `ReadOnly`로 내린다(2026-12-08 개정, 2026-12-28 P0-00a 부분 개정, §2.5).
 
 ### 2.4 3종 프로바이더 강제 매핑 및 단일 쓰기 잠금
 
@@ -65,13 +65,15 @@ Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션
 
 §2.2~§2.4가 연 쓰기는 `cwd` 종류가 `Isolated`일 때만 적용한다. `cwd`가 저장소 트리이거나 종류를 확인하지 못하면 Claude·Codex 봇 턴은 읽기 전용으로 돌고 AGY 봇 턴은 거절한다. 결정의 근거와 견준 대안은 [`ADR-0033`](0033-agent-shapes-measurement-first-adoption.md) §5의 H4(`:447`)와 H5(`:486`)에 있다. AGY 거절은 H4의 후속 결정(`:476`)이다. 후속 의무는 같은 문서 §5.6의 H5 (가)(`:527-534`)와 H4 (나)(`:536-550`)다. 이 절은 그 결정을 구현한 코드가 하는 일을 적는다. 아래 `파일:줄`은 `origin/main`의 `f5f3064e6` 기준이다. 크레이트를 따로 적지 않은 경로는 `server-rs/crates/af-desk-server/src/` 아래다.
 
+- **2026-12-28 부분 개정 (P0-00a: 비-Git 프로젝트 연결 폴더 쓰기 차단):** `Isolated → BotWorkspaceWrite`는 해당 봇·방·세션에 서버가 직접 배정한 격리 작업 공간(`BotCwdProvenance::Isolated`)으로 검증된 경우에만 적용한다. `RepoTree` 판정을 먼저 유지한 뒤, 프로젝트에 연결된 폴더와 그 하위 경로(`BotCwdProvenance::ProjectBound`), 출처 미확인(`BotCwdProvenance::Unknown`), 경로 불일치·심볼릭 링크·실행 직전 사라지거나 변조된 경로는 모두 `BotCwdKind::Unverified`로 분류한다. 기존 봇의 저장된 `writeMode=workspace_write`와 `BotWriteScopeReason::WorkspaceUnverified` 응답 형식은 바꾸지 않으며, 비-Git 프로젝트 폴더에서는 첫 호출부터 `ResolvedPermission::for_bot`으로 낮춘다(Claude·Codex는 읽기 전용, 읽기 전용 잠금이 꺼진 AGY는 실행 전 거절). 1:1 대화(`planned_turn_cwd`), 세션 `@봇`(`session_runner.rs` · `bot_shared.rs`), 그룹 룸(`room_runner.rs`), 실행 패스 재검증(`narrow_bot_cwd_kind`), `effectiveWriteScope.direct`/`answeredBy`가 같은 판정을 공유한다.
+
 **`cwd` 종류.** `BotCwdKind`(`workspace_isolation.rs:301-306`)는 셋이다.
 
 | 종류 | 조건 | 쓰기 가능 맥락(§2.3)의 턴 |
 |---|---|---|
 | `RepoTree` | `cwd`에 `.agent-flow` 항목이 있다. 또는 `cwd`나 그 조상 디렉터리의 `.git`이 저장소 표지다. 표지는 `HEAD` 파일이나 `objects` 디렉터리를 가진 디렉터리, 또는 `gitdir:`로 시작하는 8,192바이트 이하 파일이다(`has_git_worktree_marker`, `:257-282`) | Claude·Codex는 읽기 전용, AGY는 거절 |
-| `Unverified` | 항목 확인이 "없음"이 아닌 오류로 끝났다. `.git` 이름의 항목이 있는데 위 표지가 아니다. 경로를 풀다가 오류가 났다. 실행하려는 `cwd`가 디렉터리가 아니다. 사전 검사에서 데이터 디렉터리를 알 수 없다 | `RepoTree`와 같다 |
-| `Isolated` | 위 어느 것도 아니다 | `BotWorkspaceWrite` |
+| `Unverified` | 항목 확인이 "없음"이 아닌 오류로 끝났다. `.git` 이름의 항목이 있는데 위 표지가 아니다. 경로를 풀다가 오류가 났다. 실행하려는 `cwd`가 디렉터리가 아니다. 사전 검사에서 데이터 디렉터리를 알 수 없다. **(2026-12-28 P0-00a 개정)** 프로젝트에 연결된 비-Git 폴더와 그 하위 경로(`BotCwdProvenance::ProjectBound`), 출처 미확인(`BotCwdProvenance::Unknown`), 경로 불일치·심볼릭 링크·권한/소유자/소유권 기록(`.owner`) 검증 실패 경로다 | `RepoTree`와 같다 |
+| `Isolated` | 위 어느 것도 아니고, **(2026-12-28 P0-00a 개정)** 서버가 해당 봇·방·세션에 직접 배정한 격리 작업 공간(`BotCwdProvenance::Isolated`)으로 검증된 경로다 | `BotWorkspaceWrite` |
 
 - `.agent-flow`는 `cwd` 자신에서만 찾고 `.git`은 `cwd`와 모든 조상에서 찾는다(`classify_cwd_path_with`, `:326-347`). `cwd`의 하위 폴더는 보지 않는다.
 - 조상을 모두 보므로 표지 하나가 넓게 닫는다. 격리 작업 공간은 `$DATA_DIR`의 부모 아래에 있다(`sibling_workspace_root`, `:164-176`). 그 조상 가운데 하나에 저장소 표지가 있으면(예: 홈 디렉터리를 저장소로 쓰는 기기) 1:1 봇 폴더, 그룹 룸 폴더, 세션 스크래치 폴더가 모두 `RepoTree`가 된다. 닫히는 것은 격리 작업 공간의 턴과, 그 조상 아래에 `cwd`가 있는 턴이다. 그런 턴의 쓰기는 닫히고 `workspace_write` AGY 봇의 턴은 거절된다. 바인딩한 폴더나 세션 `cwd`가 그 조상 밖에 있으면(예: 다른 볼륨의 프로젝트) 그 턴은 조상 판정에 걸리지 않는다(`:333-345`). 이런 기기가 얼마나 있는지는 재지 않았다.
@@ -105,7 +107,7 @@ Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션
 첫째 원인은 종류 판정이 `cwd` 자신과 조상만 본다는 것이다(`workspace_isolation.rs:326-347`, `:370-383`). `cwd` 아래의 항목(하위 폴더, 심볼릭 링크)은 보지 않는다. 그런데 Claude·Codex는 `cwd` 전체에 대한 쓰기 인자를 받고, Desk가 만드는 인자에는 `cwd` 아래의 저장소나 `.git`·`.agent-flow`를 빼는 규칙이 없다(`providers/claude.rs:1102-1117`, `providers/codex.rs:265-271`). `Isolated`로 판정된 `cwd` 아래에 저장소가 있으면 이 개정이 닫으려던 쓰기가 남는다. 아래 1~3번이 이 원인에서 나온다.
 
 1. **격리 폴더 안의 중첩 저장소.** 격리 폴더 안에 `sub/.git`이 있어도 `cwd` 종류는 `Isolated`다. `design/SPEC/CONTRACTS.md:1407`은 중첩된 `.git`·`.agent-flow` 쓰기 차단을 전 플랫폼에서 동등하게 집행한다고 정하므로 계약과의 차이가 남는다. 두 CLI가 스스로 막는지는 `[미확인]`이다. AGY는 위의 보호 이름으로 막는다.
-2. **저장소가 아닌 프로젝트 폴더가 저장소들을 품은 경우.** 프로젝트는 git 저장소가 아니어도 등록된다(`af-desk-db/src/write.rs:375`는 `is_git_repo`를 값으로 적을 뿐이다). 그런 상위 폴더를 봇에 바인딩하면 판정은 `Isolated`이고, Claude·Codex 봇의 쓰기 인자는 그 아래 저장소들의 작업 트리와 `.agent-flow/`까지 덮는다. AGY 봇도 보호 이름이 없는 경로, 곧 그 저장소들의 작업 트리 파일은 쓴다. `design/SPEC/CONTRACTS.md:1351`과 ADR-0033 H4 (나)(`:458`)에 어긋난다.
+2. **저장소가 아닌 프로젝트 폴더가 저장소들을 품은 경우.** **(2026-12-28 P0-00a 개정으로 해소)** 이전에는 프로젝트가 git 저장소가 아니어도(`af-desk-db/src/write.rs:375`) 상위 폴더 판정이 `Isolated`여서 그 아래 저장소들의 작업 트리와 `.agent-flow/`에 쓰기가 열렸다. 2026-12-28 개정부터 비-Git 프로젝트 연결 폴더는 `BotCwdProvenance::ProjectBound`로 판정돼 `Unverified`로 닫힌다(Claude·Codex는 읽기 전용, 읽기 전용 잠금이 꺼진 AGY는 실행 전 거절).
 3. **`Isolated` `cwd` 안에 저장소를 가리키는 심볼릭 링크가 있는 경우.** 판정은 `cwd` 자신의 링크만 푼다. Claude의 `Edit(//<canon_cwd>/**)` 규칙과 Codex의 샌드박스가 링크를 따라간 경로를 막는지는 `[미확인]`이다(ADR-0033 `:491`도 두 CLI의 심볼릭 링크 처리를 미확인으로 둔다). Codex 봇이 턴 안에서 그런 링크를 만들 수 있다는 것은 `[추정]`이다. 그룹 룸 폴더는 그 룸의 봇들이 함께 쓴다(`workspace_isolation.rs:221-223`). AGY는 대상 경로를 풀어 `cwd` 안인지 보므로(`agy_acp.rs:726-734`) 이 경우에 해당하지 않는다.
 
 둘째 원인은 AGY의 보호 이름 검사가 대상 경로의 구성 요소만 본다는 것이다(`agy_acp.rs:752-786`).
@@ -144,3 +146,4 @@ Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션
 ## 5. 개정 기록
 
 - **2026-12-08 (저장소 트리 `cwd`의 쓰기 닫음):** §2.5를 새로 더했다. 고친 곳은 머리말의 날짜·관련 ADR·결정 한 줄, §2.2의 바인딩된 1:1 봇 행과 표 아래 문단, §2.3의 허용 목록, §2.4의 Claude·Codex·AGY·재개 바인딩 해시 줄, §3의 표 아래 문장, §4다. 이전 판은 바인딩된 프로젝트 디렉터리와 쓰기 가능한 세션의 `cwd`에서 세 프로바이더 모두에 쓰기를 열었다. 이 개정 뒤로 그 쓰기는 `cwd` 종류가 `Isolated`일 때만 남는다. 근거는 ADR-0033의 사람 결정 H4 (나)와 H5 (가), 그리고 H4의 후속 결정(AGY 거절)이다. 구현은 `design/SPEC/notes/adr-0033-implementation-plan.md`의 WP-6이고 이 개정문은 WP-7이다.
+- **2026-12-28 (P0-00a: 비-Git 프로젝트 원본 쓰기 차단):** §2.3과 §2.5를 부분 개정해 `Isolated → BotWorkspaceWrite`를 서버가 배정한 실제 격리 작업 공간(`BotCwdProvenance::Isolated`)으로 제한하고, `.git`이 없어도 프로젝트에 연결된 폴더와 하위 경로(`ProjectBound`), 출처 미확인(`Unknown`), 심볼릭 링크 우회·경로 불일치·실행 시점 변조 경로를 `BotCwdKind::Unverified`로 강제했다. 기존 `BotWriteScopeReason` 열거값과 저장된 `writeMode` 설정은 유지한다. 근거는 [`ADR-0043`](0043-project-improvement-system.md) §1.2다.

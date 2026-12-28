@@ -245,6 +245,36 @@ pub fn brand_logo(size_px: f32) -> gpui::Img {
         .flex_shrink_0()
 }
 
+const BRAND_RING_SM_PATH: &str = "brand/nara-ring-sm.svg";
+const BRAND_RING_LG_PATH: &str = "brand/nara-ring-lg.svg";
+const BRAND_RING_SM_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><clipPath id="c"><path d="M64 2 C92 2 104 2 114 9 C125 17 126 29 126 64 C126 99 125 111 114 119 C104 126 92 126 64 126 C36 126 24 126 14 119 C3 111 2 99 2 64 C2 29 3 17 14 9 C24 2 36 2 64 2 Z"/></clipPath></defs><path clip-path="url(#c)" d="M64 2 C92 2 104 2 114 9 C125 17 126 29 126 64 C126 99 125 111 114 119 C104 126 92 126 64 126 C36 126 24 126 14 119 C3 111 2 99 2 64 C2 29 3 17 14 9 C24 2 36 2 64 2 Z" fill="none" stroke="currentColor" stroke-width="10.67"/></svg>"#;
+const BRAND_RING_LG_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><clipPath id="c"><path d="M64 2 C92 2 104 2 114 9 C125 17 126 29 126 64 C126 99 125 111 114 119 C104 126 92 126 64 126 C36 126 24 126 14 119 C3 111 2 99 2 64 C2 29 3 17 14 9 C24 2 36 2 64 2 Z"/></clipPath></defs><path clip-path="url(#c)" d="M64 2 C92 2 104 2 114 9 C125 17 126 29 126 64 C126 99 125 111 114 119 C104 126 92 126 64 126 C36 126 24 126 14 119 C3 111 2 99 2 64 C2 29 3 17 14 9 C24 2 36 2 64 2 Z" fill="none" stroke="currentColor" stroke-width="4.57"/></svg>"#;
+
+pub fn brand_logo_with_ring(size_px: f32, palette: &crate::theme::ThemePalette) -> Div {
+    let mut wrap = div()
+        .relative()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .child(brand_logo(size_px));
+    if (palette.mkl & 0xff) != 0 {
+        let ring_path = if size_px <= 32.0 {
+            BRAND_RING_SM_PATH
+        } else {
+            BRAND_RING_LG_PATH
+        };
+        wrap = wrap.child(
+            svg()
+                .path(ring_path)
+                .absolute()
+                .top_0()
+                .left_0()
+                .size(px(size_px))
+                .text_color(gpui::rgba(palette.mkl)),
+        );
+    }
+    wrap
+}
+
 pub fn bot_shape_icon(shape_index: usize, size_px: f32) -> IconName {
     if size_px <= 22.0 {
         IconName::BotCharacterSm
@@ -295,6 +325,12 @@ pub fn bot_character_avatar(
 
 impl AssetSource for DeskAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == BRAND_RING_SM_PATH {
+            return Ok(Some(Cow::Borrowed(BRAND_RING_SM_SVG)));
+        }
+        if path == BRAND_RING_LG_PATH {
+            return Ok(Some(Cow::Borrowed(BRAND_RING_LG_SVG)));
+        }
         if let Some((_, bytes)) = crate::bot_avatars::PRESET_ASSETS
             .iter()
             .flatten()
@@ -321,6 +357,7 @@ impl AssetSource for DeskAssets {
                     .flatten()
                     .map(|(path, _)| *path),
             )
+            .chain([BRAND_RING_SM_PATH, BRAND_RING_LG_PATH])
             .filter(|asset_path| {
                 prefix.is_empty()
                     || asset_path
@@ -388,6 +425,13 @@ mod tests {
     fn embedded_assets_list_missing_path_and_bot_shape_boundaries() {
         let assets = DeskAssets;
         assert_eq!(assets.list("profiles").unwrap().len(), 32);
+        assert_eq!(assets.list("brand").unwrap().len(), 2);
+        for path in [BRAND_RING_SM_PATH, BRAND_RING_LG_PATH] {
+            let svg = assets.load(path).unwrap().unwrap();
+            let text = std::str::from_utf8(svg.as_ref()).expect("utf8 ring svg");
+            assert!(text.contains("clipPath"));
+            assert!(text.contains("currentColor"));
+        }
         let mut unique = HashSet::new();
         for i in 0..16 {
             assert!(!crate::bot_avatars::PRESET_NAMES[i].is_empty());

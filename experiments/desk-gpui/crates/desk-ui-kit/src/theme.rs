@@ -511,6 +511,18 @@ pub mod nara_layout {
     pub const MODEL_PICKER_EFFORT_WIDTH_PX: f32 = 136.0;
     pub const MODEL_PICKER_LIST_MAX_HEIGHT_PX: f32 = 280.0;
     pub const MODEL_PICKER_BODY_MIN_HEIGHT_PX: f32 = 220.0;
+    pub const USAGE_OVERLAY_WIDTH_PX: f32 = dim::legacy::D760;
+    pub const USAGE_OVERLAY_HEIGHT_PX: f32 = dim::legacy::D680;
+    pub const USAGE_OVERLAY_MARGIN_PX: f32 = space::S4U;
+    pub const USAGE_FILTER_MAX_WIDTH_PX: f32 = dim::legacy::D160;
+    pub const USAGE_FILTER_MENU_WIDTH_PX: f32 = dim::legacy::D240;
+    pub const USAGE_CARD_MIN_WIDTH_PX: f32 = dim::legacy::D280;
+    pub const USAGE_LIMIT_BAR_HEIGHT_PX: f32 = space::S1_5U;
+    pub const USAGE_LIMIT_TICK_WIDTH_PX: f32 = border::THICK;
+    pub const USAGE_LIMIT_TICK_HALF_OFFSET_PX: f32 = -border::HAIRLINE;
+    pub const USAGE_LIMIT_TICK_HEIGHT_PX: f32 = space::S3_5U;
+    pub const USAGE_DAILY_CHART_HEIGHT_PX: f32 = 72.0;
+    pub const USAGE_DAILY_BAR_MAX_WIDTH_PX: f32 = space::legacy::PX40;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ShellBreakpoint {
