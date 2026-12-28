@@ -26,6 +26,7 @@ struct PinFile {
 
 #[derive(Debug)]
 pub(super) struct Pin {
+    source: &'static str,
     name: String,
     version: Option<String>,
     digest: String,
@@ -34,8 +35,13 @@ pub(super) struct Pin {
 }
 
 impl Pin {
-    pub(super) fn from_manifest(skill: PinManifestSkill, version: Option<String>) -> Self {
+    pub(super) fn from_manifest(
+        skill: PinManifestSkill,
+        source: &'static str,
+        version: Option<String>,
+    ) -> Self {
         Self {
+            source,
             name: skill.name,
             version,
             digest: skill.sha256,
@@ -620,7 +626,7 @@ fn selected_pins<'a>(text: &str, pins: &'a [Pin], reviewed: &[String]) -> Vec<&'
     let explicit =
         text.starts_with("/skill ") || pins.iter().any(|pin| named_request(text, &pin.name));
     pins.iter()
-        .filter(|pin| reviewed.contains(&pin.name))
+        .filter(|pin| pin.source == "reviewed" && reviewed.contains(&pin.name))
         .filter(|pin| {
             if explicit {
                 named_request(text, &pin.name)

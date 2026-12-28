@@ -687,3 +687,196 @@ fn trust_key_add_hands_a_compiled_in_key_file_to_af_and_removes_the_temp_file() 
     );
     assert_eq!(af.calls(), ["trust-key add"]);
 }
+
+#[test]
+fn interrupted_sync_leaves_healthy_cache_and_applied_release_untouched() {
+    let fixture = Fixture::new("interrupted-sync");
+    fixture.publish_signed("alpha", "1.0.0", "a-v1", &[]);
+    fixture.publish_signed(
+        "alpha",
+        "1.1.0",
+        "a-v2",
+        &[("references/notes.md", b"notes-v2\n")],
+    );
+    fixture.activate(&["alpha@1.0.0"], 0, true);
+    let af = RecordingAf::new();
+    let service = synced(&fixture, &af);
+    service.run_once().expect("first run");
+
+    let v1_md_path = fixture
+        .data_dir
+        .join("skills-cache/releases/alpha/1.0.0/SKILL.md");
+    let v1_env_path = fixture
+        .data_dir
+        .join("skills-cache/releases/alpha/1.0.0.json");
+    let v1_md_before = fs::read(&v1_md_path).expect("v1 md");
+    let v1_env_before = fs::read(&v1_env_path).expect("v1 env");
+    af.clear();
+
+    fixture.activate(&["alpha@1.1.0"], 1, true);
+    struct InterruptSecondRead {
+        inner: af_skills_sync::transport::StdioTransport,
+        reads: usize,
+    }
+    impl af_skills_sync::transport::McpTransport for InterruptSecondRead {
+        fn call(
+            &mut self,
+            method: &str,
+            params: Value,
+            name_header: Option<&str>,
+        ) -> Result<Value, af_skills_sync::SyncError> {
+            if method == "resources/read" {
+                self.reads += 1;
+                if self.reads >= 2 {
+                    return Err(af_skills_sync::SyncError::Transport(
+                        "connection reset mid-sync".to_string(),
+                    ));
+                }
+            }
+            self.inner.call(method, params, name_header)
+        }
+    }
+    let mut interrupted = InterruptSecondRead {
+        inner: fixture.stdio_transport(),
+        reads: 0,
+    };
+    let report = service
+        .run_with_transport(&mut interrupted)
+        .expect("interrupted run");
+
+    assert!(report.applied.is_empty());
+    assert!(af.calls().is_empty());
+    assert_eq!(fs::read(&v1_md_path).expect("v1 md after"), v1_md_before);
+    assert_eq!(fs::read(&v1_env_path).expect("v1 env after"), v1_env_before);
+    assert!(
+        !fixture
+            .data_dir
+            .join("skills-cache/releases/alpha/1.1.0")
+            .exists()
+    );
+    let status = status_json(&service);
+    assert_eq!(status["state"], "error");
+    assert_eq!(status["applied"][0]["release"], "alpha@1.0.0");
+    assert!(first_rejection(&status).contains("connection reset"));
+}
+
+#[test]
+fn offline_sync_keeps_verified_cache_and_does_not_call_af() {
+    let fixture = Fixture::new("offline-sync");
+    fixture.publish_signed("alpha", "1.0.0", "offline-ok", &[]);
+    fixture.activate(&["alpha@1.0.0"], 0, true);
+    let af = RecordingAf::new();
+    let service = synced(&fixture, &af);
+    service.run_once().expect("initial run");
+
+    let v1_md_path = fixture
+        .data_dir
+        .join("skills-cache/releases/alpha/1.0.0/SKILL.md");
+    let v1_env_path = fixture
+        .data_dir
+        .join("skills-cache/releases/alpha/1.0.0.json");
+    let v1_md_before = fs::read(&v1_md_path).expect("v1 md");
+    let v1_env_before = fs::read(&v1_env_path).expect("v1 env");
+    af.clear();
+
+    struct OfflineTransport;
+    impl af_skills_sync::transport::McpTransport for OfflineTransport {
+        fn call(
+            &mut self,
+            _method: &str,
+            _params: Value,
+            _name_header: Option<&str>,
+        ) -> Result<Value, af_skills_sync::SyncError> {
+            Err(af_skills_sync::SyncError::Transport(
+                "network unreachable".to_string(),
+            ))
+        }
+    }
+    let mut offline = OfflineTransport;
+    let report = service
+        .run_with_transport(&mut offline)
+        .expect("offline run");
+
+    assert!(report.fault.expect("fault").contains("network unreachable"));
+    assert!(af.calls().is_empty());
+    assert_eq!(fs::read(&v1_md_path).expect("v1 md after"), v1_md_before);
+    assert_eq!(fs::read(&v1_env_path).expect("v1 env after"), v1_env_before);
+    assert_eq!(
+        service.verified_releases(),
+        vec![("alpha".to_string(), "1.0.0".to_string())]
+    );
+    let status = status_json(&service);
+    assert_eq!(status["state"], "error");
+    assert_eq!(status["applied"][0]["release"], "alpha@1.0.0");
+}
+
+#[test]
+fn tampered_cached_envelope_signature_is_never_reused_for_af_put() {
+    let fixture = Fixture::new("tampered-cached-env");
+    fixture.publish_signed("alpha", "1.0.0", "a", &[]);
+    fixture.activate(&["alpha@1.0.0"], 0, true);
+    let af = RecordingAf::new();
+    af.fail_puts_with(Some("temporary failure"));
+    let service = synced(&fixture, &af);
+    service.run_once().expect("seed cache");
+
+    let env_path = fixture
+        .data_dir
+        .join("skills-cache/releases/alpha/1.0.0.json");
+    let valid_bytes = fs::read(&env_path).expect("valid envelope");
+    let mut tampered: Value = serde_json::from_slice(&valid_bytes).expect("json");
+    let sig = tampered["sig"].as_str().expect("sig").to_string();
+    let flipped = if sig.starts_with('0') { "1" } else { "0" };
+    tampered["sig"] = json!(format!("{flipped}{}", &sig[1..]));
+    fs::write(&env_path, serde_json::to_vec(&tampered).expect("encode")).expect("write tampered");
+
+    af.fail_puts_with(None);
+    af.clear();
+    let mut probe = Probe::new(fixture.stdio_transport());
+    service.run_with_transport(&mut probe).expect("retry run");
+
+    assert!(probe.count("skills/get") >= 1);
+    assert!(probe.count("resources/read") >= 1);
+    let puts = af.puts();
+    assert_eq!(puts.len(), 1);
+    let applied_env = ReleaseEnvelope::parse(&puts[0].signature).expect("applied envelope");
+    applied_env
+        .verify(&[fixture.public()])
+        .expect("re-verified envelope signature");
+}
+
+#[test]
+fn tampered_cached_envelope_manifest_is_reverified_and_recovered() {
+    let fixture = Fixture::new("tampered-cached-manifest");
+    fixture.publish_signed("alpha", "1.0.0", "a", &[]);
+    fixture.activate(&["alpha@1.0.0"], 0, true);
+    let af = RecordingAf::new();
+    af.fail_puts_with(Some("temporary failure"));
+    let service = synced(&fixture, &af);
+    service.run_once().expect("seed cache");
+
+    let env_path = fixture
+        .data_dir
+        .join("skills-cache/releases/alpha/1.0.0.json");
+    let valid_bytes = fs::read(&env_path).expect("valid envelope");
+    let mut tampered: Value = serde_json::from_slice(&valid_bytes).expect("json");
+    tampered["manifest"]["description"] = json!("tampered-description");
+    fs::write(&env_path, serde_json::to_vec(&tampered).expect("encode")).expect("write tampered");
+
+    af.fail_puts_with(None);
+    af.clear();
+    let mut probe = Probe::new(fixture.stdio_transport());
+    let report = service.run_with_transport(&mut probe).expect("retry run");
+
+    assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+    assert!(probe.count("skills/get") >= 1);
+    assert!(probe.count("resources/read") >= 1);
+    let puts = af.puts();
+    assert_eq!(puts.len(), 1);
+    let applied_env = ReleaseEnvelope::parse(&puts[0].signature).expect("applied envelope");
+    applied_env
+        .verify(&[fixture.public()])
+        .expect("re-verified envelope signature");
+    let recovered_bytes = fs::read(&env_path).expect("recovered envelope");
+    assert_eq!(recovered_bytes, valid_bytes);
+}

@@ -648,3 +648,253 @@ async fn scoped_phone_proposals_drop_only_the_bots_of_other_projects() {
     }
     server.shutdown().await;
 }
+
+fn rpc_batch(store: &Path, args: &[&str], requests: &[Value]) -> Vec<Value> {
+    use std::io::Write;
+    let mut child = Command::new(desk_skills())
+        .args(["--store", s(store), "--channel", CHANNEL])
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn desk-skills");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        for req in requests {
+            writeln!(stdin, "{req}").expect("write rpc");
+        }
+    }
+    let output = child.wait_with_output().expect("wait desk-skills");
+    assert!(output.status.success(), "desk-skills exited unsuccessfully");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("json rpc reply"))
+        .collect()
+}
+
+#[tokio::test]
+async fn version_replacement_revocation_tamper_and_offline_preserve_cache_and_history() {
+    let env = Env::new("lifecycle-4182");
+    env.publish("alpha", "1.0.0", "alpha-body-v1");
+    env.publish("alpha", "1.1.0", "alpha-body-v2");
+    env.publish("beta", "1.0.0", "beta-body-v1");
+    env.activate("alpha@1.0.0", 0);
+    env.write_config();
+    let server = env.start().await;
+    let port = server.port();
+
+    wait_for_status(port, |body| {
+        body["applied"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["release"] == "alpha@1.0.0"))
+    })
+    .await;
+
+    let v1_md_path = env.home.join("skills-cache/releases/alpha/1.0.0/SKILL.md");
+    let v1_env_path = env.home.join("skills-cache/releases/alpha/1.0.0.json");
+    let v1_md_bytes = fs::read(&v1_md_path).expect("v1 md");
+    let v1_env_bytes = fs::read(&v1_env_path).expect("v1 env");
+
+    cli(&[
+        "channel",
+        "set",
+        "--store",
+        s(&env.store),
+        "--channel",
+        CHANNEL,
+        "--set",
+        "alpha@1.1.0",
+        "--set",
+        "beta@1.0.0",
+        "--expect-revision",
+        "1",
+        "--key",
+        s(&env.private_key),
+    ]);
+    let (code, run) = http(port, Method::POST, "/api/skills/sync/run", None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(run["status"]["state"], "ok");
+    assert_eq!(run["status"]["lastAcceptedRevision"], 2);
+    assert_eq!(run["status"]["applied"][0]["release"], "alpha@1.1.0");
+    assert_eq!(run["status"]["applied"][1]["release"], "beta@1.0.0");
+    assert_eq!(fs::read(&v1_md_path).expect("retained v1 md"), v1_md_bytes);
+    assert_eq!(
+        fs::read(&v1_env_path).expect("retained v1 env"),
+        v1_env_bytes
+    );
+
+    let v1_uri = "skill://desk/releases/1.0.0/alpha/SKILL.md";
+    let pre_revoke = rpc_batch(
+        &env.store,
+        &[],
+        &[json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":v1_uri}})],
+    );
+    assert!(
+        pre_revoke[0]["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("v1 text")
+            .contains("alpha-body-v1")
+    );
+
+    cli(&[
+        "channel",
+        "revoke",
+        "--store",
+        s(&env.store),
+        "--channel",
+        CHANNEL,
+        "--release",
+        "alpha@1.0.0",
+        "--reason",
+        "security-rotation",
+        "--expect-revision",
+        "2",
+        "--key",
+        s(&env.private_key),
+    ]);
+    cli(&[
+        "channel",
+        "revoke",
+        "--store",
+        s(&env.store),
+        "--channel",
+        CHANNEL,
+        "--release",
+        "beta@1.0.0",
+        "--reason",
+        "active-revoke",
+        "--expect-revision",
+        "3",
+        "--key",
+        s(&env.private_key),
+    ]);
+    let (code, rev_run) = http(port, Method::POST, "/api/skills/sync/run", None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(rev_run["status"]["state"], "ok");
+    assert_eq!(rev_run["status"]["lastAcceptedRevision"], 4);
+    assert!(!v1_md_path.exists());
+    assert!(
+        !env.home
+            .join("skills-cache/releases/beta/1.0.0/SKILL.md")
+            .exists()
+    );
+    assert_eq!(rev_run["status"]["applied"][0]["release"], "alpha@1.1.0");
+    assert!(
+        rev_run["status"]["removed"]
+            .as_array()
+            .expect("removed")
+            .iter()
+            .any(|row| row["release"] == "beta@1.0.0" && row["reason"] == "revoked"),
+        "{rev_run}"
+    );
+
+    let post_revoke = rpc_batch(
+        &env.store,
+        &[],
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"skills/get","params":{"uri":v1_uri}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":v1_uri}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"skills_get","arguments":{"id":"alpha","version":"1.0.0"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"skills_get","arguments":{"id":"beta"}}}),
+        ],
+    );
+    assert_eq!(post_revoke.len(), 4, "{post_revoke:?}");
+    let reply_ids: Vec<i64> = post_revoke
+        .iter()
+        .map(|reply| reply["id"].as_i64().expect("reply id"))
+        .collect();
+    assert_eq!(reply_ids, vec![1, 2, 3, 4], "{post_revoke:?}");
+    for reply in &post_revoke {
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+
+    let v2_md_path = env.home.join("skills-cache/releases/alpha/1.1.0/SKILL.md");
+    let v2_env_path = env.home.join("skills-cache/releases/alpha/1.1.0.json");
+    let v2_md_before = fs::read(&v2_md_path).expect("v2 md");
+    let v2_env_before = fs::read(&v2_env_path).expect("v2 env");
+
+    env.publish("alpha", "1.2.0", "alpha-body-v3");
+    env.activate("alpha@1.2.0", 4);
+    let tamper_target = env.store.join("releases/alpha/1.2.0/files/SKILL.md");
+    let mut tampered = fs::read(&tamper_target).expect("v3 bytes");
+    tampered[0] ^= 0x01;
+    fs::set_permissions(&tamper_target, fs::Permissions::from_mode(0o644)).expect("chmod");
+    fs::write(&tamper_target, &tampered).expect("write 1-byte tamper");
+
+    let (code, tamper_run) = http(port, Method::POST, "/api/skills/sync/run", None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(tamper_run["status"]["state"], "error");
+    assert_eq!(tamper_run["status"]["applied"][0]["release"], "alpha@1.1.0");
+    assert_eq!(fs::read(&v2_md_path).expect("v2 md intact"), v2_md_before);
+    assert_eq!(
+        fs::read(&v2_env_path).expect("v2 env intact"),
+        v2_env_before
+    );
+    assert!(!env.home.join("skills-cache/releases/alpha/1.2.0").exists());
+
+    let moved_store = env.root.join("store-offline");
+    fs::rename(&env.store, &moved_store).expect("simulate offline store");
+    let (code, offline_run) = http(port, Method::POST, "/api/skills/sync/run", None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(offline_run["status"]["state"], "error");
+    assert_eq!(
+        offline_run["status"]["applied"][0]["release"],
+        "alpha@1.1.0"
+    );
+    assert_eq!(fs::read(&v2_md_path).expect("v2 md offline"), v2_md_before);
+    assert_eq!(
+        fs::read(&v2_env_path).expect("v2 env offline"),
+        v2_env_before
+    );
+    fs::rename(&moved_store, &env.store).expect("restore store");
+
+    let native_only = rpc_batch(
+        &env.store,
+        &["--mode", "sep2640-only"],
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"skills_get","arguments":{"id":"alpha"}}}),
+        ],
+    );
+    assert!(
+        native_only[0]["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]
+            .is_object()
+    );
+    assert!(
+        native_only[0]["result"]["capabilities"]
+            .get("tools")
+            .is_none()
+    );
+    assert_eq!(native_only[1]["error"]["code"], -32601);
+    assert_eq!(native_only[2]["error"]["code"], -32601);
+
+    let standard_only = rpc_batch(
+        &env.store,
+        &["--no-beta"],
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"skills/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"skills/get","params":{"uri":v1_uri}}),
+        ],
+    );
+    assert!(
+        standard_only[0]["result"]["capabilities"]
+            .get("extensions")
+            .is_none()
+    );
+    assert!(
+        standard_only[1]["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .any(|t| t["name"] == "skills_get")
+    );
+    assert_eq!(standard_only[2]["error"]["code"], -32601);
+    assert_eq!(standard_only[3]["error"]["code"], -32601);
+
+    server.shutdown().await;
+}

@@ -54,6 +54,7 @@ pub struct ResolvedBotSkill {
     pub tree_sha256: String,
     pub allowed_tools: Vec<String>,
     pub instructions_md: String,
+    pub raw_skill_md: Vec<u8>,
     pub release_binding: Option<SkillReleaseBinding>,
 }
 
@@ -788,6 +789,7 @@ impl BotsDb<'_> {
             tree_sha256: matched.tree_sha256,
             allowed_tools: matched.allowed_tools,
             instructions_md,
+            raw_skill_md: raw_bytes,
             release_binding,
         })
     }

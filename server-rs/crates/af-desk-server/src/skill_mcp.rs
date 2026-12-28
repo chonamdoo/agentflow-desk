@@ -500,8 +500,11 @@ fn materialize_manifest_session(
             pins: manifest
                 .skills
                 .into_iter()
-                .zip(skills.iter().map(|s| s.version.clone()))
-                .map(|(skill, version)| bot_skill_host::Pin::from_manifest(skill, version))
+                .zip(skills.iter().map(|s| (s.reviewed, s.version.clone())))
+                .map(|(skill, (reviewed, version))| {
+                    let source = if reviewed { "reviewed" } else { "bot_pin" };
+                    bot_skill_host::Pin::from_manifest(skill, source, version)
+                })
                 .collect(),
         })
     })();
@@ -878,6 +881,39 @@ pub async fn maybe_prepare_bot_skill_mcp_with_af_bin(
     .await
 }
 
+fn is_revoked_reviewed_pin(
+    skill_id: &str,
+    version: Option<&str>,
+    tree_sha256: &str,
+    raw_skill_md: &[u8],
+    instructions_md: &str,
+) -> bool {
+    let skill_md_sha256 = sha256_lower_hex(raw_skill_md);
+    let (body_sha256, _) = af_skill_bundle::tree::compute_desk_body_v1(instructions_md);
+
+    af_skill_bundle::registry::reviewed_releases().map_or(true, |releases| {
+        let matches_active_skill_md = releases.iter().any(|rel| {
+            !rel.release.revoked
+                && rel.release.files.iter().any(|f| {
+                    f.rel_path == af_skill_bundle::store::SKILL_MD && f.sha256 == skill_md_sha256
+                })
+        });
+        releases.iter().any(|rel| {
+            if !rel.release.revoked {
+                return false;
+            }
+            let same_tree = rel.id == skill_id && rel.release.tree.sha256 == tree_sha256;
+            let same_id_version =
+                rel.id == skill_id && version.is_some_and(|ver| rel.release.version == ver);
+            let same_skill_md = rel.release.files.iter().any(|f| {
+                f.rel_path == af_skill_bundle::store::SKILL_MD && f.sha256 == skill_md_sha256
+            });
+            let same_body = !matches_active_skill_md && rel.release.body.sha256 == body_sha256;
+            same_tree || same_id_version || same_skill_md || same_body
+        })
+    })
+}
+
 async fn prepare_pins(
     db: Arc<DeskDb>,
     data_dir: PathBuf,
@@ -929,6 +965,15 @@ async fn prepare_pins(
             else {
                 return Ok(Vec::new());
             };
+            if is_revoked_reviewed_pin(
+                &resolved.skill_id,
+                resolved.version.as_deref(),
+                &resolved.tree_sha256,
+                &resolved.raw_skill_md,
+                &resolved.instructions_md,
+            ) {
+                continue;
+            }
             is_gardener = is_gardener
                 || resolved.release_binding.as_ref().is_some_and(|b| {
                     crate::providers::improvement_scope::is_codebase_gardener_skill_id(&b.skill_id)
@@ -953,6 +998,7 @@ async fn prepare_pins(
                 if let Some(binding) = resolved.release_binding.as_ref()
                     && let Ok(Some(rel)) =
                         find_reviewed_release(&binding.skill_id, &binding.version)
+                    && !rel.release.revoked
                 {
                     let companions = rel
                         .files

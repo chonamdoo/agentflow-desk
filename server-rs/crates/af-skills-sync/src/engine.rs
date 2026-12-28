@@ -348,6 +348,9 @@ impl SyncEngine {
         let Ok(cached) = af_skill_bundle::store::signing::ReleaseEnvelope::parse(&bytes) else {
             return Ok(false);
         };
+        if cached.verify(self.anchors.keys()).is_err() {
+            return Ok(false);
+        }
         if cached.manifest != listed.envelope.manifest {
             return Err(SyncError::rejected(
                 "release_changed",
