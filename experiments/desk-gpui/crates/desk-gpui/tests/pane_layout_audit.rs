@@ -7694,14 +7694,18 @@ fn measure_regular_thread_floating_dock(
                 "floating_dock {theme:?} {case_label}: duplicate thread-jump-to-latest rendered"
             ));
         }
-        let composer_top = ["thread-composer-hints", "thread-composer-actions"]
+        let Some(comp_y) = ["thread-composer-hints", "thread-composer-actions"]
             .into_iter()
             .filter_map(|tag| map.get(tag).copied())
             .map(|b| px_f(b.origin.y))
-            .reduce(f32::min);
-        if let Some(comp_y) = composer_top
-            && bottom_of(dock_b) > comp_y + EPS
-        {
+            .reduce(f32::min)
+        else {
+            failures.push(format!(
+                "floating_dock {theme:?} {case_label}: missing composer bounds (thread-composer-hints/thread-composer-actions)"
+            ));
+            continue;
+        };
+        if bottom_of(dock_b) > comp_y + EPS {
             failures.push(format!(
                 "floating_dock {theme:?} {case_label}: dock bottom {:.1} overlaps composer top {:.1}",
                 bottom_of(dock_b),

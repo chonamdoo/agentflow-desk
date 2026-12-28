@@ -452,39 +452,165 @@ pub fn run() {
                         Some("Nara Wave 3"),
                         "raw session id title must fall back to real session title"
                     );
-                    let msgs: Vec<ThreadItemView> = (0..10)
-                        .map(|ix| ThreadItemView {
-                            id: format!("dock-msg-{ix}"),
-                            badge: "Nara".to_string(),
-                            role_kind: ThreadRoleKind::Assistant,
-                            body: format!("실서버 스크롤 도크 확인 {ix}"),
-                            meta: None,
-                            error_summary: None,
-                            file_evidence: None,
-                            genui_blocks: None,
+                })
+                .expect("verify real session title fallback");
+
+                for ix in 0..14 {
+                    let body = format!(
+                        "실서버 스크롤 도크 확인 {ix}\n추가 줄 A {ix}\n추가 줄 B {ix}\n추가 줄 C {ix}"
+                    );
+                    let (st, resp) = http_json(
+                        &server_url,
+                        "POST",
+                        &format!("/api/sessions/{sid_for_title}/messages"),
+                        &server_token,
+                        Some(&json!({ "text": body })),
+                    );
+                    assert!(
+                        matches!(st, 200 | 201 | 202),
+                        "seed message {ix} HTTP {st}: {resp}"
+                    );
+                }
+
+                let dock_probe: crate::bots_pane::LayoutProbe =
+                    Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+                let dock_click_probe: crate::features::workflows::af_start_modal::AfStartClickProbe =
+                    Default::default();
+                let dock_probe_attach = Arc::clone(&dock_probe);
+                let dock_click_attach = dock_click_probe.clone();
+                app.update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, _| {
+                        pane.layout_probe = Some(dock_probe_attach);
+                        pane.dock_click_probe = Some(dock_click_attach);
+                    });
+                    app.active_session_id = None;
+                    app.select_session(sid_for_title.clone(), cx);
+                })
+                .expect("select real session for dock journey");
+
+                let sid_loaded = sid_for_title.clone();
+                let load_started = Instant::now();
+                loop {
+                    let (ready, count) = app
+                        .read_with(cx, |app, cx| {
+                            let pane = app.thread_pane.read(cx);
+                            (
+                                pane.displayed_session_id.as_deref() == Some(sid_loaded.as_str())
+                                    && pane.items.len() >= 14,
+                                pane.items.len(),
+                            )
                         })
-                        .collect();
-                    let list = app.thread_pane.update(cx, |pane, cx| {
-                        assert!(pane.delegate_jump_to_bottom);
-                        pane.begin_session_load(&sid_for_title);
-                        pane.set_items(sid_for_title.clone(), msgs);
-                        pane.set_floating_dock_state(None, false);
-                        cx.notify();
-                        pane.transcript_probe().0.clone()
-                    });
-                    list.scroll_to(gpui::ListOffset {
-                        item_ix: 0,
-                        offset_in_item: px(0.0),
-                    });
+                        .expect("read loaded thread");
+                    if ready {
+                        break;
+                    }
+                    assert!(
+                        load_started.elapsed() < StdDuration::from_secs(20),
+                        "timed out waiting for real transcript messages (got {count})"
+                    );
+                    cx.background_executor()
+                        .timer(StdDuration::from_millis(25))
+                        .await;
+                }
+
+                cx.update_window(window, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .expect("draw real session transcript");
+
+                let list = app
+                    .update(cx, |app, cx| {
+                        app.thread_pane.update(cx, |pane, cx| {
+                            assert!(pane.delegate_jump_to_bottom);
+                            pane.set_floating_dock_state(None, false);
+                            cx.notify();
+                            pane.transcript_probe().0.clone()
+                        })
+                    })
+                    .expect("grab transcript list");
+                list.scroll_to(gpui::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.0),
+                });
+                app.update(cx, |app, cx| {
                     app.thread_pane.update(cx, |pane, cx| {
                         assert!(pane.can_scroll_to_bottom());
-                        let palette = crate::theme::ThemePalette::for_mode(pane.theme_mode);
-                        assert!(pane.render_floating_dock(palette, cx).is_some());
-                        pane.scroll_to_bottom(cx);
-                        assert!(!pane.can_scroll_to_bottom());
+                        cx.notify();
                     });
                 })
-                .expect("verify real session title fallback and floating scroll dock");
+                .expect("verify scrolled up");
+
+                cx.update_window(window, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .expect("mount floating scroll dock");
+                cx.background_executor()
+                    .timer(StdDuration::from_millis(240))
+                    .await;
+                dock_probe.lock().expect("dock probe").clear();
+                dock_click_probe.borrow_mut().clear();
+                cx.update_window(window, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .expect("draw settled floating scroll dock");
+
+                {
+                    let map = dock_probe.lock().expect("dock probe");
+                    let dock_b = *map
+                        .get("floating-activity-scroll-dock")
+                        .expect("mounted floating-activity-scroll-dock missing");
+                    let btn_b = *map
+                        .get("floating-scroll-to-bottom-btn")
+                        .expect("mounted floating-scroll-to-bottom-btn missing");
+                    assert!(
+                        !map.contains_key("thread-jump-to-latest"),
+                        "duplicate thread-jump-to-latest rendered"
+                    );
+                    assert!(
+                        f32::from(dock_b.size.width) > 0.0 && f32::from(dock_b.size.height) > 0.0,
+                        "zero-size floating-activity-scroll-dock: {dock_b:?}"
+                    );
+                    assert!(
+                        f32::from(btn_b.size.width) >= 28.0 && f32::from(btn_b.size.height) >= 28.0,
+                        "floating-scroll-to-bottom-btn did not settle to full size: {btn_b:?}"
+                    );
+                }
+
+                let scroll_click = dock_click_probe
+                    .borrow()
+                    .get("floating-scroll-to-bottom-btn")
+                    .cloned()
+                    .expect("mounted floating-scroll-to-bottom-btn click handler missing");
+                cx.update_window(window, |_, window, cx| {
+                    scroll_click(window, cx);
+                })
+                .expect("click mounted floating-scroll-to-bottom-btn");
+
+                dock_probe.lock().expect("dock probe").clear();
+                cx.update_window(window, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .expect("draw after scroll-to-bottom click");
+
+                app.update(cx, |app, cx| {
+                    let pane = app.thread_pane.read(cx);
+                    assert!(
+                        !pane.can_scroll_to_bottom(),
+                        "clicking floating-scroll-to-bottom-btn must return to bottom"
+                    );
+                    app.thread_pane.update(cx, |pane, _| {
+                        pane.layout_probe = None;
+                        pane.dock_click_probe = None;
+                    });
+                })
+                .expect("verify returned to bottom");
+                assert!(
+                    !dock_probe
+                        .lock()
+                        .expect("dock probe")
+                        .contains_key("floating-activity-scroll-dock"),
+                    "floating-activity-scroll-dock must hide at bottom with no activity pill"
+                );
 
                 app.update(cx, |app, cx| {
                     app.right_panel.set_diff_open(true);

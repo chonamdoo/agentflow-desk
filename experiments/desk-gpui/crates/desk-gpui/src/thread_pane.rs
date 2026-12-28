@@ -42,13 +42,13 @@ use desk_protocol::{
     is_fence_close, is_inline_report_entry, is_target_fence_info, parse_fence_open,
 };
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
-    ElementId, ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, FocusHandle,
-    Focusable, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle, ScrollWheelEvent, SharedString,
-    Styled, StyledText, TextAlign, TextRun, UTF16Selection, Window, WrappedLine, actions, anchored,
-    deferred, div, list, prelude::*, px, rgb, rgba, size,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context,
+    CursorStyle, DispatchPhase, Div, ElementId, ElementInputHandler, Entity, EntityInputHandler, ExternalPaths,
+    FocusHandle, Focusable, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle,
+    ScrollWheelEvent, SharedString, Styled, StyledText, TextAlign, TextRun, UTF16Selection, Window,
+    WrappedLine, actions, anchored, deferred, div, list, prelude::*, px, rgb, rgba, size,
 };
 use session_tool_approvals::{
     ToolApprovalCard, ToolApprovalFailure, ToolApprovalGate, ToolApprovalLoad, ToolApprovals,
@@ -2599,6 +2599,7 @@ pub struct ThreadPane {
     pub(crate) delegate_jump_to_bottom: bool,
     pub(crate) floating_device_pill: Option<FloatingDevicePillData>,
     pub(crate) floating_dock_suppressed: bool,
+    floating_scroll_reveal_epoch: u64,
     pub(crate) on_open_live_surface: Option<Arc<dyn Fn(&mut App) + 'static>>,
     pub new_task_draft: bool,
     pub new_task_project_name: Option<String>,
@@ -2751,6 +2752,8 @@ pub struct ThreadPane {
     _a2ui_action_task: gpui::Task<()>,
     pub a2ui_layout_probe: Option<GenUiLayoutProbe>,
     pub a2ui_click_probe: Option<GenUiClickProbe>,
+    #[cfg(feature = "test-support")]
+    pub dock_click_probe: Option<crate::features::workflows::af_start_modal::AfStartClickProbe>,
     mcp_preview_servers: Vec<McpPreviewServer>,
     recovery: ThreadRecoveryState,
     on_resume_recovery: Option<Arc<dyn Fn(String) + Send + Sync>>,
@@ -2903,6 +2906,7 @@ impl ThreadPane {
             delegate_jump_to_bottom: false,
             floating_device_pill: None,
             floating_dock_suppressed: false,
+            floating_scroll_reveal_epoch: 0,
             on_open_live_surface: None,
             new_task_draft: false,
             new_task_project_name: None,
@@ -3061,6 +3065,8 @@ impl ThreadPane {
             _a2ui_action_task: a2ui_action_task,
             a2ui_layout_probe: None,
             a2ui_click_probe: None,
+            #[cfg(feature = "test-support")]
+            dock_click_probe: None,
             mcp_preview_servers: Vec::new(),
             recovery: ThreadRecoveryState::default(),
             on_resume_recovery: None,
@@ -5747,6 +5753,7 @@ impl ThreadPane {
     }
 
     pub fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.floating_scroll_reveal_epoch = self.floating_scroll_reveal_epoch.wrapping_add(1);
         self.snap_to_bottom();
         cx.notify();
     }
@@ -5756,6 +5763,9 @@ impl ThreadPane {
         device: Option<FloatingDevicePillData>,
         suppressed: bool,
     ) {
+        if suppressed && !self.floating_dock_suppressed {
+            self.floating_scroll_reveal_epoch = self.floating_scroll_reveal_epoch.wrapping_add(1);
+        }
         self.floating_device_pill = device;
         self.floating_dock_suppressed = suppressed;
     }
@@ -5834,7 +5844,7 @@ impl ThreadPane {
                                 .w(px(crate::theme::border::HAIRLINE))
                                 .h(px(space::S3U))
                                 .flex_shrink_0()
-                                .bg(rgb(palette.border_subtle)),
+                                .bg(rgba(palette.border_subtle)),
                         )
                         .child(
                             div()
@@ -5918,12 +5928,28 @@ impl ThreadPane {
         } else {
             None
         };
+        let has_activity = activity_pill.is_some();
+        let reveal_epoch = self.floating_scroll_reveal_epoch;
         let scroll_btn = matches!(
             mode,
             FloatingDockMode::ScrollOnly | FloatingDockMode::ActivityAndScroll
         )
         .then(|| {
-            div()
+            let pane_entity = cx.entity().clone();
+            let scroll_click: crate::features::workflows::af_start_modal::AfStartClickHandler =
+                Rc::new(move |_, cx| {
+                    pane_entity.update(cx, |this, cx| {
+                        this.scroll_to_bottom(cx);
+                    });
+                });
+            #[cfg(feature = "test-support")]
+            if let Some(probe) = &self.dock_click_probe {
+                probe
+                    .borrow_mut()
+                    .insert("floating-scroll-to-bottom-btn", Rc::clone(&scroll_click));
+            }
+            let gap_px = if has_activity { space::S2U } else { 0.0 };
+            let btn = div()
                 .id("floating-scroll-to-bottom-btn")
                 .flex_shrink_0()
                 .size(px(space::S8U))
@@ -5937,14 +5963,30 @@ impl ThreadPane {
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.scroll_to_bottom(cx);
-                }))
+                .on_click(move |_, window, cx| scroll_click(window, cx))
                 .child(icon_svg(
                     IconName::ChevronDown,
                     component_size::ICON_SM,
                     Hsla::from(rgb(palette.text_secondary)),
-                ))
+                ));
+            div()
+                .flex_shrink_0()
+                .h(px(space::S8U))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(btn)
+                .with_animation(
+                    ("floating-scroll-to-bottom-reveal", reveal_epoch),
+                    Animation::new(crate::theme::motion::DUR_2)
+                        .with_easing(crate::theme::motion::spring_ease_out),
+                    move |this, delta| {
+                        this.ml(px(gap_px * delta))
+                            .w(px(space::S8U * delta))
+                            .opacity(delta)
+                    },
+                )
         });
         let has_scroll_btn = scroll_btn.is_some();
         let dock_probe = self.layout_probe.clone();
@@ -5964,7 +6006,6 @@ impl ThreadPane {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .gap(px(space::S2U))
                         .when_some(dock_probe, |el, probe| {
                             el.on_children_prepainted(move |children, _, _| {
                                 if let Ok(mut map) = probe.lock() {
@@ -7868,6 +7909,7 @@ impl ThreadPane {
         self.new_task_project_name = None;
         let changed = self.session_id.as_deref() != Some(sid);
         if changed {
+            self.floating_scroll_reveal_epoch = self.floating_scroll_reveal_epoch.wrapping_add(1);
             self.restore_composer_before_question_session_switch();
             if let Some(prev_sid) = self.session_id.as_deref() {
                 self.failover_notices.clear_session(prev_sid);
