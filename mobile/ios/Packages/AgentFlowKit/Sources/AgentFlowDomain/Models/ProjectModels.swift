@@ -261,15 +261,24 @@ public enum ConversationPinOrdering {
     public static func pinnedBefore(_ lhs: ProjectSessionSummary, _ rhs: ProjectSessionSummary) -> Bool {
         let leftDate = parseTimestamp(lhs.pinnedAt)
         let rightDate = parseTimestamp(rhs.pinnedAt)
-        if let leftDate, let rightDate, leftDate != rightDate {
-            return leftDate > rightDate
+        switch (leftDate, rightDate) {
+        case let (left?, right?):
+            if left != right {
+                return left > right
+            }
+            return lhs.id < rhs.id
+        case (.some, nil):
+            return true
+        case (nil, .some):
+            return false
+        case (nil, nil):
+            let leftRaw = lhs.pinnedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rightRaw = rhs.pinnedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if leftRaw != rightRaw {
+                return leftRaw > rightRaw
+            }
+            return lhs.id < rhs.id
         }
-        let leftRaw = lhs.pinnedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let rightRaw = rhs.pinnedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if leftRaw != rightRaw {
-            return leftRaw > rightRaw
-        }
-        return lhs.id < rhs.id
     }
 
     public static func sortedForProjectDetail(_ sessions: [ProjectSessionSummary]) -> [ProjectSessionSummary] {

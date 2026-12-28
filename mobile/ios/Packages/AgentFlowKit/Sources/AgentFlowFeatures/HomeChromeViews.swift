@@ -776,13 +776,17 @@ struct HomeQuickAccessSheet: View {
         onOpenAppUpdates != nil && (query.isEmpty || "앱 업데이트 버전".localizedStandardContains(query))
     }
 
-    private var pinnedEntries: [ConversationPinOrdering.PinnedEntry] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return ConversationPinOrdering.collectPinned(
+    private var allPinnedEntries: [ConversationPinOrdering.PinnedEntry] {
+        ConversationPinOrdering.collectPinned(
             projects: projects,
             projectlessSessions: projectlessSessions,
             includeProjectless: true
-        ).filter { entry in
+        )
+    }
+
+    private func filteredPinnedEntries(from all: [ConversationPinOrdering.PinnedEntry]) -> [ConversationPinOrdering.PinnedEntry] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return all.filter { entry in
             guard !trimmed.isEmpty else { return true }
             if entry.session.title.localizedStandardContains(trimmed) { return true }
             if let name = entry.project?.name, name.localizedStandardContains(trimmed) { return true }
@@ -902,12 +906,15 @@ struct HomeQuickAccessSheet: View {
                         .padding(.bottom, AgentFlowSpace.u1)
                         .accessibilityIdentifier("home-drawer-pin-error")
                     }
-                    let pinned = pinnedEntries
+                    let allPinned = allPinnedEntries
+                    let allPinnedIds = Set(allPinned.map(\.id))
+                    let pinned = filteredPinnedEntries(from: allPinned)
                     let pinnedIds = Set(pinned.map(\.id))
                     let generalSessions = visibleGeneralSessions(excluding: pinnedIds)
                     if !pinned.isEmpty {
                         NaraPinnedConversationsSection(
                             entries: pinned,
+                            allPinnedIds: allPinnedIds,
                             isFiltering: !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                             isExpanded: $pinnedExpanded,
                             seenIds: $seenPinnedIds,

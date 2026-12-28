@@ -599,5 +599,26 @@ final class LiveSurfaceDevicesTests: XCTestCase {
             }
         }
     }
+
+    func testOpenRecentsGuardsControlAndShowsToastFeedback() async throws {
+        let readonlyStub = DeskStub(open: [surface("ro-1", .android, name: "Pixel 10", canControl: false)])
+        let readonlyModel = await loaded(readonlyStub)
+        await readonlyModel.open(try choice(readonlyModel, .android), client: readonlyStub)
+        readonlyModel.openRecents()
+        XCTAssertNotNil(readonlyModel.statusToast)
+        XCTAssertFalse(readonlyModel.statusToast?.isEmpty ?? true)
+        XCTAssertFalse(readonlyStub.sockets.first?.socket.types().contains("swipe") ?? false)
+        readonlyModel.close()
+
+        let unclaimedSurface = surface("uc-1", .android, name: "Pixel 10", canControl: true)
+        let unclaimedStub = DeskStub(open: [unclaimedSurface])
+        let unclaimedModel = await loaded(unclaimedStub)
+        await unclaimedModel.open(try choice(unclaimedModel, .android), client: unclaimedStub)
+        unclaimedModel.handleServerEvent(ready(unclaimedSurface))
+        unclaimedModel.openRecents()
+        XCTAssertEqual(unclaimedModel.statusToast, "넘겨받기를 누르면 직접 다룰 수 있어요")
+        XCTAssertFalse(unclaimedStub.sockets.first?.socket.types().contains("swipe") ?? false)
+        unclaimedModel.close()
+    }
 }
 #endif

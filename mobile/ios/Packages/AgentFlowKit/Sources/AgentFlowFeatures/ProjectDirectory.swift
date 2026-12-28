@@ -505,12 +505,90 @@ extension NaraPrioritySessionGroupsView where RowFooter == EmptyView {
 }
 
 @MainActor
+final class ConversationPinCoordinator {
+    private struct SessionEntry {
+        var generation: UInt64
+        var confirmedPinnedAt: String?
+        var tailTask: Task<Void, Never>?
+    }
+
+    static let shared = ConversationPinCoordinator()
+
+    private var entries: [String: SessionEntry] = [:]
+
+    func submit(
+        key: String,
+        currentPinnedAt: String?,
+        optimisticPinnedAt: String?,
+        applyOptimistic: (String?) -> Void,
+        perform: @escaping @MainActor () async throws -> String?,
+        isAccepted: @escaping @MainActor () -> Bool,
+        isErrorAccepted: @escaping @MainActor (Error) -> Bool,
+        onCommit: @escaping @MainActor (String?) -> Void,
+        onRollback: @escaping @MainActor (String?) -> Void,
+        onError: @escaping @MainActor (Error) -> Void
+    ) {
+        let nextGeneration: UInt64
+        let previousTask: Task<Void, Never>?
+        if var existing = entries[key] {
+            existing.generation &+= 1
+            nextGeneration = existing.generation
+            previousTask = existing.tailTask
+            entries[key] = existing
+        } else {
+            nextGeneration = 1
+            previousTask = nil
+            entries[key] = SessionEntry(
+                generation: 1,
+                confirmedPinnedAt: currentPinnedAt,
+                tailTask: nil
+            )
+        }
+        applyOptimistic(optimisticPinnedAt)
+        let task = Task { @MainActor [weak self] in
+            if let previousTask {
+                await previousTask.value
+            }
+            guard let self else { return }
+            guard isAccepted() else {
+                if self.entries[key]?.generation == nextGeneration {
+                    self.entries[key] = nil
+                }
+                return
+            }
+            do {
+                let confirmed = try await perform()
+                guard var entry = self.entries[key] else { return }
+                entry.confirmedPinnedAt = confirmed
+                guard entry.generation == nextGeneration else {
+                    self.entries[key] = entry
+                    return
+                }
+                self.entries[key] = nil
+                guard isAccepted() else { return }
+                onCommit(confirmed)
+            } catch {
+                guard let entry = self.entries[key] else { return }
+                guard entry.generation == nextGeneration else { return }
+                let rollbackPinnedAt = entry.confirmedPinnedAt
+                self.entries[key] = nil
+                guard isErrorAccepted(error) else { return }
+                onRollback(rollbackPinnedAt)
+                onError(error)
+            }
+        }
+        entries[key]?.tailTask = task
+    }
+}
+
+@MainActor
 enum ConversationPinActions {
     static func toggle(
         session: ProjectSessionSummary,
         projects: ProjectsStore?,
         connection: ConnectionStore,
         sessionStore: ProjectSessionStore? = nil,
+        coordinator: ConversationPinCoordinator = .shared,
         onError: ((String) -> Void)? = nil
     ) {
         guard connection.state.canEditWorkspace,
@@ -519,24 +597,35 @@ enum ConversationPinActions {
             return
         }
         let targetPinned = !session.isPinned
-        let previousPinnedAt = session.pinnedAt
         let optimisticPinnedAt = targetPinned ? ISO8601DateFormatter().string(from: Date()) : nil
         let request = WorkspaceRequest(connection.state)
-        projects?.send(.sessionPinUpdated(sessionId: session.id, pinnedAt: optimisticPinnedAt))
-        sessionStore?.send(.realtimePinnedUpdated(sessionId: session.id, pinnedAt: optimisticPinnedAt))
-        Task { @MainActor in
-            do {
+        let key = "\(connection.state.activeProfile?.id ?? ""):\(connection.state.pairingAttemptId):\(session.id)"
+        coordinator.submit(
+            key: key,
+            currentPinnedAt: session.pinnedAt,
+            optimisticPinnedAt: optimisticPinnedAt,
+            applyOptimistic: { value in
+                projects?.send(.sessionPinUpdated(sessionId: session.id, pinnedAt: value))
+                sessionStore?.send(.realtimePinnedUpdated(sessionId: session.id, pinnedAt: value))
+            },
+            perform: {
                 let updated = try await workspace.setSessionPinned(sessionId: session.id, pinned: targetPinned)
-                guard request.accepts(connection) else { return }
-                projects?.send(.sessionPinUpdated(sessionId: session.id, pinnedAt: updated.pinnedAt))
-                sessionStore?.send(.realtimePinnedUpdated(sessionId: session.id, pinnedAt: updated.pinnedAt))
-            } catch {
-                guard request.accepts(connection, error: error) else { return }
-                projects?.send(.sessionPinUpdated(sessionId: session.id, pinnedAt: previousPinnedAt))
-                sessionStore?.send(.realtimePinnedUpdated(sessionId: session.id, pinnedAt: previousPinnedAt))
+                return updated.pinnedAt
+            },
+            isAccepted: { request.accepts(connection) },
+            isErrorAccepted: { error in request.accepts(connection, error: error) },
+            onCommit: { confirmed in
+                projects?.send(.sessionPinUpdated(sessionId: session.id, pinnedAt: confirmed))
+                sessionStore?.send(.realtimePinnedUpdated(sessionId: session.id, pinnedAt: confirmed))
+            },
+            onRollback: { rollback in
+                projects?.send(.sessionPinUpdated(sessionId: session.id, pinnedAt: rollback))
+                sessionStore?.send(.realtimePinnedUpdated(sessionId: session.id, pinnedAt: rollback))
+            },
+            onError: { error in
                 onError?((error as? DomainError)?.userFacingMessageKo ?? "고정 상태를 바꾸지 못했어요. 다시 시도해 주세요.")
             }
-        }
+        )
     }
 }
 
@@ -564,11 +653,21 @@ struct NaraConversationPinButton: View {
 struct NaraPinnedConversationsSection: View {
     @Environment(\.colorScheme) private var colorScheme
     let entries: [ConversationPinOrdering.PinnedEntry]
+    var allPinnedIds: Set<String>? = nil
     let isFiltering: Bool
     @Binding var isExpanded: Bool
     @Binding var seenIds: Set<String>
     let onOpen: (ProjectSessionSummary, ProjectSummary?) -> Void
     let onTogglePin: ((ProjectSessionSummary) -> Void)?
+
+    nonisolated static func nextExpansionState(
+        currentExpanded: Bool,
+        seenIds: Set<String>,
+        allPinnedIds: Set<String>
+    ) -> (isExpanded: Bool, seenIds: Set<String>) {
+        let shouldExpand = !seenIds.isEmpty && !allPinnedIds.subtracting(seenIds).isEmpty
+        return (shouldExpand ? true : currentExpanded, allPinnedIds)
+    }
 
     private var isCollapsible: Bool {
         entries.count >= ConversationPinOrdering.collapseThreshold
@@ -580,7 +679,7 @@ struct NaraPinnedConversationsSection: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let currentIds = Set(entries.map(\.id))
+        let trackingIds = allPinnedIds ?? Set(entries.map(\.id))
         Group {
             if !entries.isEmpty {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
@@ -631,13 +730,16 @@ struct NaraPinnedConversationsSection: View {
                         }
                     }
                 }
-                .onChange(of: currentIds, initial: true) { _, nextIds in
-                    if !seenIds.isEmpty && !nextIds.subtracting(seenIds).isEmpty {
-                        isExpanded = true
-                    }
-                    seenIds = nextIds
-                }
             }
+        }
+        .onChange(of: trackingIds, initial: true) { _, nextIds in
+            let next = Self.nextExpansionState(
+                currentExpanded: isExpanded,
+                seenIds: seenIds,
+                allPinnedIds: nextIds
+            )
+            isExpanded = next.isExpanded
+            seenIds = next.seenIds
         }
     }
 
@@ -655,7 +757,7 @@ struct NaraPinnedConversationsSection: View {
                     .foregroundStyle(palette.fg4)
             }
         }
-        .frame(maxWidth: .infinity, minHeight: AgentFlowSpace.u6, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: collapsible ? AgentFlowComponentSize.controlMd : AgentFlowSpace.u6, alignment: .leading)
         .contentShape(Rectangle())
     }
 }

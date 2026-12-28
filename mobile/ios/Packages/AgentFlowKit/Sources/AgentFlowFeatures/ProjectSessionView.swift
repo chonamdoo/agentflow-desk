@@ -768,6 +768,7 @@ public struct ProjectSessionView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden()
+        .background(InteractivePopGestureEnabler())
         #endif
         .toolbar {
             #if os(iOS)
@@ -3448,6 +3449,57 @@ private struct SessionWindowTracker: UIViewRepresentable {
 #endif
 
 #if os(iOS)
+private struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> Controller {
+        Controller()
+    }
+
+    func updateUIViewController(_ uiViewController: Controller, context: Context) {
+        uiViewController.enableInteractivePop()
+    }
+
+    final class Controller: UIViewController, UIGestureRecognizerDelegate {
+        private weak var attachedNavigationController: UINavigationController?
+        private weak var previousDelegate: UIGestureRecognizerDelegate?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            enableInteractivePop()
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            if let nav = attachedNavigationController,
+               let gesture = nav.interactivePopGestureRecognizer,
+               gesture.delegate === self {
+                gesture.delegate = previousDelegate
+            }
+            attachedNavigationController = nil
+            previousDelegate = nil
+        }
+
+        func enableInteractivePop() {
+            guard let nav = navigationController,
+                  let gesture = nav.interactivePopGestureRecognizer else {
+                return
+            }
+            if attachedNavigationController !== nav {
+                previousDelegate = gesture.delegate
+                attachedNavigationController = nav
+            }
+            gesture.delegate = self
+            gesture.isEnabled = true
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let nav = attachedNavigationController ?? navigationController else {
+                return false
+            }
+            return nav.viewControllers.count > 1 && nav.transitionCoordinator == nil
+        }
+    }
+}
+
 private struct ProjectSessionBackToolbarItem: ToolbarContent {
     let color: Color
     let action: () -> Void

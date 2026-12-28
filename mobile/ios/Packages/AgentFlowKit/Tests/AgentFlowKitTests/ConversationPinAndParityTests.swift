@@ -151,6 +151,322 @@ final class ConversationPinAndParityTests: XCTestCase {
             XCTFail("Expected devicesOnly state")
         }
     }
+
+    func testPinnedBeforeHandlesEqualUTCInstantsAndStrictWeakOrdering() {
+        let utcZ = ProjectSessionSummary(id: "s-a", projectId: "p-1", title: "UTC Z", status: "idle", pinnedAt: "2026-12-28T09:00:00Z")
+        let utcMillis = ProjectSessionSummary(id: "s-b", projectId: "p-1", title: "UTC ms", status: "idle", pinnedAt: "2026-12-28T09:00:00.000Z")
+        let plusNine = ProjectSessionSummary(id: "s-c", projectId: "p-1", title: "+09:00", status: "idle", pinnedAt: "2026-12-28T18:00:00+09:00")
+        let newer = ProjectSessionSummary(id: "s-z", projectId: "p-1", title: "Newer", status: "idle", pinnedAt: "2026-12-28T09:00:01Z")
+        let invalidA = ProjectSessionSummary(id: "s-i1", projectId: "p-1", title: "Invalid A", status: "idle", pinnedAt: "not-a-date-a")
+        let invalidB = ProjectSessionSummary(id: "s-i2", projectId: "p-1", title: "Invalid B", status: "idle", pinnedAt: "not-a-date-b")
+        let nilPin = ProjectSessionSummary(id: "s-n", projectId: "p-1", title: "Nil", status: "idle", pinnedAt: nil)
+
+        XCTAssertTrue(ConversationPinOrdering.pinnedBefore(utcZ, utcMillis))
+        XCTAssertFalse(ConversationPinOrdering.pinnedBefore(utcMillis, utcZ))
+        XCTAssertTrue(ConversationPinOrdering.pinnedBefore(utcMillis, plusNine))
+        XCTAssertFalse(ConversationPinOrdering.pinnedBefore(plusNine, utcMillis))
+        XCTAssertTrue(ConversationPinOrdering.pinnedBefore(utcZ, plusNine))
+        XCTAssertFalse(ConversationPinOrdering.pinnedBefore(plusNine, utcZ))
+
+        let all = [nilPin, invalidA, invalidB, plusNine, utcMillis, utcZ, newer]
+        for a in all {
+            XCTAssertFalse(ConversationPinOrdering.pinnedBefore(a, a))
+            for b in all {
+                if ConversationPinOrdering.pinnedBefore(a, b) {
+                    XCTAssertFalse(ConversationPinOrdering.pinnedBefore(b, a))
+                }
+                for c in all {
+                    if ConversationPinOrdering.pinnedBefore(a, b) && ConversationPinOrdering.pinnedBefore(b, c) {
+                        XCTAssertTrue(ConversationPinOrdering.pinnedBefore(a, c))
+                    }
+                }
+            }
+        }
+
+        let sorted = all.sorted(by: ConversationPinOrdering.pinnedBefore)
+        XCTAssertEqual(sorted.map(\.id), ["s-z", "s-a", "s-b", "s-c", "s-i2", "s-i1", "s-n"])
+    }
+
+    func testFilterHitsRetainsArchivedHitsOnlyWhenAllowed() {
+        let project = ProjectSummary(id: "p-1", name: "Alpha", path: "/alpha", activeSessions: 1, needsYouCount: 0, cardState: .idle, sessions: [])
+        let activeSession = ProjectSessionSummary(id: "s-active", projectId: "p-1", title: "Active", status: "running", provider: "codex")
+        let activeEntry = PrioritizedProjectSession(
+            project: project,
+            session: activeSession,
+            requestTitle: nil,
+            needsYou: false,
+            isRunning: true,
+            isUnread: false
+        )
+        let entryMap = ["s-active": activeEntry]
+        let hits = [
+            TranscriptPage.Hit(sessionId: "s-active", itemId: "m-1", snippet: "active hit"),
+            TranscriptPage.Hit(sessionId: "s-archived", itemId: "m-2", snippet: "archived hit")
+        ]
+
+        let excluded = TranscriptSearch.filterHits(
+            hits,
+            entryBySessionId: entryMap,
+            includeArchived: false,
+            projectId: nil,
+            provider: nil,
+            statusFilter: .all
+        )
+        XCTAssertEqual(excluded.map(\.sessionId), ["s-active"])
+
+        let included = TranscriptSearch.filterHits(
+            hits,
+            entryBySessionId: entryMap,
+            includeArchived: true,
+            projectId: nil,
+            provider: nil,
+            statusFilter: .all
+        )
+        XCTAssertEqual(included.map(\.sessionId), ["s-active", "s-archived"])
+
+        let includedForProject = TranscriptSearch.filterHits(
+            hits,
+            entryBySessionId: entryMap,
+            includeArchived: true,
+            projectId: "p-1",
+            provider: nil,
+            statusFilter: .all
+        )
+        XCTAssertEqual(includedForProject.map(\.sessionId), ["s-active", "s-archived"])
+
+        let filteredByProvider = TranscriptSearch.filterHits(
+            hits,
+            entryBySessionId: entryMap,
+            includeArchived: true,
+            projectId: nil,
+            provider: "codex",
+            statusFilter: .all
+        )
+        XCTAssertEqual(filteredByProvider.map(\.sessionId), ["s-active"])
+
+        let filteredByStatus = TranscriptSearch.filterHits(
+            hits,
+            entryBySessionId: entryMap,
+            includeArchived: true,
+            projectId: nil,
+            provider: nil,
+            statusFilter: .running
+        )
+        XCTAssertEqual(filteredByStatus.map(\.sessionId), ["s-active"])
+
+        let filteredProjectless = TranscriptSearch.filterHits(
+            hits,
+            entryBySessionId: entryMap,
+            includeArchived: true,
+            projectId: "__projectless__",
+            provider: nil,
+            statusFilter: .all
+        )
+        XCTAssertTrue(filteredProjectless.isEmpty)
+    }
+
+    func testProjectsSearchDeduplicatesPinnedConversationsInBothPaths() {
+        let project = ProjectSummary(id: "p-1", name: "Alpha", path: "/alpha", activeSessions: 2, needsYouCount: 0, cardState: .idle, sessions: [])
+        let pinned = ProjectSessionSummary(id: "s-pin", projectId: "p-1", title: "Pinned", status: "idle", pinnedAt: "2026-12-28T10:00:00Z")
+        let regular = ProjectSessionSummary(id: "s-reg", projectId: "p-1", title: "Regular", status: "idle")
+        let rootItems = [
+            PrioritizedProjectSession(project: project, session: pinned, requestTitle: nil, needsYou: false, isRunning: false, isUnread: false),
+            PrioritizedProjectSession(project: project, session: regular, requestTitle: nil, needsYou: false, isRunning: false, isUnread: false)
+        ]
+        let textMatches = [
+            WorkspaceMatches.Conversation(project: project, session: pinned),
+            WorkspaceMatches.Conversation(project: project, session: regular)
+        ]
+
+        let filterOnly = EvidenceListView.deduplicatedSearchConversations(
+            rootItems: rootItems,
+            textMatches: [],
+            excludingSessionIds: ["s-pin"],
+            useFilterOnly: true
+        )
+        XCTAssertEqual(filterOnly.map(\.session.id), ["s-reg"])
+
+        let merged = EvidenceListView.deduplicatedSearchConversations(
+            rootItems: rootItems,
+            textMatches: textMatches,
+            excludingSessionIds: ["s-pin"],
+            useFilterOnly: false
+        )
+        XCTAssertEqual(merged.map(\.session.id), ["s-reg"])
+    }
+
+    func testCollapsedPinnedSectionDoesNotReexpandWhenFilterClears() {
+        let allFive: Set<String> = ["s-1", "s-2", "s-3", "s-4", "s-5"]
+        let initial = NaraPinnedConversationsSection.nextExpansionState(
+            currentExpanded: false,
+            seenIds: [],
+            allPinnedIds: allFive
+        )
+        XCTAssertFalse(initial.isExpanded)
+        XCTAssertEqual(initial.seenIds, allFive)
+
+        let filtered = NaraPinnedConversationsSection.nextExpansionState(
+            currentExpanded: initial.isExpanded,
+            seenIds: initial.seenIds,
+            allPinnedIds: allFive
+        )
+        XCTAssertFalse(filtered.isExpanded)
+        XCTAssertEqual(filtered.seenIds, allFive)
+
+        let cleared = NaraPinnedConversationsSection.nextExpansionState(
+            currentExpanded: filtered.isExpanded,
+            seenIds: filtered.seenIds,
+            allPinnedIds: allFive
+        )
+        XCTAssertFalse(cleared.isExpanded)
+        XCTAssertEqual(cleared.seenIds, allFive)
+
+        let addedSixth = NaraPinnedConversationsSection.nextExpansionState(
+            currentExpanded: cleared.isExpanded,
+            seenIds: cleared.seenIds,
+            allPinnedIds: allFive.union(["s-6"])
+        )
+        XCTAssertTrue(addedSixth.isExpanded)
+        XCTAssertEqual(addedSixth.seenIds, allFive.union(["s-6"]))
+    }
+
+    @MainActor
+    func testConversationPinCoordinatorSerializesRapidTogglesAndPreservesBaseline() async {
+        let coordinator = ConversationPinCoordinator()
+        var currentState: String? = nil
+        var errors: [String] = []
+        var callLog: [String] = []
+        var firstContinuation: CheckedContinuation<String?, Error>?
+        var secondContinuation: CheckedContinuation<String?, Error>?
+        var firstStarted: CheckedContinuation<Void, Never>?
+        var secondStarted: CheckedContinuation<Void, Never>?
+
+        let firstReady = Task { @MainActor in
+            await withCheckedContinuation { cont in firstStarted = cont }
+        }
+        let secondReady = Task { @MainActor in
+            await withCheckedContinuation { cont in secondStarted = cont }
+        }
+
+        coordinator.submit(
+            key: "host:1:s-1",
+            currentPinnedAt: nil,
+            optimisticPinnedAt: "2026-12-28T00:00:00Z",
+            applyOptimistic: { currentState = $0 },
+            perform: {
+                callLog.append("first")
+                firstStarted?.resume()
+                firstStarted = nil
+                return try await withCheckedThrowingContinuation { cont in
+                    firstContinuation = cont
+                }
+            },
+            isAccepted: { true },
+            isErrorAccepted: { _ in true },
+            onCommit: { currentState = $0 },
+            onRollback: { currentState = $0 },
+            onError: { errors.append($0.localizedDescription) }
+        )
+        await firstReady.value
+
+        coordinator.submit(
+            key: "host:1:s-1",
+            currentPinnedAt: currentState,
+            optimisticPinnedAt: nil,
+            applyOptimistic: { currentState = $0 },
+            perform: {
+                callLog.append("second")
+                secondStarted?.resume()
+                secondStarted = nil
+                return try await withCheckedThrowingContinuation { cont in
+                    secondContinuation = cont
+                }
+            },
+            isAccepted: { true },
+            isErrorAccepted: { _ in true },
+            onCommit: { currentState = $0 },
+            onRollback: { currentState = $0 },
+            onError: { errors.append($0.localizedDescription) }
+        )
+
+        XCTAssertEqual(callLog, ["first"])
+        XCTAssertNil(currentState)
+
+        firstContinuation?.resume(returning: "2026-12-28T10:00:00.000Z")
+        await secondReady.value
+
+        XCTAssertEqual(callLog, ["first", "second"])
+        XCTAssertNil(currentState)
+        XCTAssertTrue(errors.isEmpty)
+
+        secondContinuation?.resume(throwing: URLError(.timedOut))
+        for _ in 0..<20 where errors.isEmpty {
+            await Task.yield()
+        }
+
+        XCTAssertEqual(currentState, "2026-12-28T10:00:00.000Z")
+        XCTAssertEqual(errors.count, 1)
+
+        var staleState: String? = nil
+        var staleErrors: [String] = []
+        var staleFirstCont: CheckedContinuation<String?, Error>?
+        var staleSecondCont: CheckedContinuation<String?, Error>?
+        var staleFirstStarted: CheckedContinuation<Void, Never>?
+        var staleSecondStarted: CheckedContinuation<Void, Never>?
+        let staleFirstReady = Task { @MainActor in
+            await withCheckedContinuation { cont in staleFirstStarted = cont }
+        }
+        let staleSecondReady = Task { @MainActor in
+            await withCheckedContinuation { cont in staleSecondStarted = cont }
+        }
+
+        coordinator.submit(
+            key: "host:1:s-2",
+            currentPinnedAt: nil,
+            optimisticPinnedAt: "2026-12-28T01:00:00Z",
+            applyOptimistic: { staleState = $0 },
+            perform: {
+                staleFirstStarted?.resume()
+                staleFirstStarted = nil
+                return try await withCheckedThrowingContinuation { cont in staleFirstCont = cont }
+            },
+            isAccepted: { true },
+            isErrorAccepted: { _ in true },
+            onCommit: { staleState = $0 },
+            onRollback: { staleState = $0 },
+            onError: { staleErrors.append($0.localizedDescription) }
+        )
+        await staleFirstReady.value
+
+        coordinator.submit(
+            key: "host:1:s-2",
+            currentPinnedAt: staleState,
+            optimisticPinnedAt: nil,
+            applyOptimistic: { staleState = $0 },
+            perform: {
+                staleSecondStarted?.resume()
+                staleSecondStarted = nil
+                return try await withCheckedThrowingContinuation { cont in staleSecondCont = cont }
+            },
+            isAccepted: { true },
+            isErrorAccepted: { _ in true },
+            onCommit: { staleState = $0 },
+            onRollback: { staleState = $0 },
+            onError: { staleErrors.append($0.localizedDescription) }
+        )
+
+        staleFirstCont?.resume(throwing: URLError(.cannotConnectToHost))
+        await staleSecondReady.value
+        XCTAssertTrue(staleErrors.isEmpty)
+        XCTAssertNil(staleState)
+
+        staleSecondCont?.resume(returning: nil)
+        for _ in 0..<20 {
+            await Task.yield()
+        }
+        XCTAssertNil(staleState)
+        XCTAssertTrue(staleErrors.isEmpty)
+    }
 }
 
 private final class PinParityTokenStore: SecureTokenStore, @unchecked Sendable {

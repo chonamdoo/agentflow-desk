@@ -334,11 +334,13 @@ public struct EvidenceListView: View {
 
                         if activeSelection == nil, projects != nil {
                             let projectedIds = Set(rootProjection.items.map(\.session.id))
-                            let pinnedProjectEntries = work ? [] : ConversationPinOrdering.collectPinned(
+                            let allPinnedProjectEntries = work ? [] : ConversationPinOrdering.collectPinned(
                                 projects: projectItems,
                                 projectlessSessions: [],
                                 includeProjectless: false
-                            ).filter { projectedIds.contains($0.id) }
+                            )
+                            let allPinnedProjectIds = Set(allPinnedProjectEntries.map(\.id))
+                            let pinnedProjectEntries = allPinnedProjectEntries.filter { projectedIds.contains($0.id) }
                             let pinnedProjectIds = Set(pinnedProjectEntries.map(\.id))
                             if !work {
                                 NaraConversationFilterCapsules(
@@ -359,6 +361,7 @@ public struct EvidenceListView: View {
                             if !work && !pinnedProjectEntries.isEmpty {
                                 NaraPinnedConversationsSection(
                                     entries: pinnedProjectEntries,
+                                    allPinnedIds: allPinnedProjectIds,
                                     isFiltering: conversationFilter != .all || !trimmedQuery.isEmpty,
                                     isExpanded: $pinnedExpanded,
                                     seenIds: $seenPinnedIds,
@@ -446,10 +449,13 @@ public struct EvidenceListView: View {
                                             }
                                         )
                                     } else {
-                                        let filteredConversations = rootProjection.items.map {
-                                            WorkspaceMatches.Conversation(project: $0.project, session: $0.session)
-                                        }
-                                        if let onOpenSession {
+                                        let filteredConversations = Self.deduplicatedSearchConversations(
+                                            rootItems: rootProjection.items,
+                                            textMatches: [],
+                                            excludingSessionIds: pinnedProjectIds,
+                                            useFilterOnly: true
+                                        )
+                                        if let onOpenSession, !filteredConversations.isEmpty {
                                             WorkspaceConversationResults(matches: filteredConversations) { match in
                                                 searchFocused = false
                                                 onOpenSession(match.session, match.project)
@@ -458,18 +464,13 @@ public struct EvidenceListView: View {
                                         }
                                     }
                                 } else {
-                                    let mergedConversations: [WorkspaceMatches.Conversation] = {
-                                        var seen = Set<String>()
-                                        var result: [WorkspaceMatches.Conversation] = []
-                                        for conv in matches.conversations where seen.insert(conv.session.id).inserted {
-                                            result.append(conv)
-                                        }
-                                        for entry in rootProjection.items where seen.insert(entry.session.id).inserted {
-                                            result.append(WorkspaceMatches.Conversation(project: entry.project, session: entry.session))
-                                        }
-                                        return result
-                                    }()
-                                    if matches.projects.isEmpty && (onOpenSession == nil || mergedConversations.isEmpty) {
+                                    let mergedConversations = Self.deduplicatedSearchConversations(
+                                        rootItems: rootProjection.items,
+                                        textMatches: matches.conversations,
+                                        excludingSessionIds: pinnedProjectIds,
+                                        useFilterOnly: false
+                                    )
+                                    if matches.projects.isEmpty && pinnedProjectEntries.isEmpty && (onOpenSession == nil || mergedConversations.isEmpty) {
                                         NaraNote(
                                             message: "검색 결과가 없어요",
                                             reason: onOpenSession == nil ? "다른 프로젝트 이름으로 검색해 보세요." : "다른 프로젝트 이름이나 대화 제목으로 검색해 보세요.",
@@ -649,6 +650,28 @@ public struct EvidenceListView: View {
                 .accessibilityHidden(true)
             }
         }
+    }
+
+    nonisolated static func deduplicatedSearchConversations(
+        rootItems: [PrioritizedProjectSession],
+        textMatches: [WorkspaceMatches.Conversation],
+        excludingSessionIds: Set<String>,
+        useFilterOnly: Bool
+    ) -> [WorkspaceMatches.Conversation] {
+        if useFilterOnly {
+            return rootItems
+                .filter { !excludingSessionIds.contains($0.session.id) }
+                .map { WorkspaceMatches.Conversation(project: $0.project, session: $0.session) }
+        }
+        var seen = excludingSessionIds
+        var result: [WorkspaceMatches.Conversation] = []
+        for conv in textMatches where seen.insert(conv.session.id).inserted {
+            result.append(conv)
+        }
+        for entry in rootItems where seen.insert(entry.session.id).inserted {
+            result.append(WorkspaceMatches.Conversation(project: entry.project, session: entry.session))
+        }
+        return result
     }
 
     private func select(_ project: ProjectSummary?) {

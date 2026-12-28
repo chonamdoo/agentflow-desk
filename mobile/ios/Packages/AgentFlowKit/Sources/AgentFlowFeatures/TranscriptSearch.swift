@@ -4,7 +4,7 @@ import AgentFlowDomain
 import SwiftUI
 
 struct TranscriptSearch: View {
-    private static let projectlessFilterId = "__projectless__"
+    nonisolated private static let projectlessFilterId = "__projectless__"
 
     private struct Request: Equatable {
         let session: WorkspaceRequest
@@ -105,6 +105,44 @@ struct TranscriptSearch: View {
         !requiresRepair
     }
 
+    nonisolated static func matchesProjectId(_ sessionProjectId: String, filter projectId: String?) -> Bool {
+        guard let projectId else { return true }
+        let trimmed = sessionProjectId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if projectId == Self.projectlessFilterId {
+            return trimmed.isEmpty
+        }
+        return trimmed == projectId
+    }
+
+    nonisolated static func filterHits(
+        _ hits: [TranscriptPage.Hit],
+        entryBySessionId: [String: PrioritizedProjectSession],
+        includeArchived: Bool,
+        projectId: String?,
+        provider: String?,
+        statusFilter: ProjectConversationFilter
+    ) -> [TranscriptPage.Hit] {
+        hits.filter { hit in
+            guard let entry = entryBySessionId[hit.sessionId] else {
+                guard includeArchived,
+                      provider == nil,
+                      statusFilter == .all,
+                      projectId != Self.projectlessFilterId else {
+                    return false
+                }
+                return true
+            }
+            guard matchesProjectId(entry.session.projectId, filter: projectId) else { return false }
+            guard provider == nil || provider == entry.session.provider else { return false }
+            switch statusFilter {
+            case .all: return true
+            case .running: return entry.isRunning
+            case .waiting: return entry.needsYou
+            case .unread: return entry.isUnread
+            }
+        }
+    }
+
     private var activeRecallClient: (any ConversationRecallClientProtocol)? {
         recallClientOverride ?? connection.state.workspace?.conversationRecallClient()
     }
@@ -178,17 +216,14 @@ struct TranscriptSearch: View {
         let filteredEntries = projection.items.filter { entry in
             matchesProject(entry.session.projectId) && (provider == nil || provider == entry.session.provider)
         }
-        let filteredHits = hits.filter { hit in
-            guard let entry = entryBySessionId[hit.sessionId] else { return false }
-            guard matchesProject(entry.session.projectId) else { return false }
-            guard provider == nil || provider == entry.session.provider else { return false }
-            switch statusFilter {
-            case .all: return true
-            case .running: return entry.isRunning
-            case .waiting: return entry.needsYou
-            case .unread: return entry.isUnread
-            }
-        }
+        let filteredHits = Self.filterHits(
+            hits,
+            entryBySessionId: entryBySessionId,
+            includeArchived: includeArchived,
+            projectId: projectId,
+            provider: provider,
+            statusFilter: statusFilter
+        )
         NavigationStack {
             VStack(spacing: 0) {
                 searchHeader(palette: palette)
@@ -211,6 +246,8 @@ struct TranscriptSearch: View {
                         entries: filteredEntries,
                         matches: filteredHits,
                         entryBySessionId: entryBySessionId,
+                        projects: projects,
+                        selectedProjectName: selectedProjectName,
                         palette: palette
                     )
                 }
@@ -285,12 +322,7 @@ struct TranscriptSearch: View {
     }
 
     private func matchesProject(_ sessionProjectId: String) -> Bool {
-        guard let projectId else { return true }
-        let trimmed = sessionProjectId.trimmingCharacters(in: .whitespacesAndNewlines)
-        if projectId == Self.projectlessFilterId {
-            return trimmed.isEmpty
-        }
-        return trimmed == projectId
+        Self.matchesProjectId(sessionProjectId, filter: projectId)
     }
 
     private func resolvedOwnerProjectId(for hit: OwnerTranscriptSearchHit, session: ProjectSessionSummary?) -> String {
@@ -541,8 +573,8 @@ struct TranscriptSearch: View {
                             .font(AgentFlowFont.ui)
                             .foregroundStyle(palette.fg)
                     }
+                    .tint(palette.fg2)
                     .frame(minHeight: AgentFlowComponentSize.composerButton)
-                    .tint(palette.fg)
                     .accessibilityIdentifier("transcript-search-include-archived")
                 }
             }
@@ -579,6 +611,8 @@ struct TranscriptSearch: View {
                 RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
                     .fill(selected ? palette.sel : Color.clear)
             )
+            .frame(minHeight: AgentFlowComponentSize.controlMd)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -731,6 +765,8 @@ struct TranscriptSearch: View {
         entries: [PrioritizedProjectSession],
         matches: [TranscriptPage.Hit],
         entryBySessionId: [String: PrioritizedProjectSession],
+        projects: [ProjectSummary],
+        selectedProjectName: String?,
         palette: AgentFlowPalette
     ) -> some View {
         let now = Date()
@@ -769,6 +805,39 @@ struct TranscriptSearch: View {
                                 snippet: hit.snippet,
                                 entry: entry,
                                 now: now,
+                                palette: palette
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .listRowInsets(EdgeInsets())
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .accessibilityIdentifier("transcript-search-hit-\(hit.itemId)")
+                    } else {
+                        let resolvedProjectId = remoteProjectId ?? ""
+                        let resolvedProject = projects.first(where: { $0.id == resolvedProjectId }) ?? ProjectSummary(
+                            id: resolvedProjectId,
+                            name: selectedProjectName ?? "보관됨",
+                            path: "",
+                            activeSessions: 0,
+                            needsYouCount: 0,
+                            cardState: .idle,
+                            sessions: []
+                        )
+                        let archivedSession = ProjectSessionSummary(
+                            id: hit.sessionId,
+                            projectId: resolvedProjectId,
+                            title: "보관된 대화",
+                            status: "archived",
+                            archivedAt: "archived"
+                        )
+                        Button {
+                            searchFocused = false
+                            show(archivedSession, resolvedProject, itemId: hit.itemId)
+                        } label: {
+                            archivedSearchHitRow(
+                                projectBadge: selectedProjectName ?? "보관됨",
+                                snippet: hit.snippet,
                                 palette: palette
                             )
                         }
@@ -816,6 +885,47 @@ struct TranscriptSearch: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.interactively)
+    }
+
+    private func archivedSearchHitRow(
+        projectBadge: String,
+        snippet: String,
+        palette: AgentFlowPalette
+    ) -> some View {
+        HStack(alignment: .center, spacing: AgentFlowSpace.u3) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                Text(projectBadge)
+                    .font(AgentFlowFont.xxxs.weight(.medium))
+                    .foregroundStyle(palette.fg2)
+                    .lineLimit(1)
+                    .padding(.horizontal, AgentFlowSpace.u2)
+                    .padding(.vertical, AgentFlowSpace.u0_5)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                            .fill(palette.s2)
+                    )
+                Text("보관된 대화")
+                    .font(AgentFlowFont.ui.weight(.medium))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                if !snippet.isEmpty {
+                    Text(snippet)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Text("보관됨")
+                .font(AgentFlowFont.xxxs.monospacedDigit())
+                .foregroundStyle(palette.fg3)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.vertical, AgentFlowSpace.u3)
+        .contentShape(Rectangle())
     }
 
     private func searchConversationRow(

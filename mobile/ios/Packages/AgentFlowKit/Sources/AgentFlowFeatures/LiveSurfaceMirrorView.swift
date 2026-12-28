@@ -1317,9 +1317,19 @@ public final class LiveSurfaceMirrorViewModel {
 
     public func openRecents() {
         guard let surface = activeSurface,
-              surface.kind == .android || surface.kind == .ios,
-              canControlActiveSurface(),
-              surface.actions.swipe else {
+              surface.kind == .android || surface.kind == .ios else {
+            return
+        }
+        guard canControlActiveSurface() else {
+            statusToast = blockedControlMessage(surface)
+            return
+        }
+        guard isControllingLocally else {
+            statusToast = "넘겨받기를 누르면 직접 다룰 수 있어요"
+            return
+        }
+        guard surface.actions.swipe else {
+            statusToast = "이 화면에서는 앱 전환을 지원하지 않아요"
             return
         }
         sendSwipe(startX: 0.5, startY: 0.97, endX: 0.5, endY: 0.55)
@@ -1612,6 +1622,8 @@ public struct LiveSurfaceMirrorView: View {
     ) -> some View {
         let actions = headActions(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected)
         let menuItems = overflowActions(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected)
+        let trailingWidth = CGFloat(actions.count + 1) * AgentFlowComponentSize.composerButton + CGFloat(actions.count) * AgentFlowSpace.u2
+        let titleSideInset = max(AgentFlowComponentSize.composerButton, trailingWidth) + AgentFlowSpace.u2
         return HStack(spacing: AgentFlowSpace.u2) {
             Button {
                 viewModel.closeOverlay(client: client)
@@ -1626,15 +1638,7 @@ public struct LiveSurfaceMirrorView: View {
             .accessibilityLabel("닫기")
             .accessibilityIdentifier("live-surface-close")
 
-            Text(verbatim: viewModel.displayName(of: surface))
-                .font(AgentFlowFont.ui.weight(.semibold))
-                .foregroundStyle(palette.fg)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .multilineTextAlignment(.center)
-                .accessibilityAddTraits(.isHeader)
-                .accessibilityIdentifier("live-surface-device-name")
+            Spacer(minLength: 0)
 
             ForEach(actions) { item in
                 Button(action: item.action) {
@@ -1693,6 +1697,18 @@ public struct LiveSurfaceMirrorView: View {
             .tint(palette.fg)
             .accessibilityLabel("기기 옵션")
             .accessibilityIdentifier("live-surface-menu")
+        }
+        .overlay {
+            Text(verbatim: viewModel.displayName(of: surface))
+                .font(AgentFlowFont.ui.weight(.semibold))
+                .foregroundStyle(palette.fg)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, titleSideInset)
+                .allowsHitTesting(false)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("live-surface-device-name")
         }
         .padding(.horizontal, AgentFlowSpace.u2)
         .padding(.vertical, AgentFlowSpace.u1)

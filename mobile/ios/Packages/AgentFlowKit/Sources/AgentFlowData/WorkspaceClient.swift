@@ -8,6 +8,12 @@ package struct TranscriptPage: Decodable, Sendable {
         package let itemId: String
         package let snippet: String
         package var id: [String] { [sessionId, itemId] }
+
+        package init(sessionId: String, itemId: String, snippet: String) {
+            self.sessionId = sessionId
+            self.itemId = itemId
+            self.snippet = snippet
+        }
     }
     package let hits: [Hit]
     package let nextCursor: String?
