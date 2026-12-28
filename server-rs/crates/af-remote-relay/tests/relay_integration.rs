@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -904,5 +905,299 @@ async fn drain_interrupts_pre_auth_connections_immediately() {
     assert_eq!(client_err.error, "relay_draining");
 
     wait_for_zero_active(&server).await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_processes_activate_route_and_ping_under_sustained_outbound_flood() {
+    let (kp, pubkey) = make_ed25519_keypair();
+    let mut allowlist = HashMap::new();
+    allowlist.insert("host-1".to_string(), pubkey);
+    let max_payload = DEFAULT_MAX_FRAME_BYTES - RELAY_ENVELOPE_HEADER_LEN;
+    let mut config = dev_ed25519_config(allowlist);
+    config.ping_interval = Duration::from_millis(50);
+    config.idle_timeout = Duration::from_secs(30);
+    config.max_queue_depth = 1024;
+    config.max_clients_per_host = 16;
+    config.max_total_clients = 16;
+    config.client_rate_burst = 50_000;
+    config.client_rate_per_sec = 50_000;
+    config.client_byte_burst = 50 * 1024 * 1024;
+    config.client_bytes_per_sec = 50 * 1024 * 1024;
+    let server = RelayServer::start(config).await.unwrap();
+    let addr = server.local_addr();
+
+    let mut host = connect_ws(addr, "/v1/relay/host").await;
+    auth_host_ed25519(&mut host, "host-1", &kp, false)
+        .await
+        .unwrap();
+
+    let mut flooders = Vec::new();
+    for idx in 0..2 {
+        let mut flooder = connect_ws(addr, "/v1/relay/client").await;
+        let slot = format!("s-flood-{idx}");
+        let conn = format!("c-flood-{idx}");
+        auth_client(
+            &mut flooder,
+            "host-1",
+            &slot,
+            &conn,
+            test_client_ticket("host-1", &slot),
+        )
+        .await
+        .unwrap();
+        let _ = recv_envelope(&mut host, max_payload).await;
+        flooders.push(flooder);
+    }
+
+    let mut c_active = connect_ws(addr, "/v1/relay/client").await;
+    let ok_active = auth_client(
+        &mut c_active,
+        "host-1",
+        "s-handover",
+        "c-active",
+        test_client_ticket("host-1", "s-handover"),
+    )
+    .await
+    .unwrap();
+    assert!(!ok_active.pending_handover);
+    let active_env = recv_envelope(&mut host, max_payload).await;
+    assert_eq!(active_env.kind, EnvelopeKind::ClientAttached);
+    let active_route = active_env.route_id;
+
+    let mut c_pending = connect_ws(addr, "/v1/relay/client").await;
+    let ok_pending = auth_client(
+        &mut c_pending,
+        "host-1",
+        "s-handover",
+        "c-pending",
+        test_client_ticket("host-1", "s-handover"),
+    )
+    .await
+    .unwrap();
+    assert!(ok_pending.pending_handover);
+    let pending_env = recv_envelope(&mut host, max_payload).await;
+    assert_eq!(pending_env.kind, EnvelopeKind::ClientAttached);
+    let pending_route = pending_env.route_id;
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let flood_sent = Arc::new(AtomicU64::new(0));
+    let host_seen_data = Arc::new(AtomicU64::new(0));
+    let mut flood_tasks = Vec::new();
+    for mut flooder in flooders {
+        let rx = stop_rx.clone();
+        let sent = Arc::clone(&flood_sent);
+        let seen = Arc::clone(&host_seen_data);
+        flood_tasks.push(tokio::spawn(async move {
+            let payload = Bytes::from_static(&[0x42u8; 64]);
+            while !*rx.borrow() {
+                let in_flight = sent
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(seen.load(Ordering::Relaxed));
+                if in_flight >= 512 {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                if flooder
+                    .send(Message::Binary(payload.clone()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                sent.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    let mut seen_data = 0usize;
+    let warmup_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while seen_data < 20 && tokio::time::Instant::now() < warmup_deadline {
+        match tokio::time::timeout(Duration::from_secs(1), host.next()).await {
+            Ok(Some(Ok(Message::Binary(raw)))) => {
+                let env = RelayEnvelope::decode(&raw, max_payload).unwrap();
+                if env.kind == EnvelopeKind::Data {
+                    seen_data += 1;
+                    host_seen_data.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Ok(Some(Ok(Message::Ping(p)))) => {
+                let _ = host.send(Message::Pong(p)).await;
+            }
+            _ => break,
+        }
+    }
+    assert!(seen_data >= 20);
+    let warmup_sent = flood_sent.load(Ordering::Relaxed);
+
+    let activate = RelayEnvelope::control(EnvelopeKind::ActivateRoute, pending_route, Bytes::new())
+        .encode(max_payload)
+        .unwrap();
+    host.send(Message::Binary(activate)).await.unwrap();
+
+    let mut saw_handover_detach = false;
+    let mut saw_ping = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !(saw_handover_detach && saw_ping) && tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let msg = tokio::time::timeout(remaining, host.next())
+            .await
+            .expect("timed out waiting for ActivateRoute and Ping under outbound flood")
+            .expect("host stream ended")
+            .expect("host ws error");
+        match msg {
+            Message::Binary(raw) => {
+                let env = RelayEnvelope::decode(&raw, max_payload).unwrap();
+                if env.kind == EnvelopeKind::Data {
+                    host_seen_data.fetch_add(1, Ordering::Relaxed);
+                } else if env.kind == EnvelopeKind::ClientDetached && env.route_id == active_route {
+                    let meta: ClientDetachedPayload = serde_json::from_slice(&env.payload).unwrap();
+                    assert_eq!(meta.reason, "handover");
+                    saw_handover_detach = true;
+                }
+            }
+            Message::Ping(p) => {
+                saw_ping = true;
+                let _ = host.send(Message::Pong(p)).await;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_handover_detach);
+    assert!(saw_ping);
+    for task in &flood_tasks {
+        assert!(
+            !task.is_finished(),
+            "flood task exited before ActivateRoute and Ping completed"
+        );
+    }
+    let sent_after = flood_sent.load(Ordering::Relaxed);
+    assert!(
+        sent_after > warmup_sent,
+        "expected flood sent count ({sent_after}) > warmup ({warmup_sent})"
+    );
+    assert_eq!(server.metrics().snapshot().backpressure_disconnects, 0);
+
+    let _ = stop_tx.send(true);
+    for task in flood_tasks {
+        let _ = task.await;
+    }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_receives_pong_under_sustained_outbound_flood() {
+    let (kp, pubkey) = make_ed25519_keypair();
+    let mut allowlist = HashMap::new();
+    allowlist.insert("host-1".to_string(), pubkey);
+    let max_payload = DEFAULT_MAX_FRAME_BYTES - RELAY_ENVELOPE_HEADER_LEN;
+    let mut config = dev_ed25519_config(allowlist);
+    config.ping_interval = Duration::from_secs(30);
+    config.idle_timeout = Duration::from_secs(30);
+    config.max_queue_depth = 4096;
+    config.host_rate_burst = 50_000;
+    config.host_rate_per_sec = 50_000;
+    config.host_byte_burst = 50 * 1024 * 1024;
+    config.host_bytes_per_sec = 50 * 1024 * 1024;
+    let server = RelayServer::start(config).await.unwrap();
+    let addr = server.local_addr();
+
+    let mut host = connect_ws(addr, "/v1/relay/host").await;
+    auth_host_ed25519(&mut host, "host-1", &kp, false)
+        .await
+        .unwrap();
+
+    let mut client = connect_ws(addr, "/v1/relay/client").await;
+    auth_client(
+        &mut client,
+        "host-1",
+        "s-client-fair",
+        "c-fair",
+        test_client_ticket("host-1", "s-client-fair"),
+    )
+    .await
+    .unwrap();
+    let route_id = recv_envelope(&mut host, max_payload).await.route_id;
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let flood_sent = Arc::new(AtomicU64::new(0));
+    let client_seen_data = Arc::new(AtomicU64::new(0));
+    let task_sent = Arc::clone(&flood_sent);
+    let task_seen = Arc::clone(&client_seen_data);
+    let flood_task = tokio::spawn(async move {
+        let frame = RelayEnvelope::data(route_id, Bytes::from_static(&[0x33u8; 64]))
+            .encode(max_payload)
+            .unwrap();
+        while !*stop_rx.borrow() {
+            let in_flight = task_sent
+                .load(Ordering::Relaxed)
+                .saturating_sub(task_seen.load(Ordering::Relaxed));
+            if in_flight >= 1024 {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            if host.send(Message::Binary(frame.clone())).await.is_err() {
+                break;
+            }
+            task_sent.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let mut seen_data = 0usize;
+    let warmup_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while seen_data < 20 && tokio::time::Instant::now() < warmup_deadline {
+        if let Ok(Some(Ok(Message::Binary(_)))) =
+            tokio::time::timeout(Duration::from_secs(1), client.next()).await
+        {
+            seen_data += 1;
+            client_seen_data.fetch_add(1, Ordering::Relaxed);
+        } else {
+            break;
+        }
+    }
+    assert!(seen_data >= 20);
+    let warmup_sent = flood_sent.load(Ordering::Relaxed);
+
+    let marker = Bytes::from_static(b"fair-pong");
+    client.send(Message::Ping(marker.clone())).await.unwrap();
+
+    let mut saw_pong = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !saw_pong && tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let msg = tokio::time::timeout(remaining, client.next())
+            .await
+            .expect("timed out waiting for Pong under outbound flood")
+            .expect("client stream ended")
+            .expect("client ws error");
+        match msg {
+            Message::Binary(_) => {
+                client_seen_data.fetch_add(1, Ordering::Relaxed);
+            }
+            Message::Pong(payload) if payload == marker => {
+                saw_pong = true;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_pong);
+    assert!(
+        !flood_task.is_finished(),
+        "flood task exited before Pong completed"
+    );
+    let sent_after = flood_sent.load(Ordering::Relaxed);
+    assert!(
+        sent_after > warmup_sent,
+        "expected flood sent count ({sent_after}) > warmup ({warmup_sent})"
+    );
+    assert_eq!(server.metrics().snapshot().backpressure_disconnects, 0);
+
+    let _ = stop_tx.send(true);
+    let _ = flood_task.await;
+
     server.shutdown().await;
 }

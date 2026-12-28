@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::admission::{HostKeyFingerprint, random_route_id};
 use crate::config::RelayConfig;
@@ -28,93 +28,165 @@ struct ClientSlot {
     byte_bucket: TokenBucket,
 }
 
+struct QueuedOutbound {
+    envelope: RelayEnvelope,
+    is_control: bool,
+}
+
+struct OutboundQueueState {
+    entries: VecDeque<QueuedOutbound>,
+    control_len: usize,
+    data_len: usize,
+    control_cap: usize,
+    data_cap: usize,
+    closed: bool,
+}
+
+impl OutboundQueueState {
+    fn pop(&mut self) -> Option<RelayEnvelope> {
+        let item = self.entries.pop_front()?;
+        if item.is_control {
+            self.control_len = self.control_len.saturating_sub(1);
+        } else {
+            self.data_len = self.data_len.saturating_sub(1);
+        }
+        Some(item.envelope)
+    }
+
+    fn push(&mut self, envelope: RelayEnvelope, is_control: bool) {
+        self.entries.push_back(QueuedOutbound {
+            envelope,
+            is_control,
+        });
+        if is_control {
+            self.control_len = self.control_len.saturating_add(1);
+        } else {
+            self.data_len = self.data_len.saturating_add(1);
+        }
+    }
+}
+
+struct OutboundQueueInner {
+    state: Mutex<OutboundQueueState>,
+    notify: Notify,
+}
+
+struct OutboundSender {
+    inner: Arc<OutboundQueueInner>,
+}
+
+impl OutboundSender {
+    fn try_send_control(&self, envelope: RelayEnvelope) -> bool {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.control_len >= state.control_cap {
+            return false;
+        }
+        state.push(envelope, true);
+        drop(state);
+        self.inner.notify.notify_one();
+        true
+    }
+
+    fn try_send_control_pair(&self, first: RelayEnvelope, second: RelayEnvelope) -> bool {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.control_len.saturating_add(2) > state.control_cap {
+            return false;
+        }
+        state.push(first, true);
+        state.push(second, true);
+        drop(state);
+        self.inner.notify.notify_one();
+        true
+    }
+
+    fn try_send_data(&self, envelope: RelayEnvelope) -> bool {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.data_len >= state.data_cap {
+            return false;
+        }
+        state.push(envelope, false);
+        drop(state);
+        self.inner.notify.notify_one();
+        true
+    }
+}
+
+impl Drop for OutboundSender {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        drop(state);
+        self.inner.notify.notify_waiters();
+    }
+}
+
 pub struct OutboundEnvelope {
     pub seq: u64,
     pub envelope: RelayEnvelope,
 }
 
 pub struct OutboundMerger {
-    control_rx: mpsc::Receiver<OutboundEnvelope>,
-    data_rx: mpsc::Receiver<OutboundEnvelope>,
-    next_control: Option<OutboundEnvelope>,
-    next_data: Option<OutboundEnvelope>,
-    control_closed: bool,
-    data_closed: bool,
+    inner: Arc<OutboundQueueInner>,
+}
+
+fn outbound_channel(control_cap: usize, data_cap: usize) -> (OutboundSender, OutboundMerger) {
+    let inner = Arc::new(OutboundQueueInner {
+        state: Mutex::new(OutboundQueueState {
+            entries: VecDeque::new(),
+            control_len: 0,
+            data_len: 0,
+            control_cap,
+            data_cap,
+            closed: false,
+        }),
+        notify: Notify::new(),
+    });
+    (
+        OutboundSender {
+            inner: Arc::clone(&inner),
+        },
+        OutboundMerger { inner },
+    )
+}
+
+impl Drop for OutboundMerger {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.entries.clear();
+        state.control_len = 0;
+        state.data_len = 0;
+    }
 }
 
 impl OutboundMerger {
-    fn new(
-        control_rx: mpsc::Receiver<OutboundEnvelope>,
-        data_rx: mpsc::Receiver<OutboundEnvelope>,
-    ) -> Self {
-        Self {
-            control_rx,
-            data_rx,
-            next_control: None,
-            next_data: None,
-            control_closed: false,
-            data_closed: false,
-        }
-    }
-
-    fn fill_ready(&mut self) {
-        if self.next_control.is_none() && !self.control_closed {
-            match self.control_rx.try_recv() {
-                Ok(item) => self.next_control = Some(item),
-                Err(mpsc::error::TryRecvError::Disconnected) => self.control_closed = true,
-                Err(mpsc::error::TryRecvError::Empty) => {}
-            }
-        }
-        if self.next_data.is_none() && !self.data_closed {
-            match self.data_rx.try_recv() {
-                Ok(item) => self.next_data = Some(item),
-                Err(mpsc::error::TryRecvError::Disconnected) => self.data_closed = true,
-                Err(mpsc::error::TryRecvError::Empty) => {}
-            }
-        }
-    }
-
-    fn pop_next(&mut self) -> Option<RelayEnvelope> {
-        self.fill_ready();
-        match (&self.next_control, &self.next_data) {
-            (Some(c), Some(d)) => {
-                if c.seq <= d.seq {
-                    self.next_control.take().map(|item| item.envelope)
-                } else {
-                    self.next_data.take().map(|item| item.envelope)
-                }
-            }
-            (Some(_), None) => self.next_control.take().map(|item| item.envelope),
-            (None, Some(_)) => self.next_data.take().map(|item| item.envelope),
-            (None, None) => None,
-        }
+    fn pop_next(&self) -> (Option<RelayEnvelope>, bool) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let next = state.pop();
+        let closed = state.closed;
+        (next, closed)
     }
 
     pub async fn next(&mut self) -> Option<RelayEnvelope> {
-        if let Some(env) = self.pop_next() {
-            return Some(env);
-        }
         loop {
-            if self.control_closed && self.data_closed {
+            let (item, closed) = self.pop_next();
+            if item.is_some() {
+                return item;
+            }
+            if closed {
                 return None;
             }
-            tokio::select! {
-                ctrl = self.control_rx.recv(), if !self.control_closed => {
-                    match ctrl {
-                        Some(item) => self.next_control = Some(item),
-                        None => self.control_closed = true,
-                    }
-                }
-                data = self.data_rx.recv(), if !self.data_closed => {
-                    match data {
-                        Some(item) => self.next_data = Some(item),
-                        None => self.data_closed = true,
-                    }
-                }
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (item, closed) = self.pop_next();
+            if item.is_some() {
+                return item;
             }
-            if let Some(env) = self.pop_next() {
-                return Some(env);
+            if closed {
+                return None;
             }
+            notified.await;
         }
     }
 }
@@ -122,9 +194,7 @@ impl OutboundMerger {
 struct HostSlot {
     generation: u64,
     key_fingerprint: HostKeyFingerprint,
-    control_tx: mpsc::Sender<OutboundEnvelope>,
-    data_tx: mpsc::Sender<OutboundEnvelope>,
-    next_outbound_seq: u64,
+    outbound: OutboundSender,
     shutdown_tx: Option<oneshot::Sender<&'static str>>,
     clients: HashMap<RouteId, ClientSlot>,
     session_routes: HashMap<String, RouteId>,
@@ -132,12 +202,6 @@ struct HostSlot {
     recent_sessions: HashMap<String, (Instant, u64)>,
     recent_order: VecDeque<(String, Instant, u64)>,
     next_recent_generation: u64,
-}
-
-fn next_seq(counter: &mut u64) -> u64 {
-    let seq = *counter;
-    *counter = counter.wrapping_add(1);
-    seq
 }
 
 impl HostSlot {
@@ -187,14 +251,12 @@ impl HostSlot {
     }
 
     fn send_control_or_shutdown(&mut self, env: RelayEnvelope) -> bool {
-        let Ok(permit) = self.control_tx.try_reserve() else {
+        if !self.outbound.try_send_control(env) {
             if let Some(sig) = self.shutdown_tx.take() {
                 let _ = sig.send("control_backpressure");
             }
             return false;
-        };
-        let seq = next_seq(&mut self.next_outbound_seq);
-        permit.send(OutboundEnvelope { seq, envelope: env });
+        }
         true
     }
 }
@@ -311,8 +373,8 @@ impl RelayHub {
         key_fingerprint: HostKeyFingerprint,
         replace_existing: bool,
     ) -> Result<RegisteredHost, RegisterHostError> {
-        let (control_tx, control_rx) = mpsc::channel(self.control_queue_depth());
-        let (data_tx, data_rx) = mpsc::channel(self.config.max_queue_depth);
+        let (outbound_tx, outbound_rx) =
+            outbound_channel(self.control_queue_depth(), self.config.max_queue_depth);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let mut evicted_host: Option<HostSlot> = None;
 
@@ -340,9 +402,7 @@ impl RelayHub {
                 HostSlot {
                     generation,
                     key_fingerprint,
-                    control_tx,
-                    data_tx,
-                    next_outbound_seq: 1,
+                    outbound: outbound_tx,
                     shutdown_tx: Some(shutdown_tx),
                     clients: HashMap::new(),
                     session_routes: HashMap::new(),
@@ -371,7 +431,7 @@ impl RelayHub {
         Ok(RegisteredHost {
             host_id,
             generation,
-            outbound: OutboundMerger::new(control_rx, data_rx),
+            outbound: outbound_rx,
             shutdown_rx,
         })
     }
@@ -488,33 +548,18 @@ impl RelayHub {
                 None
             };
 
-            let (superseded_permit, attached_permit) = if superseded_env.is_some() {
-                let Ok(p1) = host.control_tx.try_reserve() else {
-                    self.metrics.inc_backpressure_disconnect();
-                    return Err(AttachClientError::Backpressure);
-                };
-                let Ok(p2) = host.control_tx.try_reserve() else {
-                    drop(p1);
-                    self.metrics.inc_backpressure_disconnect();
-                    return Err(AttachClientError::Backpressure);
-                };
-                (Some(p1), p2)
-            } else {
-                let Ok(p) = host.control_tx.try_reserve() else {
-                    self.metrics.inc_backpressure_disconnect();
-                    return Err(AttachClientError::Backpressure);
-                };
-                (None, p)
-            };
-
             let displaced = if let Some((prev_id, env)) = superseded_env {
-                if let Some(permit) = superseded_permit {
-                    let seq = next_seq(&mut host.next_outbound_seq);
-                    permit.send(OutboundEnvelope { seq, envelope: env });
+                if !host.outbound.try_send_control_pair(env, attached_env) {
+                    self.metrics.inc_backpressure_disconnect();
+                    return Err(AttachClientError::Backpressure);
                 }
                 host.pending_handovers.remove(&session_slot);
                 host.clients.remove(&prev_id)
             } else {
+                if !host.outbound.try_send_control(attached_env) {
+                    self.metrics.inc_backpressure_disconnect();
+                    return Err(AttachClientError::Backpressure);
+                }
                 None
             };
 
@@ -525,11 +570,6 @@ impl RelayHub {
                 (None, None)
             };
 
-            let attached_seq = next_seq(&mut host.next_outbound_seq);
-            attached_permit.send(OutboundEnvelope {
-                seq: attached_seq,
-                envelope: attached_env,
-            });
             host.clients.insert(
                 route_id,
                 ClientSlot {
@@ -641,14 +681,12 @@ impl RelayHub {
                 })
             });
 
-            let old_permit = if old_detach_env.is_some() {
-                match host.control_tx.try_reserve() {
-                    Ok(p) => Some(p),
-                    Err(_) => {
-                        self.metrics.inc_backpressure_disconnect();
-                        return Err(ActivateRouteError::Backpressure);
-                    }
+            let old_to_remove = if let Some((old_id, env)) = old_detach_env {
+                if !host.outbound.try_send_control(env) {
+                    self.metrics.inc_backpressure_disconnect();
+                    return Err(ActivateRouteError::Backpressure);
                 }
+                Some(old_id)
             } else {
                 None
             };
@@ -662,11 +700,7 @@ impl RelayHub {
             host.pending_handovers.remove(&session_slot);
             host.session_routes.insert(session_slot, route_id);
 
-            let displaced = if let Some((old_id, env)) = old_detach_env {
-                if let Some(permit) = old_permit {
-                    let seq = next_seq(&mut host.next_outbound_seq);
-                    permit.send(OutboundEnvelope { seq, envelope: env });
-                }
+            let displaced = if let Some(old_id) = old_to_remove {
                 let removed = host.clients.remove(&old_id);
                 if removed.is_some() {
                     *total_clients = total_clients.saturating_sub(1);
@@ -794,12 +828,10 @@ impl RelayHub {
         }
 
         let env = RelayEnvelope::data(route_id, payload);
-        let Ok(permit) = host.data_tx.try_reserve() else {
+        if !host.outbound.try_send_data(env) {
             self.metrics.inc_backpressure_disconnect();
             return Err(ForwardError::Backpressure);
-        };
-        let seq = next_seq(&mut host.next_outbound_seq);
-        permit.send(OutboundEnvelope { seq, envelope: env });
+        }
         self.metrics.record_forwarded(payload_len);
         Ok(())
     }
@@ -904,9 +936,7 @@ mod tests {
         let mut slot = HostSlot {
             generation: 1,
             key_fingerprint: HostKeyFingerprint::Hmac([0u8; 32]),
-            control_tx: mpsc::channel(4).0,
-            data_tx: mpsc::channel(4).0,
-            next_outbound_seq: 1,
+            outbound: outbound_channel(4, 4).0,
             shutdown_tx: None,
             clients: HashMap::new(),
             session_routes: HashMap::new(),
@@ -1060,5 +1090,213 @@ mod tests {
         assert_eq!(events[6].payload, Bytes::from_static(b"b-2"));
         assert_eq!(events[7].kind, EnvelopeKind::ClientDetached);
         assert_eq!(events[7].route_id, c2.route_id);
+    }
+
+    #[tokio::test]
+    async fn outbound_queue_isolates_full_data_from_control_and_never_stalls() {
+        let (tx, mut rx) = outbound_channel(2, 2);
+        let r1 = [1u8; 16];
+        let r2 = [2u8; 16];
+
+        assert!(tx.try_send_data(RelayEnvelope::data(r1, Bytes::from_static(b"d1"))));
+        assert!(tx.try_send_data(RelayEnvelope::data(r1, Bytes::from_static(b"d2"))));
+        assert!(!tx.try_send_data(RelayEnvelope::data(r1, Bytes::from_static(b"d3"))));
+
+        assert!(tx.try_send_control(RelayEnvelope::control(
+            EnvelopeKind::ClientAttached,
+            r2,
+            Bytes::from_static(b"c1"),
+        )));
+        assert!(tx.try_send_control(RelayEnvelope::control(
+            EnvelopeKind::ClientDetached,
+            r2,
+            Bytes::from_static(b"c2"),
+        )));
+        assert!(!tx.try_send_control(RelayEnvelope::control(
+            EnvelopeKind::ClientAttached,
+            r2,
+            Bytes::from_static(b"c3"),
+        )));
+        drop(tx);
+
+        let e1 = tokio::time::timeout(Duration::from_secs(1), rx.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let e2 = tokio::time::timeout(Duration::from_secs(1), rx.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let e3 = tokio::time::timeout(Duration::from_secs(1), rx.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let e4 = tokio::time::timeout(Duration::from_secs(1), rx.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let e5 = tokio::time::timeout(Duration::from_secs(1), rx.next())
+            .await
+            .unwrap();
+
+        assert_eq!(e1.kind, EnvelopeKind::Data);
+        assert_eq!(e1.payload, Bytes::from_static(b"d1"));
+        assert_eq!(e2.kind, EnvelopeKind::Data);
+        assert_eq!(e2.payload, Bytes::from_static(b"d2"));
+        assert_eq!(e3.kind, EnvelopeKind::ClientAttached);
+        assert_eq!(e3.payload, Bytes::from_static(b"c1"));
+        assert_eq!(e4.kind, EnvelopeKind::ClientDetached);
+        assert_eq!(e4.payload, Bytes::from_static(b"c2"));
+        assert!(e5.is_none());
+    }
+
+    #[test]
+    fn dropping_outbound_merger_rejects_sends_and_clears_queue() {
+        let (tx, rx) = outbound_channel(4, 4);
+        let r1 = [1u8; 16];
+        assert!(tx.try_send_data(RelayEnvelope::data(r1, Bytes::from_static(b"d1"))));
+        assert!(tx.try_send_control(RelayEnvelope::control(
+            EnvelopeKind::ClientAttached,
+            r1,
+            Bytes::from_static(b"c1"),
+        )));
+
+        drop(rx);
+
+        {
+            let state = tx.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(state.closed);
+            assert!(state.entries.is_empty());
+            assert_eq!(state.control_len, 0);
+            assert_eq!(state.data_len, 0);
+        }
+        assert!(!tx.try_send_control(RelayEnvelope::control(
+            EnvelopeKind::ClientDetached,
+            r1,
+            Bytes::from_static(b"c2"),
+        )));
+        assert!(!tx.try_send_control_pair(
+            RelayEnvelope::control(EnvelopeKind::ClientDetached, r1, Bytes::from_static(b"p1")),
+            RelayEnvelope::control(EnvelopeKind::ClientAttached, r1, Bytes::from_static(b"p2")),
+        ));
+        assert!(!tx.try_send_data(RelayEnvelope::data(r1, Bytes::from_static(b"d2"))));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn client_attached_always_precedes_data_under_concurrent_enqueue_and_drops() {
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "host-1".to_string(),
+            crate::config::SecretBytes::new(vec![0x11u8; 32]),
+        );
+        let mut cfg = RelayConfig::with_hmac_allowlist("127.0.0.1:0".parse().unwrap(), secrets);
+        cfg.client_ticket_secret = Some(crate::config::SecretBytes::new(vec![0x33u8; 32]));
+        cfg.max_clients_per_host = 256;
+        cfg.max_total_clients = 256;
+        cfg.max_queue_depth = 4;
+        cfg.client_rate_burst = 10_000;
+        cfg.client_rate_per_sec = 10_000;
+        cfg.client_byte_burst = 10 * 1024 * 1024;
+        cfg.client_bytes_per_sec = 10 * 1024 * 1024;
+        let hub = Arc::new(RelayHub::new(cfg, Arc::new(RelayMetrics::new())));
+
+        let mut host = hub
+            .register_host(
+                "host-1".to_string(),
+                HostKeyFingerprint::Hmac([1u8; 32]),
+                false,
+            )
+            .unwrap();
+        let host_gen = host.generation;
+
+        let consumer = tokio::spawn(async move {
+            let mut attached: HashMap<RouteId, Option<u64>> = HashMap::new();
+            let mut detached_count = 0usize;
+            let mut data_count = 0usize;
+            while let Some(env) = host.outbound.next().await {
+                match env.kind {
+                    EnvelopeKind::ClientAttached => {
+                        assert!(attached.insert(env.route_id, None).is_none());
+                    }
+                    EnvelopeKind::Data => {
+                        let last = attached
+                            .get_mut(&env.route_id)
+                            .expect("data arrived before ClientAttached");
+                        let seq = u64::from_be_bytes(env.payload.as_ref().try_into().unwrap());
+                        if let Some(prev) = *last {
+                            assert!(seq > prev);
+                        }
+                        *last = Some(seq);
+                        data_count += 1;
+                    }
+                    EnvelopeKind::ClientDetached => {
+                        assert!(attached.remove(&env.route_id).is_some());
+                        detached_count += 1;
+                    }
+                    EnvelopeKind::ActivateRoute | EnvelopeKind::Error => {
+                        panic!("unexpected control envelope: {:?}", env.kind)
+                    }
+                }
+            }
+            (detached_count, data_count)
+        });
+
+        let tasks = 8usize;
+        let rounds = 40usize;
+        let mut handles = Vec::new();
+        for task_idx in 0..tasks {
+            let hub = Arc::clone(&hub);
+            handles.push(tokio::spawn(async move {
+                let mut attached_total = 0usize;
+                let mut accepted_data_total = 0usize;
+                for round in 0..rounds {
+                    let slot = format!("s-{task_idx}-{round}");
+                    let conn_id = format!("c-{task_idx}-{round}");
+                    let client = loop {
+                        match hub.attach_client("host-1", slot.clone(), conn_id.clone()) {
+                            Ok(client) => break client,
+                            Err(AttachClientError::Backpressure) => {
+                                tokio::task::yield_now().await;
+                            }
+                            Err(other) => panic!("unexpected attach error: {other:?}"),
+                        }
+                    };
+                    attached_total += 1;
+                    for seq in 0u64..8 {
+                        let payload = Bytes::copy_from_slice(&seq.to_be_bytes());
+                        match hub.forward_client_to_host(
+                            "host-1",
+                            host_gen,
+                            client.route_id,
+                            payload,
+                        ) {
+                            Ok(()) => accepted_data_total += 1,
+                            Err(ForwardError::Backpressure) => {}
+                            Err(other) => panic!("unexpected forward error: {other:?}"),
+                        }
+                    }
+                    hub.detach_client("host-1", host_gen, client.route_id, "done");
+                }
+                (attached_total, accepted_data_total)
+            }));
+        }
+
+        let mut expected_total = 0usize;
+        let mut accepted_data_count = 0usize;
+        for h in handles {
+            let (attached, accepted_data) = h.await.unwrap();
+            expected_total += attached;
+            accepted_data_count += accepted_data;
+        }
+        hub.unregister_host("host-1", host_gen);
+
+        let (detached_count, received_data_count) =
+            tokio::time::timeout(Duration::from_secs(5), consumer)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(detached_count, expected_total);
+        assert!(accepted_data_count > 0);
+        assert_eq!(received_data_count, accepted_data_count);
     }
 }
