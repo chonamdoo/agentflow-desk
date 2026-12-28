@@ -1020,7 +1020,7 @@ async fn codebase_gardener_pinned_skill_messages_gate_general_mixed_projectless_
     assert_eq!(st, StatusCode::CONFLICT, "{err}");
     assert_eq!(err["error"]["code"], "general_project_skill_blocked");
 
-    let (st, err) = fixture
+    let (st, mix_code_ok) = fixture
         .request(
             Method::POST,
             &format!("/api/bots/{bot_v2_id}/messages"),
@@ -1031,8 +1031,17 @@ async fn codebase_gardener_pinned_skill_messages_gate_general_mixed_projectless_
             }),
         )
         .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{err}");
-    assert_eq!(err["error"]["code"], "mixed_scope_unenforceable");
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "v2 mixed code must succeed with pinned isolation: {mix_code_ok}"
+    );
+    assert_eq!(
+        mix_code_ok["release"], "codebase-gardener@2.0.0",
+        "{mix_code_ok}"
+    );
+    assert_eq!(mix_code_ok["improvementScope"], "mixed", "{mix_code_ok}");
+    assert_eq!(mix_code_ok["improvementPhase"], "code", "{mix_code_ok}");
 
     let (st, mix_doc_ok) = fixture
         .request(
@@ -1135,7 +1144,7 @@ async fn codebase_gardener_pinned_skill_messages_gate_general_mixed_projectless_
     assert_eq!(st, StatusCode::CONFLICT, "{err}");
     assert_eq!(err["error"]["code"], "project_required");
 
-    let (st, err) = fixture
+    let (st, strict_mixed_ok) = fixture
         .request(
             Method::POST,
             &format!("/api/bots/{strict_gardener_id}/messages"),
@@ -1146,8 +1155,16 @@ async fn codebase_gardener_pinned_skill_messages_gate_general_mixed_projectless_
             }),
         )
         .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{err}");
-    assert_eq!(err["error"]["code"], "mixed_scope_unenforceable");
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "strict gardener mixed code must succeed with pinned isolation: {strict_mixed_ok}"
+    );
+    assert_eq!(strict_mixed_ok["ok"], true, "{strict_mixed_ok}");
+    assert_eq!(
+        strict_mixed_ok["botId"], strict_gardener_id,
+        "{strict_mixed_ok}"
+    );
 
     let non_gardener = db
         .create_bot(&json!({

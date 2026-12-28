@@ -87,6 +87,7 @@ pub struct RoomRunRequest {
     pub explicit_target_bot_id: Option<String>,
     pub reply_target: RoomReplyTarget,
     pub deep_drill: bool,
+    pub improvement_phase: Option<crate::providers::improvement_scope::ImprovementPhase>,
     pub owner_initiated: bool,
     pub elevation_grant: af_protocol::policy::ElevationGrant,
     pub initiator_kind: UsageInitiatorKind,
@@ -1589,27 +1590,97 @@ struct RoomCliRunParams<'a> {
 struct RoomImprovementContext {
     phase: crate::providers::improvement_scope::ImprovementPhasePlan,
     guidance: String,
+    project_root: Option<PathBuf>,
 }
 
-fn prepare_room_doc_scratch_cwd(
+enum RoomIsolatedCwd {
+    DocScratch(Arc<crate::providers::improvement_scope::IsolatedDocScratchDir>),
+    CodeScope(Arc<crate::providers::improvement_scope::IsolatedCodeScopeDir>),
+}
+
+impl RoomIsolatedCwd {
+    fn path(&self) -> &Path {
+        match self {
+            Self::DocScratch(dir) => dir.path(),
+            Self::CodeScope(dir) => dir.path(),
+        }
+    }
+
+    fn code_scope_path(&self) -> Option<&Path> {
+        match self {
+            Self::DocScratch(_) => None,
+            Self::CodeScope(dir) => Some(dir.path()),
+        }
+    }
+}
+
+async fn prepare_room_isolated_cwd(
     phase: Option<&crate::providers::improvement_scope::ImprovementPhasePlan>,
-) -> Result<Option<crate::providers::improvement_scope::IsolatedDocScratchDir>, CliTurnError> {
+    project_root: Option<&Path>,
+) -> Result<Option<RoomIsolatedCwd>, CliTurnError> {
     let Some(phase) = phase else {
         return Ok(None);
     };
+    if phase.requires_isolated_code_scope() {
+        let Some(root) = project_root.map(Path::to_path_buf) else {
+            return Err(CliTurnError::new(
+                crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_CODE,
+                crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_MSG,
+            ));
+        };
+        let globs = phase.code_scope_globs.clone();
+        let isolated = tokio::task::spawn_blocking(move || {
+            crate::providers::improvement_scope::IsolatedCodeScopeDir::materialize(&root, &globs)
+        })
+        .await
+        .map_err(|err| {
+            CliTurnError::new(
+                crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_CODE,
+                format!("Isolated mixed code scope task failed: {err}"),
+            )
+        })??;
+        return Ok(Some(RoomIsolatedCwd::CodeScope(Arc::new(isolated))));
+    }
     if !phase.allow_repo_instructions {
-        Ok(Some(
-            crate::providers::improvement_scope::IsolatedDocScratchDir::create().map_err(
-                |err| {
-                    CliTurnError::new(
-                        "doc_scratch_unavailable",
-                        format!("Isolated doc scratch directory could not be created: {err}"),
-                    )
-                },
-            )?,
-        ))
+        let dir = tokio::task::spawn_blocking(
+            crate::providers::improvement_scope::IsolatedDocScratchDir::create,
+        )
+        .await
+        .map_err(|err| {
+            CliTurnError::new(
+                "doc_scratch_unavailable",
+                format!("Isolated doc scratch directory task failed: {err}"),
+            )
+        })?
+        .map_err(|err| {
+            CliTurnError::new(
+                "doc_scratch_unavailable",
+                format!("Isolated doc scratch directory could not be created: {err}"),
+            )
+        })?;
+        Ok(Some(RoomIsolatedCwd::DocScratch(Arc::new(dir))))
     } else {
         Ok(None)
+    }
+}
+
+fn filter_room_readable_dirs(
+    phase: Option<&crate::providers::improvement_scope::ImprovementPhasePlan>,
+    isolated_cwd: Option<&RoomIsolatedCwd>,
+    project_root: Option<&Path>,
+    room_cwd: &Path,
+    raw_dirs: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let Some(phase) = phase else {
+        return raw_dirs;
+    };
+    if let Some(isolated_dir) = isolated_cwd.and_then(RoomIsolatedCwd::code_scope_path) {
+        let Some(root) = project_root else {
+            return Vec::new();
+        };
+        phase.filter_readable_dirs_for_isolated_scope(root, isolated_dir, raw_dirs)
+    } else {
+        phase.filter_readable_dirs_for_project(project_root.unwrap_or(room_cwd), raw_dirs)
     }
 }
 
@@ -1618,6 +1689,7 @@ async fn resolve_room_improvement_context(
     bot: &Value,
     skill_request: &str,
     base_tool_profile: ToolProfile,
+    requested_phase: Option<crate::providers::improvement_scope::ImprovementPhase>,
 ) -> Result<Option<RoomImprovementContext>, CliTurnError> {
     let bot_snapshot = bot.clone();
     let project_id_owned = bot["projectId"].as_str().map(str::to_string);
@@ -1635,14 +1707,24 @@ async fn resolve_room_improvement_context(
         else {
             return Ok(None);
         };
-        if let Some((status, code, msg)) = plan.blocked_error(plan.is_legacy_v1_pin, None) {
+        if let Some((status, code, msg)) =
+            plan.blocked_error(plan.is_legacy_v1_pin, requested_phase)
+        {
             return Err(
                 crate::providers::improvement_scope::improvement_blocked_db_error(
                     status, code, msg,
                 ),
             );
         }
-        let active = plan.active_phase(None).clone();
+        let active = plan.active_phase(requested_phase).clone();
+        let project_root = match plan.project_id.as_deref() {
+            Some(pid) => match db.get_project(pid) {
+                Ok(proj) if !proj.path.trim().is_empty() => Some(PathBuf::from(proj.path)),
+                Ok(_) | Err(af_desk_db::DbError::NotFound { .. }) => None,
+                Err(err) => return Err(err),
+            },
+            None => None,
+        };
         let guidance =
             plan.render_phase_guidance(&active)
                 .map_err(|err| af_desk_db::DbError::Conflict {
@@ -1652,6 +1734,7 @@ async fn resolve_room_improvement_context(
         Ok(Some(RoomImprovementContext {
             phase: active,
             guidance,
+            project_root,
         }))
     })
     .await
@@ -2224,7 +2307,7 @@ async fn run_room_cli_pass(
     );
     if params
         .improvement_phase
-        .is_some_and(|phase| !phase.allow_git_paths)
+        .is_some_and(|phase| !phase.allow_git_paths || phase.requires_isolated_code_scope())
     {
         effective_cwd_kind = crate::workspace_isolation::BotCwdKind::Unverified;
     }
@@ -3257,6 +3340,7 @@ struct RoomBotExecParams<'a> {
     suppress_bot_deep_drill: bool,
     attachments: &'a [SavedChatAttachment],
     material: Option<&'a MaterialDelivery>,
+    requested_improvement_phase: Option<crate::providers::improvement_scope::ImprovementPhase>,
     elevation_grant: af_protocol::policy::ElevationGrant,
     initiator_kind: UsageInitiatorKind,
 }
@@ -3284,6 +3368,7 @@ async fn execute_single_room_bot_cli(
         suppress_bot_deep_drill,
         attachments,
         material,
+        requested_improvement_phase,
         elevation_grant,
         initiator_kind,
     } = *exec;
@@ -3408,21 +3493,29 @@ async fn execute_single_room_bot_cli(
             &snapshot.room_id,
         ),
     );
-    let improvement_ctx =
-        match resolve_room_improvement_context(runtime, bot, skill_request, tool_profile).await {
-            Ok(ctx) => ctx,
-            Err(err) => {
-                return TurnExecutionResult::Failed(BotTurnFailure::new(
-                    err,
-                    Some(provider.id().to_string()),
-                    model,
-                    0,
-                ));
-            }
-        };
-    let (improvement_phase, improvement_guidance) = match improvement_ctx {
-        Some(ctx) => (Some(ctx.phase), Some(ctx.guidance)),
-        None => (None, None),
+    let improvement_ctx = match resolve_room_improvement_context(
+        runtime,
+        bot,
+        skill_request,
+        tool_profile,
+        requested_improvement_phase,
+    )
+    .await
+    {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            return TurnExecutionResult::Failed(BotTurnFailure::new(
+                err,
+                Some(provider.id().to_string()),
+                model,
+                0,
+            ));
+        }
+    };
+    let (improvement_phase, improvement_guidance, improvement_project_root) = match improvement_ctx
+    {
+        Some(ctx) => (Some(ctx.phase), Some(ctx.guidance), ctx.project_root),
+        None => (None, None, None),
     };
     let tool_profile = improvement_phase
         .as_ref()
@@ -3432,13 +3525,18 @@ async fn execute_single_room_bot_cli(
         .map_or(write_mode, |phase| phase.write_mode);
     let room_cwd_kind = if improvement_phase
         .as_ref()
-        .is_some_and(|phase| !phase.allow_git_paths)
+        .is_some_and(|phase| !phase.allow_git_paths || phase.requires_isolated_code_scope())
     {
         crate::workspace_isolation::BotCwdKind::Unverified
     } else {
         room_cwd_kind
     };
-    let _doc_scratch_cwd = match prepare_room_doc_scratch_cwd(improvement_phase.as_ref()) {
+    let _isolated_cwd = match prepare_room_isolated_cwd(
+        improvement_phase.as_ref(),
+        improvement_project_root.as_deref(),
+    )
+    .await
+    {
         Ok(dir) => dir,
         Err(err) => {
             return TurnExecutionResult::Failed(BotTurnFailure::new(
@@ -3449,9 +3547,9 @@ async fn execute_single_room_bot_cli(
             ));
         }
     };
-    let process_room_cwd = _doc_scratch_cwd
+    let process_room_cwd = _isolated_cwd
         .as_ref()
-        .map_or(room_cwd.as_path(), |dir| dir.path());
+        .map_or(room_cwd.as_path(), RoomIsolatedCwd::path);
     let strip_ci_for_gardener = improvement_phase
         .as_ref()
         .is_some_and(|phase| phase.strip_ci_env);
@@ -3490,10 +3588,13 @@ async fn execute_single_room_bot_cli(
         };
     let raw_extra_readable_dirs =
         collect_room_extra_readable_dirs(runtime, &snapshot.room_id, attachments);
-    let extra_readable_dirs = match improvement_phase.as_ref() {
-        Some(phase) => phase.filter_readable_dirs_for_project(&room_cwd, raw_extra_readable_dirs),
-        None => raw_extra_readable_dirs,
-    };
+    let extra_readable_dirs = filter_room_readable_dirs(
+        improvement_phase.as_ref(),
+        _isolated_cwd.as_ref(),
+        improvement_project_root.as_deref(),
+        &room_cwd,
+        raw_extra_readable_dirs,
+    );
 
     let display_name = sanitize_display_name(bot, &bot_id);
     let remaining_hops = effective_max_hops.saturating_sub(hop_number);
@@ -4091,6 +4192,7 @@ struct RoomDeepDrillEntryParams<'a> {
     bot: &'a Value,
     raw_prompt: &'a str,
     material: Option<&'a MaterialDelivery>,
+    requested_improvement_phase: Option<crate::providers::improvement_scope::ImprovementPhase>,
     effective_max_hops: usize,
     estop_epoch: i64,
     elevation_grant: af_protocol::policy::ElevationGrant,
@@ -4276,6 +4378,7 @@ async fn run_room_deep_drill_entry_pass1(
         bot,
         raw_prompt,
         crate::bot_shared::tool_profile_for_bot(bot),
+        params.requested_improvement_phase,
     )
     .await
     {
@@ -4289,19 +4392,25 @@ async fn run_room_deep_drill_entry_pass1(
             };
         }
     };
-    let (improvement_phase, improvement_guidance) = match improvement_ctx {
-        Some(ctx) => (Some(ctx.phase), Some(ctx.guidance)),
-        None => (None, None),
+    let (improvement_phase, improvement_guidance, improvement_project_root) = match improvement_ctx
+    {
+        Some(ctx) => (Some(ctx.phase), Some(ctx.guidance), ctx.project_root),
+        None => (None, None, None),
     };
     let room_cwd_kind = if improvement_phase
         .as_ref()
-        .is_some_and(|phase| !phase.allow_git_paths)
+        .is_some_and(|phase| !phase.allow_git_paths || phase.requires_isolated_code_scope())
     {
         crate::workspace_isolation::BotCwdKind::Unverified
     } else {
         room_cwd_kind
     };
-    let _doc_scratch_cwd = match prepare_room_doc_scratch_cwd(improvement_phase.as_ref()) {
+    let _isolated_cwd = match prepare_room_isolated_cwd(
+        improvement_phase.as_ref(),
+        improvement_project_root.as_deref(),
+    )
+    .await
+    {
         Ok(dir) => dir,
         Err(err) => {
             return DeepDrillEntryOutcome::Failed {
@@ -4312,9 +4421,9 @@ async fn run_room_deep_drill_entry_pass1(
             };
         }
     };
-    let process_room_cwd = _doc_scratch_cwd
+    let process_room_cwd = _isolated_cwd
         .as_ref()
-        .map_or(room_cwd.as_path(), |dir| dir.path());
+        .map_or(room_cwd.as_path(), RoomIsolatedCwd::path);
     let Ok(cli) = ProviderCli::resolve(
         &runtime.state.env,
         provider,
@@ -4344,10 +4453,13 @@ async fn run_room_deep_drill_entry_pass1(
         };
     };
     let raw_extra_readable_dirs = collect_room_extra_readable_dirs(runtime, &snapshot.room_id, &[]);
-    let extra_readable_dirs = match improvement_phase.as_ref() {
-        Some(phase) => phase.filter_readable_dirs_for_project(&room_cwd, raw_extra_readable_dirs),
-        None => raw_extra_readable_dirs,
-    };
+    let extra_readable_dirs = filter_room_readable_dirs(
+        improvement_phase.as_ref(),
+        _isolated_cwd.as_ref(),
+        improvement_project_root.as_deref(),
+        &room_cwd,
+        raw_extra_readable_dirs,
+    );
     let display_name = sanitize_display_name(bot, &bot_id);
     let role = bot["role"].as_str().unwrap_or("assistant");
     let identity = localize_answer_language(
@@ -4622,6 +4734,7 @@ async fn execute_room_chain(
     };
     let mut active_elevation_grant = req.elevation_grant;
     let mut active_initiator_kind = req.initiator_kind;
+    let mut active_improvement_phase = req.improvement_phase;
     let mut chain_deep_drill_used = false;
     if req.deep_drill
         && !initial_task_prompt.trim().is_empty()
@@ -4763,6 +4876,7 @@ async fn execute_room_chain(
                 bot: entry_bot,
                 raw_prompt: &initial_task_prompt,
                 material: entry_material.as_ref(),
+                requested_improvement_phase: active_improvement_phase,
                 effective_max_hops,
                 estop_epoch,
                 elevation_grant: active_elevation_grant,
@@ -5235,6 +5349,7 @@ async fn execute_room_chain(
                 suppress_bot_deep_drill,
                 attachments: &attachments,
                 material: material.as_ref(),
+                requested_improvement_phase: active_improvement_phase,
                 elevation_grant: active_elevation_grant,
                 initiator_kind: active_initiator_kind,
             },
@@ -5597,17 +5712,20 @@ async fn execute_room_chain(
                             return;
                         }
                         if outcome.room["state"].as_str() == Some("COMPLETED")
-                            && let Some((steered_msg_id, steered_content, steered_reply_target_val)) =
-                                latest_unhandled_steer_after_seq(
-                                    outcome.room["messages"]
-                                        .as_array()
-                                        .map(Vec::as_slice)
-                                        .unwrap_or(&[]),
-                                    expected_chain_id.as_deref(),
-                                    pre_turn_max_seq,
-                                    pending_queue_seq,
-                                )
+                            && let Some(steered) = latest_unhandled_steer_after_seq(
+                                outcome.room["messages"]
+                                    .as_array()
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]),
+                                expected_chain_id.as_deref(),
+                                pre_turn_max_seq,
+                                pending_queue_seq,
+                            )
                         {
+                            let steered_msg_id = steered.message_id;
+                            let steered_content = steered.content;
+                            let steered_reply_target_val = steered.reply_target;
+                            let steered_improvement_phase = steered.improvement_phase;
                             let rid_reopen = req.room_id.clone();
                             let prev_chain = expected_chain_id.clone();
                             match run_db(&runtime.db, move |db| {
@@ -5630,6 +5748,7 @@ async fn execute_room_chain(
                                     .unwrap_or(af_protocol::policy::ElevationGrant::Absent);
                                     active_initiator_kind =
                                         UsageInitiatorKind::from_grant(active_elevation_grant);
+                                    active_improvement_phase = steered_improvement_phase;
                                     activity_tx.send_modify(|n| *n = n.wrapping_add(1));
                                     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                                     expected_chain_id =
@@ -5826,6 +5945,8 @@ async fn execute_room_chain(
                             };
                             active_initiator_kind =
                                 UsageInitiatorKind::from_grant(active_elevation_grant);
+                            active_improvement_phase =
+                                next_room_chain_improvement_phase(Some(&queued_item));
                             activity_tx.send_modify(|n| *n = n.wrapping_add(1));
                             sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                             expected_chain_id = reopened
@@ -6034,12 +6155,26 @@ pub fn parse_persisted_reply_target(val: Option<&Value>) -> RoomReplyTarget {
     }
 }
 
+fn next_room_chain_improvement_phase(
+    followup_payload: Option<&Value>,
+) -> Option<crate::providers::improvement_scope::ImprovementPhase> {
+    followup_payload
+        .and_then(crate::providers::improvement_scope::parse_requested_improvement_phase)
+}
+
+struct SteeredFollowup {
+    message_id: String,
+    content: String,
+    reply_target: Option<Value>,
+    improvement_phase: Option<crate::providers::improvement_scope::ImprovementPhase>,
+}
+
 fn latest_unhandled_steer_after_seq(
     messages: &[Value],
     chain_id: Option<&str>,
     pre_turn_max_seq: i64,
     pending_queue_seq: Option<i64>,
-) -> Option<(String, String, Option<Value>)> {
+) -> Option<SteeredFollowup> {
     let cid = chain_id?;
     let msg = messages.iter().rev().find(|msg| {
         msg["senderRole"].as_str() == Some("user")
@@ -6054,9 +6189,15 @@ fn latest_unhandled_steer_after_seq(
     if content.is_empty() {
         return None;
     }
-    let msg_id = msg["messageId"].as_str().unwrap_or_default().to_string();
+    let message_id = msg["messageId"].as_str().unwrap_or_default().to_string();
     let reply_target = msg.get("replyTarget").cloned().filter(|v| !v.is_null());
-    Some((msg_id, content.to_string(), reply_target))
+    let improvement_phase = next_room_chain_improvement_phase(Some(msg));
+    Some(SteeredFollowup {
+        message_id,
+        content: content.to_string(),
+        reply_target,
+        improvement_phase,
+    })
 }
 
 fn latest_owner_steer_message<'a>(
@@ -7672,6 +7813,7 @@ mod tests {
             explicit_target_bot_id: None,
             reply_target: RoomReplyTarget::Auto,
             deep_drill: false,
+            improvement_phase: None,
             owner_initiated: true,
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
             initiator_kind: UsageInitiatorKind::Owner,
@@ -8252,12 +8394,13 @@ mod tests {
         ];
         let found = latest_unhandled_steer_after_seq(&msgs, Some("c-1"), 1, None)
             .expect("steered message should be detected");
-        assert_eq!(found.0, "m-2");
-        assert_eq!(found.1, "@beta 참고해서 모두 답변해줘");
+        assert_eq!(found.message_id, "m-2");
+        assert_eq!(found.content, "@beta 참고해서 모두 답변해줘");
         assert_eq!(
-            parse_persisted_reply_target(found.2.as_ref()),
+            parse_persisted_reply_target(found.reply_target.as_ref()),
             RoomReplyTarget::All
         );
+        assert_eq!(found.improvement_phase, None);
         assert_eq!(
             parse_persisted_reply_target(Some(&json!({ "mode": "bot", "botId": "bot-beta" }))),
             RoomReplyTarget::Bot("bot-beta".to_string())
@@ -9305,6 +9448,7 @@ mod tests {
                 suppress_bot_deep_drill: true,
                 attachments: &[],
                 material: None,
+                requested_improvement_phase: None,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
             },
@@ -9359,6 +9503,7 @@ mod tests {
                 suppress_bot_deep_drill: true,
                 attachments: &[],
                 material: None,
+                requested_improvement_phase: None,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
             },
@@ -9414,6 +9559,7 @@ mod tests {
                 suppress_bot_deep_drill: true,
                 attachments: &[],
                 material: None,
+                requested_improvement_phase: None,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
                 initiator_kind: UsageInitiatorKind::Owner,
             },
@@ -9507,6 +9653,7 @@ mod tests {
             explicit_target_bot_id: None,
             reply_target: RoomReplyTarget::Auto,
             deep_drill: false,
+            improvement_phase: None,
             owner_initiated: true,
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
             initiator_kind: UsageInitiatorKind::Owner,
@@ -9528,5 +9675,319 @@ mod tests {
         assert_eq!(after["haltReason"], "room_member_unavailable", "{after}");
         assert!(after["turnOwner"].is_null(), "{after}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn room_isolated_cwd_uses_pinned_code_scope_and_filters_real_root() {
+        let dir = std::env::temp_dir().join(format!("af-room-mixed-iso-{}", uuid::Uuid::new_v4()));
+        let project_root = dir.join("mixed-project");
+        let room_cwd = dir.join("room-workspace");
+        let external_dir = dir.join("ext-att");
+        std::fs::create_dir_all(project_root.join("src")).expect("src dir");
+        std::fs::create_dir_all(project_root.join("docs")).expect("docs dir");
+        std::fs::create_dir_all(project_root.join(".git")).expect("git dir");
+        std::fs::create_dir_all(room_cwd.join("src")).expect("room src dir");
+        std::fs::create_dir_all(&external_dir).expect("ext dir");
+        std::fs::write(
+            project_root.join("src/lib.rs"),
+            "pub fn real_project() {}\n",
+        )
+        .expect("lib.rs");
+        std::fs::write(project_root.join("src/.env.local"), "SECRET=1").expect(".env.local");
+        std::fs::write(project_root.join("docs/private.md"), "DOCS_ONLY").expect("private.md");
+        std::fs::write(project_root.join(".git/config"), "GIT_ONLY").expect("git config");
+        std::fs::write(room_cwd.join("src/wrong_room.rs"), "pub fn wrong() {}\n")
+            .expect("wrong_room.rs");
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
+        db.create_project(&json!({
+            "id": "p-room-mixed",
+            "name": "Room Mixed",
+            "path": project_root.display().to_string(),
+            "kind": "local",
+            "isGitRepo": true,
+            "projectMode": "mixed",
+            "codeScopeGlobs": ["src/**"],
+            "agentCiEnv": true
+        }))
+        .expect("create mixed project");
+        let bot = db
+            .create_bot(&json!({
+                "botId": "bot-room-gardener",
+                "slug": "codebase-gardener",
+                "displayName": "룸 개선",
+                "role": "점검",
+                "agentHarness": "codex",
+                "writeMode": "read_only",
+                "projectId": "p-room-mixed",
+            }))
+            .expect("create bot");
+        let runtime = RoomRunnerRuntime {
+            db: Arc::clone(&db),
+            state: Arc::new(crate::runtime_state::BotRuntimeState::new(Arc::new(
+                crate::runtime_state::ExecEnvState::default(),
+            ))),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: dir.clone(),
+        };
+
+        let ctx = resolve_room_improvement_context(
+            &runtime,
+            &bot,
+            "",
+            ToolProfile::ReadOnlyExplorer,
+            Some(crate::providers::improvement_scope::ImprovementPhase::Code),
+        )
+        .await
+        .expect("resolve room ctx")
+        .expect("some room ctx");
+        assert_eq!(
+            ctx.phase.phase,
+            crate::providers::improvement_scope::ImprovementPhase::Code
+        );
+        assert!(ctx.phase.requires_isolated_code_scope());
+        assert_eq!(
+            ctx.project_root.as_deref(),
+            Some(project_root.as_path()),
+            "room context must carry real project.path"
+        );
+
+        let missing_root_err = prepare_room_isolated_cwd(Some(&ctx.phase), None)
+            .await
+            .err()
+            .expect("missing project_root must fail closed");
+        assert_eq!(
+            missing_root_err.code,
+            crate::providers::improvement_scope::MIXED_SCOPE_UNENFORCEABLE_CODE
+        );
+
+        let isolated = prepare_room_isolated_cwd(Some(&ctx.phase), ctx.project_root.as_deref())
+            .await
+            .expect("prepare room isolated cwd")
+            .expect("some isolated cwd");
+        let iso_path = isolated.path().to_path_buf();
+        assert_ne!(iso_path, project_root);
+        assert_ne!(iso_path, room_cwd);
+        assert!(iso_path.join("src/lib.rs").is_file());
+        assert!(!iso_path.join("src/wrong_room.rs").exists());
+        assert!(!iso_path.join("src/.env.local").exists());
+        assert!(!iso_path.join("docs").exists());
+        assert!(!iso_path.join(".git").exists());
+
+        let filtered = filter_room_readable_dirs(
+            Some(&ctx.phase),
+            Some(&isolated),
+            ctx.project_root.as_deref(),
+            &room_cwd,
+            vec![
+                project_root.clone(),
+                project_root.parent().expect("parent").to_path_buf(),
+                PathBuf::from("/"),
+                project_root.join("src"),
+                project_root.join("docs"),
+                external_dir.clone(),
+            ],
+        );
+        assert_eq!(filtered, vec![external_dir]);
+
+        drop(isolated);
+        assert!(!iso_path.exists());
+
+        let parsed_code = crate::providers::improvement_scope::parse_requested_improvement_phase(
+            &json!({ "improvementPhase": "code" }),
+        );
+        assert_eq!(
+            parsed_code,
+            Some(crate::providers::improvement_scope::ImprovementPhase::Code)
+        );
+        let oversize =
+            std::fs::File::create(project_root.join("src/oversize.bin")).expect("create oversize");
+        oversize
+            .set_len(crate::providers::improvement_scope::MAX_ISOLATED_CODE_SCOPE_FILE_BYTES + 1)
+            .expect("set_len oversize");
+        drop(oversize);
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "room-mixed-phase",
+            "name": "Mixed Phase Room",
+            "mode": "pipeline",
+            "members": ["bot-room-gardener"]
+        }))
+        .expect("create room");
+        let snapshot = RoomExecutionSnapshot {
+            room_id: "room-mixed-phase".to_string(),
+            name: "Mixed Phase Room".to_string(),
+            mode: "pipeline".to_string(),
+            coordinator_bot_id: None,
+            state: "TURN_ACTIVE".to_string(),
+            turn_owner: Some("bot-room-gardener".to_string()),
+            turn_seq: 1,
+            hops: 0,
+            max_hops: 6,
+            standup_next_index: 0,
+            pending_pipeline_index: 0,
+            active_chain_id: None,
+            taint: 0,
+            active_chain_tokens_used: 0,
+            active_chain_token_budget: 50_000,
+            members: vec!["bot-room-gardener".to_string()],
+            messages: Vec::new(),
+            chain_visits: BTreeMap::new(),
+        };
+        let active_members = vec!["bot-room-gardener".to_string()];
+        let bots_by_id = HashMap::from([("bot-room-gardener".to_string(), bot.clone())]);
+
+        let (_tx1, mut rx1) = oneshot::channel();
+        let cli_code = execute_single_room_bot_cli(
+            &RoomBotExecParams {
+                reply_attempt: None,
+                runtime: &runtime,
+                snapshot: &snapshot,
+                run_id: "run-mixed-code",
+                bot: &bot,
+                active_members: &active_members,
+                bots_by_id: &bots_by_id,
+                turn_prompt: "inspect code",
+                skill_request: "inspect code",
+                exclude_message_id: None,
+                targeted_single: true,
+                reply_all: false,
+                hop_number: 1,
+                effective_max_hops: 6,
+                estop_epoch: 0,
+                suppress_bot_deep_drill: true,
+                attachments: &[],
+                material: None,
+                requested_improvement_phase: parsed_code,
+                elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+                initiator_kind: UsageInitiatorKind::Owner,
+            },
+            &mut rx1,
+        )
+        .await;
+        match cli_code {
+            TurnExecutionResult::Failed(fail) => {
+                assert_eq!(
+                    fail.error.code,
+                    crate::providers::improvement_scope::MIXED_SCOPE_TOO_LARGE_CODE
+                );
+            }
+            _ => panic!("expected execute_single_room_bot_cli to enter Mixed Code scope"),
+        }
+
+        let (_tx2, mut rx2) = oneshot::channel();
+        let dd_code = run_room_deep_drill_entry_pass1(
+            &RoomDeepDrillEntryParams {
+                runtime: &runtime,
+                snapshot: &snapshot,
+                run_id: "run-mixed-dd-code",
+                bot: &bot,
+                raw_prompt: "inspect code",
+                material: None,
+                requested_improvement_phase: parsed_code,
+                effective_max_hops: 6,
+                estop_epoch: 0,
+                elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+                initiator_kind: UsageInitiatorKind::Owner,
+            },
+            &mut rx2,
+        )
+        .await;
+        match dd_code {
+            DeepDrillEntryOutcome::Failed { err, .. } => {
+                assert_eq!(
+                    err.code,
+                    crate::providers::improvement_scope::MIXED_SCOPE_TOO_LARGE_CODE
+                );
+            }
+            _ => panic!("expected run_room_deep_drill_entry_pass1 to enter Mixed Code scope"),
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn next_room_chain_improvement_phase_resets_steer_and_scopes_queue() {
+        use crate::providers::improvement_scope::ImprovementPhase;
+
+        let mut active_phase = Some(ImprovementPhase::Code);
+        assert_eq!(active_phase, Some(ImprovementPhase::Code));
+
+        let steer_without_meta = vec![
+            json!({
+                "messageId": "m-1",
+                "senderRole": "user",
+                "chainId": "c-1",
+                "seqOrder": 1,
+                "content": "initial code request",
+                "improvementPhase": "code",
+            }),
+            json!({
+                "messageId": "m-2",
+                "senderRole": "user",
+                "chainId": "c-1",
+                "seqOrder": 2,
+                "content": "plain steer followup",
+            }),
+        ];
+        let steered = latest_unhandled_steer_after_seq(&steer_without_meta, Some("c-1"), 1, None)
+            .expect("steer followup without metadata");
+        active_phase = steered.improvement_phase;
+        assert_eq!(active_phase, None);
+
+        let steer_with_doc = vec![json!({
+            "messageId": "m-3",
+            "senderRole": "user",
+            "chainId": "c-1",
+            "seqOrder": 3,
+            "content": "doc steer followup",
+            "improvementPhase": "doc",
+        })];
+        let steered_doc = latest_unhandled_steer_after_seq(&steer_with_doc, Some("c-1"), 2, None)
+            .expect("steer followup with doc metadata");
+        active_phase = steered_doc.improvement_phase;
+        assert_eq!(active_phase, Some(ImprovementPhase::Doc));
+
+        let mut active_after_code = Some(ImprovementPhase::Code);
+        assert_eq!(active_after_code, Some(ImprovementPhase::Code));
+        let queued_without_phase = json!({
+            "queueId": "q-1",
+            "content": "plain queued followup",
+        });
+        active_after_code = next_room_chain_improvement_phase(Some(&queued_without_phase));
+        assert_eq!(active_after_code, None);
+
+        let queued_with_doc = json!({
+            "queueId": "q-2",
+            "content": "doc queued followup",
+            "improvementPhase": "doc",
+        });
+        assert_eq!(
+            next_room_chain_improvement_phase(Some(&queued_with_doc)),
+            Some(ImprovementPhase::Doc)
+        );
+
+        let queued_with_code = json!({
+            "queueId": "q-3",
+            "content": "code queued followup",
+            "improvementPhase": "code",
+        });
+        assert_eq!(
+            next_room_chain_improvement_phase(Some(&queued_with_code)),
+            Some(ImprovementPhase::Code)
+        );
+
+        let queued_with_invalid = json!({
+            "queueId": "q-4",
+            "content": "invalid queued followup",
+            "improvementPhase": "unknown",
+        });
+        assert_eq!(
+            next_room_chain_improvement_phase(Some(&queued_with_invalid)),
+            None
+        );
+        assert_eq!(next_room_chain_improvement_phase(None), None);
     }
 }

@@ -2852,6 +2852,7 @@ async fn room_delivery_action(
                                 &run.reply,
                             )),
                             deep_drill: run.deep_drill,
+                            improvement_phase: None,
                             owner_initiated,
                             elevation_grant: grant,
                             initiator_kind: af_desk_db::UsageInitiatorKind::from_grant(grant),
@@ -2960,6 +2961,8 @@ async fn room_delivery_action(
             )?;
             let claim =
                 db.resume_delivery(&room_id, &sender.principal, &id, &candidate, authorized)?;
+            let resume_improvement_phase =
+                crate::providers::improvement_scope::parse_requested_improvement_phase(item);
             crate::room_runner::spawn_room_run_with_queue(
                 runtime,
                 RoomRunRequest {
@@ -2970,6 +2973,7 @@ async fn room_delivery_action(
                     explicit_target_bot_id: explicit,
                     reply_target: reply,
                     deep_drill,
+                    improvement_phase: resume_improvement_phase,
                     owner_initiated,
                     elevation_grant: grant,
                     initiator_kind: af_desk_db::UsageInitiatorKind::from_grant(grant),
@@ -3121,6 +3125,8 @@ async fn handle_rooms_route(
                     .get("deepDrill")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let create_improvement_phase =
+                    crate::providers::improvement_scope::parse_requested_improvement_phase(&body);
                 let has_starter = starter_prompt.is_some();
                 let grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
                 let res = run_db(ctx.db, move |db| {
@@ -3165,6 +3171,7 @@ async fn handle_rooms_route(
                                     explicit_target_bot_id: None,
                                     reply_target: RoomReplyTarget::Auto,
                                     deep_drill: create_deep_drill,
+                                    improvement_phase: create_improvement_phase,
                                     owner_initiated:
                                         crate::triangulation::is_triangulation_owner_actor(
                                             ctx.actor,
@@ -3532,6 +3539,8 @@ async fn handle_rooms_route(
                 .get("deepDrill")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let room_improvement_phase =
+                crate::providers::improvement_scope::parse_requested_improvement_phase(&body);
             let rid_for_db = room_id.clone();
             let explicit_for_check = explicit_target.clone();
             let reply_for_check = reply_target.clone();
@@ -3615,6 +3624,7 @@ async fn handle_rooms_route(
                                 explicit_target_bot_id: explicit_target,
                                 reply_target,
                                 deep_drill: room_deep_drill,
+                                improvement_phase: room_improvement_phase,
                                 owner_initiated,
                                 elevation_grant: room_msg_grant,
                                 initiator_kind: af_desk_db::UsageInitiatorKind::from_grant(
@@ -3663,6 +3673,8 @@ async fn handle_rooms_route(
                 .map(ToString::to_string);
             let rid_check = room_id.clone();
             let body_check = body.clone();
+            let advance_improvement_phase =
+                crate::providers::improvement_scope::parse_requested_improvement_phase(&body);
             let explicit_for_adv = explicit_target.clone();
             let grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
             let check = run_db(ctx.db, move |db| {
@@ -3742,6 +3754,7 @@ async fn handle_rooms_route(
                             explicit_target_bot_id: explicit_target,
                             reply_target: RoomReplyTarget::Auto,
                             deep_drill: false,
+                            improvement_phase: advance_improvement_phase,
                             owner_initiated: crate::triangulation::is_triangulation_owner_actor(
                                 ctx.actor,
                             ),

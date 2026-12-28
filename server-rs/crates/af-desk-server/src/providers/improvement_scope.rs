@@ -1,11 +1,18 @@
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use af_desk_db::models::{ProjectMode, ProjectRecord, path_matches_any_code_scope_glob};
 use af_desk_db::{DbError, DeskDb};
+use af_skill_bundle::fs_no_follow::{DirEntryKind, PinnedDirHandle};
+#[cfg(unix)]
+use af_skill_bundle::fs_no_follow::{DirIdentity, dir_identity_for_existing_path};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::artifact_security::{
+    is_forbidden_secret_filename, is_nlink_single, is_single_safe_component,
+};
 use crate::cli_turn_types::{CliTurnError, ToolProfile};
 use crate::providers::BotWriteMode;
 
@@ -19,6 +26,7 @@ pub const GIT_UNAVAILABLE_SKIP_NOTICE: &str =
     "Git 저장소를 확인할 수 없어 코드 점검은 건너뛰었어요.";
 pub const PROJECTLESS_SELECT_NOTICE: &str = "대상 코드 프로젝트를 먼저 골라 주세요.";
 pub const MIXED_SCOPE_UNENFORCEABLE_CODE: &str = "mixed_scope_unenforceable";
+pub const MIXED_SCOPE_TOO_LARGE_CODE: &str = "mixed_scope_too_large";
 pub const GENERAL_PROJECT_SKILL_BLOCKED_CODE: &str = "general_project_skill_blocked";
 pub const PROJECT_REQUIRED_CODE: &str = "project_required";
 pub const GIT_UNAVAILABLE_CODE: &str = "git_unavailable";
@@ -29,6 +37,35 @@ pub const CONFLICTING_SKILL_PINS_MSG: &str =
 pub const GENERAL_GUIDANCE_UNAVAILABLE_CODE: &str = "general_guidance_unavailable";
 pub const MIXED_SCOPE_UNENFORCEABLE_MSG: &str =
     "Mixed project codeScopeGlobs is missing, invalid, or unenforceable for this skill release.";
+
+pub const MAX_ISOLATED_CODE_SCOPE_FILES: usize = 2_000;
+pub const MAX_ISOLATED_CODE_SCOPE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_ISOLATED_CODE_SCOPE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ISOLATED_CODE_SCOPE_DIR_ENTRIES: usize = 10_000;
+const MAX_ISOLATED_CODE_SCOPE_DEPTH: usize = 32;
+const MAX_ISOLATED_CODE_SCOPE_VISITED_DIRS: usize = 5_000;
+const ISOLATED_COPY_BUFFER_BYTES: usize = 64 * 1024;
+
+const IGNORED_CODE_SCOPE_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    "node_modules",
+    "target",
+    ".next",
+    "dist",
+    "build",
+    ".turbo",
+    ".cache",
+    ".venv",
+    "venv",
+    "__pycache__",
+];
 
 pub const GENERAL_DOC_REFERENCES: &[&str] = &[
     "references/general.md",
@@ -140,6 +177,526 @@ impl Drop for IsolatedDocScratchDir {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct IsolatedCodeScopeLimits {
+    max_files: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    max_dir_entries: usize,
+    max_depth: usize,
+    max_visited_dirs: usize,
+}
+
+impl IsolatedCodeScopeLimits {
+    const fn default_limits() -> Self {
+        Self {
+            max_files: MAX_ISOLATED_CODE_SCOPE_FILES,
+            max_file_bytes: MAX_ISOLATED_CODE_SCOPE_FILE_BYTES,
+            max_total_bytes: MAX_ISOLATED_CODE_SCOPE_TOTAL_BYTES,
+            max_dir_entries: MAX_ISOLATED_CODE_SCOPE_DIR_ENTRIES,
+            max_depth: MAX_ISOLATED_CODE_SCOPE_DEPTH,
+            max_visited_dirs: MAX_ISOLATED_CODE_SCOPE_VISITED_DIRS,
+        }
+    }
+}
+
+#[derive(Default)]
+struct IsolatedCopyCounters {
+    files_copied: usize,
+    bytes_copied: u64,
+    visited_dirs: usize,
+}
+
+struct IsolatedCopyContext<'a> {
+    dest_root: &'a PinnedDirHandle,
+    globs: &'a [String],
+    limits: IsolatedCodeScopeLimits,
+    counters: IsolatedCopyCounters,
+}
+
+pub struct IsolatedCodeScopeDir {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: Option<DirIdentity>,
+    copied_files: usize,
+    copied_bytes: u64,
+}
+
+impl IsolatedCodeScopeDir {
+    pub fn materialize(project_root: &Path, raw_globs: &[String]) -> Result<Self, CliTurnError> {
+        Self::materialize_with_parent_and_limits(
+            project_root,
+            &std::env::temp_dir(),
+            raw_globs,
+            IsolatedCodeScopeLimits::default_limits(),
+        )
+    }
+
+    fn materialize_with_parent_and_limits(
+        project_root: &Path,
+        dest_parent: &Path,
+        raw_globs: &[String],
+        limits: IsolatedCodeScopeLimits,
+    ) -> Result<Self, CliTurnError> {
+        if raw_globs.is_empty() {
+            return Err(CliTurnError::new(
+                MIXED_SCOPE_UNENFORCEABLE_CODE,
+                MIXED_SCOPE_UNENFORCEABLE_MSG,
+            ));
+        }
+        let globs = af_desk_db::models::validate_code_scope_globs(raw_globs, Some(project_root))
+            .map_err(|err| {
+                CliTurnError::new(
+                    MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    format!("{MIXED_SCOPE_UNENFORCEABLE_MSG} ({err})"),
+                )
+            })?;
+        let (src_root, _resolved_src) =
+            PinnedDirHandle::open_trusted_root(project_root).map_err(|err| {
+                CliTurnError::new(
+                    MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    format!("Project root cannot be opened safely for mixed code scope: {err}"),
+                )
+            })?;
+
+        let (dest_parent_handle, resolved_parent) = PinnedDirHandle::open_trusted_root(dest_parent)
+            .map_err(|err| {
+                CliTurnError::new(
+                    MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    format!(
+                        "Isolated mixed code scope parent directory could not be pinned: {err}"
+                    ),
+                )
+            })?;
+        let child_name = format!("af-mixed-scope-{}", uuid::Uuid::new_v4());
+        let dest_root = dest_parent_handle
+            .create_or_open_child_dir_no_follow(&child_name)
+            .map_err(|err| {
+                CliTurnError::new(
+                    MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    format!("Isolated mixed code scope directory could not be created: {err}"),
+                )
+            })?;
+        #[cfg(unix)]
+        let dest_identity = dest_root.identity().map_err(|err| {
+            CliTurnError::new(
+                MIXED_SCOPE_UNENFORCEABLE_CODE,
+                format!("Isolated mixed code scope directory identity could not be read: {err}"),
+            )
+        })?;
+        let resolved_dest = resolved_parent.join(&child_name);
+        let mut guard = Self {
+            path: resolved_dest,
+            #[cfg(unix)]
+            identity: Some(dest_identity),
+            copied_files: 0,
+            copied_bytes: 0,
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let meta = std::fs::symlink_metadata(&guard.path).map_err(|err| {
+                CliTurnError::new(
+                    MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    format!(
+                        "Isolated mixed code scope directory metadata could not be read: {err}"
+                    ),
+                )
+            })?;
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_dir()
+                || dir_identity_for_existing_path(&guard.path) != Some(dest_identity)
+                || (meta.permissions().mode() & 0o077) != 0
+            {
+                return Err(CliTurnError::new(
+                    MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    "Isolated mixed code scope directory failed identity or mode verification",
+                ));
+            }
+        }
+
+        let mut ctx = IsolatedCopyContext {
+            dest_root: &dest_root,
+            globs: &globs,
+            limits,
+            counters: IsolatedCopyCounters::default(),
+        };
+        let mut rel_segs = Vec::new();
+        copy_code_scope_dir(&src_root, &mut rel_segs, 0, &mut ctx)?;
+        guard.copied_files = ctx.counters.files_copied;
+        guard.copied_bytes = ctx.counters.bytes_copied;
+        Ok(guard)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn copied_files(&self) -> usize {
+        self.copied_files
+    }
+
+    pub fn copied_bytes(&self) -> u64 {
+        self.copied_bytes
+    }
+}
+
+impl Drop for IsolatedCodeScopeDir {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let Some(expected) = self.identity else {
+                return;
+            };
+            let is_real_dir = std::fs::symlink_metadata(&self.path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir());
+            if !is_real_dir || dir_identity_for_existing_path(&self.path) != Some(expected) {
+                return;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn is_safe_isolated_entry_name(name: &str) -> bool {
+    is_single_safe_component(name)
+}
+
+fn is_ignored_code_scope_dir(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    IGNORED_CODE_SCOPE_DIRS.contains(&lower.as_str())
+}
+
+fn is_secret_code_scope_filename(name: &str) -> bool {
+    if is_forbidden_secret_filename(name) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("id_rsa.")
+        || lower.starts_with("id_ed25519.")
+        || lower.starts_with("id_ecdsa.")
+        || lower.starts_with("id_dsa.")
+}
+
+fn match_glob_segment(pattern: &[char], text: &[char]) -> bool {
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi < pattern.len() && pattern[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+fn glob_can_match_descendant(pattern: &str, dir_segs: &[String]) -> bool {
+    let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let m = pat_segs.len();
+    let n = dir_segs.len();
+    if m == 0 {
+        return false;
+    }
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for i in 0..m {
+        if pat_segs[i] == "**" {
+            for j in 0..=n {
+                if !dp[i][j] {
+                    continue;
+                }
+                if j == n {
+                    return true;
+                }
+                dp[i + 1][j] = true;
+                dp[i][j + 1] = true;
+            }
+        } else {
+            let pat_chars: Vec<char> = pat_segs[i].chars().collect();
+            for j in 0..=n {
+                if !dp[i][j] {
+                    continue;
+                }
+                if j == n {
+                    return true;
+                }
+                let text_chars: Vec<char> = dir_segs[j].chars().collect();
+                if match_glob_segment(&pat_chars, &text_chars) {
+                    dp[i + 1][j + 1] = true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn glob_can_match_descendant_any(globs: &[String], dir_segs: &[String]) -> bool {
+    globs
+        .iter()
+        .any(|glob| glob_can_match_descendant(glob, dir_segs))
+}
+
+fn ensure_dest_dir(
+    dest_root: &PinnedDirHandle,
+    rel_segs: &[String],
+) -> Result<PinnedDirHandle, CliTurnError> {
+    let mut current = dest_root.try_clone_cloexec().map_err(|err| {
+        CliTurnError::new(
+            MIXED_SCOPE_UNENFORCEABLE_CODE,
+            format!("Failed to clone isolated root handle: {err}"),
+        )
+    })?;
+    for seg in rel_segs {
+        if !is_safe_isolated_entry_name(seg) {
+            return Err(CliTurnError::new(
+                MIXED_SCOPE_UNENFORCEABLE_CODE,
+                format!("Unsafe directory segment rejected: {seg}"),
+            ));
+        }
+        current = current
+            .create_or_open_child_dir_no_follow(seg)
+            .map_err(|err| {
+                CliTurnError::new(
+                    MIXED_SCOPE_UNENFORCEABLE_CODE,
+                    format!("Failed to create isolated directory segment: {err}"),
+                )
+            })?;
+    }
+    Ok(current)
+}
+
+fn copy_single_pinned_file(
+    src_dir: &PinnedDirHandle,
+    dest_root: &PinnedDirHandle,
+    dest_dir_cache: &mut Option<PinnedDirHandle>,
+    rel_segs: &[String],
+    entry_name: &str,
+    ctx: &mut IsolatedCopyContext<'_>,
+) -> Result<(), CliTurnError> {
+    let (mut src_file, meta) = match src_dir.open_child_regular_file_no_follow(entry_name) {
+        Ok(pair) => pair,
+        Err(err) => {
+            if matches!(
+                err.code(),
+                "symlink_rejected" | "non_regular_file" | "path_escape"
+            ) {
+                return Ok(());
+            }
+            return Err(CliTurnError::new(
+                MIXED_SCOPE_UNENFORCEABLE_CODE,
+                format!("Failed to open scoped source file: {err}"),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || !is_nlink_single(&meta) {
+        return Ok(());
+    }
+    if ctx.counters.files_copied >= ctx.limits.max_files {
+        return Err(CliTurnError::new(
+            MIXED_SCOPE_TOO_LARGE_CODE,
+            format!(
+                "Mixed code scope exceeds maximum file limit ({})",
+                ctx.limits.max_files
+            ),
+        ));
+    }
+    if meta.len() > ctx.limits.max_file_bytes {
+        return Err(CliTurnError::new(
+            MIXED_SCOPE_TOO_LARGE_CODE,
+            format!(
+                "Mixed code scope file exceeds maximum size ({} bytes)",
+                ctx.limits.max_file_bytes
+            ),
+        ));
+    }
+    if ctx.counters.bytes_copied.saturating_add(meta.len()) > ctx.limits.max_total_bytes {
+        return Err(CliTurnError::new(
+            MIXED_SCOPE_TOO_LARGE_CODE,
+            format!(
+                "Mixed code scope exceeds maximum total size ({} bytes)",
+                ctx.limits.max_total_bytes
+            ),
+        ));
+    }
+    if dest_dir_cache.is_none() {
+        *dest_dir_cache = Some(ensure_dest_dir(dest_root, rel_segs)?);
+    }
+    let dest_dir = dest_dir_cache.as_ref().expect("dest dir initialized");
+    let mut dest_file = dest_dir
+        .create_child_regular_file_new_no_follow(entry_name)
+        .map_err(|err| {
+            CliTurnError::new(
+                MIXED_SCOPE_UNENFORCEABLE_CODE,
+                format!("Failed to create isolated destination file: {err}"),
+            )
+        })?;
+    let mut buf = [0u8; ISOLATED_COPY_BUFFER_BYTES];
+    let mut file_bytes = 0u64;
+    loop {
+        let read_len = src_file.read(&mut buf).map_err(|err| {
+            CliTurnError::new(
+                MIXED_SCOPE_UNENFORCEABLE_CODE,
+                format!("Failed to read scoped source file: {err}"),
+            )
+        })?;
+        if read_len == 0 {
+            break;
+        }
+        let chunk_len = read_len as u64;
+        file_bytes = file_bytes.saturating_add(chunk_len);
+        let next_total = ctx.counters.bytes_copied.saturating_add(chunk_len);
+        if file_bytes > ctx.limits.max_file_bytes {
+            return Err(CliTurnError::new(
+                MIXED_SCOPE_TOO_LARGE_CODE,
+                format!(
+                    "Mixed code scope file exceeds maximum size ({} bytes)",
+                    ctx.limits.max_file_bytes
+                ),
+            ));
+        }
+        if next_total > ctx.limits.max_total_bytes {
+            return Err(CliTurnError::new(
+                MIXED_SCOPE_TOO_LARGE_CODE,
+                format!(
+                    "Mixed code scope exceeds maximum total size ({} bytes)",
+                    ctx.limits.max_total_bytes
+                ),
+            ));
+        }
+        dest_file.write_all(&buf[..read_len]).map_err(|err| {
+            CliTurnError::new(
+                MIXED_SCOPE_UNENFORCEABLE_CODE,
+                format!("Failed to write isolated destination file: {err}"),
+            )
+        })?;
+        ctx.counters.bytes_copied = next_total;
+    }
+    ctx.counters.files_copied += 1;
+    Ok(())
+}
+
+fn copy_code_scope_dir(
+    src_dir: &PinnedDirHandle,
+    rel_segs: &mut Vec<String>,
+    depth: usize,
+    ctx: &mut IsolatedCopyContext<'_>,
+) -> Result<(), CliTurnError> {
+    if depth > ctx.limits.max_depth {
+        return Err(CliTurnError::new(
+            MIXED_SCOPE_TOO_LARGE_CODE,
+            format!(
+                "Mixed code scope exceeds maximum directory depth ({})",
+                ctx.limits.max_depth
+            ),
+        ));
+    }
+    if ctx.counters.visited_dirs >= ctx.limits.max_visited_dirs {
+        return Err(CliTurnError::new(
+            MIXED_SCOPE_TOO_LARGE_CODE,
+            format!(
+                "Mixed code scope exceeds maximum visited directory limit ({})",
+                ctx.limits.max_visited_dirs
+            ),
+        ));
+    }
+    ctx.counters.visited_dirs += 1;
+    let (entries, truncated) = src_dir
+        .read_dir_entries_no_follow(ctx.limits.max_dir_entries)
+        .map_err(|err| {
+            CliTurnError::new(
+                MIXED_SCOPE_UNENFORCEABLE_CODE,
+                format!("Failed to list scoped source directory: {err}"),
+            )
+        })?;
+    if truncated {
+        return Err(CliTurnError::new(
+            MIXED_SCOPE_TOO_LARGE_CODE,
+            format!(
+                "Mixed code scope directory exceeds entry limit ({})",
+                ctx.limits.max_dir_entries
+            ),
+        ));
+    }
+    let mut dest_dir_cache: Option<PinnedDirHandle> = None;
+    for entry in entries {
+        if !is_safe_isolated_entry_name(&entry.name) {
+            continue;
+        }
+        match entry.kind {
+            DirEntryKind::Symlink | DirEntryKind::Other => continue,
+            DirEntryKind::Directory => {
+                if is_ignored_code_scope_dir(&entry.name) {
+                    continue;
+                }
+                rel_segs.push(entry.name.clone());
+                let can_match = glob_can_match_descendant_any(ctx.globs, rel_segs);
+                if can_match {
+                    match src_dir.open_child_dir_no_follow(&entry.name) {
+                        Ok(child_dir) => {
+                            let res = copy_code_scope_dir(&child_dir, rel_segs, depth + 1, ctx);
+                            rel_segs.pop();
+                            res?;
+                        }
+                        Err(err) => {
+                            rel_segs.pop();
+                            if matches!(
+                                err.code(),
+                                "symlink_rejected" | "not_a_directory" | "path_escape"
+                            ) {
+                                continue;
+                            }
+                            return Err(CliTurnError::new(
+                                MIXED_SCOPE_UNENFORCEABLE_CODE,
+                                format!("Failed to enter scoped source directory: {err}"),
+                            ));
+                        }
+                    }
+                } else {
+                    rel_segs.pop();
+                }
+            }
+            DirEntryKind::RegularFile => {
+                if is_secret_code_scope_filename(&entry.name) {
+                    continue;
+                }
+                let rel_posix = if rel_segs.is_empty() {
+                    entry.name.clone()
+                } else {
+                    format!("{}/{}", rel_segs.join("/"), entry.name)
+                };
+                if !path_matches_any_code_scope_glob(&rel_posix, ctx.globs) {
+                    continue;
+                }
+                copy_single_pinned_file(
+                    src_dir,
+                    ctx.dest_root,
+                    &mut dest_dir_cache,
+                    rel_segs,
+                    &entry.name,
+                    ctx,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn is_git_dot_path(path: &Path) -> bool {
     path.components()
         .any(|c| matches!(c, Component::Normal(part) if part == ".git"))
@@ -202,6 +759,12 @@ impl ImprovementPhase {
     }
 }
 
+pub fn parse_requested_improvement_phase(body: &Value) -> Option<ImprovementPhase> {
+    body.get("improvementPhase")
+        .and_then(Value::as_str)
+        .and_then(ImprovementPhase::parse)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GardenerSkillFilter {
     pub allowed_refs: &'static [&'static str],
@@ -257,6 +820,10 @@ impl ImprovementPhasePlan {
 
     pub fn allows_readonly_mcp(&self) -> bool {
         self.tool_profile != ToolProfile::NoTools
+    }
+
+    pub fn requires_isolated_code_scope(&self) -> bool {
+        self.phase == ImprovementPhase::Code && !self.code_scope_globs.is_empty()
     }
 
     pub fn is_path_in_code_scope(&self, rel: &str) -> bool {
@@ -323,6 +890,53 @@ impl ImprovementPhasePlan {
                 }
                 let rel_posix = rel.to_string_lossy().replace('\\', "/");
                 self.is_path_in_code_scope(&rel_posix)
+            })
+            .collect()
+    }
+
+    pub fn filter_readable_dirs_for_isolated_scope(
+        &self,
+        project_root: &Path,
+        isolated_root: &Path,
+        dirs: Vec<PathBuf>,
+    ) -> Vec<PathBuf> {
+        let Ok(canonical_root) = std::fs::canonicalize(project_root) else {
+            return Vec::new();
+        };
+        let Ok(canonical_isolated) = std::fs::canonicalize(isolated_root) else {
+            return Vec::new();
+        };
+        dirs.into_iter()
+            .filter(|dir| {
+                if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+                    return false;
+                }
+                if !self.allow_git_paths && is_git_dot_path(dir) {
+                    return false;
+                }
+                if dir.starts_with(project_root) || project_root.starts_with(dir) {
+                    return false;
+                }
+                if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return false;
+                }
+                let Ok(res) = std::fs::canonicalize(dir) else {
+                    return false;
+                };
+                if !self.allow_git_paths && is_git_dot_path(&res) {
+                    return false;
+                }
+                if res.starts_with(&canonical_root) || canonical_root.starts_with(&res) {
+                    return false;
+                }
+                if let Ok(rel) = res.strip_prefix(&canonical_isolated) {
+                    if rel.as_os_str().is_empty() {
+                        return true;
+                    }
+                    let rel_posix = rel.to_string_lossy().replace('\\', "/");
+                    return self.is_path_in_code_scope(&rel_posix);
+                }
+                true
             })
             .collect()
     }
@@ -438,7 +1052,7 @@ pub fn resolve_improvement_plan(input: ImprovementPlanInput<'_>) -> ImprovementP
             skip_reason: Some("general_project"),
         },
         ProjectMode::Mixed => {
-            let phases = vec![doc_phase_plan(None)];
+            let mut phases = vec![doc_phase_plan(None)];
             let validated_globs = match project.code_scope_globs.as_deref() {
                 Some(raw) if !raw.is_empty() => af_desk_db::models::validate_code_scope_globs(
                     raw,
@@ -452,6 +1066,24 @@ pub fn resolve_improvement_plan(input: ImprovementPlanInput<'_>) -> ImprovementP
             } else {
                 validated_globs.unwrap_or_default()
             };
+            let skip_reason = if code_scope_globs.is_empty() {
+                Some(MIXED_SCOPE_UNENFORCEABLE_CODE)
+            } else {
+                phases.push(ImprovementPhasePlan {
+                    phase: ImprovementPhase::Code,
+                    tool_profile: cap_to_readonly_explorer(input.base_tool_profile),
+                    write_mode: BotWriteMode::ReadOnly,
+                    strip_ci_env: true,
+                    allow_repo_instructions: true,
+                    allow_external_mcp: false,
+                    allow_legacy_v1_skill: false,
+                    allow_git_paths: false,
+                    allowed_references: CODING_REFERENCES,
+                    code_scope_globs: code_scope_globs.clone(),
+                    skip_reason: None,
+                });
+                None
+            };
             ImprovementPlan {
                 scope: ImprovementScope::Mixed,
                 project_id: Some(project.id.clone()),
@@ -462,7 +1094,7 @@ pub fn resolve_improvement_plan(input: ImprovementPlanInput<'_>) -> ImprovementP
                 code_scope_globs,
                 phases,
                 notice: None,
-                skip_reason: Some(MIXED_SCOPE_UNENFORCEABLE_CODE),
+                skip_reason,
             }
         }
         ProjectMode::Coding => {
@@ -930,7 +1562,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_plan_allows_doc_phase_and_fails_closed_for_code_phase() {
+    fn mixed_plan_allows_doc_and_isolated_code_phase_when_globs_valid() {
         let dir = std::env::temp_dir().join(format!("af-imp-mixed-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("src")).expect("src dir");
         let bounded = sample_project(
@@ -946,56 +1578,55 @@ mod tests {
             is_legacy_v1_pin: false,
         });
         assert_eq!(plan.scope, ImprovementScope::Mixed);
-        assert_eq!(plan.phases.len(), 1);
+        assert_eq!(plan.phases.len(), 2);
         let doc = plan.doc_phase().expect("doc phase");
         assert_eq!(doc.tool_profile, ToolProfile::NoTools);
         assert_eq!(doc.write_mode, BotWriteMode::ReadOnly);
         assert!(doc.strip_ci_env);
         assert!(!doc.allow_git_paths);
         assert!(!doc.allows_readonly_mcp());
-        assert!(plan.code_phase().is_none());
-        assert_eq!(plan.skip_reason, Some(MIXED_SCOPE_UNENFORCEABLE_CODE));
+        assert!(!doc.requires_isolated_code_scope());
+        assert_eq!(plan.skip_reason, None);
+        assert_eq!(plan.active_phase(None).phase, ImprovementPhase::Doc);
+        assert!(
+            plan.blocked_error(false, Some(ImprovementPhase::Code))
+                .is_none()
+        );
+
+        let code = plan.code_phase().expect("mixed code phase");
         assert_eq!(
             plan.active_phase(Some(ImprovementPhase::Code)).phase,
-            ImprovementPhase::Doc
+            ImprovementPhase::Code
         );
-        let blocked_code = plan
-            .blocked_error(false, Some(ImprovementPhase::Code))
-            .expect("mixed code phase must fail closed");
-        assert_eq!(blocked_code.0, StatusCode::FORBIDDEN);
-        assert_eq!(blocked_code.1, MIXED_SCOPE_UNENFORCEABLE_CODE);
-
-        let bounded_code_helper = ImprovementPhasePlan {
-            phase: ImprovementPhase::Code,
-            tool_profile: ToolProfile::ReadOnlyExplorer,
-            write_mode: BotWriteMode::ReadOnly,
-            strip_ci_env: false,
-            allow_repo_instructions: true,
-            allow_external_mcp: false,
-            allow_legacy_v1_skill: false,
-            allow_git_paths: true,
-            allowed_references: CODING_REFERENCES,
-            code_scope_globs: vec!["src/**".to_string()],
-            skip_reason: None,
-        };
-        assert!(bounded_code_helper.is_path_in_code_scope("src/main.rs"));
-        assert!(!bounded_code_helper.is_path_in_code_scope("docs/plan.md"));
-        assert!(
-            bounded_code_helper
-                .check_path_in_code_scope("src/main.rs")
-                .is_ok()
-        );
+        assert_eq!(code.tool_profile, ToolProfile::ReadOnlyExplorer);
+        assert_eq!(code.write_mode, BotWriteMode::ReadOnly);
+        assert!(code.strip_ci_env);
+        assert!(code.allow_repo_instructions);
+        assert!(!code.allow_external_mcp);
+        assert!(!code.allow_git_paths);
+        assert!(!code.allow_legacy_v1_skill);
+        assert!(code.requires_isolated_code_scope());
+        assert!(code.is_path_in_code_scope("src/main.rs"));
+        assert!(!code.is_path_in_code_scope("docs/plan.md"));
+        assert!(code.check_path_in_code_scope("src/main.rs").is_ok());
         assert_eq!(
-            bounded_code_helper
-                .check_path_in_code_scope("docs/plan.md")
+            code.check_path_in_code_scope("docs/plan.md")
                 .expect_err("out of scope rejected")
                 .code,
             OUTSIDE_CODE_SCOPE_CODE
         );
         std::fs::create_dir_all(dir.join("docs")).expect("docs dir");
+        let isolated_dir =
+            std::env::temp_dir().join(format!("af-imp-iso-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(isolated_dir.join("src")).expect("iso src dir");
         let external_att =
             std::env::temp_dir().join(format!("af-imp-att-{}", uuid::Uuid::new_v4()));
-        let filtered_dirs = bounded_code_helper.filter_readable_dirs_for_project(
+        std::fs::create_dir_all(&external_att).expect("external att dir");
+        let missing_att =
+            std::env::temp_dir().join(format!("af-imp-missing-{}", uuid::Uuid::new_v4()));
+        let parent_dir = dir.parent().expect("project parent").to_path_buf();
+        let traversal_dir = dir.join("src/..");
+        let filtered_dirs = code.filter_readable_dirs_for_project(
             &dir,
             vec![
                 dir.clone(),
@@ -1008,10 +1639,56 @@ mod tests {
         assert!(!filtered_dirs.contains(&dir));
         assert!(!filtered_dirs.contains(&dir.join("docs")));
         assert!(filtered_dirs.contains(&external_att));
-        let code_guidance = plan
-            .render_phase_guidance(&bounded_code_helper)
-            .expect("code guidance");
+        let iso_filtered_dirs = code.filter_readable_dirs_for_isolated_scope(
+            &dir,
+            &isolated_dir,
+            vec![
+                dir.clone(),
+                parent_dir,
+                PathBuf::from("/"),
+                traversal_dir,
+                missing_att,
+                dir.join("src"),
+                dir.join("docs"),
+                isolated_dir.join("src"),
+                external_att.clone(),
+            ],
+        );
+        assert_eq!(
+            iso_filtered_dirs,
+            vec![isolated_dir.join("src"), external_att.clone()]
+        );
+        let code_guidance = plan.render_phase_guidance(code).expect("code guidance");
         assert!(code_guidance.contains("code_scope_globs=\"src/**\""));
+
+        #[cfg(unix)]
+        {
+            let outside_sym =
+                std::env::temp_dir().join(format!("af-imp-sym-out-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&outside_sym).expect("outside sym dir");
+            std::os::unix::fs::symlink(&outside_sym, dir.join("esc-link"))
+                .expect("symlink escaping project root");
+            let sym_project = sample_project(
+                "p-mix-sym",
+                &dir,
+                ProjectMode::Mixed,
+                true,
+                Some(vec!["esc-link/**"]),
+            );
+            let sym_plan = resolve_improvement_plan(ImprovementPlanInput {
+                project: Some(&sym_project),
+                base_tool_profile: ToolProfile::ReadOnlyExplorer,
+                is_legacy_v1_pin: false,
+            });
+            assert!(sym_plan.code_phase().is_none());
+            assert_eq!(sym_plan.skip_reason, Some(MIXED_SCOPE_UNENFORCEABLE_CODE));
+            let sym_err = sym_plan
+                .blocked_error(false, Some(ImprovementPhase::Code))
+                .expect("symlink prefix glob must stay blocked");
+            assert_eq!(sym_err.0, StatusCode::FORBIDDEN);
+            assert_eq!(sym_err.1, MIXED_SCOPE_UNENFORCEABLE_CODE);
+            let _ = std::fs::remove_dir_all(&outside_sym);
+        }
 
         for invalid in [None, Some(vec![]), Some(vec!["../escape/**"])] {
             let empty = sample_project("p-mix-empty", &dir, ProjectMode::Mixed, true, invalid);
@@ -1027,6 +1704,11 @@ mod tests {
                 blocked.active_phase(Some(ImprovementPhase::Code)).phase,
                 ImprovementPhase::Doc
             );
+            let blocked_err = blocked
+                .blocked_error(false, Some(ImprovementPhase::Code))
+                .expect("invalid mixed globs must stay blocked");
+            assert_eq!(blocked_err.0, StatusCode::FORBIDDEN);
+            assert_eq!(blocked_err.1, MIXED_SCOPE_UNENFORCEABLE_CODE);
         }
 
         let legacy_mixed = resolve_improvement_plan(ImprovementPlanInput {
@@ -1039,7 +1721,288 @@ mod tests {
             legacy_mixed.skip_reason,
             Some(MIXED_SCOPE_UNENFORCEABLE_CODE)
         );
+        let _ = std::fs::remove_dir_all(&external_att);
+        let _ = std::fs::remove_dir_all(&isolated_dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_code_scope_dir_pins_copies_only_safe_matched_files_and_cleans_up() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base = std::env::temp_dir().join(format!("af-imp-iso-test-{}", uuid::Uuid::new_v4()));
+        let root = base.join("proj");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("src/nested")).expect("src/nested");
+        std::fs::create_dir_all(root.join("docs")).expect("docs");
+        std::fs::create_dir_all(root.join(".git")).expect("git");
+        std::fs::create_dir_all(root.join(".gnupg")).expect("gnupg");
+        std::fs::create_dir_all(root.join(".kube")).expect("kube");
+        std::fs::create_dir_all(root.join(".docker")).expect("docker");
+        std::fs::create_dir_all(root.join("node_modules/pkg")).expect("node_modules");
+        std::fs::create_dir_all(root.join("target/debug")).expect("target");
+        std::fs::create_dir_all(root.join("src/build")).expect("src/build");
+        std::fs::create_dir_all(root.join("src/dist")).expect("src/dist");
+        std::fs::create_dir_all(root.join("src/.next")).expect("src/.next");
+        std::fs::create_dir_all(&outside).expect("outside");
+
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("main.rs");
+        std::fs::write(root.join("src/nested/lib.rs"), "pub fn ok() {}\n").expect("lib.rs");
+        std::fs::write(root.join("docs/notes.md"), "OUT_OF_SCOPE").expect("notes.md");
+        std::fs::write(root.join(".git/config"), "GIT_SECRET").expect("git config");
+        std::fs::write(root.join(".gnupg/secring.gpg"), "GPG_SECRET").expect("gnupg");
+        std::fs::write(root.join(".kube/config"), "KUBE_SECRET").expect("kube");
+        std::fs::write(root.join(".docker/config.json"), "DOCKER_SECRET").expect("docker");
+        std::fs::write(root.join("node_modules/pkg/index.js"), "NM_SKIP").expect("nm");
+        std::fs::write(root.join("target/debug/out"), "TGT_SKIP").expect("tgt");
+        std::fs::write(root.join("src/build/gen.rs"), "BUILD_SKIP").expect("build");
+        std::fs::write(root.join("src/dist/out.js"), "DIST_SKIP").expect("dist");
+        std::fs::write(root.join("src/.next/chunk.js"), "NEXT_SKIP").expect("next");
+        std::fs::write(root.join("src/.env"), "SECRET=1").expect(".env");
+        std::fs::write(root.join("src/.env.local"), "SECRET=2").expect(".env.local");
+        std::fs::write(root.join("src/server.pem"), "PEM_SECRET").expect("pem");
+        std::fs::write(root.join("src/private.key"), "KEY_SECRET").expect("key");
+        std::fs::write(root.join("src/id_rsa"), "RSA_SECRET").expect("id_rsa");
+        std::fs::write(root.join("src/id_ed25519"), "ED_SECRET").expect("id_ed25519");
+        std::fs::write(outside.join("secret.rs"), "OUTSIDE_LEAK").expect("outside secret");
+
+        let hardlink_target = outside.join("hardlink_src.rs");
+        std::fs::write(&hardlink_target, "HARDLINK_LEAK").expect("hardlink src");
+        std::fs::hard_link(&hardlink_target, root.join("src/hardlink.rs")).expect("hard link");
+        symlink(outside.join("secret.rs"), root.join("src/symlink.rs")).expect("file symlink");
+        symlink(&outside, root.join("src/linked_dir")).expect("dir symlink");
+
+        let backslash_name = "src\\..\\..\\escaped";
+        std::fs::write(root.join(backslash_name), "ESCAPED_PAYLOAD").expect("backslash file");
+        std::fs::write(root.join("src/bad\\..\\name.rs"), "ESCAPED_INNER")
+            .expect("backslash inner");
+
+        let globs = vec!["src/**".to_string()];
+        let isolated = IsolatedCodeScopeDir::materialize(&root, &globs).expect("materialize");
+        let iso_path = isolated.path().to_path_buf();
+        let mode = std::fs::metadata(&iso_path)
+            .expect("iso meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        assert_eq!(isolated.copied_files(), 2);
+        assert!(iso_path.join("src/main.rs").is_file());
+        assert!(iso_path.join("src/nested/lib.rs").is_file());
+        assert!(!iso_path.join("docs/notes.md").exists());
+        assert!(!iso_path.join(".git").exists());
+        assert!(!iso_path.join("node_modules").exists());
+        assert!(!iso_path.join("target").exists());
+        assert!(!iso_path.join("src/build").exists());
+        assert!(!iso_path.join("src/dist").exists());
+        assert!(!iso_path.join("src/.next").exists());
+        assert!(!iso_path.join("src/.env").exists());
+        assert!(!iso_path.join("src/.env.local").exists());
+        assert!(!iso_path.join("src/server.pem").exists());
+        assert!(!iso_path.join("src/private.key").exists());
+        assert!(!iso_path.join("src/id_rsa").exists());
+        assert!(!iso_path.join("src/id_ed25519").exists());
+        assert!(!iso_path.join("src/hardlink.rs").exists());
+        assert!(!iso_path.join("src/symlink.rs").exists());
+        assert!(!iso_path.join("src/linked_dir").exists());
+        assert!(!iso_path.join(backslash_name).exists());
+        assert!(!iso_path.join("src/bad\\..\\name.rs").exists());
+        assert!(!iso_path.parent().expect("parent").join("escaped").exists());
+
+        let wild_isolated =
+            IsolatedCodeScopeDir::materialize(&root, &["**".to_string()]).expect("wild");
+        let wild_path = wild_isolated.path().to_path_buf();
+        assert!(!wild_path.join(backslash_name).exists());
+        assert!(!wild_path.join(".git").exists());
+        assert!(!wild_path.join(".gnupg").exists());
+        assert!(!wild_path.join(".kube").exists());
+        assert!(!wild_path.join(".docker").exists());
+        assert!(!wild_path.join("node_modules").exists());
+        assert!(!wild_path.join("target").exists());
+        assert!(!wild_path.join("src/.env.local").exists());
+        assert!(wild_path.join("docs/notes.md").is_file());
+        assert!(!wild_path.parent().expect("parent").join("escaped").exists());
+        drop(wild_isolated);
+        assert!(!wild_path.exists());
+
+        let escaped_glob =
+            IsolatedCodeScopeDir::materialize(&root, &["src\\..\\..\\escaped".to_string()]);
+        assert_eq!(
+            escaped_glob.err().expect("traversal glob rejected").code,
+            MIXED_SCOPE_UNENFORCEABLE_CODE
+        );
+
+        let empty_err = IsolatedCodeScopeDir::materialize(&root, &[]);
+        assert_eq!(
+            empty_err.err().expect("empty globs rejected").code,
+            MIXED_SCOPE_UNENFORCEABLE_CODE
+        );
+
+        let symlink_prefix_err = IsolatedCodeScopeDir::materialize_with_parent_and_limits(
+            &root,
+            &base,
+            &["src/linked_dir/**".to_string()],
+            IsolatedCodeScopeLimits::default_limits(),
+        );
+        assert_eq!(
+            symlink_prefix_err
+                .err()
+                .expect("symlink prefix glob rejected")
+                .code,
+            MIXED_SCOPE_UNENFORCEABLE_CODE
+        );
+        let leftover_after_sym: Vec<_> = std::fs::read_dir(&base)
+            .expect("read base")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("af-mixed-scope-"))
+            .collect();
+        assert!(
+            leftover_after_sym.is_empty(),
+            "unexpected leftover dirs: {leftover_after_sym:?}"
+        );
+
+        let swapped_guard = IsolatedCodeScopeDir::materialize(&root, &globs).expect("swapped");
+        let swapped_path = swapped_guard.path().to_path_buf();
+        let moved_orig = base.join("moved-orig");
+        let decoy_dir = base.join("decoy-dir");
+        std::fs::create_dir_all(&decoy_dir).expect("decoy dir");
+        std::fs::write(decoy_dir.join("keep.txt"), "KEEP").expect("keep");
+        std::fs::rename(&swapped_path, &moved_orig).expect("move orig");
+        symlink(&decoy_dir, &swapped_path).expect("swap symlink");
+        drop(swapped_guard);
+        assert!(decoy_dir.join("keep.txt").is_file());
+        assert!(
+            std::fs::symlink_metadata(&swapped_path)
+                .expect("symlink remains")
+                .file_type()
+                .is_symlink()
+        );
+        let _ = std::fs::remove_file(&swapped_path);
+        let _ = std::fs::remove_dir_all(&moved_orig);
+        let _ = std::fs::remove_dir_all(&decoy_dir);
+
+        let replaced_guard = IsolatedCodeScopeDir::materialize(&root, &globs).expect("replaced");
+        let replaced_path = replaced_guard.path().to_path_buf();
+        let moved_replaced_orig = base.join("moved-replaced-orig");
+        std::fs::rename(&replaced_path, &moved_replaced_orig).expect("move replaced orig");
+        std::fs::create_dir_all(&replaced_path).expect("new dir at path");
+        std::fs::write(replaced_path.join("keep.txt"), "KEEP").expect("keep replaced");
+        drop(replaced_guard);
+        assert!(replaced_path.join("keep.txt").is_file());
+        let _ = std::fs::remove_dir_all(&replaced_path);
+        let _ = std::fs::remove_dir_all(&moved_replaced_orig);
+
+        drop(isolated);
+        assert!(!iso_path.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn isolated_code_scope_dir_enforces_limits_and_cleans_up_on_error() {
+        let base = std::env::temp_dir().join(format!("af-imp-iso-lim-{}", uuid::Uuid::new_v4()));
+        let root = base.join("proj");
+        let iso_parent = base.join("iso-parent");
+        std::fs::create_dir_all(root.join("src")).expect("src");
+        std::fs::create_dir_all(&iso_parent).expect("iso-parent");
+        std::fs::write(root.join("src/a.rs"), "12345").expect("a.rs");
+        std::fs::write(root.join("src/b.rs"), "67890").expect("b.rs");
+
+        let assert_no_leftover_scope_dirs = || {
+            let leftover: Vec<_> = std::fs::read_dir(&iso_parent)
+                .expect("read iso_parent")
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("af-mixed-scope-"))
+                .collect();
+            assert!(
+                leftover.is_empty(),
+                "expected no leftover isolated scope dirs, found: {leftover:?}"
+            );
+        };
+
+        let globs = vec!["src/**".to_string()];
+        let file_cap_err = IsolatedCodeScopeDir::materialize_with_parent_and_limits(
+            &root,
+            &iso_parent,
+            &globs,
+            IsolatedCodeScopeLimits {
+                max_files: 1,
+                ..IsolatedCodeScopeLimits::default_limits()
+            },
+        )
+        .err()
+        .expect("max_files must fail");
+        assert_eq!(file_cap_err.code, MIXED_SCOPE_TOO_LARGE_CODE);
+        assert_no_leftover_scope_dirs();
+
+        let single_byte_err = IsolatedCodeScopeDir::materialize_with_parent_and_limits(
+            &root,
+            &iso_parent,
+            &globs,
+            IsolatedCodeScopeLimits {
+                max_file_bytes: 4,
+                ..IsolatedCodeScopeLimits::default_limits()
+            },
+        )
+        .err()
+        .expect("max_file_bytes must fail");
+        assert_eq!(single_byte_err.code, MIXED_SCOPE_TOO_LARGE_CODE);
+        assert_no_leftover_scope_dirs();
+
+        let total_byte_err = IsolatedCodeScopeDir::materialize_with_parent_and_limits(
+            &root,
+            &iso_parent,
+            &globs,
+            IsolatedCodeScopeLimits {
+                max_total_bytes: 8,
+                ..IsolatedCodeScopeLimits::default_limits()
+            },
+        )
+        .err()
+        .expect("max_total_bytes must fail");
+        assert_eq!(total_byte_err.code, MIXED_SCOPE_TOO_LARGE_CODE);
+        assert_no_leftover_scope_dirs();
+
+        let dir_entry_err = IsolatedCodeScopeDir::materialize_with_parent_and_limits(
+            &root,
+            &iso_parent,
+            &globs,
+            IsolatedCodeScopeLimits {
+                max_dir_entries: 1,
+                ..IsolatedCodeScopeLimits::default_limits()
+            },
+        )
+        .err()
+        .expect("max_dir_entries truncation must fail");
+        assert_eq!(dir_entry_err.code, MIXED_SCOPE_TOO_LARGE_CODE);
+        assert_no_leftover_scope_dirs();
+
+        assert!(glob_can_match_descendant("src/**", &["src".to_string()]));
+        assert!(glob_can_match_descendant(
+            "src/**/mod.rs",
+            &["src".to_string(), "a".to_string()]
+        ));
+        assert!(glob_can_match_descendant("*/file.rs", &["src".to_string()]));
+        assert!(glob_can_match_descendant(
+            "*/file.rs",
+            &["*dir".to_string()]
+        ));
+        assert!(glob_can_match_descendant(
+            "*abc/file.rs",
+            &["fooabc".to_string()]
+        ));
+        assert!(glob_can_match_descendant(
+            "*abc/file.rs",
+            &["*xabc".to_string()]
+        ));
+        assert!(!glob_can_match_descendant("src/**", &["docs".to_string()]));
+        assert!(!glob_can_match_descendant(
+            "src/*.rs",
+            &["src".to_string(), "sub".to_string()]
+        ));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

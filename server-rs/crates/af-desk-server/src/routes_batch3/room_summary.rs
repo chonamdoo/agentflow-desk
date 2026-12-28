@@ -259,6 +259,8 @@ async fn handle_summarize_new_chain(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let improvement_phase =
+        crate::providers::improvement_scope::parse_requested_improvement_phase(&body);
     let stop_active = body
         .get("stopActive")
         .and_then(Value::as_bool)
@@ -357,6 +359,7 @@ async fn handle_summarize_new_chain(
                         explicit_target_bot_id: None,
                         reply_target: RoomReplyTarget::Auto,
                         deep_drill: false,
+                        improvement_phase,
                         owner_initiated: crate::triangulation::is_triangulation_owner_actor(
                             ctx.actor,
                         ),
