@@ -115,6 +115,7 @@ pub struct UsageLimitAccountInput {
     pub host_id: String,
     pub host_label: String,
     pub host_disconnected: bool,
+    pub billing_inactive: bool,
     pub state: String,
     pub unavailable_reason: Option<String>,
     pub remaining_percent: Option<u8>,
@@ -346,6 +347,13 @@ pub fn mask_usage_account_label(
 }
 
 pub fn primary_usable_account_index(accounts: &[UsageLimitAccountView]) -> usize {
+    if let Some(idx) = accounts.iter().position(|a| {
+        !a.is_billing_inactive
+            && !a.is_auth_blocked
+            && a.windows.iter().any(|w| !w.expired && !w.stale)
+    }) {
+        return idx;
+    }
     if let Some(idx) = accounts
         .iter()
         .position(|a| !a.is_billing_inactive && !a.is_auth_blocked && !a.windows.is_empty())
@@ -628,11 +636,7 @@ pub fn group_limit_accounts(
             if acc.windows.is_empty() && lowest.is_none() {
                 lowest = acc.remaining_percent;
             }
-            let is_billing_inactive = acc
-                .unavailable_reason
-                .as_deref()
-                .is_some_and(|r| r.eq_ignore_ascii_case("billing_inactive"))
-                || acc.state.eq_ignore_ascii_case("billing_inactive");
+            let is_billing_inactive = acc.billing_inactive;
             let is_auth_blocked = acc.unavailable_reason.as_deref().is_some_and(|r| {
                 matches!(
                     r.to_ascii_lowercase().as_str(),
@@ -813,7 +817,7 @@ pub fn aggregate_usage_report(
 
     let mut provider_totals: BTreeMap<String, (String, i64, f64, bool, bool, i64)> =
         BTreeMap::new();
-    let mut model_totals: BTreeMap<String, (String, String, i64, f64, bool, bool, i64)> =
+    let mut model_totals: BTreeMap<(String, String), (String, i64, f64, bool, bool, i64)> =
         BTreeMap::new();
     let mut daily_map: BTreeMap<String, (i64, f64, bool)> = BTreeMap::new();
     let mut total_tokens: i64 = 0;
@@ -878,7 +882,19 @@ pub fn aggregate_usage_report(
             }
         }
 
-        let mut report_matching_providers: Vec<String> = Vec::new();
+        let mut distinct_report_providers: BTreeSet<String> = BTreeSet::new();
+        for ps in &report.provider_series {
+            let pkey = ps.key.trim().to_ascii_lowercase();
+            if !pkey.is_empty() {
+                distinct_report_providers.insert(pkey);
+            }
+        }
+        let single_report_provider = if distinct_report_providers.len() == 1 {
+            distinct_report_providers.iter().next().cloned()
+        } else {
+            None
+        };
+
         for ps in &report.provider_series {
             let pkey = ps.key.trim().to_ascii_lowercase();
             if pkey.is_empty() {
@@ -890,7 +906,6 @@ pub fn aggregate_usage_report(
                 continue;
             }
             any_records = true;
-            report_matching_providers.push(pkey.clone());
             let (known_cost_opt, series_unpriced) = series_known_cost(ps);
             if series_unpriced {
                 any_unpriced = true;
@@ -942,11 +957,6 @@ pub fn aggregate_usage_report(
             }
         }
 
-        let single_matching_provider = if report_matching_providers.len() == 1 {
-            Some(report_matching_providers[0].clone())
-        } else {
-            None
-        };
         for ms in &report.model_series {
             let hinted_prov = report
                 .model_provider_hints
@@ -963,7 +973,7 @@ pub fn aggregate_usage_report(
                 h
             } else if let Some(p) = prefix_prov {
                 p
-            } else if let Some(single) = single_matching_provider.as_deref() {
+            } else if let Some(single) = single_report_provider.as_deref() {
                 single.to_string()
             } else {
                 UNMAPPED_MODELS_KEY.to_string()
@@ -974,18 +984,18 @@ pub fn aggregate_usage_report(
                 continue;
             }
             let (known_cost_opt, model_unpriced) = series_known_cost(ms);
-            let entry = model_totals.entry(ms.key.clone()).or_insert_with(|| {
-                (resolved_prov, ms.label.clone(), 0, 0.0, false, false, 0)
-            });
-            entry.2 = entry.2.saturating_add(ms.tokens.max(0));
+            let entry = model_totals
+                .entry((resolved_prov, ms.key.clone()))
+                .or_insert_with(|| (ms.label.clone(), 0, 0.0, false, false, 0));
+            entry.1 = entry.1.saturating_add(ms.tokens.max(0));
             if let Some(c) = known_cost_opt {
-                entry.3 += c;
-                entry.4 = true;
+                entry.2 += c;
+                entry.3 = true;
             }
             if model_unpriced {
-                entry.5 = true;
+                entry.4 = true;
             }
-            entry.6 = entry.6.saturating_add(ms.unpriced_turns);
+            entry.5 = entry.5.saturating_add(ms.unpriced_turns);
         }
 
         if report.provider_series.is_empty() && report_matches_filter && report.total_tokens > 0 {
@@ -1160,9 +1170,9 @@ pub fn aggregate_usage_report(
 
         let models: Vec<UsageModelRowView> = model_totals
             .iter()
-            .filter(|(_, (mp, _, _, _, _, _, _))| mp == prov)
+            .filter(|((mp, _), _)| mp == prov)
             .map(
-                |(mkey, (_, mlabel, mtok, mcost, m_has_priced, m_unpriced_flag, _))| {
+                |((_, mkey), (mlabel, mtok, mcost, m_has_priced, m_unpriced_flag, _))| {
                     let is_m_unpriced = !is_tokens && !*m_has_priced && *m_unpriced_flag;
                     let mtext = if is_tokens {
                         format_tokens_display(*mtok, lang)
@@ -1199,12 +1209,10 @@ pub fn aggregate_usage_report(
         });
     }
 
-    let unmapped_models: Vec<(&String, &(String, String, i64, f64, bool, bool, i64))> =
+    let unmapped_models: Vec<(&(String, String), &(String, i64, f64, bool, bool, i64))> =
         model_totals
             .iter()
-            .filter(|(_, (mp, _, _, _, _, _, _))| {
-                mp == UNMAPPED_MODELS_KEY || !provider_totals.contains_key(mp)
-            })
+            .filter(|((mp, _), _)| mp == UNMAPPED_MODELS_KEY || !provider_totals.contains_key(mp))
             .collect();
     if !unmapped_models.is_empty() && prov_key.is_none() {
         let mut m_tok_sum: i64 = 0;
@@ -1212,7 +1220,8 @@ pub fn aggregate_usage_report(
         let mut m_any_priced = false;
         let mut m_any_unpriced = false;
         let mut rows = Vec::with_capacity(unmapped_models.len());
-        for (mkey, (_, mlabel, mtok, mcost, m_has_priced, m_unpriced_flag, _)) in unmapped_models
+        for ((_, mkey), (mlabel, mtok, mcost, m_has_priced, m_unpriced_flag, _)) in
+            unmapped_models
         {
             m_tok_sum = m_tok_sum.saturating_add(*mtok);
             if *m_has_priced {
@@ -1598,6 +1607,7 @@ mod tests {
             host_id: "local".to_string(),
             host_label: "이 Mac".to_string(),
             host_disconnected: false,
+            billing_inactive: false,
             state: state.to_string(),
             unavailable_reason: unavailable_reason.map(ToString::to_string),
             remaining_percent: None,
@@ -1697,14 +1707,17 @@ mod tests {
         let fresh_win =
             sample_window("a2", "fresh", Some(40.0), Some(now_ms + 60_000), Some(300));
 
+        let mut billing_acc = base_account("a-bill", "결제 중단 계정", "ok", None, Vec::new());
+        billing_acc.billing_inactive = true;
+        let fallback_only_acc = base_account(
+            "a-fallback",
+            "폴백 무시 계정",
+            "billing_inactive",
+            Some("billing_inactive"),
+            vec![sample_window("a-fallback", "5시간 세션", Some(20.0), None, None)],
+        );
         let accounts = vec![
-            base_account(
-                "a-bill",
-                "결제 중단 계정",
-                "ok",
-                Some("billing_inactive"),
-                Vec::new(),
-            ),
+            billing_acc,
             base_account(
                 "a-auth",
                 "로그인 끊긴 계정",
@@ -1726,6 +1739,7 @@ mod tests {
                 None,
                 vec![stale_win, expired_win, fresh_win],
             ),
+            fallback_only_acc,
         ];
 
         let grouped = group_limit_accounts(
@@ -1743,6 +1757,7 @@ mod tests {
         assert_eq!(views[3].lowest_remaining_percent, Some(60));
         assert!(views[0].is_billing_inactive);
         assert!(views[1].is_auth_blocked);
+        assert!(!views[4].is_billing_inactive);
 
         let only_blocked = group_limit_accounts(
             &["claude".to_string()],
@@ -1754,6 +1769,33 @@ mod tests {
             NaraDisplayLang::Ko,
         );
         assert_eq!(primary_usable_account_index(&only_blocked[0].accounts), 1);
+    }
+
+    #[test]
+    fn primary_usable_account_prefers_fresh_active_windows_over_expired_or_stale() {
+        let now_ms: i64 = 1_700_000_000_000;
+        let mut stale_win = sample_window("a0", "stale", Some(50.0), None, Some(300));
+        stale_win.stale = true;
+        let expired_win =
+            sample_window("a0", "expired", Some(80.0), Some(now_ms - 60_000), Some(300));
+        let fresh_win =
+            sample_window("a1", "fresh", Some(30.0), Some(now_ms + 60_000), Some(300));
+
+        let accounts = vec![
+            base_account("a0", "낡은 창 계정", "ok", None, vec![stale_win, expired_win]),
+            base_account("a1", "활성 창 계정", "ok", None, vec![fresh_win]),
+        ];
+
+        let grouped = group_limit_accounts(
+            &["claude".to_string()],
+            &accounts,
+            None,
+            None,
+            20,
+            now_ms,
+            NaraDisplayLang::Ko,
+        );
+        assert_eq!(primary_usable_account_index(&grouped[0].accounts), 1);
     }
 
     #[test]
@@ -1917,6 +1959,99 @@ mod tests {
         assert_eq!(filtered_tok.token_parts[1].1, "200");
         assert_eq!(filtered_tok.token_parts[2].1, "500");
         assert_eq!(filtered_tok.comparison_text, None);
+        let filtered_claude = filtered_tok
+            .provider_cards
+            .iter()
+            .find(|c| c.provider == "claude")
+            .unwrap();
+        assert_eq!(filtered_claude.models.len(), 1);
+        assert_eq!(filtered_claude.models[0].key, "claude-opus-4-6");
+        assert!(
+            !filtered_claude
+                .models
+                .iter()
+                .any(|m| m.key == "mystery-model")
+        );
+    }
+
+    #[test]
+    fn identical_model_names_across_providers_do_not_collide() {
+        let make_report = |provider: &str, label: &str, tokens: i64, cost: f64| UsageReportInput {
+            host_id: "local".to_string(),
+            host_label: "이 Mac".to_string(),
+            scoped_provider: Some(provider.to_string()),
+            days: vec!["2026-12-28".to_string()],
+            provider_series: vec![UsageReportSeriesInput {
+                key: provider.to_string(),
+                label: label.to_string(),
+                tokens,
+                input_tokens: tokens,
+                output_tokens: 0,
+                cache_tokens: 0,
+                cost_usd: cost,
+                resolved_cost_usd: Some(cost),
+                cost_status: "reported".to_string(),
+                unpriced_turns: 0,
+                daily_tokens: vec![tokens],
+                daily_cost_usd: vec![cost],
+                daily_resolved_cost_usd: vec![Some(cost)],
+            }],
+            model_series: vec![UsageReportSeriesInput {
+                key: "shared-model".to_string(),
+                label: "shared-model".to_string(),
+                tokens,
+                input_tokens: tokens,
+                output_tokens: 0,
+                cache_tokens: 0,
+                cost_usd: cost,
+                resolved_cost_usd: Some(cost),
+                cost_status: "reported".to_string(),
+                unpriced_turns: 0,
+                daily_tokens: vec![tokens],
+                daily_cost_usd: vec![cost],
+                daily_resolved_cost_usd: vec![Some(cost)],
+            }],
+            model_provider_hints: BTreeMap::new(),
+            total_tokens: tokens,
+            input_tokens: tokens,
+            output_tokens: 0,
+            cache_tokens: 0,
+            cost_usd: cost,
+            resolved_cost_usd: Some(cost),
+            cost_status: "reported".to_string(),
+            unpriced_turns: 0,
+            previous_total_tokens: 0,
+            previous_cost_usd: 0.0,
+            previous_resolved_cost_usd: None,
+            previous_cost_status: "no_data".to_string(),
+            previous_unpriced_turns: 0,
+        };
+
+        let view = aggregate_usage_report(
+            &[
+                make_report("claude", "Claude", 1_000, 2.0),
+                make_report("codex", "Codex", 3_000, 5.0),
+            ],
+            UsageOverlayTab::Cost,
+            UsageOverlayRange::Day,
+            None,
+            None,
+            NaraDisplayLang::Ko,
+        );
+        let claude = view
+            .provider_cards
+            .iter()
+            .find(|c| c.provider == "claude")
+            .unwrap();
+        let codex = view
+            .provider_cards
+            .iter()
+            .find(|c| c.provider == "codex")
+            .unwrap();
+        assert_eq!(claude.models.len(), 1);
+        assert_eq!(claude.models[0].value_text, "$2.00");
+        assert_eq!(codex.models.len(), 1);
+        assert_eq!(codex.models[0].value_text, "$5.00");
     }
 
     #[test]

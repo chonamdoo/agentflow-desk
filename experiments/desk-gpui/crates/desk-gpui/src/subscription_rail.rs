@@ -43,7 +43,7 @@ impl Selection {
 
 pub(super) struct SubscriptionFocus {
     trigger: FocusHandle,
-    usage: FocusHandle,
+    pub(super) usage: FocusHandle,
     rail: HashMap<Selection, FocusHandle>,
     close: FocusHandle,
     report: FocusHandle,

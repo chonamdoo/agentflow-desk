@@ -67,6 +67,8 @@ pub struct UsageOverlayState {
     pub refresh_error: Option<String>,
     pub report_error: Option<String>,
     pub report_seq: u64,
+    pub active_report_request_gen: Option<u64>,
+    pub active_prior_week_request_gen: Option<u64>,
     pub active_host_id: String,
     pub active_connection_gen: u64,
     pub connected_hosts: Vec<UsageFilterOption>,
@@ -93,6 +95,8 @@ impl Default for UsageOverlayState {
             refresh_error: None,
             report_error: None,
             report_seq: 0,
+            active_report_request_gen: None,
+            active_prior_week_request_gen: None,
             active_host_id: String::new(),
             active_connection_gen: 0,
             connected_hosts: Vec::new(),
@@ -122,6 +126,12 @@ impl UsageOverlayState {
         is_prior_week: bool,
     ) -> u64 {
         let request_gen = self.next_report_gen();
+        if is_prior_week {
+            self.active_prior_week_request_gen = Some(request_gen);
+        } else {
+            self.active_report_request_gen = Some(request_gen);
+            self.report_error = None;
+        }
         self.pending_reports.insert(
             request_gen,
             PendingOverlayReport {
@@ -150,6 +160,8 @@ impl UsageOverlayState {
         self.loading_limits = false;
         self.loading_report = false;
         self.refreshing = false;
+        self.active_report_request_gen = None;
+        self.active_prior_week_request_gen = None;
     }
 
     pub fn handle_escape(&mut self) -> bool {
@@ -170,6 +182,8 @@ impl UsageOverlayState {
             self.active_connection_gen != 0 && self.active_connection_gen != connection_gen;
         if host_changed || gen_changed {
             self.pending_reports.clear();
+            self.active_report_request_gen = None;
+            self.active_prior_week_request_gen = None;
             self.loading_limits = false;
             self.loading_report = false;
             self.refreshing = false;
@@ -180,15 +194,38 @@ impl UsageOverlayState {
             id: host_id.to_string(),
             label: host_label.to_string(),
         }]);
+        if host_changed {
+            self.loading_limits = !self.limits_by_host.contains_key(host_id);
+            self.loading_report = !self.has_cached_report_for_active_range();
+        }
     }
 
     pub fn set_connected_hosts(&mut self, hosts: Vec<UsageFilterOption>) {
+        let connected_ids: BTreeSet<String> = hosts
+            .iter()
+            .filter(|h| !h.id.trim().is_empty())
+            .map(|h| h.id.clone())
+            .collect();
         self.connected_hosts = hosts;
+        self.limits_by_host
+            .retain(|host_id, _| connected_ids.contains(host_id));
+        self.report_cache
+            .retain(|key, _| connected_ids.contains(&key.host_id));
+        self.prior_week_cache
+            .retain(|key, _| connected_ids.contains(&key.host_id));
         if let Some(selected) = self.host_filter.as_deref()
             && !self.host_options().iter().any(|h| h.id == selected)
         {
             self.host_filter = None;
         }
+    }
+
+    fn connected_host_ids(&self) -> BTreeSet<&str> {
+        self.connected_hosts
+            .iter()
+            .filter(|h| !h.id.trim().is_empty())
+            .map(|h| h.id.as_str())
+            .collect()
     }
 
     pub fn apply_limits_result(
@@ -247,6 +284,7 @@ impl UsageOverlayState {
             return false;
         }
         if pending.is_prior_week {
+            let is_active_prior = self.active_prior_week_request_gen == Some(request_gen);
             if let Ok(report) = result {
                 self.prior_week_cache.insert(
                     UsageReportCacheKey {
@@ -258,12 +296,14 @@ impl UsageOverlayState {
                     report,
                 );
             }
-            return true;
+            if is_active_prior {
+                self.active_prior_week_request_gen = None;
+            }
+            return is_active_prior;
         }
-        self.loading_report = false;
+        let is_active = self.active_report_request_gen == Some(request_gen);
         match result {
             Ok(report) => {
-                self.report_error = None;
                 self.report_cache.insert(
                     UsageReportCacheKey {
                         host_id: pending.host_id,
@@ -273,12 +313,21 @@ impl UsageOverlayState {
                     },
                     (pending.host_label, report),
                 );
+                if is_active {
+                    self.loading_report = false;
+                    self.report_error = None;
+                    self.active_report_request_gen = None;
+                }
             }
             Err(err) => {
-                self.report_error = Some(err);
+                if is_active {
+                    self.loading_report = false;
+                    self.report_error = Some(err);
+                    self.active_report_request_gen = None;
+                }
             }
         }
-        true
+        is_active
     }
 
     pub fn apply_report_result(
@@ -343,8 +392,10 @@ impl UsageOverlayState {
     pub fn has_cached_report_for_active_range(&self) -> bool {
         let (from, to) = active_report_dates(self.active_range);
         let scoped_prov = normalize_provider_filter(self.provider_filter.as_deref());
+        let connected_ids = self.connected_host_ids();
         self.report_cache.keys().any(|key| {
-            key.from == from
+            connected_ids.contains(key.host_id.as_str())
+                && key.from == from
                 && key.to == to
                 && (key.provider_filter == scoped_prov || key.provider_filter.is_none())
                 && self
@@ -385,7 +436,11 @@ impl UsageOverlayState {
             out.push(UsageFilterOption { id, label });
         };
 
-        for (_, limits) in self.limits_by_host.values() {
+        let connected_ids = self.connected_host_ids();
+        for (host_id, (_, limits)) in &self.limits_by_host {
+            if !connected_ids.contains(host_id.as_str()) {
+                continue;
+            }
             if let Some(summary) = limits.summary.as_ref() {
                 for entry in &summary.entries {
                     push_provider(&entry.provider, Some(&entry.display_name));
@@ -395,7 +450,10 @@ impl UsageOverlayState {
                 push_provider(&win.provider, None);
             }
         }
-        for (_, report) in self.report_cache.values() {
+        for (key, (_, report)) in &self.report_cache {
+            if !connected_ids.contains(key.host_id.as_str()) {
+                continue;
+            }
             if let Some(series) = report.series.get("provider") {
                 for item in series {
                     push_provider(&item.key, Some(&item.label));
@@ -439,14 +497,7 @@ impl UsageOverlayState {
                     .as_deref()
                     .is_none_or(|p| a.provider.eq_ignore_ascii_case(p))
             })
-            .filter(|a| {
-                !a.host_disconnected
-                    && !a.state.eq_ignore_ascii_case("billing_inactive")
-                    && !a
-                        .unavailable_reason
-                        .as_deref()
-                        .is_some_and(|r| r.eq_ignore_ascii_case("billing_inactive"))
-            })
+            .filter(|a| !a.host_disconnected && !a.billing_inactive)
             .collect();
         if refreshable.is_empty() {
             return None;
@@ -474,15 +525,13 @@ impl UsageOverlayState {
         let mut accounts: Vec<UsageLimitAccountInput> = Vec::new();
         let offset = chrono::FixedOffset::east_opt(local_tz_offset_minutes() * 60);
         let now_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
-        let connected_ids: BTreeSet<&str> = self
-            .connected_hosts
-            .iter()
-            .map(|h| h.id.as_str())
-            .collect();
+        let connected_ids = self.connected_host_ids();
 
         for (host_id, (host_label, limits)) in &self.limits_by_host {
-            let host_disconnected =
-                !connected_ids.is_empty() && !connected_ids.contains(host_id.as_str());
+            if !connected_ids.contains(host_id.as_str()) {
+                continue;
+            }
+            let host_disconnected = false;
             let mut windows_by_account: BTreeMap<(String, String), Vec<&RateLimitWindow>> =
                 BTreeMap::new();
             let mut account_order: Vec<(String, String)> = Vec::new();
@@ -551,14 +600,10 @@ impl UsageOverlayState {
                     .or_else(|| account_status.map(|a| a.account.label.as_str()));
                 let account_label = mask_usage_account_label(raw_account_label, &acc_id, lang);
 
-                let billing_stopped = account_status.is_some_and(|item| {
+                let billing_inactive = account_status.is_some_and(|item| {
                     is_billing_inactive_failure_class(item.status.failure_class.as_deref())
                 });
-                let unavailable_reason = if billing_stopped {
-                    Some("billing_inactive".to_string())
-                } else {
-                    summary_entry.and_then(|e| e.unavailable_reason.clone())
-                };
+                let unavailable_reason = summary_entry.and_then(|e| e.unavailable_reason.clone());
                 let state = summary_entry
                     .map(|e| e.state.clone())
                     .unwrap_or_else(|| "unknown".to_string());
@@ -611,6 +656,7 @@ impl UsageOverlayState {
                     host_id: host_id.clone(),
                     host_label: host_label.clone(),
                     host_disconnected,
+                    billing_inactive,
                     state,
                     unavailable_reason,
                     remaining_percent,
@@ -636,9 +682,10 @@ impl UsageOverlayState {
             None
         };
 
+        let connected_ids = self.connected_host_ids();
         let mut host_ids: BTreeSet<String> = BTreeSet::new();
         for key in self.report_cache.keys() {
-            if key.from == from && key.to == to {
+            if key.from == from && key.to == to && connected_ids.contains(key.host_id.as_str()) {
                 host_ids.insert(key.host_id.clone());
             }
         }
@@ -1070,12 +1117,8 @@ impl DeskApp {
     }
 
     pub(crate) fn open_usage_overlay(&mut self, cx: &mut Context<Self>) {
-        let (host_id, host_label) = self.current_usage_host();
-        let connection_gen = self.backend.connection_generation();
         self.usage_overlay.open = true;
         self.usage_overlay.open_filter_menu = None;
-        self.usage_overlay
-            .sync_host_context(&host_id, &host_label, connection_gen);
         self.refresh_usage_overlay(cx);
         cx.notify();
     }
@@ -1088,10 +1131,22 @@ impl DeskApp {
     pub(crate) fn refresh_usage_overlay(&mut self, cx: &mut Context<Self>) {
         let (host_id, host_label) = self.current_usage_host();
         let connection_gen = self.backend.connection_generation();
-        self.usage_overlay
-            .sync_host_context(&host_id, &host_label, connection_gen);
         if !self.surface_state.connection.connected {
+            let host_changed = !self.usage_overlay.active_host_id.is_empty()
+                && self.usage_overlay.active_host_id != host_id;
             self.usage_overlay.refreshing = false;
+            self.usage_overlay.loading_limits = false;
+            self.usage_overlay.loading_report = false;
+            if host_changed || self.usage_overlay.active_connection_gen != connection_gen {
+                self.usage_overlay.pending_reports.clear();
+                self.usage_overlay.active_report_request_gen = None;
+                self.usage_overlay.active_prior_week_request_gen = None;
+                if host_changed {
+                    self.usage_overlay.set_connected_hosts(Vec::new());
+                }
+                self.usage_overlay.active_host_id = host_id;
+                self.usage_overlay.active_connection_gen = connection_gen;
+            }
             self.usage_overlay.refresh_error = Some(
                 self.display_lang
                     .text(
@@ -1103,6 +1158,8 @@ impl DeskApp {
             cx.notify();
             return;
         }
+        self.usage_overlay
+            .sync_host_context(&host_id, &host_label, connection_gen);
         if self.usage_overlay.refreshing {
             return;
         }
@@ -2355,7 +2412,7 @@ fn render_filter_dropdown(
             }
             menu = menu.child(item);
         }
-        wrap = wrap.child(deferred(menu).with_priority(2));
+        wrap = wrap.child(deferred(menu.occlude()).with_priority(2));
     }
 
     wrap
@@ -2634,6 +2691,7 @@ mod tests {
         let registry = ProviderRegistry::default();
         let (_, no_status) = state.build_limit_inputs(&registry, &[], NaraDisplayLang::Ko);
         assert_eq!(no_status[0].account_label, "내 계정");
+        assert!(!no_status[0].billing_inactive);
         assert_ne!(
             no_status[0].unavailable_reason.as_deref(),
             Some("billing_inactive")
@@ -2683,9 +2741,139 @@ mod tests {
 
         let (_, with_status) =
             state.build_limit_inputs(&registry, &[acc_status], NaraDisplayLang::Ko);
-        assert_eq!(
-            with_status[0].unavailable_reason.as_deref(),
-            Some("billing_inactive")
+        assert!(with_status[0].billing_inactive);
+    }
+
+    #[test]
+    fn switching_hosts_prunes_previous_host_data_and_triggers_loading_for_new_host() {
+        let mut state = UsageOverlayState::default();
+        let registry = ProviderRegistry::default();
+        let (today_from, today_to) = active_report_dates(UsageOverlayRange::Week);
+        state.active_range = UsageOverlayRange::Week;
+        state.sync_host_context("mac-a", "Mac A", 1);
+        state.apply_limits_result(
+            "mac-a",
+            "Mac A",
+            Ok(RateLimitsResponse {
+                summary: Some(SubscriptionSummary {
+                    refresh_after_seconds: 60,
+                    entries: vec![SubscriptionEntry {
+                        provider: "claude".to_string(),
+                        account_id: "a-mac-a".to_string(),
+                        display_name: "Claude".to_string(),
+                        account_label: Some("Mac A 계정".to_string()),
+                        source: "subscription".to_string(),
+                        state: "ok".to_string(),
+                        remaining_percent: Some(80),
+                        observed_at: None,
+                        resets_at: None,
+                        window_id: None,
+                        unavailable_reason: None,
+                        validity: None,
+                        next_fetch_allowed_at: None,
+                        manual_refresh_allowed: None,
+                        min_interval_seconds: None,
+                    }],
+                }),
+                windows: Vec::new(),
+                warn_percent: Some(80.0),
+                billing: serde_json::json!({}),
+            }),
         );
+        state.apply_report_result(
+            "mac-a",
+            "Mac A",
+            &today_from,
+            &today_to,
+            Ok(UsageReportResponse {
+                totals: TokenCountsSummary {
+                    total_tokens: 1_500,
+                    cost_usd: 3.0,
+                    resolved_cost_usd: Some(3.0),
+                    cost_status: "reported".to_string(),
+                    ..Default::default()
+                },
+                series: BTreeMap::from([(
+                    "provider".to_string(),
+                    vec![UsageSeriesRecord {
+                        key: "claude".to_string(),
+                        label: "Claude".to_string(),
+                        tokens: 1_500,
+                        cost_usd: 3.0,
+                        resolved_cost_usd: Some(3.0),
+                        cost_status: "reported".to_string(),
+                        ..Default::default()
+                    }],
+                )]),
+                ..Default::default()
+            }),
+        );
+        assert!(state.has_cached_report_for_active_range());
+        assert_eq!(state.build_report_inputs(&registry).len(), 1);
+        assert_eq!(
+            state.build_limit_inputs(&registry, &[], NaraDisplayLang::Ko).1.len(),
+            1
+        );
+
+        state.sync_host_context("mac-b", "Mac B", 2);
+        assert_eq!(state.host_options().len(), 1);
+        assert_eq!(state.host_options()[0].id, "mac-b");
+        assert!(state.limits_by_host.is_empty());
+        assert!(state.report_cache.is_empty());
+        assert!(state.build_report_inputs(&registry).is_empty());
+        assert!(
+            state
+                .build_limit_inputs(&registry, &[], NaraDisplayLang::Ko)
+                .1
+                .is_empty()
+        );
+        assert!(state.provider_options(&registry).is_empty());
+        assert!(!state.has_cached_report_for_active_range());
+        assert!(state.loading_limits);
+        assert!(state.loading_report);
+    }
+
+    #[test]
+    fn stale_report_error_does_not_overwrite_active_request_loading_or_error() {
+        let mut state = UsageOverlayState::default();
+        state.sync_host_context("local", "로컬 · 이 Mac", 1);
+        state.loading_report = true;
+
+        let stale_gen = state.begin_report_request(
+            "local".to_string(),
+            "로컬 · 이 Mac".to_string(),
+            1,
+            "2026-12-28".to_string(),
+            "2026-12-28".to_string(),
+            None,
+            false,
+        );
+        let active_gen = state.begin_report_request(
+            "local".to_string(),
+            "로컬 · 이 Mac".to_string(),
+            1,
+            "2026-12-21".to_string(),
+            "2026-12-28".to_string(),
+            Some("claude".to_string()),
+            false,
+        );
+
+        assert!(!state.apply_pending_report_result(
+            stale_gen,
+            1,
+            1,
+            Err("stale timeout".to_string()),
+        ));
+        assert!(state.loading_report);
+        assert_eq!(state.report_error, None);
+
+        assert!(state.apply_pending_report_result(
+            active_gen,
+            1,
+            1,
+            Ok(UsageReportResponse::default()),
+        ));
+        assert!(!state.loading_report);
+        assert_eq!(state.report_error, None);
     }
 }
