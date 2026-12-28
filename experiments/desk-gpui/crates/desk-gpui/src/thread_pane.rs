@@ -5702,6 +5702,18 @@ impl ThreadPane {
         self.subagents.as_ref()
     }
 
+    pub fn subagent_counts(&self) -> (usize, usize) {
+        let Some(coord) = self.visible_subagents() else {
+            return (0, 0);
+        };
+        let children = &coord.projection().children;
+        let active = children
+            .iter()
+            .filter(|c| c.status == desk_protocol::ItemStatus::InProgress)
+            .count();
+        (active, children.len())
+    }
+
     #[cfg(feature = "test-support")]
     pub fn subagent_row_models(&self) -> Vec<crate::working_card::SubagentRowRenderModel> {
         self.visible_subagents()
@@ -7398,11 +7410,16 @@ impl ThreadPane {
             })),
             on_open_subtasks: Some(Arc::new(move |cx| {
                 pane_subtasks.update(cx, |this, cx| {
-                    this.subtasks_sheet_open = !this.subtasks_sheet_open;
-                    cx.notify();
+                    this.toggle_subtasks_sheet(cx);
                 });
             })),
         }
+    }
+
+    pub(crate) fn toggle_subtasks_sheet(&mut self, cx: &mut Context<Self>) {
+        self.working_dismissed_note_key = None;
+        self.subtasks_sheet_open = !self.subtasks_sheet_open;
+        cx.notify();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -22926,7 +22943,7 @@ mod tests {
                 NaraDisplayLang::Ko,
             ),
             (
-                "승인 후 실행",
+                "먼저 묻기",
                 Some("요청: 전체 허용 · 제한 적용".to_string())
             )
         );

@@ -582,6 +582,8 @@ pub struct ReportsPane {
     pub(crate) saving_settings: bool,
     show_prices_panel: bool,
     exporting_csv: bool,
+    budgets_focused: bool,
+    scroll_to_budgets_pending: bool,
     pub(crate) notice: Option<(String, bool)>,
     callbacks: ReportsPaneCallbacks,
 }
@@ -651,9 +653,30 @@ impl ReportsPane {
             saving_settings: false,
             show_prices_panel: false,
             exporting_csv: false,
+            budgets_focused: false,
+            scroll_to_budgets_pending: false,
             notice: None,
             callbacks,
         }
+    }
+
+    pub fn focus_spend_section(&mut self, cx: &mut Context<Self>) {
+        self.budgets_focused = false;
+        self.scroll_to_budgets_pending = false;
+        self.scroll_handle.set_offset(gpui::Point::default());
+        cx.notify();
+    }
+
+    pub fn focus_budgets_section(&mut self, cx: &mut Context<Self>) {
+        self.budgets_focused = true;
+        self.scroll_to_budgets_pending = true;
+        let max_y = self.scroll_handle.max_offset().height.max(Pixels::ZERO);
+        if max_y > Pixels::ZERO {
+            self.scroll_handle
+                .set_offset(gpui::point(Pixels::ZERO, -max_y));
+            self.scroll_to_budgets_pending = false;
+        }
+        cx.notify();
     }
 
     /// Synchronizes Dark/Light theme mode with the main window.
@@ -2805,6 +2828,7 @@ pub struct ReportsLiveControls<'a> {
     pub limit_box: Option<AnyElement>,
     pub warn_box: Option<AnyElement>,
     pub rate_warn_box: Option<AnyElement>,
+    pub budgets_focused: bool,
     pub display_lang: NaraDisplayLang,
 }
 
@@ -3236,6 +3260,7 @@ pub fn render_reports_inner(
         );
     }
 
+    let budgets_focused = live.as_ref().is_some_and(|l| l.budgets_focused);
     let mut budgets_card = div()
         .flex_1()
         .min_w(px(dim::legacy::D260))
@@ -3243,7 +3268,11 @@ pub fn render_reports_inner(
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
         .border_1()
-        .border_color(rgba(palette.line))
+        .border_color(if budgets_focused {
+            palette.active_border()
+        } else {
+            rgba(palette.line)
+        })
         .shadow(palette.lift_1())
         .flex()
         .flex_col()
@@ -4089,6 +4118,14 @@ pub fn render_reports_surface(
 
 impl Render for ReportsPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.scroll_to_budgets_pending {
+            let max_y = self.scroll_handle.max_offset().height.max(Pixels::ZERO);
+            if max_y > Pixels::ZERO {
+                self.scroll_handle
+                    .set_offset(gpui::point(Pixels::ZERO, -max_y));
+                self.scroll_to_budgets_pending = false;
+            }
+        }
         let lang = self.display_lang;
         let palette = ThemePalette::for_mode(self.theme_mode);
         let is_focused = self.focus_handle.is_focused(window);
@@ -4290,6 +4327,7 @@ impl Render for ReportsPane {
             limit_box: Some(limit_box),
             warn_box: Some(warn_box),
             rate_warn_box: Some(rate_warn_box),
+            budgets_focused: self.budgets_focused,
             display_lang: self.display_lang,
         };
 

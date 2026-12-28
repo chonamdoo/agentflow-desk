@@ -512,6 +512,7 @@ pub mod nara_layout {
     pub const MODEL_PICKER_LIST_MAX_HEIGHT_PX: f32 = 280.0;
     pub const MODEL_PICKER_BODY_MIN_HEIGHT_PX: f32 = 220.0;
     pub const USAGE_OVERLAY_WIDTH_PX: f32 = dim::legacy::D760;
+    pub const NARA_USAGE_OVERLAY_NARROW_WRAP_PX: f32 = dim::legacy::D760;
     pub const USAGE_OVERLAY_HEIGHT_PX: f32 = dim::legacy::D680;
     pub const USAGE_OVERLAY_MARGIN_PX: f32 = space::S4U;
     pub const USAGE_FILTER_MAX_WIDTH_PX: f32 = dim::legacy::D160;

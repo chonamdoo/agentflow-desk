@@ -10181,6 +10181,10 @@ impl DeskApp {
                 self.display_lang,
             )
         });
+        let side_chat_ids = self.side_chat_sessions.iter().cloned().collect();
+        self.task_pane.update(cx, |pane, cx| {
+            pane.set_side_chat_sessions(side_chat_ids, cx);
+        });
         let workflow_btw_priority = self.selected_workflow().is_some();
         self.thread_pane.update(cx, |pane, cx| {
             pane.set_side_chat_context(is_side_chat, workflow_btw_priority, cx);
@@ -22329,6 +22333,9 @@ impl DeskApp {
             self.live_surface_panel.update(cx, |panel, cx| {
                 panel.set_display_lang(resolved, cx);
             });
+            self.global_search_modal.update(cx, |modal, cx| {
+                modal.set_display_lang(resolved, cx);
+            });
             self.schedule_pane.update(cx, |pane, cx| {
                 pane.display_lang = resolved;
                 cx.notify();
@@ -23805,10 +23812,16 @@ impl DeskApp {
     }
 
     fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
-        self.select_session_inner(sid, true, cx);
+        self.select_session_inner(sid, true, None, cx);
     }
 
-    fn select_session_inner(&mut self, sid: String, persist: bool, cx: &mut Context<Self>) {
+    fn select_session_inner(
+        &mut self,
+        sid: String,
+        persist: bool,
+        explicit_project_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         self.hide_new_session_modal(cx);
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
@@ -23844,7 +23857,14 @@ impl DeskApp {
             .sessions
             .iter()
             .find(|s| s.id == sid)
-            .and_then(|s| s.project_id.clone());
+            .and_then(|s| s.project_id.clone())
+            .filter(|p| !p.trim().is_empty())
+            .or_else(|| {
+                explicit_project_id
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
+            });
         if self.orchestrator_session_id.as_deref() == Some(sid.as_str()) {
             self.preserved_session_id = None;
             self.center_mode = CenterMode::Home;
@@ -23863,20 +23883,8 @@ impl DeskApp {
             });
         } else {
             self.preserved_session_id = should_persist.then(|| sid.clone());
-            if matches!(
-                self.center_mode,
-                CenterMode::Setup
-                    | CenterMode::WorkspaceEmpty
-                    | CenterMode::Confirm
-                    | CenterMode::Bots
-                    | CenterMode::Connections
-                    | CenterMode::AgentConfig
-                    | CenterMode::Schedule
-                    | CenterMode::HealthStudio
-                    | CenterMode::Reports
-                    | CenterMode::StudiosThink
-                    | CenterMode::Settings
-            ) {
+            self.active_project_id = None;
+            if self.center_mode != CenterMode::Home {
                 self.center_mode = CenterMode::Home;
                 self.last_workspace_mode = CenterMode::Home;
             }
@@ -23962,7 +23970,7 @@ impl DeskApp {
         {
             self.search_return_focus = None;
             self.project_tab = ProjectTab::Chat;
-            self.select_session_inner(sid.to_owned(), false, cx);
+            self.select_session_inner(sid.to_owned(), false, Some(pid), cx);
             self.thread_pane.update(cx, |pane, cx| {
                 pane.archive_project_id = Some(pid.to_owned());
                 pane.session_archived = true;
@@ -27066,6 +27074,7 @@ impl DeskApp {
         confirm_count: usize,
         viewport_width: f32,
         viewport_height: f32,
+        host_notice_banner: Option<gpui::AnyElement>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         self.home_mode_active_slot.store(
@@ -27170,6 +27179,9 @@ impl DeskApp {
         let unavailable = matches!(&self.workflow_drawer, WorkflowDrawer::Unavailable(sid)
             if self.is_workflow_chat() && sid == &self.active_session_id && progress.is_none());
         let mut center = center;
+        if let Some(banner) = host_notice_banner {
+            center = render_fill_column().child(banner).child(center);
+        }
         if let Some(progress) = progress {
             let pin = progress.pin();
             let summary = workflow_progress::summary(
@@ -27305,7 +27317,11 @@ impl DeskApp {
             );
         }
 
+        let modals_open = self.root_modal_open() || self.usage_overlay.open;
         if active_right_panel == ActiveRightPanel::LiveSurface {
+            self.live_surface_panel.update(cx, |p, _| {
+                p.set_menu_suppressed(modals_open);
+            });
             let panel = self
                 .live_surface_panel
                 .update(cx, |p, cx| p.render_right_panel(palette, cx))
@@ -27334,15 +27350,136 @@ impl DeskApp {
         let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S7U)
             .max(theme::nara_layout::ZERO_PX);
         let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
-        let pip = if is_chat_workspace
-            && viewport_width >= theme::nara_layout::NARA_WIDE_MIN_WIDTH_PX
-            && viewport_height >= theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
-        {
+        let show_overview_pip =
+            is_chat_workspace && overview == overview_rail::OverviewPlacement::Side;
+        let pip = if show_overview_pip {
             self.live_surface_panel
                 .update(cx, |p, cx| p.render_pip(pip_collapsed, palette, cx))
                 .map(IntoElement::into_any_element)
         } else {
             None
+        };
+        let floating_pill = if is_chat_workspace && !show_overview_pip && !modals_open {
+            let device_parts = self.live_surface_panel.read(cx).floating_pill_parts();
+            let (active_subagents, total_subagents) = self.thread_pane.read(cx).subagent_counts();
+            if let Some((pill_id, _label, device_count, tone)) = device_parts {
+                if active_subagents > 0 && total_subagents > 0 {
+                    let dot_color = palette.tone_hex(tone);
+                    Some(
+                        div()
+                            .id("concurrent-activity-pill")
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.surface_card))
+                            .shadow(palette.lift_2())
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id(pill_id)
+                                    .cursor_pointer()
+                                    .px(px(space::S3U))
+                                    .py(px(space::S1_5U))
+                                    .hover(|s| s.bg(rgb(palette.s2)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .child(features::live_surface::panel::render_device_glyph(
+                                        palette.text_secondary,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::XS2))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(palette.text_primary))
+                                            .whitespace_nowrap()
+                                            .child(device_count.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .size(px(space::S1_5U))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(rgb(dot_color)),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.live_surface_panel
+                                            .update(cx, |p, cx| p.expand_to_right_panel(cx));
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(border::HAIRLINE))
+                                    .h(px(space::S3U))
+                                    .flex_shrink_0()
+                                    .bg(rgb(palette.border_subtle)),
+                            )
+                            .child(
+                                div()
+                                    .id("concurrent-subagents-pill")
+                                    .cursor_pointer()
+                                    .px(px(space::S3U))
+                                    .py(px(space::S1_5U))
+                                    .hover(|s| s.bg(rgb(palette.s2)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .child(icon_svg(
+                                        IconName::Bots,
+                                        space::S3U,
+                                        rgb(palette.text_secondary).into(),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::XS2))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(palette.text_primary))
+                                            .whitespace_nowrap()
+                                            .child(format!("{active_subagents}/{total_subagents}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .size(px(space::S1_5U))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(rgb(palette.running)),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.thread_pane.update(cx, |pane, cx| {
+                                            pane.toggle_subtasks_sheet(cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element(),
+                    )
+                } else {
+                    self.live_surface_panel
+                        .update(cx, |p, cx| p.render_floating_device_pill(palette, cx))
+                        .map(IntoElement::into_any_element)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let center = if let Some(pill) = floating_pill {
+            render_fill_column()
+                .child(center)
+                .child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(space::S3U))
+                        .pt(px(space::S1U))
+                        .pb(px(space::S2U))
+                        .flex()
+                        .justify_center()
+                        .child(pill),
+                )
+        } else {
+            center
         };
         let overview_card = self.render_overview(
             confirm_count,
@@ -27352,7 +27489,9 @@ impl DeskApp {
             palette,
             cx,
         );
-        render_fill_row_clip().child(Self::place_overview(center, overview_card, overview))
+        render_fill_row_clip()
+            .relative()
+            .child(Self::place_overview(center, overview_card, overview))
     }
 
     fn total_working_count(&self) -> usize {
@@ -28205,10 +28344,8 @@ pub(crate) fn render_workspace_empty_surface(
                 .px(px(space::S3_5U))
                 .py(px(space::S2U))
                 .rounded(px(radius::MD))
-                .bg(rgb(palette.s1))
+                .bg(rgb(palette.lift))
                 .hover(|s| s.bg(rgb(palette.s2)))
-                .border_1()
-                .border_color(rgba(palette.line2))
                 .text_size(px(type_scale::UI))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg))
@@ -28237,10 +28374,8 @@ pub(crate) fn render_workspace_empty_surface(
                 .px(px(space::S3_5U))
                 .py(px(space::S2U))
                 .rounded(px(radius::MD))
-                .bg(rgb(palette.s1))
+                .bg(rgb(palette.lift))
                 .hover(|s| s.bg(rgb(palette.s2)))
-                .border_1()
-                .border_color(rgba(palette.line2))
                 .text_size(px(type_scale::UI))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg))
@@ -28331,9 +28466,7 @@ fn render_shortcut_hint_row(
                 .h(px(space::legacy::PX22))
                 .px(px(space::S1_5U))
                 .rounded(px(radius::SM))
-                .bg(rgb(palette.s1))
-                .border_1()
-                .border_color(rgba(palette.line))
+                .bg(rgb(palette.s2))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -28762,6 +28895,7 @@ impl Render for DeskApp {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.surface_state
             .observe_host_resources(&host_device_id, now_ms);
+        let mut host_notice_banner: Option<gpui::AnyElement> = None;
         if let Some(notice) = self
             .surface_state
             .visible_host_resource_notice(&host_device_id, now_ms)
@@ -28843,16 +28977,20 @@ impl Render for DeskApp {
                 }
                 row.into_any_element()
             });
-            workspace_col =
-                workspace_col.child(div().w_full().flex_shrink_0().px(px(space::S4U)).child(
-                    ui_components::nara::nara_host_notice_box_with_snooze(
+            host_notice_banner = Some(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(space::S4U))
+                    .child(ui_components::nara::nara_host_notice_box_with_snooze(
                         &notice,
                         self.display_lang,
                         menu_open,
                         snooze_slot,
                         palette,
-                    ),
-                ));
+                    ))
+                    .into_any_element(),
+            );
         }
 
         let unavailable_caps = collect_unavailable_capabilities(
@@ -29056,6 +29194,7 @@ impl Render for DeskApp {
             confirm_count,
             viewport_width,
             viewport_height,
+            host_notice_banner,
             cx,
         ));
         if self.show_target_switcher_menu {
@@ -29148,6 +29287,11 @@ impl Render for DeskApp {
                     {
                         this.narrow_start_rail_expanded = false;
                         this.nara_fold.set_left_drawer_open(false);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if this.live_surface_panel.update(cx, |p, _| p.close_menu()) {
                         cx.stop_propagation();
                         cx.notify();
                         return;

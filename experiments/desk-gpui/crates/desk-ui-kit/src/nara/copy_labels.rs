@@ -44,7 +44,7 @@ impl NaraAutonomyLevel {
         match (self, lang) {
             (Self::ReadOnly, NaraDisplayLang::Ko) => "읽기 전용",
             (Self::ReadOnly, NaraDisplayLang::En) => "Read only",
-            (Self::Supervised, NaraDisplayLang::Ko) => "승인 후 실행",
+            (Self::Supervised, NaraDisplayLang::Ko) => "먼저 묻기",
             (Self::Supervised, NaraDisplayLang::En) => "Ask first",
             (Self::Auto, NaraDisplayLang::Ko) => "자동",
             (Self::Auto, NaraDisplayLang::En) => "Auto",
@@ -389,7 +389,7 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            vec!["읽기 전용", "승인 후 실행", "자동", "전체 허용"]
+            vec!["읽기 전용", "먼저 묻기", "자동", "전체 허용"]
         );
         for level in NaraAutonomyLevel::ALL {
             assert_eq!(NaraAutonomyLevel::from_wire(level.slug()), Some(level));

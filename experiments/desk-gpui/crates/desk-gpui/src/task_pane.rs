@@ -696,10 +696,13 @@ pub struct TaskListPane {
     pub rooms: Vec<RoomSidebarItem>,
     pub bots_section_collapsed: bool,
     pub rooms_section_collapsed: bool,
+    pub general_sessions_section_collapsed: bool,
+    pub projects_section_collapsed: bool,
     pub bots_overflow_expanded: bool,
     pub rooms_overflow_expanded: bool,
     pub runs: Vec<TaskRunItem>,
     pub sessions: Vec<TaskSessionItem>,
+    pub side_chat_session_ids: BTreeSet<String>,
     pub conversation_filter: ConversationFilter,
     pub unread_session_ids: BTreeSet<String>,
     pub session_last_seen_updated_at: BTreeMap<String, String>,
@@ -751,10 +754,13 @@ impl TaskListPane {
             rooms: Vec::new(),
             bots_section_collapsed: false,
             rooms_section_collapsed: false,
+            general_sessions_section_collapsed: false,
+            projects_section_collapsed: false,
             bots_overflow_expanded: false,
             rooms_overflow_expanded: false,
             runs: Vec::new(),
             sessions: Vec::new(),
+            side_chat_session_ids: BTreeSet::new(),
             conversation_filter: ConversationFilter::All,
             unread_session_ids: BTreeSet::new(),
             session_last_seen_updated_at: BTreeMap::new(),
@@ -929,6 +935,16 @@ impl TaskListPane {
         cx.notify();
     }
 
+    pub fn toggle_general_sessions_section_collapse(&mut self, cx: &mut Context<Self>) {
+        toggle_sidebar_section_collapsed(&mut self.general_sessions_section_collapsed);
+        cx.notify();
+    }
+
+    pub fn toggle_projects_section_collapse(&mut self, cx: &mut Context<Self>) {
+        toggle_sidebar_section_collapsed(&mut self.projects_section_collapsed);
+        cx.notify();
+    }
+
     pub fn toggle_bots_overflow(&mut self, cx: &mut Context<Self>) {
         toggle_sidebar_section_collapsed(&mut self.bots_overflow_expanded);
         cx.notify();
@@ -967,6 +983,13 @@ impl TaskListPane {
         );
         self.sessions = sessions;
         self.active_session_id = active_session_id;
+    }
+
+    pub fn set_side_chat_sessions(&mut self, ids: BTreeSet<String>, cx: &mut Context<Self>) {
+        if self.side_chat_session_ids != ids {
+            self.side_chat_session_ids = ids;
+            cx.notify();
+        }
     }
 
     pub fn mark_session_read(&mut self, session_id: &str) {
@@ -2361,7 +2384,7 @@ impl TaskListPane {
                     div()
                         .flex_shrink_0()
                         .py(px(space::S1_5U))
-                        .text_size(px(type_scale::legacy::T12))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg4))
                         .child("등록된 봇이 없습니다"),
                 );
@@ -2482,7 +2505,7 @@ impl TaskListPane {
                         div()
                             .flex_shrink_0()
                             .py(px(space::S1_5U))
-                            .text_size(px(type_scale::legacy::T12))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg4))
                             .child("열린 그룹 대화가 없습니다"),
                     );
@@ -2591,53 +2614,174 @@ impl TaskListPane {
             }
         }
 
-        flat_nav = flat_nav.child(
-            div()
-                .flex_shrink_0()
-                .mt(px(density.section_top_margin_px))
-                .mb(px(space::S1U))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg4))
-                        .child("프로젝트"),
-                )
-                .child(
-                    div()
-                        .id("sidebar-add-project-btn")
-                        .size(px(component_size::ICON_LG + border::THICK))
+        let projectless_sessions: Vec<TaskSessionItem> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.project_id
+                    .as_deref()
+                    .is_none_or(|pid| pid.trim().is_empty())
+                    && !s.status.trim().eq_ignore_ascii_case("archived")
+                    && !self.side_chat_session_ids.contains(&s.id)
+            })
+            .cloned()
+            .collect();
+        if !projectless_sessions.is_empty() {
+            let lang = self.display_lang;
+            flat_nav = flat_nav.child(render_collapsible_section_header(
+                CollapsibleSectionHeaderSpec {
+                    toggle_id: "sidebar-general-sessions-section-toggle",
+                    action_id: "sidebar-general-sessions-noop",
+                    title: lang.text("일반 대화", "General chats"),
+                    count: projectless_sessions.len(),
+                    collapsed: self.general_sessions_section_collapsed,
+                    show_action: false,
+                    top_margin_px: density.section_top_margin_px,
+                    header_probe_key: "sidebar-general-sessions-header",
+                    toggle_probe_key: "sidebar-general-sessions-toggle",
+                    title_probe_key: "sidebar-general-sessions-title",
+                    count_probe_key: "sidebar-general-sessions-count",
+                    action_probe_key: "sidebar-general-sessions-noop",
+                },
+                palette,
+                None,
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_general_sessions_section_collapse(cx);
+                }),
+                |_, _, _| {},
+            ));
+            if !self.general_sessions_section_collapsed {
+                let active_sid = self.active_session_id.as_deref();
+                for (ix, session) in projectless_sessions.iter().enumerate() {
+                    let is_active = active_sid == Some(session.id.as_str());
+                    let is_unread = self.unread_session_ids.contains(&session.id) && !is_active;
+                    let spec = session_status_spec(&session.status);
+                    let (show_live_indicator, effective_tone, _) =
+                        sidebar_row_status_presentation(self.connected, spec.tone, spec.label);
+                    let status_hex = if !show_live_indicator && spec.tone == StatusTone::Running {
+                        palette.idle
+                    } else {
+                        palette.tone_hex(effective_tone)
+                    };
+                    let sid = session.id.clone();
+                    let on_select = self.callbacks.on_select_session.clone();
+                    let title = display_session_title(&session.title);
+                    let row = div()
+                        .id(("sidebar-general-session", ix))
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(space::S2U))
+                        .py(px(density.row_vertical_pad_px))
                         .rounded(px(radius::SM))
-                        .hover(|s| s.bg(rgb(palette.s2)))
-                        .active(|s| s.bg(rgb(palette.s3)))
+                        .bg(if is_active {
+                            rgba(palette.sel)
+                        } else {
+                            crate::theme::transparent()
+                        })
+                        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+                        .active(|s| s.bg(palette.sidebar_active_bg()))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.unread_session_ids.remove(&sid);
+                            this.active_session_id = Some(sid.clone());
+                            on_select(sid.clone());
+                            cx.notify();
+                        }))
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| {
-                            on_add_project();
-                        })
-                        .child(icon_svg(
-                            IconName::Plus,
-                            component_size::ICON_SM,
-                            Hsla::from(rgb(palette.fg3)),
-                        )),
-                ),
-        );
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .size(px(space::legacy::PX7))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(status_hex)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(type_scale::legacy::T12))
+                                .font_weight(if is_active || is_unread {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(rgb(if is_active {
+                                    palette.fg
+                                } else {
+                                    palette.fg2
+                                }))
+                                .child(title),
+                        )
+                        .when(is_unread, |d| {
+                            d.child(
+                                div()
+                                    .size(px(space::S1_5U))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(palette.needs)),
+                            )
+                        });
+                    flat_nav = flat_nav.child(reveal.wrap_if(is_active, row));
+                }
+            }
+        }
 
-        if self.projects.is_empty() {
+        let lang = self.display_lang;
+        let add_project_btn = div()
+            .id("sidebar-add-project-btn")
+            .flex_shrink_0()
+            .size(px(space::legacy::PX22))
+            .rounded(px(radius::legacy::R6))
+            .hover(|s| s.bg(rgb(palette.s2)))
+            .active(|s| s.bg(rgb(palette.s3)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_click(move |_, _, _| {
+                on_add_project();
+            })
+            .child(icon_svg(
+                IconName::Plus,
+                component_size::ICON_SM,
+                Hsla::from(rgb(palette.fg3)),
+            ));
+        flat_nav = flat_nav.child(render_collapsible_section_header_with_action(
+            CollapsibleSectionHeaderSpec {
+                toggle_id: "sidebar-projects-section-toggle",
+                action_id: "sidebar-add-project-btn",
+                title: lang.text("프로젝트", "Projects"),
+                count: self.projects.len(),
+                collapsed: self.projects_section_collapsed,
+                show_action: true,
+                top_margin_px: density.section_top_margin_px,
+                header_probe_key: "sidebar-projects-header",
+                toggle_probe_key: "sidebar-projects-toggle",
+                title_probe_key: "sidebar-projects-title",
+                count_probe_key: "sidebar-projects-count",
+                action_probe_key: "sidebar-projects-add-action",
+            },
+            palette,
+            None,
+            cx.listener(|this, _, _, cx| {
+                this.toggle_projects_section_collapse(cx);
+            }),
+            add_project_btn,
+        ));
+
+        if !self.projects_section_collapsed && self.projects.is_empty() {
             flat_nav = flat_nav.child(
                 div()
                     .flex_shrink_0()
                     .py(px(space::S1_5U))
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg4))
-                    .child("등록된 프로젝트가 없습니다"),
+                    .child(lang.text("등록된 프로젝트가 없습니다", "No projects registered")),
             );
-        } else {
+        } else if !self.projects_section_collapsed {
             let active_sid = self.active_session_id.clone();
             let active_draft_pid = self.active_draft_project_id.clone();
             let projects_snapshot = self.projects.clone();
@@ -3055,6 +3199,33 @@ fn render_collapsible_section_header(
     on_toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     on_action: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Div {
+    let action_btn = div()
+        .id(spec.action_id)
+        .flex_shrink_0()
+        .size(px(space::legacy::PX22))
+        .rounded(px(radius::legacy::R6))
+        .hover(|s| s.bg(rgb(palette.s2)))
+        .active(|s| s.bg(rgb(palette.s3)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_click(on_action)
+        .child(icon_svg(
+            IconName::Plus,
+            component_size::ICON_SM,
+            Hsla::from(rgb(palette.fg3)),
+        ));
+    render_collapsible_section_header_with_action(spec, palette, probe, on_toggle, action_btn)
+}
+
+fn render_collapsible_section_header_with_action(
+    spec: CollapsibleSectionHeaderSpec,
+    palette: &'static ThemePalette,
+    probe: Option<crate::bots_pane::LayoutProbe>,
+    on_toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    action_btn: gpui::Stateful<gpui::Div>,
+) -> gpui::Div {
     let chevron_icon = if spec.collapsed {
         IconName::ChevronRight
     } else {
@@ -3155,27 +3326,7 @@ fn render_collapsible_section_header(
         .justify_between()
         .gap(px(space::S1_5U))
         .child(toggle)
-        .when(spec.show_action, |d| {
-            d.child(
-                div()
-                    .id(spec.action_id)
-                    .flex_shrink_0()
-                    .size(px(space::legacy::PX22))
-                    .rounded(px(radius::legacy::R6))
-                    .hover(|s| s.bg(rgb(palette.s2)))
-                    .active(|s| s.bg(rgb(palette.s3)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(on_action)
-                    .child(icon_svg(
-                        IconName::Plus,
-                        component_size::ICON_SM,
-                        Hsla::from(rgb(palette.fg3)),
-                    )),
-            )
-        });
+        .when(spec.show_action, |d| d.child(action_btn));
 
     probe_single_child(probe, spec.header_probe_key, header)
 }

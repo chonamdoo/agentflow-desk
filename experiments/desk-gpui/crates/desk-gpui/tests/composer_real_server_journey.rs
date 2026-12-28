@@ -2699,7 +2699,7 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
         effective,
         NaraDisplayLang::Ko,
     );
-    if ko_badge != "승인 후 실행" || ko_note.as_deref() != Some("요청: 전체 허용 · 제한 적용")
+    if ko_badge != "먼저 묻기" || ko_note.as_deref() != Some("요청: 전체 허용 · 제한 적용")
     {
         failures.push(format!(
             "issue3382: bad Ko notice ({ko_badge}, {ko_note:?})"
