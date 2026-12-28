@@ -3062,13 +3062,15 @@ const groups = {
         eq([...document.querySelectorAll(".pgx .ss .rw")].some(r => !r.hidden && r.dataset.a?.startsWith("go:ask1:")), "확인 승인 필터 비어 있음");
         HD.sheet("listFilters"); draw(); HD.listMode(4); draw();
         eq([...document.querySelectorAll(".pgx .ss .rw")].some(r => !r.hidden && r.dataset.a?.startsWith("go:pr1:")), "확인 머지 필터 비어 있음");
-        for (const id of ["J05", "J21", "J30", "J16", "J08", "J06", "J17", "J07"]) {
-          reset(); S.dev = "iPhone"; S.job = id; S.mo = Math.min(1, J[id].add.length - 1); draw();
-          for (const k of CVS) if (k !== "J07" && k !== id) Z.v["archived/" + S.host + "/" + k] = true;
-          archiveChat(); draw();
-          eq(S.job === "J07" || S.job === id, `보관 후 다음 대화 ${id}->${S.job}`);
-          eq(S.mo <= J[S.job].add.length - 1, `보관 후 S.mo 초과 ${S.job}:${S.mo}`);
-          eq(!!document.querySelector("#log"), `보관 후 로그 없음 ${S.job}`);
+        for (const target of ["J07", "J08"]) {
+          for (const id of ["J05", "J21", "J30", "J16", "J08", "J06", "J17", "J07"]) {
+            reset(); S.dev = "iPhone"; S.job = id; S.mo = Math.min(1, J[id].add.length - 1); draw();
+            for (const k of CVS) if (k !== target && k !== id) Z.v["archived/" + S.host + "/" + k] = true;
+            archiveChat(); draw();
+            eq(S.job === target || S.job === id, `보관 후 다음 대화(${target}) ${id}->${S.job}`);
+            eq(S.mo <= J[S.job].add.length - 1, `보관 후 S.mo 초과 ${S.job}:${S.mo}`);
+            eq(!!document.querySelector("#log"), `보관 후 로그 없음 ${S.job}`);
+          }
         }
         reset(); S.dev = "iPhone"; S.at = "new"; S.host = "mac"; draw();
         const nm = document.querySelector("#msg"); nm.value = "mac draft"; nm.dispatchEvent(new Event("input", { bubbles: true }));
@@ -3102,9 +3104,28 @@ const groups = {
         HD.sheet("pan"); draw(); HD.sheet("n_c_more"); draw();
         const delBtn = [...document.querySelectorAll(".sheet button[data-a^='al:']")].pop();
         delBtn.click(); draw();
+        eq(document.querySelectorAll("[role=dialog],[role=alertdialog]").length === 1, "알럿 열림 중 모달 2개 동시 렌더링");
         eq(!!Z.al && S.shs.includes("pan") && S.sheet === "n_c_more", "알럿이 S.shs 또는 시트 상태를 지움");
         document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
         eq(!Z.al && S.sheet === "n_c_more" && S.shs.includes("pan"), "알럿 Escape 후 아래 시트로 복귀 실패");
+        [...document.querySelectorAll(".sheet button[data-a^='al:']")].pop().click(); draw();
+        document.querySelector('[data-a="aly"]').click(); draw();
+        eq(!Z.al && !S.sheet && S.shs.length === 0, "알럿 확인(aly) 후 아래 시트 닫힘 실패");
+        reset(); S.dev = "iPhone"; S.host = "mac"; S.at = "chat"; S.job = "J05"; S.mo = 1; draw();
+        HD.hsw("seoul"); draw();
+        eq(S.at === "new" && !S.newUser && !!document.querySelector(".tabs"), "원격 호스트 전환 new에 하단 탭 누락");
+        reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 1; draw();
+        S.drafts["mac/J06"] = "keep J06";
+        document.querySelector("#msg").value = "pre-q J05";
+        const qIdx = SIT.findIndex(x => x.qt);
+        S.sx = qIdx; S.qs = structuredClone(SIT[qIdx].set.qs); draw();
+        eq(S.qd["mac/J05"] === "pre-q J05", `S.qd가 세션 키로 저장되지 않음: ${JSON.stringify(S.qd)}`);
+        HD.job("J06"); draw();
+        eq(S.drafts["mac/J06"] === "keep J06" && document.querySelector("#msg").value === "keep J06", `질문 중 세션 전환 시 J06 초안 오염: ${document.querySelector("#msg").value}`);
+        HD.job("J05"); draw();
+        eq(document.querySelector("#msg").value === "pre-q J05", `J05 질문 전 초안 복원 실패: ${document.querySelector("#msg").value}`);
+        reset(); S.dev = "iPhone"; HD.go("pr1", "471"); draw();
+        eq(!document.querySelector(".f").innerText.includes("머지하기") && !document.querySelector(".f").innerText.includes("머지 방식") && document.querySelector(".f").innerText.includes("머지됐어요"), "PR #471 머지 완료 상태에서 머지 버튼/방식 노출");
         reset(); S.dev = "iPhone"; S.job = "J05"; S.mo = 4; draw();
         HD.sheet("n_c_sub"); draw(); HD.agentDetail(0); draw();
         eq(S.shs.at(-1) === "n_c_sub", "agentDetail이 S.shs에 n_c_sub를 안 쌓음");
@@ -3161,6 +3182,28 @@ const groups = {
           const r = e.getBoundingClientRect();
           if (r.width && (r.width < 47.5 || r.height < 47.5)) out.push(`Android <48dp .mbar .ib: ${r.width.toFixed(1)}x${r.height.toFixed(1)}`);
         }
+        const mName = document.querySelector(".phone.and .mbar.h-full .device-name");
+        if (!mName) out.push("Android mir:1 .device-name missing");
+        else if (parseFloat(getComputedStyle(mName).marginLeft) !== 0) out.push(`Android mir:1 .device-name marginLeft=${getComputedStyle(mName).marginLeft}`);
+        let srqChecked = 0;
+        for (let n = 0; n < SIT.length; n++) {
+          if (SIT[n].nu && SIT[n].set?.sr === "pending") {
+            reset(); S.dev = "Android"; HD.sxgo(n); draw();
+            for (const b of document.querySelectorAll(".phone.and .srq.v .acts .b")) {
+              const r = b.getBoundingClientRect();
+              if (r.width) { srqChecked++; if (r.height < 47.5) out.push(`Android <48dp .srq.v .acts .b: ${r.width.toFixed(1)}x${r.height.toFixed(1)}`); }
+            }
+            if (srqChecked) break;
+          }
+        }
+        if (!srqChecked) out.push("Android .srq.v .acts .b not checked");
+        reset(); S.dev = "Android"; S.job = "J05"; S.mo = 4; S.mdv = ["and"]; S.lv = "and"; S.mir = 1; S.mc = "off"; draw();
+        const mstBtns = [...document.querySelectorAll(".phone.and .mst .b")].filter(b => b.getBoundingClientRect().width > 0);
+        if (!mstBtns.length) out.push("Android .mst .b missing");
+        for (const b of mstBtns) {
+          const r = b.getBoundingClientRect();
+          if (r.height < 47.5) out.push(`Android <48dp .mst .b: ${r.width.toFixed(1)}x${r.height.toFixed(1)}`);
+        }
         reset(); S.dev = "Android"; S.job = "J05"; S.mo = 1; S.hk = "cpu"; S.open = { dk: true }; draw();
         for (const q of [".flt button", ".dkh", ".hno > .ib"]) {
           for (const e of document.querySelectorAll(q)) {
@@ -3189,7 +3232,7 @@ const groups = {
         document.querySelector('.dock .head [aria-label="닫기"]').click(); draw();
         eq(document.querySelector(".mid > .head h1")?.innerText === "동의 확인 봇", `desktop bot1:law->b_dash->close returned to ${document.querySelector(".mid > .head h1")?.innerText}`);
         HD.go("pj"); draw(); HD.go("pj1", "village"); draw(); HD.go("work"); draw();
-        document.querySelector('.mid > .head [aria-label="마을 이야기 영상 화면으로"], .mid > .head [data-a^="go:pj1"]').click(); draw();
+        document.querySelector('.mid > .head [aria-label="마을 이야기 영상 화면으로"]').click(); draw();
         eq(document.querySelector(".mid > .head h1")?.innerText === "마을 이야기 영상", `desktop pj1:village->work->back returned to ${document.querySelector(".mid > .head h1")?.innerText}`);
         return out;
       });
