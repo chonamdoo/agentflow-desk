@@ -982,6 +982,11 @@ export const enPages = {
   "improve.skipped.general_project": "Automatic code improvement is skipped for general projects.",
   "improve.skipped.mixed_scope_unenforceable":
     "Automatic code improvement is skipped because the mixed project code scope can't be enforced.",
+  "improve.skipped.git_unavailable":
+    "Automatic code improvement is skipped because Git is unavailable.",
+  "improve.skipped.outside_code_scope":
+    "Automatic code improvement is skipped because changes are outside the allowed code scope.",
+  "improve.skipped.generic": "Automatic code improvement is skipped for this project.",
   "agents.tab.hooks": "Hooks",
   "agents.commonGroup": "Common instructions",
   "agents.instructions.emptyBadge": "empty",
@@ -1147,7 +1152,7 @@ export const enPages = {
   "project.kindMode.coding": "Coding",
   "project.kindMode.general": "General",
   "project.kindMode.mixed": "Mixed",
-  "project.generalNoGithubToast": "The Tasks & PR tab isn't used in general projects.",
+  "project.generalNoGithubToast": "In general projects, you can view results in chat.",
   "project.codeScopeLabel": "Code scope globs",
   "project.codeScopeHelp":
     "Relative path globs allowed for coding work in this mixed project (comma or newline separated).",

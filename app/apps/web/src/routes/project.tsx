@@ -112,14 +112,23 @@ function GeneralGithubRedirect({
   onRedirect: () => void;
 }) {
   const redirectedRef = useRef<string | null>(null);
+  const onRedirectRef = useRef(onRedirect);
+  onRedirectRef.current = onRedirect;
   const handleRef = useCallback(
     (node: HTMLSpanElement | null) => {
       if (!node || redirectedRef.current === projectId) return;
-      redirectedRef.current = projectId;
-      toast.info(message, { id: `general-github-${projectId}` });
-      onRedirect();
+      let cancelled = false;
+      queueMicrotask(() => {
+        if (cancelled || redirectedRef.current === projectId) return;
+        redirectedRef.current = projectId;
+        toast.info(message, { id: `general-github-${projectId}` });
+        onRedirectRef.current();
+      });
+      return () => {
+        cancelled = true;
+      };
     },
-    [message, onRedirect, projectId],
+    [message, projectId],
   );
   return <span ref={handleRef} hidden />;
 }
@@ -162,7 +171,15 @@ export function ProjectPage({
   const { t, lang } = useI18n();
   const { phone } = useViewport();
   const isKo = lang === "ko";
-  const { work } = useProjectStatus(projectId);
+  const normPath = (p?: string | null) => (p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const project =
+    data?.projects.find((p) => p.id === projectId) ??
+    data?.projects.find((p) => {
+      const afProj = data.af?.projects?.find((af) => af.id === projectId);
+      return Boolean(afProj && normPath(p.path) === normPath(afProj.path));
+    });
+  const generalProject = isGeneralProject(project, data?.capabilities);
+  const { work } = useProjectStatus(projectId, Boolean(data) && !generalProject);
   const { disconnected, mutationsLocked } = useHostControlLocks();
   const readOnly = mutationsLocked && !disconnected;
   const sessionsRef = useRef<HTMLElement>(null);
@@ -220,13 +237,6 @@ export function ProjectPage({
   const isSettingsView = tab === "settings";
   const primaryTab = normalizePrimaryTab(tab);
 
-  const normPath = (p?: string | null) => (p || "").replace(/\\/g, "/").replace(/\/+$/, "");
-  const project =
-    data?.projects.find((p) => p.id === projectId) ??
-    data?.projects.find((p) => {
-      const afProj = data.af?.projects?.find((af) => af.id === projectId);
-      return Boolean(afProj && normPath(p.path) === normPath(afProj.path));
-    });
   const afProject = data?.af?.projects?.find(
     (p) =>
       p.id === projectId || Boolean(project?.path && normPath(p.path) === normPath(project.path)),
@@ -256,9 +266,9 @@ export function ProjectPage({
   }
 
   const isGithubProject = project?.kind === "github";
-  const generalProject = isGeneralProject(project, data?.capabilities);
   const redirectFromGithub = generalProject && tab === "github";
-  const effectivePrimaryTab: PrimaryProjectTab = generalProject ? "chat" : primaryTab;
+  const effectivePrimaryTab: PrimaryProjectTab =
+    generalProject && !showArchived ? "chat" : primaryTab;
   const effectiveWorkSection: ProjectNavigationTab =
     showArchived || !isGithubProject ? "tasks" : workSection;
   const issuesState = getGithubTabState(projectId, "issues").stateFilter;
@@ -402,6 +412,20 @@ export function ProjectPage({
   const go = useCallback(
     (search: ProjectSearch) =>
       void navigate({ to: "/projects/$projectId", params: { projectId }, search, replace: true }),
+    [navigate, projectId],
+  );
+
+  const redirectGeneralGithub = useCallback(
+    () =>
+      void navigate({
+        to: "/projects/$projectId",
+        params: { projectId },
+        search: (prev: Record<string, unknown>) => {
+          const { tab: _tab, ...rest } = prev;
+          return rest as ProjectSearch;
+        },
+        replace: true,
+      }),
     [navigate, projectId],
   );
 
@@ -762,9 +786,18 @@ export function ProjectPage({
     }
   };
 
+  const githubRedirectNode = redirectFromGithub ? (
+    <GeneralGithubRedirect
+      projectId={projectId}
+      message={t("project.generalNoGithubToast")}
+      onRedirect={redirectGeneralGithub}
+    />
+  ) : null;
+
   if (starterProject) {
     return (
       <div className="pm-workspace flex min-h-0 flex-1 flex-col" data-testid="project-chat-view">
+        {githubRedirectNode}
         <AfHoldBanner projectId={effectiveAfProjId} />
         <PmPage projectId={projectId} embedded focused />
       </div>
@@ -773,13 +806,7 @@ export function ProjectPage({
 
   return (
     <>
-      {redirectFromGithub && (
-        <GeneralGithubRedirect
-          projectId={projectId}
-          message={t("project.generalNoGithubToast")}
-          onRedirect={() => go({})}
-        />
-      )}
+      {githubRedirectNode}
       <ProjectHeader
         project={project}
         isPhone={phone}

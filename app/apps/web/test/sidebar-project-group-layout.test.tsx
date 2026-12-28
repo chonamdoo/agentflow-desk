@@ -6,8 +6,8 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { ReactElement } from "react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { Profiler, type ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ChildTaskRow, ProjectGroup } from "@/components/shell/sidebar/project-group";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -443,38 +443,47 @@ describe("ProjectGroup sidebar narrow layout", () => {
       sessions: [ownSession, unrelatedSession],
     };
 
-    const { queryClient } = renderAtPath(
-      <ChildTaskRow
-        task={{
-          kind: "session",
-          id: "sess-target",
-          sessionId: "sess-target",
-          projectId: "proj-iso",
-          title: "Target task",
-          tooltip: "Target task",
-          tone: "running",
-          priority: 1,
-          updatedAtMs: 0,
-          href: "/sessions/sess-target",
-        }}
-      />,
+    const onRender = vi.fn();
+    const { container, queryClient } = renderAtPath(
+      <Profiler id="child-task-row" onRender={onRender}>
+        <ChildTaskRow
+          task={{
+            kind: "session",
+            id: "sess-target",
+            sessionId: "sess-target",
+            projectId: "proj-iso",
+            title: "Target task",
+            tooltip: "Target task",
+            tone: "running",
+            priority: 1,
+            updatedAtMs: 0,
+            href: "/sessions/sess-target",
+          }}
+        />
+      </Profiler>,
       { ...baseClient, getSnapshot: async () => snapshot },
       "/",
     );
 
-    const link = await screen.findByRole("link", { name: "Target task" });
-    expect(link).toBeTruthy();
+    await waitFor(() => {
+      expect(container.querySelector('[data-session-id="sess-target"]')).toBeTruthy();
+    });
+    const rendersBeforeUpdate = onRender.mock.calls.length;
 
-    queryClient.setQueryData<Snapshot>(snapshotKey, (prev) =>
-      prev
-        ? {
-            ...prev,
-            sessions: prev.sessions.map((s) =>
-              s.id === "sess-other" ? { ...s, title: "Updated other" } : s,
-            ),
-          }
-        : prev,
-    );
+    act(() => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, (prev) =>
+        prev
+          ? {
+              ...prev,
+              sessions: prev.sessions.map((s) =>
+                s.id === "sess-other" ? { ...s, title: "Updated other" } : s,
+              ),
+            }
+          : prev,
+      );
+    });
+    await Promise.resolve();
     expect(await screen.findByRole("link", { name: "Target task" })).toBeTruthy();
+    expect(onRender.mock.calls.length).toBe(rendersBeforeUpdate);
   });
 });

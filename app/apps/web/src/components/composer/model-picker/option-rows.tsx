@@ -266,11 +266,13 @@ export function PickerOptions({
           >
             {[
               { id: STANDARD_SERVICE_TIER, value: null as string | null, description: undefined },
-              ...speed.tiers.map((tier) => ({
-                id: tier.id,
-                value: tier.id as string | null,
-                description: tier.description,
-              })),
+              ...speed.tiers
+                .filter((tier) => tier.id !== STANDARD_SERVICE_TIER)
+                .map((tier) => ({
+                  id: tier.id,
+                  value: tier.id as string | null,
+                  description: tier.description,
+                })),
             ].map((option) => {
               const checked =
                 option.value === null

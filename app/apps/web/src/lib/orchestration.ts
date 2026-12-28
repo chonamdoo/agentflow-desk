@@ -44,7 +44,7 @@ function activeWork(sessions: readonly Session[], projectId: string): WorkSummar
 
 const NO_SESSIONS: Snapshot["sessions"] = [];
 
-export function useProjectStatus(projectId: string): { work: WorkSummary[] } {
+export function useProjectStatus(projectId: string, enabled = true): { work: WorkSummary[] } {
   const client = useClient();
   const live = useSnapshotData((s) => s.sessions, NO_SESSIONS);
   const liveIds = new Set(live.map((s) => s.id));
@@ -56,6 +56,7 @@ export function useProjectStatus(projectId: string): { work: WorkSummary[] } {
   const { data } = useQuery({
     queryKey: projectStatusKey(projectId),
     queryFn: () => client.orchestration.projectStatus(projectId),
+    enabled,
     refetchInterval: (query) => {
       const serverActive = (query.state.data?.sessions ?? []).some(
         (s) =>

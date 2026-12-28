@@ -8,6 +8,7 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   collectProjectDecisions,
@@ -461,7 +462,7 @@ describe("Project page Nara layout (#3330)", () => {
     expect((await screen.findByTestId("project-work-summary")).textContent).toContain("예약 없음");
   });
 
-  it("hides work tab and redirects ?tab=github to chat with a single toast on general projects", async () => {
+  it("hides work tab, skips work queries, preserves non-tab params, allows archived view, and redirects ?tab=github once on general projects", async () => {
     const base = await makeProjectSnapshot({ withSessions: true });
     const project = {
       ...(base.projects[0] as (typeof base.projects)[number]),
@@ -480,29 +481,42 @@ describe("Project page Nara layout (#3330)", () => {
     const baseClient = createMockClient();
     const issuesSpy = vi.spyOn(baseClient.github, "issues");
     const prsSpy = vi.spyOn(baseClient.github, "prs");
+    const statusSpy = vi.spyOn(baseClient.orchestration, "projectStatus");
+    const toastSpy = vi.spyOn(toast, "info");
     const client: CodeDenClient = {
       ...baseClient,
       getSnapshot: async () => snapshot,
     };
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const history = createMemoryHistory({ initialEntries: [`/projects/${PROJ_ID}?tab=github`] });
+    const history = createMemoryHistory({
+      initialEntries: [`/projects/${PROJ_ID}?tab=github&keep=1`],
+    });
     const rootRoute = createRootRoute();
     const projectRoute = createRoute({
       getParentRoute: () => rootRoute,
       path: "/projects/$projectId",
       validateSearch: (search: Record<string, unknown>) => ({
-        tab: typeof search.tab === "string" ? (search.tab as ProjectTab) : undefined,
+        ...(typeof search.tab === "string" ? { tab: search.tab as ProjectTab } : {}),
+        ...(search.archived ? { archived: true } : {}),
+        ...(typeof search.keep === "string" ? { keep: search.keep } : {}),
       }),
       component: () => {
         const { projectId } = projectRoute.useParams();
-        const { tab } = projectRoute.useSearch();
-        return <ProjectPage projectId={projectId} tab={tab ?? "chat"} />;
+        const { tab, archived } = projectRoute.useSearch();
+        return (
+          <ProjectPage
+            projectId={projectId}
+            tab={tab ?? (archived ? "work" : "chat")}
+            sessionView={archived ? "archived" : "active"}
+          />
+        );
       },
     });
     const router = createRouter({
       routeTree: rootRoute.addChildren([projectRoute]),
       history,
     });
+    const navigateSpy = vi.spyOn(router, "navigate");
     render(
       <ClientProvider client={client}>
         <QueryClientProvider client={queryClient}>
@@ -516,7 +530,100 @@ describe("Project page Nara layout (#3330)", () => {
     await screen.findByTestId("project-chat-view");
     expect(screen.queryByRole("tab", { name: /작업/ })).toBeNull();
     await waitFor(() => expect(router.state.location.searchStr).not.toContain("tab=github"));
+    expect(router.state.location.searchStr).toContain("keep=1");
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    expect(navigateSpy).toHaveBeenCalledWith(expect.objectContaining({ replace: true }));
+    expect(toastSpy).toHaveBeenCalledTimes(1);
+    expect(toastSpy).toHaveBeenCalledWith(
+      "일반 프로젝트에서는 대화에서 결과를 볼 수 있어요.",
+      expect.objectContaining({ id: `general-github-${PROJ_ID}` }),
+    );
     expect(issuesSpy).not.toHaveBeenCalled();
     expect(prsSpy).not.toHaveBeenCalled();
+    expect(statusSpy).not.toHaveBeenCalled();
+
+    cleanup();
+    const archivedHistory = createMemoryHistory({
+      initialEntries: [`/projects/${PROJ_ID}?tab=work&archived=true`],
+    });
+    const archivedRouter = createRouter({
+      routeTree: rootRoute.addChildren([projectRoute]),
+      history: archivedHistory,
+    });
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        >
+          <TooltipProvider>
+            <RouterProvider router={archivedRouter} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    expect(await screen.findByTestId("project-work-view")).toBeTruthy();
+    expect(screen.getByTestId("project-section-conversations")).toBeTruthy();
+    expect(issuesSpy).not.toHaveBeenCalled();
+    expect(prsSpy).not.toHaveBeenCalled();
+    expect(statusSpy).not.toHaveBeenCalled();
+  });
+
+  it("redirects ?tab=github on starter general projects with no PM session yet", async () => {
+    const base = await makeProjectSnapshot({ withSessions: false });
+    const project = {
+      ...(base.projects[0] as (typeof base.projects)[number]),
+      isGitRepo: false,
+      projectMode: "general" as const,
+      codeScopeGlobs: null,
+    };
+    const snapshot: Snapshot = {
+      ...base,
+      capabilities: {
+        schema: 1,
+        items: { "projects.modes": { state: "available" } },
+      },
+      projects: [project],
+      sessions: [],
+    };
+    const baseClient = createMockClient();
+    const toastSpy = vi.spyOn(toast, "info");
+    const client: CodeDenClient = {
+      ...baseClient,
+      getSnapshot: async () => snapshot,
+    };
+    const rootRoute = createRootRoute();
+    const projectRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/projects/$projectId",
+      validateSearch: (search: Record<string, unknown>) => ({
+        ...(typeof search.tab === "string" ? { tab: search.tab as ProjectTab } : {}),
+      }),
+      component: () => {
+        const { projectId } = projectRoute.useParams();
+        const { tab } = projectRoute.useSearch();
+        return <ProjectPage projectId={projectId} tab={tab ?? "chat"} focusPm />;
+      },
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([projectRoute]),
+      history: createMemoryHistory({ initialEntries: [`/projects/${PROJ_ID}?tab=github`] }),
+    });
+    const navigateSpy = vi.spyOn(router, "navigate");
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        >
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    await screen.findByTestId("project-chat-view");
+    await waitFor(() => expect(router.state.location.searchStr).not.toContain("tab=github"));
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    expect(toastSpy).toHaveBeenCalledTimes(1);
   });
 });

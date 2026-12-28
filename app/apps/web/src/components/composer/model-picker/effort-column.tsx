@@ -28,7 +28,12 @@ function onColumnKeyDown(e: KeyboardEvent<HTMLDivElement>, onBack: () => void) {
   }
   if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
   const rows = Array.from(
-    e.currentTarget.querySelectorAll<HTMLInputElement>("[data-effort] input"),
+    e.currentTarget
+      .closest("[data-picker-effort]")
+      ?.querySelectorAll<HTMLInputElement>("[data-effort] input, [data-speed-tier] input") ??
+      e.currentTarget.querySelectorAll<HTMLInputElement>(
+        "[data-effort] input, [data-speed-tier] input",
+      ),
   );
   const index = rows.indexOf(document.activeElement as HTMLInputElement);
   const next =
@@ -91,6 +96,7 @@ export function EffortColumn({
     spaceTarget.current = null;
   };
   const showSpeed = serviceTiers.length > 0 && onPickServiceTier !== undefined;
+  const extraTiers = serviceTiers.filter((tier) => tier.id !== STANDARD_SERVICE_TIER);
   return (
     <div
       data-picker-effort
@@ -163,10 +169,12 @@ export function EffortColumn({
             role="radiogroup"
             aria-label={t("composer.speed.heading")}
             className="flex flex-col gap-0.5 p-1.5"
+            onKeyDown={onKeyDown}
+            onKeyUp={onKeyUp}
           >
             {[
               { id: STANDARD_SERVICE_TIER, value: null as string | null, description: undefined },
-              ...serviceTiers.map((tier) => ({
+              ...extraTiers.map((tier) => ({
                 id: tier.id,
                 value: tier.id as string | null,
                 description: tier.description,
@@ -219,7 +227,10 @@ export function focusEffort(root: HTMLElement | null): boolean {
   const row =
     column?.querySelector<HTMLElement>("[data-effort] input:checked") ??
     column?.querySelector<HTMLElement>("[data-effort] input") ??
-    root?.querySelector<HTMLElement>("[data-picker-effort-row]");
+    column?.querySelector<HTMLElement>("[data-speed-tier] input:checked") ??
+    column?.querySelector<HTMLElement>("[data-speed-tier] input") ??
+    root?.querySelector<HTMLElement>("[data-picker-effort-row]") ??
+    root?.querySelector<HTMLElement>("[data-picker-speed-row]");
   row?.focus();
   return Boolean(row);
 }

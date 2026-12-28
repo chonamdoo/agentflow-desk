@@ -974,6 +974,10 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "improve.skipped.general_project": "일반 프로젝트에서는 자동 코드 개선을 건너뛰어요.",
   "improve.skipped.mixed_scope_unenforceable":
     "혼합 프로젝트의 코드 범위를 강제할 수 없어 자동 코드 개선을 건너뛰어요.",
+  "improve.skipped.git_unavailable": "Git 저장소를 확인할 수 없어 자동 코드 개선을 건너뛰어요.",
+  "improve.skipped.outside_code_scope":
+    "허용된 코드 범위 밖의 변경이라 자동 코드 개선을 건너뛰어요.",
+  "improve.skipped.generic": "현재 프로젝트에서는 자동 코드 개선을 건너뛰어요.",
   "agents.tab.hooks": "훅",
   "agents.commonGroup": "공통 지침",
   "agents.instructions.emptyBadge": "비어 있음",
@@ -1139,7 +1143,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "project.kindMode.coding": "코딩 프로젝트",
   "project.kindMode.general": "일반 프로젝트",
   "project.kindMode.mixed": "혼합 프로젝트",
-  "project.generalNoGithubToast": "일반 프로젝트에서는 작업 · PR 탭을 사용하지 않아요.",
+  "project.generalNoGithubToast": "일반 프로젝트에서는 대화에서 결과를 볼 수 있어요.",
   "project.codeScopeLabel": "코드 범위 글롭",
   "project.codeScopeHelp":
     "혼합 프로젝트에서 코드 작업으로 허용할 상대 경로 패턴을 쉼표나 줄바꿈으로 구분해 입력하세요.",

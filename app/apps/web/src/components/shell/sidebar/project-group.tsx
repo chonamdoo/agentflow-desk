@@ -485,15 +485,17 @@ function SessionChildTaskRow({
           </button>
         </div>
       )}
-      <ArchiveSessionDialog
-        sessionId={sessionId}
-        projectId={projectId}
-        title={task.title}
-        session={resolvedSession}
-        active={active}
-        open={confirming}
-        onOpenChange={setConfirming}
-      />
+      {confirming ? (
+        <ArchiveSessionDialog
+          sessionId={sessionId}
+          projectId={projectId}
+          title={task.title}
+          session={resolvedSession}
+          active={active}
+          open={confirming}
+          onOpenChange={setConfirming}
+        />
+      ) : null}
     </>
   );
 }

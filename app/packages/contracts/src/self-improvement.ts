@@ -28,12 +28,17 @@ export const SelfImprovementLesson = z.object({
 });
 export type SelfImprovementLesson = z.infer<typeof SelfImprovementLesson>;
 
-export const SelfImprovementSkipReason = z.enum(["general_project", "mixed_scope_unenforceable"]);
+export const SelfImprovementSkipReason = z.enum([
+  "general_project",
+  "mixed_scope_unenforceable",
+  "git_unavailable",
+  "outside_code_scope",
+]);
 export type SelfImprovementSkipReason = z.infer<typeof SelfImprovementSkipReason>;
 
 export const SelfImprovementRefreshResult = z.looseObject({
   status: z.string().optional(),
-  reasonCode: SelfImprovementSkipReason.optional(),
+  reasonCode: z.string().optional(),
   message: z.string().optional(),
 });
 export type SelfImprovementRefreshResult = z.infer<typeof SelfImprovementRefreshResult>;
@@ -43,7 +48,8 @@ export const SelfImprovementState = z.object({
   proposals: z.array(SelfImprovementProposal),
   lessons: z.array(SelfImprovementLesson),
   status: z.string().optional(),
-  reasonCode: SelfImprovementSkipReason.optional(),
+  reasonCode: z.string().optional(),
+  message: z.string().optional(),
 });
 export type SelfImprovementState = z.infer<typeof SelfImprovementState>;
 

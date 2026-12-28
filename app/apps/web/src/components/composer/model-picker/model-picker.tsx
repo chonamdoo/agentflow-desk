@@ -83,6 +83,7 @@ export interface ModelPickerProps {
   switchHint?: string;
   /** Offer effort levels beside the list (default true). */
   effort?: boolean;
+  showServiceTier?: boolean;
   disabled?: boolean;
   placeholder?: string;
   emptyState?: { message: string; hideConnectShortcut?: boolean };
@@ -232,6 +233,7 @@ function StandaloneModelPicker({
   onChange,
   lockedProvider,
   effort: offerEffort = true,
+  showServiceTier = false,
   disabled,
   placeholder = "모델 선택",
   emptyState,
@@ -262,7 +264,7 @@ function StandaloneModelPicker({
     ? resolvedEfforts(provider, resolved)
     : { levels: [], defaultEffort: undefined };
   const effort = value ? effectiveEffort(levels, value.effort, defaultEffort) : null;
-  const tiers = speedTiers(resolved.model);
+  const tiers = showServiceTier ? speedTiers(resolved.model) : [];
   const serviceTier = clampServiceTier(tiers, value?.serviceTier);
   const selectedKey = provider && resolved.model ? rowKey(provider.id, resolved.model.id) : null;
   const allRows = query.trim()
@@ -329,7 +331,7 @@ function StandaloneModelPicker({
                   onChange(chooseModel(current, row.provider, row.model));
                   const nextHasEffort =
                     offerEffort && effortLevels(row.provider, row.model).length > 0;
-                  const nextHasSpeed = speedTiers(row.model).length > 0;
+                  const nextHasSpeed = showServiceTier && speedTiers(row.model).length > 0;
                   if (!nextHasEffort && !nextHasSpeed) {
                     setOpenState(false);
                   }
@@ -421,6 +423,7 @@ function ConnectedModelPicker({
   handoff,
   switchHint,
   effort: offerEffort = true,
+  showServiceTier = false,
   disabled,
   placeholder = "모델 선택",
   emptyState,
@@ -501,7 +504,7 @@ function ConnectedModelPicker({
     ? resolvedEfforts(provider, resolved)
     : { levels: [], defaultEffort: undefined };
   const effort = shown ? effectiveEffort(levels, shown.effort, defaultEffort) : null;
-  const tiers = speedTiers(model);
+  const tiers = showServiceTier ? speedTiers(model) : [];
   const serviceTier = clampServiceTier(tiers, shown?.serviceTier);
   const selectedKey = provider && model ? rowKey(provider.id, model.id) : null;
   const columnOffered =
@@ -616,9 +619,13 @@ function ConnectedModelPicker({
     // Picking the checked row keeps "the default" as the default rather than pinning it.
     if (row.key === selectedKey) next.model = current.model;
     commit(next);
-    if (columnOffered && effortLevels(row.provider, row.model).length > 0) {
+    if (
+      columnOffered &&
+      (effortLevels(row.provider, row.model).length > 0 ||
+        (showServiceTier && speedTiers(row.model).length > 0))
+    ) {
       requestAnimationFrame(() => focusEffort(contentRef.current));
-    } else if (speedTiers(row.model).length === 0) {
+    } else {
       closePicker();
     }
   };

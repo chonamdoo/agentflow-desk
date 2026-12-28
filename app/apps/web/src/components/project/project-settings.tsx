@@ -19,10 +19,10 @@ import { SessionsKeepingLevel } from "./sessions-keeping-level";
 const SETTINGS_DEFAULT = "default";
 const PROJECT_MODES: readonly ProjectMode[] = ["coding", "general", "mixed"];
 
-function ProjectModeRow({ project }: { project: Project }) {
+function ProjectModeRow({ project, projectMode }: { project: Project; projectMode: ProjectMode }) {
   const { t } = useI18n();
   const { setProjectMode } = useProjectActions();
-  const savedMode: ProjectMode = project.projectMode ?? (project.isGitRepo ? "coding" : "general");
+  const savedMode: ProjectMode = projectMode;
   const savedGlobs = (project.codeScopeGlobs ?? []).join("\n");
   const [draftMode, setDraftMode] = useState<ProjectMode | null>(null);
   const [draftGlobs, setDraftGlobs] = useState<string>(savedGlobs);
@@ -131,7 +131,9 @@ export function ProjectSettings({ project }: { project: Project }) {
         title="New sessions"
         description="What sessions you start in this project begin with. You can still pick something else in each new session."
       >
-        {modesAvailable && <ProjectModeRow project={project} />}
+        {modesAvailable && project.projectMode && (
+          <ProjectModeRow key={project.id} project={project} projectMode={project.projectMode} />
+        )}
         <SettingRow
           label="Default agent"
           help={

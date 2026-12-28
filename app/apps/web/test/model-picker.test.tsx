@@ -67,16 +67,19 @@ function SpeedHarness({
   provider,
   initial,
   onPick,
+  showServiceTier = true,
 }: {
   provider: ProviderInfo;
   initial: ModelChoice;
   onPick: (next: ModelChoice) => void;
+  showServiceTier?: boolean;
 }) {
   const [choice, setChoice] = useState<ModelChoice>(initial);
   return (
     <ModelPicker
       providers={[provider]}
       value={choice}
+      showServiceTier={showServiceTier}
       onChange={(next) => {
         onPick(next);
         setChoice(next);
@@ -417,6 +420,7 @@ describe("ModelPicker provider connect shortcuts", () => {
           efforts: ["low", "high"],
           defaultEffort: "low",
           serviceTiers: [
+            { id: "standard", label: "Standard" },
             { id: "fast", label: "Fast", description: "2배 속도" },
             { id: "ultrafast", label: "Ultrafast", description: "가장 빠른 응답" },
           ],
@@ -454,7 +458,7 @@ describe("ModelPicker provider connect shortcuts", () => {
     fireEvent.click(trigger);
     const picker = await screen.findByTestId("model-picker");
     const speedGroup = within(picker).getByRole("radiogroup", { name: "속도" });
-    expect(within(speedGroup).getByText("보통")).toBeTruthy();
+    expect(within(speedGroup).getAllByText("보통")).toHaveLength(1);
     expect(within(speedGroup).getByText("빠름")).toBeTruthy();
     expect(within(speedGroup).getByText("2배 속도")).toBeTruthy();
     expect(within(speedGroup).getByText("초고속")).toBeTruthy();

@@ -57,6 +57,7 @@ export function DraftOptions({
           onChange: (autonomy) => onChange({ ...choice, autonomy }),
         }}
         shortcut
+        showServiceTier
         onChange={(next) => onChange(pickModel(choice, next))}
       />
       <div className="message-settings">

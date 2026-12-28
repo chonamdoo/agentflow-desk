@@ -41,7 +41,7 @@ const projectBase = {
    * a project that check hasn't reached yet waits for its check of the folder.
    */
   isGitRepo: z.boolean().default(true),
-  projectMode: ProjectMode.optional(),
+  projectMode: ProjectMode.optional().catch(undefined),
   codeScopeGlobs: z.array(z.string()).nullable().optional(),
   defaultBranch: z.string().nullable(),
   /** Overrides the global default provider for new agent sessions. */

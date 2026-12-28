@@ -50,7 +50,13 @@ const DECISION: Readonly<Record<SelfImprovementDecision, MessageKey>> = {
 const SKIP_REASONS: Readonly<Record<SelfImprovementSkipReason, MessageKey>> = {
   general_project: "improve.skipped.general_project",
   mixed_scope_unenforceable: "improve.skipped.mixed_scope_unenforceable",
+  git_unavailable: "improve.skipped.git_unavailable",
+  outside_code_scope: "improve.skipped.outside_code_scope",
 };
+
+function isKnownSkipReason(code: string | undefined): code is SelfImprovementSkipReason {
+  return code !== undefined && Object.hasOwn(SKIP_REASONS, code);
+}
 
 function Failure({ error }: { error: unknown }) {
   const { t } = useI18n();
@@ -275,12 +281,20 @@ export function SelfImprovementSection({ projectId }: { projectId: string }) {
   });
   const data = state.data;
   const enabled = data?.settings.enabled === true;
-  const skippedReason: SelfImprovementSkipReason | null =
-    refresh.data?.status === "skipped" && refresh.data.reasonCode
-      ? refresh.data.reasonCode
-      : data?.status === "skipped" && data.reasonCode
-        ? data.reasonCode
-        : null;
+  const refreshSkipped = refresh.data?.status === "skipped";
+  const stateSkipped = data?.status === "skipped";
+  const isSkipped = refreshSkipped || stateSkipped;
+  const skippedReasonCode = refreshSkipped
+    ? (refresh.data?.reasonCode ?? null)
+    : stateSkipped
+      ? (data?.reasonCode ?? null)
+      : null;
+  const skippedMessage = isSkipped
+    ? isKnownSkipReason(skippedReasonCode ?? undefined)
+      ? t(SKIP_REASONS[skippedReasonCode as SelfImprovementSkipReason])
+      : (refreshSkipped ? refresh.data?.message : data?.message)?.trim() ||
+        t("improve.skipped.generic")
+    : null;
 
   return (
     <SettingsSection
@@ -327,14 +341,14 @@ export function SelfImprovementSection({ projectId }: { projectId: string }) {
               <Failure error={configure.error ?? refresh.error ?? forget.error} />
             </div>
           )}
-          {skippedReason && (
+          {isSkipped && skippedMessage && (
             <p
               role="status"
               data-testid="self-improvement-skipped"
-              data-reason-code={skippedReason}
+              data-reason-code={skippedReasonCode ?? undefined}
               className="px-[var(--s4u)] py-[var(--s3u)] text-xs text-fg2"
             >
-              {t(SKIP_REASONS[skippedReason])}
+              {skippedMessage}
             </p>
           )}
           {enabled && (

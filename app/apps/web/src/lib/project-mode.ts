@@ -1,8 +1,16 @@
-import type { Capabilities, Project, ProjectMode } from "@codeden/contracts";
-import { isCapabilityAvailable } from "@/lib/capabilities";
+import {
+  CAPABILITIES_SCHEMA,
+  type Capabilities,
+  type Project,
+  type ProjectMode,
+} from "@codeden/contracts";
 
 export function isProjectsModesAvailable(capabilities: Capabilities | undefined): boolean {
-  return isCapabilityAvailable(capabilities, "projects.modes");
+  if (capabilities?.schema !== CAPABILITIES_SCHEMA) return false;
+  return (
+    (capabilities.items as Record<string, { state?: string }> | undefined)?.["projects.modes"]
+      ?.state === "available"
+  );
 }
 
 export function isGeneralProject(

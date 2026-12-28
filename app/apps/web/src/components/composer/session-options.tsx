@@ -257,6 +257,7 @@ export function SessionOptions({
             : undefined
         }
         shortcut
+        showServiceTier
         openRequest={pickerRequest}
         onChange={(next) => {
           const patch: UpdateSessionRequest = {};
