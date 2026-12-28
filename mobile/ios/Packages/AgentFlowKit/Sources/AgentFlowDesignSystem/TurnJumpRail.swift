@@ -242,10 +242,11 @@ public enum TurnJumpRailNavigation {
             return candidates[targetIndex]
         }
         if let fullCurrentIndex = items.firstIndex(where: { $0.id == currentId }) {
+            let currentTurnIndex = items[fullCurrentIndex].turnIndex
             if delta > 0 {
-                return candidates.first(where: { $0.turnIndex > items[fullCurrentIndex].turnIndex }) ?? candidates.last
+                return candidates.first(where: { $0.turnIndex > currentTurnIndex })
             }
-            return candidates.last(where: { $0.turnIndex < items[fullCurrentIndex].turnIndex }) ?? candidates.first
+            return candidates.last(where: { $0.turnIndex < currentTurnIndex })
         }
         return delta > 0 ? candidates.first : candidates.last
     }
@@ -258,13 +259,20 @@ public enum TurnJumpRailNavigation {
     ) -> Bool {
         let candidates = filteredItems(items, bookmarkedOnly: bookmarkedOnly)
         guard !candidates.isEmpty, delta != 0 else { return false }
-        guard let currentId, let currentIndex = candidates.firstIndex(where: { $0.id == currentId }) else {
+        guard let currentId else {
             return true
         }
-        if delta < 0 {
-            return currentIndex > 0
+        if let currentIndex = candidates.firstIndex(where: { $0.id == currentId }) {
+            return delta < 0 ? currentIndex > 0 : currentIndex < candidates.count - 1
         }
-        return currentIndex < candidates.count - 1
+        if let fullCurrentIndex = items.firstIndex(where: { $0.id == currentId }) {
+            let currentTurnIndex = items[fullCurrentIndex].turnIndex
+            if delta > 0 {
+                return candidates.contains(where: { $0.turnIndex > currentTurnIndex })
+            }
+            return candidates.contains(where: { $0.turnIndex < currentTurnIndex })
+        }
+        return true
     }
 
     public static func itemIndex(for normalizedY: CGFloat, count: Int) -> Int {
@@ -272,6 +280,12 @@ public enum TurnJumpRailNavigation {
         let clamped = min(max(0, normalizedY), 1)
         let raw = Int((clamped * CGFloat(count)).rounded(.down))
         return min(max(0, raw), count - 1)
+    }
+
+    public static func sampledItemIndex(for normalizedY: CGFloat, tickIndices: [Int]) -> Int? {
+        guard !tickIndices.isEmpty else { return nil }
+        let slot = itemIndex(for: normalizedY, count: tickIndices.count)
+        return tickIndices[slot]
     }
 
     public static func displayTickIndices(totalCount: Int, maxTicks: Int = defaultMaxTicks) -> [Int] {
@@ -303,9 +317,19 @@ public final class TurnJumpBookmarkStore {
     public static let defaultMaxTotalEntries = 512
     public static let shared = TurnJumpBookmarkStore()
 
+    private struct StoredOwner: Codable, Equatable {
+        let profileId: String
+        let environmentId: String?
+    }
+
     private struct StoredEntry: Codable, Equatable {
         let scopeKey: String
         let turnId: String
+    }
+
+    private struct StoredPayload: Codable, Equatable {
+        let owner: StoredOwner?
+        let entries: [StoredEntry]
     }
 
     private let userDefaults: UserDefaults
@@ -313,6 +337,7 @@ public final class TurnJumpBookmarkStore {
     public let maxEntriesPerScope: Int
     public let maxTotalEntries: Int
 
+    private var owner: StoredOwner?
     private var entries: [StoredEntry] = []
     public private(set) var revision: UInt64 = 0
 
@@ -326,7 +351,9 @@ public final class TurnJumpBookmarkStore {
         self.storageKey = storageKey
         self.maxEntriesPerScope = max(1, maxEntriesPerScope)
         self.maxTotalEntries = max(1, maxTotalEntries)
-        self.entries = Self.loadEntries(from: userDefaults, storageKey: storageKey)
+        let payload = Self.loadPayload(from: userDefaults, storageKey: storageKey)
+        self.owner = payload.owner
+        self.entries = payload.entries
         enforceCaps()
     }
 
@@ -389,7 +416,16 @@ public final class TurnJumpBookmarkStore {
         }
     }
 
+    public func syncHost(profileId: String, environmentId: String?) {
+        let nextOwner = StoredOwner(profileId: profileId, environmentId: environmentId)
+        if let owner, owner != nextOwner {
+            clearAll()
+        }
+        owner = nextOwner
+    }
+
     public func clearAll() {
+        owner = nil
         entries.removeAll()
         userDefaults.removeObject(forKey: storageKey)
         revision &+= 1
@@ -420,21 +456,24 @@ public final class TurnJumpBookmarkStore {
     private func persist() {
         if entries.isEmpty {
             userDefaults.removeObject(forKey: storageKey)
-        } else if let encoded = try? JSONEncoder().encode(entries) {
+        } else if let encoded = try? JSONEncoder().encode(StoredPayload(owner: owner, entries: entries)) {
             userDefaults.set(encoded, forKey: storageKey)
         }
         revision &+= 1
     }
 
-    private static func loadEntries(from defaults: UserDefaults, storageKey: String) -> [StoredEntry] {
+    private static func loadPayload(from defaults: UserDefaults, storageKey: String) -> StoredPayload {
         guard let data = defaults.data(forKey: storageKey) else {
-            return []
+            return StoredPayload(owner: nil, entries: [])
         }
-        guard let decoded = try? JSONDecoder().decode([StoredEntry].self, from: data) else {
-            defaults.removeObject(forKey: storageKey)
-            return []
+        if let payload = try? JSONDecoder().decode(StoredPayload.self, from: data) {
+            return payload
         }
-        return decoded
+        if let decoded = try? JSONDecoder().decode([StoredEntry].self, from: data) {
+            return StoredPayload(owner: nil, entries: decoded)
+        }
+        defaults.removeObject(forKey: storageKey)
+        return StoredPayload(owner: nil, entries: [])
     }
 }
 
@@ -519,6 +558,11 @@ public struct TurnJumpRail: View {
         .onChange(of: scope.storageKey) { _, _ in
             resetTransientState()
         }
+        .onChange(of: isVisible) { _, visible in
+            if !visible {
+                resetTransientState()
+            }
+        }
         .onChange(of: isAuthRevoked, initial: true) { _, revoked in
             guard revoked else { return }
             resetTransientState()
@@ -542,12 +586,12 @@ public struct TurnJumpRail: View {
             isPanelPresented.toggle()
         } label: {
             Image(systemName: bookmarkCount > 0 ? "bookmark.fill" : "list.bullet")
-                .font(.system(size: AgentFlowComponentSize.iconSm - 2, weight: .semibold))
+                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
                 .foregroundStyle(bookmarkCount > 0 ? palette.needs : palette.fg2)
-                .frame(width: 28, height: 28)
+                .frame(width: AgentFlowComponentSize.controlSm, height: AgentFlowComponentSize.controlSm)
                 .background(
                     Circle()
-                        .fill(palette.s1.opacity(0.94))
+                        .fill(palette.s1)
                 )
                 .overlay(
                     Circle()
@@ -582,11 +626,11 @@ public struct TurnJumpRail: View {
         .padding(.horizontal, AgentFlowSpace.u1)
         .background(
             Capsule(style: .continuous)
-                .fill(palette.s1.opacity(0.84))
+                .fill(palette.s1)
         )
         .overlay(
             Capsule(style: .continuous)
-                .strokeBorder(palette.line.opacity(0.8), lineWidth: AgentFlowBorder.hairline)
+                .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
         )
     }
 
@@ -605,7 +649,7 @@ public struct TurnJumpRail: View {
                     let isSelected = item.id == currentId
                     let isDragged = item.id == draggingItemId
                     Spacer(minLength: 0)
-                    HStack(spacing: AgentFlowLegacySpace.v1) {
+                    HStack(spacing: AgentFlowSpace.u0_5) {
                         if item.isBookmarked {
                             Circle()
                                 .fill(palette.needs)
@@ -627,15 +671,16 @@ public struct TurnJumpRail: View {
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         let normalized = value.location.y / height
-                        let index = TurnJumpRailNavigation.itemIndex(for: normalized, count: items.count)
-                        draggingItemId = items[index].id
+                        if let index = TurnJumpRailNavigation.sampledItemIndex(for: normalized, tickIndices: tickIndices) {
+                            draggingItemId = items[index].id
+                        }
                     }
                     .onEnded { value in
                         let normalized = value.location.y / height
-                        let index = TurnJumpRailNavigation.itemIndex(for: normalized, count: items.count)
-                        let target = items[index]
                         draggingItemId = nil
-                        jump(to: target)
+                        if let index = TurnJumpRailNavigation.sampledItemIndex(for: normalized, tickIndices: tickIndices) {
+                            jump(to: items[index])
+                        }
                     }
             )
         }
@@ -655,7 +700,7 @@ public struct TurnJumpRail: View {
         if item.isBookmarked {
             return palette.needs
         }
-        return palette.fg4.opacity(0.65)
+        return palette.fg4.opacity(AgentFlowOpacity.muted)
     }
 
     private func tickWidth(for item: TurnJumpRailItem, isSelected: Bool, isDragged: Bool) -> CGFloat {
@@ -687,12 +732,12 @@ public struct TurnJumpRail: View {
                     .lineLimit(1)
                 if item.isBookmarked {
                     Image(systemName: "star.fill")
-                        .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .semibold))
+                        .font(AgentFlowFont.xxxs)
                         .foregroundStyle(palette.needs)
                 }
                 if item.hasError {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .semibold))
+                        .font(AgentFlowFont.xxxs)
                         .foregroundStyle(palette.failed)
                 }
             }
@@ -738,9 +783,9 @@ public struct TurnJumpRail: View {
                     isPanelPresented = false
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: AgentFlowComponentSize.iconSm - 2, weight: .semibold))
+                        .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
                         .foregroundStyle(palette.fg2)
-                        .frame(width: 28, height: 28)
+                        .frame(width: AgentFlowComponentSize.controlSm, height: AgentFlowComponentSize.controlSm)
                         .background(Circle().fill(palette.s2))
                 }
                 .buttonStyle(.plain)
@@ -867,9 +912,9 @@ public struct TurnJumpRail: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: AgentFlowComponentSize.iconSm - 2, weight: .semibold))
+                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
                 .foregroundStyle(enabled ? palette.fg : palette.fg4)
-                .frame(width: 30, height: 30)
+                .frame(width: AgentFlowComponentSize.controlSm, height: AgentFlowComponentSize.controlSm)
                 .background(
                     RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
                         .fill(enabled ? palette.s2 : palette.s1)
@@ -948,7 +993,7 @@ public struct TurnJumpRail: View {
         .background(shape.fill(isSelected ? palette.sel : palette.s1))
         .overlay(
             shape.strokeBorder(
-                isSelected ? palette.action.opacity(0.45) : palette.line,
+                isSelected ? palette.action.opacity(AgentFlowOpacity.muted) : palette.line,
                 lineWidth: AgentFlowBorder.hairline
             )
         )

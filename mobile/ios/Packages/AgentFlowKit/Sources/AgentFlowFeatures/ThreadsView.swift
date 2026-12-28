@@ -689,6 +689,7 @@ public struct BotLiveRunView: View {
     private let resumableNotice: String?
     private let resumableError: String?
     private let sessionScope: MobileScope?
+    private let requiresRepair: Bool
     private let estopActive: Bool
     private let hostMode: HostMode?
     private let browserCapabilities: BotBrowserCapabilities
@@ -833,6 +834,7 @@ public struct BotLiveRunView: View {
         resumableNotice: String? = nil,
         resumableError: String? = nil,
         sessionScope: MobileScope? = .standard,
+        requiresRepair: Bool = false,
         estopActive: Bool = false,
         hostMode: HostMode? = nil,
         browserCapabilities: BotBrowserCapabilities = BotBrowserCapabilities(),
@@ -934,6 +936,7 @@ public struct BotLiveRunView: View {
         self.resumableNotice = resumableNotice
         self.resumableError = resumableError
         self.sessionScope = sessionScope
+        self.requiresRepair = requiresRepair
         self.estopActive = estopActive
         self.hostMode = hostMode
         self.browserCapabilities = browserCapabilities
@@ -1525,6 +1528,8 @@ public struct BotLiveRunView: View {
             TurnJumpRail(
                 scope: .bot(botTurnScopeId),
                 items: botTurnItems,
+                isAuthRevoked: requiresRepair,
+                isScopeRevoked: sessionScope == nil,
                 onJump: { item in
                     if reduceMotion {
                         proxy.scrollTo(item.id, anchor: .top)

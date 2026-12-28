@@ -566,6 +566,22 @@ public struct ProjectSessionView: View {
         }
     }
 
+    static func turnJumpRailSnapshot(
+        for sessionId: String,
+        state: ProjectSessionState,
+        sessionScope: MobileScope?
+    ) -> (items: [TurnJumpRailItem], isScopeRevoked: Bool) {
+        let matchesSession = state.sessionId == sessionId
+        let items = matchesSession
+            ? TurnJumpRailItem.fromSessionMessages(
+                state.messages.filter { !($0.role == .user && $0.turnState == .queued) }
+            )
+            : []
+        let isScopeRevoked = sessionScope == nil
+            || (matchesSession && (state.accessState.isUnavailable || state.isDeleted))
+        return (items, isScopeRevoked)
+    }
+
     @ViewBuilder
     private func conversation(proxy: ScrollViewProxy) -> some View {
         let activeScrollToEnd = scrollToEndOverride ?? scrollToEnd
@@ -713,14 +729,16 @@ public struct ProjectSessionView: View {
             #endif
         }
         .overlay(alignment: .trailing) {
-            let turnItems = TurnJumpRailItem.fromSessionMessages(
-                state.messages.filter { !($0.role == .user && $0.turnState == .queued) }
+            let turnRail = Self.turnJumpRailSnapshot(
+                for: sessionId,
+                state: state,
+                sessionScope: sessionScope
             )
             TurnJumpRail(
                 scope: .session(sessionId),
-                items: turnItems,
+                items: turnRail.items,
                 isAuthRevoked: requiresRepair,
-                isScopeRevoked: state.accessState.isUnavailable,
+                isScopeRevoked: turnRail.isScopeRevoked,
                 onJump: { item in
                     if reduceMotion {
                         proxy.scrollTo(item.id, anchor: .top)

@@ -515,10 +515,14 @@ public final class AppStores {
         let notifyIfUnauthorized: @MainActor (Error) -> Void = { error in
             if case DomainError.unauthorized = error {
                 clearRealtimeConnectionId()
+                TurnJumpBookmarkStore.shared.handleAuthRevocation()
                 connection.send(.sessionUnauthorized)
             } else if case DomainError.serverRefused(let code, _) = error,
                       code == "mobile_readonly" || code == "readonly_forbidden" || code == "forbidden_origin" || code == "token_revoked" {
                 clearRealtimeConnectionId()
+                if code == "forbidden_origin" || code == "token_revoked" {
+                    TurnJumpBookmarkStore.shared.handleAuthRevocation()
+                }
             }
         }
         if let liveRealtime = roomRealtimeClient as? LiveDeskRoomRealtimeClient {
@@ -1789,6 +1793,10 @@ public final class AppStores {
                 accountFailover: accountFailover
             )
         }
+        Self.syncBookmarksForConnectionBoundary(
+            from: previous,
+            to: connectionBoundary
+        )
         Self.changeComputer(
             from: previous,
             to: connectionBoundary,
@@ -1845,6 +1853,7 @@ public final class AppStores {
         guard inboxBoundary.observe(state) else { return }
         approvalAccess.invalidate()
         if state.requiresRepair {
+            TurnJumpBookmarkStore.shared.handleAuthRevocation()
             let message = DomainError.unauthorized.userFacingMessageKo
             inbox.send(.accessLost(message))
             board.send(.approvalAccessLost(message))
@@ -1856,6 +1865,26 @@ public final class AppStores {
             inbox.send(.load)
             board.send(.load)
             notifications.send(.load)
+        }
+    }
+
+    public static func syncBookmarksForConnectionBoundary(
+        from previous: ConnectionBoundaryTracker,
+        to current: ConnectionBoundaryTracker,
+        bookmarkStore: TurnJumpBookmarkStore = .shared
+    ) {
+        if current.lastRequiresRepair {
+            bookmarkStore.handleAuthRevocation()
+            return
+        }
+        let changedFromKnownHost = previous.lastProfileId != nil
+            && (previous.lastProfileId != current.lastProfileId
+                || previous.lastEnvironmentId != current.lastEnvironmentId)
+        if changedFromKnownHost {
+            bookmarkStore.clearAll()
+        }
+        if let profileId = current.lastProfileId {
+            bookmarkStore.syncHost(profileId: profileId, environmentId: current.lastEnvironmentId)
         }
     }
 
@@ -1875,7 +1904,6 @@ public final class AppStores {
         roomDetail.send(.resetForConnectionChange)
         healthStudio.send(.resetForConnectionChange)
         accountFailover.send(.resetForConnectionChange)
-        TurnJumpBookmarkStore.shared.clearAll()
     }
 
     public func syncSessionScope() {

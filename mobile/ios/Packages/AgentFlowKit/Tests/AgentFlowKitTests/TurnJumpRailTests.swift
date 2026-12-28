@@ -1,5 +1,6 @@
 @testable import AgentFlowDesignSystem
 @testable import AgentFlowDomain
+@testable import AgentFlowFeatures
 import Foundation
 import XCTest
 
@@ -205,5 +206,154 @@ final class TurnJumpRailTests: XCTestCase {
         XCTAssertEqual(sampled.count, 24)
         XCTAssertEqual(sampled.first, 0)
         XCTAssertEqual(sampled.last, 99)
+
+        XCTAssertNil(TurnJumpRailNavigation.sampledItemIndex(for: 0.5, tickIndices: []))
+        for slot in 0..<sampled.count {
+            let centerY = (CGFloat(slot) + 0.5) / CGFloat(sampled.count)
+            XCTAssertEqual(
+                TurnJumpRailNavigation.sampledItemIndex(for: centerY, tickIndices: sampled),
+                sampled[slot]
+            )
+        }
+        XCTAssertEqual(TurnJumpRailNavigation.sampledItemIndex(for: -0.2, tickIndices: sampled), sampled.first)
+        XCTAssertEqual(TurnJumpRailNavigation.sampledItemIndex(for: 1.2, tickIndices: sampled), sampled.last)
+    }
+
+    func testBookmarkedOnlyDirectionalSteppingReturnsNilAtUnbookmarkedBoundaries() {
+        let items = [
+            TurnJumpRailItem(id: "t0", turnIndex: 0, preview: "before", speakerLabel: "나", isBookmarked: false),
+            TurnJumpRailItem(id: "t1", turnIndex: 1, preview: "first-bm", speakerLabel: "봇", isBookmarked: true),
+            TurnJumpRailItem(id: "t2", turnIndex: 2, preview: "middle", speakerLabel: "나", isBookmarked: false),
+            TurnJumpRailItem(id: "t3", turnIndex: 3, preview: "last-bm", speakerLabel: "봇", isBookmarked: true),
+            TurnJumpRailItem(id: "t4", turnIndex: 4, preview: "after", speakerLabel: "나", isBookmarked: false)
+        ]
+
+        XCTAssertNil(TurnJumpRailNavigation.stepTarget(in: items, currentId: "t4", delta: 1, bookmarkedOnly: true))
+        XCTAssertFalse(TurnJumpRailNavigation.canStep(in: items, currentId: "t4", delta: 1, bookmarkedOnly: true))
+        XCTAssertEqual(TurnJumpRailNavigation.stepTarget(in: items, currentId: "t4", delta: -1, bookmarkedOnly: true)?.id, "t3")
+        XCTAssertTrue(TurnJumpRailNavigation.canStep(in: items, currentId: "t4", delta: -1, bookmarkedOnly: true))
+
+        XCTAssertNil(TurnJumpRailNavigation.stepTarget(in: items, currentId: "t0", delta: -1, bookmarkedOnly: true))
+        XCTAssertFalse(TurnJumpRailNavigation.canStep(in: items, currentId: "t0", delta: -1, bookmarkedOnly: true))
+        XCTAssertEqual(TurnJumpRailNavigation.stepTarget(in: items, currentId: "t0", delta: 1, bookmarkedOnly: true)?.id, "t1")
+        XCTAssertTrue(TurnJumpRailNavigation.canStep(in: items, currentId: "t0", delta: 1, bookmarkedOnly: true))
+    }
+
+    func testConnectionBoundaryPreservesColdLaunchAndWipesOnHostSwitchDisconnectOrAuthRevocation() {
+        let storageKey = "turnjump.boundary"
+        let scope = TurnJumpScope.session("s1")
+        let initialStore = TurnJumpBookmarkStore(userDefaults: defaults, storageKey: storageKey)
+        initialStore.syncHost(profileId: "host-a", environmentId: "env-1")
+        initialStore.setBookmarked(true, scope: scope, turnId: "t1")
+
+        let coldStore = TurnJumpBookmarkStore(userDefaults: defaults, storageKey: storageKey)
+        AppStores.syncBookmarksForConnectionBoundary(
+            from: ConnectionBoundaryTracker(),
+            to: ConnectionBoundaryTracker(lastProfileId: nil, lastEnvironmentId: nil, lastRequiresRepair: false),
+            bookmarkStore: coldStore
+        )
+        XCTAssertTrue(coldStore.isBookmarked(scope: scope, turnId: "t1"))
+
+        AppStores.syncBookmarksForConnectionBoundary(
+            from: ConnectionBoundaryTracker(),
+            to: ConnectionBoundaryTracker(lastProfileId: "host-a", lastEnvironmentId: "env-1", lastRequiresRepair: false),
+            bookmarkStore: coldStore
+        )
+        XCTAssertTrue(coldStore.isBookmarked(scope: scope, turnId: "t1"))
+
+        let coldMismatchStore = TurnJumpBookmarkStore(userDefaults: defaults, storageKey: storageKey)
+        AppStores.syncBookmarksForConnectionBoundary(
+            from: ConnectionBoundaryTracker(),
+            to: ConnectionBoundaryTracker(lastProfileId: "host-b", lastEnvironmentId: "env-1", lastRequiresRepair: false),
+            bookmarkStore: coldMismatchStore
+        )
+        XCTAssertEqual(coldMismatchStore.totalCount, 0)
+
+        let hostSwitchStore = TurnJumpBookmarkStore(userDefaults: defaults, storageKey: storageKey)
+        hostSwitchStore.syncHost(profileId: "host-a", environmentId: "env-1")
+        hostSwitchStore.setBookmarked(true, scope: scope, turnId: "t2")
+        AppStores.syncBookmarksForConnectionBoundary(
+            from: ConnectionBoundaryTracker(lastProfileId: "host-a", lastEnvironmentId: "env-1", lastRequiresRepair: false),
+            to: ConnectionBoundaryTracker(lastProfileId: "host-b", lastEnvironmentId: "env-1", lastRequiresRepair: false),
+            bookmarkStore: hostSwitchStore
+        )
+        XCTAssertEqual(hostSwitchStore.totalCount, 0)
+
+        hostSwitchStore.setBookmarked(true, scope: scope, turnId: "t3")
+        AppStores.syncBookmarksForConnectionBoundary(
+            from: ConnectionBoundaryTracker(lastProfileId: "host-b", lastEnvironmentId: "env-1", lastRequiresRepair: false),
+            to: ConnectionBoundaryTracker(lastProfileId: nil, lastEnvironmentId: nil, lastRequiresRepair: false),
+            bookmarkStore: hostSwitchStore
+        )
+        XCTAssertEqual(hostSwitchStore.totalCount, 0)
+
+        hostSwitchStore.syncHost(profileId: "host-b", environmentId: "env-1")
+        hostSwitchStore.setBookmarked(true, scope: scope, turnId: "t4")
+        AppStores.syncBookmarksForConnectionBoundary(
+            from: ConnectionBoundaryTracker(lastProfileId: "host-b", lastEnvironmentId: "env-1", lastRequiresRepair: false),
+            to: ConnectionBoundaryTracker(lastProfileId: "host-b", lastEnvironmentId: "env-1", lastRequiresRepair: true),
+            bookmarkStore: hostSwitchStore
+        )
+        XCTAssertEqual(hostSwitchStore.totalCount, 0)
+    }
+
+    func testSessionAndRoomGuardsIgnoreStaleIds() {
+        var staleState = ProjectSessionState(sessionId: "session-a")
+        staleState.messages = [
+            ProjectSessionMessage(id: "a1", role: .user, content: "Stale A"),
+            ProjectSessionMessage(id: "a2", role: .assistant, content: "Reply A")
+        ]
+        staleState.accessState = .unavailable(statusCode: 403, code: "forbidden")
+        staleState.isDeleted = true
+
+        let switched = ProjectSessionView.turnJumpRailSnapshot(
+            for: "session-b",
+            state: staleState,
+            sessionScope: .standard
+        )
+        XCTAssertTrue(switched.items.isEmpty)
+        XCTAssertFalse(switched.isScopeRevoked)
+
+        let matchingUnavailable = ProjectSessionView.turnJumpRailSnapshot(
+            for: "session-a",
+            state: staleState,
+            sessionScope: .standard
+        )
+        XCTAssertTrue(matchingUnavailable.isScopeRevoked)
+
+        var healthyState = ProjectSessionState(sessionId: "session-b")
+        healthyState.messages = [
+            ProjectSessionMessage(id: "b1", role: .user, content: "Hello B"),
+            ProjectSessionMessage(id: "b2", role: .user, content: "Queued B", turnState: .queued),
+            ProjectSessionMessage(id: "b3", role: .assistant, content: "Reply B")
+        ]
+        let healthy = ProjectSessionView.turnJumpRailSnapshot(
+            for: "session-b",
+            state: healthyState,
+            sessionScope: .standard
+        )
+        XCTAssertEqual(healthy.items.map(\.id), ["b1", "b3"])
+        XCTAssertFalse(healthy.isScopeRevoked)
+
+        let nilScope = ProjectSessionView.turnJumpRailSnapshot(
+            for: "session-b",
+            state: healthyState,
+            sessionScope: nil
+        )
+        XCTAssertTrue(nilScope.isScopeRevoked)
+
+        let staleRoom = RoomSummary(
+            id: "room-a",
+            name: "Room A",
+            mode: "open",
+            state: "idle",
+            memberCount: 1,
+            maxHops: 4,
+            messages: [
+                RoomMessage(messageId: "rm-1", roomId: "room-a", senderRole: .user, content: "Hi")
+            ]
+        )
+        XCTAssertTrue(RoomDetailView.turnJumpRailItems(room: staleRoom, roomId: "room-b", botById: [:]).isEmpty)
+        XCTAssertEqual(RoomDetailView.turnJumpRailItems(room: staleRoom, roomId: "room-a", botById: [:]).map(\.id), ["rm-1"])
     }
 }

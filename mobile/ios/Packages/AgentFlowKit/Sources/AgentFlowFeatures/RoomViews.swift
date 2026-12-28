@@ -504,6 +504,21 @@ public struct RoomDetailView: View {
         Dictionary(uniqueKeysWithValues: allBots.map { ($0.id, $0) })
     }
 
+    static func turnJumpRailItems(
+        room: RoomSummary?,
+        roomId: String,
+        botById: [String: BotSummary]
+    ) -> [TurnJumpRailItem] {
+        guard let currentRoom = room, currentRoom.id == roomId else {
+            return []
+        }
+        return TurnJumpRailItem.fromRoomMessages(currentRoom.messages) { message in
+            let id = message.senderBotId ?? "bot"
+            let detail = currentRoom.memberDetails.first { $0.botId == id }
+            return detail?.displayName ?? botById[id]?.displayName ?? id
+        }
+    }
+
     nonisolated static func canReplyToMessage(
         _ message: RoomMessage,
         in room: RoomSummary,
@@ -824,17 +839,16 @@ public struct RoomDetailView: View {
             #endif
         }
             .overlay(alignment: .trailing) {
-                let roomTurnItems = room.map { currentRoom in
-                    TurnJumpRailItem.fromRoomMessages(currentRoom.messages) { message in
-                        let id = message.senderBotId ?? "bot"
-                        let detail = currentRoom.memberDetails.first { $0.botId == id }
-                        return detail?.displayName ?? botById[id]?.displayName ?? id
-                    }
-                } ?? []
+                let roomTurnItems = Self.turnJumpRailItems(
+                    room: room,
+                    roomId: roomId,
+                    botById: botById
+                )
                 TurnJumpRail(
                     scope: .room(roomId),
                     items: roomTurnItems,
                     isAuthRevoked: requiresRepair,
+                    isScopeRevoked: sessionScope == nil,
                     onJump: { item in
                         if reduceMotion {
                             proxy.scrollTo(item.id, anchor: .top)
