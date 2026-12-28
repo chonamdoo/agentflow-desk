@@ -23,7 +23,8 @@ metadata:
 | `coding` | 실제 Git 저장소와 열람 권한이 확인된 범위에서만 코드·반복 실패·성능·비용·백로그·Theo-10 품질 점검 수행 | [references/coding.md](references/coding.md), [references/theo-10.md](references/theo-10.md), [references/measurements.md](references/measurements.md), [references/refutation.md](references/refutation.md), [references/report-template.md](references/report-template.md) |
 | `projectless` | 프로젝트를 추정하거나 새로 만들지 않고 즉시 중단. "대상 코드 프로젝트를 먼저 골라 주세요." 또는 일반 대상 프로젝트 선택 안내만 반환 | 없음 (대상 선택 대기) |
 
-- 서버가 `ImprovementScope`를 확인하지 못하거나 `mixed`에서 범위를 제한할 수 없으면 점검을 멈추고 사유를 보고합니다.
+- 서버가 `ImprovementScope` 헤더를 **전달하지 않은** 기존 턴에서는 실제 Git 저장소와 열람 권한이 확인된 경우에만 기존 `coding` 모드로 호환 실행하고, `unverifiedScope`에 서버 범위 헤더 미제공 사실을 기록합니다. Git 저장소와 열람 권한이 확인되지 않으면 프로젝트를 추정하지 않고 `projectless`로 멈춥니다.
+- 서버가 `ImprovementScope`를 전달했지만 값이 알 수 없거나 `mixed`에서 범위를 제한할 수 없으면 점검을 멈추고 사유를 보고합니다.
 - `general`에서 Git 저장소가 존재해도 코드 점검을 실행하지 않습니다. 다음 한 줄로 안내합니다: "일반 프로젝트라 코드 점검은 건너뛰었어요. 기록과 문서는 점검할 수 있어요."
 
 ## 2. 6-게이트 불변 경계 (Class A 코어)

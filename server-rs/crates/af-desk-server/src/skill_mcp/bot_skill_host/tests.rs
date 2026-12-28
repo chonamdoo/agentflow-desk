@@ -5,6 +5,7 @@ fn pin() -> Pin {
         name: "write-for-work".into(),
         size: 4,
         digest: sha256_lower_hex(b"test"),
+        files: vec![],
     }
 }
 
@@ -39,7 +40,10 @@ async fn reads_verified_body_only_after_discovery_and_selection() {
         let native = client.discover().await.unwrap();
         assert!(native);
         assert_eq!(client.id, 1);
-        assert_eq!(client.read_skill(&pin(), native).await.as_deref(), expected);
+        assert_eq!(
+            client.read_skill(&pin(), native).await.map(|s| s.body).as_deref(),
+            expected
+        );
         let calls = String::from_utf8(client.input)
             .unwrap()
             .lines()
@@ -63,7 +67,10 @@ async fn tool_fallback_requires_discovery_and_verified_body() {
         ]);
         let native = client.discover().await.unwrap();
         assert!(!native);
-        assert_eq!(client.read_skill(&pin(), native).await.as_deref(), expected);
+        assert_eq!(
+            client.read_skill(&pin(), native).await.map(|s| s.body).as_deref(),
+            expected
+        );
         let calls = String::from_utf8(client.input).unwrap();
         assert!(calls.contains("notifications/initialized"));
         assert!(calls.contains("tools/call"));
@@ -313,6 +320,142 @@ fn explicit_request_requires_intent_and_a_complete_name() {
         assert!(!requested(query, "tdd"), "{query}");
     }
     assert!(!requested("qa-summary 스킬 적용해 줘", "qa"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn default_host_skill_transport_delivers_verified_references_and_rejects_tamper() {
+    use super::super::{MaterializedSkillInput, materialize_manifest_session};
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!(
+        "af-host-skill-refs-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).expect("create root");
+    let skill_body = "verified skill body";
+    let ref_rel = "references/general.md";
+    let ref_body = "verified general reference";
+    let write_fake_mcp = |name: &str, served_ref: &str| {
+        let script = root.join(name);
+        let content = format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"server/discover\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-32601}}}}\\n' ;;\n    *'\"method\":\"initialize\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{\"tools\":{{}}}}}}}}\\n' ;;\n    *'\"method\":\"tools/list\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"tools\":[{{\"name\":\"skills_get\"}}]}}}}\\n' ;;\n    *'\"method\":\"tools/call\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{skill_body}\"}}]}}}}\\n' ;;\n    *'\"method\":\"resources/read\"'*) printf '{{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{{\"contents\":[{{\"uri\":\"skill://codebase-gardener/{ref_rel}\",\"text\":\"{served_ref}\"}}]}}}}\\n' ;;\n  esac\ndone\n"
+        );
+        std::fs::write(&script, content).expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+        script
+    };
+
+    let make_session = |bin: &std::path::Path| {
+        materialize_manifest_session(
+            &root,
+            bin,
+            SkillTransport::Host,
+            &[MaterializedSkillInput {
+                reviewed: true,
+                name: "codebase-gardener".into(),
+                description: "sample".into(),
+                mandatory: false,
+                skill_md_bytes: skill_body.as_bytes().to_vec(),
+                companion_files: vec![(ref_rel.to_string(), ref_body.as_bytes().to_vec())],
+            }],
+            "catalog".into(),
+        )
+        .expect("materialize session")
+    };
+
+    let ok_bin = write_fake_mcp("fake-mcp-ref-ok.sh", ref_body);
+    let mut ok_ctx = BotSkillContext {
+        prompt: "codebase-gardener 스킬 적용해 줘".into(),
+        ..Default::default()
+    };
+    ok_ctx
+        .attach(
+            make_session(&ok_bin),
+            BotTurnContext::Direct,
+            "codebase-gardener 스킬 적용해 줘",
+        )
+        .await;
+    assert!(
+        ok_ctx
+            .prompt
+            .contains("<loaded-skill name=\"codebase-gardener\">")
+    );
+    assert!(
+        ok_ctx
+            .prompt
+            .contains("<loaded-skill-reference name=\"codebase-gardener\" rel=\"references/general.md\">")
+    );
+    assert!(ok_ctx.prompt.contains(ref_body));
+    assert_eq!(ok_ctx.events.len(), 1);
+
+    let bad_bin = write_fake_mcp("fake-mcp-ref-tamper.sh", "TAMPERED_REF_BODY");
+    let mut bad_ctx = BotSkillContext {
+        prompt: "codebase-gardener 스킬 적용해 줘".into(),
+        ..Default::default()
+    };
+    bad_ctx
+        .attach(
+            make_session(&bad_bin),
+            BotTurnContext::Direct,
+            "codebase-gardener 스킬 적용해 줘",
+        )
+        .await;
+    assert!(bad_ctx.events.is_empty());
+    assert!(bad_ctx.prompt.contains("could not verify"));
+    assert!(!bad_ctx.prompt.contains("TAMPERED_REF_BODY"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn native_sep2640_loads_and_verifies_companion_references() {
+    let ref_rel = "references/general.md";
+    let ref_body = "ref!";
+    let ref_digest = sha256_lower_hex(ref_body.as_bytes());
+    let skill_uri = "skill://run/write-for-work/SKILL.md";
+    let ref_uri = "skill://run/write-for-work/references/general.md";
+    let pin = Pin {
+        name: "write-for-work".into(),
+        size: 4,
+        digest: sha256_lower_hex(b"test"),
+        files: vec![PinFile {
+            rel: ref_rel.into(),
+            size: ref_body.len() as u64,
+            digest: ref_digest.clone(),
+        }],
+    };
+    let entry = json!({
+        "uri": skill_uri,
+        "frontmatter": {"name": pin.name},
+        "resources": [
+            {"uri": skill_uri, "size": 4, "digest": format!("sha256:{}", pin.digest)},
+            {"uri": ref_uri, "size": 4, "digest": format!("sha256:{ref_digest}")}
+        ]
+    });
+    let mut ok_client = replay(vec![
+        json!({"result":{"resultType":"complete","supportedVersions":[BETA_PROTOCOL_VERSION],"capabilities":{"resources":{},"extensions":{SKILLS_EXTENSION_KEY:{}}}}}),
+        json!({"result":{"resultType":"complete","skills":[entry]}}),
+        json!({"result":{"resultType":"complete","skill":entry}}),
+        json!({"result":{"resultType":"complete","contents":[{"uri":skill_uri,"text":"test"}]}}),
+        json!({"result":{"resultType":"complete","contents":[{"uri":ref_uri,"text":ref_body}]}}),
+    ]);
+    assert!(ok_client.discover().await.unwrap());
+    let loaded = ok_client.read_skill(&pin, true).await.expect("loaded");
+    assert_eq!(loaded.body, "test");
+    assert_eq!(loaded.references, vec![(ref_rel.to_string(), ref_body.to_string())]);
+
+    let mut bad_client = replay(vec![
+        json!({"result":{"resultType":"complete","supportedVersions":[BETA_PROTOCOL_VERSION],"capabilities":{"resources":{},"extensions":{SKILLS_EXTENSION_KEY:{}}}}}),
+        json!({"result":{"resultType":"complete","skills":[entry]}}),
+        json!({"result":{"resultType":"complete","skill":entry}}),
+        json!({"result":{"resultType":"complete","contents":[{"uri":skill_uri,"text":"test"}]}}),
+        json!({"result":{"resultType":"complete","contents":[{"uri":ref_uri,"text":"FAKE"}]}}),
+    ]);
+    assert!(bad_client.discover().await.unwrap());
+    assert!(bad_client.read_skill(&pin, true).await.is_none());
 }
 
 #[cfg(unix)]

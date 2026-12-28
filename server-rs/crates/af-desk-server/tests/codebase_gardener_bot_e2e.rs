@@ -452,6 +452,53 @@ async fn codebase_gardener_bot_auto_pins_on_create_is_idempotent_and_backfills_o
         backfill_default_bot_skills_on_boot(&db, &fixture.data_dir).expect("idempotent backfill"),
         0
     );
+
+    let legacy_bot = db
+        .create_bot(&json!({
+            "slug": "codebase-gardener-legacy",
+            "displayName": "레거시 정원사",
+            "kind": "specialist",
+            "role": "1.0.0 고정 호환 확인",
+            "autonomyLevel": 0
+        }))
+        .expect("create legacy pinned gardener bot");
+    let legacy_bot_id = legacy_bot["botId"]
+        .as_str()
+        .expect("legacy botId")
+        .to_string();
+    db.install_bot_skill_release(
+        &legacy_bot_id,
+        &bots_root,
+        "codebase-gardener",
+        "1.0.0",
+        &legacy_release.release.tree.sha256,
+    )
+    .expect("pin legacy 1.0.0 release");
+
+    assert!(
+        !ensure_default_skills_for_bot(
+            &db,
+            &bots_root,
+            &legacy_bot_id,
+            "codebase-gardener-legacy",
+            Some("codebase-gardener"),
+        )
+        .expect("ensure_default_skills_for_bot must preserve 1.0.0 pin")
+    );
+    assert_eq!(
+        backfill_default_bot_skills_on_boot(&db, &fixture.data_dir)
+            .expect("boot backfill must preserve 1.0.0 pin"),
+        0
+    );
+    let legacy_skills = db
+        .list_bot_skills(&legacy_bot_id)
+        .expect("list legacy bot skills");
+    let kept = legacy_skills
+        .iter()
+        .find(|s| s.get("skillId").and_then(Value::as_str) == Some("codebase-gardener"))
+        .expect("legacy bot must retain codebase-gardener pin");
+    assert_eq!(kept["version"], "1.0.0");
+    assert_eq!(kept["treeSha256"], legacy_release.release.tree.sha256);
 }
 
 #[test]

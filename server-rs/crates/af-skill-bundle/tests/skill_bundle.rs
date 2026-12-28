@@ -1298,31 +1298,92 @@ fn codebase_gardener_bundle_is_non_executable_self_contained_and_matches_lock() 
         "조용한 폴백",
         "SSOT",
         "과잉 추상화",
+        "불필요한 주석",
         "블로킹 I/O",
         "N+1",
+        "이펙트 소유권",
+        "중복 렌더",
         "동어반복",
         "Class A",
     ] {
         assert!(theo_text.contains(cue), "theo-10.md missing {cue}");
     }
+    let (_, general_bytes) = rel_v2
+        .files
+        .iter()
+        .find(|(p, _)| *p == "references/general.md")
+        .expect("v2 references/general.md");
+    let general_text = std::str::from_utf8(general_bytes).expect("general.md utf8");
+    let general_lower = general_text.to_ascii_lowercase();
+    for jargon in [
+        "git",
+        "cargo",
+        "npm",
+        "pytest",
+        "ci=true",
+        "delegate-af",
+        "branch",
+        "컴파일",
+        "브랜치",
+        "커밋",
+        "리팩토링",
+        "아키텍처",
+        "n+1",
+    ] {
+        assert!(
+            !general_lower.contains(jargon),
+            "general.md must not leak coding jargon: {jargon}"
+        );
+    }
+    assert!(general_text.contains("이번 점검에서 바꿀 만한 항목이 없어요."));
+    let (_, refutation_bytes) = rel_v2
+        .files
+        .iter()
+        .find(|(p, _)| *p == "references/refutation.md")
+        .expect("v2 references/refutation.md");
+    let refutation_text = std::str::from_utf8(refutation_bytes).expect("refutation.md utf8");
+    assert!(refutation_text.contains("`coding` 후보만"));
+    assert!(refutation_text.contains("버리지 않음"));
+
     let (_, tpl_v2_bytes) = rel_v2
         .files
         .iter()
         .find(|(p, _)| *p == "references/report-template.md")
         .expect("v2 references/report-template.md");
     let tpl_v2_text = std::str::from_utf8(tpl_v2_bytes).expect("v2 template utf8");
-    let h2_start =
-        tpl_v2_text.find("```html\n").expect("v2 html start") + "```html\n".len();
-    let h2_end = tpl_v2_text[h2_start..]
-        .find("\n```")
-        .map(|off| h2_start + off)
-        .expect("v2 html end");
-    let h2_lower = tpl_v2_text[h2_start..h2_end].to_ascii_lowercase();
-    assert!(h2_lower.contains("<!doctype html>"));
-    assert!(!h2_lower.contains("<script"));
-    assert!(!h2_lower.contains("http://"));
-    assert!(!h2_lower.contains("https://"));
-    assert!(h2_lower.contains("<svg"));
+    let sec_a_start = tpl_v2_text
+        .find("## (A) 일반 프로젝트 보고서 형식")
+        .expect("section A");
+    let sec_b_start = tpl_v2_text
+        .find("## (B) 코딩·혼합 프로젝트 보고서 형식")
+        .expect("section B");
+    let sec_a_lower = tpl_v2_text[sec_a_start..sec_b_start].to_ascii_lowercase();
+    for forbidden_a in ["codescopeglobs", "theo-10", "delegate-af", "git", "cargo", "npm", "pytest", "ci=true"] {
+        assert!(
+            !sec_a_lower.contains(forbidden_a),
+            "report-template.md section (A) must not contain {forbidden_a}"
+        );
+    }
+    assert!(tpl_v2_text[sec_a_start..sec_b_start].contains("이번 점검에서 바꿀 만한 항목이 없어요."));
+    assert!(tpl_v2_text[sec_b_start..].contains("이번 점검에서 바꿀 만한 항목이 없어요."));
+    let mut cursor = 0usize;
+    let mut html_blocks = 0usize;
+    while let Some(rel_start) = tpl_v2_text[cursor..].find("```html\n") {
+        let start = cursor + rel_start + "```html\n".len();
+        let end = tpl_v2_text[start..]
+            .find("\n```")
+            .map(|off| start + off)
+            .expect("v2 html end");
+        let block_lower = tpl_v2_text[start..end].to_ascii_lowercase();
+        assert!(block_lower.contains("<!doctype html>"));
+        assert!(!block_lower.contains("<script"));
+        assert!(!block_lower.contains("http://"));
+        assert!(!block_lower.contains("https://"));
+        assert!(block_lower.contains("<svg"));
+        html_blocks += 1;
+        cursor = end;
+    }
+    assert_eq!(html_blocks, 2, "report-template.md must provide both general and coding HTML templates");
     assert!(tpl_v2_text.contains("Strong"));
     assert!(tpl_v2_text.contains("Worth exploring"));
     assert!(tpl_v2_text.contains("Speculative"));

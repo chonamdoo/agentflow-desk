@@ -919,8 +919,8 @@
           "files": [
             {
               "relPath": "SKILL.md",
-              "sha256": "c7b6d5051cca8664028e5132d7238ed023ebb4396c0cab117153e2654b624ad0",
-              "bytes": 6449
+              "sha256": "9eb4d7c08f2fdd8caab32e2ac9ad885172759c7696d6675cbdae70edf932300d",
+              "bytes": 6863
             },
             {
               "relPath": "references/coding.md",
@@ -929,8 +929,8 @@
             },
             {
               "relPath": "references/general.md",
-              "sha256": "55c3277c902f7ea301c1d08cf3f81e466349b4169d7298cb202b26eea1d538e5",
-              "bytes": 2758
+              "sha256": "229ad30cf7dafbeddf12ae441b8d36c4da5b9f20dc2fc0239580ca1f8fe66a63",
+              "bytes": 2896
             },
             {
               "relPath": "references/measurements.md",
@@ -939,13 +939,13 @@
             },
             {
               "relPath": "references/refutation.md",
-              "sha256": "80aa2472c5c874e2b1f3f36b50ca4525a0e5984cca5859de317686946568fe75",
-              "bytes": 2814
+              "sha256": "7f1a627ec5efa38d1de196e670095c62175dcfee14f4033d4cd83c28758cfdf6",
+              "bytes": 2946
             },
             {
               "relPath": "references/report-template.md",
-              "sha256": "2aabcfe3e8906c0a39361987263841e255f8e7458325fd66652cdebc38c994b3",
-              "bytes": 11744
+              "sha256": "789c679aa4ae1161c2db98516e58841dff6c272f6830def84b5d0b6c86b633af",
+              "bytes": 21401
             },
             {
               "relPath": "references/theo-10.md",
@@ -955,12 +955,12 @@
           ],
           "tree": {
             "algo": "desk-tree-v1",
-            "sha256": "4f789c69d5518e2707bcf91dc1e9cf6a58da5dd0f1c7674e1d4a1cb7cf3f2454"
+            "sha256": "37a242e2a3e16d86fb4df9cd6cd906f1a19d381a6e4aef13cae722fdcfa57d78"
           },
           "body": {
             "algo": "desk-body-v1",
-            "sha256": "82a70e54c8420d449e8e8c63ed5fc646606a2f419db8a1926c83634780672f2f",
-            "bytes": 6108
+            "sha256": "c54ca06054877bf7a5e2fc6a797609b5d28b4308686c4d98e676c8a79b63441b",
+            "bytes": 6522
           },
           "toolPolicy": [],
           "license": "MIT",
