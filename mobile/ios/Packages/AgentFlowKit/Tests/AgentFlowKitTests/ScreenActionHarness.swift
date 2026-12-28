@@ -164,6 +164,10 @@ final class HostedScreen {
         (element(id) as AnyObject?)?.accessibilityFrame?()
     }
 
+    var contentFrame: NSRect {
+        window.contentRect(forFrameRect: window.frame)
+    }
+
     @discardableResult
     func press(_ id: String) -> Bool {
         settle()

@@ -1151,4 +1151,90 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(threadsScreen.frame("threads-create-room-button")?.height ?? 0, AgentFlowComponentSize.controlMd)
         #endif
     }
+
+    @MainActor
+    func testEvidenceProjectsRootUnifiesSearchAndPreserves52ptHeader() {
+        #if os(macOS)
+        let now = Date(timeIntervalSince1970: 9_900)
+        let session = ProjectSessionSummary(id: "s-1", projectId: "p1", title: "배포 승인 대화", status: "idle", updatedAt: now)
+        let project = ProjectSummary(id: "p1", name: "Nara", path: "/p1", activeSessions: 0, needsYouCount: 0, cardState: .idle, sessions: [session])
+        let projects = ProjectsStore(initialState: ProjectsState(projects: [project]), reducer: ProjectsReducer()) { _, _ in }
+        let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { _, _ in }
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        let profile = RemoteHostProfile(id: "h1", label: "Desk", baseURL: URL(string: "http://127.0.0.1:4317")!)
+        connection.send(.pairingSucceeded(profile, attemptId: 0))
+
+        let emptyScreen = HostedScreen(
+            EvidenceListView(
+                board: board,
+                selectedProjectId: .constant(nil),
+                projects: projects,
+                connection: connection,
+                onOpen: { _ in },
+                onOpenSession: { _, _ in },
+                onOpenDrawer: {},
+                onPair: {}
+            ),
+            width: 390,
+            height: 900
+        )
+        defer { emptyScreen.close() }
+        let contentTop = emptyScreen.contentFrame.maxY
+        let menuFrame = emptyScreen.frame("home-drawer-button")
+        let titleFrame = emptyScreen.frame("project-list-switch")
+        XCTAssertNotNil(menuFrame)
+        XCTAssertNotNil(titleFrame)
+        if let menuFrame, let titleFrame {
+            XCTAssertGreaterThanOrEqual(menuFrame.height, AgentFlowComponentSize.composerButton)
+            XCTAssertGreaterThanOrEqual(titleFrame.height, AgentFlowComponentSize.composerButton)
+            XCTAssertEqual(menuFrame.midY, titleFrame.midY, accuracy: 1)
+            XCTAssertEqual(contentTop - menuFrame.midY, 26, accuracy: 1)
+            XCTAssertEqual(contentTop - titleFrame.midY, 26, accuracy: 1)
+        }
+        XCTAssertFalse(emptyScreen.texts().contains("대화 찾기"))
+        XCTAssertGreaterThanOrEqual(emptyScreen.frame("workspace-search")?.height ?? 0, AgentFlowComponentSize.controlMd)
+        XCTAssertNil(emptyScreen.element("workspace-search-all-transcripts"))
+
+        let coordinator = NaraSheetCoordinator()
+        let queryScreen = HostedScreen(
+            EvidenceListView(
+                board: board,
+                selectedProjectId: .constant(nil),
+                projects: projects,
+                connection: connection,
+                initialSearchQuery: "배포 승인",
+                onOpen: { _ in },
+                onOpenSession: { _, _ in },
+                onOpenDrawer: {},
+                onPair: {}
+            )
+            .environment(\.naraSheetCoordinator, coordinator),
+            width: 390,
+            height: 900
+        )
+        defer { queryScreen.close() }
+        XCTAssertFalse(queryScreen.texts().contains("대화 찾기"))
+        XCTAssertGreaterThanOrEqual(queryScreen.frame("workspace-search-all-transcripts")?.height ?? 0, AgentFlowComponentSize.controlMd)
+        XCTAssertTrue(queryScreen.press("workspace-search-all-transcripts"))
+        queryScreen.settle()
+        XCTAssertEqual(coordinator.activeSheetId, "evidence-transcript-search")
+
+        let headerFallbackScreen = HostedScreen(
+            EvidenceListView(
+                board: board,
+                selectedProjectId: .constant(nil),
+                projects: projects,
+                connection: connection,
+                onOpen: { _ in },
+                onOpenSession: { _, _ in },
+                onPair: {}
+            ),
+            width: 390,
+            height: 900
+        )
+        defer { headerFallbackScreen.close() }
+        XCTAssertFalse(headerFallbackScreen.texts().contains("대화 찾기"))
+        XCTAssertGreaterThanOrEqual(headerFallbackScreen.frame("workspace-search")?.height ?? 0, AgentFlowComponentSize.controlMd)
+        #endif
+    }
 }
