@@ -1015,6 +1015,84 @@ pub fn run() {
                 })
                 .expect("detach pinned label probe");
 
+                let thread_probe: crate::bots_pane::LayoutProbe =
+                    Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+                app.update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, cx| {
+                        pane.layout_probe = Some(Arc::clone(&thread_probe));
+                        pane.session_id = Some(sid_for_ui.clone());
+                        pane.displayed_session_id = Some(sid_for_ui.clone());
+                        pane.session_status = "idle".to_string();
+                        pane.queued_messages.clear();
+                        pane.set_items(
+                            sid_for_ui.clone(),
+                            vec![
+                                ThreadItemView {
+                                    id: "w3-pin-u1".into(),
+                                    badge: "나".into(),
+                                    role_kind: ThreadRoleKind::User,
+                                    body: "짧은 질문".into(),
+                                    meta: None,
+                                    error_summary: None,
+                                    file_evidence: None,
+                                    genui_blocks: None,
+                                },
+                                ThreadItemView {
+                                    id: "w3-pin-a1".into(),
+                                    badge: "에이전트".into(),
+                                    role_kind: ThreadRoleKind::Assistant,
+                                    body: "짧은 답변입니다.".into(),
+                                    meta: None,
+                                    error_summary: None,
+                                    file_evidence: None,
+                                    genui_blocks: None,
+                                },
+                            ],
+                        );
+                        pane.pending_approvals = vec![crate::inbox_pane::InboxItemView {
+                            id: "w3-pin-appr".into(),
+                            kind: "approval".into(),
+                            status: "open".into(),
+                            priority: "normal".into(),
+                            title: "승인".into(),
+                            body: "실행 승인".into(),
+                            project_id: Some(project_id_for_pin.clone()),
+                            session_id: Some(sid_for_ui.clone()),
+                            request_id: Some("w3-pin-req".into()),
+                            is_factory_paused: false,
+                        }];
+                        cx.notify();
+                    });
+                    cx.notify();
+                })
+                .expect("attach pinned thread fade probe");
+                for _ in 0..3 {
+                    window
+                        .update(cx, |_, w, cx| {
+                            let _ = w.draw(cx);
+                        })
+                        .expect("draw pinned session thread");
+                }
+                {
+                    let map = thread_probe.lock().expect("thread_probe");
+                    assert!(
+                        map.contains_key("thread-list"),
+                        "expected thread-list to render in real pinned session"
+                    );
+                    assert!(
+                        !map.contains_key("thread-top-fade"),
+                        "unscrolled short real pinned session unexpectedly rendered thread-top-fade"
+                    );
+                }
+                app.update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, _| {
+                        pane.pending_approvals.clear();
+                        pane.layout_probe = None;
+                    });
+                    cx.notify();
+                })
+                .expect("detach pinned thread fade probe");
+
                 let seq_before_unpin = ws_state_rx.borrow().last_seq;
                 let unpinned_session = rt_pin
                     .block_on(client_pin.set_session_pinned(&sid_for_ui, false))
