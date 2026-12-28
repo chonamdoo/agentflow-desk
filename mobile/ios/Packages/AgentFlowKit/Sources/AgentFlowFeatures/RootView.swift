@@ -71,9 +71,171 @@ public struct RootView: View {
     @State private var keyboardVisible = false
     @State private var streamAttempt = 0
     @State private var inboxNeedsReload = false
+    private enum SidebarProjectAction: Identifiable {
+        case work
+        case newSession
+
+        var id: Self { self }
+    }
+
+    private struct SidebarSheetsModifier: ViewModifier {
+        let router: AppRouter
+        let stores: AppStores
+        @Binding var choosingFor: SidebarProjectAction?
+        @Binding var showingRecent: Bool
+        @Binding var searching: Bool
+        let onOpenSession: (String, String, String) -> Void
+
+        func body(content: Content) -> some View {
+            content
+                .sheet(
+                    item: Binding(
+                        get: { choosingFor },
+                        set: { next in
+                            if let next {
+                                guard router.sheetCoordinator.presentSheet(id: "sidebar-project-\(next)") else { return }
+                                choosingFor = next
+                            } else {
+                                if let current = choosingFor {
+                                    router.sheetCoordinator.dismissSheet(id: "sidebar-project-\(current)")
+                                }
+                                choosingFor = nil
+                            }
+                        }
+                    ),
+                    onDismiss: {
+                        if let current = choosingFor {
+                            router.sheetCoordinator.dismissSheet(id: "sidebar-project-\(current)")
+                        }
+                        choosingFor = nil
+                    }
+                ) { action in
+                    ProjectChooser(store: stores.projects, connection: stores.connection, selected: nil, home: false, allowsAll: false) { project in
+                        if let project {
+                            switch action {
+                            case .work: router.push(.projectWork(projectId: project.id))
+                            case .newSession: router.push(.newProjectSession(projectId: project.id, projectName: project.name))
+                            }
+                        }
+                    }
+                    .onDisappear {
+                        router.sheetCoordinator.dismissSheet(id: "sidebar-project-\(action)")
+                    }
+                }
+                .sheet(
+                    isPresented: Binding(
+                        get: { showingRecent },
+                        set: { next in
+                            if next {
+                                guard router.sheetCoordinator.presentSheet(id: "sidebar-recent") else { return }
+                                showingRecent = true
+                            } else {
+                                router.sheetCoordinator.dismissSheet(id: "sidebar-recent")
+                                showingRecent = false
+                            }
+                        }
+                    ),
+                    onDismiss: {
+                        router.sheetCoordinator.dismissSheet(id: "sidebar-recent")
+                        showingRecent = false
+                    }
+                ) {
+                    RecentSessionsSheet(
+                        projects: stores.projects,
+                        workspaceContext: ProjectWorkspaceContext(
+                            notifications: stores.notifications.state.items,
+                            readNotificationIds: stores.notifications.state.readIds,
+                            lastReadAt: stores.notifications.state.lastReadAt,
+                            approvals: stores.inbox.state.approvals,
+                            estopActive: stores.halt.state.estop.active
+                        ),
+                        onOpenSession: { project, session in
+                            router.sheetCoordinator.dismissSheet(id: "sidebar-recent")
+                            showingRecent = false
+                            onOpenSession(project.id, project.name, session.id)
+                        },
+                        onClose: {
+                            router.sheetCoordinator.dismissSheet(id: "sidebar-recent")
+                            showingRecent = false
+                        }
+                    )
+                    .onDisappear {
+                        router.sheetCoordinator.dismissSheet(id: "sidebar-recent")
+                    }
+                }
+                .sheet(
+                    isPresented: Binding(
+                        get: { searching },
+                        set: { next in
+                            if next {
+                                guard router.sheetCoordinator.presentSheet(id: "sidebar-search") else { return }
+                                searching = true
+                            } else {
+                                router.sheetCoordinator.dismissSheet(id: "sidebar-search")
+                                searching = false
+                            }
+                        }
+                    ),
+                    onDismiss: {
+                        router.sheetCoordinator.dismissSheet(id: "sidebar-search")
+                        searching = false
+                    }
+                ) {
+                    TranscriptSearch(store: stores.projects, connection: stores.connection) { session, project in
+                        router.sheetCoordinator.dismissSheet(id: "sidebar-search")
+                        searching = false
+                        onOpenSession(project.id, project.name, session.id)
+                    }
+                    .onDisappear {
+                        router.sheetCoordinator.dismissSheet(id: "sidebar-search")
+                    }
+                }
+        }
+    }
+
     @State private var layoutState = NaraLayoutFoldState()
+    @State private var hasExpandedQuestionDock = false
+    @State private var sidebarShowingRecent = false
+    @State private var sidebarSearching = false
+    @State private var sidebarChoosingFor: SidebarProjectAction?
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
+
+    private var isOnChat: Bool {
+        switch router.selectedTab {
+        case .home:
+            guard let last = router.homePath.last else { return true }
+            switch last {
+            case .projectSession, .newProjectSession:
+                return true
+            default:
+                return false
+            }
+        case .projects:
+            guard let last = router.projectsPath.last else { return false }
+            switch last {
+            case .projectSession, .newProjectSession:
+                return true
+            default:
+                return false
+            }
+        case .confirmations, .bots:
+            return false
+        }
+    }
+
+    private var activeSessionContext: (projectId: String, projectName: String, sessionId: String, title: String)? {
+        let route: AppRoute?
+        switch router.selectedTab {
+        case .home: route = router.homePath.last
+        case .projects: route = router.projectsPath.last
+        case .confirmations, .bots: route = nil
+        }
+        if case .projectSession(let projectId, let sessionId, let projectName, let initialTitle)? = route {
+            return (projectId: projectId, projectName: projectName, sessionId: sessionId, title: initialTitle)
+        }
+        return nil
+    }
 
     private var isVerticalSizeCompact: Bool {
         #if os(iOS)
@@ -211,8 +373,11 @@ public struct RootView: View {
                     width: next.width,
                     height: next.height,
                     isVerticalSizeCompact: next.isVerticalSizeCompact,
-                    isOnChat: router.selectedTab == .home
+                    isOnChat: isOnChat
                 )
+            }
+            .onPreferenceChange(NaraExpandedQuestionDockPreferenceKey.self) { expanded in
+                hasExpandedQuestionDock = expanded
             }
             .environment(\.naraLayoutTier, tier)
             .environment(\.naraIsCompactLandscape, isCompactLandscape)
@@ -371,13 +536,15 @@ public struct RootView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let visibility = router.shellVisibility(layout: layout, keyboardVisible: keyboardVisible)
         let sidebarWidth = tier.sidebarWidth(containerWidth: containerSize.width)
-        let showsTabs = visibility == .tabs && !isCompactLandscape && tier == .phone
-        let showsAdaptiveStrip = tier != .phone && !isCompactLandscape
+        let hidesTabsForCompactQuestion = isCompactLandscape && isOnChat && hasExpandedQuestionDock
+        let showsTabs = visibility == .tabs && tier == .phone && !hidesTabsForCompactQuestion
+        let showsAdaptiveStrip = tier != .phone
+        let rightPanelId = layoutState.effectiveRightPanelId
 
         return ZStack(alignment: .leading) {
             HStack(spacing: 0) {
                 if let sidebarWidth {
-                    adaptiveSidebar(palette: palette)
+                    adaptiveSidebar(presentation: .rail)
                         .frame(width: sidebarWidth)
                     Rectangle()
                         .fill(palette.line)
@@ -386,7 +553,7 @@ public struct RootView: View {
 
                 VStack(spacing: 0) {
                     if showsAdaptiveStrip {
-                        adaptiveControlStrip(tier: tier, palette: palette)
+                        adaptiveControlStrip(tier: tier, rightPanelOpen: rightPanelId != nil, palette: palette)
                     }
                     topShellBanner
                     tabContent(layout: layout, visibility: visibility)
@@ -407,7 +574,7 @@ public struct RootView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if tier.docksRightPanelInline, let panelId = layoutState.activeRightPanel {
+                if tier.docksRightPanelInline, let panelId = rightPanelId {
                     Rectangle()
                         .fill(palette.line)
                         .frame(width: AgentFlowBorder.hairline)
@@ -422,14 +589,14 @@ public struct RootView: View {
                     .onTapGesture {
                         layoutState.setLeftDrawerOpen(false)
                     }
-                adaptiveSidebar(palette: palette)
+                adaptiveSidebar(presentation: .overlayDrawer)
                     .frame(width: min(NaraLayoutTier.drawerMaxWidth, max(0, containerSize.width - NaraLayoutTier.narrowOverlayMargin)))
                     .transition(.move(edge: .leading))
                     .zIndex(2)
             }
 
-            if !tier.docksRightPanelInline && tier != .phone && !isCompactLandscape,
-               let panelId = layoutState.activeRightPanel {
+            if !tier.docksRightPanelInline && tier != .phone,
+               let panelId = rightPanelId {
                 ZStack(alignment: .trailing) {
                     palette.scrim
                         .ignoresSafeArea()
@@ -443,6 +610,14 @@ public struct RootView: View {
                 .zIndex(3)
             }
         }
+        .modifier(SidebarSheetsModifier(
+            router: router,
+            stores: stores,
+            choosingFor: $sidebarChoosingFor,
+            showingRecent: $sidebarShowingRecent,
+            searching: $sidebarSearching,
+            onOpenSession: openProjectSession
+        ))
         .screenBackground(palette, surface: router.selectedTab == .home ? palette.homeCanvas : palette.bg, regions: .all)
         .onChange(of: stores.projects.state.projects, initial: true) { _, projects in
             router.reconcileProjects(Set(projects.map(\.id)))
@@ -478,6 +653,11 @@ public struct RootView: View {
             }
         }
         .onChange(of: router.homePath) { oldPath, newPath in
+            if oldPath != newPath {
+                layoutState.didChangeConversation()
+            }
+        }
+        .onChange(of: router.projectsPath) { oldPath, newPath in
             if oldPath != newPath {
                 layoutState.didChangeConversation()
             }
@@ -793,7 +973,7 @@ public struct RootView: View {
         }
     }
 
-    private func adaptiveControlStrip(tier: NaraLayoutTier, palette: AgentFlowPalette) -> some View {
+    private func adaptiveControlStrip(tier: NaraLayoutTier, rightPanelOpen: Bool, palette: AgentFlowPalette) -> some View {
         HStack(spacing: AgentFlowSpace.u2) {
             if tier == .narrow {
                 Button {
@@ -811,11 +991,11 @@ public struct RootView: View {
             }
             Spacer(minLength: 0)
             Button {
-                layoutState.toggleRightPanel("overview")
+                layoutState.toggleOverview()
             } label: {
                 Image(systemName: "sidebar.right")
                     .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
-                    .foregroundStyle(layoutState.activeRightPanel != nil ? palette.fg : palette.fg2)
+                    .foregroundStyle(rightPanelOpen ? palette.fg : palette.fg2)
                     .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
                     .contentShape(Rectangle())
             }
@@ -828,7 +1008,7 @@ public struct RootView: View {
         .background(palette.bg)
     }
 
-    private func adaptiveSidebar(palette: AgentFlowPalette) -> some View {
+    private func adaptiveSidebar(presentation: HomeQuickAccessSheet.Presentation) -> some View {
         HomeQuickAccessSheet(
             items: HomeQuickAccessItem.items(
                 unreadCount: stores.notifications.state.unreadCount,
@@ -858,14 +1038,22 @@ public struct RootView: View {
                 router.push(.appUpdates)
             },
             selectedAccount: stores.orchestrator.state.selectedModel?.isDefaultReset == true ? nil : stores.orchestrator.state.selectedModel?.accountId,
-            workspaceAvailable: stores.connection.state.activeProfile != nil
+            workspaceAvailable: stores.connection.state.activeProfile != nil,
+            presentation: presentation
         )
-        .background(palette.s1)
     }
 
     private func handleAdaptiveQuickAccess(_ action: HomeQuickAccessAction) {
         switch action {
-        case .recent, .projects:
+        case .recent:
+            guard stores.connection.state.activeProfile != nil else {
+                router.isPairingPresented = true
+                return
+            }
+            if router.sheetCoordinator.presentSheet(id: "sidebar-recent") {
+                sidebarShowingRecent = true
+            }
+        case .projects:
             openProjects()
         case .workflow:
             router.push(.workflowSettings)
@@ -874,9 +1062,28 @@ public struct RootView: View {
         case .diagnostics:
             router.push(.healthStudio)
         case .changes, .compose, .newTask:
-            openProjects()
+            guard stores.connection.state.activeProfile != nil else {
+                router.isPairingPresented = true
+                return
+            }
+            let intent: SidebarProjectAction = action == .changes ? .work : .newSession
+            if router.selectedTab == .home,
+               let project = stores.projects.state.projects.first(where: { $0.id == stores.orchestrator.state.selectedProjectId }) {
+                switch intent {
+                case .work: router.push(.projectWork(projectId: project.id))
+                case .newSession: router.push(.newProjectSession(projectId: project.id, projectName: project.name))
+                }
+            } else if router.sheetCoordinator.presentSheet(id: "sidebar-project-\(intent)") {
+                sidebarChoosingFor = intent
+            }
         case .search:
-            projectDrawerSearch = true
+            guard stores.connection.state.activeProfile != nil else {
+                router.isPairingPresented = true
+                return
+            }
+            if router.sheetCoordinator.presentSheet(id: "sidebar-search") {
+                sidebarSearching = true
+            }
         case .bots:
             openBots()
         case .approvals:
@@ -899,13 +1106,29 @@ public struct RootView: View {
     }
 
     private func adaptiveRightPanel(panelId: String, palette: AgentFlowPalette) -> some View {
+        let hostResourcesState = stores.hostResources.state
         let hostLine = HostIdentityLine.text(
             profile: stores.connection.state.activeProfile,
-            hostName: stores.hostResources.state.hostResources?.hostName
+            hostName: hostResourcesState.hostResources?.hostName
         )
+        let activeSession = activeSessionContext
+        let currentProjectId = activeSession?.projectId ?? router.projectDetailId ?? stores.orchestrator.state.selectedProjectId
+        let matchedProject = currentProjectId.flatMap { id in
+            stores.projects.state.projects.first { $0.id == id }
+        }
+        let matchedSession = activeSession.flatMap { ctx in
+            matchedProject?.sessions.first { $0.id == ctx.sessionId }
+        }
+        let visiblePressure = hostResourcesState.visiblePressureKind(now: Date())
+        let pressureAlert = visiblePressure.flatMap {
+            HostResourcesFormatter.formatPressureAlert(hostResourcesState.hostResources, kind: $0, compact: false)
+        }
+        let pendingApprovals = stores.inbox.state.approvals.count
+        let runningSessionCount = stores.projects.state.projects.flatMap(\.sessions).filter { $0.isActiveTurn }.count
+
         return VStack(spacing: 0) {
             NaraHead(
-                title: panelId == "overview" ? "오른쪽 목록" : panelId,
+                title: panelId == "overview" ? "한눈에 보기" : panelId,
                 actions: [
                     NaraHeadAction(
                         id: "nara-right-panel-close",
@@ -918,40 +1141,76 @@ public struct RootView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     if let hostLine, !hostLine.isEmpty {
-                        NaraRow(title: hostLine, state: .normal) {
+                        NaraRow(
+                            title: hostLine,
+                            trailingText: hostResourcesState.isOffline ? "연결 끊김" : nil,
+                            state: .normal
+                        ) {
                             Image(systemName: "desktopcomputer")
                                 .foregroundStyle(palette.fg2)
                         }
                     }
-                    NaraRow(
-                        title: "확인",
-                        badgeCount: stores.board.state.titleCount,
-                        action: { router.selectedTab = .confirmations }
-                    ) {
-                        Image(systemName: "checkmark.shield")
-                            .foregroundStyle(palette.fg2)
+
+                    if let pressureAlert {
+                        let detail = [pressureAlert.reason, pressureAlert.metrics]
+                            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                            .joined(separator: "\n")
+                        NaraNote(
+                            message: pressureAlert.title,
+                            reason: detail.isEmpty ? nil : detail,
+                            tone: .neutral
+                        )
                     }
-                    NaraRow(
-                        title: "프로젝트",
-                        trailingText: "\(stores.projects.state.projects.count)",
-                        action: openProjects
-                    ) {
-                        Image(systemName: "folder")
-                            .foregroundStyle(palette.fg2)
+
+                    HostServersSectionView(
+                        servers: hostResourcesState.servers,
+                        currentProjectId: currentProjectId
+                    )
+
+                    if let activeSession {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                            SectionHeading(text: "현재 대화")
+                            NaraRow(
+                                title: matchedSession?.title ?? activeSession.title,
+                                subtitle: activeSession.projectName,
+                                trailingText: matchedSession?.statusLabelKo,
+                                state: matchedSession?.statusTone == .done ? .done : .normal
+                            ) {
+                                Image(systemName: "bubble.left")
+                                    .foregroundStyle(palette.fg2)
+                            }
+                            if let model = matchedSession?.model, !model.isEmpty {
+                                NaraRow(
+                                    title: model,
+                                    subtitle: matchedSession?.provider,
+                                    state: .normal
+                                ) {
+                                    Image(systemName: "cpu")
+                                        .foregroundStyle(palette.fg2)
+                                }
+                            }
+                        }
                     }
-                    NaraRow(
-                        title: "사용량",
-                        action: { router.isUsagePresented = true }
-                    ) {
-                        Image(systemName: "chart.bar")
-                            .foregroundStyle(palette.fg2)
-                    }
-                    NaraRow(
-                        title: "설정",
-                        action: { router.push(.settings) }
-                    ) {
-                        Image(systemName: "gearshape")
-                            .foregroundStyle(palette.fg2)
+
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        SectionHeading(text: "진행 상태")
+                        NaraRow(
+                            title: "실행 중인 대화",
+                            trailingText: "\(runningSessionCount)",
+                            state: .normal
+                        ) {
+                            Image(systemName: "bolt")
+                                .foregroundStyle(palette.fg2)
+                        }
+                        NaraRow(
+                            title: "기다리는 승인",
+                            trailingText: "\(pendingApprovals)",
+                            state: .normal
+                        ) {
+                            Image(systemName: "checkmark.shield")
+                                .foregroundStyle(palette.fg2)
+                        }
                     }
                 }
                 .padding(.horizontal, AgentFlowSpace.u3)

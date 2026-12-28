@@ -1,6 +1,11 @@
 import AgentFlowDomain
 import SwiftUI
 
+public enum NaraQuestionDockKey: Hashable, Sendable {
+    case respond(requestId: String)
+    case a2ui(messageId: String, blockId: String)
+}
+
 public struct NaraRecommendedLabel: Equatable, Sendable {
     public let label: String
     public let isRecommended: Bool
@@ -327,7 +332,10 @@ public struct NaraQuestionDockState: Equatable, Sendable {
         }
         let resolved = question.options.first { $0.label == trimmed }?.id ?? trimmed
         if question.multiSelect {
-            var merged = savedSelection
+            var merged: [String] = []
+            for value in savedSelection where !merged.contains(value) {
+                merged.append(value)
+            }
             if !merged.contains(resolved) {
                 merged.append(resolved)
             }
@@ -484,6 +492,23 @@ public struct NaraQuestionDockState: Equatable, Sendable {
         }
     }
 
+    public static func maxCardBodyHeight(
+        viewportHeight: CGFloat,
+        isPhone: Bool,
+        isCompactLandscape: Bool
+    ) -> CGFloat {
+        if isCompactLandscape {
+            if viewportHeight > 0 {
+                return max(56, min(208, viewportHeight - 176))
+            }
+            return 208
+        }
+        if isPhone {
+            return viewportHeight > 0 ? min(400, max(160, viewportHeight * 0.46)) : 400
+        }
+        return viewportHeight > 0 ? min(430, max(180, viewportHeight * 0.50)) : 430
+    }
+
     public static func maxOptionListHeight(
         viewportHeight: CGFloat,
         isPhone: Bool,
@@ -553,7 +578,9 @@ public struct NaraQuestionDock: View {
     private let payload: NaraQuestionDockPayload
     @Binding private var state: NaraQuestionDockState
     private let isLocked: Bool
+    private let isSendLocked: Bool
     private let isSending: Bool
+    private let isStopping: Bool
     private let phaseNotice: String?
     private let phaseIsFailure: Bool
     private let blockedReason: String?
@@ -564,6 +591,7 @@ public struct NaraQuestionDock: View {
     private let onToggleOption: ((String, String) -> Void)?
     private let onUpdateText: ((String, String) -> Void)?
     private let onSubmit: (NaraQuestionAdvanceResult) -> Void
+    private let onStop: (() -> Void)?
     private let onDismiss: (() -> Void)?
     @FocusState private var focusedQuestionId: String?
 
@@ -571,7 +599,9 @@ public struct NaraQuestionDock: View {
         payload: NaraQuestionDockPayload,
         state: Binding<NaraQuestionDockState>,
         isLocked: Bool = false,
+        isSendLocked: Bool = false,
         isSending: Bool = false,
+        isStopping: Bool = false,
         isFailed: Bool = false,
         phaseNotice: String? = nil,
         phaseIsFailure: Bool = false,
@@ -582,12 +612,15 @@ public struct NaraQuestionDock: View {
         onToggleOption: ((String, String) -> Void)? = nil,
         onUpdateText: ((String, String) -> Void)? = nil,
         onSubmit: @escaping (NaraQuestionAdvanceResult) -> Void,
+        onStop: (() -> Void)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         self.payload = payload
         self._state = state
         self.isLocked = isLocked
+        self.isSendLocked = isSendLocked
         self.isSending = isSending
+        self.isStopping = isStopping
         self.isFailed = isFailed
         self.phaseNotice = phaseNotice
         self.phaseIsFailure = phaseIsFailure
@@ -598,6 +631,7 @@ public struct NaraQuestionDock: View {
         self.onToggleOption = onToggleOption
         self.onUpdateText = onUpdateText
         self.onSubmit = onSubmit
+        self.onStop = onStop
         self.onDismiss = onDismiss
     }
 
@@ -609,17 +643,29 @@ public struct NaraQuestionDock: View {
         layoutTier == .phone
     }
 
-    private var acceptsInput: Bool {
-        !isLocked && !isSending && blockedReason == nil
+    private var acceptsEdit: Bool {
+        !isLocked && !isSending
+    }
+
+    private var acceptsSubmit: Bool {
+        acceptsEdit && !isSendLocked
+    }
+
+    private var horizontalCardInset: CGFloat {
+        isPhone ? AgentFlowSpace.u3 : AgentFlowSpace.u5
     }
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let dockShape = UnevenRoundedRectangle(
+        let cardShape = UnevenRoundedRectangle(
             topLeadingRadius: AgentFlowRadius.xl,
             bottomLeadingRadius: 0,
             bottomTrailingRadius: 0,
             topTrailingRadius: AgentFlowRadius.xl,
+            style: .continuous
+        )
+        let inputShape = RoundedRectangle(
+            cornerRadius: AgentFlowRadius.lg,
             style: .continuous
         )
         Group {
@@ -631,13 +677,21 @@ public struct NaraQuestionDock: View {
                     NaraNote(message: message, tone: .neutral)
                         .accessibilityIdentifier("nara-question-dock-closed")
                 }
-            } else if state.isCollapsed, let question = state.currentQuestion(in: payload) {
-                collapsedBar(question: question, palette: palette, shape: dockShape)
             } else if let question = state.currentQuestion(in: payload) {
-                expandedDock(question: question, palette: palette, shape: dockShape)
+                VStack(spacing: 0) {
+                    if state.isCollapsed {
+                        collapsedBar(question: question, palette: palette, shape: cardShape)
+                            .padding(.horizontal, horizontalCardInset)
+                    } else {
+                        expandedCard(question: question, palette: palette, shape: cardShape)
+                            .padding(.horizontal, horizontalCardInset)
+                    }
+                    sharedInputRow(question: question, palette: palette, shape: inputShape)
+                }
+                .padding(.horizontal, isPhone ? AgentFlowSpace.u2 : 0)
             }
         }
-        .onChange(of: acceptsInput, initial: true) { _, accepts in
+        .onChange(of: acceptsEdit, initial: true) { _, accepts in
             if SafeTextInput.shouldClearFocus(isLocked: !accepts) {
                 focusedQuestionId = nil
             }
@@ -679,14 +733,14 @@ public struct NaraQuestionDock: View {
         .accessibilityIdentifier("nara-question-dock-toggle")
     }
 
-    private func expandedDock(
+    private func expandedCard(
         question: NaraQuestionItem,
         palette: AgentFlowPalette,
         shape: UnevenRoundedRectangle
     ) -> some View {
         let total = payload.questions.count
         let step = state.clampedStepIndex(in: payload)
-        let maxListHeight = NaraQuestionDockState.maxOptionListHeight(
+        let maxBodyHeight = NaraQuestionDockState.maxCardBodyHeight(
             viewportHeight: viewportHeight,
             isPhone: isPhone,
             isCompactLandscape: isCompactLandscape
@@ -695,7 +749,7 @@ public struct NaraQuestionDock: View {
         let isDimmed = state.isSingleSelectDimmed(for: question)
         let values = state.effectiveAnswerValues(for: question)
 
-        return VStack(alignment: .leading, spacing: isCompactLandscape ? AgentFlowSpace.u1 : AgentFlowSpace.u2) {
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: AgentFlowSpace.u1) {
                 Text(state.headerTitle(in: payload))
                     .font(AgentFlowFont.xxs.weight(.medium))
@@ -748,71 +802,72 @@ public struct NaraQuestionDock: View {
                 .accessibilityIdentifier("nara-question-dock-toggle")
             }
 
-            if let title = payload.title, step == 0, !isCompactLandscape {
-                Text(verbatim: title)
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg3)
-                    .lineLimit(1)
-            }
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: isCompactLandscape ? AgentFlowSpace.u1 : AgentFlowSpace.u2) {
+                    if let title = payload.title, step == 0, !isCompactLandscape {
+                        Text(verbatim: title)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .lineLimit(1)
+                    }
 
-            Text(verbatim: question.prompt)
-                .font(AgentFlowFont.ui.weight(.semibold))
-                .foregroundStyle(palette.fg)
-                .fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: question.prompt)
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                        .fixedSize(horizontal: false, vertical: true)
 
-            if !question.options.isEmpty {
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                        ForEach(question.options) { option in
-                            optionRow(
-                                option: option,
-                                question: question,
-                                isSelected: values.contains(option.id),
-                                isDimmed: isDimmed,
-                                palette: palette
-                            )
+                    if !question.options.isEmpty {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                            ForEach(question.options) { option in
+                                optionRow(
+                                    option: option,
+                                    question: question,
+                                    isSelected: values.contains(option.id),
+                                    isDimmed: isDimmed,
+                                    palette: palette
+                                )
+                            }
                         }
                     }
+
+                    if let toast = state.toastMessage, !toast.isEmpty {
+                        Text(verbatim: toast)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("nara-question-dock-toast")
+                    }
+
+                    if state.hasInvalidNumber(in: question) {
+                        Text(question.numberFormat == .integer
+                            ? "정수를 입력해 주세요. 예: 3 또는 1,000"
+                            : "숫자를 입력해 주세요. 예: 2.5 또는 1,000")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.failed)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if let phaseNotice, !phaseNotice.isEmpty {
+                        Text(verbatim: phaseNotice)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(phaseIsFailure ? palette.failed : palette.fg3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if let blockedReason, !blockedReason.isEmpty {
+                        Text(verbatim: blockedReason)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                .frame(maxHeight: maxListHeight)
+                .padding(.bottom, isCompactLandscape ? AgentFlowSpace.u1_5 : AgentFlowSpace.u2)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-
-            if let toast = state.toastMessage, !toast.isEmpty {
-                Text(verbatim: toast)
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg3)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("nara-question-dock-toast")
-            }
-
-            if state.hasInvalidNumber(in: question) {
-                Text(question.numberFormat == .integer
-                    ? "정수를 입력해 주세요. 예: 3 또는 1,000"
-                    : "숫자를 입력해 주세요. 예: 2.5 또는 1,000")
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.failed)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if let phaseNotice, !phaseNotice.isEmpty {
-                Text(verbatim: phaseNotice)
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(phaseIsFailure ? palette.failed : palette.fg3)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if let blockedReason, !blockedReason.isEmpty {
-                Text(verbatim: blockedReason)
-                    .font(AgentFlowFont.xxs)
-                    .foregroundStyle(palette.fg3)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            freeTextAndActions(question: question, palette: palette)
+            .frame(maxHeight: maxBodyHeight)
         }
         .padding(.horizontal, horizontalPad)
         .padding(.top, isCompactLandscape ? AgentFlowSpace.u1 : AgentFlowSpace.u1_5)
-        .padding(.bottom, isCompactLandscape ? AgentFlowSpace.u1_5 : AgentFlowSpace.u2_5)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(palette.lift))
     }
@@ -871,14 +926,15 @@ public struct NaraQuestionDock: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!acceptsInput)
+        .disabled(!acceptsEdit)
         .accessibilityAddTraits(isSelected && !isDimmed ? .isSelected : [])
         .accessibilityIdentifier("session-question-option-\(option.id)")
     }
 
-    private func freeTextAndActions(
+    private func sharedInputRow(
         question: NaraQuestionItem,
-        palette: AgentFlowPalette
+        palette: AgentFlowPalette,
+        shape: RoundedRectangle
     ) -> some View {
         let placeholder: String = {
             if !question.allowsFreeText { return NaraQuestionDockCopy.selectOnlyPlaceholder }
@@ -886,43 +942,52 @@ public struct NaraQuestionDock: View {
                 ? NaraQuestionDockCopy.freeTextOnlyPlaceholder
                 : NaraQuestionDockCopy.freeTextPlaceholder
         }()
-        let canPressPrimary = acceptsInput && state.canAdvanceOrSubmit(in: payload)
+        let isLast = state.isLastStep(in: payload)
+        let isFieldEditable = question.allowsFreeText && acceptsEdit
+        let canPressPrimary: Bool = {
+            guard state.canAdvanceOrSubmit(in: payload) else { return false }
+            return isLast ? acceptsSubmit : acceptsEdit
+        }()
         let primaryLabel: String = {
             if isSending { return NaraQuestionDockCopy.sendingAction }
-            if isFailed && state.isLastStep(in: payload) { return NaraQuestionDockCopy.retryAction }
+            if isFailed && isLast { return NaraQuestionDockCopy.retryAction }
             return state.primaryButtonTitle(in: payload)
         }()
+        let wellColor = colorScheme == .light ? palette.bg : palette.sunk
+        let inputPadH = isPhone ? AgentFlowSpace.u3 : AgentFlowSpace.u4
+        let inputPadTop = isCompactLandscape ? AgentFlowSpace.u1 : AgentFlowSpace.u2_5
+        let inputPadBottom = isCompactLandscape ? AgentFlowSpace.u1 : AgentFlowSpace.u1
 
-        return VStack(alignment: .leading, spacing: isCompactLandscape ? AgentFlowSpace.u1 : AgentFlowSpace.u2) {
-            if question.allowsFreeText {
-                TextField(
-                    placeholder,
-                    text: SafeTextInput.binding(
-                        get: { state.freeText[question.id] ?? "" },
-                        set: { value in
-                            state.setFreeText(value, in: question)
-                            onUpdateText?(question.id, value)
-                        },
-                        isLocked: !acceptsInput
-                    ),
-                    axis: isCompactLandscape ? .horizontal : .vertical
-                )
-                .lineLimit(isCompactLandscape ? 1...1 : 1...3)
-                .textFieldStyle(.plain)
-                .font(AgentFlowFont.ui)
-                .foregroundStyle(palette.fg)
-                .focused($focusedQuestionId, equals: question.id)
-                .padding(.horizontal, AgentFlowSpace.u3)
-                .padding(.vertical, AgentFlowSpace.u1_5)
-                .frame(minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.wellOrSunk))
-                .safeTextInputLocked(!acceptsInput, isFocused: focusedQuestionId == question.id) {
-                    if focusedQuestionId == question.id {
-                        focusedQuestionId = nil
-                    }
+        return VStack(alignment: .leading, spacing: isCompactLandscape ? AgentFlowSpace.u1 : AgentFlowSpace.u1_5) {
+            TextField(
+                placeholder,
+                text: SafeTextInput.binding(
+                    get: { question.allowsFreeText ? (state.freeText[question.id] ?? "") : "" },
+                    set: { value in
+                        guard question.allowsFreeText else { return }
+                        state.setFreeText(value, in: question)
+                        onUpdateText?(question.id, value)
+                    },
+                    isLocked: !isFieldEditable
+                ),
+                axis: isCompactLandscape ? .horizontal : .vertical
+            )
+            .lineLimit(isCompactLandscape ? 1...1 : 1...3)
+            .textFieldStyle(.plain)
+            .font(AgentFlowFont.ui)
+            .foregroundStyle(question.allowsFreeText ? palette.fg : palette.fg3)
+            .focused($focusedQuestionId, equals: question.id)
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u1_5)
+            .frame(minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(wellColor))
+            .disabled(!isFieldEditable)
+            .safeTextInputLocked(!isFieldEditable, isFocused: focusedQuestionId == question.id) {
+                if focusedQuestionId == question.id {
+                    focusedQuestionId = nil
                 }
-                .accessibilityIdentifier("session-question-text-\(question.id)")
             }
+            .accessibilityIdentifier("session-question-text-\(question.id)")
 
             HStack(spacing: AgentFlowSpace.u2) {
                 if showsDismiss, let onDismiss {
@@ -931,10 +996,27 @@ public struct NaraQuestionDock: View {
                         onDismiss()
                     }
                     .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
-                    .disabled(!acceptsInput)
+                    .disabled(!acceptsSubmit)
                     .accessibilityIdentifier("session-question-dismiss")
                 }
                 Spacer(minLength: 0)
+                if payload.isRespond, let onStop {
+                    Button {
+                        focusedQuestionId = nil
+                        onStop()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                            .foregroundStyle(palette.stopFg)
+                            .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
+                            .background(Circle().fill(palette.stopBg))
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isStopping)
+                    .accessibilityLabel("멈추기")
+                    .accessibilityIdentifier("session-question-stop")
+                }
                 Button {
                     focusedQuestionId = nil
                     let result = state.advanceOrSubmit(in: payload)
@@ -950,11 +1032,10 @@ public struct NaraQuestionDock: View {
                 .accessibilityIdentifier("session-question-send")
             }
         }
-    }
-}
-
-private extension AgentFlowPalette {
-    var wellOrSunk: Color {
-        sunk
+        .padding(.horizontal, inputPadH)
+        .padding(.top, inputPadTop)
+        .padding(.bottom, inputPadBottom)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(palette.lift))
     }
 }

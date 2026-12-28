@@ -30,7 +30,8 @@ public enum NaraLayoutTier: Int, Comparable, CaseIterable, Sendable, Equatable {
         height: CGFloat,
         isVerticalSizeCompact: Bool = false
     ) -> Bool {
-        isVerticalSizeCompact || (height > 0 && height <= compactLandscapeMaxHeight)
+        _ = isVerticalSizeCompact
+        return height > 0 && height <= compactLandscapeMaxHeight
     }
 
     public static func isShortViewport(
@@ -134,7 +135,15 @@ public struct NaraLayoutFoldState: Equatable, Sendable {
     }
 
     public var showsBottomTabs: Bool {
-        tier == .phone && !isCompactLandscape
+        tier == .phone
+    }
+
+    public func showsBottomTabs(hasExpandedAskOrQuestion: Bool) -> Bool {
+        tier == .phone && !(isCompactLandscape && hasExpandedAskOrQuestion)
+    }
+
+    public var effectiveRightPanelId: String? {
+        activeRightPanel ?? (isOverviewOpen ? "overview" : nil)
     }
 
     public var hidesAuxChrome: Bool {
@@ -223,6 +232,7 @@ public struct NaraLayoutFoldState: Equatable, Sendable {
     public mutating func closeRightPanel() {
         savedRightPanel = nil
         activeRightPanel = nil
+        isOverviewOpen = false
     }
 
     public mutating func toggleOverview() {
@@ -282,5 +292,13 @@ public extension EnvironmentValues {
     var naraIsCompactLandscape: Bool {
         get { self[NaraIsCompactLandscapeKey.self] }
         set { self[NaraIsCompactLandscapeKey.self] = newValue }
+    }
+}
+
+public struct NaraExpandedQuestionDockPreferenceKey: PreferenceKey {
+    public static let defaultValue = false
+
+    public static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
     }
 }

@@ -12,6 +12,7 @@ public struct EvidenceListView: View {
     @Environment(\.projectWorkspaceContext) private var envWorkspaceContext
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @Environment(\.providerDirectory) private var providers
+    @Environment(\.naraLayoutTier) private var layoutTier
     private let board: BoardStore
     private let projects: ProjectsStore?
     private let connection: ConnectionStore
@@ -92,12 +93,13 @@ public struct EvidenceListView: View {
                 ? selected
                 : nil
         }
+        let effectiveProjectListWidth: CGFloat? = layoutTier == .phone ? projectListWidth : nil
         HStack(spacing: 0) {
-            if activeSelection == nil || projectListWidth != nil {
+            if activeSelection == nil || effectiveProjectListWidth != nil {
                 pane(selection: nil, projects: projectItems, runs: allRuns, palette: palette)
-                    .frame(width: projectListWidth)
+                    .frame(width: effectiveProjectListWidth)
             }
-            if projectListWidth != nil {
+            if effectiveProjectListWidth != nil {
                 Divider().overlay(palette.line)
             }
             if let activeSelection {
@@ -181,9 +183,10 @@ public struct EvidenceListView: View {
             readNotificationIds: activeContext.readNotificationIds,
             lastReadAt: activeContext.lastReadAt
         )
+        let effectiveProjectListWidth: CGFloat? = layoutTier == .phone ? projectListWidth : nil
         return VStack(spacing: 0) {
-            if projectListWidth == nil || activeSelection == nil {
-                if activeSelection == nil, !work, let onOpenDrawer {
+            if effectiveProjectListWidth == nil || activeSelection == nil {
+                if activeSelection == nil, !work, let onOpenDrawer, layoutTier == .phone {
                     HStack(spacing: AgentFlowSpace.u2) {
                         WorkspaceMenuButton(hasAttentionDot: unreadCount > 0 || qaPendingCount > 0, estopActive: estopActive) {
                             searchFocused = false
@@ -264,7 +267,7 @@ public struct EvidenceListView: View {
                             action: onPair
                         )
                     } else {
-                        if let projError = projects?.state.errorMessage, activeSelection == nil || projectListWidth == nil {
+                        if let projError = projects?.state.errorMessage, activeSelection == nil || effectiveProjectListWidth == nil {
                             RefusalNoticeBanner(title: "프로젝트를 불러오지 못했습니다", detail: projError)
                         }
 
@@ -572,7 +575,7 @@ public struct EvidenceListView: View {
                     if index > 0 {
                         AgentFlowGroupedRowDivider()
                     }
-                    let selected = projectListWidth != nil && project.id == selectedProjectId
+                    let selected = (layoutTier == .phone ? projectListWidth : nil) != nil && project.id == selectedProjectId
                     Button { select(project) } label: {
                         HStack(spacing: AgentFlowSpace.u3) {
                             Image(systemName: project.pinned == true ? "pin" : "folder")

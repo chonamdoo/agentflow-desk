@@ -261,9 +261,9 @@ public struct ProjectSessionView: View {
     var openMovedSession: ((String) -> Void)?
     @State private var submittedChoiceBlockIds: Set<String> = []
     @State private var pendingChoiceBlockId: String?
-    @State private var questionDockStates: [String: NaraQuestionDockState] = [:]
-    @State private var pendingA2UiSummary: (messageId: String, lines: [NaraQuestionAnswerLine])?
-    @State private var settledA2UiSummaries: [String: [NaraQuestionAnswerLine]] = [:]
+    @State private var pendingChoiceDockKey: NaraQuestionDockKey?
+    @State private var questionDockStates: [NaraQuestionDockKey: NaraQuestionDockState] = [:]
+    @State private var lastActiveDockKey: NaraQuestionDockKey?
     @State private var sessionViewportHeight: CGFloat = 0
     @State private var workItemsRefreshToken: UInt64 = 0
     @State private var showRecallSearch = false
@@ -726,8 +726,9 @@ public struct ProjectSessionView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             let dockedRespond = activeRespondQuestion(state: state)
-            let dockedA2Ui = dockedRespond == nil ? activeA2UiQuestion(state: state, disconnected: disconnected) : nil
-            let activeDockKey = dockedRespond?.requestId ?? dockedA2Ui?.payload.id
+            let dockedA2Ui = dockedRespond == nil ? activeA2UiQuestion(state: state) : nil
+            let activeDockKey: NaraQuestionDockKey? = dockedRespond.map { .respond(requestId: $0.requestId) }
+                ?? dockedA2Ui.map { .a2ui(messageId: $0.messageId, blockId: $0.payload.id) }
             let isDockExpanded = activeDockKey.map { !(questionDockStates[$0]?.isCollapsed ?? false) } ?? false
             let hidesAuxForDock = isDockExpanded && (layoutTier == .phone || isCompactLandscape)
 
@@ -759,6 +760,8 @@ public struct ProjectSessionView: View {
                     }
                 }
                 if let dockedRespond {
+                    let respondKey = NaraQuestionDockKey.respond(requestId: dockedRespond.requestId)
+                    let respondArchived = (state.session ?? cachedSession)?.isArchived == true
                     SessionQuestionCard(
                         item: dockedRespond,
                         draft: state.questionDrafts[dockedRespond.requestId] ?? SessionQuestionDraft(),
@@ -768,38 +771,68 @@ public struct ProjectSessionView: View {
                             isConnected: !disconnected,
                             estopActive: estopActive,
                             hostMode: hostMode,
-                            isArchived: state.session?.isArchived == true
+                            isArchived: respondArchived
                         ),
-                        dockState: questionDockBinding(for: dockedRespond.requestId),
+                        isEditLocked: SessionQuestionCard.editLocked(
+                            sessionScope: sessionScope,
+                            estopActive: estopActive,
+                            hostMode: hostMode,
+                            isArchived: respondArchived
+                        ),
+                        dockState: questionDockBinding(for: respondKey),
                         isCompactLandscape: isCompactLandscape,
                         viewportHeight: sessionViewportHeight,
+                        isStopping: state.isInterrupting,
+                        onStop: (canCompose && !disconnected && !state.accessState.isUnavailable && !state.isInterrupting && isTurnInFlight) ? {
+                            requestStopConfirmation(isTurnInFlight: true)
+                        } : nil,
                         send: { store.send($0) }
                     )
                     .frame(maxWidth: layoutTier == .phone ? .infinity : AgentFlowComponentSize.composerMaxWidth)
                     .frame(maxWidth: .infinity)
                     .hidesScrollToEndPill(id: "question-\(dockedRespond.requestId)", while: true)
                 } else if let dockedA2Ui {
+                    let a2uiKey = NaraQuestionDockKey.a2ui(messageId: dockedA2Ui.messageId, blockId: dockedA2Ui.payload.id)
+                    let a2uiEditLocked = isReadonlyScope
+                        || estopActive
+                        || hostMode == .quarantine
+                        || hostMode == .adopting
+                        || (state.session ?? cachedSession)?.isArchived == true
+                        || state.accessState.isUnavailable
+                        || state.isDeleted
+                    let a2uiSendLocked = !canCompose
+                        || disconnected
+                        || isTurnInFlight
+                        || state.isDeleted
+                        || state.isSendBusy
                     NaraQuestionDock(
                         payload: dockedA2Ui.payload,
-                        state: questionDockBinding(for: dockedA2Ui.payload.id),
-                        isLocked: !canCompose || disconnected || state.accessState.isUnavailable,
+                        state: questionDockBinding(for: a2uiKey),
+                        isLocked: a2uiEditLocked,
+                        isSendLocked: a2uiSendLocked,
                         isSending: state.isSendBusy,
+                        blockedReason: a2uiEditLocked
+                            ? (isReadonlyScope ? "보기 전용으로 연결된 기기에서는 질문에 답할 수 없습니다." : nil)
+                            : (disconnected ? "Nara 연결이 끊겨 답을 보낼 수 없습니다. 다시 연결한 뒤 답해 주세요." : nil),
                         isCompactLandscape: isCompactLandscape,
                         viewportHeight: sessionViewportHeight,
                         onSubmit: { result in
-                            guard case .submitMessages(let text) = result else { return }
-                            let currentState = questionDockStates[dockedA2Ui.payload.id] ?? NaraQuestionDockState()
-                            pendingA2UiSummary = (dockedA2Ui.messageId, currentState.answerSummaryLines(for: dockedA2Ui.payload))
+                            guard case .submitMessages(let text) = result, !a2uiSendLocked, !a2uiEditLocked else { return }
+                            pendingChoiceDockKey = a2uiKey
                             pendingChoiceBlockId = dockedA2Ui.messageId
                             store.send(.submitChoice(text))
                         }
                     )
                     .frame(maxWidth: layoutTier == .phone ? .infinity : AgentFlowComponentSize.composerMaxWidth)
                     .frame(maxWidth: .infinity)
-                    .hidesScrollToEndPill(id: "a2ui-question-\(dockedA2Ui.messageId)", while: isDockExpanded)
+                    .hidesScrollToEndPill(id: "a2ui-question-\(dockedA2Ui.messageId)-\(dockedA2Ui.payload.id)", while: isDockExpanded)
                 } else {
                     composerBar(state: state, disconnected: disconnected, palette: palette)
                 }
+            }
+            .preference(key: NaraExpandedQuestionDockPreferenceKey.self, value: activeDockKey != nil && isDockExpanded)
+            .onChange(of: activeDockKey, initial: true) { _, nextKey in
+                captureComposerDraft(for: nextKey)
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sessionViewportHeight = $0 }
@@ -901,11 +934,21 @@ public struct ProjectSessionView: View {
         .modifier(FollowMovedSession(store: store, sessionId: sessionId, open: openMovedSession))
         .onChange(of: state.confirmedChoiceCount) { _, _ in
             if let pending = pendingChoiceBlockId { submittedChoiceBlockIds.insert(pending) }
-            if let pendingSummary = pendingA2UiSummary {
-                settledA2UiSummaries[pendingSummary.messageId] = pendingSummary.lines
-                pendingA2UiSummary = nil
+            if let pendingKey = pendingChoiceDockKey {
+                restoreComposerDraft(for: pendingKey)
+                pendingChoiceDockKey = nil
             }
             pendingChoiceBlockId = nil
+        }
+        .onChange(of: state.questionPhases) { _, phases in
+            for (requestId, phase) in phases {
+                switch phase {
+                case .sent, .closed:
+                    restoreComposerDraft(for: .respond(requestId: requestId))
+                case .sending, .failed:
+                    break
+                }
+            }
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
             liveSurfaceModel.handleScenePhase(newPhase, client: liveSurfaceClient)
@@ -978,8 +1021,8 @@ public struct ProjectSessionView: View {
             showsPushedInfo = false
             workItemsViewModel.clearDrafts()
             questionDockStates.removeAll()
-            pendingA2UiSummary = nil
-            settledA2UiSummaries.removeAll()
+            lastActiveDockKey = nil
+            pendingChoiceDockKey = nil
         }
         .onChange(of: workItemsSheetScopeKey) { _, _ in
             activeWorkItemsDestination = nil
@@ -1326,11 +1369,34 @@ public struct ProjectSessionView: View {
         )
     }
 
-    private func questionDockBinding(for key: String) -> Binding<NaraQuestionDockState> {
+    private func questionDockBinding(for key: NaraQuestionDockKey) -> Binding<NaraQuestionDockState> {
         Binding(
             get: { questionDockStates[key] ?? NaraQuestionDockState() },
             set: { questionDockStates[key] = $0 }
         )
+    }
+
+    private func captureComposerDraft(for key: NaraQuestionDockKey?) {
+        guard key != lastActiveDockKey else { return }
+        lastActiveDockKey = key
+        guard let key else { return }
+        let draft = store.state.composerText
+        guard !draft.isEmpty else { return }
+        var state = questionDockStates[key] ?? NaraQuestionDockState()
+        state.captureComposerDraftIfNeeded(draft)
+        questionDockStates[key] = state
+    }
+
+    private func restoreComposerDraft(for key: NaraQuestionDockKey) {
+        guard var state = questionDockStates[key],
+              let saved = state.takeSavedComposerDraft(),
+              !saved.isEmpty else {
+            return
+        }
+        questionDockStates[key] = state
+        if store.state.composerText.isEmpty {
+            store.send(.updateComposer(saved))
+        }
     }
 
     private func activeRespondQuestion(state: ProjectSessionState) -> SessionUserQuestion? {
@@ -1343,15 +1409,11 @@ public struct ProjectSessionView: View {
     }
 
     private func activeA2UiQuestion(
-        state: ProjectSessionState,
-        disconnected: Bool
+        state: ProjectSessionState
     ) -> (messageId: String, payload: NaraQuestionDockPayload)? {
-        guard canCompose,
-              !disconnected,
-              !state.accessState.isUnavailable,
+        guard !state.accessState.isUnavailable,
               let latestId = ProjectSessionState.latestChoiceMessageId(in: state.messages),
               !submittedChoiceBlockIds.contains(latestId),
-              settledA2UiSummaries[latestId] == nil,
               let latest = state.messages.first(where: { $0.id == latestId }) else {
             return nil
         }
@@ -1369,6 +1431,7 @@ public struct ProjectSessionView: View {
     private func questionCards(after messageId: String?, state: ProjectSessionState, isConnected: Bool) -> some View {
         let dockedId = activeRespondQuestion(state: state)?.requestId
         return ForEach(state.userQuestions.filter { $0.precedingMessageId == messageId && $0.requestId != dockedId }) { item in
+            let respondArchived = state.session?.isArchived == true
             SessionQuestionCard(
                 item: item,
                 draft: state.questionDrafts[item.requestId] ?? SessionQuestionDraft(),
@@ -1378,8 +1441,15 @@ public struct ProjectSessionView: View {
                     isConnected: isConnected,
                     estopActive: estopActive,
                     hostMode: hostMode,
-                    isArchived: state.session?.isArchived == true
+                    isArchived: respondArchived
                 ),
+                isEditLocked: SessionQuestionCard.editLocked(
+                    sessionScope: sessionScope,
+                    estopActive: estopActive,
+                    hostMode: hostMode,
+                    isArchived: respondArchived
+                ),
+                dockState: questionDockBinding(for: .respond(requestId: item.requestId)),
                 send: { store.send($0) }
             )
             .hidesScrollToEndPill(id: "question-\(item.requestId)", while: state.acceptsQuestionInput(item))
@@ -2149,14 +2219,10 @@ public struct ProjectSessionView: View {
 
     @ViewBuilder
     private func coreBlockView(_ core: CoreGenUiBlock, messageId: String, canChoose: Bool) -> some View {
-        if let summaryLines = settledA2UiSummaries[messageId],
-           let surface = core.block.card,
-           NaraQuestionDockPayload.from(surface: surface, blockId: core.block.id) != nil {
-            NaraQuestionSummaryCard(lines: summaryLines)
-        } else if activeRespondQuestion(state: store.state) == nil,
-                  activeA2UiQuestion(state: store.state, disconnected: isDisconnected(state: store.state))?.messageId == messageId,
-                  let surface = core.block.card,
-                  NaraQuestionDockPayload.from(surface: surface, blockId: core.block.id) != nil {
+        if activeRespondQuestion(state: store.state) == nil,
+           let docked = activeA2UiQuestion(state: store.state),
+           docked.messageId == messageId,
+           docked.payload.id == core.block.id {
             EmptyView()
         } else {
             let active = canChoose && !submittedChoiceBlockIds.contains(messageId)

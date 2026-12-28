@@ -8,9 +8,12 @@ public struct SessionQuestionCard: View {
     private let draft: SessionQuestionDraft
     private let phase: SessionQuestionPhase?
     private let blockedReason: String?
+    private let isEditLockedOverride: Bool?
     private let dockStateOverride: Binding<NaraQuestionDockState>?
     private let isCompactLandscape: Bool?
     private let viewportHeight: CGFloat
+    private let isStopping: Bool
+    private let onStop: (() -> Void)?
     private let send: (ProjectSessionIntent) -> Void
     @State private var localDockState = NaraQuestionDockState()
 
@@ -19,19 +22,39 @@ public struct SessionQuestionCard: View {
         draft: SessionQuestionDraft,
         phase: SessionQuestionPhase?,
         blockedReason: String?,
+        isEditLocked: Bool? = nil,
         dockState: Binding<NaraQuestionDockState>? = nil,
         isCompactLandscape: Bool? = nil,
         viewportHeight: CGFloat = 0,
+        isStopping: Bool = false,
+        onStop: (() -> Void)? = nil,
         send: @escaping (ProjectSessionIntent) -> Void
     ) {
         self.item = item
         self.draft = draft
         self.phase = phase
         self.blockedReason = blockedReason
+        self.isEditLockedOverride = isEditLocked
         self.dockStateOverride = dockState
         self.isCompactLandscape = isCompactLandscape
         self.viewportHeight = viewportHeight
+        self.isStopping = isStopping
+        self.onStop = onStop
         self.send = send
+    }
+
+    public static func editLocked(
+        sessionScope: MobileScope?,
+        estopActive: Bool,
+        hostMode: HostMode?,
+        isArchived: Bool
+    ) -> Bool {
+        sessionScope == nil
+            || sessionScope != .standard
+            || estopActive
+            || hostMode == .quarantine
+            || hostMode == .adopting
+            || isArchived
     }
 
     public static func blockedReason(
@@ -59,7 +82,12 @@ public struct SessionQuestionCard: View {
         NaraQuestionDockPayload.from(userQuestion: item)
     }
 
-    private var acceptsInput: Bool {
+    private var acceptsEdit: Bool {
+        let editLocked = isEditLockedOverride ?? (blockedReason != nil)
+        return !editLocked && (phase?.acceptsInput ?? true)
+    }
+
+    private var acceptsSubmit: Bool {
         blockedReason == nil && (phase?.acceptsInput ?? true)
     }
 
@@ -105,7 +133,24 @@ public struct SessionQuestionCard: View {
                 NaraNote(message: message.isEmpty ? NaraQuestionDockCopy.closedNotice : message, tone: .neutral)
                     .accessibilityIdentifier("session-question-\(item.requestId)")
             } else if case .sent = phase {
-                let lines = stateBinding.wrappedValue.answerSummaryLines(for: payload)
+                let stateLines = stateBinding.wrappedValue.answerSummaryLines(for: payload)
+                let lines: [NaraQuestionAnswerLine] = {
+                    if stateLines.contains(where: { !$0.answer.isEmpty }) {
+                        return stateLines
+                    }
+                    if let draftAnswers = draft.answers(for: item.questions) {
+                        return item.questions.map { question in
+                            let values = draftAnswers[question.id] ?? []
+                            let text = values.map(question.displayAnswer).joined(separator: ", ")
+                            return NaraQuestionAnswerLine(question: question.prompt, answer: text)
+                        }
+                    }
+                    return item.questions.map { question in
+                        let values = item.answers[question.id] ?? []
+                        let text = values.map(question.displayAnswer).joined(separator: ", ")
+                        return NaraQuestionAnswerLine(question: question.prompt, answer: text)
+                    }
+                }()
                 NaraQuestionSummaryCard(lines: lines, note: "답을 보냈어요")
                     .accessibilityIdentifier("session-question-\(item.requestId)")
             } else {
@@ -113,8 +158,10 @@ public struct SessionQuestionCard: View {
                 NaraQuestionDock(
                     payload: currentPayload,
                     state: stateBinding,
-                    isLocked: !acceptsInput,
+                    isLocked: !acceptsEdit,
+                    isSendLocked: !acceptsSubmit,
                     isSending: phase == .sending,
+                    isStopping: isStopping,
                     isFailed: isFailed,
                     phaseNotice: phaseNotice?.text,
                     phaseIsFailure: phaseNotice?.isFailure ?? false,
@@ -129,20 +176,32 @@ public struct SessionQuestionCard: View {
                         send(.updateQuestionText(requestId: item.requestId, questionId: questionId, text: text))
                     },
                     onSubmit: { result in
-                        guard case .submitRespond(let answers) = result else { return }
-                        if draft.answers(for: item.questions) != answers {
-                            for question in item.questions {
-                                guard let values = answers[question.id] else { continue }
-                                if !question.multiSelect,
-                                   let chosen = values.first,
-                                   question.options.contains(where: { $0.id == chosen }),
-                                   draft.selected[question.id] != [chosen] {
+                        guard case .submitRespond = result else { return }
+                        for question in currentPayload.questions {
+                            let desiredText = stateBinding.wrappedValue.freeText[question.id] ?? ""
+                            if (draft.freeText[question.id] ?? "") != desiredText {
+                                send(.updateQuestionText(requestId: item.requestId, questionId: question.id, text: desiredText))
+                            }
+                            let desiredSelected = stateBinding.wrappedValue.selected[question.id] ?? []
+                            let currentSelected = draft.selected[question.id] ?? []
+                            if currentSelected != desiredSelected {
+                                if question.multiSelect {
+                                    for removed in currentSelected where !desiredSelected.contains(removed) {
+                                        send(.toggleQuestionOption(requestId: item.requestId, questionId: question.id, optionId: removed))
+                                    }
+                                    for added in desiredSelected where !currentSelected.contains(added) {
+                                        send(.toggleQuestionOption(requestId: item.requestId, questionId: question.id, optionId: added))
+                                    }
+                                } else if desiredText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                          let chosen = desiredSelected.first,
+                                          question.options.contains(where: { $0.id == chosen }) {
                                     send(.toggleQuestionOption(requestId: item.requestId, questionId: question.id, optionId: chosen))
                                 }
                             }
                         }
                         send(.answerQuestion(requestId: item.requestId))
                     },
+                    onStop: onStop,
                     onDismiss: item.mcpServer != nil ? {
                         send(.dismissQuestion(requestId: item.requestId))
                     } : nil

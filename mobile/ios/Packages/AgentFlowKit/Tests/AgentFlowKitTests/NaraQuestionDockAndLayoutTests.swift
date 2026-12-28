@@ -48,7 +48,8 @@ final class NaraQuestionDockAndLayoutTests: XCTestCase {
         state.resize(width: 960, height: 375)
         XCTAssertTrue(state.isCompactLandscape)
         XCTAssertTrue(state.hidesAuxChrome)
-        XCTAssertFalse(state.showsBottomTabs)
+        XCTAssertTrue(state.showsBottomTabs(hasExpandedAskOrQuestion: false))
+        XCTAssertFalse(state.showsBottomTabs(hasExpandedAskOrQuestion: true))
         XCTAssertNil(state.activeRightPanel)
         XCTAssertEqual(state.savedRightPanel, "diff")
 
@@ -92,12 +93,46 @@ final class NaraQuestionDockAndLayoutTests: XCTestCase {
         XCTAssertEqual(NaraLayoutTier.resolve(width: 1179, height: 900), .medium)
         XCTAssertEqual(NaraLayoutTier.resolve(width: 1180, height: 900), .wide)
 
+        XCTAssertFalse(NaraLayoutTier.isCompactLandscape(height: 390, isVerticalSizeCompact: true))
+        XCTAssertTrue(NaraLayoutTier.isCompactLandscape(height: 380, isVerticalSizeCompact: false))
+        XCTAssertTrue(NaraLayoutTier.isCompactLandscape(height: 375, isVerticalSizeCompact: true))
+
+        var landscape390 = NaraLayoutFoldState(width: 844, height: 390, isVerticalSizeCompact: true)
+        landscape390.resize(width: 844, height: 390, isVerticalSizeCompact: true)
+        XCTAssertEqual(landscape390.tier, .phone)
+        XCTAssertFalse(landscape390.isCompactLandscape)
+        XCTAssertTrue(landscape390.showsBottomTabs(hasExpandedAskOrQuestion: true))
+
         var landscape = NaraLayoutFoldState(width: 667, height: 375)
         landscape.resize(width: 667, height: 375)
         XCTAssertEqual(landscape.tier, .phone)
         XCTAssertTrue(landscape.isCompactLandscape)
-        XCTAssertFalse(landscape.showsBottomTabs)
+        XCTAssertTrue(landscape.showsBottomTabs)
+        XCTAssertTrue(landscape.showsBottomTabs(hasExpandedAskOrQuestion: false))
+        XCTAssertFalse(landscape.showsBottomTabs(hasExpandedAskOrQuestion: true))
         XCTAssertTrue(landscape.hidesAuxChrome)
+
+        var wide = NaraLayoutFoldState(width: 1440, height: 900)
+        wide.resize(width: 1440, height: 900)
+        XCTAssertEqual(wide.effectiveRightPanelId, "overview")
+        wide.closeRightPanel()
+        XCTAssertNil(wide.effectiveRightPanelId)
+        wide.toggleOverview()
+        XCTAssertEqual(wide.effectiveRightPanelId, "overview")
+
+        let cappedBody = NaraQuestionDockState.maxCardBodyHeight(
+            viewportHeight: 375,
+            isPhone: true,
+            isCompactLandscape: true
+        )
+        let portraitBody = NaraQuestionDockState.maxCardBodyHeight(
+            viewportHeight: 844,
+            isPhone: true,
+            isCompactLandscape: false
+        )
+        XCTAssertLessThan(cappedBody, portraitBody)
+        XCTAssertLessThanOrEqual(cappedBody, 208)
+        XCTAssertLessThanOrEqual(cappedBody, 375 - 176)
 
         let capped = NaraQuestionDockState.maxOptionListHeight(
             viewportHeight: 375,
@@ -111,6 +146,49 @@ final class NaraQuestionDockAndLayoutTests: XCTestCase {
         )
         XCTAssertLessThan(capped, portrait)
         XCTAssertLessThanOrEqual(capped, 140)
+    }
+
+    func testDockKeysIsolateReusedBlockIdsAndDraftSyncsMultiSelectAndSingleSelect() {
+        let keyA = NaraQuestionDockKey.a2ui(messageId: "msg-1", blockId: "core-fence-0")
+        let keyB = NaraQuestionDockKey.a2ui(messageId: "msg-2", blockId: "core-fence-0")
+        let respondKey = NaraQuestionDockKey.respond(requestId: "core-fence-0")
+        XCTAssertNotEqual(keyA, keyB)
+        XCTAssertNotEqual(keyA, respondKey)
+
+        let single = SessionQuestion(
+            id: "q0",
+            prompt: "어느 앱?",
+            options: [
+                SessionQuestionOption(id: "web", label: "웹 (추천)"),
+                SessionQuestionOption(id: "mac", label: "Mac")
+            ],
+            multiSelect: false,
+            allowsFreeText: true
+        )
+        let multi = SessionQuestion(
+            id: "q1",
+            prompt: "어느 화면?",
+            options: [
+                SessionQuestionOption(id: "chat", label: "대화"),
+                SessionQuestionOption(id: "usage", label: "사용량")
+            ],
+            multiSelect: true,
+            allowsFreeText: true
+        )
+        var draft = SessionQuestionDraft()
+        draft.toggle(optionId: "web", in: single)
+        draft.setText("직접 답", in: single)
+        XCTAssertEqual(draft.answers(for: [single]), ["q0": ["직접 답"]])
+        draft.setText("", in: single)
+        XCTAssertEqual(draft.answers(for: [single]), ["q0": ["web"]])
+        draft.setText("웹", in: single)
+        XCTAssertEqual(draft.answers(for: [single]), ["q0": ["web"]])
+
+        draft.toggle(optionId: "chat", in: multi)
+        draft.setText("사용량", in: multi)
+        XCTAssertEqual(draft.answers(for: [multi]), ["q1": ["chat", "usage"]])
+        draft.setText("대화", in: multi)
+        XCTAssertEqual(draft.answers(for: [multi]), ["q1": ["chat"]])
     }
 
     func testRecommendedLabelExtractionStripsOnlyLeadingOrTrailingTags() {

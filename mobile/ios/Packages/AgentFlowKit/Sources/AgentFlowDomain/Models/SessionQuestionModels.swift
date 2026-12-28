@@ -128,9 +128,6 @@ public struct SessionQuestionDraft: Sendable, Equatable, Hashable {
     public mutating func setText(_ text: String, in question: SessionQuestion) {
         guard question.allowsFreeText else { return }
         freeText[question.id] = text
-        if !question.multiSelect, !Self.trimmed(text).isEmpty {
-            selected[question.id] = nil
-        }
     }
 
     public func hasInvalidNumber(in question: SessionQuestion) -> Bool {
@@ -143,9 +140,28 @@ public struct SessionQuestionDraft: Sendable, Equatable, Hashable {
         var result: [String: [String]] = [:]
         for question in questions {
             guard !hasInvalidNumber(in: question) else { return nil }
-            var values = selected[question.id] ?? []
+            let saved = selected[question.id] ?? []
             let text = Self.trimmed(freeText[question.id] ?? "")
-            if !text.isEmpty, !values.contains(text) { values.append(text) }
+            let values: [String]
+            if text.isEmpty {
+                values = saved
+            } else {
+                let resolved = question.options.first {
+                    $0.label == text || Self.stripRecommendedTag($0.label) == text
+                }?.id ?? text
+                if question.multiSelect {
+                    var merged: [String] = []
+                    for item in saved where !merged.contains(item) {
+                        merged.append(item)
+                    }
+                    if !merged.contains(resolved) {
+                        merged.append(resolved)
+                    }
+                    values = merged
+                } else {
+                    values = [resolved]
+                }
+            }
             guard !values.isEmpty, question.multiSelect || values.count == 1 else { return nil }
             result[question.id] = values
         }
@@ -154,6 +170,16 @@ public struct SessionQuestionDraft: Sendable, Equatable, Hashable {
 
     private static func trimmed(_ text: String) -> String {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func stripRecommendedTag(_ raw: String) -> String {
+        let pattern = #"^\((?:추천|Recommended)\)\s*|\s*\((?:추천|Recommended)\)$"#
+        guard raw.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil else {
+            return raw
+        }
+        let stripped = raw.replacingOccurrences(of: pattern, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? raw : stripped
     }
 }
 
