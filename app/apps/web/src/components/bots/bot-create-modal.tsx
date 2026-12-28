@@ -454,7 +454,7 @@ export function BotCreateModal({
                         seed={`${pack.packId}:${pack.title}`}
                         state="PAUSED"
                         size={24}
-                        ground="var(--s1)"
+                        ground="var(--popover)"
                       />
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-[length:var(--t-ui)] font-medium text-fg">

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use gpui::{IntoElement, ParentElement, ScrollHandle, Styled, div, px};
+use gpui::{IntoElement, ScrollHandle};
 
 use super::{centered_scroll, gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
@@ -10,9 +10,9 @@ use crate::project_home_confirm::{
 use crate::project_home_starters::{
     DraftProtectionCallbacks, DraftTargetKey, PendingStarterPrompt, ResumeSessionHint,
     StarterSpace, StarterSurfaceCallbacks, render_draft_protection_modal,
-    render_home_starter_surface, render_project_starter_surface,
+    render_project_starter_surface,
 };
-use crate::theme::{ThemePalette, space};
+use crate::theme::ThemePalette;
 
 const SOURCES: &[&str] = &[
     "project_home_starters.rs",
@@ -23,10 +23,10 @@ const LONG_PROJECT: &str = "결제 서비스 정산 파이프라인 재구성 �
 const LONG_DRAFT: &str = "지난주 배포 이후 월말 정산 배치가 두 번 연속 지연됐어요. 재시도 정책과 알림 기준을 함께 정리해서 이번 주 안에 PR로 올려 주세요.";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ProjectHome, SOURCES;
-    "typical", Typical, typical, || sv(&["글 다듬기", "할 일 정리하기", "프로젝트 이어가기"]), None;
+    "typical", Typical, typical, || sv(&["프로젝트 선택", "id:pre-send-change-target"]), None;
     "dense", Dense, dense, || sv(&["결제 서비스", "이전 작업 문제 확인하기", "id:project-starter-problem-session-row"]), None;
     "blocked", Blocked, blocked, || sv(&["전체 정지 상태에서는 새 요청을 보낼 수 없어요. 초안은 그대로 유지돼요."]), None;
-    "long-text", LongText, long_text, || sv(&[LONG_PROJECT, "이어서 하기", "id:home-starter-resume-row"]), None;
+    "long-text", LongText, long_text, || sv(&[LONG_PROJECT, "id:project-starter-problem-session-row"]), None;
 );
 
 pub const MODAL_ENTRIES: &[GalleryEntry] = gallery_entries!(ProjectHomeDraftModal, SOURCES;
@@ -62,61 +62,52 @@ fn hint(title: &str) -> ResumeSessionHint {
     }
 }
 
-fn home_view(
-    fx: &mut FixtureCx,
-    readiness: PreSendReadiness,
-    resume: Option<ResumeSessionHint>,
-    width: f32,
-) -> GalleryView {
+fn target_bar_view(fx: &mut FixtureCx, readiness: PreSendReadiness) -> GalleryView {
     let (theme, palette, scroll) = (
         fx.theme,
         ThemePalette::for_mode(fx.theme),
         ScrollHandle::new(),
     );
     Box::new(move || {
-        let summary = build_home_target_summary(None);
-        let stack = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U))
-            .child(render_home_starter_surface(
-                StarterSpace {
-                    width,
-                    height: f32::from(scroll.bounds().size.height),
-                    login_banner: false,
-                },
-                resume.as_ref(),
-                None,
-                &DraftTargetKey::Home,
-                palette,
-                callbacks(),
-            ))
-            .child(render_pre_send_target_bar(
-                &summary,
-                readiness,
-                None,
-                false,
-                palette,
-                bar_callbacks(),
-            ));
-        centered_scroll("gallery-project-home-scroll", &scroll, theme, stack)
+        let bar = render_pre_send_target_bar(
+            &build_home_target_summary(None),
+            readiness,
+            None,
+            false,
+            palette,
+            bar_callbacks(),
+        );
+        centered_scroll("gallery-project-home-scroll", &scroll, theme, bar)
     })
 }
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
-    home_view(fx, PreSendReadiness::Ready, None, 900.0)
+    target_bar_view(fx, PreSendReadiness::Ready)
 }
 
 fn blocked(fx: &mut FixtureCx) -> GalleryView {
-    home_view(fx, PreSendReadiness::BlockedEstop, None, 640.0)
+    target_bar_view(fx, PreSendReadiness::BlockedEstop)
 }
 
 fn long_text(fx: &mut FixtureCx) -> GalleryView {
-    home_view(fx, PreSendReadiness::Ready, Some(hint(LONG_PROJECT)), 640.0)
+    project_view(fx, "gallery-project-home-long-scroll", LONG_PROJECT, 640.0)
 }
 
 fn dense(fx: &mut FixtureCx) -> GalleryView {
+    project_view(
+        fx,
+        "gallery-project-home-dense-scroll",
+        "결제 서비스",
+        900.0,
+    )
+}
+
+fn project_view(
+    fx: &mut FixtureCx,
+    id: &'static str,
+    name: &'static str,
+    width: f32,
+) -> GalleryView {
     let (theme, palette, scroll) = (
         fx.theme,
         ThemePalette::for_mode(fx.theme),
@@ -127,10 +118,10 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
         let resume = hint("환불 API 지연 원인 확인");
         let surface = render_project_starter_surface(
             &target,
-            "결제 서비스",
+            name,
             None,
             StarterSpace {
-                width: 900.0,
+                width,
                 height: 0.0,
                 login_banner: false,
             },
@@ -138,7 +129,7 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
             palette,
             callbacks(),
         );
-        centered_scroll("gallery-project-home-dense-scroll", &scroll, theme, surface)
+        centered_scroll(id, &scroll, theme, surface)
     })
 }
 

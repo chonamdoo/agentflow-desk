@@ -15,9 +15,9 @@ use desk_ui_kit::lang_format;
 use gpui::{Context, Div, FocusHandle, FontWeight, Window, div, prelude::*, px, rgb, rgba};
 use std::collections::HashMap;
 
-pub(crate) enum SubscriptionFooter {
-    Inline(gpui::Stateful<Div>),
-    Services(Div),
+pub(crate) struct SubscriptionFooter {
+    pub usage: gpui::Stateful<Div>,
+    pub services: Option<Div>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -43,7 +43,7 @@ impl Selection {
 
 pub(super) struct SubscriptionFocus {
     trigger: FocusHandle,
-    empty: FocusHandle,
+    usage: FocusHandle,
     rail: HashMap<Selection, FocusHandle>,
     close: FocusHandle,
     report: FocusHandle,
@@ -62,7 +62,7 @@ impl SubscriptionFocus {
     pub(super) fn new(cx: &mut Context<DeskApp>) -> Self {
         Self {
             trigger: cx.focus_handle().tab_stop(true),
-            empty: cx.focus_handle().tab_stop(true),
+            usage: cx.focus_handle().tab_stop(true),
             rail: HashMap::new(),
             close: cx.focus_handle(),
             report: cx.focus_handle(),
@@ -71,7 +71,7 @@ impl SubscriptionFocus {
     }
 
     pub(super) fn rail_focused(&self, window: &Window) -> bool {
-        self.empty.is_focused(window) || self.rail.values().any(|handle| handle.is_focused(window))
+        self.usage.is_focused(window) || self.rail.values().any(|handle| handle.is_focused(window))
     }
 
     pub(super) fn cycle(&self, window: &mut Window, reverse: bool) {
@@ -689,21 +689,24 @@ impl DeskApp {
         self.subscription_focus
             .rail
             .retain(|key, _| !key.selected(groups, visible).is_empty());
+        let usage = crate::task_pane::render_primary_sidebar_row(
+            "sidebar-footer-usage",
+            crate::icons::IconName::History,
+            crate::ui_components::nara::UiCopyKey::SidebarUsage.text(lang),
+            self.center_mode == CenterMode::Reports,
+            None,
+            palette,
+        )
+        .track_focus(&self.subscription_focus.usage)
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.switch_session_submode(CenterMode::Reports, window, cx);
+        }));
         if groups.is_empty() {
             let status = self.provider_accounts_state.empty_subscription_label();
-            return SubscriptionFooter::Inline(
-                crate::ui_components::render_settings_button(
-                    "subscription-empty-usage",
-                    lang.text("내 사용량", "My usage"),
-                    palette,
-                )
-                .px(px(space::S1U))
-                .track_focus(&self.subscription_focus.empty)
-                .tooltip(build_room_hint_tooltip(status, palette))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.switch_session_submode(CenterMode::Reports, window, cx);
-                })),
-            );
+            return SubscriptionFooter {
+                usage: usage.tooltip(build_room_hint_tooltip(status, palette)),
+                services: None,
+            };
         }
         let mut row = div()
             .id("subscription-strip")
@@ -821,7 +824,10 @@ impl DeskApp {
                 .child(format!("+{n}")),
             );
         }
-        SubscriptionFooter::Services(div().child(row).flex_shrink_0())
+        SubscriptionFooter {
+            usage,
+            services: Some(div().child(row).flex_shrink_0()),
+        }
     }
 
     pub(super) fn subscription_popup(

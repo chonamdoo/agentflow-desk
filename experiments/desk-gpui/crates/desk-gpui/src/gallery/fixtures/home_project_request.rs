@@ -18,8 +18,8 @@ const LONG_PROJECT_NAME: &str =
 const LONG_CONTENT: &str = "지난주 배포 이후 월말 정산 배치가 두 번 연속 지연됐어요. /Users/demo/workspace/agentflow-desk/server-rs/crates/af-desk-server 로그를 확인하고 재시도 정책과 알림 기준을 함께 정리해서 이번 주 안에 PR로 올려 주세요.";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(HomeProjectRequest, SOURCES;
-    "typical", Typical, typical, || sv(&["PM 직접 요청 대상", "홈 전체", "PM에 전달됨", "결제 서비스 PM에게 요청을 전달했어요", "프로젝트 열기", "id:home-project-delivered-open"]), None;
-    "empty", Empty, empty, || sv(&["PM 직접 요청 대상", "홈 전체", "프로젝트 선택 필요", "선택할 수 있는 활성 프로젝트가 없어요. 먼저 프로젝트를 추가해 주세요.", "!id:home-project-candidate-btn-0"]), None;
+    "typical", Typical, typical, || sv(&["PM 직접 요청 대상", "프로젝트 없음", "PM에 전달됨", "결제 서비스 PM에게 요청을 전달했어요", "프로젝트 열기", "id:home-project-delivered-open"]), None;
+    "empty", Empty, empty, || sv(&["PM 직접 요청 대상", "프로젝트 없음", "프로젝트 선택 필요", "선택할 수 있는 활성 프로젝트가 없어요. 먼저 프로젝트를 추가해 주세요.", "!id:home-project-candidate-btn-0"]), None;
     "dense", Dense, dense, || sv(&["+3개 · /pm 이름으로 지정", "같은 이름의 프로젝트가 여러 개 있어요. 요청을 전달할 프로젝트를 선택해 주세요.", "모바일 앱"]), None;
     "busy", Busy, busy, || sv(&["요청 전달 중", "결제 서비스 PM에게 요청 전달 중", "모바일 앱 전달 중..."]), None;
     "blocked", Blocked, blocked, || sv(&["전달 실패", "결제 서비스 요청을 전달하지 못했어요", "전체 정지가 켜져 있어 요청을 전달할 수 없어요. 정지를 해제한 뒤 다시 시도해 주세요.", "선택한 프로젝트가 후보 목록에 없어요. 후보 중에서 다시 선택해 주세요."]), None;

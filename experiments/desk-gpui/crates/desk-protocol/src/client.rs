@@ -3654,6 +3654,7 @@ mod tests {
                 model: Some("opus".to_string()),
                 effort: Some("medium".to_string()),
                 account_id: None,
+                autonomy: None,
                 purpose: None,
                 title: None,
                 text: Some("hello".to_string()),

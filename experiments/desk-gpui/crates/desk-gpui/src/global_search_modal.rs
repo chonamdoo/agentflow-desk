@@ -103,7 +103,7 @@ pub fn hit_kind_label_ko(kind: &str, tool_kind: Option<&str>) -> &'static str {
 /// Maps a session role string to a concise Korean label.
 pub fn role_label_ko(role: &str) -> &'static str {
     match role.trim().to_ascii_lowercase().as_str() {
-        "orchestrator" => "홈",
+        "orchestrator" => "프로젝트 없는 대화",
         "pm" => "PM",
         _ => "에이전트",
     }

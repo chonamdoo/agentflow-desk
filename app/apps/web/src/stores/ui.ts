@@ -26,6 +26,7 @@ interface UiState {
   addProjectOpen: boolean;
   shortcutsOpen: boolean;
   stopAllOpen: boolean;
+  usageOverlayOpen: boolean;
   accountPickerRequest: { sessionId: string; n: number } | null;
   accountBlocked: Readonly<Record<string, { accountId: string | null; at: number }>>;
   /** The sidebar drawer on phones and tablets. */
@@ -41,6 +42,7 @@ interface UiState {
   setAddProjectOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
   setStopAllOpen: (open: boolean) => void;
+  setUsageOverlayOpen: (open: boolean) => void;
   requestAccountPicker: (sessionId: string) => void;
   setAccountBlocked: (sessionId: string, accountId: string | null | undefined) => void;
   setNavOpen: (open: boolean) => void;
@@ -83,6 +85,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
   addProjectOpen: false,
   shortcutsOpen: false,
   stopAllOpen: false,
+  usageOverlayOpen: false,
   accountPickerRequest: null,
   accountBlocked: {},
   navOpen: false,
@@ -108,6 +111,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
   setAddProjectOpen: (addProjectOpen) => set({ addProjectOpen }),
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
   setStopAllOpen: (stopAllOpen) => set({ stopAllOpen }),
+  setUsageOverlayOpen: (usageOverlayOpen) => set({ usageOverlayOpen }),
   requestAccountPicker: (sessionId) =>
     set((s) => ({
       accountPickerRequest: { sessionId, n: (s.accountPickerRequest?.n ?? 0) + 1 },

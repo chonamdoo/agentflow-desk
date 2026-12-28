@@ -3832,13 +3832,69 @@ class UsageViewModel @Inject constructor(
     private val mutableState = MutableStateFlow<Loadable<UsageSnapshot>>(Loadable.Idle)
     val state: StateFlow<Loadable<UsageSnapshot>> = mutableState.asStateFlow()
 
+    private val mutableRefreshing = MutableStateFlow(false)
+    val isRefreshing: StateFlow<Boolean> = mutableRefreshing.asStateFlow()
+
+    private val mutableRefreshError = MutableStateFlow<String?>(null)
+    val refreshError: StateFlow<String?> = mutableRefreshError.asStateFlow()
+
+    private var lastLoadedSnapshot: UsageSnapshot? = null
+    private var loadJob: Job? = null
+    private var loadGeneration: Long = 0L
+
     fun load() {
-        mutableState.value = Loadable.Loading
-        viewModelScope.launch {
-            usageRepository.load()
-                .onSuccess { mutableState.value = Loadable.Loaded(it) }
-                .onFailure { mutableState.value = Loadable.Failed(it.message ?: "사용량을 불러오지 못했습니다") }
+        val generation = ++loadGeneration
+        loadJob?.cancel()
+        val previous = lastLoadedSnapshot
+        if (previous != null) {
+            mutableRefreshing.value = true
+        } else {
+            mutableState.value = Loadable.Loading
         }
+        mutableRefreshError.value = null
+        loadJob = viewModelScope.launch {
+            usageRepository.load()
+                .onSuccess { snapshot ->
+                    if (generation != loadGeneration) return@launch
+                    val merged = if (snapshot.limitsFailed && previous != null) {
+                        snapshot.copy(
+                            windows = previous.windows,
+                            providerEntries = previous.providerEntries,
+                            warnRemainingPercent = previous.warnRemainingPercent,
+                            limitsFailed = true,
+                        )
+                    } else {
+                        snapshot
+                    }
+                    lastLoadedSnapshot = merged
+                    mutableRefreshing.value = false
+                    mutableRefreshError.value = null
+                    mutableState.value = Loadable.Loaded(merged)
+                }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    if (generation != loadGeneration) return@launch
+                    val message = err.message ?: "사용량을 불러오지 못했습니다"
+                    mutableRefreshing.value = false
+                    val currentPrevious = lastLoadedSnapshot
+                    if (currentPrevious != null) {
+                        mutableRefreshError.value = message
+                        mutableState.value = Loadable.Loaded(currentPrevious)
+                    } else {
+                        mutableState.value = Loadable.Failed(message)
+                    }
+                }
+        }
+    }
+
+    fun resetForHostChange() {
+        ++loadGeneration
+        loadJob?.cancel()
+        loadJob = null
+        lastLoadedSnapshot = null
+        mutableRefreshing.value = false
+        mutableRefreshError.value = null
+        mutableState.value = Loadable.Idle
     }
 }
 

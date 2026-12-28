@@ -102,6 +102,20 @@ public final class AppRouter {
             }
         }
     }
+    private var _isUsagePresented: Bool = false
+    public var isUsagePresented: Bool {
+        get { _isUsagePresented }
+        set {
+            if newValue {
+                guard !_isUsagePresented else { return }
+                guard sheetCoordinator.presentSheet(id: "usage-sheet") else { return }
+                _isUsagePresented = true
+            } else {
+                _isUsagePresented = false
+                sheetCoordinator.dismissSheet(id: "usage-sheet")
+            }
+        }
+    }
     public var linkNavigationEpoch: UInt64 = 0
     public var pendingDeepLinkURI: String?
     public private(set) var pendingAppLink: AppLink?
@@ -284,6 +298,7 @@ public final class AppRouter {
     }
 
     func leavePreviousComputer() {
+        isUsagePresented = false
         projectDetailId = nil
         homePath.removeAll { !$0.isSettings }
         confirmationsPath.removeAll { !$0.isSettings }

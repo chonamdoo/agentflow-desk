@@ -5,7 +5,7 @@ use gpui::{IntoElement, ParentElement, Styled, div, px, rgb, rgba};
 use super::{card_panel, gallery_entries, sv};
 use crate::composer::{
     ComposerAttachment, ComposerAttachmentKind, ComposerBuffer, compose_prompt_with_attachments,
-    render_attach_button, render_attachment_chips,
+    render_attach_button, render_attachment_strip,
 };
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::theme::{MONO_FONT_FAMILY, ThemePalette, radius, space, type_scale};
@@ -54,7 +54,7 @@ fn build_view(
         }
         let body = compose_prompt_with_attachments(buf.text(), &attachments)
             .unwrap_or_else(|| "전송할 메시지를 입력하세요...".into());
-        let chip_box = render_attachment_chips(
+        let chip_box = render_attachment_strip(
             "gallery-composer-att",
             &attachments,
             palette,
@@ -71,10 +71,10 @@ fn build_view(
         });
         let s1_box = div()
             .w_full()
+            .px(px(space::S3U))
+            .pt(px(space::S3U))
             .rounded(px(radius::MD))
-            .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line));
+            .bg(rgb(palette.s1));
         let sunk_box = div()
             .w_full()
             .rounded(px(radius::MD))

@@ -20,7 +20,7 @@ targets:
     platform: iOS
     sources:
       - path: AgentFlowApp
-      - path: ../../design/ui/agentflow/icons/ios/AppIcon.appiconset/AppIcon-iphone-60@3x.png
+      - path: ../../design/ui/agentflow/icons/web/icon-192x192.png
         buildPhase: resources
     entitlements:
       path: AgentFlowApp/AgentFlow.entitlements

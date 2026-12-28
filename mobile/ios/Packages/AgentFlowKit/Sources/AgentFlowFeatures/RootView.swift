@@ -363,7 +363,7 @@ public struct RootView: View {
                             },
                             onOpenBots: openBots,
                             onOpenSchedules: { router.push(.schedules) },
-                            onOpenUsage: { router.push(.usage) },
+                            onOpenUsage: { router.isUsagePresented = true },
                             onOpenAppUpdates: { router.push(.appUpdates) },
                             onPair: { router.isPairingPresented = true }
                         )
@@ -421,7 +421,7 @@ public struct RootView: View {
                                 },
                                 onOpenBots: openBots,
                                 onOpenSchedules: { router.push(.schedules) },
-                                onOpenUsage: { router.push(.usage) },
+                                onOpenUsage: { router.isUsagePresented = true },
                                 onOpenAppUpdates: { router.push(.appUpdates) },
                                 onPair: { router.isPairingPresented = true }
                             ))
@@ -745,6 +745,12 @@ public struct RootView: View {
                 profile: stores.connection.state.activeProfile,
                 hostName: stores.hostResources.state.hostResources?.hostName
             )
+        )
+        UsageSheetHostView(
+            router: router,
+            store: stores.usage,
+            connection: stores.connection,
+            isOnline: stores.networkReachability.isOnline
         )
     }
 
@@ -1239,7 +1245,7 @@ public struct RootView: View {
                 onOpenQa: { router.push(.qaList) },
                 onOpenHealthStudio: { router.push(.healthStudio) },
                 onQuietHoursChanged: { stores.syncPushRegistration() },
-                onOpenUsage: { router.push(.usage) },
+                onOpenUsage: { router.isUsagePresented = true },
                 onOpenIncidents: { router.push(.incidents) },
                 onOpenCapabilities: { router.push(.capabilities) },
                 onOpenResultCodes: { router.push(.resultCodes) },

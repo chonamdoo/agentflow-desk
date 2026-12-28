@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use gpui::{
     App, Div, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString, Stateful, Styled,
-    Window, div, prelude::*, px, rgb, rgba,
+    Window, div, prelude::*, px, rgb,
 };
 
 use crate::icons::{IconName, icon_svg};
@@ -103,8 +103,8 @@ pub fn build_home_target_summary(
         },
         None => PreSendTargetSummary {
             target: PreSendTargetKind::HomeGeneral,
-            recipient_label: "홈 전체".to_string(),
-            audience_label: "내 홈 대화".to_string(),
+            recipient_label: "프로젝트 없음".to_string(),
+            audience_label: "프로젝트 없는 대화".to_string(),
             replier_label: "답장: 총괄".to_string(),
             scope_note: "직업이나 프로젝트 선택 없이 바로 시작할 수 있어요.".to_string(),
             can_clear_target: false,
@@ -307,7 +307,8 @@ pub const PRE_SEND_ACTION_IDS: [&str; 5] = [
 fn keyboard_action(action: Stateful<Div>, palette: &'static ThemePalette) -> Stateful<Div> {
     action
         .tab_index(PRE_SEND_ACTION_TAB_INDEX)
-        .focus(|s| s.border_color(rgb(palette.ring)))
+        .border_0()
+        .focus(|s| s.bg(rgb(palette.s3)))
 }
 
 pub(crate) fn render_pre_send_target_bar(
@@ -401,12 +402,6 @@ pub(crate) fn render_pre_send_target_bar(
                     rgb(palette.s2)
                 })
                 .hover(|s| s.bg(rgb(palette.s3)))
-                .border_1()
-                .border_color(if evidence_panel_open {
-                    palette.active_border()
-                } else {
-                    rgba(palette.line2)
-                })
                 .flex()
                 .items_center()
                 .gap(px(space::S1_5U))
@@ -440,8 +435,6 @@ pub(crate) fn render_pre_send_target_bar(
             .py(px(space::S1_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
-            .border_1()
-            .border_color(rgba(palette.line2))
             .flex()
             .flex_wrap()
             .items_center()
@@ -583,7 +576,7 @@ mod tests {
     #[test]
     fn home_and_project_summaries_preserve_neutral_fallback_and_readiness_guards() {
         let home = build_home_target_summary(None);
-        assert_eq!(home.recipient_label, "홈 전체");
+        assert_eq!(home.recipient_label, "프로젝트 없음");
         assert!(!home.can_clear_target);
         assert_eq!(
             evaluate_pre_send_readiness(true, true, false, &home),

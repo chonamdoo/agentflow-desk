@@ -642,7 +642,7 @@ function IssueStartDialog({
     <Dialog open onOpenChange={onOpenChange}>
       <DialogContent
         data-testid="issue-start-dialog"
-        className="border-[var(--line-2)] bg-[var(--s1)] shadow-[var(--lift-3)] sm:max-w-130"
+        className="border-[var(--line-2)] bg-popover shadow-[var(--lift-3)] sm:max-w-130"
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">

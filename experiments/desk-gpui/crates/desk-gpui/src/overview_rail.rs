@@ -1,0 +1,526 @@
+use super::{CenterMode, DeskApp, ProjectTab, home_start_fresh_button_label};
+use crate::diff_pane::InspectorTab;
+use crate::icons::{IconName, icon_svg};
+use crate::media_preview::ActiveRightPanel;
+use crate::remote_access::host_place_label;
+use crate::task_pane::render_primary_sidebar_row;
+use crate::theme::{
+    StatusTone, ThemePalette, component_size, nara_layout, radius, space, target_switcher,
+    type_scale,
+};
+use crate::ui_components::choice_menu::{ChoiceMenu, Entry};
+use crate::ui_components::nara::{NaraDisplayLang, UiCopyKey, nara_rstack};
+use crate::ui_components::render_toolbar_icon_button;
+use crate::workflow_progress::WorkflowDrawer;
+use gpui::{
+    AnyElement, App, Bounds, Context, Div, FontWeight, Hsla, IntoElement, Pixels, Stateful, Window,
+    div, prelude::*, px, rgb, rgba,
+};
+use std::cell::Cell;
+use std::rc::Rc;
+
+pub(super) type HostRowAnchor = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OverviewPlacement {
+    Hidden,
+    Side,
+    Overlay,
+}
+
+pub(super) fn overview_placement(open: bool, viewport_width: f32) -> OverviewPlacement {
+    if !open {
+        OverviewPlacement::Hidden
+    } else if viewport_width > nara_layout::BREAKPOINT_OVERLAY_MAX_PX {
+        OverviewPlacement::Side
+    } else {
+        OverviewPlacement::Overlay
+    }
+}
+
+fn holds_conversation(mode: CenterMode) -> bool {
+    matches!(
+        mode,
+        CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
+    )
+}
+
+impl DeskApp {
+    fn active_right_panel(&self) -> ActiveRightPanel {
+        let conversation = holds_conversation(self.center_mode);
+        self.right_panel.resolve_active_panel(
+            conversation,
+            self.center_mode == CenterMode::Bots
+                || (!conversation && self.right_panel.browser_in_bots),
+        )
+    }
+
+    fn right_drawer_open(&self) -> bool {
+        self.active_right_panel() != ActiveRightPanel::None
+            || matches!(self.workflow_drawer, WorkflowDrawer::Open(..))
+    }
+
+    pub(super) fn overview_open(&self, viewport_width: f32) -> bool {
+        if self.show_target_switcher_menu {
+            return true;
+        }
+        if self.right_drawer_open() {
+            return false;
+        }
+        match self.overview_override {
+            Some((mode, open))
+                if mode == self.center_mode
+                    || (holds_conversation(mode) && holds_conversation(self.center_mode)) =>
+            {
+                open
+            }
+            _ => {
+                viewport_width > nara_layout::BREAKPOINT_OVERLAY_MAX_PX
+                    && match self.center_mode {
+                        CenterMode::Home | CenterMode::Bots => true,
+                        CenterMode::Project => self.project_tab == ProjectTab::Chat,
+                        _ => false,
+                    }
+            }
+        }
+    }
+
+    pub(super) fn toggle_overview(&mut self, viewport_width: f32, cx: &mut Context<Self>) {
+        let next = !self.overview_open(viewport_width);
+        if next {
+            self.close_right_drawers(cx);
+        }
+        self.show_target_switcher_menu = false;
+        self.overview_override = Some((self.center_mode, next));
+        cx.notify();
+    }
+
+    fn close_right_drawers(&mut self, cx: &mut Context<Self>) {
+        self.right_panel.close_image_preview();
+        self.right_panel.close_live_surface();
+        self.sync_live_surface_slot_collapsed(cx);
+        if self.right_panel.diff_open {
+            self.right_panel.close_bots_browser();
+            self.diff_manual_override = Some(false);
+        }
+        self.workflow_drawer = WorkflowDrawer::Closed;
+    }
+
+    fn toggle_host_menu(&mut self, cx: &mut Context<Self>) {
+        if self.show_target_switcher_menu {
+            self.show_target_switcher_menu = false;
+            cx.notify();
+        } else {
+            self.open_host_picker(cx);
+        }
+    }
+
+    fn toggle_qa_device(&mut self, cx: &mut Context<Self>) {
+        if self.bots_qa_open() {
+            self.right_panel.close_bots_browser();
+            self.diff_manual_override = Some(false);
+        } else {
+            self.right_panel.open_qa_browser(true);
+            self.sync_live_surface_slot_collapsed(cx);
+            self.diff_manual_override = Some(true);
+            self.diff_pane
+                .update(cx, |pane, cx| pane.set_tab(InspectorTab::Browser, cx));
+        }
+        cx.notify();
+    }
+
+    fn bots_qa_open(&self) -> bool {
+        self.right_panel.diff_open
+            && self.right_panel.browser_in_bots
+            && self.right_panel.image_preview.is_none()
+    }
+
+    pub(super) fn render_header_actions(
+        &self,
+        viewport_width: f32,
+        confirm_count: usize,
+        unread: bool,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let lang = self.display_lang;
+        let app = cx.entity();
+        let entry = |label: String, run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            let app = app.clone();
+            Entry {
+                label,
+                action: Rc::new(move |window: &mut Window, cx: &mut App| {
+                    app.update(cx, |this, cx| run(this, window, cx));
+                }),
+            }
+        };
+        let counted = |label: &str, count: usize| {
+            if count > 0 {
+                format!("{label} · {count}")
+            } else {
+                label.to_string()
+            }
+        };
+        let mut items = vec![
+            entry(
+                counted(UiCopyKey::ShellConfirm.text(lang), confirm_count),
+                |this, window, cx| this.switch_session_submode(CenterMode::Confirm, window, cx),
+            ),
+            entry(
+                format!(
+                    "{} {}",
+                    UiCopyKey::SidebarSearch.text(lang),
+                    crate::theme::SHORTCUT_SEARCH_HINT
+                ),
+                |this, _, _| {
+                    let _ = this
+                        .backend
+                        .ui_tx
+                        .try_send(crate::backend::BackendMsg::OpenGlobalSearch);
+                },
+            ),
+        ];
+        if holds_conversation(self.center_mode) {
+            items.push(entry(
+                counted(UiCopyKey::ShellDiffPr.text(lang), self.diff_file_count),
+                |this, window, cx| this.toggle_diff_pane(window, cx),
+            ));
+        }
+        if self.center_mode == CenterMode::Bots {
+            let label = if self.bots_qa_open() {
+                UiCopyKey::ShellQaDeviceClose
+            } else {
+                UiCopyKey::ShellQaDevice
+            };
+            items.push(entry(label.text(lang).to_string(), |this, _, cx| {
+                this.toggle_qa_device(cx)
+            }));
+        }
+        if self.center_mode == CenterMode::Home {
+            items.push(entry(
+                home_start_fresh_button_label(self.starting_fresh_home).to_string(),
+                |this, _, cx| this.start_fresh_home_conversation(cx),
+            ));
+            if super::studios_think_entry_visible() {
+                items.push(entry(
+                    UiCopyKey::ShellStudiosThink.text(lang).to_string(),
+                    |this, window, cx| {
+                        this.switch_session_submode(CenterMode::StudiosThink, window, cx)
+                    },
+                ));
+            }
+        }
+        let overview_open = self.overview_open(viewport_width);
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(space::S1U))
+            .child(
+                render_toolbar_icon_button(
+                    "header-toggle-overview-btn",
+                    IconName::PanelRight,
+                    UiCopyKey::ShellRightPanel.text(lang),
+                    palette,
+                )
+                .when(overview_open, |button| button.bg(rgba(palette.sel)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_overview(viewport_width, cx);
+                })),
+            )
+            .child(ChoiceMenu {
+                id: "header-more",
+                trigger: render_toolbar_icon_button(
+                    "header-more-btn",
+                    IconName::Dots,
+                    UiCopyKey::SidebarShowMore.text(lang),
+                    palette,
+                )
+                .relative()
+                .when(unread, |button| {
+                    button.child(super::header_notification_dot(
+                        "header-more-dot",
+                        palette.needs,
+                    ))
+                }),
+                items,
+                current: None,
+                palette,
+            })
+    }
+
+    fn render_host_row(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
+        let anchor = self.host_row_anchor.clone();
+        let app = cx.entity().clone();
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .on_children_prepainted(move |bounds, window, cx| {
+                let next = bounds.first().copied();
+                let prev = anchor.replace(next);
+                if prev.is_none() && next.is_some() {
+                    let app = app.clone();
+                    window.defer(cx, move |_, cx| {
+                        app.update(cx, |this, cx| {
+                            if this.show_target_switcher_menu {
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            })
+            .child(
+                host_row(
+                    self.is_cloud_target_selected(),
+                    self.show_target_switcher_menu,
+                    self.host_place(),
+                    palette,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_host_menu(cx))),
+            )
+    }
+
+    fn host_place(&self) -> String {
+        let computer = self
+            .active_host_profile()
+            .map(|profile| profile.label.as_str())
+            .or_else(|| self.active_host_destination());
+        host_place_label(self.is_cloud_target_selected(), computer)
+    }
+
+    pub(super) fn render_overview(
+        &self,
+        confirm_count: usize,
+        viewport_height: f32,
+        pip: Option<AnyElement>,
+        pip_collapsed: bool,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let lang = self.display_lang;
+        let badge = |count: usize, tone| (count > 0).then(|| (count.min(99).to_string(), tone));
+        let mut content = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S0_5U))
+            .child(self.render_host_row(palette, cx));
+        if holds_conversation(self.center_mode) {
+            content = content.child(
+                render_primary_sidebar_row(
+                    "overview-diff-btn",
+                    IconName::Diff,
+                    UiCopyKey::ShellDiffPr.text(lang),
+                    false,
+                    badge(self.diff_file_count, StatusTone::Running),
+                    palette,
+                )
+                .tab_index(0)
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_diff_pane(window, cx))),
+            );
+        }
+        if self.center_mode == CenterMode::Bots {
+            content = content.child(
+                render_primary_sidebar_row(
+                    "overview-qa-device-btn",
+                    IconName::Globe,
+                    UiCopyKey::ShellQaDevice.text(lang),
+                    false,
+                    None,
+                    palette,
+                )
+                .tab_index(0)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_qa_device(cx))),
+            );
+        }
+        if confirm_count > 0 {
+            content = content.child(
+                render_primary_sidebar_row(
+                    "overview-confirm-btn",
+                    IconName::Check,
+                    UiCopyKey::ShellConfirm.text(lang),
+                    false,
+                    badge(confirm_count, StatusTone::Needs),
+                    palette,
+                )
+                .tab_index(0)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.switch_session_submode(CenterMode::Confirm, window, cx);
+                })),
+            );
+        }
+        if self.center_mode == CenterMode::Project
+            && let Some(branch) = self.active_project().and_then(|p| p.branch.clone())
+        {
+            content = content.child(branch_row(branch, lang, palette));
+        }
+        let stack_height = (viewport_height - nara_layout::HEADER_HEIGHT_PX - space::S7U)
+            .max(nara_layout::ZERO_PX);
+        nara_rstack(
+            content.into_any_element(),
+            pip,
+            stack_height,
+            nara_layout::ZERO_PX,
+            nara_layout::ZERO_PX,
+            pip_collapsed,
+            palette,
+        )
+    }
+
+    pub(super) fn place_overview(center: Div, overview: Div, placement: OverviewPlacement) -> Div {
+        let rail = div()
+            .flex()
+            .flex_col()
+            .w(px(nara_layout::OVERVIEW_CARD_WIDTH_PX));
+        match placement {
+            OverviewPlacement::Side => div()
+                .size_full()
+                .min_h_0()
+                .flex()
+                .overflow_hidden()
+                .child(center)
+                .child(
+                    rail.h_full()
+                        .flex_shrink_0()
+                        .py(px(space::S3U))
+                        .mr(px(space::S3U))
+                        .child(overview.flex_1()),
+                ),
+            OverviewPlacement::Overlay => div()
+                .relative()
+                .size_full()
+                .min_h_0()
+                .flex()
+                .overflow_hidden()
+                .child(center)
+                .child(
+                    rail.absolute()
+                        .top(px(space::S3U))
+                        .right(px(space::S3U))
+                        .occlude()
+                        .child(overview.h_auto()),
+                ),
+            OverviewPlacement::Hidden => div()
+                .relative()
+                .size_full()
+                .min_h_0()
+                .flex()
+                .overflow_hidden()
+                .child(center),
+        }
+    }
+}
+
+pub(crate) fn host_row(
+    remote: bool,
+    open: bool,
+    place: String,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id("overview-host-btn")
+        .tab_index(0)
+        .w_full()
+        .min_h(px(nara_layout::HOST_BAR_HEIGHT_PX))
+        .px(px(space::S2_5U))
+        .rounded(px(radius::MD))
+        .flex()
+        .items_center()
+        .gap(px(space::S2U))
+        .cursor_pointer()
+        .when(open, |row| row.bg(rgba(palette.sel)))
+        .hover(|s| s.bg(rgba(palette.hov)))
+        .focus(|s| s.bg(rgba(palette.sel)))
+        .child(icon_svg(
+            if remote {
+                IconName::BotCloud
+            } else {
+                IconName::Terminal
+            },
+            component_size::ICON_MD,
+            Hsla::from(rgb(palette.fg2)),
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(place),
+        )
+        .child(icon_svg(
+            IconName::ChevronDown,
+            target_switcher::CHEVRON_ICON_PX,
+            Hsla::from(rgb(palette.fg3)),
+        ))
+}
+
+pub(crate) fn branch_row(
+    branch: String,
+    lang: NaraDisplayLang,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id("overview-branch")
+        .w_full()
+        .flex_shrink_0()
+        .px(px(space::S2_5U))
+        .py(px(space::S1_5U))
+        .flex()
+        .items_center()
+        .gap(px(space::S2U))
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .text_color(rgb(palette.fg3))
+        .child(
+            div()
+                .flex_shrink_0()
+                .child(UiCopyKey::ShellDiffBranch.text(lang)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_right()
+                .font_family(crate::theme::MONO_FONT_FAMILY)
+                .child(branch),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overview_sits_beside_wide_chats_and_floats_over_narrow_ones() {
+        assert_eq!(overview_placement(false, 1440.), OverviewPlacement::Hidden);
+        assert_eq!(overview_placement(true, 1181.), OverviewPlacement::Side);
+        assert_eq!(overview_placement(true, 1180.), OverviewPlacement::Overlay);
+        assert_eq!(overview_placement(true, 900.), OverviewPlacement::Overlay);
+    }
+
+    #[test]
+    fn rstack_collapses_pip_at_480_and_expands_above() {
+        let collapsed = nara_layout::resolve_rstack_layout(
+            nara_layout::PIP_MIN_STACK_HEIGHT_PX,
+            true,
+            nara_layout::PIP_DEFAULT_HEIGHT_PX,
+            false,
+        );
+        assert!(collapsed.pip_collapsed);
+        assert_eq!(collapsed.pip_height, nara_layout::PIP_COLLAPSED_HEIGHT_PX);
+
+        let expanded = nara_layout::resolve_rstack_layout(
+            nara_layout::PIP_MIN_STACK_HEIGHT_PX + 1.0,
+            true,
+            nara_layout::PIP_DEFAULT_HEIGHT_PX,
+            false,
+        );
+        assert!(!expanded.pip_collapsed);
+        assert_eq!(expanded.pip_height, nara_layout::PIP_DEFAULT_HEIGHT_PX);
+    }
+}

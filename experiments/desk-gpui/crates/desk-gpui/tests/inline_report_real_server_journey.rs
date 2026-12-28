@@ -341,6 +341,7 @@ pub fn run() {
             model: None,
             effort: None,
             account_id: None,
+            autonomy: None,
             purpose: None,
             title: Some("D17 Inline Report Journey".to_string()),
             text: Some("보고서 기반 세션 생성".to_string()),

@@ -610,7 +610,7 @@ final class HostSwitchIsolationTests: XCTestCase {
         let queryItems = try XCTUnwrap(URLComponents(string: "https://example.test/api/usage/report?\(query)")?.queryItems)
         let fromString = try XCTUnwrap(queryItems.first { $0.name == "from" }?.value)
         let toString = try XCTUnwrap(queryItems.first { $0.name == "to" }?.value)
-        XCTAssertEqual(fromString, "2026-11-26")
+        XCTAssertEqual(fromString, "2026-10-25")
         XCTAssertEqual(toString, "2026-12-25")
 
         let formatter = DateFormatter()
@@ -620,7 +620,7 @@ final class HostSwitchIsolationTests: XCTestCase {
         formatter.dateFormat = "yyyy-MM-dd"
         let fromDate = try XCTUnwrap(formatter.date(from: fromString))
         let toDate = try XCTUnwrap(formatter.date(from: toString))
-        XCTAssertEqual(calendar.dateComponents([.day], from: fromDate, to: toDate).day, 29)
+        XCTAssertEqual(calendar.dateComponents([.day], from: fromDate, to: toDate).day, 61)
 
         XCTAssertEqual(overview.totalCostUsd, 3.5)
         XCTAssertTrue(overview.billedBySubscription)

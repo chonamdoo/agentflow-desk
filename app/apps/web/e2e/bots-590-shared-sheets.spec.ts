@@ -151,9 +151,11 @@ test("bot pause is scoped to the confirmed target and writes nothing on cancella
       return readSurfaceColors(sheet);
     };
     const lightColors = await readThemeColors("light");
-    expect(lightColors.dialogBg).toBe(lightColors.popoverBg);
-    expect(lightColors.dialogBg).toBe(lightColors.canvasBg);
-    expect(lightColors.dialogBg).not.toBe(lightColors.railBg);
+    await expect
+      .poll(async () => (await readSurfaceColors(sheet)).dialogBg)
+      .toBe(lightColors.popoverBg);
+    expect(lightColors.popoverBg).toBe(lightColors.canvasBg);
+    expect(lightColors.popoverBg).not.toBe(lightColors.railBg);
     const darkColors = await readThemeColors("dark");
     await expect
       .poll(async () => (await readSurfaceColors(sheet)).dialogBg)
