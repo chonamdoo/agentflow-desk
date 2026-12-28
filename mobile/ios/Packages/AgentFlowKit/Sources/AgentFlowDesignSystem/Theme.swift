@@ -38,6 +38,9 @@ public struct AgentFlowPalette: Sendable {
     public let mintInk: Color
     public let quietInk: Color
     public let s1: Color
+    public let sheetBg: Color
+    public let lift: Color
+    public let ambs: Color
     public let s2: Color
     public let s3: Color
     private let composerSurface: Color
@@ -56,6 +59,7 @@ public struct AgentFlowPalette: Sendable {
     public let sel: Color
     public let tint: Color
     public let edge: Color
+    public let mkl: Color
     public let scrim: Color
 
     public let ember: Color
@@ -83,6 +87,7 @@ public struct AgentFlowPalette: Sendable {
     public let human: Color
     public let merged: Color
     public let taint: Color
+    public let amb: Color
     public let diffAdd: Color
     public let diffDel: Color
     public let ring: Color
@@ -139,6 +144,9 @@ public struct AgentFlowPalette: Sendable {
         mintInk: Color(shellRGBA: GeneratedAgentFlowShell.darkMintInk),
         quietInk: Color(shellRGBA: GeneratedAgentFlowShell.darkQuietInk),
         s1: GeneratedAgentFlowDarkColors.s1,
+        sheetBg: GeneratedAgentFlowDarkColors.s1,
+        lift: GeneratedAgentFlowDarkColors.lift,
+        ambs: GeneratedAgentFlowDarkColors.ambs,
         s2: GeneratedAgentFlowDarkColors.s2,
         s3: GeneratedAgentFlowDarkColors.s3,
         composerSurface: GeneratedAgentFlowDarkColors.s1,
@@ -155,6 +163,7 @@ public struct AgentFlowPalette: Sendable {
         sel: GeneratedAgentFlowDarkColors.sel,
         tint: GeneratedAgentFlowDarkColors.tint,
         edge: GeneratedAgentFlowDarkColors.edge,
+        mkl: GeneratedAgentFlowDarkColors.mkl,
         scrim: GeneratedAgentFlowDarkColors.scrim,
         ember: GeneratedAgentFlowDarkColors.ember,
         emberInk: GeneratedAgentFlowDarkColors.emberInk,
@@ -179,6 +188,7 @@ public struct AgentFlowPalette: Sendable {
         human: GeneratedAgentFlowDarkColors.human,
         merged: GeneratedAgentFlowDarkColors.merged,
         taint: GeneratedAgentFlowDarkColors.taint,
+        amb: GeneratedAgentFlowDarkColors.amb,
         diffAdd: GeneratedAgentFlowDarkColors.diffAdd,
         diffDel: GeneratedAgentFlowDarkColors.diffDel,
         ring: GeneratedAgentFlowDarkColors.ring,
@@ -202,6 +212,9 @@ public struct AgentFlowPalette: Sendable {
         mintInk: Color(shellRGBA: GeneratedAgentFlowShell.lightMintInk),
         quietInk: Color(shellRGBA: GeneratedAgentFlowShell.lightQuietInk),
         s1: GeneratedAgentFlowLightColors.s1,
+        sheetBg: GeneratedAgentFlowLightColors.bg,
+        lift: GeneratedAgentFlowLightColors.lift,
+        ambs: GeneratedAgentFlowLightColors.ambs,
         s2: GeneratedAgentFlowLightColors.s2,
         s3: GeneratedAgentFlowLightColors.s3,
         composerSurface: GeneratedAgentFlowLightColors.s2,
@@ -218,6 +231,7 @@ public struct AgentFlowPalette: Sendable {
         sel: GeneratedAgentFlowLightColors.sel,
         tint: GeneratedAgentFlowLightColors.tint,
         edge: GeneratedAgentFlowLightColors.edge,
+        mkl: GeneratedAgentFlowLightColors.mkl,
         scrim: GeneratedAgentFlowLightColors.scrim,
         ember: GeneratedAgentFlowLightColors.ember,
         emberInk: GeneratedAgentFlowLightColors.emberInk,
@@ -242,6 +256,7 @@ public struct AgentFlowPalette: Sendable {
         human: GeneratedAgentFlowLightColors.human,
         merged: GeneratedAgentFlowLightColors.merged,
         taint: GeneratedAgentFlowLightColors.taint,
+        amb: GeneratedAgentFlowLightColors.amb,
         diffAdd: GeneratedAgentFlowLightColors.diffAdd,
         diffDel: GeneratedAgentFlowLightColors.diffDel,
         ring: GeneratedAgentFlowLightColors.ring,

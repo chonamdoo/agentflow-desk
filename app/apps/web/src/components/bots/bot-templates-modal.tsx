@@ -205,7 +205,7 @@ export function BotTemplatesModal({
         aria-modal="true"
         aria-label="봇 고르기"
         data-testid="bot-templates-modal"
-        className="flex max-h-[88vh] w-full max-w-240 flex-col gap-[var(--s3u)] overflow-hidden rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s1)] p-[var(--s5u)] text-foreground shadow-[var(--lift-3)]"
+        className="flex max-h-[88vh] w-full max-w-240 flex-col gap-[var(--s3u)] overflow-hidden rounded-[var(--r-xl)] border border-[var(--line-2)] bg-popover p-[var(--s5u)] text-foreground shadow-[var(--lift-3)]"
       >
         <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line,var(--border))] pb-3">
           <div>
@@ -279,7 +279,7 @@ export function BotTemplatesModal({
         </div>
 
         <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden md:grid-cols-[1.05fr_1.2fr]">
-          <div className="flex min-h-0 min-w-0 flex-col gap-2 overflow-y-auto bg-[var(--s1,var(--card))] pr-1 pb-6 scroll-pb-6 scroll-thin">
+          <div className="flex min-h-0 min-w-0 flex-col gap-2 overflow-y-auto bg-popover pr-1 pb-6 scroll-pb-6 scroll-thin">
             {showMyBots ? (
               <div className="flex flex-col gap-1.5">
                 <p className="px-1 text-[length:var(--t-2xs)] font-semibold tracking-wider text-muted-foreground uppercase">

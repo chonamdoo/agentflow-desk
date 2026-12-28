@@ -703,7 +703,7 @@ export function AfStartDialog({
     <Dialog open onOpenChange={onOpenChange}>
       <DialogContent
         data-testid="af-start-dialog"
-        className="border-[var(--line-2)] bg-[var(--s1)] shadow-[var(--lift-3)] sm:max-w-140"
+        className="border-[var(--line-2)] bg-popover shadow-[var(--lift-3)] sm:max-w-140"
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">

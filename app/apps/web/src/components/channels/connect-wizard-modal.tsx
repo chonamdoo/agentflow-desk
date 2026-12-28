@@ -445,7 +445,7 @@ export function ConnectWizardModal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
     >
       <div
-        className="flex max-h-[88dvh] w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-[var(--r-xl)] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-5 pb-[var(--s7u)] scroll-pb-[var(--s7u)] scroll-thin"
+        className="flex max-h-[88dvh] w-full max-w-xl flex-col gap-4 overflow-y-auto rounded-[var(--r-xl)] border border-[var(--line-2,var(--border))] bg-popover p-5 pb-[var(--s7u)] scroll-pb-[var(--s7u)] scroll-thin"
         style={{ boxShadow: "inset 0 1px 0 var(--hl-2), var(--lift-3)" }}
       >
         <div className="flex items-start justify-between gap-3">

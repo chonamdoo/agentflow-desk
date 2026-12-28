@@ -226,7 +226,7 @@ fun SessionToolApprovalsSection(
         val inputText = approval.toolInput?.toString()?.takeIf { it.isNotBlank() } ?: "입력 없음"
         AlertDialog(
             onDismissRequest = { pendingDecision = null },
-            containerColor = tokens.s1,
+            containerColor = tokens.sheetBg,
             titleContentColor = tokens.fg,
             textContentColor = tokens.fg2,
             title = { Text(if (isApprove) "도구 실행을 승인할까요?" else "도구 실행을 거절할까요?") },

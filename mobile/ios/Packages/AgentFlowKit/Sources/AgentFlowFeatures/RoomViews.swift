@@ -166,7 +166,7 @@ public struct CreateRoomSheetView: View {
                                         preset: bot.avatarPreset,
                                         state: bot.state,
                                         size: AgentFlowComponentSize.avatarMd,
-                                        groundColor: isSelected ? palette.sel : palette.s1
+                                        groundColor: isSelected ? palette.sel : palette.sheetBg
                                     )
                                 }
                                 .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -214,9 +214,9 @@ public struct CreateRoomSheetView: View {
                 .padding(.vertical, AgentFlowSpace.u3)
                 .accessibilityIdentifier("create-room-submit")
             }
-            .background(palette.s1)
+            .background(palette.sheetBg)
         }
-        .background(palette.s1.ignoresSafeArea())
+        .background(palette.sheetBg.ignoresSafeArea())
         .presentationCornerRadius(AgentFlowRadius.xl2)
         .presentationDragIndicator(.hidden)
     }
@@ -379,7 +379,7 @@ public struct EditRoomMembersSheetView: View {
                                     preset: bot.avatarPreset,
                                     state: bot.state,
                                     size: AgentFlowComponentSize.avatarMd,
-                                    groundColor: isSelected ? palette.sel : palette.s1
+                                    groundColor: isSelected ? palette.sel : palette.sheetBg
                                 )
                             }
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -414,9 +414,9 @@ public struct EditRoomMembersSheetView: View {
                 .padding(.vertical, AgentFlowSpace.u3)
                 .accessibilityIdentifier("edit-room-members-save")
             }
-            .background(palette.s1)
+            .background(palette.sheetBg)
         }
-        .background(palette.s1.ignoresSafeArea())
+        .background(palette.sheetBg.ignoresSafeArea())
         .presentationCornerRadius(AgentFlowRadius.xl2)
         .onChange(of: isUpdating) { wasUpdating, nowUpdating in
             if didSubmitSave && wasUpdating && !nowUpdating {
