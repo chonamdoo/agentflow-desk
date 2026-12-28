@@ -135,6 +135,7 @@ struct LineLexState {
     raw_string_hashes: Option<usize>,
     single_quote_strings: bool,
     prev_line_allows_regex: bool,
+    prev_line_ended_with_member_dot: bool,
 }
 
 fn is_js_like_path(rel_path: &str) -> bool {
@@ -157,12 +158,15 @@ impl LineLexState {
             raw_string_hashes: None,
             single_quote_strings,
             prev_line_allows_regex: true,
+            prev_line_ended_with_member_dot: false,
         }
     }
 
     fn regex_allowed_before_slash(&self, out: &str) -> bool {
         if out.trim_end().is_empty() {
             self.prev_line_allows_regex
+        } else if self.prev_line_ended_with_member_dot && is_single_ident_word(out) {
+            false
         } else {
             can_precede_js_regex(out)
         }
@@ -293,7 +297,13 @@ impl LineLexState {
             self.in_string = None;
         }
         if self.single_quote_strings && !out.trim_end().is_empty() {
-            self.prev_line_allows_regex = can_precede_js_regex(&out);
+            self.prev_line_allows_regex =
+                if self.prev_line_ended_with_member_dot && is_single_ident_word(&out) {
+                    false
+                } else {
+                    can_precede_js_regex(&out)
+                };
+            self.prev_line_ended_with_member_dot = ends_with_member_dot(&out);
         }
         (out, open_braces, close_braces)
     }
@@ -317,6 +327,18 @@ fn has_matching_single_quote_or_continuation(bytes: &[u8], start: usize) -> bool
     false
 }
 
+fn ends_with_member_dot(s: &str) -> bool {
+    let t = s.trim_ascii_end();
+    t.ends_with('.') && !t.ends_with("..")
+}
+
+fn is_single_ident_word(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
 fn can_precede_js_regex(code_so_far: &str) -> bool {
     let trimmed = code_so_far.trim_end();
     if trimmed.ends_with("=>") {
@@ -336,7 +358,7 @@ fn can_precede_js_regex(code_so_far: &str) -> bool {
         .rev()
         .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '$'))
         .map_or(0, |(idx, c)| idx + c.len_utf8());
-    if trimmed[..word_start].trim_ascii_end().ends_with('.') {
+    if ends_with_member_dot(&trimmed[..word_start]) {
         return false;
     }
     matches!(
