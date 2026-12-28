@@ -440,22 +440,25 @@ impl WsConnectionIdSlot {
 
     fn clear_for_cycle(&self, gate: &SessionGate, expected_cycle: u64) {
         let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let current_cycle = gate.connection_cycle();
         if gate.is_revoked()
-            || (gate.connection_cycle() == expected_cycle
-                && guard
-                    .as_ref()
-                    .is_some_and(|(stored_cycle, _)| *stored_cycle == expected_cycle))
+            || guard.as_ref().is_some_and(|(stored_cycle, _)| {
+                *stored_cycle == expected_cycle || *stored_cycle != current_cycle
+            })
         {
             *guard = None;
         }
     }
 
-    fn get(&self) -> Option<String> {
-        self.0
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+    fn get(&self, gate: &SessionGate) -> Option<String> {
+        let guard = self.0.read().unwrap_or_else(|e| e.into_inner());
+        if gate.is_revoked() {
+            return None;
+        }
+        let current_cycle = gate.connection_cycle();
+        guard
             .as_ref()
-            .map(|(_, id)| id.clone())
+            .and_then(|(stored_cycle, id)| (*stored_cycle == current_cycle).then(|| id.clone()))
     }
 }
 
@@ -725,10 +728,7 @@ impl DeskClient {
     }
 
     pub fn ws_connection_id(&self) -> Option<String> {
-        if self.gate.is_revoked() {
-            return None;
-        }
-        self.ws_connection_id.get()
+        self.ws_connection_id.get(&self.gate)
     }
 
     fn clear_ws_connection_id_on_auth_loss<T>(
@@ -5964,6 +5964,38 @@ mod tests {
             assert_eq!(guard.generation, gen_before.wrapping_add(1));
             assert!(guard.entries.is_empty());
         }
+    }
+
+    #[test]
+    fn ws_connection_id_rejects_stale_cycle_and_revoked_gate_inside_slot() {
+        let gate = SessionGate::open();
+        let client = DeskClient::new_with_gate(
+            DeskConfig::new("http://127.0.0.1:10012", "token-ws-slot-cycle").unwrap(),
+            gate.clone(),
+        )
+        .unwrap();
+
+        assert!(client.set_ws_connection_id(Some("ws-c0")));
+        assert_eq!(client.ws_connection_id().as_deref(), Some("ws-c0"));
+
+        gate.advance_connection_cycle();
+        assert_eq!(client.ws_connection_id(), None);
+
+        client.clear_ws_connection_id_for_cycle(1);
+        assert_eq!(client.ws_connection_id(), None);
+        assert!(
+            client
+                .ws_connection_id
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        );
+
+        assert!(client.set_ws_connection_id(Some("ws-c1")));
+        assert_eq!(client.ws_connection_id().as_deref(), Some("ws-c1"));
+        gate.revoke();
+        assert_eq!(client.ws_connection_id(), None);
     }
 
     #[test]
