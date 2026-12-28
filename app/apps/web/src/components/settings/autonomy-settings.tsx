@@ -19,7 +19,7 @@ import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
 import { useOwnerSettingsAccess } from "./use-owner-settings-access";
 
 const SHOWN = 2;
-const CARD_GRID = "grid gap-[var(--s3u)] p-[var(--s4u)] sm:grid-cols-2";
+const CARD_GRID = "flex flex-col divide-y divide-[var(--line)] p-0";
 
 export function AutonomySettings() {
   const { settings, update, isPending } = useSettings();
@@ -52,7 +52,7 @@ export function AutonomySettings() {
           <p>{t("settings.cap.coding")}</p>
           <p>{t("settings.cap.codingReadOnly")}</p>
           {cap === "full" && (
-            <p className="text-status-waiting" data-testid="owner-cap-warning">
+            <p className="text-fg3" data-testid="owner-cap-warning">
               {t("settings.cap.fullWarning")}
             </p>
           )}
@@ -92,7 +92,7 @@ export function AutonomySettings() {
             </p>
           )}
           {unattendedCap === "full" && (
-            <p className="text-status-waiting" data-testid="unattended-cap-warning">
+            <p className="text-fg3" data-testid="unattended-cap-warning">
               {t("settings.cap.unattendedWarning")}
             </p>
           )}
@@ -142,7 +142,7 @@ function LevelCards({
   return (
     <>
       {AUTONOMY_LEVELS.map((level) => {
-        const { icon: Icon, tone } = AUTONOMY[level];
+        const { icon: Icon } = AUTONOMY[level];
         const active = value === level;
         const lowered = capNote(level);
         return (
@@ -157,11 +157,11 @@ function LevelCards({
             onClick={() => {
               if (!active && !disabled) onPick(level);
             }}
-            className="pick flex-col items-stretch justify-start whitespace-normal font-normal transition-colors hover:bg-[var(--s2)] disabled:cursor-not-allowed disabled:opacity-50"
+            className="pick flex-col items-stretch justify-start whitespace-normal font-normal disabled:cursor-not-allowed disabled:opacity-50"
           >
             <span className="flex w-full items-center gap-[var(--s2_5u)]">
               <Icon
-                className={cn("ic size-4.5 shrink-0", active ? "text-[var(--ember)]" : tone)}
+                className={cn("ic size-4.5 shrink-0", active ? "text-[var(--fg)]" : "text-[var(--fg3)]")}
                 aria-hidden="true"
               />
               <span className="t-ui flex-1 font-semibold text-foreground">
@@ -253,7 +253,7 @@ function OpenSessions({ cap }: { cap: AutonomyLevel }) {
             label={t("settings.cap.confirm", { count: open.length, level })}
             help={
               raised > 0 && (
-                <span className="text-status-waiting">
+                <span className="text-fg3">
                   {t("settings.cap.confirmRaises", { count: raised })}
                 </span>
               )

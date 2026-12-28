@@ -443,7 +443,7 @@ function Workspace() {
               className="-mr-[var(--shell-stroke)]"
             />
             <div
-              className="flex shrink-0"
+              className="flex shrink-0 p-2 pl-0"
               style={
                 layout.rightWidth === null
                   ? {

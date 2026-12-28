@@ -7,6 +7,8 @@ import {
   FileDown,
   Link2,
   Pencil,
+  Pin,
+  PinOff,
   Square,
   Trash2,
 } from "lucide-react";
@@ -26,6 +28,16 @@ export function sessionMenuEntries(
 ): RowMenuEntry[] {
   const entries: RowMenuEntry[] = [
     { label: t("stopAll.open"), icon: <ExternalLink />, onSelect: actions.open },
+    ...(actions.canPin
+      ? [
+          {
+            label: actions.pinned ? t("sessionMenu.unpin") : t("sessionMenu.pin"),
+            icon: actions.pinned ? <PinOff /> : <Pin />,
+            onSelect: actions.togglePin,
+            disabled: actions.pinPending,
+          },
+        ]
+      : []),
     { label: t("sessionMenu.rename"), icon: <Pencil />, onSelect: startRename, keepFocus: true },
     { label: t("sessionMenu.copyLink"), icon: <Link2 />, onSelect: () => void actions.copyLink() },
     {

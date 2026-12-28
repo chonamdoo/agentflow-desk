@@ -19,7 +19,7 @@ function formatDevicePillText(
   const displayName = name?.trim() || "기기";
   if (state === "reconnecting") return `다시 연결하는 중 · ${displayName}`;
   if (state === "ended" || state === "error") return `실행 화면 끊김 · ${displayName}`;
-  if (count > 1) return `기기 ${count}대`;
+  if (count > 1) return `기기 ${count}대 열림`;
   return displayName;
 }
 

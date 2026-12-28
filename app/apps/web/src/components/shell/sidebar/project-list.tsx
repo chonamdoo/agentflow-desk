@@ -59,6 +59,7 @@ const screenReaderInstructions = {
 function SortableProject({
   project,
   sessions,
+  hiddenSessionIds,
   waitingCount,
   position,
   fixedOrder,
@@ -66,6 +67,7 @@ function SortableProject({
 }: {
   project: Project;
   sessions: Session[];
+  hiddenSessionIds?: ReadonlySet<string>;
   waitingCount: number;
   position: GroupPosition;
   fixedOrder: boolean;
@@ -87,6 +89,7 @@ function SortableProject({
     <ProjectGroup
       project={project}
       sessions={sessions}
+      hiddenSessionIds={hiddenSessionIds}
       waitingCount={waitingCount}
       drag={fixedOrder ? undefined : drag}
       position={position}
@@ -103,6 +106,7 @@ function SortableProject({
 export function SortableProjectGroup({
   projects,
   sessions,
+  hiddenSessionIds,
   label,
   fixedOrder = false,
   visible,
@@ -111,6 +115,7 @@ export function SortableProjectGroup({
   projects: Project[];
   visible?: (project: Project, index: number) => boolean;
   sessions: Session[];
+  hiddenSessionIds?: ReadonlySet<string>;
   /** Group name for screen reader announcements. */
   label: string;
   fixedOrder?: boolean;
@@ -178,6 +183,7 @@ export function SortableProjectGroup({
               key={project.id}
               project={project}
               sessions={sessionsByProject.get(project.id) ?? NO_SESSIONS}
+              hiddenSessionIds={hiddenSessionIds}
               waitingCount={waitingCountByProject.get(project.id) ?? 0}
               position={{ index, count: projects.length }}
               fixedOrder={fixedOrder}

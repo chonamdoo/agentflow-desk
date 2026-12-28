@@ -19,4 +19,13 @@ describe("runnerStatusText (#14)", () => {
     });
     expect(runnerStatusText("open", status({ responsive: true })).label).toBe("Ready");
   });
+
+  it("maps disconnected without error to neutral idle tone", () => {
+    expect(runnerStatusText("open", status({ state: "disconnected", lastError: null }))).toMatchObject({
+      tone: "idle",
+    });
+    expect(runnerStatusText("open", status({ state: "disconnected", lastError: "boom" }))).toMatchObject({
+      tone: "failed",
+    });
+  });
 });

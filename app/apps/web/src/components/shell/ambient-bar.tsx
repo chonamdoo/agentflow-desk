@@ -196,7 +196,7 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
                           ? "var(--needs)"
                           : runningCount > 0
                             ? "var(--running)"
-                            : "var(--done)",
+                            : "var(--fg3)",
                   }}
                 />
                 <span>

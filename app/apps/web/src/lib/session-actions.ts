@@ -38,6 +38,7 @@ import {
   useHandoffBlocked,
   useReviewBlocked,
 } from "./session-availability";
+import { isActiveConversation } from "./session-filter";
 import { clearSnapshotCoalesce } from "./snapshot-coalesce";
 import { withArchivedSession, withDeletedSession } from "./snapshot-reducer";
 import { useWriteBlockedReason, VIEW_ONLY_CHANGE_REASON } from "./view-only";
@@ -267,6 +268,49 @@ function isViewingSession(pathname: string, sessionId: string): boolean {
 
 const deletingSessionIds = new Set<string>();
 
+interface PinFlightState {
+  latestGen: number;
+  pendingCount: number;
+  hasSettledPinnedAt: boolean;
+  settledPinnedAt: string | null;
+  chain: Promise<void>;
+}
+
+const pinFlights = new Map<string, PinFlightState>();
+
+function getOrCreatePinFlight(sessionId: string): PinFlightState {
+  const existing = pinFlights.get(sessionId);
+  if (existing) return existing;
+  const created: PinFlightState = {
+    latestGen: 0,
+    pendingCount: 0,
+    hasSettledPinnedAt: false,
+    settledPinnedAt: null,
+    chain: Promise.resolve(),
+  };
+  pinFlights.set(sessionId, created);
+  return created;
+}
+
+function patchSessionPinnedAt(
+  queryClient: ReturnType<typeof useQueryClient>,
+  sessionId: string,
+  pinnedAt: string | null,
+): void {
+  queryClient.setQueryData<Snapshot>(snapshotKey, (snap) => {
+    if (!snap) return snap;
+    return {
+      ...snap,
+      sessions: snap.sessions.map((item) =>
+        item.id === sessionId ? { ...item, pinnedAt } : item,
+      ),
+    };
+  });
+  queryClient.setQueryData<Session>(sessionRecordKey(sessionId), (rec) =>
+    rec ? { ...rec, pinnedAt } : rec,
+  );
+}
+
 export function isDeletingSessionLocally(sessionId: string): boolean {
   return deletingSessionIds.has(sessionId);
 }
@@ -419,6 +463,96 @@ export function useSessionActions(session: Session) {
     },
     onError,
   });
+  const pinned = Boolean(session.pinnedAt) && !session.archivedAt;
+  const canPin = isActiveConversation(session);
+  const pinMutation = useMutation({
+    networkMode: "always",
+    retry: false,
+    mutationFn: (nextPinned: boolean) => {
+      const flight = getOrCreatePinFlight(session.id);
+      const execute = () => {
+        if (isClientDisconnected()) {
+          return Promise.reject(createOfflineApiError());
+        }
+        if (useConnectionStore.getState().viewOnly) {
+          return Promise.reject(
+            new ApiRequestError(403, "readonly_forbidden", t("connection.viewOnlyReadonly")),
+          );
+        }
+        return client.updateSession(session.id, { pinned: nextPinned });
+      };
+      const request = flight.chain.then(execute, execute);
+      flight.chain = request.then(
+        () => undefined,
+        () => undefined,
+      );
+      return request;
+    },
+    onMutate: async (nextPinned) => {
+      const flight = getOrCreatePinFlight(session.id);
+      const gen = (flight.latestGen += 1);
+      flight.pendingCount += 1;
+      const snapshotSession = queryClient
+        .getQueryData<Snapshot>(snapshotKey)
+        ?.sessions.find((item) => item.id === session.id);
+      const recordSession = queryClient.getQueryData<Session>(sessionRecordKey(session.id));
+      if (!flight.hasSettledPinnedAt) {
+        flight.settledPinnedAt =
+          snapshotSession?.pinnedAt ?? recordSession?.pinnedAt ?? session.pinnedAt ?? null;
+        flight.hasSettledPinnedAt = true;
+      }
+      const previousPinnedAt = flight.settledPinnedAt;
+      const optimisticPinnedAt = nextPinned ? (previousPinnedAt ?? new Date().toISOString()) : null;
+      await Promise.all([
+        queryClient.cancelQueries({ queryKey: snapshotKey }),
+        queryClient.cancelQueries({ queryKey: sessionRecordKey(session.id) }),
+      ]);
+      if (pinFlights.get(session.id)?.latestGen === gen) {
+        patchSessionPinnedAt(queryClient, session.id, optimisticPinnedAt);
+      }
+      return { gen, previousPinnedAt };
+    },
+    onSuccess: (updated, _nextPinned, context) => {
+      const flight = pinFlights.get(session.id);
+      if (flight) {
+        flight.settledPinnedAt = updated.pinnedAt ?? null;
+        flight.hasSettledPinnedAt = true;
+      }
+      if (!flight || context?.gen !== flight.latestGen) return;
+      queryClient.setQueryData<Snapshot>(snapshotKey, (snap) => {
+        if (!snap) return snap;
+        return {
+          ...snap,
+          sessions: snap.sessions.map((item) => (item.id === updated.id ? updated : item)),
+        };
+      });
+      queryClient.setQueryData<Session>(sessionRecordKey(session.id), updated);
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+    },
+    onError: (error, nextPinned, context) => {
+      const flight = pinFlights.get(session.id);
+      if (!flight || context?.gen !== flight.latestGen) return;
+      const rollbackPinnedAt = flight.hasSettledPinnedAt
+        ? flight.settledPinnedAt
+        : (context?.previousPinnedAt ?? null);
+      patchSessionPinnedAt(queryClient, session.id, rollbackPinnedAt);
+      toast.error(t("sessionMenu.pinFailed"), {
+        description: message(error),
+        action: {
+          label: t("sessionMenu.retry"),
+          onClick: () => pinMutation.mutate(nextPinned),
+        },
+      });
+    },
+    onSettled: () => {
+      const flight = pinFlights.get(session.id);
+      if (!flight) return;
+      flight.pendingCount = Math.max(0, flight.pendingCount - 1);
+      if (flight.pendingCount === 0) {
+        pinFlights.delete(session.id);
+      }
+    },
+  });
   const exportTranscript = useMutation({
     mutationFn: async ({
       format,
@@ -508,6 +642,13 @@ export function useSessionActions(session: Session) {
       stop.mutate();
     },
     archived: Boolean(session.archivedAt),
+    pinned,
+    canPin,
+    pinPending: pinMutation.isPending,
+    togglePin: () => {
+      if (!canPin || pinMutation.isPending) return;
+      pinMutation.mutate(!pinned);
+    },
     archive: () => archive.mutate(false),
     unarchiveBlockedReason,
     unarchivePending: unarchive.isPending,

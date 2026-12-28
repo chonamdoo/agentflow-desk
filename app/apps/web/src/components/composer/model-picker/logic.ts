@@ -6,6 +6,7 @@ import type {
   ReasoningEffort,
   SetupCheck,
 } from "@codeden/contracts";
+import { translate } from "@/lib/i18n";
 import { useLocaleStore } from "@/stores/locale";
 import { aliasFor, DEFAULT_MODEL_ID } from "./alias";
 
@@ -76,6 +77,62 @@ export function modelName(resolved: ResolvedModel): string | null {
   if (resolved.missing) return resolved.missing;
   if (!resolved.model) return null;
   return resolved.followsDefault ? `Default (${resolved.model.label})` : resolved.model.label;
+}
+
+const KO_MODEL_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  "Best for everyday, complex tasks": "일상적이고 복잡한 작업에 가장 좋아요",
+  "Most capable for complex work": "복잡한 작업에 가장 뛰어난 모델",
+  "Fast and capable for everyday tasks": "일상 작업에 빠르고 유능한 모델",
+  "Fastest, for quick answers": "빠른 답변을 위한 가장 빠른 모델",
+  "Flagship model for agentic coding": "에이전트 코딩을 위한 대표 모델",
+  "Faster and cheaper Sol": "더 빠르고 저렴한 Sol",
+  "Long-running, project-scale work": "장시간 프로젝트 규모 작업용",
+  "Smaller Astra for routine changes": "반복 수정용 소형 Astra",
+  "General reasoning across domains": "다양한 분야의 범용 추론",
+  "Previous generation": "이전 세대",
+  "Previous generation, smaller": "이전 세대 소형 모델",
+  "Older model, kept for compatibility": "호환성을 위해 유지되는 구형 모델",
+  "The model selected in Antigravity (agy)": "Antigravity (agy)에서 선택된 모델",
+};
+
+export function localizeModelLabel(
+  raw: string,
+  lang: "ko" | "en",
+  translate: (
+    key:
+      | "composer.model.defaultRecommended"
+      | "composer.model.defaultShort"
+      | "composer.model.defaultWithName",
+    vars?: Record<string, string>,
+  ) => string,
+): string {
+  if (lang !== "ko") return raw;
+  if (raw === "Default (recommended)") return translate("composer.model.defaultRecommended");
+  if (raw === "Default") return translate("composer.model.defaultShort");
+  if (raw.startsWith("Default (") && raw.endsWith(")")) {
+    return translate("composer.model.defaultWithName", { name: raw.slice("Default (".length, -1) });
+  }
+  return raw;
+}
+
+export function localizeModelDescription(raw: string, lang: "ko" | "en"): string {
+  if (lang !== "ko") return raw;
+  const direct = KO_MODEL_DESCRIPTIONS[raw];
+  if (direct) return direct;
+  const parts = raw.split(" · ");
+  if (parts.length > 1) {
+    let changed = false;
+    const translated = parts.map((part) => {
+      const hit = KO_MODEL_DESCRIPTIONS[part];
+      if (hit) {
+        changed = true;
+        return hit;
+      }
+      return part;
+    });
+    if (changed) return translated.join(" · ");
+  }
+  return raw;
 }
 
 /** Effort levels the picker should offer for a model (none when the provider has no effort). */
@@ -534,13 +591,29 @@ const normalize = (s: string) =>
 
 /** Lower is better; null when a search token matches nothing. */
 function scoreRow(row: ModelRow, tokens: string[], phrase: string): number | null {
+  const lang = isKoLocale() ? "ko" : "en";
   const label = normalize(row.model.label);
-  if (phrase === label || phrase === normalize(row.model.id)) return -100;
+  const localizedLabel =
+    lang === "ko"
+      ? normalize(localizeModelLabel(row.model.label, lang, (key, vars) => translate(lang, key, vars)))
+      : label;
+  const rawDescription = normalize(row.model.description ?? "");
+  const localizedDescription =
+    row.model.description && lang === "ko"
+      ? normalize(localizeModelDescription(row.model.description, lang))
+      : rawDescription;
+  if (phrase === label || phrase === localizedLabel || phrase === normalize(row.model.id)) {
+    return -100;
+  }
   const fields = [
     label,
     normalize(row.model.id),
     normalize(row.provider.displayName),
-    normalize(row.model.description ?? ""),
+    rawDescription,
+    ...(localizedLabel !== label ? [localizedLabel] : []),
+    ...(localizedDescription && localizedDescription !== rawDescription
+      ? [localizedDescription]
+      : []),
   ];
   let score = 0;
   for (const token of tokens) {

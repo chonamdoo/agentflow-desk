@@ -112,7 +112,20 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
     async updateSession(id, patch) {
       const session = world.snapshot.sessions.find((s) => s.id === id);
       if (!session) throw new Error("Session not found");
-      const next = { ...session, ...patch, updatedAt: new Date().toISOString() } as Session;
+      const { pinned, ...rest } = patch;
+      let nextPinnedAt = session.pinnedAt ?? null;
+      if (pinned !== undefined) {
+        if (pinned && session.archivedAt) {
+          throw new Error("Cannot pin an archived session");
+        }
+        nextPinnedAt = pinned ? (session.pinnedAt ?? new Date().toISOString()) : null;
+      }
+      const next = {
+        ...session,
+        ...rest,
+        pinnedAt: nextPinnedAt,
+        updatedAt: new Date().toISOString(),
+      } as Session;
       world.emitDomain({ type: "session.updated", sessionId: id, payload: { session: next } });
       return next;
     },

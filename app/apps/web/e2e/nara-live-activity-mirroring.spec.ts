@@ -248,7 +248,7 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
     const pill = page.getByTestId("live-activity-pill");
     await expect(pill).toBeVisible();
     await expect(pill).toHaveAttribute("data-mode", "devices");
-    await expect(page.getByTestId("live-surface-chip")).toContainText("기기 2대");
+    await expect(page.getByTestId("live-surface-chip")).toContainText("기기 2대 열림");
 
     const composerInput = page.locator("textarea").first();
     await composerInput.focus();
@@ -384,7 +384,7 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
     await expect(page.getByTestId("live-surface-device-name")).toHaveText(surface2.displayName);
 
     await page.getByTestId("live-surface-more").click();
-    await expect(page.getByTestId("live-surface-power-off")).toContainText("미러링 종료");
+    await expect(page.getByTestId("live-surface-power-off")).toContainText("기기 종료");
     await page.getByTestId("live-surface-power-off").click();
     await expect(dialog).toBeVisible();
     await expect(page.getByTestId("live-surface-device-name")).toHaveText(surface1.displayName);

@@ -137,7 +137,7 @@ export function BotsUnifiedHeader({
         ? "var(--needs)"
         : runningCount > 0
           ? "var(--running)"
-          : "var(--done)";
+          : "var(--fg3)";
 
   const titleText =
     view === "bot"

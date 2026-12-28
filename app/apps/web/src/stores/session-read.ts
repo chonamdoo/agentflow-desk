@@ -3,7 +3,7 @@ import { create } from "zustand";
 
 const STORAGE_KEY = "nara-session-read-v1";
 
-interface PersistedReadState {
+export interface PersistedReadState {
   baselineMs: number | null;
   seenUpdatedAt: Record<string, string>;
 }

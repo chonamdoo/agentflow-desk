@@ -242,7 +242,7 @@ touchTest(
     await page.goBack();
     await expect(page).toHaveURL(`${env("CODEDEN_E2E_URL")}/projects/${id}`);
     await expect(projects).toHaveAttribute("aria-current", "page");
-    await expect(projects).toHaveAttribute("href", `/projects/${id}`);
+    await expect(projects).toHaveAttribute("href", "/projects");
     await page.setViewportSize({ width: 1280, height: 800 });
     await expect(pill).toHaveCount(0);
     await expect(page.getByTestId("ambient-footer")).toHaveCount(1);

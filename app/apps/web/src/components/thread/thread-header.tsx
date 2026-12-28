@@ -19,6 +19,8 @@ import {
   Monitor,
   MoreHorizontal,
   PanelRight,
+  Pin,
+  PinOff,
   RotateCcw,
   ScanSearch,
   Search,
@@ -244,7 +246,7 @@ export function ThreadHeader({
         ? "var(--needs)"
         : runningCount > 0
           ? "var(--running)"
-          : "var(--done)";
+          : "var(--fg3)";
 
   return (
     <header
@@ -260,9 +262,9 @@ export function ThreadHeader({
       <MobileNavButton className="ml-0" />
       {isWorkSession(session) ? (
         <StatusDot status={session.status} />
-      ) : (
+      ) : session.role !== "orchestrator" ? (
         <RoleBadge role={session.role} short />
-      )}
+      ) : null}
       <div className="chat-head-main flex min-w-0 flex-1 items-center gap-[var(--s2u)] overflow-hidden">
         {projectMenu && (
           <ProjectTitleMenu
@@ -475,6 +477,16 @@ export function ThreadHeader({
               </div>
             )}
             <DropdownMenuSeparator />
+            {actions.canPin && (
+              <DropdownMenuItem
+                data-testid="thread-pin-session"
+                disabled={actions.pinPending}
+                onSelect={actions.togglePin}
+              >
+                {actions.pinned ? <PinOff /> : <Pin />}
+                {actions.pinned ? t("sessionMenu.unpin") : t("sessionMenu.pin")}
+              </DropdownMenuItem>
+            )}
             {session.branch && (
               <DropdownMenuItem
                 onSelect={() =>

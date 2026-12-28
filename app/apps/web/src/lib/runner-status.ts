@@ -1,7 +1,7 @@
 import type { RunnerConnectionStatus } from "@codeden/contracts";
 import { t } from "@/lib/i18n";
 
-export type RunnerStatusTone = "done" | "waiting" | "failed";
+export type RunnerStatusTone = "done" | "idle" | "waiting" | "failed";
 
 /**
  * The sidebar's one-line connection status and its tooltip. While the server waits for a
@@ -47,7 +47,7 @@ export function runnerStatusText(
     case "disconnected": {
       const label = t("runner.state", { state: t("runner.stateLabel.disconnected") });
       return {
-        tone: runner.lastError ? "failed" : "waiting",
+        tone: runner.lastError ? "failed" : "idle",
         label,
         detail: `${label}${note}`,
       };

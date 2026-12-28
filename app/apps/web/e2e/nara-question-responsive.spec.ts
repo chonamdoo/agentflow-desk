@@ -709,6 +709,8 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await page.goto(`${server.url}/search`);
     const searchInput = page.locator('input[type="search"]').first();
     await expect(searchInput).toBeVisible();
+    const inputHeight = await searchInput.evaluate((el) => el.getBoundingClientRect().height);
+    expect(inputHeight).toBeGreaterThanOrEqual(44);
     const headerHeight = await searchInput.evaluate((el) => {
       const bar = el.closest("header") ?? el.parentElement?.parentElement;
       return bar ? bar.getBoundingClientRect().height : 0;
@@ -806,6 +808,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
               headerOverflow: 0,
               overlaps: 0,
               smallIconButtons: [] as Array<{ label: string; width: number; height: number }>,
+              styledIconButtons: [] as Array<{ label: string; bg: string; borderTop: string; borderRight: string; borderBottom: string; borderLeft: string }>,
             };
           }
           const hr = topHeader.getBoundingClientRect();
@@ -851,6 +854,31 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
               };
             })
             .filter((item) => item.width < 44 || item.height < 44);
+          const styledIconButtons = controls
+            .filter(
+              (el) =>
+                el.getAttribute("data-testid") === "mobile-nav-button" ||
+                (el.getAttribute("data-size") ?? "").startsWith("icon"),
+            )
+            .map((el) => {
+              const cs = window.getComputedStyle(el);
+              return {
+                label: el.getAttribute("aria-label") ?? el.getAttribute("data-testid") ?? "icon-btn",
+                bg: cs.backgroundColor,
+                borderTop: cs.borderTopWidth,
+                borderRight: cs.borderRightWidth,
+                borderBottom: cs.borderBottomWidth,
+                borderLeft: cs.borderLeftWidth,
+              };
+            })
+            .filter(
+              (item) =>
+                item.bg !== "rgba(0, 0, 0, 0)" ||
+                item.borderTop !== "0px" ||
+                item.borderRight !== "0px" ||
+                item.borderBottom !== "0px" ||
+                item.borderLeft !== "0px",
+            );
           return {
             found: true,
             top: Math.round(hr.top * 10) / 10,
@@ -859,6 +887,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
             headerOverflow: Math.round((topHeader.scrollWidth - topHeader.clientWidth) * 10) / 10,
             overlaps,
             smallIconButtons,
+            styledIconButtons,
           };
         });
         expect(result.found, `${vp.width}x${vp.height} ${route} header found`).toBe(true);
@@ -874,10 +903,104 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
           result.smallIconButtons,
           `${vp.width}x${vp.height} ${route} icon buttons >= 44px`,
         ).toEqual([]);
+        expect(
+          result.styledIconButtons,
+          `${vp.width}x${vp.height} ${route} icon buttons transparent & borderless at rest`,
+        ).toEqual([]);
         heights.push(result.height);
       }
       expect(Math.max(...heights) - Math.min(...heights)).toBeLessThanOrEqual(1);
     }
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("conversation pin persists across reload, deduplicates into 고정됨, keeps composer draft, and mobile search uses bottom sheet filters", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const api = makeApi(page, server);
+
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    const { project } = await api<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+
+    const session = await api<{ status: string; sessionId: string }>("POST", "/sessions", {
+      projectId: project.id,
+      provider: "claude",
+      role: "agent",
+      autonomy: "supervised",
+      workspace: "repo_root",
+      purpose: "Pin E2E session",
+      input: { text: "pin e2e check" },
+    });
+    expect(session.status).toBe("started");
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${server.url}/sessions/${session.sessionId}`);
+
+    const draftInput = page.locator("textarea").first();
+    await expect(draftInput).toBeVisible();
+    await draftInput.fill("keep my draft while pinning");
+
+    await page.getByTestId("ambient-actions").click();
+    await page.getByTestId("thread-pin-session").click();
+
+    const pinnedSection = page.getByTestId("sidebar-pinned-conversations-section");
+    await expect(pinnedSection).toBeVisible();
+    await expect(pinnedSection).toContainText("고정됨 · 1");
+    await expect(
+      pinnedSection.getByTestId(`sidebar-project-task-${session.sessionId}`),
+    ).toBeVisible();
+    await expect(
+      pinnedSection.getByTestId(`sidebar-task-subtitle-${session.sessionId}`),
+    ).toBeVisible();
+    await expect(
+      page
+        .getByTestId(`sidebar-project-tasks-${project.id}`)
+        .getByTestId(`sidebar-project-task-${session.sessionId}`),
+    ).toHaveCount(0);
+    await expect(draftInput).toHaveValue("keep my draft while pinning");
+
+    await page.reload();
+    await expect(
+      page
+        .getByTestId("sidebar-pinned-conversations-section")
+        .getByTestId(`sidebar-project-task-${session.sessionId}`),
+    ).toBeVisible();
+
+    await page.goto(`${server.url}/projects/${project.id}?tab=work`);
+    await expect(
+      page.getByTestId(`project-session-pin-indicator-${session.sessionId}`),
+    ).toBeVisible();
+
+    await page
+      .getByTestId("sidebar-pinned-conversations-section")
+      .getByTestId(`sidebar-project-task-pin-${session.sessionId}`)
+      .click();
+    await expect(page.getByTestId("sidebar-pinned-conversations-section")).toHaveCount(0);
+    await expect(
+      page
+        .getByTestId(`sidebar-project-tasks-${project.id}`)
+        .getByTestId(`sidebar-project-task-${session.sessionId}`),
+    ).toBeVisible();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${server.url}/search`);
+    await expect(page.getByTestId("search-recent-list")).toBeVisible();
+    await expect(page.getByTestId(`search-recent-row-${session.sessionId}`)).toBeVisible();
+    await expect(page.getByTestId("search-location-chips")).toHaveCount(0);
+
+    await page.getByTestId("mobile-search-filter-btn").click();
+    const filterSheet = page.getByTestId("mobile-search-filter-sheet");
+    await expect(filterSheet).toBeVisible();
+    await expect(filterSheet.getByTestId("search-filter-status")).toBeVisible();
+    await expect(filterSheet.getByTestId("search-filter-provider")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(filterSheet).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);
   });

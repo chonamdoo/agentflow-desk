@@ -7,7 +7,13 @@ import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { EffortGlyph } from "./effort-glyph";
-import { DEFAULT_MODEL_ID, modelName, type ResolvedModel, triggerText } from "./logic";
+import {
+  DEFAULT_MODEL_ID,
+  localizeModelLabel,
+  modelName,
+  type ResolvedModel,
+  triggerText,
+} from "./logic";
 
 export const TRIGGER_CLASS =
   "h-7 gap-1.5 px-2 text-xs font-normal text-muted-foreground hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground";
@@ -41,21 +47,14 @@ export function PickerTrigger({
 }) {
   const field = triggerVariant === "field";
   const { lang, t } = useI18n();
-  const localizeModelLabel = (raw: string): string => {
-    if (lang !== "ko") return raw;
-    if (raw === "Default (recommended)") return t("composer.model.defaultRecommended");
-    if (raw === "Default") return t("composer.model.defaultShort");
-    if (raw.startsWith("Default (") && raw.endsWith(")")) {
-      return t("composer.model.defaultWithName", { name: raw.slice("Default (".length, -1) });
-    }
-    return raw;
-  };
   const unlisted =
     modelId === null || modelId === DEFAULT_MODEL_ID
       ? `${providerId} · ${t("composer.defaultModel")}`
       : modelId;
   const resolvedModelName = modelName(resolved);
-  const localizedModelName = resolvedModelName ? localizeModelLabel(resolvedModelName) : null;
+  const localizedModelName = resolvedModelName
+    ? localizeModelLabel(resolvedModelName, lang, t)
+    : null;
   const showProvider =
     provider && provider.models.length <= 1 && !resolved.missing && localizedModelName;
   const text = providerId

@@ -378,7 +378,7 @@ function ProviderLimitGroup({
                 )}
                 <div
                   className={cn(
-                    "grid grid-cols-[repeat(auto-fill,minmax(min(100%,280px),1fr))]",
+                    "grid grid-cols-[repeat(auto-fit,minmax(min(100%,280px),1fr))]",
                     mobile ? "mt-3 gap-x-6 gap-y-4" : "mt-1 gap-2",
                   )}
                 >
@@ -1143,7 +1143,7 @@ export function NaraUsageOverlay({
           <DailyMiniBars report={report} mode={mode} lang={lang} />
         )}
 
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,280px),1fr))] gap-2">
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,280px),1fr))] gap-2">
           {providerCards.map((card) => {
             const cardUnpriced = isSeriesUnpriced(card);
             return (

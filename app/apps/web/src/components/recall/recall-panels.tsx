@@ -19,7 +19,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import { ago } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { useProject, useSession } from "@/lib/queries";
+import { useProject, useSession, useSessionLookups } from "@/lib/queries";
 import {
   getRecallCopy,
   type OwnerSearchFilters,
@@ -34,7 +34,9 @@ import {
   useRecallGate,
   useRecallMemories,
 } from "@/lib/recall";
+import { sessionMatchesSearchStatus, type TranscriptSearchStatusFilter } from "@/lib/search";
 import { useNewSessionStore } from "@/stores/new-session";
+import { useSessionReadStore } from "@/stores/session-read";
 
 function useCopy(): RecallCopy {
   const { lang } = useI18n();
@@ -261,19 +263,50 @@ function OwnerHitRow({
   );
 }
 
+const EMPTY_WAITING_IDS: ReadonlySet<string> = new Set();
+
 export function OwnerSearchResults({
   q,
   filters,
   terms,
+  provider,
+  status,
+  waitingIds,
 }: {
   q: string;
   filters: OwnerSearchFilters;
   terms: string[];
+  provider?: string;
+  status?: TranscriptSearchStatusFilter;
+  waitingIds?: ReadonlySet<string>;
 }) {
   const copy = useCopy();
   const { t } = useI18n();
   const gate = useRecallGate(QUOTE_CAPABILITY);
   const pages = useOwnerSearchPages(q, filters, gate.ok);
+  const baselineMs = useSessionReadStore((s) => s.baselineMs);
+  const seenUpdatedAt = useSessionReadStore((s) => s.seenUpdatedAt);
+  const readState = { baselineMs, seenUpdatedAt };
+  const needsLookup = Boolean(provider || status);
+  const records = useSessionLookups(
+    needsLookup && pages.hits ? pages.hits.map((hit) => hit.sessionId) : [],
+  );
+  const activeWaitingIds = waitingIds ?? EMPTY_WAITING_IDS;
+  const hits = needsLookup
+    ? pages.hits?.filter((hit) => {
+        const rec = records.get(hit.sessionId);
+        if (provider && rec?.provider !== provider) return false;
+        if (status && !sessionMatchesSearchStatus(rec, status, activeWaitingIds, readState)) {
+          return false;
+        }
+        return true;
+      })
+    : pages.hits;
+  const unresolvedProvider =
+    Boolean(provider) && Boolean(pages.hits?.some((hit) => !records.get(hit.sessionId)?.provider));
+  const unresolvedStatus =
+    Boolean(status) && Boolean(pages.hits?.some((hit) => !records.get(hit.sessionId)));
+  const unresolved = unresolvedProvider || unresolvedStatus;
   if (!gate.ok) {
     return (
       <div data-testid="recall-owner-unavailable" data-reason={gate.reason}>
@@ -292,7 +325,7 @@ export function OwnerSearchResults({
       </div>
     );
   }
-  if (!pages.hits) {
+  if (!hits) {
     return (
       <div className="space-y-4 px-3 pt-2">
         {[0, 1, 2].map((i) => (
@@ -304,17 +337,30 @@ export function OwnerSearchResults({
       </div>
     );
   }
-  if (pages.hits.length === 0 && !pages.hasMore) {
+  if (hits.length === 0 && !pages.hasMore && !unresolved) {
+    const filtered = Boolean(
+      provider || status || filters.projectId || filters.includeArchived === false,
+    );
     return (
       <EmptyState icon={<SearchX />} title={t("search.noMatchesTitle")} className="py-[var(--s8u)]">
-        {t("search.noMatchesAll", { query: q })}
+        {filtered ? t("search.noMatchesFiltered", { query: q }) : t("search.noMatchesAll", { query: q })}
       </EmptyState>
     );
   }
   return (
     <div>
+      {needsLookup && pages.hasMore && (
+        <p role="status" className="text-xs text-fg3">
+          {t("search.loadedOnly")}
+        </p>
+      )}
+      {unresolved && (
+        <p role="status" className="text-xs text-fg3">
+          {unresolvedProvider ? t("search.unknownProvider") : t("search.unknownSession")}
+        </p>
+      )}
       <div data-testid="recall-owner-results" className="lst">
-        {pages.hits.map((hit) => (
+        {hits.map((hit) => (
           <OwnerHitRow key={`${hit.sessionId}:${hit.itemId}`} hit={hit} terms={terms} copy={copy} />
         ))}
       </div>

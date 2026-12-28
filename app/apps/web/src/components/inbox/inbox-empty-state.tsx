@@ -1,7 +1,5 @@
 import type { Session } from "@codeden/contracts";
 import { useRouter } from "@tanstack/react-router";
-import { Check, TriangleAlert } from "lucide-react";
-import { EmptyState } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -72,15 +70,22 @@ export function InboxEmptyState({
   const router = useRouter({ warn: false });
   const [title, body] = emptyCopy[filter];
   return (
-    <EmptyState
-      icon={filter === "problems" ? <TriangleAlert /> : <Check />}
-      title={t(title)}
-      tone={filter === "all" ? "done" : "action"}
-      className={cn("flex-1", filter === "all" && "mt-5")}
-      action={
-        filter === "reviews" ? (
+    <div
+      className={cn(
+        "flex flex-1 flex-col items-center justify-center gap-2 px-4 py-12 text-center font-[family-name:var(--set-font)] tracking-[var(--set-tracking)]",
+        filter === "all" && "mt-4",
+      )}
+    >
+      <p className="text-[length:var(--t-body)] font-semibold text-fg">{t(title)}</p>
+      <p className="max-w-md text-[length:var(--set-help-size)] leading-[var(--set-subtitle-leading)] text-fg3">
+        {t(body)}
+      </p>
+      {filter === "reviews" ? (
+        <div className="mt-2">
           <ReviewChanges sessions={sessions} />
-        ) : filter === "problems" ? (
+        </div>
+      ) : filter === "problems" ? (
+        <div className="mt-2">
           <Button
             variant="outline"
             className={actionStyle}
@@ -88,10 +93,8 @@ export function InboxEmptyState({
           >
             {t("inbox.reportIncident")}
           </Button>
-        ) : undefined
-      }
-    >
-      {t(body)}
-    </EmptyState>
+        </div>
+      ) : null}
+    </div>
   );
 }

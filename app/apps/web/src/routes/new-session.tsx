@@ -67,23 +67,36 @@ import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
  * the session; the draft (text, options, work key) is kept in the browser until then.
  */
 export function ProjectlessNewSessionPage() {
+  const { t } = useI18n();
   const { phone } = useViewport();
+  const viewportWidth = useWindowWidth();
+  const showRightHost = !phone && viewportWidth >= 1180;
   return (
     <div
       data-testid="new-session-projectless-page"
+      data-nara-stack-host={showRightHost ? "true" : undefined}
       className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
     >
       <div data-nara-content-slot="true" className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        <OrchestratorChatView
-          headerEnd={
-            !phone ? (
-              <div data-overview-section="host-resources" className="flex items-center">
-                <HostLocationRow className="w-auto max-w-56" />
-              </div>
-            ) : undefined
-          }
-        />
+        <OrchestratorChatView />
       </div>
+      {showRightHost && (
+        <NaraRightStack>
+          <NaraOverviewCard
+            headerContent={
+              <section
+                data-overview-section="host-resources"
+                className="flex flex-col gap-[var(--s2u)]"
+              >
+                <HostLocationRow />
+              </section>
+            }
+            sections={[]}
+            expandLabel={(count) => t("newSession.overviewExpand", { count })}
+            collapseLabel={t("newSession.overviewCollapse")}
+          />
+        </NaraRightStack>
+      )}
     </div>
   );
 }

@@ -767,7 +767,7 @@ export function LiveSurfaceMirrorDialog({
                     className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
                   >
                     <RefreshCw className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
-                    <span className="min-w-0 flex-1 truncate">스트림 다시 불러오기</span>
+                    <span className="min-w-0 flex-1 truncate">화면 새로고침</span>
                   </button>
                   {!readOnly && backSupported && canOperateKeys && (
                     <button
@@ -790,9 +790,9 @@ export function LiveSurfaceMirrorDialog({
                     aria-disabled={!onRecents || !canOperateKeys}
                     title={
                       !onRecents
-                        ? "이 기기에서는 최근 앱 전환을 아직 지원하지 않아요"
+                        ? "이 기기에서는 앱 전환을 아직 지원하지 않아요"
                         : isUserControlling
-                          ? "최근 앱"
+                          ? "앱 전환"
                           : "넘겨받은 뒤 조작할 수 있어요"
                     }
                     onClick={() => {
@@ -803,7 +803,7 @@ export function LiveSurfaceMirrorDialog({
                     className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)] disabled:cursor-default disabled:text-[var(--fg4)]"
                   >
                     <LayoutGrid className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
-                    <span className="min-w-0 flex-1 truncate">최근 앱</span>
+                    <span className="min-w-0 flex-1 truncate">앱 전환</span>
                   </button>
                   <button
                     type="button"
@@ -870,7 +870,7 @@ export function LiveSurfaceMirrorDialog({
                           setPowerOffError(
                             error instanceof Error && error.message
                               ? error.message
-                              : "미러링을 종료하지 못했어요",
+                              : "기기를 종료하지 못했어요",
                           );
                         }
                       };
@@ -879,7 +879,7 @@ export function LiveSurfaceMirrorDialog({
                     className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)] disabled:cursor-default disabled:text-[var(--fg4)]"
                   >
                     <Power className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
-                    <span className="min-w-0 flex-1 truncate">미러링 종료</span>
+                    <span className="min-w-0 flex-1 truncate">기기 종료</span>
                   </button>
                 </>
               ) : (

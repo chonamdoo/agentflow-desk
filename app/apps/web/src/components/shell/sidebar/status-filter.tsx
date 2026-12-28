@@ -44,17 +44,17 @@ export function StatusFilterCapsules({
     >
       <div
         className={cn(
-          "grid gap-1",
+          "grid min-w-0 max-w-full gap-1",
           singleRow
-            ? "grid-cols-4 [@media(max-height:479.98px)]:grid-cols-2"
-            : "grid-cols-2 max-md:grid-cols-4 [@media(max-height:479.98px)]:grid-cols-2",
+            ? "grid-cols-[repeat(4,max-content)] justify-between gap-0.5 overflow-x-auto scroll-thin [@media(max-height:479.98px)]:grid-cols-2 [@media(max-height:479.98px)]:gap-1 [@media(max-height:479.98px)]:overflow-visible"
+            : "grid-cols-2 max-md:grid-cols-[repeat(4,max-content)] max-md:justify-between max-md:gap-0.5 max-md:overflow-x-auto max-md:scroll-thin [@media(max-height:479.98px)]:grid-cols-2 [@media(max-height:479.98px)]:gap-1 [@media(max-height:479.98px)]:overflow-visible",
         )}
       >
         {FILTER_OPTIONS.map((option) => {
           const active = value === option.value;
           const count = counts[option.value];
           const cls = cn(
-            "nara-focus-inset flex min-h-8 min-w-0 items-center justify-between gap-1 rounded-[var(--r-pill)] px-2.5 text-[length:var(--t-2xs)] transition-colors max-md:min-h-[var(--sz-control-lg)] max-md:flex-col max-md:justify-center max-md:gap-0 max-md:px-1.5 [@media(max-height:479.98px)]:min-h-[var(--sz-control-lg)] [@media(max-height:479.98px)]:flex-row [@media(max-height:479.98px)]:justify-between [@media(max-height:479.98px)]:px-2.5",
+            "nara-focus-inset flex min-h-8 min-w-0 shrink-0 flex-row flex-nowrap items-center justify-between gap-1 whitespace-nowrap rounded-[var(--r-pill)] px-2.5 text-[length:var(--t-2xs)] transition-colors max-md:min-h-[var(--sz-control-lg)] max-md:justify-center max-md:gap-1 max-md:px-1.5 pointer-coarse:min-h-[var(--sz-control-lg)] [@media(max-height:479.98px)]:min-h-[var(--sz-control-lg)] [@media(max-height:479.98px)]:justify-between [@media(max-height:479.98px)]:px-2.5",
             active
               ? "bg-[var(--sel)] font-medium text-[var(--fg)]"
               : "bg-transparent text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",

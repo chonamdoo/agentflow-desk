@@ -536,6 +536,10 @@ describe("session row menu", () => {
     canStop: false,
     stop: vi.fn(),
     archived: false,
+    pinned: false,
+    canPin: true,
+    pinPending: false,
+    togglePin: vi.fn(),
     archive: vi.fn(),
     unarchiveBlockedReason: null,
     unarchivePending: false,
@@ -557,9 +561,10 @@ describe("session row menu", () => {
     ...patch,
   });
 
-  it("lists Open, Rename, Copy link, the Markdown exports, Stop while working, then Archive", () => {
+  it("lists Open, Pin, Rename, Copy link, the Markdown exports, Stop while working, then Archive", () => {
     expect(labels(sessionMenuEntries(fake({ canStop: true }), vi.fn()))).toEqual([
       "Open",
+      "Pin",
       "Rename",
       "Copy link",
       "Copy as Markdown",
@@ -572,6 +577,19 @@ describe("session row menu", () => {
     ]);
     expect(labels(sessionMenuEntries(fake({}), vi.fn()))).toEqual([
       "Open",
+      "Pin",
+      "Rename",
+      "Copy link",
+      "Copy as Markdown",
+      "Download as Markdown",
+      "Copy as JSON",
+      "Download as JSON",
+      "—",
+      "Archive",
+    ]);
+    expect(labels(sessionMenuEntries(fake({ pinned: true }), vi.fn()))).toEqual([
+      "Open",
+      "Unpin",
       "Rename",
       "Copy link",
       "Copy as Markdown",

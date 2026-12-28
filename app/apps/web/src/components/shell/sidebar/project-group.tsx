@@ -7,6 +7,8 @@ import {
   ChevronRight,
   Folder,
   GripVertical,
+  Pin,
+  PinOff,
   Plus,
   Trash2,
 } from "lucide-react";
@@ -20,6 +22,7 @@ import { useI18n } from "@/lib/i18n";
 import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 import { useSnapshotData } from "@/lib/queries";
 import { useSessionActions } from "@/lib/session-actions";
+import { comparePinnedSessions } from "@/lib/session-filter";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
 import { ArchiveSessionDialog } from "./archive-open-work-list";
@@ -47,6 +50,7 @@ export type SidebarTaskItem =
       sessionId: string;
       projectId: string | null;
       title: string;
+      subtitle?: string | null;
       tooltip: string;
       tone: SidebarTaskTone;
       priority: number;
@@ -107,6 +111,33 @@ function cardTaskMeta(cardState: string): { tone: SidebarTaskTone; priority: num
 function parseTimestampMs(iso: string): number {
   const parsed = Date.parse(iso);
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function buildPinnedConversationTasks(
+  sessions: readonly Session[],
+  projectNames: ReadonlyMap<string, string>,
+): SidebarTaskItem[] {
+  return [...sessions]
+    .sort(comparePinnedSessions)
+    .map((session): SidebarTaskItem => {
+      const title = session.title?.trim() || session.purpose;
+      const projectId = session.projectId && session.projectId.trim().length > 0 ? session.projectId : null;
+      const subtitle = projectId ? (projectNames.get(projectId) ?? null) : null;
+      return {
+        kind: "session",
+        id: session.id,
+        sessionId: session.id,
+        projectId,
+        title,
+        subtitle,
+        tooltip: session.progress?.text ?? title,
+        tone: sessionTaskTone(session.status),
+        priority: SESSION_STATUS_PRIORITY[session.status],
+        updatedAtMs: parseTimestampMs(session.updatedAt),
+        href: `/sessions/${session.id}`,
+        session,
+      };
+    });
 }
 
 export function buildProjectlessSessionTasks(sessions: readonly Session[]): SidebarTaskItem[] {
@@ -284,15 +315,48 @@ function SessionTaskMenuRow({
             className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-[var(--r-md)] outline-none"
           >
             <StatusDot tone={task.tone} />
-            <span
-              className={cn(
-                "min-w-0 flex-1 truncate",
-                settled && !active && "text-sidebar-foreground/60",
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span
+                className={cn(
+                  "min-w-0 truncate",
+                  settled && !active && "text-sidebar-foreground/60",
+                )}
+              >
+                {task.title}
+              </span>
+              {task.subtitle && (
+                <span
+                  data-testid={`sidebar-task-subtitle-${task.sessionId}`}
+                  className="min-w-0 truncate text-[length:var(--t-3xs)] leading-tight font-normal text-muted-foreground"
+                >
+                  {task.subtitle}
+                </span>
               )}
-            >
-              {task.title}
             </span>
           </Link>
+          {actions.canPin && (
+            <button
+              type="button"
+              data-testid={`sidebar-project-task-pin-${task.sessionId}`}
+              aria-label={`${task.title} ${actions.pinned ? t("nav.unpinConversation") : t("nav.pinConversation")}`}
+              aria-pressed={actions.pinned}
+              title={actions.pinned ? t("nav.unpinConversation") : t("nav.pinConversation")}
+              disabled={actions.pinPending}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                actions.togglePin();
+              }}
+              className={cn(
+                "flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-opacity hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] disabled:opacity-40 pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100",
+                actions.pinned
+                  ? "text-[var(--fg2)] opacity-85 hover:opacity-100"
+                  : "opacity-0 group-focus-within/task:opacity-100 group-hover/task:opacity-100",
+              )}
+            >
+              {actions.pinned ? <PinOff className="size-3" /> : <Pin className="size-3" />}
+            </button>
+          )}
           <RowMenuButton
             menu={menu}
             entries={entries}
@@ -469,6 +533,7 @@ export interface ProjectDrag {
 interface ProjectGroupProps {
   project: Project;
   sessions: Session[];
+  hiddenSessionIds?: ReadonlySet<string>;
   waitingCount?: number;
   drag?: ProjectDrag;
   position: GroupPosition;
@@ -479,6 +544,7 @@ function sameProjectGroupProps(a: ProjectGroupProps, b: ProjectGroupProps): bool
   return (
     a.project === b.project &&
     a.sessions === b.sessions &&
+    a.hiddenSessionIds === b.hiddenSessionIds &&
     a.waitingCount === b.waitingCount &&
     a.position.index === b.position.index &&
     a.position.count === b.position.count &&
@@ -493,6 +559,7 @@ function sameProjectGroupProps(a: ProjectGroupProps, b: ProjectGroupProps): bool
 export const ProjectGroup = memo(function ProjectGroup({
   project,
   sessions,
+  hiddenSessionIds,
   waitingCount: waitingCountProp,
   drag,
   position,
@@ -537,7 +604,10 @@ export const ProjectGroup = memo(function ProjectGroup({
     (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s) && !isWorkTaskSession(s),
   );
   const pmSessions = forceExpand ? sessions.filter((s) => s.role === "pm" && !s.archivedAt) : [];
-  const childTasks = buildChildTasks(project.id, [...agents, ...pmSessions], runs, afCards);
+  const childSessions = hiddenSessionIds
+    ? [...agents, ...pmSessions].filter((s) => !hiddenSessionIds.has(s.id))
+    : [...agents, ...pmSessions];
+  const childTasks = buildChildTasks(project.id, childSessions, runs, afCards);
   const hasChildTasks = childTasks.length > 0;
   const waitingSessions = agents.filter((s) => s.status === "waiting").length;
   const needsCardCount = afCards.filter((c) => c.card_state === "NEEDS_YOU").length;
