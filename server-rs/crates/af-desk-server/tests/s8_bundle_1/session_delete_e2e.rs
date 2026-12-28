@@ -1535,6 +1535,7 @@ fn start_maintenance(root: &Path, db: &Arc<DeskDb>) -> tokio::sync::watch::Sende
         Arc::new(StorageGate::default()),
         Arc::new(DiskGuard::new()),
         root.join("data"),
+        None,
         stopped,
     );
     shutdown
