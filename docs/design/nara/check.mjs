@@ -2239,7 +2239,7 @@ const geometry = async ([device, width, height, light]) => {
         if (Math.min(pl, pr) < 8) bad.push(`${where} ${cls(e)} 좌우 패딩 부족 ${pl}/${pr}`);
       }
       const dkl = f.querySelector(".dks.op .dkl");
-      if (vis(dkl)) {
+      if (dkl && getComputedStyle(dkl).display !== "none" && getComputedStyle(dkl).visibility !== "hidden") {
         const first = dkl.querySelector(".dkc"), dklr = dkl.getBoundingClientRect();
         if (first) {
           const fr0 = first.getBoundingClientRect();
@@ -2347,7 +2347,7 @@ const kbCheck = async ([device, width, height, fullW, fullH, light]) => {
         }
       }
       const dkl = f.querySelector(".dks.op .dkl");
-      if (vis(dkl)) {
+      if (dkl && getComputedStyle(dkl).display !== "none" && getComputedStyle(dkl).visibility !== "hidden") {
         const dklr = dkl.getBoundingClientRect(), dksEl = dkl.closest(".dks");
         for (let sib = dksEl?.nextElementSibling; sib; sib = sib.nextElementSibling) {
           if (!vis(sib)) continue;

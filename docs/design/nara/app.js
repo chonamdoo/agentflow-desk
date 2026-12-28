@@ -128,12 +128,12 @@ document.addEventListener('keydown',e=>{if(e.isComposing||e.keyCode==229)return;
 const vvs=()=>{const f=$('#stage>.f');if(!f)return;if(ph()&&visualViewport&&visualViewport.height<innerHeight-120)f.style.setProperty('--vvh',vvh()+'px');else f.style.removeProperty('--vvh');if(ph())f.classList.toggle('kb',kb())}
 draw()
 const wst=()=>TIER.filter(w=>innerWidth>=w).length
-let ws0=wst(),short=innerHeight<480,kb0=kb()
+let ws0=wst(),short=innerHeight<480,ls0=land(),kb0=kb()
 const fold=(a,b)=>{if(b<a){if(S.pan){S.pw=S.pan;S.pan=''}if(S.ov==2)S.ov=1}else if(b==TIER.length&&!ph()&&S.pw&&!S.pan&&S.at=='chat'){S.pan=S.pw;S.pw=''}}
-addEventListener('resize',()=>{const w=wst(),low=innerHeight<480,k=kb();if(ws0==w&&short==low&&kb0==k){vvs();return ovf()}
+addEventListener('resize',()=>{const w=wst(),low=innerHeight<480,ls=land(),k=kb();if(ws0==w&&short==low&&ls0==ls){kb0=k;vvs();return ovf()}
 const wasPhone=phd(S.dev,!ws0||short)
 if(w!=ws0){if(S.sheet=='nav')S.sheet='';if(!(wasPhone&&ph()))fold(ws0,w)}
 if(!ph()&&w==TIER.length&&S.pw&&!S.pan&&S.at=='chat'){S.pan=S.pw;S.pw=''}
-ws0=w;short=low;kb0=k;draw()})
-visualViewport?.addEventListener('resize',()=>{const k=kb();if(k!=kb0){kb0=k;draw()}else vvs()})
+ws0=w;short=low;ls0=ls;kb0=k;draw()})
+visualViewport?.addEventListener('resize',()=>{kb0=kb();vvs();ovf()})
 document.addEventListener('scroll',e=>{if(e.target.matches?.(EF))ovf()},true)
