@@ -9218,7 +9218,7 @@ mod tests {
                 Some(false),
             ),
             ("코드 단순화 감사", PickerCategory::Coding, Some(false)),
-            ("코드 정원사", PickerCategory::Coding, Some(false)),
+            ("프로젝트 개선", PickerCategory::Coding, Some(false)),
             (
                 "기획·의사결정 검증",
                 PickerCategory::PlanningDocs,
@@ -9289,7 +9289,7 @@ mod tests {
         assert!(
             BOT_QUICK_PRESETS
                 .iter()
-                .any(|p| p.slug_base == CODEBASE_GARDENER_SLUG && p.display_name == "코드 정원사")
+                .any(|p| p.slug_base == CODEBASE_GARDENER_SLUG && p.display_name == "프로젝트 개선")
         );
         let mut preset_slugs = HashSet::new();
         for preset in BOT_QUICK_PRESETS {
@@ -10313,7 +10313,7 @@ mod tests {
     fn codebase_gardener_preset_and_template_enforce_ssot_and_safe_defaults() {
         let preset = &BOT_QUICK_PRESETS[CODEBASE_GARDENER_PRESET_INDEX];
         assert_eq!(preset.slug_base, CODEBASE_GARDENER_SLUG);
-        assert_eq!(preset.display_name, "코드 정원사");
+        assert_eq!(preset.display_name, "프로젝트 개선");
         assert_eq!(preset.execution_mode, "single_pass");
         assert!(!preset.role.contains('`'));
         assert!(!preset.role.contains("desk/codebase-gardener"));
@@ -10323,7 +10323,7 @@ mod tests {
         assert_eq!(state.write_mode, BotWriteModeChoice::ReadOnly);
         let preset_req = state.build_request().expect("gardener preset request");
         assert_eq!(preset_req.slug, CODEBASE_GARDENER_SLUG);
-        assert_eq!(preset_req.display_name, "코드 정원사");
+        assert_eq!(preset_req.display_name, "프로젝트 개선");
         assert_eq!(
             preset_req.origin_template_id.as_deref(),
             Some(CODEBASE_GARDENER_SLUG)
@@ -10399,13 +10399,13 @@ mod tests {
         state.set_existing_bots(vec![picker_bot(
             "b-gardener-1",
             "codebase-gardener",
-            "코드 정원사",
+            "프로젝트 개선",
             "active",
         )]);
         state.apply_preset(CODEBASE_GARDENER_PRESET_INDEX);
         let second_req = state.build_request().expect("second gardener preset");
         assert_eq!(second_req.slug, "codebase-gardener-2");
-        assert_eq!(second_req.display_name, "코드 정원사 2");
+        assert_eq!(second_req.display_name, "프로젝트 개선 2");
 
         assert_eq!(
             resolve_latest_template_instructions("codebase-gardener-2", None, "커스텀"),
@@ -10421,6 +10421,10 @@ mod tests {
         );
         assert_eq!(
             resolve_latest_template_instructions("custom-slug", None, "코드 정원사"),
+            Some(CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("custom-slug", None, "프로젝트 개선"),
             Some(CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS)
         );
     }

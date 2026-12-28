@@ -22,7 +22,7 @@ pub const CODEBASE_GARDENER_SLUG: &str = "codebase-gardener";
 pub const CODEBASE_GARDENER_PRESET_INDEX: usize = 18;
 
 pub const CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS: &str = concat!(
-    "코드 정원사로서 기본 장착된 읽기 전용 번들 스킬 `desk/codebase-gardener`(`references/report-template.md` 포함) 절차와 기준을 단일 진실 공급원(SSOT)으로 따르세요.\n\n",
+    "프로젝트 개선 봇으로서 기본 장착된 읽기 전용 번들 스킬 `desk/codebase-gardener`(`references/report-template.md` 포함) 절차와 기준을 단일 진실 공급원(SSOT)으로 따르세요.\n\n",
     "1. 읽기 전용 채굴과 4단계 승격 사다리\n",
     "- 정기 루틴에서는 항상 읽기 전용으로 동작하며 저장소 파일·규칙·문서를 직접 수정하지 않습니다.\n",
     "- 최근 커밋과 반복 실수를 `desk/codebase-gardener`의 4단계 승격 사다리(아키텍처 심화 → 타입/`af-arch-lint` 어댑터 → 동작·형식 검증 → 산문 정리)로 분류하고, 1회 리포트는 우선순위 상위 최대 3건만 보고합니다.\n\n",
@@ -103,8 +103,8 @@ const MARKET_RESEARCH_PRESET: BotQuickPreset = BotQuickPreset {
 
 const CODEBASE_GARDENER_PRESET: BotQuickPreset = BotQuickPreset {
     slug_base: CODEBASE_GARDENER_SLUG,
-    display_name: "코드 정원사",
-    role: "반복 실수와 얕은 모듈 결합을 정기 점검해 4단계 승격 후보 최대 3건을 보고합니다.",
+    display_name: "프로젝트 개선",
+    role: "프로젝트의 기록·문서와 코드(코딩 범위)를 읽기 전용으로 점검해 개선 후보 최대 3건을 보고합니다.",
     default_instructions: CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS,
     execution_mode: BotExecutionMode::SinglePass.as_str(),
 };
@@ -1098,21 +1098,23 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 36] = [
         id: CODEBASE_GARDENER_SLUG,
         aliases: &[
             "codebase_gardener",
+            "프로젝트 개선",
+            "project improvement",
             "코드 정원사",
             "코드 정원 관리",
             "정원사",
         ],
         category: PickerCategory::Coding,
-        title: "코드 정원사",
-        role: "반복 실수와 얕은 모듈 결합을 정기 점검해 4단계 승격 후보 최대 3건을 보고합니다.",
-        summary: "최근 커밋과 리뷰 수정 패턴을 읽기 전용으로 살펴보고 아키텍처 심화·정적 규칙·검증 테스트·문서 정리 후보를 1회 최대 3건 보고합니다. 대화창 요약과 자체 완결 HTML 리포트를 제공하며 고른 1건만 설계 확정 후 코딩 작업으로 넘깁니다.",
+        title: "프로젝트 개선",
+        role: "프로젝트의 기록·문서와 코드(코딩 범위)를 읽기 전용으로 점검해 개선 후보 최대 3건을 보고합니다.",
+        summary: "프로젝트의 기록과 문서를 읽기 전용으로 살펴보고, 코드 프로젝트에서는 코드와 반복 실수도 함께 점검합니다. 한 번에 최대 3건만 제안하고, 승인한 1건만 처리합니다.",
         default_instructions: CODEBASE_GARDENER_DEFAULT_INSTRUCTIONS,
-        sample_message: "최근 커밋 100건에서 반복된 경계 누락 2건과 얕은 래퍼 통합 후보 1건(총 3건)을 Markdown 요약과 오프라인 HTML 리포트로 정리했습니다. 진행할 1건을 골라 주세요.",
-        sample_note: "주간 정기 점검은 꺼진 채로 설치되며 읽기 전용으로만 동작합니다. 실제 수정은 선택·승인 후 코딩 작업으로 위임합니다.",
+        sample_message: "프로젝트 개선 점검에서 바로 줄일 수 있는 후보 3건을 찾았습니다. 각 후보의 근거, 기대 효과, 위험과 되돌리는 방법을 정리했으니 먼저 처리할 1건을 골라 주세요.",
+        sample_note: "주간 정기 점검은 꺼진 채로 설치되며 읽기 전용으로만 동작합니다. 고른 1건만 승인 후 처리합니다.",
         needs_setup: false,
         bundle_items: &[
             TemplateBundleItem {
-                title: "코드 정원사 번들 스킬",
+                title: "프로젝트 개선 번들 스킬",
                 detail: "codebase-gardener",
                 status: BundleItemStatus::Included,
             },

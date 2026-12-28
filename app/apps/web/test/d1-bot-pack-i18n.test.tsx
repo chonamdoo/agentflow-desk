@@ -1,5 +1,10 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  matchesPackSearchAlias,
+  resolveBuiltinPackId,
+  resolveLocalizedPackCopy,
+} from "@/components/bots/bot-pack-copy";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { translate } from "@/lib/i18n";
 import { useLocaleStore } from "@/stores/locale";
@@ -114,5 +119,55 @@ describe("D1 Bot Pack i18n, Workspace Descriptions, InstallerModal & Starter Chi
     );
 
     expect(screen.queryByTestId("bot-starter-chips")).toBeNull();
+  });
+
+  it("renames codebase_gardener display copy to 프로젝트 개선 while preserving aliases and user-renamed bots", () => {
+    expect(translate("ko", "bots.pack.codebase_gardener.title")).toBe("프로젝트 개선");
+    expect(translate("en", "bots.pack.codebase_gardener.title")).toBe("Project improvement");
+    expect(
+      resolveLocalizedPackCopy({ packId: "codebase_gardener" }, "ko").title,
+    ).toBe("프로젝트 개선");
+    expect(
+      resolveLocalizedPackCopy({ packId: "codebase_gardener" }, "en").title,
+    ).toBe("Project improvement");
+
+    for (const alias of [
+      "코드 정원사",
+      "코드 정원사 봇",
+      "프로젝트 개선",
+      "codebase-gardener",
+      "codebase_gardener",
+      "project improvement",
+    ]) {
+      expect(
+        resolveBuiltinPackId({ title: alias, allowTitleAliasFallback: true }),
+      ).toBe("codebase_gardener");
+      expect(matchesPackSearchAlias("codebase_gardener", alias)).toBe(true);
+    }
+    expect(matchesPackSearchAlias("codebase_gardener", "정원사")).toBe(true);
+    expect(matchesPackSearchAlias("pr_review", "코드 정원사")).toBe(false);
+
+    render(
+      <BotWorkspace
+        bots={[
+          makeBot({
+            botId: "bot-cg-custom",
+            name: "내 커스텀 점검 봇",
+            role: "codebase_gardener",
+            originTemplateId: "codebase_gardener",
+          }),
+        ]}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        botRuns={[]}
+        focusBotTrigger={1}
+        onDispatchTicket={() => {}}
+        onRunBot={() => {}}
+      />,
+      { wrapper: ClientWrapper },
+    );
+    expect(screen.getAllByText("내 커스텀 점검 봇").length).toBeGreaterThan(0);
   });
 });

@@ -46,7 +46,7 @@ public enum UserFacingCopy {
         case "coding", "coding_coordinator", "engineer", "dev":
             return "코딩 전문가"
         case "codebase-gardener", "codebase_gardener", "gardener":
-            return "코드 정원사"
+            return "프로젝트 개선"
         case "research", "researcher":
             return "리서치 전문가"
         case "ops", "operations":
