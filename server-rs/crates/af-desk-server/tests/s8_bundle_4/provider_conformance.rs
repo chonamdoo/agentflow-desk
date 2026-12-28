@@ -2064,6 +2064,7 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
             size_bytes: 128,
             path: png_path.clone(),
             is_image: true,
+            image_number: None,
         },
         af_desk_server::chat_attachments::SavedChatAttachment {
             id: "id2".to_string(),
@@ -2072,6 +2073,7 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
             size_bytes: 32,
             path: txt_path.clone(),
             is_image: false,
+            image_number: None,
         },
     ];
     let instructions = TurnInstructions::empty();
