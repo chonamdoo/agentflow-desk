@@ -540,22 +540,27 @@ export function BotsUnifiedHeader({
             {estopButton}
           </>
         ) : (
-          <details ref={statusMenuRef} className="group ml-auto text-right">
+          <details ref={statusMenuRef} className="group relative ml-auto shrink-0 text-right">
             <Button
               asChild
               variant="ghost"
               size="sm"
-              className="px-[var(--s2u)] max-md:min-h-[var(--sz-control-lg)]"
+              className="h-7 px-[var(--s2u)] max-md:min-h-[var(--sz-control-lg)]"
             >
               <summary
-                className="cursor-pointer list-none [&::-webkit-details-marker]:hidden"
+                className="inline-flex cursor-pointer list-none items-center gap-[var(--s1u)] whitespace-nowrap [&::-webkit-details-marker]:hidden"
                 aria-label="운영 상태 더보기"
               >
                 더보기
-                <ChevronRight aria-hidden="true" className="group-open:rotate-90" />
+                <ChevronRight
+                  aria-hidden="true"
+                  className="size-[var(--sz-icon-sm)] shrink-0 transition-transform group-open:rotate-90"
+                />
               </summary>
             </Button>
-            <div className="mt-[var(--s2u)]">{estopButton}</div>
+            <div className="absolute top-full right-0 z-20 mt-[var(--s2u)] hidden whitespace-nowrap rounded-[var(--r-lg)] bg-[var(--card)] p-[var(--s2u)] shadow-[var(--lift-2)] group-open:block">
+              {estopButton}
+            </div>
           </details>
         )}
       </div>

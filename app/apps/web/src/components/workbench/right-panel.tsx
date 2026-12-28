@@ -26,6 +26,7 @@ import { DiffPanel, FilesPanel } from "@/components/on-demand";
 import { HostLocationRow } from "@/components/shell/host-location-row";
 import { HostResourceNote, HostServersSection } from "@/components/shell/host-resources";
 import { useClient } from "@/lib/api";
+import { ApiRequestError } from "@/lib/api/http";
 import { isActive } from "@/lib/format";
 import { resolveHostPressureKind } from "@/lib/host-resources";
 import { useI18n } from "@/lib/i18n";
@@ -76,10 +77,25 @@ export function useRightPanelAutoOpen(
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: "always",
   });
+  const diffEnabled = enabled && Boolean(session?.rootThreadId);
   const diff = useQuery({
     queryKey: ["diff", sessionId ?? "", SESSION_DIFF_SCOPE],
-    queryFn: () => client.getDiff(sessionId ?? "", SESSION_DIFF_SCOPE),
-    enabled,
+    queryFn: async () => {
+      try {
+        return await client.getDiff(sessionId ?? "", SESSION_DIFF_SCOPE);
+      } catch (error) {
+        if (
+          error instanceof ApiRequestError &&
+          (error.code === "session_file_evidence_unavailable" ||
+            error.code === "turn_file_evidence_unavailable" ||
+            error.code === "no_checkpoints")
+        ) {
+          return null;
+        }
+        throw error;
+      }
+    },
+    enabled: diffEnabled,
     staleTime: 10_000,
     retry: false,
   });

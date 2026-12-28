@@ -288,6 +288,9 @@ function Workspace() {
       data-shell-chrome={effectiveBottomChrome}
       data-responsive-tier={responsive.tier}
       data-ultra-compact={responsive.isUltraCompactHeight ? "true" : undefined}
+      data-phone-landscape={
+        responsive.isShortHeight && viewportWidth < 1024 ? "true" : undefined
+      }
       data-keyboard-open={virtualViewport.keyboardOpen ? "true" : undefined}
       data-settings-shell={isSettingsRoute ? "true" : undefined}
       style={

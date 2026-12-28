@@ -26,6 +26,7 @@ import { LiveSurfaceSessionEntry } from "@/components/live-surface/live-surface-
 import { useSettings } from "@/components/settings/settings-ui";
 import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { supportsReadOnly } from "@/components/thread/autonomy";
 import { ThreadView } from "@/components/thread/thread-view";
 import { WorkingCard } from "@/components/thread/working-card";
 import { HomeProjectRequestCard, HomeProjectTargetPicker } from "@/components/ui/design-system";
@@ -235,6 +236,7 @@ export function StartComposer({
   })();
   const enabledProviders = useEnabledProviders(selectedModel?.provider ?? undefined);
   const provider = selectedModel?.provider ?? enabledProviders[0]?.id ?? defaultProvider;
+  const selectedProviderInfo = enabledProviders.find((entry) => entry.id === provider);
   const sideChatDisabledReason = t("composer.sideChatNeedsReply");
   const { ref, setCaret, suggestions, pick } = useComposerSuggestions(key, draft.text, {
     kind: "role",
@@ -673,6 +675,15 @@ export function StartComposer({
               disabled={modelLocked}
               placeholder={lang === "ko" ? "기본 모델" : "Auto"}
               value={selectedModel}
+              permissions={
+                role === "orchestrator"
+                  ? {
+                      value: settings.autonomy.default,
+                      readOnlySupported: supportsReadOnly(selectedProviderInfo),
+                      onChange: (autonomy) => saveModelPatch({ autonomy: { default: autonomy } }),
+                    }
+                  : undefined
+              }
               shortcut
               onChange={handleModelChange}
               footer={(close) => (
@@ -766,6 +777,7 @@ export function RoleChat({
   projectId,
   empty,
   hideHeader = false,
+  headerEnd,
   focusItemId,
   pinnedBanner,
   beforeSend,
@@ -777,6 +789,7 @@ export function RoleChat({
   focusedStart?: boolean;
   empty: (draftKey: string, isComposing: boolean) => ReactNode;
   hideHeader?: boolean;
+  headerEnd?: ReactNode;
   focusItemId?: string;
   pinnedBanner?: ReactNode;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
@@ -871,6 +884,7 @@ export function RoleChat({
           <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-medium text-[var(--fg3,var(--muted-foreground))]">
             {t("role.notStarted")}
           </span>
+          {headerEnd ? <div className="ml-auto flex min-w-0 shrink-0 items-center">{headerEnd}</div> : null}
         </header>
       )}
       {homeTargetBar}
@@ -878,7 +892,9 @@ export function RoleChat({
         className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto scroll-py-3 scroll-thin sm:min-h-28"
         data-testid="role-chat-starters"
       >
-        {starters}
+        <div className="mx-auto mt-auto flex w-full max-w-[var(--sz-composer-max-width)] flex-col px-[var(--s6u)] pb-[var(--s3u)] max-sm:px-[var(--s4u)]">
+          {starters}
+        </div>
       </div>
       <StartComposer
         focusedStart={focusedStart}

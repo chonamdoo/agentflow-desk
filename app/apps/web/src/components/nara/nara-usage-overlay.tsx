@@ -1260,7 +1260,7 @@ export function NaraUsageOverlay({
         className={cn(
           "nara-usage-overlay fixed z-[41] flex flex-col bg-[var(--bg)] text-[var(--fg)] shadow-[var(--lift-2)] outline-none",
           !isMobile &&
-            "top-1/2 left-1/2 h-[min(680px,calc(100%-32px))] w-[min(760px,calc(100%-32px))] -translate-x-1/2 -translate-y-1/2 rounded-[var(--r-xl)] px-2 pt-3",
+            "top-1/2 left-1/2 h-auto max-h-[min(680px,calc(100dvh-48px))] w-[min(760px,calc(100%-32px))] -translate-x-1/2 -translate-y-1/2 rounded-[var(--r-xl)] px-2 pt-3",
         )}
       >
         {isMobile && (
