@@ -20,6 +20,7 @@ import {
   pickBucketRepresentativeIndex,
   pointerYToSlot,
   pointInHoverTriangle,
+  RAIL_HIT_WIDTH,
   slotRange,
   TICK_ACTIVE_WIDTH,
   TICK_BASE_WIDTH,
@@ -45,10 +46,12 @@ function measureViewport({
   host,
   scrollElement,
   contentElement,
+  leftInset = 0,
 }: {
   host: HTMLElement | null;
   scrollElement: HTMLElement | null;
   contentElement: HTMLElement | null;
+  leftInset?: number;
 }) {
   if (!host) {
     return {
@@ -75,6 +78,13 @@ function measureViewport({
   let height = rawHeight;
   let topInset = 0;
   let bottomInset = 0;
+  let columnLeft: number | undefined;
+  if (contentElement && originRect) {
+    const colRect = contentElement.getBoundingClientRect();
+    if (colRect.width > 0) {
+      columnLeft = Math.max(0, colRect.left - originRect.left);
+    }
+  }
   if (baseRect && baseRect.height > 0) {
     let visibleTop = baseRect.top;
     let visibleBottom = baseRect.bottom;
@@ -87,6 +97,14 @@ function measureViewport({
       visibleBottom = Math.min(visibleBottom, window.innerHeight);
     }
     if (parentEl && typeof window !== "undefined") {
+      const { railX } = computeRailLayout({
+        width,
+        height: rawHeight,
+        leftInset,
+        columnLeft,
+      });
+      const railBandLeft = (parentRect?.left ?? baseRect.left) + railX;
+      const railBandRight = railBandLeft + RAIL_HIT_WIDTH;
       for (const sibling of parentEl.children) {
         if (!(sibling instanceof HTMLElement) || sibling === host || sibling === scrollElement) {
           continue;
@@ -103,7 +121,7 @@ function measureViewport({
         if (style.position !== "fixed" && style.position !== "sticky") continue;
         const rect = sibling.getBoundingClientRect();
         if (rect.height <= 0 || rect.width <= 0) continue;
-        if (rect.right <= baseRect.left || rect.left >= baseRect.right) continue;
+        if (rect.right <= railBandLeft || rect.left >= railBandRight) continue;
         if (rect.top <= visibleTop + 1 && rect.bottom > visibleTop && rect.bottom < visibleBottom) {
           visibleTop = rect.bottom;
         } else if (
@@ -119,13 +137,6 @@ function measureViewport({
     height = Math.max(0, Math.min(rawHeight, visibleBottom - visibleTop));
     topInset = Math.max(0, visibleTop - baseRect.top);
     bottomInset = Math.max(0, baseRect.bottom - visibleBottom);
-  }
-  let columnLeft: number | undefined;
-  if (contentElement && originRect) {
-    const colRect = contentElement.getBoundingClientRect();
-    if (colRect.width > 0) {
-      columnLeft = Math.max(0, colRect.left - originRect.left);
-    }
   }
   return { width, height, topInset, bottomInset, columnLeft };
 }
@@ -247,6 +258,7 @@ function TurnJumpRailInner({
         host: hostRef.current,
         scrollElement,
         contentElement,
+        leftInset,
       });
       setMetrics((prev) =>
         prev.width === next.width &&
@@ -258,7 +270,7 @@ function TurnJumpRailInner({
           : next,
       );
     });
-  }, [contentElement, scrollElement]);
+  }, [contentElement, leftInset, scrollElement]);
 
   const attachHost = useCallback(
     (node: HTMLDivElement | null) => {
@@ -270,10 +282,13 @@ function TurnJumpRailInner({
           host: node,
           scrollElement,
           contentElement,
+          leftInset,
         });
         setMetrics((prev) =>
           prev.width === next.width &&
           prev.height === next.height &&
+          prev.topInset === next.topInset &&
+          prev.bottomInset === next.bottomInset &&
           prev.columnLeft === next.columnLeft
             ? prev
             : next,
@@ -307,7 +322,14 @@ function TurnJumpRailInner({
         hostRef.current = null;
       };
     },
-    [clearExitTimer, closePreviewImmediately, contentElement, scheduleMeasure, scrollElement],
+    [
+      clearExitTimer,
+      closePreviewImmediately,
+      contentElement,
+      leftInset,
+      scheduleMeasure,
+      scrollElement,
+    ],
   );
 
   const scheduleExitClose = useCallback(() => {
