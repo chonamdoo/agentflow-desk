@@ -8,6 +8,7 @@ members = [
     "crates/af-factory-eval",
     "crates/af-policy",
     "crates/af-protocol",
+    "crates/af-remote-relay",
     "crates/af-redact",
     "crates/af-vault",
     "crates/af-shadow-verifier",
