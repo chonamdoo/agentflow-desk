@@ -128,7 +128,11 @@ public struct EvidenceListView: View {
             onDismiss: { NaraSheetSlotHelper.release(id: "evidence-transcript-search", coordinator: sheetCoordinator) }
         ) {
             if let projects, let onOpenSession {
-                TranscriptSearch(store: projects, connection: connection) { session, project in
+                TranscriptSearch(
+                    store: projects,
+                    connection: connection,
+                    initialQuery: searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                ) { session, project in
                     searching = false
                     NaraSheetSlotHelper.release(id: "evidence-transcript-search", coordinator: sheetCoordinator)
                     onOpenSession(session, project)
@@ -149,6 +153,14 @@ public struct EvidenceListView: View {
         }
         .onChange(of: selectedProjectId) { _, _ in
             archiveNotice = nil
+        }
+    }
+
+    private func openTranscriptSearch() {
+        guard onOpenSession != nil, projects != nil else { return }
+        searchFocused = false
+        if NaraSheetSlotHelper.acquire(id: "evidence-transcript-search", coordinator: sheetCoordinator) {
+            searching = true
         }
     }
 
@@ -207,22 +219,18 @@ public struct EvidenceListView: View {
                                     .accessibilityHidden(true)
                             }
                             .frame(minHeight: AgentFlowComponentSize.composerButton)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .frame(minHeight: AgentFlowComponentSize.composerButton)
+                        .contentShape(Rectangle())
                         .accessibilityLabel("프로젝트 선택 · \(projectItems.count)개")
                         .accessibilityIdentifier("project-list-switch")
                         Spacer(minLength: 0)
-                        if onOpenSession != nil, projects != nil {
-                            AgentFlowCircleIconButton(systemName: "magnifyingglass", accessibilityLabel: "대화 찾기") {
-                                if NaraSheetSlotHelper.acquire(id: "evidence-transcript-search", coordinator: sheetCoordinator) {
-                                    searching = true
-                                }
-                            }
-                            .keyboardShortcut("k")
-                        }
                     }
                     .padding(.horizontal, AgentFlowSpace.u3)
                     .padding(.vertical, AgentFlowSpace.u1)
+                    .frame(minHeight: 52)
                 } else {
                     AgentFlowMobileHeader(
                         title: activeSelection == nil ? "프로젝트 목록" : "프로젝트",
@@ -251,11 +259,6 @@ public struct EvidenceListView: View {
                                 AgentFlowCircleIconButton(systemName: "chevron.down", accessibilityLabel: "프로젝트 전환") {
                                     choosing = true
                                 }
-                            } else if onOpenSession != nil, projects != nil {
-                                AgentFlowCircleIconButton(systemName: "magnifyingglass", accessibilityLabel: "대화 찾기") {
-                                    searching = true
-                                }
-                                .keyboardShortcut("k")
                             } else {
                                 Color.clear.frame(width: 44, height: 44)
                             }
@@ -279,13 +282,18 @@ public struct EvidenceListView: View {
 
                         if activeSelection == nil, projects != nil {
                             HStack(spacing: AgentFlowSpace.u3) {
-                                Image(systemName: "list.bullet")
+                                Image(systemName: "magnifyingglass")
                                     .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
                                     .foregroundStyle(palette.fg3)
-                                TextField(onOpenSession == nil ? "프로젝트 이름" : "프로젝트 또는 대화 제목", text: $searchQuery)
+                                    .accessibilityHidden(true)
+                                TextField(onOpenSession == nil ? "프로젝트 이름" : "프로젝트 · 대화 검색", text: $searchQuery)
                                     .font(AgentFlowFont.body)
                                     .textFieldStyle(.plain)
                                     .autocorrectionDisabled()
+                                    .submitLabel(.search)
+                                    .onSubmit {
+                                        openTranscriptSearch()
+                                    }
                                     .accessibilityIdentifier("workspace-search")
                                     .foregroundStyle(palette.fg)
                                     .focused($searchFocused)
@@ -310,6 +318,16 @@ public struct EvidenceListView: View {
                             .frame(minHeight: 47)
                             .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
                             .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                            .background {
+                                if onOpenSession != nil {
+                                    Button("") { openTranscriptSearch() }
+                                        .keyboardShortcut("k")
+                                        .frame(width: 0, height: 0)
+                                        .opacity(0)
+                                        .allowsHitTesting(false)
+                                        .accessibilityHidden(true)
+                                }
+                            }
                             .contentShape(Rectangle())
                             .onTapGesture { searchFocused = true }
                         }
@@ -344,6 +362,41 @@ public struct EvidenceListView: View {
                                 )
                             }
                             if !trimmedQuery.isEmpty {
+                                if let _ = onOpenSession {
+                                    Button {
+                                        openTranscriptSearch()
+                                    } label: {
+                                        HStack(spacing: AgentFlowSpace.u3) {
+                                            Image(systemName: "magnifyingglass")
+                                                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                                                .foregroundStyle(palette.accent)
+                                                .accessibilityHidden(true)
+                                            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                                                Text("전체 대화에서 찾기")
+                                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                                    .foregroundStyle(palette.fg)
+                                                Text("\"\(trimmedQuery)\" 내용까지 검색")
+                                                    .font(AgentFlowFont.xxs)
+                                                    .foregroundStyle(palette.fg3)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
+                                            }
+                                            Spacer(minLength: 0)
+                                            Image(systemName: "chevron.right")
+                                                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                                                .foregroundStyle(palette.fg4)
+                                                .accessibilityHidden(true)
+                                        }
+                                        .padding(.horizontal, AgentFlowSpace.u4)
+                                        .padding(.vertical, AgentFlowSpace.u2)
+                                        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
+                                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
+                                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(TactileCardButtonStyle())
+                                    .accessibilityIdentifier("workspace-search-all-transcripts")
+                                }
                                 if !work && conversationFilter != .all {
                                     if rootProjection.items.isEmpty {
                                         NaraNote(
