@@ -464,10 +464,12 @@ impl SettingsLink {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn heading(&self) -> String {
         self.heading_for(ui_components::nara::NaraDisplayLang::Ko)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn heading_for(&self, lang: ui_components::nara::NaraDisplayLang) -> String {
         use ui_components::nara::UiCopyKey;
         if self.page == SettingsPage::Native(SettingsTab::Models) {
@@ -12303,11 +12305,15 @@ impl DeskApp {
                     let converted = st
                         .host_resources
                         .map(crate::surface_state::convert_protocol_host_resources);
+                    let converted_servers = st
+                        .servers
+                        .map(crate::surface_state::convert_protocol_host_servers);
                     self.surface_state.set_host_resources(
                         &device_id,
                         converted,
                         chrono::Utc::now().timestamp_millis(),
                     );
+                    self.surface_state.set_running_servers(converted_servers);
                     self.schedule_host_alert_expiry(cx);
                     if !(self.surface_state.host_mode.restarting && st.mode == HostMode::BootHold) {
                         self.backend
@@ -22918,6 +22924,13 @@ impl DeskApp {
             .pr(px(space::S3U))
             .bg(palette.workspace_header_bg(self.center_mode == CenterMode::Settings));
         let settings = SettingsLink::current(self.settings_page);
+        let sidebar_toggle = ui_components::render_toolbar_icon_button(
+            "header-toggle-sidebar-btn",
+            IconName::Sessions,
+            ui_components::nara::UiCopyKey::ShellSidebarToggle.text(lang),
+            palette,
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_workspace_rail(window, cx)));
         if self.center_mode == CenterMode::Settings && settings.replaces_workspace_toolbar() {
             let close = ui_components::render_toolbar_icon_button(
                 "settings-header-close",
@@ -22950,24 +22963,27 @@ impl DeskApp {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_size(px(type_scale::BODY))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .child(settings.group_label(lang)),
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .overflow_hidden()
+                        .child(sidebar_toggle)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(type_scale::BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(settings.group_label(lang)),
+                        )
+                        .children(status_indicator),
                 )
                 .when(!sidebar_open, |row| {
                     row.child(self.settings_find_button(palette, cx))
                 })
                 .when(sidebar_open, |row| row.child(close));
         }
-        let sidebar_toggle = ui_components::render_toolbar_icon_button(
-            "header-toggle-sidebar-btn",
-            IconName::Sessions,
-            ui_components::nara::UiCopyKey::ShellSidebarToggle.text(lang),
-            palette,
-        )
-        .on_click(cx.listener(|this, _, window, cx| this.toggle_workspace_rail(window, cx)));
         let left = div()
             .flex()
             .items_center()

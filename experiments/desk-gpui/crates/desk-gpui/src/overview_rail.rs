@@ -370,7 +370,22 @@ impl DeskApp {
     ) -> Div {
         let lang = self.display_lang;
         let badge = |count: usize, tone| (count > 0).then(|| (count.min(99).to_string(), tone));
-        let running_servers_section = if self.surface_state.connection.connected {
+        let running_servers_section = if !self.surface_state.connection.connected {
+            div()
+                .id("overview-running-servers-offline")
+                .w_full()
+                .px(px(space::S2U))
+                .py(px(space::S1_5U))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(lang.text("실행 중인 서버 · 연결 끊김", "Running servers · Offline"))
+        } else if let Some(raw_servers) = self.surface_state.running_servers.as_ref() {
+            let mut servers = raw_servers.clone();
+            crate::ui_components::nara::sort_running_servers(
+                &mut servers,
+                self.active_project().map(|p| p.id.as_str()),
+            );
             div()
                 .id("overview-running-servers-toggle")
                 .w_full()
@@ -380,14 +395,24 @@ impl DeskApp {
                     cx.notify();
                 }))
                 .child(crate::ui_components::nara::nara_running_servers_section(
-                    &[],
+                    &servers,
                     self.running_servers_expanded,
                     lang,
                     palette,
                 ))
+        } else if self.surface_state.host_resources.is_none() {
+            div()
+                .id("overview-running-servers-loading")
+                .w_full()
+                .px(px(space::S2U))
+                .py(px(space::S1_5U))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(lang.text("실행 중인 서버 · 불러오는 중", "Running servers · Loading"))
         } else {
             div()
-                .id("overview-running-servers-offline")
+                .id("overview-running-servers-unavailable")
                 .w_full()
                 .px(px(space::S2U))
                 .py(px(space::S1_5U))
@@ -395,8 +420,8 @@ impl DeskApp {
                 .line_height(px(type_scale::LH_XS2))
                 .text_color(rgb(palette.fg4))
                 .child(lang.text(
-                    "실행 중인 서버 · 연결 끊김",
-                    "Running servers · Offline",
+                    "실행 중인 서버 · 확인 불가",
+                    "Running servers · Unavailable",
                 ))
         };
         let mut content = div()

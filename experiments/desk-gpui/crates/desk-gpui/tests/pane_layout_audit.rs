@@ -3179,12 +3179,13 @@ const SIDEBAR_NAV_KEYS: [&str; 3] = [
     "sidebar-nav-confirm",
 ];
 
-const SIDEBAR_FOOTER_KEYS: [&str; 4] = [
+const SIDEBAR_FOOTER_REQUIRED_KEYS: [&str; 3] = [
     "sidebar-footer-stop",
     "sidebar-footer-tools",
-    "sidebar-footer-usage",
     "sidebar-footer-settings",
 ];
+
+const SIDEBAR_FOOTER_OPTIONAL_KEY: &str = "sidebar-footer-usage";
 
 fn sidebar_scroll_fixture(pane: &mut TaskListPane) {
     pane.projects = (0..8)
@@ -3467,10 +3468,13 @@ fn check_sidebar_region_matrix(
             ));
         }
 
-        let cells: Vec<(&str, Bounds<Pixels>)> = SIDEBAR_FOOTER_KEYS
+        let mut cells: Vec<(&str, Bounds<Pixels>)> = SIDEBAR_FOOTER_REQUIRED_KEYS
             .into_iter()
-            .filter_map(|key| top.map.get(key).copied().map(|b| (key, b)))
+            .map(|key| (key, top.get(key)))
             .collect();
+        if let Some(usage) = top.map.get(SIDEBAR_FOOTER_OPTIONAL_KEY).copied() {
+            cells.push((SIDEBAR_FOOTER_OPTIONAL_KEY, usage));
+        }
         for (ix, (key, cell)) in cells.iter().enumerate() {
             if px_f(cell.size.height) <= 0.0
                 || !within_vertically(*cell, footer)

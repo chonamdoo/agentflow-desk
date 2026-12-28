@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use desk_protocol::{
     AfAttachRetryRequest, BotApprovalCard, SessionToolApprovalRecord, ToolApprovalStatus,
 };
+use desk_ui_kit::lang_format;
 use gpui::{
     Animation, AnimationExt, App, Context, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, ParentElement, ScrollHandle, Styled, Window, div, prelude::*,
@@ -51,10 +52,12 @@ pub enum InboxViewMode {
 }
 
 impl InboxViewMode {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Sift => "모아 정하기",
-            Self::Sent => "보낸 것",
+    pub const fn label_for(self, lang: NaraDisplayLang) -> &'static str {
+        match (self, lang) {
+            (Self::Sift, NaraDisplayLang::Ko) => "모아 정하기",
+            (Self::Sift, NaraDisplayLang::En) => "Sift",
+            (Self::Sent, NaraDisplayLang::Ko) => "보낸 것",
+            (Self::Sent, NaraDisplayLang::En) => "Sent",
         }
     }
 }
@@ -223,12 +226,17 @@ pub(crate) fn is_sift_item_eligible(
     item.is_open() && item.can_approve_deny() && !item.is_question() && !is_question && !is_busy
 }
 
-pub(crate) fn sent_tab_label_for(count: usize) -> String {
+pub(crate) fn sent_tab_label_for_lang(count: usize, lang: NaraDisplayLang) -> String {
     if count == 0 {
-        InboxViewMode::Sent.label().to_string()
+        InboxViewMode::Sent.label_for(lang).to_string()
     } else {
-        format!("{} {count}", InboxViewMode::Sent.label())
+        format!("{} {count}", InboxViewMode::Sent.label_for(lang))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn sent_tab_label_for(count: usize) -> String {
+    sent_tab_label_for_lang(count, NaraDisplayLang::Ko)
 }
 
 pub(crate) fn normalize_sent_session_id(session_id: Option<&str>) -> Option<String> {
@@ -754,7 +762,7 @@ impl InboxPane {
     }
 
     pub fn sent_tab_label(&self) -> String {
-        sent_tab_label_for(self.sent_items.len())
+        sent_tab_label_for_lang(self.sent_items.len(), self.display_lang)
     }
 
     pub fn with_bot_question_answer_handler(mut self, handler: BotQuestionAnswerHandler) -> Self {
@@ -1180,7 +1188,7 @@ impl Render for InboxPane {
                     .child(
                         nara_action_button(
                             "inbox-mode-sift",
-                            InboxViewMode::Sift.label(),
+                            InboxViewMode::Sift.label_for(self.display_lang),
                             self.view_mode == InboxViewMode::Sift,
                             false,
                             palette,
@@ -1220,7 +1228,11 @@ impl Render for InboxPane {
                                 .text_size(px(type_scale::XS2))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(action_bg)
-                                .child(format!("대기 {actionable}건")),
+                                .child(lang_format!(
+                                    self.display_lang,
+                                    "대기 {actionable}건",
+                                    "{actionable} pending"
+                                )),
                         )
                     })
                     .child(
@@ -3610,6 +3622,9 @@ mod tests {
 
         assert_eq!(sent_tab_label_for(0), "보낸 것");
         assert_eq!(sent_tab_label_for(3), "보낸 것 3");
+        assert_eq!(sent_tab_label_for_lang(0, NaraDisplayLang::En), "Sent");
+        assert_eq!(sent_tab_label_for_lang(3, NaraDisplayLang::En), "Sent 3");
+        assert_eq!(InboxViewMode::Sift.label_for(NaraDisplayLang::En), "Sift");
     }
 
     #[test]

@@ -1345,25 +1345,65 @@ impl TaskListPane {
             let pinned = collect_pinned_sidebar_sessions_with_eligibility(&matching_sessions, |s| {
                 self.is_session_pin_eligible(&s.id)
             });
+            let pinned_session_ids: BTreeSet<String> =
+                pinned.iter().map(|s| s.id.clone()).collect();
             let mut seen = BTreeSet::new();
-            for s in pinned {
-                seen.insert(s.id.clone());
-                out.push(TaskEntry::Session(s.clone()));
-            }
-            for project in &self.projects {
-                for task in &project.tasks {
-                    if let Some(sid) = task.session_id.as_deref()
-                        && !seen.contains(sid)
-                        && let Some(session) = matching_sessions.iter().find(|s| s.id == sid)
-                    {
-                        seen.insert(sid.to_string());
-                        out.push(TaskEntry::Session(session.clone()));
+            let pinned_collapsed =
+                pinned_section_collapsible(pinned.len()) && self.pinned_section_collapsed;
+            if !pinned_collapsed {
+                for s in pinned {
+                    if seen.insert(s.id.clone()) {
+                        out.push(TaskEntry::Session(s.clone()));
                     }
                 }
             }
-            for session in matching_sessions {
-                if seen.insert(session.id.clone()) {
-                    out.push(TaskEntry::Session(session));
+            if !self.projects_section_collapsed && !self.projects.is_empty() {
+                for project in &self.projects {
+                    if self.collapsed_projects.contains(&project.id) {
+                        continue;
+                    }
+                    let overflow_expanded = self.expanded_overflow_projects.contains(&project.id);
+                    let unpinned_project_tasks: Vec<ProjectTaskSidebarItem> = project
+                        .tasks
+                        .iter()
+                        .filter(|t| {
+                            let not_pinned = t
+                                .session_id
+                                .as_deref()
+                                .is_none_or(|sid| !pinned_session_ids.contains(sid));
+                            let matches_filter = t.session_id.as_deref().is_some_and(|sid| {
+                                matching_sessions.iter().any(|s| s.id == sid)
+                            });
+                            not_pinned && matches_filter
+                        })
+                        .cloned()
+                        .collect();
+                    let (visible_tasks, _) =
+                        visible_project_tasks(&unpinned_project_tasks, overflow_expanded);
+                    for task in visible_tasks {
+                        if let Some(sid) = task.session_id.as_deref()
+                            && !pinned_session_ids.contains(sid)
+                            && !seen.contains(sid)
+                            && let Some(session) = matching_sessions.iter().find(|s| s.id == sid)
+                        {
+                            seen.insert(sid.to_string());
+                            out.push(TaskEntry::Session(session.clone()));
+                        }
+                    }
+                }
+            }
+            if !self.general_sessions_section_collapsed {
+                for session in matching_sessions {
+                    let is_projectless = session
+                        .project_id
+                        .as_deref()
+                        .is_none_or(|pid| pid.trim().is_empty())
+                        && !session.status.trim().eq_ignore_ascii_case("archived")
+                        && !self.side_chat_session_ids.contains(&session.id)
+                        && !pinned_session_ids.contains(&session.id);
+                    if is_projectless && seen.insert(session.id.clone()) {
+                        out.push(TaskEntry::Session(session));
+                    }
                 }
             }
         } else {
