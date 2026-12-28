@@ -14,7 +14,9 @@ use crate::providers::{
     AccountRuntimeEnv as ProviderAccountRuntimeEnv, BotTurnContext, ResolvedPermission,
     SubscriptionGuard, SupportedProvider,
 };
-use crate::workspace_isolation::{BotCwdKind, classify_executed_cwd};
+use crate::workspace_isolation::{
+    BotCwdKind, BotCwdProvenance, classify_executed_cwd, narrow_bot_cwd_kind,
+};
 
 pub const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to Nara only as Nara. Recommend only Nara's own capabilities (bots, group rooms, workflows, and sessions). Whenever the question involves market trends, competitors, pricing, user reviews, recent news, GitHub issues/PRs, or verifiable external facts and WebSearch/WebFetch tools are available, run WebSearch and WebFetch first and ground every claim in live figures, dates, and source URLs rather than answering from memory; explicitly mark any unverified item. Do not modify files, spawn sub-agents, or request Desktop GUI permissions. Avoid empty filler acknowledgements; contribute concrete evidence, findings, or the single most useful next action from your role.";
 
@@ -659,11 +661,73 @@ pub enum BotChatOrigin {
 }
 
 impl BotChatOrigin {
-    pub(crate) fn executed_cwd_kind(&self, cwd: &Path) -> BotCwdKind {
+    pub(crate) fn cwd_provenance(
+        &self,
+        data_dir: &Path,
+        bot_id: &str,
+        is_bound_project: bool,
+    ) -> BotCwdProvenance {
+        if is_bound_project {
+            return BotCwdProvenance::ProjectBound;
+        }
         match self {
-            Self::Session { cwd_kind, .. } if cwd.is_dir() => *cwd_kind,
-            Self::Session { .. } => BotCwdKind::Unverified,
-            Self::Direct | Self::Routine | Self::WorkflowStep { .. } => classify_executed_cwd(cwd),
+            Self::Session {
+                session_id,
+                project_id,
+                is_bound_project: origin_bound,
+                ..
+            } => {
+                if *origin_bound
+                    || project_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    BotCwdProvenance::ProjectBound
+                } else {
+                    BotCwdProvenance::isolated_scratch_session(data_dir, session_id)
+                }
+            }
+            Self::Direct | Self::Routine | Self::WorkflowStep { .. } => {
+                BotCwdProvenance::isolated_bot(data_dir, bot_id)
+            }
+        }
+    }
+
+    pub(crate) fn executed_cwd_kind(
+        &self,
+        cwd: &Path,
+        data_dir: &Path,
+        bot_id: &str,
+        is_bound_project: bool,
+    ) -> BotCwdKind {
+        let provenance = self.cwd_provenance(data_dir, bot_id, is_bound_project);
+        match self {
+            Self::Session {
+                cwd: carried_cwd,
+                cwd_kind,
+                ..
+            } => {
+                let fresh = classify_executed_cwd(cwd, &provenance);
+                let carried_matches = if cwd == carried_cwd {
+                    true
+                } else {
+                    match (
+                        std::fs::canonicalize(cwd),
+                        std::fs::canonicalize(carried_cwd),
+                    ) {
+                        (Ok(actual), Ok(expected)) => actual == expected,
+                        _ => false,
+                    }
+                };
+                if !carried_matches {
+                    return narrow_bot_cwd_kind(BotCwdKind::Unverified, fresh);
+                }
+                narrow_bot_cwd_kind(*cwd_kind, fresh)
+            }
+            Self::Direct | Self::Routine | Self::WorkflowStep { .. } => {
+                classify_executed_cwd(cwd, &provenance)
+            }
         }
     }
 
