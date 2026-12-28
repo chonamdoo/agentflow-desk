@@ -714,7 +714,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "composer.model.badgeHidden": "숨김",
   "composer.model.searchPlaceholder": "모델 찾기…",
   "composer.model.searchAria": "모델 찾기",
-  "composer.model.noMatch": "\"{query}\"와 일치하는 모델이 없어요",
+  "composer.model.noMatch": '"{query}"와 일치하는 모델이 없어요',
   "composer.model.empty": "이 프로바이더는 아직 모델을 알려 주지 않았어요.",
   "think.title": "생각 / 아이디어",
   "think.noRepo": "저장소 불필요",

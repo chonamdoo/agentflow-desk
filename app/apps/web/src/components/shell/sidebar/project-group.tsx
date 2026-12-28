@@ -116,27 +116,26 @@ export function buildPinnedConversationTasks(
   sessions: readonly Session[],
   projectNames: ReadonlyMap<string, string>,
 ): SidebarTaskItem[] {
-  return [...sessions]
-    .sort(comparePinnedSessions)
-    .map((session): SidebarTaskItem => {
-      const title = session.title?.trim() || session.purpose;
-      const projectId = session.projectId && session.projectId.trim().length > 0 ? session.projectId : null;
-      const subtitle = projectId ? (projectNames.get(projectId) ?? null) : null;
-      return {
-        kind: "session",
-        id: session.id,
-        sessionId: session.id,
-        projectId,
-        title,
-        subtitle,
-        tooltip: session.progress?.text ?? title,
-        tone: sessionTaskTone(session.status),
-        priority: SESSION_STATUS_PRIORITY[session.status],
-        updatedAtMs: parseTimestampMs(session.updatedAt),
-        href: `/sessions/${session.id}`,
-        session,
-      };
-    });
+  return [...sessions].sort(comparePinnedSessions).map((session): SidebarTaskItem => {
+    const title = session.title?.trim() || session.purpose;
+    const projectId =
+      session.projectId && session.projectId.trim().length > 0 ? session.projectId : null;
+    const subtitle = projectId ? (projectNames.get(projectId) ?? null) : null;
+    return {
+      kind: "session",
+      id: session.id,
+      sessionId: session.id,
+      projectId,
+      title,
+      subtitle,
+      tooltip: session.progress?.text ?? title,
+      tone: sessionTaskTone(session.status),
+      priority: SESSION_STATUS_PRIORITY[session.status],
+      updatedAtMs: parseTimestampMs(session.updatedAt),
+      href: `/sessions/${session.id}`,
+      session,
+    };
+  });
 }
 
 export function buildProjectlessSessionTasks(sessions: readonly Session[]): SidebarTaskItem[] {
@@ -275,7 +274,7 @@ function SessionTaskMenuRow({
       data-session-id={session.id}
       data-sidebar-row=""
       data-active={active ? "true" : undefined}
-      className={cn(rowClassName, "relative group/task gap-1 pr-1")}
+      className={cn(rowClassName, "group/task gap-1 pr-1")}
     >
       {renaming ? (
         <div className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)]">
@@ -335,9 +334,10 @@ function SessionTaskMenuRow({
           </Link>
           <div
             className={cn(
-              "flex shrink-0 items-center gap-[var(--s0_5u)]",
-              actions.pinned &&
-                "pointer-events-none absolute top-1/2 right-1 -translate-y-1/2 rounded-[var(--r-md)] bg-[var(--s2,var(--sidebar-accent))] pl-1 opacity-0 transition-opacity group-focus-within/task:pointer-events-auto group-focus-within/task:opacity-100 group-hover/task:pointer-events-auto group-hover/task:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100 pointer-coarse:static pointer-coarse:pointer-events-auto pointer-coarse:translate-y-0 pointer-coarse:bg-transparent pointer-coarse:pl-0 pointer-coarse:opacity-100 touch:static touch:pointer-events-auto touch:translate-y-0 touch:bg-transparent touch:pl-0 touch:opacity-100",
+              "flex shrink-0 items-center",
+              actions.pinned
+                ? "gap-0 group-focus-within/task:gap-[var(--s0_5u)] group-hover/task:gap-[var(--s0_5u)] has-[[data-state=open]]:gap-[var(--s0_5u)]"
+                : "gap-[var(--s0_5u)]",
             )}
           >
             {actions.canPin && (
@@ -363,29 +363,37 @@ function SessionTaskMenuRow({
                 <Pin className={cn("size-3", actions.pinned && "fill-current")} />
               </button>
             )}
-            <RowMenuButton
-              menu={menu}
-              entries={entries}
-              label={`${task.title} actions`}
-              className="size-5 opacity-0 transition-opacity group-focus-within/task:opacity-100 group-hover/task:opacity-100 data-[state=open]:opacity-100 pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
-            />
-            <button
-              type="button"
-              data-testid={`sidebar-project-task-delete-${task.sessionId}`}
-              aria-label={t("sidebar.archiveChatNamed", { title: task.title })}
-              title={t("sidebar.archiveChat")}
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                onRequestArchive();
-              }}
+            <div
               className={cn(
-                "flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100",
-                actions.pinned && "pointer-coarse:hidden touch:hidden",
+                "flex shrink-0 items-center gap-[var(--s0_5u)]",
+                actions.pinned &&
+                  "pointer-events-none w-0 overflow-hidden opacity-0 group-focus-within/task:pointer-events-auto group-focus-within/task:w-auto group-focus-within/task:overflow-visible group-focus-within/task:opacity-100 group-hover/task:pointer-events-auto group-hover/task:w-auto group-hover/task:overflow-visible group-hover/task:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:w-auto has-[[data-state=open]]:overflow-visible has-[[data-state=open]]:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:w-auto pointer-coarse:overflow-visible pointer-coarse:opacity-100 touch:pointer-events-auto touch:w-auto touch:overflow-visible touch:opacity-100",
               )}
             >
-              <Archive className="size-3" />
-            </button>
+              <RowMenuButton
+                menu={menu}
+                entries={entries}
+                label={`${task.title} actions`}
+                className="size-5 opacity-0 transition-opacity group-focus-within/task:opacity-100 group-hover/task:opacity-100 data-[state=open]:opacity-100 pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
+              />
+              <button
+                type="button"
+                data-testid={`sidebar-project-task-delete-${task.sessionId}`}
+                aria-label={t("sidebar.archiveChatNamed", { title: task.title })}
+                title={t("sidebar.archiveChat")}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onRequestArchive();
+                }}
+                className={cn(
+                  "flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100",
+                  actions.pinned && "pointer-coarse:hidden touch:hidden",
+                )}
+              >
+                <Archive className="size-3" />
+              </button>
+            </div>
           </div>
         </>
       )}

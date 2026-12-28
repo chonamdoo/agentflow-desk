@@ -223,10 +223,8 @@ export function ThreadHeader({
   const [archiveOpen, setArchiveOpen] = useState(false);
 
   const everyday = isEverydaySession(session);
-  const canTogglePanel =
-    hasRightPanel(session) ||
-    (!hideProjectMenu && hasSessionPanel(session)) ||
-    layout.sideChat?.parentSessionId === session.id;
+  const hasDetailsPanel = hasRightPanel(session) || (!hideProjectMenu && hasSessionPanel(session));
+  const canTogglePanel = hasDetailsPanel || layout.sideChat?.parentSessionId === session.id;
   const projectMenu = !hideProjectMenu && session.role !== "orchestrator" ? project : undefined;
   const trimmedTitle = session.title?.trim();
   const normalizedTitle =
@@ -243,7 +241,7 @@ export function ThreadHeader({
     : session.role === "orchestrator"
       ? t("role.newChat")
       : session.role === "pm"
-        ? project?.name ?? t("role.pm")
+        ? (project?.name ?? t("role.pm"))
         : normalizedPurpose;
   const statusLabel = `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`;
   const connectionText =
@@ -544,7 +542,7 @@ export function ThreadHeader({
                 <span className="text-2xs text-muted-foreground">{EXPORT_HINT}</span>
               </span>
             </DropdownMenuItem>
-            {!everyday && canTogglePanel && (
+            {!everyday && hasDetailsPanel && (
               <DropdownMenuItem onSelect={() => layout.openRightTab("details")}>
                 <Bot /> {t("thread.sessionDetails")}
               </DropdownMenuItem>

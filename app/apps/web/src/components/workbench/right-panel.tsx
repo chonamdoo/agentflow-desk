@@ -331,6 +331,7 @@ export function RightPanel({
   fill = false,
   mobileFullScreen = false,
   canPinPip = false,
+  allowSessionTabs = false,
   onToggleWide,
 }: {
   sessionId: string;
@@ -339,6 +340,7 @@ export function RightPanel({
   fill?: boolean;
   mobileFullScreen?: boolean;
   canPinPip?: boolean;
+  allowSessionTabs?: boolean;
   onToggleWide?: () => void;
 }) {
   const { t, lang } = useI18n();
@@ -355,7 +357,7 @@ export function RightPanel({
   const { session: openedSideChat } = useSessionLookup(sideChat?.sessionId);
   const session = useSession(sessionId);
   const hasWorkbench = hasRightPanel(session);
-  const hasDiffAndDetails = hasWorkbench || hasSessionPanel(session);
+  const hasDiffAndDetails = hasWorkbench || (allowSessionTabs && hasSessionPanel(session));
   const showChild = Boolean(child && child.sessionId === sessionId);
   const showSideChat = Boolean(sideChat && sideChat.parentSessionId === sessionId);
   const client = useClient();
@@ -459,7 +461,8 @@ export function RightPanel({
         ? locale === "ko"
           ? "서브에이전트"
           : "Subagent"
-        : (tabs.find((item) => item.id === active)?.label ?? (locale === "ko" ? "세부 정보" : "Details"));
+        : (tabs.find((item) => item.id === active)?.label ??
+          (locale === "ko" ? "세부 정보" : "Details"));
 
   return (
     <NaraDock
@@ -469,7 +472,9 @@ export function RightPanel({
       mobileFullScreen={mobileFullScreen}
       onToggleWide={onToggleWide}
       onClose={() => togglePanel(false, sessionId)}
-      closeLabel={mobileFullScreen ? t("search.back") : locale === "ko" ? "패널 닫기" : "Close panel"}
+      closeLabel={
+        mobileFullScreen ? t("search.back") : locale === "ko" ? "패널 닫기" : "Close panel"
+      }
       wideLabel={locale === "ko" ? "옆 칸 넓게 보기" : "Widen side panel"}
       narrowLabel={locale === "ko" ? "옆 칸 좁게 보기" : "Narrow side panel"}
       className="bg-[var(--s1)]"

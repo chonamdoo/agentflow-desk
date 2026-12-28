@@ -90,7 +90,7 @@ export function EffortColumn({
           {t("composer.effort.heading")}
         </span>
         <span
-          title={modelLabel}
+          title={displayModelLabel}
           className="ml-auto min-w-0 max-w-[10ch] truncate text-right text-2xs text-muted-foreground/80"
         >
           {displayModelLabel}

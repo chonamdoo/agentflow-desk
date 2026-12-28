@@ -29,6 +29,7 @@ import { useI18n } from "@/lib/i18n";
 import { visitedConversation } from "@/lib/last-conversation";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSession, useSnapshot, useSnapshotData } from "@/lib/queries";
+import { resolveResponsiveSnapshot } from "@/lib/responsive-tier";
 import { hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import {
@@ -37,7 +38,6 @@ import {
   rememberSheetOpener,
   useToggleRightPanel,
 } from "@/lib/side-chat";
-import { resolveResponsiveSnapshot } from "@/lib/responsive-tier";
 import { cn } from "@/lib/utils";
 import {
   useResponsiveSnapshot,
@@ -212,9 +212,7 @@ function Workspace() {
       };
       window.addEventListener("resize", onChange);
       const coarseList =
-        typeof window.matchMedia === "function"
-          ? window.matchMedia("(pointer: coarse)")
-          : null;
+        typeof window.matchMedia === "function" ? window.matchMedia("(pointer: coarse)") : null;
       coarseList?.addEventListener?.("change", onChange);
       return () => {
         window.removeEventListener("resize", onChange);
@@ -254,7 +252,9 @@ function Workspace() {
   const panel =
     sideChatParentId && (hasSessionDock || hasSideChat || hasChild) ? sideChatParentId : null;
   const sideChatFallback =
-    panel && hasSideChat && (!hasWorkbench || layout.rightTab === "side-chat") ? panel : undefined;
+    panel && hasSideChat && (!hasSessionDock || layout.rightTab === "side-chat")
+      ? panel
+      : undefined;
 
   const [unifiedHeaderCount, setUnifiedHeaderCount] = useState(0);
   const mobileSubpageOpen = useUiStore((s) => s.mobileSubpageOpen);
@@ -265,9 +265,7 @@ function Workspace() {
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
   const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
   const inlineDockOpen = Boolean(panel && rightPanelLayout.mode === "inline" && layout.rightOpen);
-  const rightOverviewVisible = Boolean(
-    panel && !inlineDockOpen && responsive.showRightOverview,
-  );
+  const rightOverviewVisible = Boolean(panel && !inlineDockOpen && responsive.showRightOverview);
   const activeHostProjectId = currentSession?.projectId ?? routeProject?.id;
   const dockWide =
     inlineDockOpen &&
@@ -292,9 +290,7 @@ function Workspace() {
       data-shell-chrome={effectiveBottomChrome}
       data-responsive-tier={responsive.tier}
       data-ultra-compact={responsive.isUltraCompactHeight ? "true" : undefined}
-      data-phone-landscape={
-        responsive.isShortHeight && viewportWidth < 1024 ? "true" : undefined
-      }
+      data-phone-landscape={responsive.isShortHeight && viewportWidth < 1024 ? "true" : undefined}
       data-keyboard-open={virtualViewport.keyboardOpen ? "true" : undefined}
       data-settings-shell={isSettingsRoute ? "true" : undefined}
       style={
@@ -439,6 +435,7 @@ function Workspace() {
                   width="100%"
                   fill
                   mobileFullScreen={viewport.phone}
+                  allowSessionTabs={hasSessionDock}
                 />
               </div>
             </SheetContent>
@@ -472,6 +469,7 @@ function Workspace() {
                 wide={dockWide}
                 fill
                 canPinPip
+                allowSessionTabs={hasSessionDock}
                 onToggleWide={handleToggleDockWide}
               />
             </div>

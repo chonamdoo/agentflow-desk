@@ -1,4 +1,9 @@
-import type { ApprovalDecision, InboxItem, InboxItemKind } from "@codeden/contracts";
+import {
+  type ApprovalDecision,
+  type InboxItem,
+  type InboxItemKind,
+  isKnownInboxItemKind,
+} from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { AlertTriangle, ArrowDown, ArrowLeft, Check, SlidersHorizontal } from "lucide-react";
@@ -23,6 +28,7 @@ import {
 } from "@/components/inbox/inbox-entry";
 import { NaraNote, NaraSheet } from "@/components/nara";
 import { ConflictCard } from "@/components/project/conflict-card";
+import { MobileNavButton } from "@/components/shell/mobile-nav";
 import {
   countWaiting,
   LIVE_BOTS,
@@ -59,7 +65,6 @@ import {
 import { hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
-import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
 
@@ -248,7 +253,11 @@ function InboxInspector({
           {
             key: "kind",
             label: t("inbox.kvKind"),
-            value: spec.known ? <span className="mono">{spec.label}</span> : t("inbox.badgeNotice"),
+            value: isKnownInboxItemKind(item.kind) ? (
+              <span className="mono">{inboxKindLabel(item.kind, lang)}</span>
+            ) : (
+              t("inbox.badgeNotice")
+            ),
           },
           {
             key: "source",
@@ -349,9 +358,9 @@ function InboxInspector({
               ground="s1"
             />
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-              {spec.known && (
+              {isKnownInboxItemKind(item.kind) && (
                 <Badge tone={spec.tone} icon={spec.icon}>
-                  {spec.label}
+                  {inboxKindLabel(item.kind, lang)}
                 </Badge>
               )}
               <span
@@ -576,7 +585,9 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
 
   const handleFilterRadioKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
-    const radios = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+    const radios = Array.from(
+      e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
+    );
     if (radios.length === 0) return;
     const currentIndex = radios.indexOf(document.activeElement as HTMLButtonElement);
     const nextIndex =
@@ -795,7 +806,9 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                   {(decideCount > 0 || showBotApprovals || showConflicts) && (
                     <section className="flex flex-col gap-1">
                       <SectionLabel className="min-h-7 px-2 font-sans text-[length:var(--t-ui)] font-medium tracking-normal text-[var(--fg3)] normal-case">
-                        {lang === "ko" ? `지금 정할 것 ${decideCount}` : `Decide now ${decideCount}`}
+                        {lang === "ko"
+                          ? `지금 정할 것 ${decideCount}`
+                          : `Decide now ${decideCount}`}
                       </SectionLabel>
                       {showBotApprovals && (
                         <InboxBotApprovals

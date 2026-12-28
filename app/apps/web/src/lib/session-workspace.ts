@@ -19,7 +19,7 @@ export function hasRightPanel(session: Session | undefined): boolean {
 
 export function hasSessionPanel(session: Session | undefined): boolean {
   if (!session || isEverydaySession(session) || session.role === "orchestrator") return false;
-  return hasRightPanel(session) || session.worktreePath !== null || session.rootThreadId !== null;
+  return session.worktreePath !== null || session.rootThreadId !== null;
 }
 
 /**

@@ -9,7 +9,6 @@ import {
   FolderPlus,
   LayoutGrid,
   MessageSquare,
-  Pin,
   Pause,
   Play,
   Plus,
@@ -326,7 +325,9 @@ export function Sidebar({
     .join("\n");
   let pinnedConversationsCollapsed = pinnedSectionState.collapsed;
   if (pinnedSectionState.seenIds !== pinnedConversationIdKey) {
-    const prevIds = new Set(pinnedSectionState.seenIds ? pinnedSectionState.seenIds.split("\n") : []);
+    const prevIds = new Set(
+      pinnedSectionState.seenIds ? pinnedSectionState.seenIds.split("\n") : [],
+    );
     const hasNewPinned = allPinnedConversations.some((s) => !prevIds.has(s.id));
     const nextCollapsed = hasNewPinned ? false : pinnedSectionState.collapsed;
     setPinnedSectionState({ collapsed: nextCollapsed, seenIds: pinnedConversationIdKey });
@@ -792,8 +793,7 @@ export function Sidebar({
 
             {projectlessTasks.length > 0 &&
               (() => {
-                const effectiveCollapsed =
-                  generalChatsCollapsed && !term && statusFilter === "all";
+                const effectiveCollapsed = generalChatsCollapsed && !term && statusFilter === "all";
                 return (
                   <section
                     aria-label={t("nav.generalChats")}
