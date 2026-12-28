@@ -2337,16 +2337,7 @@ fn handle_preview_blocking(
             "File changed during preview read",
         ));
     }
-    let mut hasher = Sha256::new();
-    hasher.update(b"af-fv-etag-v2\0");
-    hasher.update(snap.dev.to_be_bytes());
-    hasher.update(b":");
-    hasher.update(snap.ino.to_be_bytes());
-    hasher.update(b":");
-    hasher.update(snap.size_bytes.to_be_bytes());
-    hasher.update(b":");
-    hasher.update(snap.mtime_nanos.to_be_bytes());
-    hasher.update(b":full:");
+    let mut hasher = new_strong_etag_hasher(&snap);
     hasher.update(&bytes);
     let etag = format!("\"{:x}\"", hasher.finalize());
     let text = String::from_utf8(bytes)
@@ -3299,6 +3290,132 @@ mod tests {
         assert_eq!(err.code, "preview_too_large");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2_full_get_oversized_stale_if_match_fails_fast_413() {
+        let root = unique_temp_dir("oversized-stale-if-match");
+        let pd = ViewerProtectedDirs::for_data_dir_and_home(&root.join("data"), None);
+        let oversized_path = root.join("oversized.bin");
+        let oversized = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&oversized_path)
+            .expect("create oversized");
+        oversized
+            .set_len(MAX_RAW_SERVE_BYTES + 1)
+            .expect("set oversized len");
+        drop(oversized);
+
+        let err = match handle_raw_blocking(
+            &root,
+            &["oversized.bin".to_string()],
+            &pd,
+            false,
+            Some("\"stale\"".to_string()),
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("oversized full GET with stale If-Match must fail fast"),
+            Err(err) => err,
+        };
+        assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.code, "preview_too_large");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2_read_full_with_strong_etag_detects_growth_shrink_and_root_swap() {
+        use std::io::Write;
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("read-full-mutations");
+
+        let grow_path = root.join("grow.txt");
+        fs::write(&grow_path, b"hello").expect("write grow");
+        let (mut grow_file, grow_snap, grow_root_id) =
+            open_pinned_regular_file(&root, &["grow.txt".to_string()]).expect("open grow");
+        let mut grow_writer = fs::OpenOptions::new()
+            .append(true)
+            .open(&grow_path)
+            .expect("open grow append");
+        grow_writer.write_all(b"world").expect("append grow");
+        drop(grow_writer);
+        let grow_err = read_full_with_strong_etag(
+            &mut grow_file,
+            &grow_snap,
+            MAX_RAW_SERVE_BYTES,
+            &root,
+            grow_root_id,
+        )
+        .expect_err("growth must conflict");
+        assert_eq!(grow_err.status, StatusCode::CONFLICT);
+        assert_eq!(grow_err.code, "preview_changed");
+
+        let shrink_path = root.join("shrink.txt");
+        fs::write(&shrink_path, b"hello world").expect("write shrink");
+        let (mut shrink_file, shrink_snap, shrink_root_id) =
+            open_pinned_regular_file(&root, &["shrink.txt".to_string()]).expect("open shrink");
+        let shrink_writer = fs::OpenOptions::new()
+            .write(true)
+            .open(&shrink_path)
+            .expect("open shrink write");
+        shrink_writer.set_len(3).expect("truncate shrink");
+        drop(shrink_writer);
+        let shrink_err = read_full_with_strong_etag(
+            &mut shrink_file,
+            &shrink_snap,
+            MAX_RAW_SERVE_BYTES,
+            &root,
+            shrink_root_id,
+        )
+        .expect_err("shrink must conflict");
+        assert_eq!(shrink_err.status, StatusCode::CONFLICT);
+        assert_eq!(shrink_err.code, "preview_changed");
+
+        let _ = fs::remove_dir_all(&root);
+
+        let swap_parent = unique_temp_dir("read-full-root-swap");
+        let swap_root = swap_parent.join("root");
+        let moved_root = swap_parent.join("moved");
+        let other_root = swap_parent.join("other");
+        fs::create_dir_all(&swap_root).expect("create swap root");
+        fs::create_dir_all(&other_root).expect("create other root");
+        fs::write(swap_root.join("doc.txt"), b"payload").expect("write doc");
+
+        let (mut swap_file, swap_snap, swap_root_id) =
+            open_pinned_regular_file(&swap_root, &["doc.txt".to_string()]).expect("open doc");
+        fs::rename(&swap_root, &moved_root).expect("move root");
+        symlink(&other_root, &swap_root).expect("symlink root");
+        let symlink_err = read_full_with_strong_etag(
+            &mut swap_file,
+            &swap_snap,
+            MAX_RAW_SERVE_BYTES,
+            &swap_root,
+            swap_root_id,
+        )
+        .expect_err("symlinked root swap must be forbidden");
+        assert_eq!(symlink_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(symlink_err.code, "forbidden_file");
+
+        fs::remove_file(&swap_root).expect("remove root symlink");
+        fs::create_dir_all(&swap_root).expect("create replacement root dir");
+        let dir_swap_err = read_full_with_strong_etag(
+            &mut swap_file,
+            &swap_snap,
+            MAX_RAW_SERVE_BYTES,
+            &swap_root,
+            swap_root_id,
+        )
+        .expect_err("replaced root dir must conflict");
+        assert_eq!(dir_swap_err.status, StatusCode::CONFLICT);
+        assert_eq!(dir_swap_err.code, "preview_changed");
+
+        let _ = fs::remove_dir_all(&swap_parent);
     }
 
     #[cfg(unix)]
