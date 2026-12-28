@@ -7,6 +7,7 @@ import { EmptyState } from "@/components/common/bits";
 import { Composer } from "@/components/composer/composer";
 import { canSendDraft } from "@/components/composer/composer-box";
 import { DraftOptions } from "@/components/composer/draft-options";
+import { resolveModel, speedTierLabel, speedTiers } from "@/components/composer/model-picker/logic";
 import { NaraOverviewCard, NaraRightStack } from "@/components/nara";
 import { NewSessionStarters } from "@/components/new-session-starters";
 import { ConflictCard } from "@/components/project/conflict-card";
@@ -32,6 +33,7 @@ import {
   resolveDraftChoice,
 } from "@/lib/new-session";
 import { getStarterCopy, resolveStarterBlockKind } from "@/lib/new-session-starters";
+import { isGeneralProject } from "@/lib/project-mode";
 import {
   useEnabledProviders,
   useOptionalSnapshotData,
@@ -105,6 +107,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const project = useProject(projectId);
   const providers = useEnabledProviders();
   const providerDescriptors = useOptionalSnapshotData((s) => s.providers, undefined);
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const generalProject = isGeneralProject(project, capabilities);
   const { lang, t } = useI18n();
   const { drawerNav, phone } = useViewport();
   const viewportWidth = useWindowWidth();
@@ -341,7 +345,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
               </span>
               <span className="chip t-3xs font-mono" data-preflight="model">
                 {resolved.provider
-                  ? `${resolved.model === "default" ? t("composer.model.defaultShort") : (resolved.model ?? resolved.provider.displayName)}${resolved.effort ? ` · ${t(`composer.effort.${resolved.effort}`)}` : ""}`
+                  ? `${resolved.model === "default" ? t("composer.model.defaultShort") : (resolved.model ?? resolved.provider.displayName)}${resolved.effort ? ` · ${t(`composer.effort.${resolved.effort}`)}` : ""}${resolved.serviceTier ? ` · ${speedTierLabel(resolved.serviceTier, speedTiers(resolveModel(resolved.provider, resolved.model).model), lang)}` : ""}`
                   : t("newSession.noProvider")}
               </span>
               <span className="chip t-3xs font-mono" data-preflight="permission">
@@ -462,7 +466,12 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         )}
         <Composer
           draftKey={newSessionDraftKey(projectId)}
-          source={{ kind: "project", projectId, provider: resolved.provider?.id ?? null }}
+          source={{
+            kind: "project",
+            projectId,
+            provider: resolved.provider?.id ?? null,
+            allowBots: generalProject,
+          }}
           placeholder={t("newSession.placeholder")}
           newConversation
           focusOnMount={!drawerNav}

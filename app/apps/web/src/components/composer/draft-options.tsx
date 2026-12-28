@@ -49,6 +49,7 @@ export function DraftOptions({
           ...(resolved.accountId ? { accountId: resolved.accountId } : {}),
           model: resolved.model,
           effort: resolved.effort,
+          serviceTier: resolved.serviceTier ?? null,
         }}
         permissions={{
           value: resolved.autonomy,
@@ -56,6 +57,7 @@ export function DraftOptions({
           onChange: (autonomy) => onChange({ ...choice, autonomy }),
         }}
         shortcut
+        showServiceTier
         onChange={(next) => onChange(pickModel(choice, next))}
       />
       <div className="message-settings">

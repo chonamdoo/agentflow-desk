@@ -24,6 +24,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { toast } from "sonner";
 import { AfCardList } from "@/components/af/af-card-list";
 import { AfCancelHoldDialog, AfHoldBanner, useAfProjectHold } from "@/components/af/af-hold-banner";
 import { AfKitInstallButton } from "@/components/af/af-kit-install-button";
@@ -70,6 +71,7 @@ import { ProjectSpendCard } from "@/components/usage/project-spend-card";
 import { useClient } from "@/lib/api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useProjectStatus } from "@/lib/orchestration";
+import { isGeneralProject } from "@/lib/project-mode";
 import {
   getGithubActiveSubTab,
   getGithubTabState,
@@ -98,6 +100,37 @@ type ProjectSearch = { tab?: ProjectTab; archived?: boolean };
 function normalizePrimaryTab(tab: ProjectTab): PrimaryProjectTab {
   if (tab === "chat") return "chat";
   return "work";
+}
+
+function GeneralGithubRedirect({
+  projectId,
+  message,
+  onRedirect,
+}: {
+  projectId: string;
+  message: string;
+  onRedirect: () => void;
+}) {
+  const redirectedRef = useRef<string | null>(null);
+  const onRedirectRef = useRef(onRedirect);
+  onRedirectRef.current = onRedirect;
+  const handleRef = useCallback(
+    (node: HTMLSpanElement | null) => {
+      if (!node || redirectedRef.current === projectId) return;
+      let cancelled = false;
+      queueMicrotask(() => {
+        if (cancelled || redirectedRef.current === projectId) return;
+        redirectedRef.current = projectId;
+        toast.info(message, { id: `general-github-${projectId}` });
+        onRedirectRef.current();
+      });
+      return () => {
+        cancelled = true;
+      };
+    },
+    [message, projectId],
+  );
+  return <span ref={handleRef} hidden />;
 }
 
 const NARROW_VIEWPORT_QUERY = "(max-width: 767px)";
@@ -138,7 +171,15 @@ export function ProjectPage({
   const { t, lang } = useI18n();
   const { phone } = useViewport();
   const isKo = lang === "ko";
-  const { work } = useProjectStatus(projectId);
+  const normPath = (p?: string | null) => (p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  const project =
+    data?.projects.find((p) => p.id === projectId) ??
+    data?.projects.find((p) => {
+      const afProj = data.af?.projects?.find((af) => af.id === projectId);
+      return Boolean(afProj && normPath(p.path) === normPath(afProj.path));
+    });
+  const generalProject = isGeneralProject(project, data?.capabilities);
+  const { work } = useProjectStatus(projectId, Boolean(data) && !generalProject);
   const { disconnected, mutationsLocked } = useHostControlLocks();
   const readOnly = mutationsLocked && !disconnected;
   const sessionsRef = useRef<HTMLElement>(null);
@@ -196,13 +237,6 @@ export function ProjectPage({
   const isSettingsView = tab === "settings";
   const primaryTab = normalizePrimaryTab(tab);
 
-  const normPath = (p?: string | null) => (p || "").replace(/\\/g, "/").replace(/\/+$/, "");
-  const project =
-    data?.projects.find((p) => p.id === projectId) ??
-    data?.projects.find((p) => {
-      const afProj = data.af?.projects?.find((af) => af.id === projectId);
-      return Boolean(afProj && normPath(p.path) === normPath(afProj.path));
-    });
   const afProject = data?.af?.projects?.find(
     (p) =>
       p.id === projectId || Boolean(project?.path && normPath(p.path) === normPath(project.path)),
@@ -232,12 +266,19 @@ export function ProjectPage({
   }
 
   const isGithubProject = project?.kind === "github";
+  const redirectFromGithub = generalProject && tab === "github";
+  const effectivePrimaryTab: PrimaryProjectTab =
+    generalProject && !showArchived ? "chat" : primaryTab;
   const effectiveWorkSection: ProjectNavigationTab =
     showArchived || !isGithubProject ? "tasks" : workSection;
   const issuesState = getGithubTabState(projectId, "issues").stateFilter;
   const prsState = getGithubTabState(projectId, "prs").stateFilter;
   const githubCountsEnabled = Boolean(
-    isGithubProject && primaryTab === "work" && !isSettingsView && project,
+    isGithubProject &&
+      !generalProject &&
+      effectivePrimaryTab === "work" &&
+      !isSettingsView &&
+      project,
   );
   const issuesCountQuery = useQuery({
     queryKey: ["github", "issues", projectId, issuesState],
@@ -371,6 +412,20 @@ export function ProjectPage({
   const go = useCallback(
     (search: ProjectSearch) =>
       void navigate({ to: "/projects/$projectId", params: { projectId }, search, replace: true }),
+    [navigate, projectId],
+  );
+
+  const redirectGeneralGithub = useCallback(
+    () =>
+      void navigate({
+        to: "/projects/$projectId",
+        params: { projectId },
+        search: (prev: Record<string, unknown>) => {
+          const { tab: _tab, ...rest } = prev;
+          return rest as ProjectSearch;
+        },
+        replace: true,
+      }),
     [navigate, projectId],
   );
 
@@ -731,9 +786,18 @@ export function ProjectPage({
     }
   };
 
+  const githubRedirectNode = redirectFromGithub ? (
+    <GeneralGithubRedirect
+      projectId={projectId}
+      message={t("project.generalNoGithubToast")}
+      onRedirect={redirectGeneralGithub}
+    />
+  ) : null;
+
   if (starterProject) {
     return (
       <div className="pm-workspace flex min-h-0 flex-1 flex-col" data-testid="project-chat-view">
+        {githubRedirectNode}
         <AfHoldBanner projectId={effectiveAfProjId} />
         <PmPage projectId={projectId} embedded focused />
       </div>
@@ -742,6 +806,7 @@ export function ProjectPage({
 
   return (
     <>
+      {githubRedirectNode}
       <ProjectHeader
         project={project}
         isPhone={phone}
@@ -769,8 +834,8 @@ export function ProjectPage({
           aria-label={t("project.sectionsAria")}
           data-testid="project-tabs"
         >
-          {(["chat", "work"] as const).map((tabId) => {
-            const selected = !isSettingsView && primaryTab === tabId;
+          {(generalProject ? (["chat"] as const) : (["chat", "work"] as const)).map((tabId) => {
+            const selected = !isSettingsView && effectivePrimaryTab === tabId;
             return (
               <button
                 key={tabId}
@@ -791,7 +856,7 @@ export function ProjectPage({
           })}
         </div>
 
-        {!isSettingsView && primaryTab === "work" && effectiveWorkSection === "tasks" && (
+        {!isSettingsView && effectivePrimaryTab === "work" && effectiveWorkSection === "tasks" && (
           <Button
             size="xs"
             variant="outline"
@@ -893,7 +958,7 @@ export function ProjectPage({
             <ProjectSpendCard projectId={projectId} />
           </div>
         </div>
-      ) : primaryTab === "chat" ? (
+      ) : effectivePrimaryTab === "chat" ? (
         <div className="flex min-h-0 flex-1 flex-col" data-testid="project-chat-view">
           <div className="px-6 pt-3">
             <AfHoldBanner projectId={effectiveAfProjId} />
@@ -1091,6 +1156,7 @@ export function ProjectPage({
                       <ProjectWorkSummaryRows
                         project={project}
                         factory={factory}
+                        hideGithubEntry={generalProject}
                         issuesCount={openIssuesCount}
                         prsCount={openPrsCount}
                         githubLoading={
@@ -1335,6 +1401,7 @@ export function ProjectPage({
           setWorkSection("issues");
           go({ tab: "work" });
         }}
+        hideGithubEntry={generalProject}
         onOpenArchived={() => {
           setProjectWorkSection(projectId, "tasks");
           setWorkSection("tasks");

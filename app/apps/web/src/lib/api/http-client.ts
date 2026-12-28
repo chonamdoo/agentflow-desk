@@ -9,6 +9,7 @@ import {
   CloneProjectResponse,
   CompactSessionResponse,
   type CreateEmptyProjectRequest,
+  CreateEmptyProjectResponse,
   CreateProjectResponse,
   DiffResult,
   DisconnectGithubResponse,
@@ -340,6 +341,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         clientMessageId: resolveClientMessageId(opts?.clientMessageId),
         ...(opts?.materialRef ? { materialRef: opts.materialRef } : {}),
         ...(opts?.clientMessageId ? { clientMessageId: opts.clientMessageId } : {}),
+        ...(opts?.serviceTier !== undefined ? { serviceTier: opts.serviceTier } : {}),
       };
       await post(`/sessions/${enc(id)}/messages`, body);
     },
@@ -511,12 +513,15 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
 
     createProject: (input) => post("/projects", input, (v) => CreateProjectResponse.parse(v)),
     createEmptyProject: async (input) => {
-      const body: CreateEmptyProjectRequest =
-        input.parentDir !== undefined
-          ? { name: input.name, parentDir: input.parentDir }
-          : { name: input.name };
-      const res = await post("/projects/empty", body, AfOperationResult.parse);
-      throwIfAfResultFailed("project-add", res);
+      const body: CreateEmptyProjectRequest = {
+        name: input.name,
+        ...(input.parentDir !== undefined ? { parentDir: input.parentDir } : {}),
+        ...(input.projectMode !== undefined ? { projectMode: input.projectMode } : {}),
+      };
+      const res = await post("/projects/empty", body, CreateEmptyProjectResponse.parse);
+      if ("code" in res) {
+        throwIfAfResultFailed("project-add", res);
+      }
       return res;
     },
     cloneProject: (input) => post("/projects/clone", input, (v) => CloneProjectResponse.parse(v)),

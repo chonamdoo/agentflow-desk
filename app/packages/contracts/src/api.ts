@@ -14,7 +14,7 @@ import {
   Timestamp,
 } from "./common";
 import { InboxItem, InboxItemKind, InboxItemStatus } from "./entities/inbox";
-import { GitHubRepo, Project } from "./entities/project";
+import { GitHubRepo, Project, ProjectMode } from "./entities/project";
 import {
   EverydayLens,
   ItemRecord,
@@ -171,6 +171,8 @@ export const CreateProjectRequest = z.object({
   defaultProvider: ProviderId.nullable().optional(),
   defaultAccounts: z.record(z.string(), z.string().nullable()).optional(),
   autonomy: AutonomyLevel.nullable().optional(),
+  projectMode: ProjectMode.optional(),
+  codeScopeGlobs: z.array(z.string()).nullable().optional(),
 });
 export type CreateProjectRequest = z.infer<typeof CreateProjectRequest>;
 
@@ -226,6 +228,8 @@ export const UpdateProjectRequest = z.object({
    * isn't on GitHub and while Docker isn't available, with the reason.
    */
   execution: z.object({ backend: ProjectExecutionBackend }).optional(),
+  projectMode: ProjectMode.optional(),
+  codeScopeGlobs: z.array(z.string()).nullable().optional(),
 });
 export type UpdateProjectRequest = z.infer<typeof UpdateProjectRequest>;
 
@@ -292,6 +296,7 @@ export const StartSessionRequest = z.object({
   accountId: ProviderAccountId.optional(),
   model: z.string().min(1).optional(),
   effort: ReasoningEffort.optional(),
+  serviceTier: z.string().min(1).nullable().optional(),
   autonomy: AutonomyLevel.optional(),
   /**
    * Start in plan mode: the agent explores and proposes a plan, and implements only once the
@@ -598,6 +603,7 @@ export const SendMessageRequest = z.object({
   whenBusy: z.enum(["queue", "steer", "reject"]).default("queue"),
   materialRef: MaterialRef.optional(),
   clientMessageId: z.string().trim().min(1).max(256).optional(),
+  serviceTier: z.string().min(1).nullable().optional(),
 });
 export type SendMessageRequest = z.infer<typeof SendMessageRequest>;
 export type SendMessageRequestInit = z.input<typeof SendMessageRequest>;

@@ -47,6 +47,9 @@ function changeSummary(patch: UpdateSessionRequest): string {
     return isKo ? "모델과 생각하는 정도를 바꿨어요" : "Model and effort changed";
   }
   if (patch.model !== undefined) return isKo ? "모델을 바꿨어요" : "Model changed";
+  if (patch.serviceTier !== undefined && patch.effort === undefined) {
+    return isKo ? "속도를 바꿨어요" : "Speed changed";
+  }
   return isKo ? "생각하는 정도를 바꿨어요" : "Effort changed";
 }
 
@@ -225,6 +228,7 @@ export function SessionOptions({
           accountId: session.accountId,
           model: session.model,
           effort: session.effort,
+          serviceTier: session.serviceTier ?? null,
         }}
         sessionAccount={{
           disabled: running || sending || account.isPending || update.isPending,
@@ -253,12 +257,25 @@ export function SessionOptions({
             : undefined
         }
         shortcut
+        showServiceTier
         openRequest={pickerRequest}
         onChange={(next) => {
           const patch: UpdateSessionRequest = {};
           if (next.model !== session.model) patch.model = next.model;
           if (next.effort !== session.effort) patch.effort = next.effort;
-          if (patch.model !== undefined || patch.effort !== undefined) save(patch);
+          if (
+            next.serviceTier !== undefined &&
+            (next.serviceTier ?? null) !== (session.serviceTier ?? null)
+          ) {
+            patch.serviceTier = next.serviceTier;
+          }
+          if (
+            patch.model !== undefined ||
+            patch.effort !== undefined ||
+            patch.serviceTier !== undefined
+          ) {
+            save(patch);
+          }
         }}
       />
     </>

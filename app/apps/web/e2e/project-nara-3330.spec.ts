@@ -217,3 +217,23 @@ test("project screen follows Nara order, opens chat, reaches More lock confirm, 
   await holdDialog.getByRole("button", { name: "닫기" }).first().click();
   await expect(holdDialog).toHaveCount(0);
 });
+
+test("project modes UI gates cleanly on server projects.modes capability", async ({ page }) => {
+  await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+  await api(page, "POST", "/setup/complete", {});
+  const snap = await api<{
+    capabilities?: { schema?: number; items?: Record<string, { state?: string }> };
+  }>(page, "GET", "/snapshot");
+  const modesAvailable =
+    snap.capabilities?.schema === 1 &&
+    snap.capabilities.items?.["projects.modes"]?.state === "available";
+  const project = await ensureProject(page);
+
+  await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project.id}?tab=settings`);
+  await expect(page.getByTestId("project-settings-view")).toBeVisible();
+  if (modesAvailable) {
+    await expect(page.getByRole("button", { name: /코딩/ })).toBeVisible();
+  } else {
+    await expect(page.getByTestId("project-code-scope-editor")).toHaveCount(0);
+  }
+});

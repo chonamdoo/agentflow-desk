@@ -2,6 +2,7 @@ import {
   SelfImprovementClass,
   SelfImprovementDecision,
   type SelfImprovementProposal,
+  type SelfImprovementSkipReason,
 } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Copy, RefreshCw } from "lucide-react";
@@ -45,6 +46,17 @@ const DECISION: Readonly<Record<SelfImprovementDecision, MessageKey>> = {
   route_to_defect: "improve.decision.route_to_defect",
   reject: "improve.decision.reject",
 };
+
+const SKIP_REASONS: Readonly<Record<SelfImprovementSkipReason, MessageKey>> = {
+  general_project: "improve.skipped.general_project",
+  mixed_scope_unenforceable: "improve.skipped.mixed_scope_unenforceable",
+  git_unavailable: "improve.skipped.git_unavailable",
+  outside_code_scope: "improve.skipped.outside_code_scope",
+};
+
+function isKnownSkipReason(code: string | undefined): code is SelfImprovementSkipReason {
+  return code !== undefined && Object.hasOwn(SKIP_REASONS, code);
+}
 
 function Failure({ error }: { error: unknown }) {
   const { t } = useI18n();
@@ -269,6 +281,20 @@ export function SelfImprovementSection({ projectId }: { projectId: string }) {
   });
   const data = state.data;
   const enabled = data?.settings.enabled === true;
+  const refreshSkipped = refresh.data?.status === "skipped";
+  const stateSkipped = data?.status === "skipped";
+  const isSkipped = refreshSkipped || stateSkipped;
+  const skippedReasonCode = refreshSkipped
+    ? (refresh.data?.reasonCode ?? null)
+    : stateSkipped
+      ? (data?.reasonCode ?? null)
+      : null;
+  const skippedMessage = isSkipped
+    ? isKnownSkipReason(skippedReasonCode ?? undefined)
+      ? t(SKIP_REASONS[skippedReasonCode as SelfImprovementSkipReason])
+      : (refreshSkipped ? refresh.data?.message : data?.message)?.trim() ||
+        t("improve.skipped.generic")
+    : null;
 
   return (
     <SettingsSection
@@ -314,6 +340,16 @@ export function SelfImprovementSection({ projectId }: { projectId: string }) {
             <div className="p-[var(--s4u)]">
               <Failure error={configure.error ?? refresh.error ?? forget.error} />
             </div>
+          )}
+          {isSkipped && skippedMessage && (
+            <p
+              role="status"
+              data-testid="self-improvement-skipped"
+              data-reason-code={skippedReasonCode ?? undefined}
+              className="px-[var(--s4u)] py-[var(--s3u)] text-xs text-fg2"
+            >
+              {skippedMessage}
+            </p>
           )}
           {enabled && (
             <>

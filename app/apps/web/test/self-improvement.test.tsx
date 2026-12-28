@@ -197,4 +197,64 @@ describe("self-improvement over HTTP", () => {
       ["DELETE", `${root}/lessons/l`, undefined],
     ]);
   });
+
+  it("parses skipped refresh result with reasonCode", async () => {
+    const api = httpSelfImprovementApi({
+      post: async () => ({ status: "skipped", reasonCode: "general_project" }),
+    } as unknown as Fetcher);
+    await expect(api.refresh("p/1")).resolves.toEqual({
+      status: "skipped",
+      reasonCode: "general_project",
+    });
+  });
+
+  it.each([
+    ["general_project", "Automatic code improvement is skipped for general projects."],
+    [
+      "mixed_scope_unenforceable",
+      "Automatic code improvement is skipped because the mixed project code scope can't be enforced.",
+    ],
+    ["git_unavailable", "Automatic code improvement is skipped because Git is unavailable."],
+    [
+      "outside_code_scope",
+      "Automatic code improvement is skipped because changes are outside the allowed code scope.",
+    ],
+  ] as const)("shows calm status notice when refresh is skipped (%s)", async (reasonCode, copy) => {
+    setup(
+      { ...STATE, proposals: [], lessons: [] },
+      {
+        refresh: vi.fn(async () => ({ status: "skipped", reasonCode })),
+      },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Gather again" }));
+    const notice = await screen.findByTestId("self-improvement-skipped");
+    expect(notice.getAttribute("role")).toBe("status");
+    expect(notice.textContent).toContain(copy);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("tolerates unknown future skip reasonCode with server message fallback", async () => {
+    setup(
+      {
+        ...STATE,
+        proposals: [],
+        lessons: [],
+        status: "skipped",
+        reasonCode: "future_server_reason",
+        message: "Skipped by future rule.",
+      },
+      {
+        refresh: vi.fn(async () => ({
+          status: "skipped",
+          reasonCode: "future_server_reason",
+          message: "Skipped by future rule.",
+        })),
+      },
+    );
+    const notice = await screen.findByTestId("self-improvement-skipped");
+    expect(notice.getAttribute("role")).toBe("status");
+    expect(notice.getAttribute("data-reason-code")).toBe("future_server_reason");
+    expect(notice.textContent).toContain("Skipped by future rule.");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

@@ -6,13 +6,14 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { ReactElement } from "react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { Profiler, type ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ProjectGroup } from "@/components/shell/sidebar/project-group";
+import { ChildTaskRow, ProjectGroup } from "@/components/shell/sidebar/project-group";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { snapshotKey } from "@/lib/queries";
 import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -419,5 +420,70 @@ describe("ProjectGroup sidebar narrow layout", () => {
     expect(tone).toBeTruthy();
     expect(tone).not.toBe("done");
     expect(projectStatus).not.toBe("ready");
+  });
+
+  it("isolates missing-session subscription in ChildTaskRow from unrelated session updates", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const template = baseSnap.sessions[0] as Session;
+    const ownSession = makeAgentSession(template, {
+      id: "sess-target",
+      projectId: "proj-iso",
+      title: "Target task",
+      status: "running",
+    });
+    const unrelatedSession = makeAgentSession(template, {
+      id: "sess-other",
+      projectId: "proj-other",
+      title: "Other task",
+      status: "idle",
+    });
+    const snapshot: Snapshot = {
+      ...baseSnap,
+      sessions: [ownSession, unrelatedSession],
+    };
+
+    const onRender = vi.fn();
+    const { container, queryClient } = renderAtPath(
+      <Profiler id="child-task-row" onRender={onRender}>
+        <ChildTaskRow
+          task={{
+            kind: "session",
+            id: "sess-target",
+            sessionId: "sess-target",
+            projectId: "proj-iso",
+            title: "Target task",
+            tooltip: "Target task",
+            tone: "running",
+            priority: 1,
+            updatedAtMs: 0,
+            href: "/sessions/sess-target",
+          }}
+        />
+      </Profiler>,
+      { ...baseClient, getSnapshot: async () => snapshot },
+      "/",
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector('[data-session-id="sess-target"]')).toBeTruthy();
+    });
+    const rendersBeforeUpdate = onRender.mock.calls.length;
+
+    act(() => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, (prev) =>
+        prev
+          ? {
+              ...prev,
+              sessions: prev.sessions.map((s) =>
+                s.id === "sess-other" ? { ...s, title: "Updated other" } : s,
+              ),
+            }
+          : prev,
+      );
+    });
+    await Promise.resolve();
+    expect(await screen.findByRole("link", { name: "Target task" })).toBeTruthy();
+    expect(onRender.mock.calls.length).toBe(rendersBeforeUpdate);
   });
 });

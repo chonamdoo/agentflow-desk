@@ -86,6 +86,13 @@ export const ProviderCapabilities = z.object({
 });
 export type ProviderCapabilities = z.infer<typeof ProviderCapabilities>;
 
+export const ServiceTierInfo = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  description: z.string().optional(),
+});
+export type ServiceTierInfo = z.infer<typeof ServiceTierInfo>;
+
 /** A model a provider offers. */
 export const ModelInfo = z.object({
   id: z.string(),
@@ -105,6 +112,7 @@ export const ModelInfo = z.object({
     (v) => (ReasoningEffort.safeParse(v).success ? v : undefined),
     ReasoningEffort.optional(),
   ),
+  serviceTiers: z.array(ServiceTierInfo).optional(),
   isDefault: z.boolean().optional(),
   contextWindow: z.int().positive().optional(),
 });

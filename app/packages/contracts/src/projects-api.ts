@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ProjectDetection } from "./api";
+import { AfOperationResult, ProjectDetection } from "./api";
 import { Project } from "./entities/project";
 import { ProjectCheck } from "./project-config";
 
@@ -67,8 +67,30 @@ export type DisconnectGithubResponse = z.infer<typeof DisconnectGithubResponse>;
 export const ProjectChecksResponse = z.object({ checks: z.array(ProjectCheck) });
 export type ProjectChecksResponse = z.infer<typeof ProjectChecksResponse>;
 
+export const EmptyProjectMode = z.enum(["coding", "general"]);
+export type EmptyProjectMode = z.infer<typeof EmptyProjectMode>;
+
 export const CreateEmptyProjectRequest = z.object({
   name: z.string().min(1),
   parentDir: z.string().nullable().optional(),
+  projectMode: EmptyProjectMode.optional(),
 });
 export type CreateEmptyProjectRequest = z.infer<typeof CreateEmptyProjectRequest>;
+
+export const CreateEmptyProjectGeneralResponse = z.object({
+  project: z.object({
+    id: z.string().min(1),
+    path: z.string().min(1),
+    isGitRepo: z.literal(false),
+    projectMode: z.literal("general"),
+    codeScopeGlobs: z.null(),
+  }),
+  created: z.literal(true),
+});
+export type CreateEmptyProjectGeneralResponse = z.infer<typeof CreateEmptyProjectGeneralResponse>;
+
+export const CreateEmptyProjectResponse = z.union([
+  CreateEmptyProjectGeneralResponse,
+  AfOperationResult,
+]);
+export type CreateEmptyProjectResponse = z.infer<typeof CreateEmptyProjectResponse>;

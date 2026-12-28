@@ -1,4 +1,4 @@
-import type { ProjectSource } from "@codeden/contracts";
+import type { EmptyProjectMode, ProjectSource } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Copy, FolderOpen, GitBranch, Info, TriangleAlert } from "lucide-react";
@@ -20,6 +20,7 @@ import { throwIfAfResultFailed } from "@/lib/api/http";
 import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
 import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
+import { isProjectsModesAvailable } from "@/lib/project-mode";
 import { snapshotQuery } from "@/lib/snapshot-query";
 import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
@@ -159,7 +160,9 @@ function classifyProjectAddRemediation(
   }
 }
 
-type ProjectAddAttempt = ProjectSource | { type: "empty"; name: string };
+type ProjectAddAttempt =
+  | ProjectSource
+  | { type: "empty"; name: string; projectMode?: EmptyProjectMode };
 
 interface EmptyProjectErrorState {
   code: string;
@@ -280,7 +283,14 @@ export function ProjectSourcePicker({
   const { lang, t } = useI18n();
   const resolvedSubmitLabel = submitLabel ?? t("addProject.submit");
   const emptyNameId = useId();
+  const { data: capabilities } = useQuery({
+    ...snapshotQuery(client),
+    enabled: false,
+    select: (snapshot) => snapshot.capabilities,
+  });
+  const modesAvailable = isProjectsModesAvailable(capabilities);
   const [emptyName, setEmptyName] = useState("");
+  const [emptyMode, setEmptyMode] = useState<EmptyProjectMode>("coding");
   const [emptyError, setEmptyError] = useState<EmptyProjectErrorState | null>(null);
   const [createdPath, setCreatedPath] = useState<string | null>(null);
   const [activeAction, setActiveAction] = useState<"empty" | "folder" | "clone" | null>(null);
@@ -288,6 +298,7 @@ export function ProjectSourcePicker({
   const [folder, setFolder] = useState<string | null>(null);
   const [url, setUrl] = useState("");
   const [pendingProjectId, setPendingProjectId] = useState<string | null>(null);
+  const [pendingRequiresAf, setPendingRequiresAf] = useState(true);
   const [remediation, setRemediation] = useState<ProjectAddRemediation | null>(null);
   const submitLockRef = useRef(false);
   const attemptSeqRef = useRef(0);
@@ -304,14 +315,21 @@ export function ProjectSourcePicker({
     select: (snapshot) =>
       pendingProjectId &&
       snapshot.projects.some((project) => project.id === pendingProjectId) &&
-      snapshot.af?.projects.some((project) => project.id === pendingProjectId)
+      (!pendingRequiresAf ||
+        snapshot.af?.projects.some((project) => project.id === pendingProjectId))
         ? pendingProjectId
         : null,
   });
   const create = useMutation({
     mutationFn: async (input: ProjectAddAttempt) => {
       if (input.type === "empty") {
-        const result = await client.createEmptyProject({ name: input.name });
+        const result = await client.createEmptyProject({
+          name: input.name,
+          ...(input.projectMode !== undefined ? { projectMode: input.projectMode } : {}),
+        });
+        if (!("code" in result)) {
+          return { generalProject: result.project, kind: "empty_general" as const };
+        }
         throwIfAfResultFailed("project-add", result);
         const { registration } = result;
         if (!registration) throw new Error("Nara did not return project registration");
@@ -342,9 +360,25 @@ export function ProjectSourcePicker({
       setEmptyError(null);
       setCreatedPath(null);
     },
-    onSuccess: ({ registration: { project, kit }, kind }) => {
+    onSuccess: (outcome) => {
       setRemediation(null);
       setEmptyError(null);
+      if (outcome.kind === "empty_general") {
+        const project = outcome.generalProject;
+        const name = project.path.split(/[/\\]/).filter(Boolean).at(-1) ?? project.id;
+        setCreatedPath(project.path);
+        toast.success(t("addProject.emptyCreatedToast", { name }), {
+          description: project.path,
+        });
+        setPendingRequiresAf(false);
+        setRefreshDeadline(Date.now() + refreshWaitMs);
+        setPendingProjectId(project.id);
+        return;
+      }
+      const {
+        registration: { project, kit },
+        kind,
+      } = outcome;
       const name = project.path.split(/[/\\]/).filter(Boolean).at(-1) ?? project.id;
       if (kind === "empty") {
         setCreatedPath(project.path);
@@ -355,6 +389,7 @@ export function ProjectSourcePicker({
         toast.success(t("addProject.addedToast", { name }));
       }
       toast.info(`Kit: ${kit.action}`);
+      setPendingRequiresAf(true);
       setRefreshDeadline(Date.now() + refreshWaitMs);
       setPendingProjectId(project.id);
       try {
@@ -465,9 +500,46 @@ export function ProjectSourcePicker({
         className="min-w-0 space-y-3"
         onSubmit={(e) => {
           e.preventDefault();
-          startAttempt({ type: "empty", name: emptyName.trim() });
+          startAttempt({
+            type: "empty",
+            name: emptyName.trim(),
+            ...(modesAvailable ? { projectMode: emptyMode } : {}),
+          });
         }}
       >
+        {modesAvailable && (
+          <div className="space-y-1.5">
+            <span className="text-sm leading-none font-medium">{t("addProject.modeLabel")}</span>
+            <div
+              role="radiogroup"
+              aria-label={t("addProject.modeLabel")}
+              data-testid="empty-project-mode-group"
+              className="grid grid-cols-2 gap-2"
+            >
+              {(["coding", "general"] as const).map((mode) => (
+                <label
+                  key={mode}
+                  data-testid={`empty-project-mode-${mode}`}
+                  className={
+                    emptyMode === mode
+                      ? "relative flex cursor-pointer items-center justify-center rounded-[var(--r-md)] border border-[var(--fg3)] bg-[var(--sel)] px-3 py-2 text-xs font-semibold text-[var(--fg)] has-[:focus-visible]:outline-[length:var(--border-focus)] has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-[var(--fg3)] has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50"
+                      : "relative flex cursor-pointer items-center justify-center rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] px-3 py-2 text-xs font-medium text-[var(--fg3)] hover:bg-[var(--hov)] has-[:focus-visible]:outline-[length:var(--border-focus)] has-[:focus-visible]:outline-solid has-[:focus-visible]:outline-[var(--fg3)] has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50"
+                  }
+                >
+                  <input
+                    type="radio"
+                    name={`${emptyNameId}-mode`}
+                    checked={emptyMode === mode}
+                    disabled={creating}
+                    onChange={() => setEmptyMode(mode)}
+                    className="sr-only"
+                  />
+                  {t(`addProject.mode.${mode}`)}
+                </label>
+              ))}
+            </div>
+          </div>
+        )}
         <div className="space-y-1.5">
           <Label htmlFor={emptyNameId}>{t("addProject.emptyNameLabel")}</Label>
           <Input

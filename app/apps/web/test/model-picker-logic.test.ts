@@ -1,6 +1,12 @@
 import type { ProviderInfo } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
-import { chooseModel, effectiveEffort } from "@/components/composer/model-picker/logic";
+import {
+  chooseModel,
+  clampServiceTier,
+  effectiveEffort,
+  speedTierLabel,
+  speedTiers,
+} from "@/components/composer/model-picker/logic";
 import { providers } from "@/lib/api/mock/fixtures/world";
 
 const claude = providers.find((p) => p.id === "claude") as ProviderInfo;
@@ -27,5 +33,88 @@ describe("chooseModel", () => {
       model(claude, "sonnet"),
     );
     expect(next.effort).toBe("medium");
+  });
+
+  it("resets unsupported serviceTier on model switch and keeps supported tier", () => {
+    const provider: ProviderInfo = {
+      id: "brand-x",
+      displayName: "Brand X",
+      capabilities: {
+        resume: false,
+        steer: false,
+        interrupt: false,
+        approvals: false,
+        userQuestions: false,
+        subagents: false,
+        rollback: false,
+        fork: false,
+        images: false,
+        planMode: false,
+        reasoningEffort: true,
+        mcp: false,
+        skills: false,
+      },
+      models: [
+        {
+          id: "ultra-model",
+          label: "Ultra",
+          efforts: ["medium", "high"],
+          defaultEffort: "medium",
+          serviceTiers: [
+            { id: "fast", label: "Fast", description: "2x" },
+            { id: "ultrafast", label: "Ultrafast", description: "Fastest" },
+          ],
+        },
+        {
+          id: "fast-only",
+          label: "Fast Only",
+          efforts: ["medium"],
+          defaultEffort: "medium",
+          serviceTiers: [{ id: "fast", label: "Fast" }],
+        },
+        {
+          id: "plain-model",
+          label: "Plain",
+          efforts: ["medium"],
+          defaultEffort: "medium",
+          serviceTiers: [],
+        },
+      ],
+    };
+
+    const ultra = provider.models[0] as ProviderInfo["models"][number];
+    const fastOnly = provider.models[1] as ProviderInfo["models"][number];
+    const plain = provider.models[2] as ProviderInfo["models"][number];
+
+    expect(speedTiers(plain)).toEqual([]);
+    expect(clampServiceTier(speedTiers(ultra), "ultrafast")).toBe("ultrafast");
+    expect(clampServiceTier(speedTiers(fastOnly), "ultrafast")).toBeNull();
+    expect(clampServiceTier(speedTiers(fastOnly), "standard")).toBeNull();
+    expect(speedTierLabel("standard", speedTiers(ultra), "ko")).toBe("보통");
+    expect(speedTierLabel("fast", speedTiers(ultra), "ko")).toBe("빠름");
+    expect(speedTierLabel("ultrafast", speedTiers(ultra), "ko")).toBe("초고속");
+    expect(speedTierLabel("turbo", [{ id: "turbo", label: "터보" }], "ko")).toBe("터보");
+
+    expect(
+      chooseModel(
+        { provider: "brand-x", model: "ultra-model", effort: "high", serviceTier: "fast" },
+        provider,
+        fastOnly,
+      ).serviceTier,
+    ).toBe("fast");
+    expect(
+      chooseModel(
+        { provider: "brand-x", model: "ultra-model", effort: "high", serviceTier: "ultrafast" },
+        provider,
+        fastOnly,
+      ).serviceTier,
+    ).toBeNull();
+    expect(
+      chooseModel(
+        { provider: "brand-x", model: "ultra-model", effort: "high", serviceTier: "fast" },
+        provider,
+        plain,
+      ).serviceTier,
+    ).toBeNull();
   });
 });

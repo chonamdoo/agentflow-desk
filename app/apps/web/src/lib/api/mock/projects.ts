@@ -113,6 +113,38 @@ export function mockProjectApi(world: MockWorld): MockProjectApi {
         );
       }
       const project = mockProjectAtPath(world, path, name);
+      if (input.projectMode === "general") {
+        const generalProject: Project = {
+          ...project,
+          isGitRepo: false,
+          projectMode: "general",
+          codeScopeGlobs: null,
+        };
+        world.addedProjects.set(path, generalProject);
+        world.snapshot = {
+          ...world.snapshot,
+          generatedAt: new Date().toISOString(),
+          projects: [...world.snapshot.projects, generalProject],
+        };
+        world.emitDomain({
+          type: "project.created",
+          sessionId: null,
+          payload: { project: generalProject },
+        });
+        return later(
+          {
+            project: {
+              id: generalProject.id,
+              path,
+              isGitRepo: false as const,
+              projectMode: "general" as const,
+              codeScopeGlobs: null,
+            },
+            created: true as const,
+          },
+          180,
+        );
+      }
       world.addedProjects.set(path, project);
       const kit = { action: "current" as const, version: "0.2.0", capabilities: [] };
       const projection = world.snapshot.af ?? {

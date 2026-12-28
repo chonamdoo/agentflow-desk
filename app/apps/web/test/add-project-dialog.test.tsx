@@ -817,4 +817,107 @@ describe("ProjectSourcePicker", () => {
     act(() => useConnectionStore.setState({ viewOnly: false, disconnected: false }));
     expect(submit.disabled).toBe(false);
   });
+
+  it("hides project mode selector when projects.modes is unavailable and creates general 201 project without registration when available", async () => {
+    const mockClient = createMockClient();
+    const baseSnapshot = await mockClient.getSnapshot();
+    const onCreated = vi.fn();
+
+    const hiddenClient: CodeDenClient = {
+      ...mockClient,
+      kind: "http",
+      getSnapshot: async () => ({
+        ...baseSnapshot,
+        capabilities: { schema: 1, items: {} },
+      }),
+    };
+    const hiddenQueryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    hiddenQueryClient.setQueryData(snapshotKey, {
+      ...baseSnapshot,
+      capabilities: { schema: 1, items: {} },
+    });
+    const hiddenView = render(
+      <ClientProvider client={hiddenClient}>
+        <QueryClientProvider client={hiddenQueryClient}>
+          <ProjectSourcePicker onCreated={onCreated} />
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("empty-project-name-input")).toBeTruthy());
+    expect(screen.queryByTestId("empty-project-mode-group")).toBeNull();
+    hiddenView.unmount();
+
+    const createdId = "proj-general-201";
+    const createdPath = "/Users/me/AgentFlow/notes";
+    let created = false;
+    const generalProject = {
+      ...(baseSnapshot.projects[0] as (typeof baseSnapshot.projects)[number]),
+      id: createdId,
+      name: "notes",
+      slug: "notes",
+      path: createdPath,
+      kind: "local" as const,
+      isGitRepo: false,
+      projectMode: "general" as const,
+      codeScopeGlobs: null,
+      archivedAt: null,
+    };
+    const createEmptyProject = vi.fn<CodeDenClient["createEmptyProject"]>(async () => {
+      created = true;
+      return {
+        project: {
+          id: createdId,
+          path: createdPath,
+          isGitRepo: false,
+          projectMode: "general",
+          codeScopeGlobs: null,
+        },
+        created: true,
+      };
+    });
+    const enabledSnapshot = {
+      ...baseSnapshot,
+      capabilities: {
+        schema: 1,
+        items: { "projects.modes": { state: "available" as const } },
+      },
+      af: undefined,
+    };
+    const enabledClient: CodeDenClient = {
+      ...mockClient,
+      kind: "http",
+      createEmptyProject,
+      getSnapshot: async () => ({
+        ...enabledSnapshot,
+        projects: created ? [...baseSnapshot.projects, generalProject] : baseSnapshot.projects,
+      }),
+    };
+    const enabledQueryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    enabledQueryClient.setQueryData(snapshotKey, enabledSnapshot);
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+    });
+    render(
+      <ClientProvider client={enabledClient}>
+        <QueryClientProvider client={enabledQueryClient}>
+          <ProjectSourcePicker onCreated={onCreated} />
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    const generalRadio = await screen.findByRole<HTMLInputElement>("radio", {
+      name: "일반 프로젝트",
+    });
+    fireEvent.click(generalRadio);
+    expect(generalRadio.checked).toBe(true);
+    fireEvent.change(screen.getByTestId("empty-project-name-input"), {
+      target: { value: "notes" },
+    });
+    fireEvent.click(screen.getByTestId("create-empty-project-submit"));
+
+    await waitFor(() =>
+      expect(createEmptyProject).toHaveBeenCalledWith({ name: "notes", projectMode: "general" }),
+    );
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith(createdId));
+  });
 });

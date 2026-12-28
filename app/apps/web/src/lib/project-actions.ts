@@ -2,6 +2,7 @@ import {
   extractWorkTasksNotStoppedCount,
   type Project,
   type ProjectExecutionBackend,
+  type ProjectMode,
   type Snapshot,
 } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
@@ -100,6 +101,29 @@ export function useProjectActions() {
         } catch (error) {
           set(project.agentCiEnv);
           toast.error(`Couldn't change ${project.name}'s agent environment`, {
+            description: message(error),
+          });
+          return false;
+        }
+      },
+      setProjectMode: async (
+        project: Project,
+        projectMode: ProjectMode,
+        codeScopeGlobs: string[] | null,
+      ) => {
+        const set = (mode: ProjectMode | undefined, globs: string[] | null | undefined) =>
+          setProjects((list) =>
+            list.map((p) =>
+              p.id === project.id ? { ...p, projectMode: mode, codeScopeGlobs: globs } : p,
+            ),
+          );
+        set(projectMode, codeScopeGlobs);
+        try {
+          await client.updateProject(project.id, { projectMode, codeScopeGlobs });
+          return true;
+        } catch (error) {
+          set(project.projectMode, project.codeScopeGlobs);
+          toast.error(`Couldn't change ${project.name}'s project mode`, {
             description: message(error),
           });
           return false;

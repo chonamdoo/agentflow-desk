@@ -43,6 +43,7 @@ import {
   offlineActionErrorMessage,
   useClientDisconnected,
 } from "@/lib/offline-guard";
+import { isGeneralProject } from "@/lib/project-mode";
 import { useEnabledProviders, useProject, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { useViewport } from "@/lib/viewport";
 import {
@@ -240,6 +241,7 @@ export function StartComposer({
     role,
     projectId: effectiveProjectId,
     provider,
+    allowBots: isGeneralProject(project, snapshot?.capabilities),
     sideChatDisabledReason,
   });
   const activeItem = suggestions.items[suggestions.active];

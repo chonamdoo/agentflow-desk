@@ -4,6 +4,7 @@ import type {
   ProviderAccountWithStatus,
   ProviderInfo,
   ReasoningEffort,
+  ServiceTierInfo,
   SetupCheck,
 } from "@codeden/contracts";
 import { translate } from "@/lib/i18n";
@@ -23,6 +24,34 @@ export interface ModelChoice {
   accountId?: string | null;
   model: string | null;
   effort: ReasoningEffort | null;
+  serviceTier?: string | null;
+}
+
+export const STANDARD_SERVICE_TIER = "standard";
+
+export function speedTiers(model: ModelInfo | undefined): ServiceTierInfo[] {
+  return model?.serviceTiers ?? [];
+}
+
+export function clampServiceTier(
+  tiers: readonly ServiceTierInfo[],
+  serviceTier: string | null | undefined,
+): string | null {
+  if (!serviceTier || serviceTier === STANDARD_SERVICE_TIER) return null;
+  return tiers.some((tier) => tier.id === serviceTier) ? serviceTier : null;
+}
+
+export function speedTierLabel(
+  tierId: string | null | undefined,
+  tiers: readonly ServiceTierInfo[],
+  lang: "ko" | "en",
+): string {
+  if (!tierId || tierId === STANDARD_SERVICE_TIER) {
+    return lang === "ko" ? "보통" : "Standard";
+  }
+  if (tierId === "fast") return lang === "ko" ? "빠름" : "Fast";
+  if (tierId === "ultrafast") return lang === "ko" ? "초고속" : "Ultrafast";
+  return tiers.find((tier) => tier.id === tierId)?.label ?? tierId;
 }
 
 export const EFFORT_ORDER: readonly ReasoningEffort[] = [
@@ -203,6 +232,7 @@ export function chooseModel(
     provider: provider.id,
     model: model.id,
     effort: clampEffort(levels, current.effort, model.defaultEffort),
+    serviceTier: clampServiceTier(speedTiers(model), current.serviceTier),
   };
 }
 
@@ -595,7 +625,9 @@ function scoreRow(row: ModelRow, tokens: string[], phrase: string): number | nul
   const label = normalize(row.model.label);
   const localizedLabel =
     lang === "ko"
-      ? normalize(localizeModelLabel(row.model.label, lang, (key, vars) => translate(lang, key, vars)))
+      ? normalize(
+          localizeModelLabel(row.model.label, lang, (key, vars) => translate(lang, key, vars)),
+        )
       : label;
   const rawDescription = normalize(row.model.description ?? "");
   const localizedDescription =

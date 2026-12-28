@@ -19,6 +19,8 @@ import {
   workTaskReadErrorMessageKo,
   workTaskStatusMeta,
 } from "@/lib/pm-work-tasks";
+import { isGeneralProject } from "@/lib/project-mode";
+import { useOptionalSnapshotData, useProject, useSession } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 
@@ -250,7 +252,10 @@ function WorkTaskRow({
 
 export function PmWorkTasksPanel({ sessionId }: { sessionId: string }) {
   const enabled = isCapabilityAvailable(useCapabilities(), "sessions.pm_work_tasks");
-  if (!enabled) return null;
+  const session = useSession(sessionId);
+  const project = useProject(session?.projectId);
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  if (!enabled || isGeneralProject(project, capabilities)) return null;
   return <PmWorkTasksPanelEnabled sessionId={sessionId} />;
 }
 

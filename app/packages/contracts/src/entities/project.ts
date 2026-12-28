@@ -22,6 +22,9 @@ export const ProjectRemoteWarning = z.object({
 });
 export type ProjectRemoteWarning = z.infer<typeof ProjectRemoteWarning>;
 
+export const ProjectMode = z.enum(["coding", "general", "mixed"]);
+export type ProjectMode = z.infer<typeof ProjectMode>;
+
 const projectBase = {
   id: Id,
   name: z.string().min(1),
@@ -38,6 +41,8 @@ const projectBase = {
    * a project that check hasn't reached yet waits for its check of the folder.
    */
   isGitRepo: z.boolean().default(true),
+  projectMode: ProjectMode.optional().catch(undefined),
+  codeScopeGlobs: z.array(z.string()).nullable().optional(),
   defaultBranch: z.string().nullable(),
   /** Overrides the global default provider for new agent sessions. */
   defaultProvider: ProviderId.nullable(),

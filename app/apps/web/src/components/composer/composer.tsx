@@ -38,6 +38,7 @@ import {
   isClientDisconnected,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
+import { isGeneralProject } from "@/lib/project-mode";
 import { useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { sendToSession } from "@/lib/send-to-session";
 import { useSessionActions } from "@/lib/session-actions";
@@ -522,8 +523,11 @@ export function SessionComposer({
   const accountLocked = switchingAccount || recovery.data === true;
   const setAccountBlocked = useUiStore((s) => s.setAccountBlocked);
   const accountGone = useAccountBlocked(session);
+  const currentProject = projects.find((p) => p.id === session.projectId);
+  const generalProject = isGeneralProject(currentProject, capabilities);
   const homeMentions = useComposerStore(
-    (s) => session.role === "orchestrator" && !getDraft(s, session.id).recipient,
+    (s) =>
+      generalProject || (session.role === "orchestrator" && !getDraft(s, session.id).recipient),
   );
   const missingContext = useComposerStore((s) => {
     const { recipient, pmIssue } = getDraft(s, session.id);
@@ -595,6 +599,9 @@ export function SessionComposer({
       return sendToSession(client, targetSession, input, sendMode, {
         clientMessageId,
         ...(attachedMaterialRef ? { materialRef: attachedMaterialRef } : {}),
+        ...(targetSession.serviceTier !== undefined
+          ? { serviceTier: targetSession.serviceTier }
+          : {}),
       });
     },
     onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch, deferClear }) => {

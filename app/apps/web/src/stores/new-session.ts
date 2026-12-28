@@ -65,6 +65,7 @@ export const useNewSessionStore = create<NewSessionState>()((set) => {
             ...rest,
             model: null,
             effort: null,
+            serviceTier: null,
             ...choice,
           };
         } else {

@@ -13,6 +13,11 @@ import {
   type StartWorkResult,
   type UserInputInit,
 } from "@codeden/contracts";
+import {
+  clampServiceTier,
+  resolveModel,
+  speedTiers,
+} from "@/components/composer/model-picker/logic";
 import type { RecallBlockReason } from "@/lib/recall";
 
 /**
@@ -29,6 +34,7 @@ export interface DraftChoice {
   accountId?: string | null;
   model: string | null;
   effort: ReasoningEffort | null;
+  serviceTier?: string | null;
   autonomy: AutonomyLevel | null;
   /**
    * Start in plan mode: the user's choice, kept across provider switches, but sent only when the
@@ -86,6 +92,7 @@ export interface ResolvedDraft {
   model: string | null;
   /** Sent only when the provider reports `capabilities.reasoningEffort`. */
   effort: ReasoningEffort | null;
+  serviceTier?: string | null;
   autonomy: AutonomyLevel;
   /** On only where the provider supports plan mode. */
   planMode: boolean;
@@ -119,14 +126,17 @@ export function resolveDraftChoice(choice: DraftChoice, defaults: DraftDefaults)
     (d) => d && d.provider === provider?.id && (d.model !== null || d.effort !== null),
   );
   const fallback = provider?.models.find((m) => m.isDefault) ?? provider?.models[0];
+  const resolvedModelId = (mine ? choice.model : null) ?? preset?.model ?? fallback?.id ?? null;
+  const resolvedModel = resolveModel(provider, resolvedModelId).model;
   const autonomy = choice.autonomy ?? project?.autonomy ?? defaults.defaultAutonomy;
   return {
     provider,
     ...(mine && choice.accountId ? { accountId: choice.accountId } : {}),
-    model: (mine ? choice.model : null) ?? preset?.model ?? fallback?.id ?? null,
+    model: resolvedModelId,
     effort: provider?.capabilities.reasoningEffort
       ? ((mine ? choice.effort : null) ?? preset?.effort ?? null)
       : null,
+    serviceTier: clampServiceTier(speedTiers(resolvedModel), mine ? choice.serviceTier : null),
     autonomy,
     planMode: choice.planMode && (provider?.capabilities.planMode ?? false),
     untilChecksPass: (choice.untilChecksPass ?? false) && autonomy !== "read_only",
@@ -147,6 +157,7 @@ export function pickModel(
     accountId?: string | null;
     model: string | null;
     effort: ReasoningEffort | null;
+    serviceTier?: string | null;
   },
 ): DraftChoice {
   const switchingProvider = choice.provider !== next.provider;
@@ -292,6 +303,7 @@ export function buildStartRequest(
     ...(resolved.accountId ? { accountId: resolved.accountId } : {}),
     ...(resolved.model ? { model: resolved.model } : {}),
     ...(resolved.effort ? { effort: resolved.effort } : {}),
+    ...(resolved.serviceTier ? { serviceTier: resolved.serviceTier } : {}),
     ...(key ? { workKey: key } : {}),
     ...(issue ? { issue } : {}),
     ...(materialRef ? { materialRef } : {}),

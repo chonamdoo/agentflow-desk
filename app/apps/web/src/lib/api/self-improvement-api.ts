@@ -2,6 +2,7 @@ import {
   SelfImprovementExport,
   type SelfImprovementProposal,
   SelfImprovementProposalEnvelope,
+  SelfImprovementRefreshResult,
   type SelfImprovementReviewRequest,
   SelfImprovementState,
 } from "@codeden/contracts";
@@ -9,7 +10,7 @@ import type { Fetcher } from "./http";
 
 export interface SelfImprovementApi {
   get(projectId: string): Promise<SelfImprovementState>;
-  refresh(projectId: string): Promise<void>;
+  refresh(projectId: string): Promise<SelfImprovementRefreshResult>;
   review(
     projectId: string,
     proposalId: string,
@@ -27,7 +28,10 @@ export function httpSelfImprovementApi(http: Fetcher): SelfImprovementApi {
   return {
     get: (projectId) => http.get(root(projectId), SelfImprovementState.parse),
     refresh: async (projectId) => {
-      await http.post(`${root(projectId)}/refresh`, { mode: "auto" }, (value) => value);
+      const value = await http.post(`${root(projectId)}/refresh`, { mode: "auto" }, (raw) => raw);
+      if (value === null || value === undefined) return {};
+      const parsed = SelfImprovementRefreshResult.safeParse(value);
+      return parsed.success ? parsed.data : {};
     },
     review: (projectId, proposalId, input) =>
       http.post(`${root(projectId)}/proposals/${enc(proposalId)}/review`, input, proposal),
@@ -62,7 +66,7 @@ export function mockSelfImprovementApi(): SelfImprovementApi {
       proposals: [],
       lessons: [],
     }),
-    refresh: async () => {},
+    refresh: async () => ({}),
     review: missing,
     dismiss: missing,
     exportDraft: missing,
