@@ -9,7 +9,10 @@ pub const IMPROVEMENT_REPORT_SCHEMA: &str = "improvement-report/1";
 pub const IMPROVEMENT_CHECK_HISTORY: &str = "history";
 pub const IMPROVEMENT_CHECK_COMPUTE: &str = "compute";
 pub const IMPROVEMENT_CHECK_TOOLS: &str = "tools";
-pub const IMPROVEMENT_IMPLEMENTED_CHECKS: [&str; 3] = ["history", "compute", "tools"];
+pub const IMPROVEMENT_CHECK_TESTS: &str = "tests";
+pub const IMPROVEMENT_CHECK_CI: &str = "ci";
+pub const IMPROVEMENT_IMPLEMENTED_CHECKS: [&str; 5] =
+    ["history", "compute", "tools", "tests", "ci"];
 pub const IMPROVEMENT_LOCAL_CHECKS: [&str; 5] = ["history", "compute", "tools", "tests", "ci"];
 pub const IMPROVEMENT_COMMIT_REQUIRED_CHECKS: [&str; 2] = ["tests", "ci"];
 
@@ -167,10 +170,79 @@ impl ToolsSample {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TestsSample {
+    pub id: String,
+    pub at_ms: i64,
+    pub target: String,
+    pub evidence_ref: String,
+    pub run_id: String,
+    pub seconds: f64,
+    pub passed: u32,
+    pub failed: u32,
+    pub ignored: u32,
+    pub exit_code: i32,
+}
+
+impl TestsSample {
+    pub fn validate(&self, field: &str) -> Result<(), ImprovementValidationError> {
+        validate_alias(&self.id, format!("{field}.id"))?;
+        validate_alias(&self.target, format!("{field}.target"))?;
+        validate_alias(&self.evidence_ref, format!("{field}.evidenceRef"))?;
+        validate_alias(&self.run_id, format!("{field}.runId"))?;
+        if !self.seconds.is_finite() || self.seconds < 0.0 {
+            return Err(ImprovementValidationError::new(
+                format!("{field}.seconds"),
+                "invalid_value",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CiSample {
+    pub id: String,
+    pub at_ms: i64,
+    pub target: String,
+    pub evidence_ref: String,
+    pub run_id: String,
+    pub job_id: String,
+    pub needs: Vec<String>,
+    pub duration_ms: u64,
+    pub success: bool,
+}
+
+impl CiSample {
+    pub fn validate(&self, field: &str) -> Result<(), ImprovementValidationError> {
+        validate_alias(&self.id, format!("{field}.id"))?;
+        validate_alias(&self.target, format!("{field}.target"))?;
+        validate_alias(&self.evidence_ref, format!("{field}.evidenceRef"))?;
+        validate_alias(&self.run_id, format!("{field}.runId"))?;
+        validate_alias(&self.job_id, format!("{field}.jobId"))?;
+        let mut seen_needs = BTreeSet::new();
+        for (idx, dep) in self.needs.iter().enumerate() {
+            let dep_field = format!("{field}.needs[{idx}]");
+            validate_alias(dep, dep_field.clone())?;
+            if !seen_needs.insert(dep.as_str()) {
+                return Err(ImprovementValidationError::new(
+                    dep_field,
+                    "duplicate_dependency",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ImprovementSample {
     Compute(ComputeSample),
     Tools(ToolsSample),
+    Tests(TestsSample),
+    Ci(CiSample),
 }
 
 impl ImprovementSample {
@@ -178,6 +250,8 @@ impl ImprovementSample {
         match self {
             Self::Compute(_) => IMPROVEMENT_CHECK_COMPUTE,
             Self::Tools(_) => IMPROVEMENT_CHECK_TOOLS,
+            Self::Tests(_) => IMPROVEMENT_CHECK_TESTS,
+            Self::Ci(_) => IMPROVEMENT_CHECK_CI,
         }
     }
 
@@ -185,6 +259,8 @@ impl ImprovementSample {
         match self {
             Self::Compute(sample) => &sample.id,
             Self::Tools(sample) => &sample.id,
+            Self::Tests(sample) => &sample.id,
+            Self::Ci(sample) => &sample.id,
         }
     }
 
@@ -192,6 +268,8 @@ impl ImprovementSample {
         match self {
             Self::Compute(sample) => sample.at_ms,
             Self::Tools(sample) => sample.at_ms,
+            Self::Tests(sample) => sample.at_ms,
+            Self::Ci(sample) => sample.at_ms,
         }
     }
 
@@ -199,6 +277,8 @@ impl ImprovementSample {
         match self {
             Self::Compute(sample) => sample.validate(field),
             Self::Tools(sample) => sample.validate(field),
+            Self::Tests(sample) => sample.validate(field),
+            Self::Ci(sample) => sample.validate(field),
         }
     }
 }
@@ -497,7 +577,10 @@ pub fn is_sha256_hex(value: &str) -> bool {
 }
 
 pub fn is_full_commit_hex(value: &str) -> bool {
-    (value.len() == 40 || value.len() == 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn validate_alias(value: &str, field: String) -> Result<(), ImprovementValidationError> {
@@ -599,12 +682,30 @@ mod tests {
         dup.checks = vec!["history".to_string(), "history".to_string()];
         assert_eq!(dup.validate().unwrap_err().reason_code, "duplicate_check");
 
-        let mut unimpl = valid_input();
-        unimpl.checks = vec!["tests".to_string()];
-        unimpl.commit = Some("b".repeat(40));
+        let mut tests_ok = valid_input();
+        tests_ok.checks = vec!["tests".to_string()];
+        tests_ok.commit = Some("b".repeat(40));
+        assert_eq!(tests_ok.validate(), Ok(()));
+
+        let mut ci_ok = valid_input();
+        ci_ok.checks = vec!["ci".to_string()];
+        ci_ok.commit = Some("c".repeat(40));
+        assert_eq!(ci_ok.validate(), Ok(()));
+
+        let mut upper_commit = valid_input();
+        upper_commit.checks = vec!["tests".to_string()];
+        upper_commit.commit = Some("B".repeat(40));
         assert_eq!(
-            unimpl.validate().unwrap_err().reason_code,
-            "unimplemented_check"
+            upper_commit.validate().unwrap_err().reason_code,
+            "invalid_commit"
+        );
+
+        let mut len64_commit = valid_input();
+        len64_commit.checks = vec!["tests".to_string()];
+        len64_commit.commit = Some("b".repeat(64));
+        assert_eq!(
+            len64_commit.validate().unwrap_err().reason_code,
+            "invalid_commit"
         );
 
         let mut compute_ok = valid_input();
@@ -880,6 +981,81 @@ mod tests {
         assert_eq!(
             bad_retry.validate("samples[1]").unwrap_err().reason_code,
             "invalid_identifier"
+        );
+    }
+
+    #[test]
+    fn validates_tests_and_ci_samples_and_roundtrips() {
+        let tests_sample = ImprovementSample::Tests(TestsSample {
+            id: "ts1".to_string(),
+            at_ms: 1_798_416_000_000,
+            target: "server-tests".to_string(),
+            evidence_ref: "ev-ts1".to_string(),
+            run_id: "run-1".to_string(),
+            seconds: 12.5,
+            passed: 40,
+            failed: 0,
+            ignored: 2,
+            exit_code: 0,
+        });
+        let ci_sample = ImprovementSample::Ci(CiSample {
+            id: "ci1".to_string(),
+            at_ms: 1_798_416_000_000,
+            target: "ci-main".to_string(),
+            evidence_ref: "ev-ci1".to_string(),
+            run_id: "run-1".to_string(),
+            job_id: "build".to_string(),
+            needs: vec!["lint".to_string()],
+            duration_ms: 10_000,
+            success: true,
+        });
+        let mut input = valid_input();
+        input.checks = vec!["tests".to_string(), "ci".to_string()];
+        input.commit = Some("a".repeat(40));
+        input.samples = vec![tests_sample.clone(), ci_sample.clone()];
+        assert_eq!(input.validate(), Ok(()));
+        let wire = serde_json::to_value(&input).expect("serialize");
+        assert_eq!(wire["samples"][0]["kind"], "tests");
+        assert_eq!(wire["samples"][0]["runId"], "run-1");
+        assert_eq!(wire["samples"][1]["kind"], "ci");
+        assert_eq!(wire["samples"][1]["jobId"], "build");
+        let parsed: ImprovementInput = serde_json::from_value(wire).expect("parse");
+        assert_eq!(parsed, input);
+
+        let mut neg_seconds = tests_sample.clone();
+        if let ImprovementSample::Tests(ref mut s) = neg_seconds {
+            s.seconds = -0.1;
+        }
+        assert_eq!(
+            neg_seconds.validate("samples[0]").unwrap_err().reason_code,
+            "invalid_value"
+        );
+
+        let mut nan_seconds = tests_sample;
+        if let ImprovementSample::Tests(ref mut s) = nan_seconds {
+            s.seconds = f64::NAN;
+        }
+        assert_eq!(
+            nan_seconds.validate("samples[0]").unwrap_err().reason_code,
+            "invalid_value"
+        );
+
+        let mut dup_need = ci_sample.clone();
+        if let ImprovementSample::Ci(ref mut s) = dup_need {
+            s.needs = vec!["lint".to_string(), "lint".to_string()];
+        }
+        assert_eq!(
+            dup_need.validate("samples[1]").unwrap_err().reason_code,
+            "duplicate_dependency"
+        );
+
+        let mut blank_need = ci_sample;
+        if let ImprovementSample::Ci(ref mut s) = blank_need {
+            s.needs = vec![" ".to_string()];
+        }
+        assert_eq!(
+            blank_need.validate("samples[1]").unwrap_err().reason_code,
+            "empty_field"
         );
     }
 }

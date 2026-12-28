@@ -603,26 +603,26 @@ fn improvement_invalid_input() {
 
     let mut unimpl = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
     unimpl["checks"] = serde_json::json!(["tests"]);
-    unimpl["commit"] = serde_json::json!("b".repeat(40));
+    unimpl["commit"] = serde_json::json!("B".repeat(40));
     assert_exit_2(
         flag(
             "--improvement",
-            dir.write("unimpl.json", &unimpl.to_string()),
+            dir.write("upper_commit.json", &unimpl.to_string()),
         )
         .to_vec(),
-        "unimplemented_check",
+        "commit: invalid_commit",
     );
 
-    let mut unimpl_ci = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
-    unimpl_ci["checks"] = serde_json::json!(["ci"]);
-    unimpl_ci["commit"] = serde_json::json!("b".repeat(40));
+    let mut len64_ci = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
+    len64_ci["checks"] = serde_json::json!(["ci"]);
+    len64_ci["commit"] = serde_json::json!("b".repeat(64));
     assert_exit_2(
         flag(
             "--improvement",
-            dir.write("unimpl_ci.json", &unimpl_ci.to_string()),
+            dir.write("len64_ci.json", &len64_ci.to_string()),
         )
         .to_vec(),
-        "unimplemented_check",
+        "commit: invalid_commit",
     );
 
     let mut compute_unexpected_commit =
@@ -730,9 +730,21 @@ fn improvement_invalid_input() {
         [
             flag("--improvement", before.clone()),
             flag("--compare", before.clone()),
+            flag("--compare", before.clone()),
         ]
         .concat(),
-        "unsupported_flag",
+        "duplicate_flag",
+    );
+    assert_exit_2(
+        [
+            flag("--improvement", before.clone()),
+            flag(
+                "--compare",
+                dir.0.join("missing.json").display().to_string(),
+            ),
+        ]
+        .concat(),
+        "file_read_error",
     );
     assert_exit_2(
         [
@@ -753,7 +765,7 @@ fn improvement_invalid_input() {
 
     let help = run(&["--help".to_string()]);
     assert_eq!(help.status.code(), Some(0));
-    assert!(!stdout(&help).contains("--compare"));
+    assert!(stdout(&help).contains("--compare <after.json>"));
 
     let mut unexpected_commit = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
     unexpected_commit["commit"] = serde_json::json!("b".repeat(40));
@@ -1074,7 +1086,7 @@ fn improvement_invalid_input() {
 
     let mut unknown_kind = improvement_input_json(1_798_416_000_000, serde_json::json!([]));
     unknown_kind["checks"] = serde_json::json!(["compute"]);
-    unknown_kind["samples"] = serde_json::json!([{"kind": "tests"}]);
+    unknown_kind["samples"] = serde_json::json!([{"kind": "other"}]);
     assert_exit_2(
         flag(
             "--improvement",
@@ -2025,4 +2037,1219 @@ fn improvement_findings_round_robin_and_tie_break() {
         .map(|f| f["target"].as_str().expect("target"))
         .collect();
     assert_eq!(precision_targets, vec!["tool-b", "tool-a"]);
+}
+
+const COMMIT_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const COMMIT_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn improvement_code_json(
+    project_id: &str,
+    commit: &str,
+    as_of_ms: i64,
+    environment: &str,
+    input_digest: &str,
+    checks: serde_json::Value,
+    samples: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "schema": "improvement-input/1",
+        "projectId": project_id,
+        "commit": commit,
+        "asOfMs": as_of_ms,
+        "environment": environment,
+        "inputDigest": input_digest,
+        "checks": checks,
+        "sources": [],
+        "samples": samples
+    })
+}
+
+fn tests_sample(
+    id: &str,
+    target: &str,
+    run_id: &str,
+    at_ms: i64,
+    seconds: f64,
+    counts: (u32, u32, u32, i32),
+) -> serde_json::Value {
+    let (passed, failed, ignored, exit_code) = counts;
+    serde_json::json!({
+        "kind": "tests",
+        "id": id,
+        "atMs": at_ms,
+        "target": target,
+        "evidenceRef": format!("ev-{id}"),
+        "runId": run_id,
+        "seconds": seconds,
+        "passed": passed,
+        "failed": failed,
+        "ignored": ignored,
+        "exitCode": exit_code
+    })
+}
+
+fn ci_sample(
+    id: &str,
+    target: &str,
+    run_id: &str,
+    job_id: &str,
+    at_ms: i64,
+    spec: (&[&str], u64, bool),
+) -> serde_json::Value {
+    let (needs, duration_ms, success) = spec;
+    serde_json::json!({
+        "kind": "ci",
+        "id": id,
+        "atMs": at_ms,
+        "target": target,
+        "evidenceRef": format!("ev-{id}"),
+        "runId": run_id,
+        "jobId": job_id,
+        "needs": needs,
+        "durationMs": duration_ms,
+        "success": success
+    })
+}
+
+fn run_compare_json(
+    dir: &TempJsonDir,
+    before_name: &str,
+    before_content: &str,
+    after_name: &str,
+    after_content: &str,
+) -> Output {
+    let before = dir.write(before_name, before_content);
+    let after = dir.write(after_name, after_content);
+    run(&[flag("--improvement", before), flag("--compare", after)].concat())
+}
+
+#[test]
+fn improvement_timing() {
+    let dir = TempJsonDir::new("timing");
+    let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let at = 1_798_415_900_000_i64;
+
+    let parallel_ci = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest,
+        serde_json::json!(["ci"]),
+        serde_json::json!([
+            ci_sample("j1", "ci-main", "r1", "job-a", at, (&[], 10_000, true)),
+            ci_sample("j2", "ci-main", "r1", "job-b", at, (&[], 20_000, true)),
+            ci_sample(
+                "j3",
+                "ci-main",
+                "r1",
+                "job-c",
+                at,
+                (&["job-a", "job-b"], 5_000, true),
+            ),
+            ci_sample(
+                "j3-dup",
+                "ci-main",
+                "r1",
+                "job-c",
+                at,
+                (&["job-a", "job-b"], 5_000, true),
+            )
+        ]),
+    );
+    let out = run_improvement_json(&dir, "ci_parallel.json", &parallel_ci.to_string());
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("parse report");
+    let cp = find_measurement(&report, "ci", "ci-main", "critical_path");
+    assert_eq!(cp["unit"], "ms");
+    assert_eq!(cp["before"]["value"], 25_000.0);
+    assert_eq!(cp["before"]["samples"], 1);
+    assert_eq!(cp["before"]["commit"], COMMIT_A);
+    assert_eq!(cp["after"], serde_json::Value::Null);
+    assert_eq!(cp["improvement"], serde_json::Value::Null);
+    assert_eq!(cp["improvementPct"], serde_json::Value::Null);
+    assert_eq!(report["gaps"], serde_json::json!([]));
+
+    let cyclic = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest,
+        serde_json::json!(["ci"]),
+        serde_json::json!([
+            ci_sample("c1", "ci-main", "r1", "a", at, (&["b"], 1_000, true)),
+            ci_sample("c2", "ci-main", "r1", "b", at, (&["a"], 1_000, true))
+        ]),
+    );
+    let cyclic_out = run_improvement_json(&dir, "ci_cycle.json", &cyclic.to_string());
+    assert_eq!(cyclic_out.status.code(), Some(2));
+    assert!(cyclic_out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&cyclic_out.stderr).contains("cyclic_dependency"));
+
+    let self_cycle = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest,
+        serde_json::json!(["ci"]),
+        serde_json::json!([ci_sample(
+            "s1",
+            "ci-main",
+            "r1",
+            "a",
+            at,
+            (&["a"], 1_000, true),
+        )]),
+    );
+    let self_cycle_out = run_improvement_json(&dir, "ci_self_cycle.json", &self_cycle.to_string());
+    assert_eq!(self_cycle_out.status.code(), Some(2));
+    assert!(self_cycle_out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&self_cycle_out.stderr).contains("cyclic_dependency"));
+
+    let missing_dep = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest,
+        serde_json::json!(["ci"]),
+        serde_json::json!([
+            ci_sample("m1", "ci-main", "r1", "a", at, (&["ghost"], 5_000, true)),
+            ci_sample("m2", "ci-main", "r2", "a", at, (&[], 20_000, true))
+        ]),
+    );
+    let missing_dep_out =
+        run_improvement_json(&dir, "ci_missing_dep.json", &missing_dep.to_string());
+    assert_eq!(missing_dep_out.status.code(), Some(1));
+    let missing_dep_report: serde_json::Value =
+        serde_json::from_str(&stdout(&missing_dep_out)).expect("parse report");
+    let missing_cp = find_measurement(&missing_dep_report, "ci", "ci-main", "critical_path");
+    assert_eq!(missing_cp["before"]["value"], 20_000.0);
+    assert_eq!(missing_cp["before"]["samples"], 1);
+    assert_eq!(
+        missing_dep_report["gaps"],
+        serde_json::json!([{
+            "check": "ci",
+            "target": "ci-main",
+            "reasonCode": "missing_dependency"
+        }])
+    );
+
+    let ci_failed_and_even = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest,
+        serde_json::json!(["ci"]),
+        serde_json::json!([
+            ci_sample("f1", "ci-main", "r-fail", "a", at, (&[], 1_000, false)),
+            ci_sample("e1", "ci-main", "r-ok-1", "a", at, (&[], 20_001, true)),
+            ci_sample("e2", "ci-main", "r-ok-2", "a", at, (&[], 20_002, true))
+        ]),
+    );
+    let ci_even_out = run_improvement_json(&dir, "ci_even.json", &ci_failed_and_even.to_string());
+    assert_eq!(ci_even_out.status.code(), Some(1));
+    let ci_even_report: serde_json::Value =
+        serde_json::from_str(&stdout(&ci_even_out)).expect("parse report");
+    let ci_even_cp = find_measurement(&ci_even_report, "ci", "ci-main", "critical_path");
+    assert_eq!(ci_even_cp["before"]["value"], 20_001.5);
+    assert_eq!(ci_even_cp["before"]["samples"], 2);
+    assert_eq!(
+        ci_even_report["gaps"],
+        serde_json::json!([{
+            "check": "ci",
+            "target": "ci-main",
+            "reasonCode": "failed_runs:count=1"
+        }])
+    );
+
+    let ci_overflow = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest,
+        serde_json::json!(["ci"]),
+        serde_json::json!([
+            ci_sample("o1", "ci-main", "r1", "a", at, (&[], u64::MAX, true)),
+            ci_sample("o2", "ci-main", "r1", "b", at, (&["a"], u64::MAX, true))
+        ]),
+    );
+    let ci_overflow_out = run_improvement_json(&dir, "ci_overflow.json", &ci_overflow.to_string());
+    assert_eq!(ci_overflow_out.status.code(), Some(0));
+    let ci_overflow_report: serde_json::Value =
+        serde_json::from_str(&stdout(&ci_overflow_out)).expect("parse report");
+    let overflow_val =
+        find_measurement(&ci_overflow_report, "ci", "ci-main", "critical_path")["before"]["value"]
+            .as_f64()
+            .expect("finite");
+    assert!(overflow_val.is_finite());
+    assert_eq!(overflow_val, (u128::from(u64::MAX) * 2) as f64);
+
+    let tests_even_and_failed = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest,
+        serde_json::json!(["tests"]),
+        serde_json::json!([
+            tests_sample("t1", "srv", "r1", at, 10.001, (50, 0, 2, 0)),
+            tests_sample("t1-dup", "srv", "r1", at, 10.001, (50, 0, 2, 0)),
+            tests_sample("t2", "srv", "r2", at, 10.002, (50, 0, 2, 0)),
+            tests_sample("t3", "srv", "r3", at, 1.0, (49, 1, 2, 0)),
+            tests_sample("t4", "srv", "r4", at, 2.0, (50, 0, 2, 101))
+        ]),
+    );
+    let tests_out =
+        run_improvement_json(&dir, "tests_even.json", &tests_even_and_failed.to_string());
+    assert_eq!(tests_out.status.code(), Some(1));
+    let tests_report: serde_json::Value =
+        serde_json::from_str(&stdout(&tests_out)).expect("parse report");
+    let test_total = find_measurement(&tests_report, "tests", "srv", "test_total");
+    assert_eq!(test_total["unit"], "ms");
+    assert_eq!(test_total["before"]["value"], 10_001.5);
+    assert_eq!(test_total["before"]["samples"], 2);
+    assert_eq!(
+        tests_report["gaps"],
+        serde_json::json!([{
+            "check": "tests",
+            "target": "srv",
+            "reasonCode": "failed_runs:count=2"
+        }])
+    );
+
+    let tests_count_mismatch = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest,
+        serde_json::json!(["tests"]),
+        serde_json::json!([
+            tests_sample("t1", "srv", "r1", at, 10.0, (50, 0, 2, 0)),
+            tests_sample("t2", "srv", "r2", at, 12.0, (49, 0, 3, 0))
+        ]),
+    );
+    let mismatch_out = run_improvement_json(
+        &dir,
+        "tests_count_mismatch.json",
+        &tests_count_mismatch.to_string(),
+    );
+    assert_eq!(mismatch_out.status.code(), Some(1));
+    let mismatch_report: serde_json::Value =
+        serde_json::from_str(&stdout(&mismatch_out)).expect("parse report");
+    let mismatch_m = find_measurement(&mismatch_report, "tests", "srv", "test_total");
+    assert_eq!(
+        mismatch_m["unverifiedScope"],
+        serde_json::json!(["passed_count_mismatch", "ignored_count_mismatch"])
+    );
+    assert_eq!(
+        mismatch_report["gaps"],
+        serde_json::json!([
+            {"check": "tests", "target": "srv", "reasonCode": "ignored_count_mismatch"},
+            {"check": "tests", "target": "srv", "reasonCode": "passed_count_mismatch"}
+        ])
+    );
+
+    let tests_target_conflict = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest,
+        serde_json::json!(["tests"]),
+        serde_json::json!([
+            tests_sample("t1", "srv-a", "r1", at, 10.0, (50, 0, 2, 0)),
+            tests_sample("t2", "srv-b", "r1", at, 10.0, (50, 0, 2, 0))
+        ]),
+    );
+    let tests_conflict_out = run_improvement_json(
+        &dir,
+        "tests_conflict.json",
+        &tests_target_conflict.to_string(),
+    );
+    assert_eq!(tests_conflict_out.status.code(), Some(2));
+    assert!(tests_conflict_out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&tests_conflict_out.stderr).contains("duplicate_sample_conflict")
+    );
+
+    let ci_target_conflict = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest,
+        serde_json::json!(["ci"]),
+        serde_json::json!([
+            ci_sample("c1", "ci-a", "r1", "job-1", at, (&[], 1_000, true)),
+            ci_sample("c2", "ci-b", "r1", "job-1", at, (&[], 1_000, true))
+        ]),
+    );
+    let ci_conflict_out =
+        run_improvement_json(&dir, "ci_conflict.json", &ci_target_conflict.to_string());
+    assert_eq!(ci_conflict_out.status.code(), Some(2));
+    assert!(ci_conflict_out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&ci_conflict_out.stderr).contains("duplicate_sample_conflict"));
+
+    let mixed_findings = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest,
+        serde_json::json!(["tests", "ci"]),
+        serde_json::json!([
+            tests_sample("t1", "srv-a", "tr1", at, 10.0, (10, 0, 0, 0)),
+            tests_sample("t2", "srv-b", "tr2", at, 20.0, (10, 0, 0, 0)),
+            ci_sample("c1", "ci-a", "cr1", "j1", at, (&[], 5_000, true)),
+            ci_sample("c2", "ci-b", "cr2", "j1", at, (&[], 15_000, true))
+        ]),
+    );
+    let mixed_out = run_improvement_json(&dir, "mixed_findings.json", &mixed_findings.to_string());
+    assert_eq!(mixed_out.status.code(), Some(0));
+    let mixed_report: serde_json::Value =
+        serde_json::from_str(&stdout(&mixed_out)).expect("parse report");
+    let mixed_pairs: Vec<(&str, &str)> = mixed_report["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .map(|f| {
+            (
+                f["check"].as_str().expect("check"),
+                f["target"].as_str().expect("target"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        mixed_pairs,
+        vec![("tests", "srv-b"), ("ci", "ci-b"), ("tests", "srv-a")]
+    );
+
+    let tests_huge_median = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest,
+        serde_json::json!(["tests"]),
+        serde_json::json!([
+            tests_sample("h1", "srv-huge", "r1", at, 1e305, (1, 0, 0, 0)),
+            tests_sample("h2", "srv-huge", "r2", at, 1e305, (1, 0, 0, 0))
+        ]),
+    );
+    let huge_out =
+        run_improvement_json(&dir, "tests_huge_median.json", &tests_huge_median.to_string());
+    assert_eq!(huge_out.status.code(), Some(0));
+    let huge_report: serde_json::Value =
+        serde_json::from_str(&stdout(&huge_out)).expect("parse huge median report");
+    let huge_val = find_measurement(&huge_report, "tests", "srv-huge", "test_total")["before"]
+        ["value"]
+        .as_f64()
+        .expect("finite huge median");
+    assert!(huge_val.is_finite());
+    assert_eq!(huge_val, 1e308);
+}
+
+#[test]
+fn improvement_compare() {
+    let dir = TempJsonDir::new("compare");
+    let digest_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let digest_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let at_before = 1_798_415_900_000_i64;
+    let at_after = 1_798_502_300_000_i64;
+
+    let fixture_cmp = run(&[
+        flag("--improvement", path("improvement/before.json")),
+        flag("--compare", path("improvement/after.json")),
+    ]
+    .concat());
+    assert_eq!(fixture_cmp.status.code(), Some(0));
+    assert!(fixture_cmp.stderr.is_empty());
+    let fixture_report: serde_json::Value =
+        serde_json::from_str(&stdout(&fixture_cmp)).expect("parse fixture compare");
+    assert_eq!(fixture_report["asOfMs"], 1_798_502_400_000_i64);
+    assert_eq!(fixture_report["coverage"][0]["retention"], "sufficient");
+    assert_eq!(
+        fixture_report["coverage"][0]["missing"],
+        serde_json::json!([])
+    );
+    assert_eq!(fixture_report["gaps"], serde_json::json!([]));
+
+    let before_30 = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests", "ci"]),
+        serde_json::json!([
+            tests_sample("bt1", "srv", "r1", at_before, 30.0, (100, 0, 2, 0)),
+            tests_sample("bt2", "reg", "r2", at_before, 20.0, (50, 0, 0, 0)),
+            tests_sample("bt3", "zero", "r3", at_before, 0.0, (1, 0, 0, 0)),
+            ci_sample("bc1", "ci-main", "cr1", "a", at_before, (&[], 10_000, true)),
+            ci_sample("bc2", "ci-main", "cr1", "b", at_before, (&[], 20_000, true)),
+            ci_sample(
+                "bc3",
+                "ci-main",
+                "cr1",
+                "c",
+                at_before,
+                (&["a", "b"], 5_000, true),
+            )
+        ]),
+    );
+    let after_24 = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["ci", "tests"]),
+        serde_json::json!([
+            tests_sample("at1", "srv", "r1", at_after, 24.0, (100, 0, 2, 0)),
+            tests_sample("at2", "reg", "r2", at_after, 25.0, (50, 0, 0, 0)),
+            tests_sample("at3", "zero", "r3", at_after, 5.0, (1, 0, 0, 0)),
+            ci_sample("ac1", "ci-main", "cr1", "a", at_after, (&[], 10_000, true)),
+            ci_sample("ac2", "ci-main", "cr1", "b", at_after, (&[], 15_000, true)),
+            ci_sample(
+                "ac3",
+                "ci-main",
+                "cr1",
+                "c",
+                at_after,
+                (&["a", "b"], 5_000, true),
+            )
+        ]),
+    );
+    let cmp_out = run_compare_json(
+        &dir,
+        "before_ok.json",
+        &before_30.to_string(),
+        "after_ok.json",
+        &after_24.to_string(),
+    );
+    assert_eq!(cmp_out.status.code(), Some(0));
+    assert!(cmp_out.stderr.is_empty());
+    let cmp_report: serde_json::Value =
+        serde_json::from_str(&stdout(&cmp_out)).expect("parse compare report");
+    assert_eq!(cmp_report["commit"], COMMIT_B);
+    assert_eq!(cmp_report["asOfMs"], 1_798_502_400_000_i64);
+    assert_eq!(cmp_report["gaps"], serde_json::json!([]));
+
+    let srv = find_measurement(&cmp_report, "tests", "srv", "test_total");
+    assert_eq!(srv["before"]["value"], 30_000.0);
+    assert_eq!(srv["before"]["commit"], COMMIT_A);
+    assert_eq!(srv["after"]["value"], 24_000.0);
+    assert_eq!(srv["after"]["commit"], COMMIT_B);
+    assert_eq!(srv["improvement"], 6_000.0);
+    assert_eq!(srv["improvementPct"], 20.0);
+    assert_eq!(
+        srv["reproduce"],
+        serde_json::json!(["run-outcomes --improvement before.json --compare after.json"])
+    );
+    assert_eq!(srv["rollback"], "revert_to_before_commit");
+
+    let reg = find_measurement(&cmp_report, "tests", "reg", "test_total");
+    assert_eq!(reg["improvement"], -5_000.0);
+    assert_eq!(reg["improvementPct"], -25.0);
+
+    let zero = find_measurement(&cmp_report, "tests", "zero", "test_total");
+    assert_eq!(zero["improvement"], -5_000.0);
+    assert_eq!(zero["improvementPct"], serde_json::Value::Null);
+
+    let ci_cmp = find_measurement(&cmp_report, "ci", "ci-main", "critical_path");
+    assert_eq!(ci_cmp["before"]["value"], 25_000.0);
+    assert_eq!(ci_cmp["after"]["value"], 20_000.0);
+    assert_eq!(ci_cmp["improvement"], 5_000.0);
+    assert_eq!(ci_cmp["improvementPct"], 20.0);
+
+    let before_zero_zero = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests"]),
+        serde_json::json!([tests_sample(
+            "z1",
+            "srv",
+            "r1",
+            at_before,
+            0.0,
+            (1, 0, 0, 0),
+        )]),
+    );
+    let after_zero_zero = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests"]),
+        serde_json::json!([tests_sample("z2", "srv", "r1", at_after, 0.0, (1, 0, 0, 0),)]),
+    );
+    let zz_out = run_compare_json(
+        &dir,
+        "zz_before.json",
+        &before_zero_zero.to_string(),
+        "zz_after.json",
+        &after_zero_zero.to_string(),
+    );
+    assert_eq!(zz_out.status.code(), Some(0));
+    let zz_report: serde_json::Value =
+        serde_json::from_str(&stdout(&zz_out)).expect("parse zz report");
+    let zz_m = find_measurement(&zz_report, "tests", "srv", "test_total");
+    assert_eq!(zz_m["improvement"], 0.0);
+    assert_eq!(zz_m["improvementPct"], serde_json::Value::Null);
+
+    let base_before = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests"]),
+        serde_json::json!([tests_sample(
+            "b1",
+            "srv",
+            "r1",
+            at_before,
+            30.0,
+            (100, 0, 2, 0),
+        )]),
+    );
+    let diff_digest = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-a",
+        digest_b,
+        serde_json::json!(["tests"]),
+        serde_json::json!([tests_sample(
+            "a1",
+            "srv",
+            "r1",
+            at_after,
+            24.0,
+            (100, 0, 2, 0),
+        )]),
+    );
+    let dd_out = run_compare_json(
+        &dir,
+        "dd_before.json",
+        &base_before.to_string(),
+        "dd_after.json",
+        &diff_digest.to_string(),
+    );
+    assert_eq!(dd_out.status.code(), Some(1));
+    let dd_report: serde_json::Value =
+        serde_json::from_str(&stdout(&dd_out)).expect("parse dd report");
+    let dd_m = find_measurement(&dd_report, "tests", "srv", "test_total");
+    assert_eq!(dd_m["improvement"], serde_json::Value::Null);
+    assert_eq!(dd_m["improvementPct"], serde_json::Value::Null);
+    assert_eq!(
+        dd_m["unverifiedScope"],
+        serde_json::json!(["input_digest_mismatch"])
+    );
+
+    let diff_env = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-b",
+        digest_a,
+        serde_json::json!(["tests"]),
+        serde_json::json!([tests_sample(
+            "a1",
+            "srv",
+            "r1",
+            at_after,
+            24.0,
+            (100, 0, 2, 0),
+        )]),
+    );
+    let de_out = run_compare_json(
+        &dir,
+        "de_before.json",
+        &base_before.to_string(),
+        "de_after.json",
+        &diff_env.to_string(),
+    );
+    assert_eq!(de_out.status.code(), Some(1));
+    let de_report: serde_json::Value =
+        serde_json::from_str(&stdout(&de_out)).expect("parse de report");
+    let de_m = find_measurement(&de_report, "tests", "srv", "test_total");
+    assert_eq!(de_m["improvement"], serde_json::Value::Null);
+    assert_eq!(de_m["improvementPct"], serde_json::Value::Null);
+    assert_eq!(
+        de_m["unverifiedScope"],
+        serde_json::json!(["environment_mismatch"])
+    );
+
+    let diff_passed = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests"]),
+        serde_json::json!([tests_sample(
+            "a1",
+            "srv",
+            "r1",
+            at_after,
+            24.0,
+            (99, 0, 2, 0),
+        )]),
+    );
+    let dp_out = run_compare_json(
+        &dir,
+        "dp_before.json",
+        &base_before.to_string(),
+        "dp_after.json",
+        &diff_passed.to_string(),
+    );
+    assert_eq!(dp_out.status.code(), Some(1));
+    let dp_report: serde_json::Value =
+        serde_json::from_str(&stdout(&dp_out)).expect("parse dp report");
+    let dp_m = find_measurement(&dp_report, "tests", "srv", "test_total");
+    assert_eq!(dp_m["improvement"], serde_json::Value::Null);
+    assert_eq!(dp_m["improvementPct"], serde_json::Value::Null);
+    assert_eq!(
+        dp_m["unverifiedScope"],
+        serde_json::json!(["passed_count_mismatch"])
+    );
+
+    let diff_ignored = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests"]),
+        serde_json::json!([tests_sample(
+            "a1",
+            "srv",
+            "r1",
+            at_after,
+            24.0,
+            (100, 0, 3, 0),
+        )]),
+    );
+    let di_out = run_compare_json(
+        &dir,
+        "di_before.json",
+        &base_before.to_string(),
+        "di_after.json",
+        &diff_ignored.to_string(),
+    );
+    assert_eq!(di_out.status.code(), Some(1));
+    let di_report: serde_json::Value =
+        serde_json::from_str(&stdout(&di_out)).expect("parse di report");
+    let di_m = find_measurement(&di_report, "tests", "srv", "test_total");
+    assert_eq!(di_m["improvement"], serde_json::Value::Null);
+    assert_eq!(di_m["improvementPct"], serde_json::Value::Null);
+    assert_eq!(
+        di_m["unverifiedScope"],
+        serde_json::json!(["ignored_count_mismatch"])
+    );
+
+    let after_with_failed = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests"]),
+        serde_json::json!([
+            tests_sample("a1", "srv", "r1", at_after, 24.0, (100, 0, 2, 0)),
+            tests_sample("af", "srv", "r2", at_after, 10.0, (99, 1, 2, 1))
+        ]),
+    );
+    let af_out = run_compare_json(
+        &dir,
+        "af_before.json",
+        &base_before.to_string(),
+        "af_after.json",
+        &after_with_failed.to_string(),
+    );
+    assert_eq!(af_out.status.code(), Some(1));
+    let af_report: serde_json::Value =
+        serde_json::from_str(&stdout(&af_out)).expect("parse af report");
+    let af_m = find_measurement(&af_report, "tests", "srv", "test_total");
+    assert_eq!(af_m["improvement"], serde_json::Value::Null);
+    assert_eq!(af_m["improvementPct"], serde_json::Value::Null);
+    assert_eq!(
+        af_m["unverifiedScope"],
+        serde_json::json!(["failed_runs:count=1"])
+    );
+
+    let after_only_failed = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests"]),
+        serde_json::json!([tests_sample(
+            "af",
+            "srv",
+            "r1",
+            at_after,
+            10.0,
+            (99, 1, 2, 1),
+        )]),
+    );
+    let only_fail_out = run_compare_json(
+        &dir,
+        "of_before.json",
+        &base_before.to_string(),
+        "of_after.json",
+        &after_only_failed.to_string(),
+    );
+    assert_eq!(only_fail_out.status.code(), Some(1));
+    let only_fail_report: serde_json::Value =
+        serde_json::from_str(&stdout(&only_fail_out)).expect("parse only fail report");
+    let only_fail_m = find_measurement(&only_fail_report, "tests", "srv", "test_total");
+    assert_eq!(only_fail_m["after"], serde_json::Value::Null);
+    assert_eq!(only_fail_m["improvement"], serde_json::Value::Null);
+    assert_eq!(only_fail_m["improvementPct"], serde_json::Value::Null);
+    assert!(
+        only_fail_report["gaps"]
+            .as_array()
+            .expect("gaps")
+            .iter()
+            .any(|g| g["reasonCode"] == "after_missing")
+    );
+
+    let diff_samples = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests"]),
+        serde_json::json!([
+            tests_sample("a1", "srv", "r1", at_after, 24.0, (100, 0, 2, 0)),
+            tests_sample("a2", "srv", "r2", at_after, 24.0, (100, 0, 2, 0))
+        ]),
+    );
+    let ds_out = run_compare_json(
+        &dir,
+        "ds_before.json",
+        &base_before.to_string(),
+        "ds_after.json",
+        &diff_samples.to_string(),
+    );
+    assert_eq!(ds_out.status.code(), Some(1));
+    let ds_report: serde_json::Value =
+        serde_json::from_str(&stdout(&ds_out)).expect("parse ds report");
+    let ds_m = find_measurement(&ds_report, "tests", "srv", "test_total");
+    assert_eq!(ds_m["improvement"], serde_json::Value::Null);
+    assert_eq!(ds_m["improvementPct"], serde_json::Value::Null);
+    assert_eq!(
+        ds_m["unverifiedScope"],
+        serde_json::json!(["sample_count_mismatch"])
+    );
+
+    let wrong_project = improvement_code_json(
+        "other-project",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests"]),
+        serde_json::json!([]),
+    );
+    let wp_out = run_compare_json(
+        &dir,
+        "wp_before.json",
+        &base_before.to_string(),
+        "wp_after.json",
+        &wrong_project.to_string(),
+    );
+    assert_eq!(wp_out.status.code(), Some(2));
+    assert!(wp_out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wp_out.stderr).contains("project_mismatch"));
+
+    let wrong_checks = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["ci"]),
+        serde_json::json!([]),
+    );
+    let wc_out = run_compare_json(
+        &dir,
+        "wc_before.json",
+        &base_before.to_string(),
+        "wc_after.json",
+        &wrong_checks.to_string(),
+    );
+    assert_eq!(wc_out.status.code(), Some(2));
+    assert!(wc_out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wc_out.stderr).contains("checks_mismatch"));
+
+    let dangling_before = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests", "ci"]),
+        serde_json::json!([
+            tests_sample("df1", "srv-fail", "rf1", at_before, 50.0, (9, 1, 0, 1)),
+            tests_sample("dk1", "srv-ok", "rk1", at_before, 10.0, (10, 0, 0, 0))
+        ]),
+    );
+    let dangling_after = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests", "ci"]),
+        serde_json::json!([
+            tests_sample("df2", "srv-fail", "rf2", at_after, 99.0, (10, 0, 0, 0)),
+            tests_sample("dk2", "srv-ok", "rk2", at_after, 8.0, (10, 0, 0, 0)),
+            ci_sample("dc1", "ci-new", "rc1", "j1", at_after, (&[], 5_000, true))
+        ]),
+    );
+    let dangling_out = run_compare_json(
+        &dir,
+        "dangling_before.json",
+        &dangling_before.to_string(),
+        "dangling_after.json",
+        &dangling_after.to_string(),
+    );
+    assert_eq!(dangling_out.status.code(), Some(1));
+    let dangling_report: serde_json::Value =
+        serde_json::from_str(&stdout(&dangling_out)).expect("parse dangling report");
+    let emitted_ids: std::collections::BTreeSet<&str> = dangling_report["measurements"]
+        .as_array()
+        .expect("measurements")
+        .iter()
+        .map(|m| m["id"].as_str().expect("id"))
+        .collect();
+    let dangling_findings = dangling_report["findings"].as_array().expect("findings");
+    for finding in dangling_findings {
+        for mid in finding["measurementIds"]
+            .as_array()
+            .expect("measurementIds")
+        {
+            assert!(emitted_ids.contains(mid.as_str().expect("mid")));
+        }
+    }
+    let dangling_pairs: Vec<(&str, &str)> = dangling_findings
+        .iter()
+        .map(|f| {
+            (
+                f["check"].as_str().expect("check"),
+                f["target"].as_str().expect("target"),
+            )
+        })
+        .collect();
+    assert_eq!(dangling_pairs, vec![("tests", "srv-ok")]);
+
+    let tools_null_before = serde_json::json!({
+        "schema": "improvement-input/1",
+        "projectId": "agentflow-desk",
+        "commit": null,
+        "asOfMs": 1_798_416_000_000_i64,
+        "environment": "lab-a",
+        "inputDigest": digest_a,
+        "checks": ["tools"],
+        "sources": [],
+        "samples": [tools_sample("tn1", "turn-1", "c1", "tool-null", at_before, None, None)]
+    });
+    let tools_null_after = serde_json::json!({
+        "schema": "improvement-input/1",
+        "projectId": "agentflow-desk",
+        "commit": null,
+        "asOfMs": 1_798_502_400_000_i64,
+        "environment": "lab-a",
+        "inputDigest": digest_a,
+        "checks": ["tools"],
+        "sources": [],
+        "samples": [tools_sample("tn2", "turn-1", "c1", "tool-null", at_after, Some(500), None)]
+    });
+    let tools_null_out = run_compare_json(
+        &dir,
+        "tools_null_before.json",
+        &tools_null_before.to_string(),
+        "tools_null_after.json",
+        &tools_null_after.to_string(),
+    );
+    assert_eq!(tools_null_out.status.code(), Some(1));
+    let tools_null_report: serde_json::Value =
+        serde_json::from_str(&stdout(&tools_null_out)).expect("parse tools null report");
+    assert_eq!(tools_null_report["findings"], serde_json::json!([]));
+
+    let ci_exact_before = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["ci"]),
+        serde_json::json!([ci_sample(
+            "ex1",
+            "ci-main",
+            "r1",
+            "j1",
+            at_before,
+            (&[], 9_007_199_254_740_992, true),
+        )]),
+    );
+    let ci_exact_after = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["ci"]),
+        serde_json::json!([ci_sample(
+            "ex2",
+            "ci-main",
+            "r1",
+            "j1",
+            at_after,
+            (&[], 9_007_199_254_740_993, true),
+        )]),
+    );
+    let ci_exact_out = run_compare_json(
+        &dir,
+        "ci_exact_before.json",
+        &ci_exact_before.to_string(),
+        "ci_exact_after.json",
+        &ci_exact_after.to_string(),
+    );
+    assert_eq!(ci_exact_out.status.code(), Some(0));
+    let ci_exact_report: serde_json::Value =
+        serde_json::from_str(&stdout(&ci_exact_out)).expect("parse ci exact report");
+    let ci_exact_m = find_measurement(&ci_exact_report, "ci", "ci-main", "critical_path");
+    assert_eq!(ci_exact_m["improvement"], -1.0);
+    let ci_exact_pct = ci_exact_m["improvementPct"].as_f64().expect("finite pct");
+    assert!(ci_exact_pct.is_finite() && ci_exact_pct < 0.0);
+
+    let ci_half_before = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["ci"]),
+        serde_json::json!([
+            ci_sample(
+                "hb1",
+                "ci-main",
+                "r1",
+                "j1",
+                at_before,
+                (&[], 9_007_199_254_740_992, true),
+            ),
+            ci_sample(
+                "hb2",
+                "ci-main",
+                "r2",
+                "j1",
+                at_before,
+                (&[], 9_007_199_254_740_993, true),
+            )
+        ]),
+    );
+    let ci_half_after = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["ci"]),
+        serde_json::json!([
+            ci_sample(
+                "ha1",
+                "ci-main",
+                "r1",
+                "j1",
+                at_after,
+                (&[], 9_007_199_254_740_992, true),
+            ),
+            ci_sample(
+                "ha2",
+                "ci-main",
+                "r2",
+                "j1",
+                at_after,
+                (&[], 9_007_199_254_740_992, true),
+            )
+        ]),
+    );
+    let ci_half_out = run_compare_json(
+        &dir,
+        "ci_half_before.json",
+        &ci_half_before.to_string(),
+        "ci_half_after.json",
+        &ci_half_after.to_string(),
+    );
+    assert_eq!(ci_half_out.status.code(), Some(0));
+    let ci_half_report: serde_json::Value =
+        serde_json::from_str(&stdout(&ci_half_out)).expect("parse ci half report");
+    let ci_half_m = find_measurement(&ci_half_report, "ci", "ci-main", "critical_path");
+    assert_eq!(ci_half_m["improvement"], 0.5);
+
+    let tools_exact_before = serde_json::json!({
+        "schema": "improvement-input/1",
+        "projectId": "agentflow-desk",
+        "commit": null,
+        "asOfMs": 1_798_416_000_000_i64,
+        "environment": "lab-a",
+        "inputDigest": digest_a,
+        "checks": ["tools"],
+        "sources": [],
+        "samples": [tools_sample(
+            "te1",
+            "turn-1",
+            "c1",
+            "tool-a",
+            at_before,
+            Some(9_007_199_254_740_992),
+            None
+        )]
+    });
+    let tools_exact_after = serde_json::json!({
+        "schema": "improvement-input/1",
+        "projectId": "agentflow-desk",
+        "commit": null,
+        "asOfMs": 1_798_502_400_000_i64,
+        "environment": "lab-a",
+        "inputDigest": digest_a,
+        "checks": ["tools"],
+        "sources": [],
+        "samples": [tools_sample(
+            "te2",
+            "turn-1",
+            "c1",
+            "tool-a",
+            at_after,
+            Some(9_007_199_254_740_993),
+            None
+        )]
+    });
+    let tools_exact_out = run_compare_json(
+        &dir,
+        "tools_exact_before.json",
+        &tools_exact_before.to_string(),
+        "tools_exact_after.json",
+        &tools_exact_after.to_string(),
+    );
+    assert_eq!(tools_exact_out.status.code(), Some(0));
+    let tools_exact_report: serde_json::Value =
+        serde_json::from_str(&stdout(&tools_exact_out)).expect("parse tools exact report");
+    assert_eq!(
+        find_measurement(&tools_exact_report, "tools", "tool-a", "duration_sum")["improvement"],
+        -1.0
+    );
+    assert_eq!(
+        find_measurement(&tools_exact_report, "tools", "tool-a", "duration_p95")["improvement"],
+        -1.0
+    );
+
+    let pct_huge_before = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests"]),
+        serde_json::json!([tests_sample(
+            "ph1",
+            "srv",
+            "r1",
+            at_before,
+            1e304,
+            (1, 0, 0, 0),
+        )]),
+    );
+    let pct_huge_after = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests"]),
+        serde_json::json!([tests_sample(
+            "ph2",
+            "srv",
+            "r1",
+            at_after,
+            0.0,
+            (1, 0, 0, 0),
+        )]),
+    );
+    let pct_huge_out = run_compare_json(
+        &dir,
+        "pct_huge_before.json",
+        &pct_huge_before.to_string(),
+        "pct_huge_after.json",
+        &pct_huge_after.to_string(),
+    );
+    assert_eq!(pct_huge_out.status.code(), Some(0));
+    let pct_huge_report: serde_json::Value =
+        serde_json::from_str(&stdout(&pct_huge_out)).expect("parse pct huge report");
+    let pct_huge_m = find_measurement(&pct_huge_report, "tests", "srv", "test_total");
+    assert_eq!(pct_huge_m["improvement"], 1e307);
+    assert_eq!(pct_huge_m["improvementPct"], 100.0);
+
+    let pct_overflow_before = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_A,
+        1_798_416_000_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests"]),
+        serde_json::json!([tests_sample(
+            "po1",
+            "srv",
+            "r1",
+            at_before,
+            1e-308,
+            (1, 0, 0, 0),
+        )]),
+    );
+    let pct_overflow_after = improvement_code_json(
+        "agentflow-desk",
+        COMMIT_B,
+        1_798_502_400_000,
+        "lab-a",
+        digest_a,
+        serde_json::json!(["tests"]),
+        serde_json::json!([tests_sample(
+            "po2",
+            "srv",
+            "r1",
+            at_after,
+            1e304,
+            (1, 0, 0, 0),
+        )]),
+    );
+    let pct_overflow_out = run_compare_json(
+        &dir,
+        "pct_overflow_before.json",
+        &pct_overflow_before.to_string(),
+        "pct_overflow_after.json",
+        &pct_overflow_after.to_string(),
+    );
+    assert_eq!(pct_overflow_out.status.code(), Some(0));
+    let pct_overflow_report: serde_json::Value =
+        serde_json::from_str(&stdout(&pct_overflow_out)).expect("parse pct overflow report");
+    let pct_overflow_m = find_measurement(&pct_overflow_report, "tests", "srv", "test_total");
+    assert_eq!(pct_overflow_m["improvementPct"], serde_json::Value::Null);
 }
