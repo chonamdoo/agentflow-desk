@@ -12,7 +12,9 @@ name = "qa-node"
 path = "src/main.rs"
 
 [dependencies]
+af-protocol = { path = "../af-protocol" }
 af-redact = { path = "../af-redact" }
+af-remote-secure = { path = "../af-remote-secure" }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 http = "1"

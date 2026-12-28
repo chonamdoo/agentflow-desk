@@ -9,6 +9,7 @@ pub mod factory;
 pub mod feature_discovery;
 pub mod file_guard;
 pub mod host_mode;
+pub mod hybrid_worker;
 pub mod inline_report;
 pub mod live_surface;
 pub mod lsp_document;
@@ -79,6 +80,21 @@ pub use host_mode::{
     HostLocalServer, HostMode, HostModeChangedPayload, HostPressureKind,
     HostResourcesChangedPayload, HostResourcesSnapshot, HostResumeResponse, HostServerSource,
     HostStatusResponse, ParseHostModeError,
+};
+pub use hybrid_worker::{
+    ChunkedEvidenceHeader, EvidenceUploadReservation, FixedMacExecutor, GIT_BUNDLE_SIGNING_DOMAIN,
+    HYBRID_DEFAULT_HEARTBEAT_MS, HYBRID_DEFAULT_LEASE_TTL_MS, HYBRID_EVIDENCE_INNER_CHUNK_BYTES,
+    HYBRID_EVIDENCE_LOGICAL_CHUNK_BYTES, HYBRID_EVIDENCE_MAX_FILE_BYTES,
+    HYBRID_EVIDENCE_MAX_JOB_BYTES, HYBRID_EVIDENCE_MAX_TOTAL_BYTES, HYBRID_EVIDENCE_MIN_FREE_BYTES,
+    HYBRID_EVIDENCE_RELAY_RECORD_BYTES, HYBRID_MAX_ALLOWED_EXECUTORS,
+    HYBRID_MAX_ALLOWED_PATH_PREFIXES, HYBRID_MAX_CAPABILITIES, HYBRID_MAX_COORDINATOR_HOST_ID_LEN,
+    HYBRID_MAX_PATH_PREFIX_LEN, HYBRID_PROTOCOL_VERSION, HYBRID_QA_IS_AF_RUN_DONE,
+    HybridWorkerError, OWNER_PLAN_SIGNING_DOMAIN, OwnerApprovedPlan, SignedGitBundleManifest,
+    SignedWorkerCapabilities, TASK_LEASE_SIGNING_DOMAIN, WORKER_CAPS_SIGNING_DOMAIN,
+    WorkerCapabilityTag, WorkerNodeRole, WorkerTaskLease, git_bundle_manifest_signing_transcript,
+    owner_approved_plan_signing_transcript, validate_artifact_rel_path,
+    validate_coordinator_host_id, validate_evidence_budgets, validate_path_prefix,
+    worker_capabilities_signing_transcript, worker_task_lease_signing_transcript,
 };
 pub use inline_report::{
     CompiledInlineReport, CompiledInlineReportBlock, ExactDec, INLINE_REPORT_MAX_AS_OF_CHARS,

@@ -2,6 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use af_protocol::validate_coordinator_host_id;
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -191,11 +192,30 @@ impl JournalEntry {
 #[derive(Debug, Clone)]
 pub struct JobJournal {
     dir: PathBuf,
+    coordinator_host_id: Option<String>,
 }
 
 impl JobJournal {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            coordinator_host_id: None,
+        }
+    }
+
+    pub fn for_coordinator(
+        base_dir: impl AsRef<Path>,
+        coordinator_host_id: &str,
+    ) -> Result<Self, JournalError> {
+        let dir = coordinator_journal_dir(base_dir.as_ref(), coordinator_host_id)?;
+        Ok(Self {
+            dir,
+            coordinator_host_id: Some(coordinator_host_id.to_string()),
+        })
+    }
+
+    pub fn coordinator_host_id(&self) -> Option<&str> {
+        self.coordinator_host_id.as_deref()
     }
 
     pub fn dir(&self) -> &Path {
@@ -220,12 +240,7 @@ impl JobJournal {
 
     pub fn reserve_exclusive(&self, entry: &JournalEntry) -> Result<PathBuf, JournalError> {
         let path = self.entry_path(&entry.request_id, &entry.platform, entry.attempt)?;
-        let dir_existed = self.dir.exists();
-        fs::create_dir_all(&self.dir).map_err(|err| JournalError::Io(err.to_string()))?;
-        #[cfg(unix)]
-        if !dir_existed {
-            let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
-        }
+        ensure_private_journal_dir(&self.dir)?;
 
         let payload =
             serde_json::to_vec_pretty(entry).map_err(|err| JournalError::Parse(err.to_string()))?;
@@ -256,7 +271,7 @@ impl JobJournal {
 
     pub fn update_atomic(&self, entry: &JournalEntry) -> Result<(), JournalError> {
         let path = self.entry_path(&entry.request_id, &entry.platform, entry.attempt)?;
-        fs::create_dir_all(&self.dir).map_err(|err| JournalError::Io(err.to_string()))?;
+        ensure_private_journal_dir(&self.dir)?;
         let tmp_path = self.dir.join(format!(".tmp-journal-{}", Uuid::new_v4()));
         let payload =
             serde_json::to_vec_pretty(entry).map_err(|err| JournalError::Parse(err.to_string()))?;
@@ -316,6 +331,51 @@ impl JobJournal {
     }
 }
 
+pub fn coordinator_journal_dir(
+    base_dir: &Path,
+    coordinator_host_id: &str,
+) -> Result<PathBuf, JournalError> {
+    validate_coordinator_host_id(coordinator_host_id)
+        .map_err(|_| JournalError::InvalidSegment(coordinator_host_id.to_string()))?;
+    let coordinators_root = base_dir.join("coordinators");
+    if let Ok(read_dir) = fs::read_dir(&coordinators_root) {
+        for item in read_dir.flatten() {
+            let existing = item.file_name().to_string_lossy().into_owned();
+            if existing != coordinator_host_id && existing.eq_ignore_ascii_case(coordinator_host_id)
+            {
+                return Err(JournalError::InvalidSegment(
+                    coordinator_host_id.to_string(),
+                ));
+            }
+        }
+    }
+    let resolved = coordinators_root.join(coordinator_host_id);
+    if resolved.parent() != Some(coordinators_root.as_path())
+        || resolved.file_name().and_then(|n| n.to_str()) != Some(coordinator_host_id)
+    {
+        return Err(JournalError::InvalidSegment(
+            coordinator_host_id.to_string(),
+        ));
+    }
+    Ok(resolved)
+}
+
+fn ensure_private_journal_dir(dir: &Path) -> Result<(), JournalError> {
+    let dir_existed = dir.exists();
+    let parent_existed = dir.parent().is_some_and(Path::exists);
+    fs::create_dir_all(dir).map_err(|err| JournalError::Io(err.to_string()))?;
+    #[cfg(unix)]
+    {
+        if !parent_existed && let Some(parent) = dir.parent() {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        if !dir_existed {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
 fn validate_segment(raw: &str) -> Result<(), JournalError> {
     if raw.is_empty()
         || raw.len() > 128
@@ -343,4 +403,99 @@ fn is_zero_u32(value: &u32) -> bool {
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("af-qa-journal-test-{tag}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn coordinator_journals_isolate_identical_request_ids() {
+        let base = temp_dir("isolate");
+        let host_a = JobJournal::for_coordinator(&base, "gcp-pm-a").unwrap();
+        let host_b = JobJournal::for_coordinator(&base, "gcp-pm-b").unwrap();
+
+        assert_eq!(host_a.coordinator_host_id(), Some("gcp-pm-a"));
+        assert_eq!(host_b.coordinator_host_id(), Some("gcp-pm-b"));
+        assert_eq!(host_a.dir(), base.join("coordinators").join("gcp-pm-a"));
+        assert_eq!(host_b.dir(), base.join("coordinators").join("gcp-pm-b"));
+
+        let entry_a = JournalEntry::new_reserved(
+            "req-42".to_string(),
+            "ios".to_string(),
+            1,
+            "dq-req-42-ios-1".to_string(),
+            "lease-same".to_string(),
+        );
+        let entry_b = JournalEntry::new_reserved(
+            "req-42".to_string(),
+            "ios".to_string(),
+            1,
+            "dq-req-42-ios-1".to_string(),
+            "lease-same".to_string(),
+        );
+
+        let path_a = host_a.reserve_exclusive(&entry_a).unwrap();
+        let path_b = host_b.reserve_exclusive(&entry_b).unwrap();
+        assert_ne!(path_a, path_b);
+        assert!(matches!(
+            host_a.reserve_exclusive(&entry_a),
+            Err(JournalError::AlreadyReserved)
+        ));
+        assert_eq!(host_a.list_entries().unwrap().len(), 1);
+        assert_eq!(host_b.list_entries().unwrap().len(), 1);
+
+        let legacy = JobJournal::new(base.clone());
+        assert_eq!(legacy.coordinator_host_id(), None);
+        assert!(legacy.reserve_exclusive(&entry_a).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn coordinator_journal_rejects_traversal_and_case_collision() {
+        let base = temp_dir("traversal");
+        for bad in [
+            "../evil",
+            "..",
+            ".",
+            "a/b",
+            "a\\b",
+            "",
+            "-leading",
+            "trailing.",
+            "bad\0id",
+            "has space",
+        ] {
+            assert!(
+                matches!(
+                    JobJournal::for_coordinator(&base, bad),
+                    Err(JournalError::InvalidSegment(_))
+                ),
+                "should reject coordinator_host_id={bad:?}"
+            );
+        }
+
+        let journal_lower = JobJournal::for_coordinator(&base, "pm-host-a").unwrap();
+        let entry = JournalEntry::new_reserved(
+            "req-1".to_string(),
+            "ios".to_string(),
+            1,
+            "dq-1".to_string(),
+            "lease-1".to_string(),
+        );
+        journal_lower.reserve_exclusive(&entry).unwrap();
+        assert!(matches!(
+            JobJournal::for_coordinator(&base, "PM-HOST-A"),
+            Err(JournalError::InvalidSegment(_))
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

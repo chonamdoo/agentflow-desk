@@ -549,7 +549,9 @@ dependencies = [
 name = "af-qa-node"
 version = "0.1.0"
 dependencies = [
+ "af-protocol",
  "af-redact",
+ "af-remote-secure",
  "bytes",
  "chrono",
  "http",
