@@ -25,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -45,6 +46,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
+import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraMotionPaused
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
@@ -59,6 +61,8 @@ import kotlinx.coroutines.delay
 private const val SKELETON_GROUPS = 3
 private const val SKELETON_HALF_PULSE_MS = 700
 private const val FIRST_CONNECTION_DELAY_MS = 1_000L
+private const val UPLOAD_TICK_MS = 1_000L
+private const val UPLOAD_ELAPSED_VISIBLE_SECONDS = 2L
 private const val PAUSED_RING_FRACTION = 0.25f
 private val SkeletonWidths = listOf(0.25f, 1f, 0.72f)
 
@@ -278,5 +282,46 @@ internal fun ConversationDisconnectedNote(
             onAction = onReconnect,
             modifier = modifier.testTag("conversation-disconnected-note"),
         )
+    }
+}
+
+@Composable
+internal fun AttachmentUploadProgressCard(
+    scopeKey: String,
+    attachmentCount: Int,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    var uploadSeconds by remember(scopeKey, attachmentCount) {
+        mutableLongStateOf(0L)
+    }
+    LaunchedEffect(scopeKey, attachmentCount) {
+        while (true) {
+            delay(UPLOAD_TICK_MS)
+            uploadSeconds += 1L
+        }
+    }
+    val uploadLabel = if (attachmentCount > 0) {
+        "파일 전송 중… (${attachmentCount}개)"
+    } else {
+        "메시지 전송 중…"
+    }
+    val elapsedText = if (uploadSeconds >= UPLOAD_ELAPSED_VISIBLE_SECONDS) " · ${uploadSeconds}초" else ""
+    DsCard(modifier = modifier) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                strokeWidth = AgentFlowBorder.thick,
+                color = tokens.running,
+            )
+            Text(
+                text = "$uploadLabel$elapsedText",
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg2,
+            )
+        }
     }
 }
