@@ -97,7 +97,7 @@ impl Drop for ReadPoolCheckout<'_> {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let is_closed = match reusable {
+        match reusable {
             Some(entry) if !state.closed => {
                 state.idle.push(entry);
                 state.in_flight = state.in_flight.saturating_sub(1);
@@ -109,15 +109,7 @@ impl Drop for ReadPoolCheckout<'_> {
                     retired = other;
                 }
                 state.opened = state.opened.saturating_sub(1);
-                state.closed
             }
-        };
-        if !is_closed {
-            state.in_flight = state.in_flight.saturating_sub(1);
-            self.pool.available.notify_one();
-            drop(state);
-            drop(retired);
-            return;
         }
         drop(state);
         drop(retired);
@@ -127,8 +119,10 @@ impl Drop for ReadPoolCheckout<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         state.in_flight = state.in_flight.saturating_sub(1);
-        if state.in_flight == 0 {
+        if state.closed && state.in_flight == 0 {
             self.pool.available.notify_all();
+        } else if !state.closed {
+            self.pool.available.notify_one();
         }
     }
 }
