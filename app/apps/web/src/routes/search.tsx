@@ -148,6 +148,13 @@ function HitRow({
           <div className="mt-1 line-clamp-2 text-[length:var(--t-title)] leading-5 font-medium text-[var(--fg)]">
             {displayTitle}
           </div>
+          <div className="mt-0.5 line-clamp-2 text-[length:var(--t-ui)] leading-snug text-[var(--fg3)]">
+            <SnippetText
+              text={hit.snippet}
+              terms={terms}
+              className="text-[length:var(--t-ui)] text-[var(--fg3)]"
+            />
+          </div>
         </div>
         <span className="shrink-0 text-right text-[length:var(--t-2xs)] leading-4 text-[var(--fg3)] tabular-nums">
           {ago(hit.createdAt, lang)}
@@ -382,7 +389,7 @@ function Results({
   provider?: string;
   onOpen?: () => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const activeProvider = provider ?? filters.provider;
   const activeStatus = filters.status;
   const waitingIds = useWaitingSessionIds();
@@ -477,14 +484,14 @@ function Results({
 
   const locationCounts = new Map<string, number>();
   for (const hit of hits) {
-    const label = hitKindLabel(hit);
+    const label = hitKindLabel(hit, lang);
     locationCounts.set(label, (locationCounts.get(label) ?? 0) + 1);
   }
   const activeLocation =
     locationFilter !== ALL && locationCounts.has(locationFilter) ? locationFilter : ALL;
   const terms = searchTerms(query);
   const visibleHits =
-    activeLocation === ALL ? hits : hits.filter((hit) => hitKindLabel(hit) === activeLocation);
+    activeLocation === ALL ? hits : hits.filter((hit) => hitKindLabel(hit, lang) === activeLocation);
 
   return (
     <div className={searching ? "opacity-70 transition-opacity" : undefined}>
@@ -735,7 +742,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
   const navigate = useNavigate();
   const router = useRouter({ warn: false });
   const viewport = useViewport();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const [text, setText] = useState(q);
   const [filterOpen, setFilterOpen] = useState(false);
   const textRef = useRef(text);
@@ -918,7 +925,7 @@ function SearchFilter({
   options: { id: string; label: string }[];
   onChange: (value: string | undefined) => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   return (
     <div className={fieldClass}>
       {label}
@@ -955,7 +962,7 @@ export function TranscriptSearchDialog({
   onClose: () => void;
   trigger: React.RefObject<HTMLButtonElement | null>;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const [text, setText] = useState("");
   const q = useDebouncedValue(text.trim(), 200);
   const inputId = useId();

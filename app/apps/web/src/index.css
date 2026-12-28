@@ -3473,6 +3473,21 @@
     box-shadow: none;
   }
 
+  :root:not(.dark) [data-e810-shell="true"] [data-testid="mobile-bottom-nav-pill"],
+  [data-theme="light"] [data-e810-shell="true"] [data-testid="mobile-bottom-nav-pill"] {
+    background: var(--lift);
+    padding: var(--s1_5u);
+  }
+
+  :root:not(.dark)
+    [data-e810-shell="true"]
+    [data-testid="mobile-bottom-nav-pill"] > a[data-active="true"],
+  [data-theme="light"]
+    [data-e810-shell="true"]
+    [data-testid="mobile-bottom-nav-pill"] > a[data-active="true"] {
+    background: var(--bg);
+  }
+
   [data-e810-shell="true"] [data-testid="mobile-bottom-nav-pill"] > a::after,
   [data-e810-shell="true"] [data-testid="mobile-bottom-nav-pill"] > a[data-active="true"]::after {
     content: none;
@@ -5394,6 +5409,18 @@
   [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="nara-question-title"],
   [data-e810-shell="true"][data-keyboard-open="true"] [data-testid="subagent-wait-strip"] {
     display: none;
+  }
+
+  @media (max-height: 540px) {
+    [data-e810-shell="true"]:has(
+        :is(
+            textarea,
+            input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"])
+          ):focus
+      )
+      .mobile-bottom-nav {
+      display: none;
+    }
   }
 
   [data-e810-shell="true"][data-keyboard-open="true"] .nara-foot-wrap:has([data-question-dock-expanded="true"]) {

@@ -2508,7 +2508,7 @@ export const enPages = {
   "diff.split": "Split",
   "diff.notGitRepo": "Not a git repository",
   "diff.notGitRepoBefore": "No diff to show: this session runs in ",
-  "diff.notGitRepoAfter": ", which isn't a git repository, so Nara can't track its changes.",
+  "diff.notGitRepoAfter": ", which isn't a git repository, so Nara can't track its changes. Open a session inside a git repository project or run git init to initialize one.",
   "diff.itsFolder": "its folder",
   "diff.compareFailed": "Couldn't compare",
   "diff.loadFailed": "Couldn't load the diff",

@@ -4,6 +4,7 @@ import { type KeyboardEvent, useId, useRef } from "react";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { EffortGlyph } from "./effort-glyph";
+import { localizeModelLabel } from "./logic";
 
 const ROW =
   "relative flex h-8 w-full shrink-0 cursor-pointer items-center gap-2 rounded-md px-2 text-left text-[length:var(--t-ui)] hover:bg-accent has-focus-visible:bg-accent";
@@ -64,7 +65,11 @@ export function EffortColumn({
   onPick: (effort: ReasoningEffort) => void;
   onBack: () => void;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const displayModelLabel =
+    lang === "ko" && (modelLabel === "Default (recommended)" || modelLabel === "Default")
+      ? "기본값"
+      : localizeModelLabel(modelLabel, lang, t);
   const name = useId();
   const spaceTarget = useRef<EventTarget | null>(null);
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -86,9 +91,9 @@ export function EffortColumn({
         </span>
         <span
           title={modelLabel}
-          className="ml-auto min-w-0 max-w-[9ch] truncate text-right text-2xs text-muted-foreground/80"
+          className="ml-auto min-w-0 max-w-[10ch] truncate text-right text-2xs text-muted-foreground/80"
         >
-          {modelLabel}
+          {displayModelLabel}
         </span>
       </div>
       {levels.length === 0 ? (

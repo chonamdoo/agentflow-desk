@@ -70,7 +70,7 @@ import { useProject, useSession } from "@/lib/queries";
 import { runnerStatusText } from "@/lib/runner-status";
 import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
 import { isWorkSession } from "@/lib/session-filter";
-import { hasRightPanel } from "@/lib/session-workspace";
+import { hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
@@ -223,6 +223,10 @@ export function ThreadHeader({
   const [archiveOpen, setArchiveOpen] = useState(false);
 
   const everyday = isEverydaySession(session);
+  const canTogglePanel =
+    hasRightPanel(session) ||
+    (!hideProjectMenu && hasSessionPanel(session)) ||
+    layout.sideChat?.parentSessionId === session.id;
   const projectMenu = !hideProjectMenu && session.role !== "orchestrator" ? project : undefined;
   const trimmedTitle = session.title?.trim();
   const normalizedTitle =
@@ -263,17 +267,17 @@ export function ThreadHeader({
     <header
       data-testid={viewport.phone || hideProjectMenu ? undefined : "ambient-bar"}
       data-chat-header="true"
-      data-mobile-topbar="true"
+      data-mobile-topbar={hideProjectMenu ? undefined : "true"}
       data-estop={estopActive ? "active" : "idle"}
       className={cn(
         "@container flex h-[52px] shrink-0 items-center gap-1 px-2 max-md:h-12 md:gap-2 md:pr-3 md:pl-6",
         estopActive ? "bg-[var(--halt-bg)]" : "bg-[var(--bg)]",
       )}
     >
-      <MobileNavButton className="ml-0" />
+      {!hideProjectMenu && <MobileNavButton className="ml-0" />}
       <div className="chat-head-main flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
         <div className="chat-head-title-wrap flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden">
-          {viewport.phone && (hasRightPanel(session) || layout.sideChat?.parentSessionId === session.id) ? (
+          {viewport.phone && canTogglePanel ? (
             <button
               type="button"
               onClick={() => togglePanel(!panelOpen, session.id)}
@@ -366,7 +370,7 @@ export function ThreadHeader({
           <WorkTaskBackLink parentSessionId={session.parentSessionId} />
         )}
         {!viewport.phone && everyday && <EverydayPromoteMenu session={session} />}
-        {!viewport.phone && (hasRightPanel(session) || layout.sideChat?.parentSessionId === session.id) && (
+        {!viewport.phone && canTogglePanel && (
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
@@ -540,7 +544,7 @@ export function ThreadHeader({
                 <span className="text-2xs text-muted-foreground">{EXPORT_HINT}</span>
               </span>
             </DropdownMenuItem>
-            {!everyday && (
+            {!everyday && canTogglePanel && (
               <DropdownMenuItem onSelect={() => layout.openRightTab("details")}>
                 <Bot /> {t("thread.sessionDetails")}
               </DropdownMenuItem>

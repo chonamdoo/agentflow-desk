@@ -403,33 +403,35 @@ export function Sidebar({
       )}
     >
       <SidebarBrand>
-        <button
-          type="button"
-          aria-label={t("nav.filterProjects")}
-          aria-expanded={filterOpen || filter.length > 0}
-          data-testid="sidebar-filter-toggle"
-          onMouseDown={(e) => {
-            if (filterOpen && !filter.trim()) e.preventDefault();
-          }}
-          onClick={() => {
-            setFilterOpen((prev) => {
-              const next = !prev;
-              if (next) {
-                requestAnimationFrame(() => {
-                  const input = document.querySelector<HTMLInputElement>(
-                    '[data-testid="sidebar-filter-input"]',
-                  );
-                  input?.focus();
-                  input?.select();
-                });
-              }
-              return next;
-            });
-          }}
-          className="grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] outline-none transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11"
-        >
-          <Search className="size-4" aria-hidden="true" />
-        </button>
+        {!onClose && (
+          <button
+            type="button"
+            aria-label={t("nav.filterProjects")}
+            aria-expanded={filterOpen || filter.length > 0}
+            data-testid="sidebar-filter-toggle"
+            onMouseDown={(e) => {
+              if (filterOpen && !filter.trim()) e.preventDefault();
+            }}
+            onClick={() => {
+              setFilterOpen((prev) => {
+                const next = !prev;
+                if (next) {
+                  requestAnimationFrame(() => {
+                    const input = document.querySelector<HTMLInputElement>(
+                      '[data-testid="sidebar-filter-input"]',
+                    );
+                    input?.focus();
+                    input?.select();
+                  });
+                }
+                return next;
+              });
+            }}
+            className="grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] outline-none transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11"
+          >
+            <Search className="size-4" aria-hidden="true" />
+          </button>
+        )}
       </SidebarBrand>
 
       <nav className="flex flex-col gap-0.5" data-testid="sidebar-tree-root">

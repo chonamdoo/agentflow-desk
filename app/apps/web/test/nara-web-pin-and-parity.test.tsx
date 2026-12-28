@@ -21,6 +21,10 @@ import {
   comparePinnedSessions,
   isActiveConversation,
 } from "@/lib/session-filter";
+import { hasSessionPanel } from "@/lib/session-workspace";
+import { hitKindLabel } from "@/lib/search";
+import { inboxKindLabel } from "@/components/inbox/inbox-entry";
+import { quotaHeading } from "@/components/usage/format";
 import { InboxPage } from "@/routes/inbox";
 import { ProjectsListPage } from "@/routes/projects";
 import { SearchPage } from "@/routes/search";
@@ -288,6 +292,21 @@ describe("Conversation Pin Option C & Web Parity", () => {
     expect(isActiveConversation(makeSession({ id: "pm1", role: "pm" }))).toBe(true);
     expect(isActiveConversation(makeSession({ id: "o1", role: "orchestrator" }))).toBe(false);
     expect(isActiveConversation(makeSession({ id: "w1", role: "worker" }))).toBe(false);
+    expect(
+      isActiveConversation(
+        makeSession({ id: "w2", role: "worker", pinnedAt: "2026-12-28T00:00:00Z" }),
+      ),
+    ).toBe(true);
+    expect(
+      isActiveConversation(
+        makeSession({
+          id: "w3",
+          role: "worker",
+          pinnedAt: "2026-12-28T00:00:00Z",
+          archivedAt: "2026-12-28T01:00:00Z",
+        }),
+      ),
+    ).toBe(false);
     expect(
       isActiveConversation(
         makeSession({ id: "ar1", role: "agent", archivedAt: "2026-12-28T00:00:00Z" }),
@@ -720,5 +739,48 @@ describe("Conversation Pin Option C & Web Parity", () => {
       createMockClient(),
     );
     expect(screen.getByText("unlisted-provider · 기본 모델")).toBeTruthy();
+  });
+
+  it("exposes session panel for pm/worker sessions and localizes search, inbox, and usage labels", async () => {
+    const { makeSession } = await loadBaseSnapshot();
+    expect(
+      hasSessionPanel(
+        makeSession({ id: "pm-panel", role: "pm", worktreePath: null, rootThreadId: "t1" }),
+      ),
+    ).toBe(true);
+    expect(
+      hasSessionPanel(
+        makeSession({ id: "worker-panel", role: "worker", worktreePath: null, rootThreadId: "t2" }),
+      ),
+    ).toBe(true);
+    expect(
+      hasSessionPanel(
+        makeSession({ id: "orch", role: "orchestrator", worktreePath: null, rootThreadId: "t3" }),
+      ),
+    ).toBe(false);
+    expect(hitKindLabel({ kind: "assistant_message" }, "ko")).toBe("답변");
+    expect(hitKindLabel({ kind: "user_message" }, "ko")).toBe("요청");
+    expect(hitKindLabel({ kind: "assistant_message" }, "en")).toBe("Reply");
+    expect(hitKindLabel({ kind: "user_message" }, "en")).toBe("Prompt");
+    expect(inboxKindLabel("approval", "ko")).toBe("승인");
+    expect(inboxKindLabel("pr_review", "ko")).toBe("머지");
+    expect(inboxKindLabel("approval", "en")).toBe("approval");
+    expect(
+      quotaHeading(
+        {
+          provider: "codex",
+          windowId: "custom",
+          label: "Weekly",
+          usedPercent: 15,
+          resetsAt: null,
+          observedAt: "2026-12-28T00:00:00Z",
+          usedPercentAt: "2026-12-28T00:00:00Z",
+          stale: false,
+          status: "ok",
+          windowMinutes: 10080,
+        },
+        "ko",
+      ),
+    ).toBe("이번 주");
   });
 });

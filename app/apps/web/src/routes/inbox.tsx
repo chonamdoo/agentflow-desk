@@ -18,6 +18,7 @@ import {
   INBOX_KIND_SPEC,
   InboxEntry,
   inboxEntryId,
+  inboxKindLabel,
   inboxKindMeta,
 } from "@/components/inbox/inbox-entry";
 import { NaraNote, NaraSheet } from "@/components/nara";
@@ -413,7 +414,7 @@ function InboxInspector({
                     : undefined
                 }
               >
-                <span className="mono">{meta.label}</span>
+                <span className="mono">{inboxKindLabel(kind, lang)}</span>
                 <span className="mono tabular-nums opacity-75">{count}</span>
               </span>
             );

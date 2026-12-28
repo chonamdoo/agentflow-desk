@@ -29,7 +29,7 @@ import { useI18n } from "@/lib/i18n";
 import { visitedConversation } from "@/lib/last-conversation";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSession, useSnapshot, useSnapshotData } from "@/lib/queries";
-import { hasRightPanel } from "@/lib/session-workspace";
+import { hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import {
   focusParentAfterSheet,
@@ -249,8 +249,10 @@ function Workspace() {
   });
   const useSheetPanel = rightPanelLayout.mode === "sheet";
   const hasChild = Boolean(sideChatParentId && layout.childThread?.sessionId === sideChatParentId);
+  const hasSessionDock =
+    hasWorkbench || (Boolean(params.sessionId) && hasSessionPanel(currentSession));
   const panel =
-    sideChatParentId && (hasWorkbench || hasSideChat || hasChild) ? sideChatParentId : null;
+    sideChatParentId && (hasSessionDock || hasSideChat || hasChild) ? sideChatParentId : null;
   const sideChatFallback =
     panel && hasSideChat && (!hasWorkbench || layout.rightTab === "side-chat") ? panel : undefined;
 

@@ -42,14 +42,7 @@ export function StatusFilterCapsules({
       data-testid="sidebar-status-filter"
       className="mx-0 mt-2 min-w-0 shrink-0 border-0 p-0"
     >
-      <div
-        className={cn(
-          "grid min-w-0 max-w-full",
-          singleRow
-            ? "grid-cols-[repeat(4,max-content)] justify-between gap-0.5 overflow-x-auto scroll-thin"
-            : "grid-cols-[repeat(2,minmax(0,1fr))] gap-1",
-        )}
-      >
+      <div className="grid min-w-0 max-w-full grid-cols-[repeat(2,minmax(0,1fr))] gap-1">
         {FILTER_OPTIONS.map((option) => {
           const active = value === option.value;
           const count = counts[option.value];
@@ -71,13 +64,13 @@ export function StatusFilterCapsules({
               onClick={() => onChange(option.value)}
               className={cn(
                 "nara-focus-inset group/flt flex min-w-0 shrink-0 items-center justify-center border-0 bg-transparent p-0 whitespace-nowrap outline-none",
-                singleRow ? "min-h-11 py-1.5" : "min-h-7",
+                singleRow ? "min-h-11 py-1" : "min-h-7",
               )}
             >
               <span
                 className={cn(
-                  "flex items-center justify-center rounded-[var(--r-pill)] text-[length:var(--t-2xs)] transition-colors",
-                  singleRow ? "h-8 gap-1 px-2.5" : "h-7 w-full gap-1.5 px-2",
+                  "flex w-full items-center justify-center rounded-[var(--r-pill)] text-[length:var(--t-2xs)] transition-colors",
+                  singleRow ? "h-9 gap-1.5 px-2.5" : "h-7 gap-1.5 px-2",
                   active
                     ? "bg-[var(--sel)] font-medium text-[var(--fg)]"
                     : "bg-transparent text-[var(--fg3)] group-hover/flt:bg-[var(--hov)] group-hover/flt:text-[var(--fg)]",

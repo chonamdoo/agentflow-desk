@@ -162,7 +162,7 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
             {confirmCount > 0 && (
               <span
                 data-testid="mobile-tab-inbox-count"
-                className="absolute -top-1 left-3.5 text-[length:var(--t-2xs)] leading-none font-semibold text-[var(--needs)] tabular-nums"
+                className="absolute -top-1 -right-2 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[var(--nara-select)] px-1 text-[length:var(--t-3xs)] leading-none font-semibold text-[var(--nara-select-ink)] tabular-nums"
               >
                 {confirmCount}
               </span>

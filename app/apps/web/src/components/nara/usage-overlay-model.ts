@@ -8,7 +8,12 @@ import type {
   UsageSeries,
   UsageTotals,
 } from "@codeden/contracts";
-import { localToday, resolveProviderDisplayName, shiftDay } from "@/components/usage/format";
+import {
+  localToday,
+  quotaHeading,
+  resolveProviderDisplayName,
+  shiftDay,
+} from "@/components/usage/format";
 import { accountStatusKey } from "@/components/usage/summary-services";
 import type { MessageKey } from "@/lib/i18n";
 
@@ -189,7 +194,7 @@ function toLimitRowView(
   return {
     key: `${window.provider}:${window.accountId ?? ""}:${window.windowId}`,
     windowId: window.windowId,
-    label: window.label,
+    label: quotaHeading(window, lang),
     remainingPercent,
     usedPercent: window.usedPercent ?? null,
     resetsAt,
