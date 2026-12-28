@@ -46,6 +46,7 @@ import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.ui.components.tabTopBarMinHeight
 import com.agentflow.mobile.ui.screens.BoardScreen
+import com.agentflow.mobile.ui.screens.ProjectListHeader
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
@@ -302,5 +303,63 @@ class FourTabShellAndApprovalParityTest {
         assertTrue(abs((settingsBounds.bottom - settingsBounds.top).value - 48f) <= 0.5f)
         assertTrue(abs((bellBounds.right - bellBounds.left).value - (settingsBounds.right - settingsBounds.left).value) <= 0.5f)
         assertTrue(abs((bellBounds.bottom - bellBounds.top).value - (settingsBounds.bottom - settingsBounds.top).value) <= 0.5f)
+    }
+
+    @Test
+    fun projectListHeaderMatchesCompact62dpTopBarHeight() {
+        var step by mutableStateOf(0)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).height(740.dp)) {
+                    when (step) {
+                        0 -> BriefingScreen(
+                            home = HomeUiState(activeHost = host(), snapshot = emptySnapshot()),
+                            state = BriefingUiState(),
+                            unreadCount = 0,
+                            pendingConfirmCount = 0,
+                            estopActive = false,
+                            nowMs = 1_797_077_679_232L,
+                            onEdit = {},
+                            onSend = {},
+                            onRetry = {},
+                            onOpenSettings = {},
+                            onOpenNotifications = {},
+                            onOpenHalt = {},
+                            onOpenPairing = {},
+                            onOpenApprovals = {},
+                        )
+                        1 -> BoardScreen(
+                            state = HomeUiState(activeHost = host(), snapshot = emptySnapshot()),
+                            unreadCount = 0,
+                            estopActive = false,
+                            nowMs = 1_797_077_679_232L,
+                            onSelectFilter = {},
+                            onOpenSettings = {},
+                            onOpenNotifications = {},
+                            onOpenHalt = {},
+                            onOpenCard = {},
+                            onRetry = {},
+                            onOpenPairing = {},
+                        )
+                        else -> ProjectListHeader(onOpenDrawer = {})
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        val expectedHeight = 62f
+        val homeBar = composeRule.onNodeWithTag("home-top-chrome").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(abs((homeBar.bottom - homeBar.top).value - expectedHeight) <= 0.5f)
+
+        composeRule.runOnIdle { step = 1 }
+        composeRule.waitForIdle()
+        val boardBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(abs((boardBar.bottom - boardBar.top).value - expectedHeight) <= 0.5f)
+
+        composeRule.runOnIdle { step = 2 }
+        composeRule.waitForIdle()
+        val projectBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(abs(projectBar.top.value) <= 0.5f)
+        assertTrue(abs((projectBar.bottom - projectBar.top).value - expectedHeight) <= 0.5f)
     }
 }

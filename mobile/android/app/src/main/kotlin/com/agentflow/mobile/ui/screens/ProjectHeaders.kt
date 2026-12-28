@@ -49,9 +49,7 @@ internal fun ProjectListHeader(
             .heightIn(min = minHeight)
             .padding(
                 start = AgentFlowSpacing.s3u,
-                top = AgentFlowSpacing.s1u,
                 end = AgentFlowSpacing.s1u,
-                bottom = AgentFlowSpacing.s1u,
             ),
         verticalAlignment = Alignment.CenterVertically,
     ) {

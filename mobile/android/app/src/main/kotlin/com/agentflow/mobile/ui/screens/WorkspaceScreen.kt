@@ -319,7 +319,8 @@ internal fun WorkspaceScreen(
             if (splitProjects || selected == null) {
                 Column(
                     modifier = (if (splitProjects) Modifier.width(AgentFlowProjectMetrics.listWidth) else Modifier.weight(1f))
-                        .fillMaxHeight(),
+                        .fillMaxHeight()
+                        .background(tokens.bg),
                 ) {
                     if (start == ProjectStart.LIST) {
                         ProjectListHeader(onOpenDrawer)
