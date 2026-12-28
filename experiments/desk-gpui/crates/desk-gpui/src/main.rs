@@ -28031,7 +28031,6 @@ impl DeskApp {
             } else {
                 Vec::new()
             };
-        let visible = subscription_rail::visible_services(rail_width, subscriptions.len());
         let footer_height = status_bar_height(
             self.reconnecting()
                 || self.connection_mode.is_remote()
@@ -28048,7 +28047,6 @@ impl DeskApp {
             models_open,
             meters,
             subscriptions,
-            visible,
             footer_height,
         }
     }
@@ -28072,7 +28070,6 @@ struct ShellFooterLayout {
     models_open: bool,
     meters: Vec<StatusBarQuotaMeter>,
     subscriptions: Vec<subscription_rail::Service>,
-    visible: usize,
     footer_height: f32,
 }
 
@@ -29650,17 +29647,13 @@ impl Render for DeskApp {
             models_open,
             meters,
             subscriptions,
-            visible,
             footer_height,
         } = self.shell_footer_layout(viewport_width, confirm_count);
         if self.root_modal_open()
             || (self.center_mode == CenterMode::Settings
                 && self.open_subscription != Some(subscription_rail::Selection::All))
             || (!models_open && self.open_subscription == Some(subscription_rail::Selection::All))
-            || self
-                .open_subscription
-                .as_ref()
-                .is_some_and(|key| key.selected(&subscriptions, visible).is_empty())
+            || (self.open_subscription.is_some() && subscriptions.is_empty())
         {
             self.open_subscription = None;
         }
@@ -29909,8 +29902,7 @@ impl Render for DeskApp {
                             .child(navigation)
                             .into_any_element()
                     } else {
-                        let strip =
-                            this.subscription_strip(&subscriptions, visible, palette, cx);
+                        let strip = this.subscription_strip(&subscriptions, palette, cx);
                         let connected = this.surface_state.connection.connected;
                         let all_stopped = this.bots_estop;
                         this.task_pane.update(cx, |pane, cx| {
@@ -29970,9 +29962,9 @@ impl Render for DeskApp {
                     cx,
                 ))
             });
-        if let Some(key) = &self.open_subscription {
+        if self.open_subscription.is_some() {
             root = root.child(self.subscription_popup(
-                key.selected(&subscriptions, visible),
+                &subscriptions,
                 footer_height,
                 palette,
                 window,

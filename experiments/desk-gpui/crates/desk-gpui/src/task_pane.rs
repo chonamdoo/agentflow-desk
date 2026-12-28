@@ -2450,8 +2450,7 @@ impl TaskListPane {
         )
         .tab_index(0)
         .on_click(move |_, _, _| on_settings());
-        let (usage, subscription_strip) =
-            subscription.map_or((None, None), |footer| (Some(footer.usage), footer.services));
+        let usage = subscription.map(|footer| footer.usage);
         let footer_cell = |lead: bool, row: AnyElement| {
             div()
                 .min_w(px(crate::theme::nara_layout::ZERO_PX))
@@ -2520,7 +2519,6 @@ impl TaskListPane {
             .flex()
             .flex_col()
             .children(update_notice)
-            .children(subscription_strip)
             .child(footer);
 
         let body_layout = sidebar_body_layout(self.sidebar_body_measure.get());
@@ -2766,11 +2764,7 @@ impl TaskListPane {
             .flex_col()
             .gap(px(space::S0_5U))
             .px(px(space::S2U))
-            .pb(px(if density.compact_height {
-                space::S2U
-            } else {
-                space::S3U
-            }));
+            .pb(px(nara_layout::SIDEBAR_BOTTOM_FADE_HEIGHT_PX + space::S2U));
 
         let active_filter = self.conversation_filter;
         let filtered_sessions: Vec<TaskSessionItem> = self
@@ -2946,37 +2940,48 @@ impl TaskListPane {
                             div()
                                 .flex_1()
                                 .min_w_0()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .text_size(px(type_scale::BODY))
-                                        .line_height(px(type_scale::LH_BODY))
-                                        .font_weight(if is_active || is_unread {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(rgb(if is_active {
-                                            palette.fg
-                                        } else {
-                                            palette.fg2
-                                        }))
-                                        .child(title),
-                                )
+                                .child(SidebarEllipsisLabel {
+                                    text: title.into(),
+                                    font_size: type_scale::BODY,
+                                    line_height: type_scale::LH_BODY,
+                                    font_weight: if is_active || is_unread {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    },
+                                    color: Hsla::from(rgb(if is_active {
+                                        palette.fg
+                                    } else {
+                                        palette.fg2
+                                    })),
+                                    centered: false,
+                                    probe: if ix == 0 {
+                                        self.layout_probe
+                                            .clone()
+                                            .map(|p| (p, "sidebar-pinned-0-title"))
+                                    } else {
+                                        None
+                                    },
+                                })
                                 .when_some(project_subtitle, |col, pname| {
-                                    col.child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(type_scale::XS2))
-                                            .text_color(rgb(palette.fg3))
-                                            .child(pname),
-                                    )
+                                    col.child(SidebarEllipsisLabel {
+                                        text: pname.into(),
+                                        font_size: type_scale::XS2,
+                                        line_height: type_scale::LH_XS2,
+                                        font_weight: FontWeight::NORMAL,
+                                        color: Hsla::from(rgb(palette.fg3)),
+                                        centered: false,
+                                        probe: if ix == 0 {
+                                            self.layout_probe
+                                                .clone()
+                                                .map(|p| (p, "sidebar-pinned-0-subtitle"))
+                                        } else {
+                                            None
+                                        },
+                                    })
                                 }),
                         )
                         .when(is_unread, |d| {
@@ -3138,16 +3143,25 @@ impl TaskListPane {
                     )
                     .on_click(move |_, _, _| on_bot(bot_id.clone()))
                     .child(avatar_slot)
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w(px(nara_layout::ZERO_PX))
-                            .truncate()
-                            .text_center()
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(if is_active { palette.fg } else { palette.fg2 }))
-                            .child(bot.title.clone()),
-                    );
+                    .child(SidebarEllipsisLabel {
+                        text: bot.title.clone().into(),
+                        font_size: type_scale::XS2,
+                        line_height: type_scale::LH_XS2,
+                        font_weight: FontWeight::NORMAL,
+                        color: Hsla::from(rgb(if is_active { palette.fg } else { palette.fg2 })),
+                        centered: true,
+                        probe: if ix == 0 {
+                            self.layout_probe
+                                .clone()
+                                .map(|p| (p, "sidebar-bot-0-label"))
+                        } else if ix == 1 {
+                            self.layout_probe
+                                .clone()
+                                .map(|p| (p, "sidebar-bot-1-label"))
+                        } else {
+                            None
+                        },
+                    });
                 let wrapped = if ix == 0 {
                     let probe = self.layout_probe.clone();
                     let inner = reveal.wrap_if_flex(is_active, cell);
@@ -4700,6 +4714,141 @@ fn render_flat_entity_row(
                         )),
                 ),
         )
+}
+
+fn sanitize_single_line_text(text: SharedString) -> SharedString {
+    if !text.contains(['\r', '\n']) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch == '\r' || ch == '\n' {
+            if !pending_space {
+                out.push(' ');
+                pending_space = true;
+            }
+        } else {
+            out.push(ch);
+            pending_space = false;
+        }
+    }
+    SharedString::from(out)
+}
+
+struct SidebarEllipsisLabel {
+    text: SharedString,
+    font_size: f32,
+    line_height: f32,
+    font_weight: FontWeight,
+    color: Hsla,
+    centered: bool,
+    probe: Option<(crate::bots_pane::LayoutProbe, &'static str)>,
+}
+
+impl IntoElement for SidebarEllipsisLabel {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for SidebarEllipsisLabel {
+    type RequestLayoutState = ();
+    type PrepaintState = gpui::ShapedLine;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(self.line_height).into();
+        style.min_size.width = px(nara_layout::ZERO_PX).into();
+        style.flex_shrink = 1.0;
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let mut font = window.text_style().font();
+        font.weight = self.font_weight;
+        let max_w = bounds.size.width.max(px(nara_layout::ZERO_PX));
+        let (display, runs) = if max_w > px(nara_layout::ZERO_PX) {
+            let sanitized = sanitize_single_line_text(self.text.clone());
+            let mut runs = vec![TextRun {
+                len: sanitized.len(),
+                font: font.clone(),
+                color: self.color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }];
+            let mut wrapper = cx.text_system().line_wrapper(font, px(self.font_size));
+            let display = wrapper.truncate_line(sanitized, max_w, "…", &mut runs);
+            (display, runs)
+        } else {
+            (SharedString::default(), Vec::new())
+        };
+        let line = window
+            .text_system()
+            .shape_line(display, px(self.font_size), &runs, None);
+        if let Some((probe, key)) = self.probe.as_ref()
+            && let Ok(mut map) = probe.lock()
+        {
+            let recorded_w = if max_w > px(nara_layout::ZERO_PX) {
+                line.width.min(max_w)
+            } else {
+                px(nara_layout::ZERO_PX)
+            };
+            map.insert(
+                key,
+                Bounds::new(bounds.origin, size(recorded_w, px(self.line_height))),
+            );
+        }
+        line
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        line: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let x = if self.centered {
+            bounds.left() + ((bounds.size.width - line.width) * 0.5).max(px(nara_layout::ZERO_PX))
+        } else {
+            bounds.left()
+        };
+        let origin = point(x, bounds.top());
+        let line_height = px(self.line_height);
+        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            let _ = line.paint(origin, line_height, window, cx);
+        });
+    }
 }
 
 fn render_sidebar_project_task_row(

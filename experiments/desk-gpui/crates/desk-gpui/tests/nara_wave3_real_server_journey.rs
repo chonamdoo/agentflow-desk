@@ -980,6 +980,41 @@ pub fn run() {
                         .await;
                 }
 
+                let pin_probe: crate::bots_pane::LayoutProbe =
+                    Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+                app.update(cx, |app, cx| {
+                    app.task_pane.update(cx, |pane, cx| {
+                        pane.layout_probe = Some(Arc::clone(&pin_probe));
+                        cx.notify();
+                    });
+                    cx.notify();
+                })
+                .expect("attach pinned label probe");
+                for _ in 0..2 {
+                    window
+                        .update(cx, |_, w, cx| {
+                            let _ = w.draw(cx);
+                        })
+                        .expect("draw pinned sidebar");
+                }
+                let pinned_title_w = pin_probe
+                    .lock()
+                    .expect("pin_probe")
+                    .get("sidebar-pinned-0-title")
+                    .map(|b| f32::from(b.size.width))
+                    .unwrap_or(0.0);
+                assert!(
+                    pinned_title_w > 40.0,
+                    "real-server pinned row title collapsed to w={pinned_title_w:.1}"
+                );
+                app.update(cx, |app, cx| {
+                    app.task_pane.update(cx, |pane, _| {
+                        pane.layout_probe = None;
+                    });
+                    cx.notify();
+                })
+                .expect("detach pinned label probe");
+
                 let seq_before_unpin = ws_state_rx.borrow().last_seq;
                 let unpinned_session = rt_pin
                     .block_on(client_pin.set_session_pinned(&sid_for_ui, false))
