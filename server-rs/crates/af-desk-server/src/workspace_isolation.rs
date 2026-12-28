@@ -480,19 +480,34 @@ fn isolated_scope_parts(scope: &IsolatedWorkspaceScope) -> (&'static str, &str) 
     }
 }
 
-fn verify_isolated_dir_component(path: &Path, require_existing_secure: bool) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return false;
+fn is_valid_claim_token(owner: &str) -> bool {
+    owner.len() == 64
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn strip_cur_dir_and_reject_parent(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    let mut saw_normal = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => return None,
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(_) => {
+                saw_normal = true;
+                out.push(comp.as_os_str());
             }
-            if require_existing_secure {
-                verify_secure_dir_metadata(&meta).is_ok()
-            } else {
-                true
-            }
+            _ => out.push(comp.as_os_str()),
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => !require_existing_secure,
+    }
+    saw_normal.then_some(out)
+}
+
+fn verify_isolated_dir_component(path: &Path, require_existing: bool) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => verify_secure_dir_metadata(&meta).is_ok(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => !require_existing,
         Err(_) => false,
     }
 }
@@ -507,37 +522,51 @@ fn verify_isolated_cwd_provenance(
     if scope_id.trim().is_empty() {
         return false;
     }
+    let Some(clean_cwd) = strip_cur_dir_and_reject_parent(cwd) else {
+        return false;
+    };
+    let (Some(cwd_parent), Some(cwd_name)) = (clean_cwd.parent(), clean_cwd.file_name()) else {
+        return false;
+    };
+    let (Some(cwd_grandparent), Some(cwd_parent_name)) =
+        (cwd_parent.parent(), cwd_parent.file_name())
+    else {
+        return false;
+    };
     let (root, kind_dir, raw_segment) = isolated_workspace_paths(data_dir, kind, scope_id);
     let claim_owner = match read_workspace_claim(&workspace_claim_path(&kind_dir, &raw_segment)) {
         Ok(owner) => owner,
         Err(_) => return false,
     };
-    let segment = segment_for_claim(raw_segment, scope_id, claim_owner.as_deref());
+    let segment = match (require_existing_secure, claim_owner.as_deref()) {
+        (true, Some(owner)) if is_valid_claim_token(owner) => {
+            segment_for_claim(raw_segment, scope_id, Some(owner))
+        }
+        (true, _) => return false,
+        (false, Some(owner)) if !is_valid_claim_token(owner) => return false,
+        (false, owner) => segment_for_claim(raw_segment, scope_id, owner),
+    };
     let target = kind_dir.join(&segment);
     if !verify_isolated_dir_component(&root, require_existing_secure)
         || !verify_isolated_dir_component(&kind_dir, require_existing_secure)
         || !verify_isolated_dir_component(&target, require_existing_secure)
+        || !verify_isolated_dir_component(cwd_grandparent, require_existing_secure)
+        || !verify_isolated_dir_component(cwd_parent, require_existing_secure)
+        || !verify_isolated_dir_component(&clean_cwd, require_existing_secure)
     {
         return false;
     }
-    match fs::symlink_metadata(cwd) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return false;
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if require_existing_secure {
-                return false;
-            }
-        }
-        Err(_) => return false,
+    let Some(kind_name) = kind_dir.file_name() else {
+        return false;
+    };
+    if cwd_parent_name != kind_name || cwd_name != std::ffi::OsStr::new(&segment) {
+        return false;
     }
     let (canon_data, canon_root, canon_cwd) = if require_existing_secure {
         let (Ok(cd), Ok(cr), Ok(cc), Ok(ct)) = (
             fs::canonicalize(data_dir),
             fs::canonicalize(&root),
-            fs::canonicalize(cwd),
+            fs::canonicalize(&clean_cwd),
             fs::canonicalize(&target),
         ) else {
             return false;
@@ -550,14 +579,11 @@ fn verify_isolated_cwd_provenance(
         let (Ok(cd), Ok(cr), Ok(cc)) = (
             canonicalize_existing_prefix(data_dir),
             canonicalize_existing_prefix(&root),
-            canonicalize_existing_prefix(cwd),
+            canonicalize_existing_prefix(&clean_cwd),
         ) else {
             return false;
         };
         (cd, cr, cc)
-    };
-    let Some(kind_name) = kind_dir.file_name() else {
-        return false;
     };
     let expected_canon = canon_root.join(kind_name).join(&segment);
     canon_cwd == expected_canon
@@ -1823,6 +1849,119 @@ mod tests {
         );
         assert_eq!(
             classify_executed_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Unverified
+        );
+
+        let _ = fs::remove_dir_all(sibling_workspace_root(&data_dir));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_rejects_missing_owner_insecure_precheck_and_path_aliases() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = kind_fixture("hardening");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).expect("data dir");
+
+        let bot_dir = ensure_bot_workspace_dir(&data_dir, "bot-hard").expect("bot dir");
+        let bot_prov = BotCwdProvenance::isolated_bot(&data_dir, "bot-hard");
+        assert_eq!(classify_bot_cwd(&bot_dir, &bot_prov), BotCwdKind::Isolated);
+        assert_eq!(
+            classify_executed_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Isolated
+        );
+
+        let kinds_dir = bot_dir.parent().expect("bots dir");
+        let owner_file = kinds_dir.join("bot-hard.owner");
+        let owner_bytes = fs::read(&owner_file).expect("read owner");
+        fs::remove_file(&owner_file).expect("remove owner");
+        assert_eq!(
+            classify_executed_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        fs::write(&owner_file, "corrupt").expect("corrupt owner");
+        assert_eq!(
+            classify_bot_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        fs::write(&owner_file, &owner_bytes).expect("restore owner");
+        fs::set_permissions(&owner_file, fs::Permissions::from_mode(0o600)).expect("chmod owner");
+        assert_eq!(
+            classify_executed_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Isolated
+        );
+
+        fs::set_permissions(&bot_dir, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        assert_eq!(
+            classify_bot_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&bot_dir, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        fs::set_permissions(&bot_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+        let plain = base.join("plain");
+        fs::create_dir_all(&plain).expect("plain");
+        let bot_link_dir = ensure_bot_workspace_dir(&data_dir, "bot-link").expect("bot-link dir");
+        let bot_link_prov = BotCwdProvenance::isolated_bot(&data_dir, "bot-link");
+        fs::remove_dir_all(&bot_link_dir).expect("remove bot-link dir");
+        std::os::unix::fs::symlink(&plain, &bot_link_dir).expect("symlink bot-link");
+        let trailing_slash = PathBuf::from(format!("{}/", bot_link_dir.display()));
+        let trailing_dot = bot_link_dir.join(".");
+        assert_eq!(
+            classify_bot_cwd(&trailing_slash, &bot_link_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&trailing_slash, &bot_link_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_bot_cwd(&trailing_dot, &bot_link_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&trailing_dot, &bot_link_prov),
+            BotCwdKind::Unverified
+        );
+
+        let parent_alias = base.join("bots-alias");
+        std::os::unix::fs::symlink(kinds_dir, &parent_alias).expect("symlink parent");
+        let via_parent_alias = parent_alias.join("bot-hard");
+        assert_eq!(
+            classify_bot_cwd(&via_parent_alias, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&via_parent_alias, &bot_prov),
+            BotCwdKind::Unverified
+        );
+
+        let root_dir = kinds_dir.parent().expect("root dir");
+        let root_alias = base.join("root-alias");
+        std::os::unix::fs::symlink(root_dir, &root_alias).expect("symlink root");
+        let via_root_alias = root_alias.join("bots").join("bot-hard");
+        assert_eq!(
+            classify_bot_cwd(&via_root_alias, &bot_prov),
+            BotCwdKind::Unverified
+        );
+        assert_eq!(
+            classify_executed_cwd(&via_root_alias, &bot_prov),
+            BotCwdKind::Unverified
+        );
+
+        let dotdot = kinds_dir.join("bot-link").join("..").join("bot-hard");
+        assert_eq!(classify_bot_cwd(&dotdot, &bot_prov), BotCwdKind::Unverified);
+        assert_eq!(
+            classify_executed_cwd(&dotdot, &bot_prov),
             BotCwdKind::Unverified
         );
 

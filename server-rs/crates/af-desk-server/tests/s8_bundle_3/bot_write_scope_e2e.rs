@@ -1724,3 +1724,89 @@ async fn bot_list_keeps_effective_write_scope_and_answered_by_isolated_and_refle
 
     fx.finish().await;
 }
+
+#[tokio::test]
+async fn new_room_starter_prompt_prechecks_assigned_room_id_for_writable_agy() {
+    let fx = Fx::start().await;
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-agy-starter",
+                "slug": "bot-agy-starter",
+                "displayName": "bot-agy-starter",
+                "role": "engineer",
+                "agentHarness": "agy",
+                "model": "offline-model",
+                "writeMode": "workspace_write"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+
+    let (st, room) = fx
+        .req(
+            Method::POST,
+            "/api/bots/rooms",
+            Some(json!({
+                "name": "starter-agy-room",
+                "mode": "pipeline",
+                "members": ["bot-agy-starter"],
+                "starterPrompt": "@bot-agy-starter hello from starter",
+                "autoRun": true
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{room}");
+    let assigned_id = room["roomId"].as_str().expect("assigned roomId");
+    assert!(
+        assigned_id.starts_with("room_"),
+        "expected generated room_ id, got {assigned_id}"
+    );
+    assert!(
+        room["workspacePath"]
+            .as_str()
+            .is_some_and(|p| p.ends_with(assigned_id)),
+        "workspacePath should match assigned roomId: {room}"
+    );
+
+    let ws_root = fx.root.join("data-workspaces");
+    let rooms_dir = ws_root.join("rooms");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&rooms_dir)
+        .expect("rooms dir");
+    let insecure_room_dir = rooms_dir.join("room-insecure-precheck");
+    fs::DirBuilder::new()
+        .mode(0o755)
+        .create(&insecure_room_dir)
+        .expect("insecure room dir");
+    fs::set_permissions(&insecure_room_dir, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+    let (st, rejected) = fx
+        .req(
+            Method::POST,
+            "/api/bots/rooms",
+            Some(json!({
+                "roomId": "room-insecure-precheck",
+                "name": "insecure-room",
+                "mode": "pipeline",
+                "members": ["bot-agy-starter"],
+                "starterPrompt": "@bot-agy-starter should fail precheck",
+                "autoRun": true
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "capability_unavailable");
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("project repository"),
+        "{rejected}"
+    );
+
+    fx.finish().await;
+}

@@ -72,8 +72,8 @@ Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션
 | 종류 | 조건 | 쓰기 가능 맥락(§2.3)의 턴 |
 |---|---|---|
 | `RepoTree` | `cwd`에 `.agent-flow` 항목이 있다. 또는 `cwd`나 그 조상 디렉터리의 `.git`이 저장소 표지다. 표지는 `HEAD` 파일이나 `objects` 디렉터리를 가진 디렉터리, 또는 `gitdir:`로 시작하는 8,192바이트 이하 파일이다(`has_git_worktree_marker`, `:257-282`) | Claude·Codex는 읽기 전용, AGY는 거절 |
-| `Unverified` | 항목 확인이 "없음"이 아닌 오류로 끝났다. `.git` 이름의 항목이 있는데 위 표지가 아니다. 경로를 풀다가 오류가 났다. 실행하려는 `cwd`가 디렉터리가 아니다. 사전 검사에서 데이터 디렉터리를 알 수 없다 | `RepoTree`와 같다 |
-| `Isolated` | 위 어느 것도 아니다 | `BotWorkspaceWrite` |
+| `Unverified` | 항목 확인이 "없음"이 아닌 오류로 끝났다. `.git` 이름의 항목이 있는데 위 표지가 아니다. 경로를 풀다가 오류가 났다. 실행하려는 `cwd`가 디렉터리가 아니다. 사전 검사에서 데이터 디렉터리를 알 수 없다. **(2026-12-28 P0-00a 개정)** 프로젝트에 연결된 비-Git 폴더와 그 하위 경로(`BotCwdProvenance::ProjectBound`), 출처 미확인(`BotCwdProvenance::Unknown`), 경로 불일치·심볼릭 링크·권한/소유자/소유권 기록(`.owner`) 검증 실패 경로다 | `RepoTree`와 같다 |
+| `Isolated` | 위 어느 것도 아니고, **(2026-12-28 P0-00a 개정)** 서버가 해당 봇·방·세션에 직접 배정한 격리 작업 공간(`BotCwdProvenance::Isolated`)으로 검증된 경로다 | `BotWorkspaceWrite` |
 
 - `.agent-flow`는 `cwd` 자신에서만 찾고 `.git`은 `cwd`와 모든 조상에서 찾는다(`classify_cwd_path_with`, `:326-347`). `cwd`의 하위 폴더는 보지 않는다.
 - 조상을 모두 보므로 표지 하나가 넓게 닫는다. 격리 작업 공간은 `$DATA_DIR`의 부모 아래에 있다(`sibling_workspace_root`, `:164-176`). 그 조상 가운데 하나에 저장소 표지가 있으면(예: 홈 디렉터리를 저장소로 쓰는 기기) 1:1 봇 폴더, 그룹 룸 폴더, 세션 스크래치 폴더가 모두 `RepoTree`가 된다. 닫히는 것은 격리 작업 공간의 턴과, 그 조상 아래에 `cwd`가 있는 턴이다. 그런 턴의 쓰기는 닫히고 `workspace_write` AGY 봇의 턴은 거절된다. 바인딩한 폴더나 세션 `cwd`가 그 조상 밖에 있으면(예: 다른 볼륨의 프로젝트) 그 턴은 조상 판정에 걸리지 않는다(`:333-345`). 이런 기기가 얼마나 있는지는 재지 않았다.
@@ -107,7 +107,7 @@ Batch 1에서는 실제 Git worktree 생성이 구현되기 전까지 새 세션
 첫째 원인은 종류 판정이 `cwd` 자신과 조상만 본다는 것이다(`workspace_isolation.rs:326-347`, `:370-383`). `cwd` 아래의 항목(하위 폴더, 심볼릭 링크)은 보지 않는다. 그런데 Claude·Codex는 `cwd` 전체에 대한 쓰기 인자를 받고, Desk가 만드는 인자에는 `cwd` 아래의 저장소나 `.git`·`.agent-flow`를 빼는 규칙이 없다(`providers/claude.rs:1102-1117`, `providers/codex.rs:265-271`). `Isolated`로 판정된 `cwd` 아래에 저장소가 있으면 이 개정이 닫으려던 쓰기가 남는다. 아래 1~3번이 이 원인에서 나온다.
 
 1. **격리 폴더 안의 중첩 저장소.** 격리 폴더 안에 `sub/.git`이 있어도 `cwd` 종류는 `Isolated`다. `design/SPEC/CONTRACTS.md:1407`은 중첩된 `.git`·`.agent-flow` 쓰기 차단을 전 플랫폼에서 동등하게 집행한다고 정하므로 계약과의 차이가 남는다. 두 CLI가 스스로 막는지는 `[미확인]`이다. AGY는 위의 보호 이름으로 막는다.
-2. **저장소가 아닌 프로젝트 폴더가 저장소들을 품은 경우.** 프로젝트는 git 저장소가 아니어도 등록된다(`af-desk-db/src/write.rs:375`는 `is_git_repo`를 값으로 적을 뿐이다). 그런 상위 폴더를 봇에 바인딩하면 판정은 `Isolated`이고, Claude·Codex 봇의 쓰기 인자는 그 아래 저장소들의 작업 트리와 `.agent-flow/`까지 덮는다. AGY 봇도 보호 이름이 없는 경로, 곧 그 저장소들의 작업 트리 파일은 쓴다. `design/SPEC/CONTRACTS.md:1351`과 ADR-0033 H4 (나)(`:458`)에 어긋난다.
+2. **저장소가 아닌 프로젝트 폴더가 저장소들을 품은 경우.** **(2026-12-28 P0-00a 개정으로 해소)** 이전에는 프로젝트가 git 저장소가 아니어도(`af-desk-db/src/write.rs:375`) 상위 폴더 판정이 `Isolated`여서 그 아래 저장소들의 작업 트리와 `.agent-flow/`에 쓰기가 열렸다. 2026-12-28 개정부터 비-Git 프로젝트 연결 폴더는 `BotCwdProvenance::ProjectBound`로 판정돼 `Unverified`로 닫힌다(Claude·Codex는 읽기 전용, 읽기 전용 잠금이 꺼진 AGY는 실행 전 거절).
 3. **`Isolated` `cwd` 안에 저장소를 가리키는 심볼릭 링크가 있는 경우.** 판정은 `cwd` 자신의 링크만 푼다. Claude의 `Edit(//<canon_cwd>/**)` 규칙과 Codex의 샌드박스가 링크를 따라간 경로를 막는지는 `[미확인]`이다(ADR-0033 `:491`도 두 CLI의 심볼릭 링크 처리를 미확인으로 둔다). Codex 봇이 턴 안에서 그런 링크를 만들 수 있다는 것은 `[추정]`이다. 그룹 룸 폴더는 그 룸의 봇들이 함께 쓴다(`workspace_isolation.rs:221-223`). AGY는 대상 경로를 풀어 `cwd` 안인지 보므로(`agy_acp.rs:726-734`) 이 경우에 해당하지 않는다.
 
 둘째 원인은 AGY의 보호 이름 검사가 대상 경로의 구성 요소만 본다는 것이다(`agy_acp.rs:752-786`).
