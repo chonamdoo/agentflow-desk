@@ -262,9 +262,9 @@ export function ThreadHeader({
       <MobileNavButton className="ml-0" />
       {isWorkSession(session) ? (
         <StatusDot status={session.status} />
-      ) : (
+      ) : session.role !== "orchestrator" ? (
         <RoleBadge role={session.role} short />
-      )}
+      ) : null}
       <div className="chat-head-main flex min-w-0 flex-1 items-center gap-[var(--s2u)] overflow-hidden">
         {projectMenu && (
           <ProjectTitleMenu

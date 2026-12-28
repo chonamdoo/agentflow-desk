@@ -44,6 +44,7 @@ import { useSessionActions } from "@/lib/session-actions";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
+import { useViewport } from "@/lib/viewport";
 import {
   clearFailedDraftSend,
   type Draft,
@@ -507,6 +508,7 @@ export function SessionComposer({
   const client = useClient();
   const queryClient = useQueryClient();
   const { lang, t } = useI18n();
+  const { phone } = useViewport();
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const descriptors = useSnapshotData((s) => s.providers, undefined);
   const projects = useSnapshotData((s) => s.projects, []);
@@ -1061,6 +1063,7 @@ export function SessionComposer({
         }
         footer={
           compact ||
+          phone ||
           ((session.role === "orchestrator" || session.role === "pm") &&
             !session.branch &&
             !session.scope.paths?.length) ? undefined : (

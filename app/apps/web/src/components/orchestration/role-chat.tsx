@@ -862,13 +862,13 @@ export function RoleChat({
           className="flex h-12 shrink-0 items-center gap-2.5 bg-[var(--s1,var(--card))]/70 px-3 sm:px-4"
         >
           <MobileNavButton />
-          <RoleBadge role={role} />
+          {role !== "orchestrator" && <RoleBadge role={role} />}
           <h1 className="truncate text-[length:var(--t-body)] font-medium tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
             {role === "orchestrator"
               ? t("role.newChat")
               : t("role.projectPmTitle", { project: project?.name ?? t("role.projectFallback") })}
           </h1>
-          <span className="rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs font-medium text-[var(--fg3,var(--muted-foreground))]">
+          <span className="shrink-0 whitespace-nowrap text-[length:var(--t-2xs)] font-normal text-[var(--fg3)]">
             {t("role.notStarted")}
           </span>
           {headerEnd ? <div className="ml-auto flex min-w-0 shrink-0 items-center">{headerEnd}</div> : null}

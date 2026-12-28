@@ -496,7 +496,16 @@ function Filters({
         pressed={ownerOnly}
         title={recallCopy.ownerOnlyHint}
         data-testid="recall-owner-toggle"
-        className={stacked ? "w-fit" : undefined}
+        className={
+          stacked
+            ? cn(
+                "min-h-11 w-full justify-start rounded-[var(--r-md)] border-0 px-3 shadow-none",
+                ownerOnly
+                  ? "bg-[var(--sel)] text-[var(--fg)]"
+                  : "bg-transparent text-[var(--fg2)] hover:bg-[var(--hov)]",
+              )
+            : undefined
+        }
         onClick={() =>
           onChange({ ...filters, speaker: ownerOnly ? undefined : "owner", role: undefined })
         }
@@ -515,7 +524,14 @@ function Filters({
         <SelectTrigger
           size="sm"
           data-testid="search-filter-status"
-          className={stacked ? "min-h-11 w-full" : "w-36"}
+          className={
+            stacked
+              ? cn(
+                  "min-h-11 w-full rounded-[var(--r-md)] border-0 px-3 shadow-none hover:bg-[var(--hov)]",
+                  filters.status ? "bg-[var(--sel)] text-[var(--fg)]" : "bg-transparent text-[var(--fg2)]",
+                )
+              : "w-36"
+          }
           aria-label={t("search.statusAria")}
         >
           <SelectValue />
@@ -536,7 +552,14 @@ function Filters({
         <SelectTrigger
           size="sm"
           data-testid="search-filter-provider"
-          className={stacked ? "min-h-11 w-full" : "w-40"}
+          className={
+            stacked
+              ? cn(
+                  "min-h-11 w-full rounded-[var(--r-md)] border-0 px-3 shadow-none hover:bg-[var(--hov)]",
+                  filters.provider ? "bg-[var(--sel)] text-[var(--fg)]" : "bg-transparent text-[var(--fg2)]",
+                )
+              : "w-40"
+          }
           aria-label={t("search.provider")}
         >
           <SelectValue />
@@ -556,7 +579,14 @@ function Filters({
       >
         <SelectTrigger
           size="sm"
-          className={stacked ? "min-h-11 w-full" : "w-44"}
+          className={
+            stacked
+              ? cn(
+                  "min-h-11 w-full rounded-[var(--r-md)] border-0 px-3 shadow-none hover:bg-[var(--hov)]",
+                  filters.projectId ? "bg-[var(--sel)] text-[var(--fg)]" : "bg-transparent text-[var(--fg2)]",
+                )
+              : "w-44"
+          }
           aria-label={t("search.projectAria")}
         >
           <SelectValue />
@@ -579,7 +609,14 @@ function Filters({
       >
         <SelectTrigger
           size="sm"
-          className={stacked ? "min-h-11 w-full" : "w-36"}
+          className={
+            stacked
+              ? cn(
+                  "min-h-11 w-full rounded-[var(--r-md)] border-0 px-3 shadow-none hover:bg-[var(--hov)]",
+                  filters.role ? "bg-[var(--sel)] text-[var(--fg)]" : "bg-transparent text-[var(--fg2)]",
+                )
+              : "w-36"
+          }
           aria-label={t("search.roleAria")}
         >
           <SelectValue />
@@ -593,7 +630,13 @@ function Filters({
           ))}
         </SelectContent>
       </Select>
-      <span className={cn("flex min-h-9 items-center gap-2", stacked && "min-h-11", !stacked && "ml-1")}>
+      <span
+        className={cn(
+          "flex min-h-9 items-center gap-2",
+          stacked && "min-h-11 rounded-[var(--r-md)] px-3",
+          !stacked && "ml-1",
+        )}
+      >
         <Switch
           id="search-archived"
           checked={filters.includeArchived !== false}
@@ -667,7 +710,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
         <header
           data-testid="mobile-search-bar"
           data-mobile-topbar="true"
-          className="flex h-12 shrink-0 items-center gap-1.5 border-b border-line bg-[var(--paper)] px-2"
+          className="flex h-12 shrink-0 items-center gap-1.5 bg-[var(--paper)] px-2"
         >
           <Button
             type="button"
@@ -692,7 +735,7 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
               onChange={(e) => setText(e.target.value)}
               placeholder={t("search.mobilePlaceholder")}
               aria-label={t("search.title")}
-              className="h-9 rounded-[var(--r-pill)] border-0 bg-[var(--sunk,var(--muted))] pr-3 pl-[calc(var(--s7u)+var(--s1u))] text-sm shadow-none focus-visible:ring-1"
+              className="h-9 rounded-[var(--r-pill)] border-0 bg-[var(--s2)] pr-3 pl-[calc(var(--s7u)+var(--s1u))] text-sm shadow-none focus-visible:border-0 focus-visible:bg-[var(--s3)] focus-visible:ring-0"
             />
           </div>
           <Button

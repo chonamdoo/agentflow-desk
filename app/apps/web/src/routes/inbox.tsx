@@ -555,7 +555,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
 
   return (
     <>
-      {!empty && (
+      {!empty && drawerNav && (
         <PageHeader
           icon={<ShieldCheck />}
           title={t("inbox.title")}
@@ -588,7 +588,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
           >
             <div className={cn("flex min-w-0 flex-col", showMobileDetail && "hidden xl:flex")}>
               <div
-                className="mb-5 flex flex-wrap items-center gap-x-3 font-[family-name:var(--set-font)] tracking-[var(--set-tracking)] border-b border-[var(--line)] sm:gap-x-[calc(var(--s6u)-var(--border-hairline))]"
+                className="mb-5 flex flex-wrap items-center gap-x-3 font-[family-name:var(--set-font)] tracking-[var(--set-tracking)] sm:gap-x-[calc(var(--s6u)-var(--border-hairline))]"
                 data-testid="inbox-filter-bar"
               >
                 {FILTERS.map((f) => {
@@ -615,20 +615,21 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                   );
                 })}
               </div>
-              {empty && (
+              {!drawerNav && (
                 <div
                   className={cn(
-                    "flex flex-wrap items-center justify-between gap-2",
+                    "mb-3 flex flex-wrap items-center justify-between gap-2",
                     filter !== "all" && "sr-only",
                   )}
                 >
-                  <h1 className="text-[length:var(--lh-title)] tracking-[var(--interface-heading-tracking)] leading-[var(--interface-leading)] font-bold text-fg">
-                    {t("inbox.title")}
-                  </h1>
-                  <span className="sr-only">{meta}</span>
+                  <h1 className="sr-only">{t("inbox.title")}</h1>
                   <span className="text-[length:var(--set-small-size)] tracking-[var(--set-tracking)] text-fg3">
                     {t("inbox.summary")}
                   </span>
+                  <div className="flex items-center gap-2">
+                    <span className="sr-only">{meta}</span>
+                    {!empty && <DismissView items={viewItems} alsoStaying={alsoStaying} />}
+                  </div>
                 </div>
               )}
               {showApprovalsError && (

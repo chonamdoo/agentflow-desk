@@ -175,7 +175,7 @@ function Row({
       className="group flex h-8 cursor-pointer items-center gap-2 rounded-md px-2 text-[length:var(--t-ui)] outline-none select-none data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground"
     >
       <ProviderMark provider={provider.id} className={cn("shrink-0", hidden && "opacity-50")} />
-      <span className={cn("min-w-0 max-w-[65%] shrink truncate", hidden && "text-muted-foreground")}>
+      <span className={cn("min-w-0 shrink-0 truncate", hidden && "text-muted-foreground")}>
         {displayLabel}
         <span className="sr-only">, {provider.displayName}</span>
       </span>
@@ -195,7 +195,7 @@ function Row({
         </span>
       )}
       {displayDescription ? (
-        <span className="min-w-[3.5rem] flex-1 truncate text-2xs text-muted-foreground">
+        <span className="min-w-0 flex-1 truncate text-2xs text-muted-foreground">
           {displayDescription}
         </span>
       ) : (
@@ -241,7 +241,7 @@ function Row({
           onClick={() => onToggleFavorite(row)}
         >
           <Star
-            className={cn("size-3", favorite && "fill-current text-status-waiting")}
+            className={cn("size-3", favorite ? "fill-current text-[var(--fg)]" : "text-[var(--fg3)]")}
             aria-hidden
           />
         </RowAction>
@@ -345,7 +345,7 @@ export function ModelList({
       </div>
       <CommandPrimitive.List
         label={isKo ? "모델" : "Models"}
-        className="min-h-0 flex-1 overflow-y-auto p-1.5 scroll-thin"
+        className="min-h-0 flex-1 overflow-y-auto p-1.5 pb-4 scroll-pb-4 scroll-thin"
       >
         {notice}
         {rows.length === 0 && !hiddenToggle?.count && (query || empty !== "") ? (
