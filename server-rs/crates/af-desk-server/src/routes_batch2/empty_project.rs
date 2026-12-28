@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use af_desk_db::models::ProjectMode;
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -14,7 +15,8 @@ use serde_json::{Value, json};
 use super::projects_settings::parse_optional_clone_path;
 use super::{Batch2Context, af_cli, parse_json_body};
 use crate::features::af_cli::access;
-use crate::routes_wave0::json_error_opts;
+use crate::routes_batch1::run_db;
+use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const PROJECT_ADD: &str = "/af/project-add";
 const DEFAULT_PLACE: &str = "AgentFlow";
@@ -82,6 +84,75 @@ impl Drop for NewFolder {
     }
 }
 
+fn parse_empty_project_mode(body: &Value) -> Result<ProjectMode, Failure> {
+    match body.get("projectMode") {
+        None => Ok(ProjectMode::Coding),
+        Some(Value::String(raw)) if raw == "coding" => Ok(ProjectMode::Coding),
+        Some(Value::String(raw)) if raw == "general" => Ok(ProjectMode::General),
+        Some(_) => Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "projectMode must be 'coding' or 'general' when creating an empty project.".to_string(),
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn dir_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_identity(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+fn remove_created_empty_dir_if_same(path: &Path, expected_id: Option<(u64, u64)>) {
+    let Some(expected_id) = expected_id else {
+        return;
+    };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    if dir_identity(&meta) != Some(expected_id) {
+        return;
+    }
+    let Ok(mut entries) = fs::read_dir(path) else {
+        return;
+    };
+    if entries.next().is_some() {
+        return;
+    }
+    let _ = fs::remove_dir(path);
+}
+
+fn create_exclusive_empty_dir(path: &Path) -> Result<Option<(u64, u64)>, Failure> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| unavailable(path, &err))?;
+    }
+    match fs::create_dir(path) {
+        Ok(()) => {
+            let id = fs::symlink_metadata(path)
+                .ok()
+                .and_then(|meta| dir_identity(&meta));
+            Ok(id)
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Err((
+            StatusCode::CONFLICT,
+            "project_folder_exists",
+            format!(
+                "같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: {}",
+                path.display()
+            ),
+        )),
+        Err(err) => Err(unavailable(path, &err)),
+    }
+}
+
 pub async fn create(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     if let Some(refusal) = access::refuse(&Method::POST, PROJECT_ADD, &ctx.as_af()).await {
         return refusal;
@@ -90,12 +161,140 @@ pub async fn create(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Ok(body) => body,
         Err(refusal) => return *refusal,
     };
+    let mode = match parse_empty_project_mode(&body) {
+        Ok(mode) => mode,
+        Err((status, code, message)) => {
+            return json_error_opts(status, code, &message, ctx.csp_host, ctx.skip_csp);
+        }
+    };
+    if mode == ProjectMode::General {
+        return create_general(&body, ctx).await;
+    }
     match prepare(&body).await {
         Ok(folder) => register(folder, ctx).await,
         Err((status, code, message)) => {
             json_error_opts(status, code, &message, ctx.csp_host, ctx.skip_csp)
         }
     }
+}
+
+async fn create_general(body: &Value, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let target = match target_dir(body) {
+        Ok(path) => path,
+        Err((status, code, message)) => {
+            return json_error_opts(status, code, &message, ctx.csp_host, ctx.skip_csp);
+        }
+    };
+    let name = project_name(body).unwrap_or("project").to_string();
+    let created_id = match create_exclusive_empty_dir(&target) {
+        Ok(id) => id,
+        Err((status, code, message)) => {
+            return json_error_opts(status, code, &message, ctx.csp_host, ctx.skip_csp);
+        }
+    };
+    let path_str = target.display().to_string();
+    let create_input = json!({
+        "name": name,
+        "path": path_str,
+        "kind": "local",
+        "projectMode": "general",
+    });
+    let target_for_check = target.clone();
+    let db_res = run_db(ctx.db, move |db| {
+        let registry = crate::features::read_api::registry::Registry::aliases(db)?;
+        let (mut project, created) = db.create_project(&create_input)?;
+        if !created {
+            let matches_same_path =
+                fs::canonicalize(&project.path).ok() == fs::canonicalize(&target_for_check).ok();
+            return Ok((project, false, matches_same_path));
+        }
+        registry.public_id(&mut project.id);
+        Ok((project, true, true))
+    })
+    .await;
+    match db_res {
+        Ok((project, true, _)) => {
+            if let Some(ref srv) = ctx.server_state {
+                crate::event_hub::sync_db_events_and_notify(ctx.db, &srv.batch4_state).await;
+            }
+            json_response_opts(
+                StatusCode::CREATED,
+                &json!({
+                    "project": {
+                        "id": project.id,
+                        "path": project.path,
+                        "isGitRepo": false,
+                        "projectMode": "general",
+                        "codeScopeGlobs": Value::Null,
+                    },
+                    "created": true,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        Ok((_, false, matches_same_path)) => {
+            if !matches_same_path {
+                remove_created_empty_dir_if_same(&target, created_id);
+            }
+            json_error_opts(
+                StatusCode::CONFLICT,
+                "project_folder_exists",
+                &format!(
+                    "같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: {}",
+                    target.display()
+                ),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        Err(_) => {
+            let target_check = target.clone();
+            let confirmed_unregistered = run_db(ctx.db, move |db| {
+                let projects = db.list_projects(true)?;
+                Ok(is_confirmed_unregistered_dir(&target_check, &projects))
+            })
+            .await
+            .unwrap_or(false);
+            if confirmed_unregistered {
+                remove_created_empty_dir_if_same(&target, created_id);
+            }
+            let message = if target.exists() {
+                format!(
+                    "일반 프로젝트를 저장하지 못했어요. 폴더는 그대로 보존했어요({}): 목록에서 경로와 ID를 다시 확인해 주세요.",
+                    target.display()
+                )
+            } else {
+                "일반 프로젝트를 저장하지 못했어요.".to_string()
+            };
+            json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "project_create_failed",
+                &message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+    }
+}
+
+fn is_confirmed_unregistered_dir(target: &Path, projects: &[af_desk_db::ProjectRecord]) -> bool {
+    let Ok(target_canon) = fs::canonicalize(target) else {
+        return false;
+    };
+    let target_str = target.to_string_lossy();
+    for project in projects {
+        if project.path == target_str {
+            return false;
+        }
+        let Ok(proj_canon) = fs::canonicalize(&project.path) else {
+            return false;
+        };
+        if proj_canon == target_canon {
+            return false;
+        }
+    }
+    true
 }
 
 pub async fn prepare(body: &Value) -> Result<NewFolder, Failure> {
@@ -284,5 +483,85 @@ mod tests {
             home.join(DEFAULT_PLACE)
         );
         assert!(!home.exists());
+    }
+
+    #[test]
+    fn project_mode_empty_project_validation_and_safe_cleanup() {
+        for bad in [
+            json!({ "name": "doc", "projectMode": "mixed" }),
+            json!({ "name": "doc", "projectMode": Value::Null }),
+            json!({ "name": "doc", "projectMode": "unknown" }),
+            json!({ "name": "doc", "projectMode": 42 }),
+        ] {
+            let err = parse_empty_project_mode(&bad).expect_err("must reject invalid mode");
+            assert_eq!((err.0, err.1), (StatusCode::BAD_REQUEST, "invalid_request"));
+        }
+        assert_eq!(
+            parse_empty_project_mode(&json!({ "name": "c" })).unwrap(),
+            ProjectMode::Coding
+        );
+        assert_eq!(
+            parse_empty_project_mode(&json!({ "name": "c", "projectMode": "coding" })).unwrap(),
+            ProjectMode::Coding
+        );
+        assert_eq!(
+            parse_empty_project_mode(&json!({ "name": "g", "projectMode": "general" })).unwrap(),
+            ProjectMode::General
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "af-empty-cleanup-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let empty = root.join("empty");
+        let id = create_exclusive_empty_dir(&empty).unwrap();
+        assert!(empty.is_dir());
+        remove_created_empty_dir_if_same(&empty, id);
+        assert!(!empty.exists());
+
+        let non_empty = root.join("non-empty");
+        let id2 = create_exclusive_empty_dir(&non_empty).unwrap();
+        fs::write(non_empty.join("keep.txt"), "keep").unwrap();
+        remove_created_empty_dir_if_same(&non_empty, id2);
+        assert!(non_empty.join("keep.txt").exists());
+
+        let unknown_id_dir = root.join("unknown-id");
+        let _ = create_exclusive_empty_dir(&unknown_id_dir).unwrap();
+        remove_created_empty_dir_if_same(&unknown_id_dir, None);
+        assert!(unknown_id_dir.is_dir());
+
+        let db =
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .unwrap();
+        let other_dir = root.join("other-project");
+        fs::create_dir_all(&other_dir).unwrap();
+        let (other_proj, _) = db
+            .create_project(&json!({
+                "id": "proj-other",
+                "name": "Other",
+                "path": other_dir,
+                "projectMode": "general"
+            }))
+            .unwrap();
+        assert!(is_confirmed_unregistered_dir(
+            &unknown_id_dir,
+            std::slice::from_ref(&other_proj)
+        ));
+        assert!(!is_confirmed_unregistered_dir(
+            &root.join("missing-target"),
+            std::slice::from_ref(&other_proj)
+        ));
+        assert!(!is_confirmed_unregistered_dir(
+            &other_dir,
+            std::slice::from_ref(&other_proj)
+        ));
+        let mut unreadable_proj = other_proj.clone();
+        unreadable_proj.path = root.join("gone-project").display().to_string();
+        assert!(!is_confirmed_unregistered_dir(
+            &unknown_id_dir,
+            &[unreadable_proj]
+        ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

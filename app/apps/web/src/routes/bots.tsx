@@ -37,7 +37,7 @@ import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-
 import { BotListOverview, BotsOverviewFooter } from "@/components/bots/bot-list-overview";
 import { syncRemoteBotMemory } from "@/components/bots/bot-memory-panel";
 import type { FindBotMessage } from "@/components/bots/bot-original-message";
-import { resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
+import { resolveBotDisplayName, resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
 import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
 import {
   acceptFirstChatOnboarding,
@@ -2779,7 +2779,7 @@ function ScopedBotsPage({
                       }}
                     />
                     <span className="min-w-0 flex-1 truncate font-medium text-foreground">
-                      {bot.name}
+                      {resolveBotDisplayName(bot, lang)}
                     </span>
                   </label>
                 );

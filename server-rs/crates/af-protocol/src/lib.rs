@@ -17,6 +17,7 @@ pub mod policy;
 pub mod project_improvement;
 pub mod provider_cli_update;
 pub mod provider_login;
+pub mod remote;
 pub mod review_outcomes;
 pub mod review_policy;
 pub mod review_verdict;
@@ -161,6 +162,25 @@ pub use provider_login::{
     ProviderAccountCapabilities, ProviderAccountIsolationStatus, ProviderLoginAttemptState,
     ProviderLoginCommandRequest, ProviderLoginCopyCommandResponse, ProviderLoginInteraction,
     ProviderLoginSessionResponse, ProviderLoginVerificationState,
+};
+pub use remote::{
+    OuterRelayRecord, REMOTE_AEAD_TAG_LEN, REMOTE_CHALLENGE_LEN, REMOTE_CIPHER_SUITE,
+    REMOTE_CONTROL_FRAME_MAX_BYTES, REMOTE_HANDSHAKE_HASH_LEN, REMOTE_HANDSHAKE_MSG1_MAX_BYTES,
+    REMOTE_HANDSHAKE_MSG2_MAX_BYTES, REMOTE_INNER_CHUNK_MAX_BYTES, REMOTE_INNER_HEADER_LEN,
+    REMOTE_MAX_ACTIVE_STREAMS, REMOTE_MAX_ERROR_MESSAGE_LEN, REMOTE_MAX_ID_LEN,
+    REMOTE_MAX_PROJECT_IDS, REMOTE_MAX_TICKET_CIPHERTEXT_BYTES, REMOTE_NOISE_MAX_MESSAGE_BYTES,
+    REMOTE_NOISE_PATTERN, REMOTE_NONCE_LEN, REMOTE_OUTER_FRAME_MAX_BYTES, REMOTE_P256_PUBKEY_LEN,
+    REMOTE_P256_SIG_LEN, REMOTE_PROTOCOL_NAME, REMOTE_PROTOCOL_VERSION, REMOTE_REKEY_AFTER_BYTES,
+    REMOTE_REKEY_AFTER_MESSAGES, REMOTE_REKEY_AFTER_SECS, REMOTE_RELAY_HEADER_LEN,
+    REMOTE_RELAY_RECORD_MAX_CIPHERTEXT_BYTES, REMOTE_REPLAY_WINDOW_SIZE,
+    REMOTE_RESUMPTION_TICKET_TTL_SECS, REMOTE_ROUTE_ID_LEN, REMOTE_SESSION_ID_LEN,
+    REMOTE_TICKET_ID_LEN, REMOTE_X25519_KEY_LEN, RedactedArray, RedactedBytes,
+    RemoteActivateOkPayload, RemoteActivatePayload, RemoteAuthOkPayload, RemoteAuthPayload,
+    RemoteDirection, RemoteEnvelope, RemoteErrorCode, RemoteErrorPayload, RemoteFrameKind,
+    RemoteHandshakeInit, RemoteHandshakeResp, RemoteInnerFrame, RemoteInnerHeader,
+    RemoteRelayControlMessage, RemoteResumeOkPayload, RemoteResumePayload,
+    RemoteResumptionTicketEnvelope, RemoteRole, RemoteWireError, validate_outer_frame_size,
+    validate_remote_identifier,
 };
 pub use session_todos::{
     ActiveTodoPlanSnapshot, FallbackTodoEntryInput, FallbackTodoOp, FallbackTodoToolRequest,

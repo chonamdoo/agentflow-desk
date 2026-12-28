@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use crate::error::DbError;
 
 pub const PROJECT_SLUG_LIMIT: usize = 40;
 const LEGACY_SLUG_PREFIX: &str = "p--";
@@ -78,6 +81,448 @@ pub struct ProjectExecution {
     pub backend: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectMode {
+    Coding,
+    #[default]
+    General,
+    Mixed,
+}
+
+impl ProjectMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Coding => "coding",
+            Self::General => "general",
+            Self::Mixed => "mixed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "coding" => Some(Self::Coding),
+            "general" => Some(Self::General),
+            "mixed" => Some(Self::Mixed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedProjectModePatch {
+    pub project_mode: Option<ProjectMode>,
+    pub code_scope_globs: Option<Option<Vec<String>>>,
+}
+
+impl ParsedProjectModePatch {
+    pub fn is_empty(&self) -> bool {
+        self.project_mode.is_none() && self.code_scope_globs.is_none()
+    }
+}
+
+pub const MAX_CODE_SCOPE_GLOBS: usize = 64;
+pub const MAX_CODE_SCOPE_GLOB_LEN: usize = 256;
+
+fn invalid_project_mode_err(message: impl Into<String>) -> DbError {
+    DbError::InvalidInput {
+        code: "invalid_request",
+        message: message.into(),
+    }
+}
+
+pub fn normalize_code_scope_glob(raw: &str) -> Result<String, DbError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_project_mode_err(
+            "codeScopeGlobs entries must be non-empty relative glob strings",
+        ));
+    }
+    if trimmed.len() > MAX_CODE_SCOPE_GLOB_LEN {
+        return Err(invalid_project_mode_err(format!(
+            "codeScopeGlobs entries must be at most {MAX_CODE_SCOPE_GLOB_LEN} bytes"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(invalid_project_mode_err(
+            "codeScopeGlobs entries must not contain control characters",
+        ));
+    }
+    if trimmed.contains(['[', ']']) {
+        return Err(invalid_project_mode_err(
+            "codeScopeGlobs entries must not contain unsupported '[' or ']' character classes",
+        ));
+    }
+    let slash_norm = trimmed.replace('\\', "/");
+    if slash_norm.starts_with('/') {
+        return Err(invalid_project_mode_err(
+            "codeScopeGlobs entries must be relative paths",
+        ));
+    }
+    if slash_norm.len() >= 2
+        && slash_norm.as_bytes()[0].is_ascii_alphabetic()
+        && slash_norm.as_bytes()[1] == b':'
+    {
+        return Err(invalid_project_mode_err(
+            "codeScopeGlobs entries must be relative paths",
+        ));
+    }
+    let mut parts = Vec::new();
+    for seg in slash_norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(invalid_project_mode_err(
+                "codeScopeGlobs entries must not contain '..' traversal segments",
+            ));
+        }
+        if seg == "**" && parts.last().is_some_and(|last| last == "**") {
+            continue;
+        }
+        parts.push(seg.to_string());
+    }
+    if parts.is_empty() {
+        return Err(invalid_project_mode_err(
+            "codeScopeGlobs entries must not be empty or '.'",
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
+fn has_glob_meta(segment: &str) -> bool {
+    segment.contains(['*', '?'])
+}
+
+fn check_glob_prefix_inside_root(project_root: &Path, normalized: &str) -> Result<(), DbError> {
+    let canonical_root = std::fs::canonicalize(project_root).map_err(|_| {
+        invalid_project_mode_err("Project root directory could not be resolved for codeScopeGlobs")
+    })?;
+    let mut current = project_root.to_path_buf();
+    for seg in normalized.split('/') {
+        if has_glob_meta(seg) {
+            break;
+        }
+        current.push(seg);
+        if std::fs::symlink_metadata(&current).is_err() {
+            break;
+        }
+        let resolved = std::fs::canonicalize(&current).map_err(|_| {
+            invalid_project_mode_err(format!(
+                "codeScopeGlobs entry '{normalized}' contains an unreadable or escaping symlink"
+            ))
+        })?;
+        if !resolved.starts_with(&canonical_root) {
+            return Err(invalid_project_mode_err(format!(
+                "codeScopeGlobs entry '{normalized}' escapes the project root via symlink"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_code_scope_globs(
+    raw_globs: &[String],
+    project_root: Option<&Path>,
+) -> Result<Vec<String>, DbError> {
+    if raw_globs.is_empty() {
+        return Err(invalid_project_mode_err(
+            "projectMode 'mixed' requires a non-empty codeScopeGlobs array",
+        ));
+    }
+    if raw_globs.len() > MAX_CODE_SCOPE_GLOBS {
+        return Err(invalid_project_mode_err(format!(
+            "codeScopeGlobs must contain at most {MAX_CODE_SCOPE_GLOBS} entries"
+        )));
+    }
+    let mut out = Vec::with_capacity(raw_globs.len());
+    for raw in raw_globs {
+        let norm = normalize_code_scope_glob(raw)?;
+        if let Some(root) = project_root {
+            check_glob_prefix_inside_root(root, &norm)?;
+        }
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+pub fn parse_project_mode_patch(obj: &Value) -> Result<ParsedProjectModePatch, DbError> {
+    let project_mode = match obj.get("projectMode") {
+        None => None,
+        Some(Value::String(raw)) => {
+            let mode = ProjectMode::parse(raw).ok_or_else(|| {
+                invalid_project_mode_err(
+                    "Field 'projectMode' must be 'coding', 'general', or 'mixed'",
+                )
+            })?;
+            Some(mode)
+        }
+        Some(_) => {
+            return Err(invalid_project_mode_err(
+                "Field 'projectMode' must be 'coding', 'general', or 'mixed'",
+            ));
+        }
+    };
+    let code_scope_globs = match obj.get("codeScopeGlobs") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::Array(items)) => {
+            let mut raw_list = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str().ok_or_else(|| {
+                    invalid_project_mode_err("codeScopeGlobs entries must be strings")
+                })?;
+                raw_list.push(s.to_string());
+            }
+            Some(Some(raw_list))
+        }
+        Some(_) => {
+            return Err(invalid_project_mode_err(
+                "Field 'codeScopeGlobs' must be a string array or null",
+            ));
+        }
+    };
+    Ok(ParsedProjectModePatch {
+        project_mode,
+        code_scope_globs,
+    })
+}
+
+pub fn resolve_project_mode_value(
+    current_mode: ProjectMode,
+    current_globs: Option<&[String]>,
+    patch: &ParsedProjectModePatch,
+    project_root: Option<&Path>,
+) -> Result<(ProjectMode, Option<Vec<String>>), DbError> {
+    let next_mode = patch.project_mode.unwrap_or(current_mode);
+    match next_mode {
+        ProjectMode::Mixed => {
+            let raw_globs = match &patch.code_scope_globs {
+                Some(Some(list)) => list.as_slice(),
+                Some(None) => {
+                    return Err(invalid_project_mode_err(
+                        "projectMode 'mixed' requires a non-empty codeScopeGlobs array",
+                    ));
+                }
+                None => current_globs.ok_or_else(|| {
+                    invalid_project_mode_err(
+                        "projectMode 'mixed' requires a non-empty codeScopeGlobs array",
+                    )
+                })?,
+            };
+            let validated = validate_code_scope_globs(raw_globs, project_root)?;
+            Ok((ProjectMode::Mixed, Some(validated)))
+        }
+        ProjectMode::Coding | ProjectMode::General => {
+            if matches!(&patch.code_scope_globs, Some(Some(_))) {
+                return Err(invalid_project_mode_err(
+                    "codeScopeGlobs must be omitted or null unless projectMode is 'mixed'",
+                ));
+            }
+            Ok((next_mode, None))
+        }
+    }
+}
+
+pub fn validate_normalized_relative_path(rel_path: &str) -> Result<(), DbError> {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+        || rel_path.contains('\\')
+        || rel_path.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return Err(invalid_project_mode_err("Invalid relative target path"));
+    }
+    if rel_path.len() >= 2
+        && rel_path.as_bytes()[0].is_ascii_alphabetic()
+        && rel_path.as_bytes()[1] == b':'
+    {
+        return Err(invalid_project_mode_err(
+            "Target path must be relative to the project root",
+        ));
+    }
+    for seg in rel_path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(DbError::Forbidden {
+                code: "path_escape",
+                message: "Target path escapes the project root".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn resolve_real_project_relative_path(
+    project_root: &Path,
+    target: &str,
+) -> Result<(PathBuf, String), DbError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(invalid_project_mode_err("Invalid target path"));
+    }
+    let target_path = Path::new(trimmed);
+    if target_path.is_absolute() {
+        return Err(invalid_project_mode_err(
+            "Target path must be relative to the project root",
+        ));
+    }
+    let slash_norm = trimmed.replace('\\', "/");
+    if slash_norm.len() >= 2
+        && slash_norm.as_bytes()[0].is_ascii_alphabetic()
+        && slash_norm.as_bytes()[1] == b':'
+    {
+        return Err(invalid_project_mode_err(
+            "Target path must be relative to the project root",
+        ));
+    }
+    let canonical_root = std::fs::canonicalize(project_root).map_err(|_| DbError::NotFound {
+        code: "project_path_unavailable",
+        message: "Project root directory is unavailable".to_string(),
+    })?;
+    let mut candidate = canonical_root.clone();
+    for component in Path::new(&slash_norm).components() {
+        match component {
+            Component::Normal(seg) => candidate.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(DbError::Forbidden {
+                    code: "path_escape",
+                    message: "Target path escapes the project root".to_string(),
+                });
+            }
+        }
+    }
+    let resolved = if std::fs::symlink_metadata(&candidate).is_ok() {
+        std::fs::canonicalize(&candidate).map_err(|_| DbError::Forbidden {
+            code: "path_escape",
+            message: "Target path could not be resolved safely".to_string(),
+        })?
+    } else {
+        let mut ancestor = candidate.as_path();
+        let mut tail = Vec::new();
+        while !ancestor.exists() && std::fs::symlink_metadata(ancestor).is_err() {
+            if let Some(name) = ancestor.file_name() {
+                tail.push(name.to_os_string());
+            } else {
+                break;
+            }
+            let Some(parent) = ancestor.parent() else {
+                break;
+            };
+            ancestor = parent;
+        }
+        let mut resolved = std::fs::canonicalize(ancestor).map_err(|_| DbError::Forbidden {
+            code: "path_escape",
+            message: "Target path ancestor could not be resolved safely".to_string(),
+        })?;
+        for seg in tail.into_iter().rev() {
+            resolved.push(seg);
+        }
+        resolved
+    };
+    if !resolved.starts_with(&canonical_root) {
+        return Err(DbError::Forbidden {
+            code: "path_escape",
+            message: "Target path escapes the project root".to_string(),
+        });
+    }
+    let rel = resolved
+        .strip_prefix(&canonical_root)
+        .map_err(|_| DbError::Forbidden {
+            code: "path_escape",
+            message: "Target path escapes the project root".to_string(),
+        })?;
+    let mut rel_parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(s) => {
+                let text = s.to_str().ok_or_else(|| DbError::Forbidden {
+                    code: "path_escape",
+                    message: "Target path contains non-UTF-8 segments".to_string(),
+                })?;
+                rel_parts.push(text);
+            }
+            _ => {
+                return Err(DbError::Forbidden {
+                    code: "path_escape",
+                    message: "Target path contains invalid segments".to_string(),
+                });
+            }
+        }
+    }
+    let rel_str = rel_parts.join("/");
+    if rel_str.is_empty() {
+        return Err(invalid_project_mode_err(
+            "Target path must point to a file inside the project root",
+        ));
+    }
+    Ok((resolved, rel_str))
+}
+
+fn match_segment(pattern: &[char], text: &[char]) -> bool {
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+pub fn glob_matches_relative_path(pattern: &str, rel_path: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let path_segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+    let m = pat_segs.len();
+    let n = path_segs.len();
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[m][n] = true;
+    for i in (0..m).rev() {
+        if pat_segs[i] == "**" {
+            dp[i][n] = dp[i + 1][n];
+        }
+        let pat_chars: Option<Vec<char>> = if pat_segs[i] == "**" {
+            None
+        } else {
+            Some(pat_segs[i].chars().collect())
+        };
+        for j in (0..n).rev() {
+            dp[i][j] = match pat_chars.as_deref() {
+                None => dp[i + 1][j] || dp[i][j + 1],
+                Some(pc) => {
+                    let tc: Vec<char> = path_segs[j].chars().collect();
+                    match_segment(pc, &tc) && dp[i + 1][j + 1]
+                }
+            };
+        }
+    }
+    dp[0][0]
+}
+
+pub fn path_matches_any_code_scope_glob(rel_path: &str, globs: &[String]) -> bool {
+    globs
+        .iter()
+        .any(|glob| glob_matches_relative_path(glob, rel_path))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRecord {
@@ -88,6 +533,8 @@ pub struct ProjectRecord {
     pub slug: String,
     pub path: String,
     pub is_git_repo: bool,
+    pub project_mode: ProjectMode,
+    pub code_scope_globs: Option<Vec<String>>,
     pub default_branch: Option<String>,
     pub default_provider: Option<String>,
     pub default_model: Option<String>,

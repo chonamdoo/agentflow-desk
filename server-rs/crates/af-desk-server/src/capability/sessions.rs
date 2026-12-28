@@ -210,6 +210,11 @@ pub(super) const ROWS: &[Row] = &[
         state: available,
     },
     Row {
+        capability: Capability::ProjectsModes,
+        routes: &[],
+        state: available,
+    },
+    Row {
         capability: Capability::SessionsMaterialRefGuard,
         routes: &[],
         state: available,
@@ -317,5 +322,19 @@ mod tests {
             inline_reports_state_with_class_b_off(&enabled_probe, true),
             disabled
         );
+    }
+
+    #[test]
+    fn project_mode_capability_is_available() {
+        let caps = crate::capability::snapshot_capabilities(&ProbeCtx::default());
+        assert_eq!(caps.schema, crate::capability::CAPABILITIES_SCHEMA);
+        let item = caps
+            .items
+            .get(Capability::ProjectsModes.id())
+            .expect("projects.modes registered");
+        assert!(matches!(
+            item,
+            crate::capability::CapabilityState::Available
+        ));
     }
 }

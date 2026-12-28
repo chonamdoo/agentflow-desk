@@ -32,6 +32,7 @@ use crate::features::af_cli::tamper_verdict_gate::{self, GitDiffError, TamperOut
 use crate::features::af_cli::worker_autonomy::{
     preset_to_autonomy_level, worker_preset_for_autonomy,
 };
+use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
 use crate::providers::SupportedProvider;
 
@@ -90,6 +91,113 @@ pub struct AfDelegationParams {
     pub managed: bool,
     pub taint: bool,
     pub approval_binding: Option<AfDelegationApprovalBinding>,
+    pub target_paths: Option<Vec<String>>,
+}
+
+fn resolve_public_project_id(db: &DeskDb, stored_id: &str) -> String {
+    let mut id = stored_id.to_string();
+    if let Ok(aliases) = Registry::aliases(db) {
+        aliases.public_id(&mut id);
+    }
+    id
+}
+
+pub fn extract_delegation_target_paths(body: &Value) -> Result<Option<Vec<String>>, &'static str> {
+    let raw = body
+        .get("targetPaths")
+        .or_else(|| body.get("paths"))
+        .or_else(|| body.get("files"));
+    if let Some(val) = raw {
+        let Some(arr) = val.as_array() else {
+            return Err("targetPaths must be an array of relative path strings");
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err("targetPaths entries must be non-empty strings");
+            };
+            out.push(s.to_string());
+        }
+        return Ok(if out.is_empty() { None } else { Some(out) });
+    }
+    if let Some(val) = body.get("targetPath") {
+        let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err("targetPath must be a non-empty string");
+        };
+        return Ok(Some(vec![s.to_string()]));
+    }
+    Ok(None)
+}
+
+pub fn check_project_allows_code_delegation(
+    project: &ProjectRecord,
+    target_paths: Option<&[String]>,
+) -> Result<(), (http::StatusCode, &'static str, String)> {
+    match project.project_mode {
+        af_desk_db::models::ProjectMode::General => Err((
+            http::StatusCode::BAD_REQUEST,
+            "general_project_delegation_forbidden",
+            "General projects do not allow coding delegation.".to_string(),
+        )),
+        af_desk_db::models::ProjectMode::Mixed => {
+            let globs = project
+                .code_scope_globs
+                .as_deref()
+                .filter(|g| !g.is_empty())
+                .ok_or_else(|| {
+                    (
+                        http::StatusCode::FORBIDDEN,
+                        "outside_code_scope",
+                        "Mixed project codeScopeGlobs is missing or invalid.".to_string(),
+                    )
+                })?;
+            let paths = target_paths.filter(|p| !p.is_empty()).ok_or_else(|| {
+                (
+                    http::StatusCode::FORBIDDEN,
+                    "scope_paths_required",
+                    "Mixed project coding delegation requires explicit targetPaths inside codeScopeGlobs.".to_string(),
+                )
+            })?;
+            for raw in paths {
+                let (_, rel) = af_desk_db::models::resolve_real_project_relative_path(
+                    Path::new(&project.path),
+                    raw,
+                )
+                .map_err(|err| match err {
+                    DbError::Forbidden { code, message } => {
+                        (http::StatusCode::FORBIDDEN, code, message)
+                    }
+                    DbError::NotFound { code, message } => {
+                        (http::StatusCode::NOT_FOUND, code, message)
+                    }
+                    DbError::InvalidInput { code, message } => {
+                        (http::StatusCode::BAD_REQUEST, code, message)
+                    }
+                    other => (
+                        http::StatusCode::BAD_REQUEST,
+                        "outside_code_scope",
+                        other.to_string(),
+                    ),
+                })?;
+                if !af_desk_db::models::path_matches_any_code_scope_glob(&rel, globs) {
+                    return Err((
+                        http::StatusCode::FORBIDDEN,
+                        "outside_code_scope",
+                        format!(
+                            "Delegation target '{rel}' is outside mixed project codeScopeGlobs."
+                        ),
+                    ));
+                }
+            }
+            Err((
+                http::StatusCode::FORBIDDEN,
+                "mixed_scope_unenforceable",
+                "af start does not yet support path-scope enforcement for mixed projects."
+                    .to_string(),
+            ))
+        }
+        af_desk_db::models::ProjectMode::Coding => Ok(()),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1054,6 +1162,17 @@ pub async fn start_af_delegation(
         };
     };
 
+    if let Err((_, code, msg)) =
+        check_project_allows_code_delegation(&project, params.target_paths.as_deref())
+    {
+        return AfDelegationOutcome::FallbackPrefill {
+            fallback_reason_code: code,
+            reason: msg,
+            tainted: params.taint,
+            prefill,
+        };
+    }
+
     let project_path = PathBuf::from(&project.path);
     let path_for_git = project_path.clone();
     let is_git = tokio::task::spawn_blocking(move || is_real_git_repo(&path_for_git))
@@ -1096,8 +1215,15 @@ pub async fn start_af_delegation(
     let request_id = af_delegation_request_id(&run_id, &step_id);
     let origin_str = delegation_core_origin(&step_id);
 
+    let stored_project_id = project.id.clone();
+    let public_project_id = run_db(db, move |d| {
+        Ok(resolve_public_project_id(d, &stored_project_id))
+    })
+    .await
+    .unwrap_or_else(|_| project.id.clone());
+
     let mut start_body = json!({
-        "project": project.id,
+        "project": public_project_id,
         "requestId": request_id,
         "origin": origin_str,
         "title": params.title,
@@ -1187,7 +1313,7 @@ pub async fn start_af_delegation(
     let pending_receipt = merge_origin_into_receipt(
         json!({
             "origin": origin_str,
-            "projectId": project.id,
+            "projectId": public_project_id,
             "projectName": project.name,
             "tainted": params.taint,
         }),
@@ -1206,7 +1332,10 @@ pub async fn start_af_delegation(
         status: AF_DELEGATION_STATUS_PENDING.to_string(),
         receipt_json: Some(pending_receipt),
     };
-    let submit_json = json!({ "startBody": start_body });
+    let submit_json = match params.target_paths.as_ref() {
+        Some(paths) => json!({ "startBody": start_body, "targetPaths": paths }),
+        None => json!({ "startBody": start_body }),
+    };
     let approval = params
         .approval_binding
         .as_ref()
@@ -1245,6 +1374,7 @@ pub async fn start_af_delegation(
             origin: params.origin,
             taint: params.taint,
             argv,
+            target_paths: params.target_paths,
         },
         prefill,
         shutdown_rx,
@@ -1257,7 +1387,22 @@ fn persist_failure_reason(err: &DbError) -> (&'static str, String) {
         DbError::Conflict { code, .. }
         | DbError::NotFound { code, .. }
         | DbError::Forbidden { code, .. }
-            if *code == "estop_active" || code.starts_with("approval_") =>
+        | DbError::InvalidInput { code, .. }
+            if *code == "estop_active"
+                || code.starts_with("approval_")
+                || matches!(
+                    *code,
+                    "general_project_delegation_forbidden"
+                        | "outside_code_scope"
+                        | "scope_paths_required"
+                        | "mixed_scope_unenforceable"
+                        | "invalid_project_mode"
+                        | "project_not_found"
+                        | "path_escape"
+                        | "project_path_unavailable"
+                        | "invalid_request"
+                        | "bot_not_active"
+                ) =>
         {
             (
                 code,
@@ -1286,16 +1431,30 @@ pub async fn approve_and_spawn_workflow_af_delegation(
     req: WorkflowDelegationApproveRequest,
     shutdown_rx: Option<watch::Receiver<bool>>,
 ) -> Result<Value, DbError> {
-    let repo_id = req.repo_id.clone();
-    let project = run_db(db, move |d| d.get_project(&repo_id))
-        .await
-        .map_err(|err| match err {
-            DbError::NotFound { .. } => DbError::Conflict {
-                code: "project_not_found",
-                message: format!("Project {} not found for delegate_af", req.repo_id),
-            },
-            other => other,
-        })?;
+    let mut storage_repo_id = req.repo_id.clone();
+    let (project, public_project_id) = run_db(db, move |d| {
+        let aliases = Registry::aliases(d)?;
+        aliases.storage_id(&mut storage_repo_id);
+        let project = d.get_project(&storage_repo_id)?;
+        let mut public_id = project.id.clone();
+        aliases.public_id(&mut public_id);
+        Ok((project, public_id))
+    })
+    .await
+    .map_err(|err| match err {
+        DbError::NotFound { .. } => DbError::Conflict {
+            code: "project_not_found",
+            message: format!("Project {} not found for delegate_af", req.repo_id),
+        },
+        other => other,
+    })?;
+    if let Err((status, code, msg)) = check_project_allows_code_delegation(&project, None) {
+        return Err(match status {
+            http::StatusCode::BAD_REQUEST => DbError::InvalidInput { code, message: msg },
+            http::StatusCode::NOT_FOUND => DbError::NotFound { code, message: msg },
+            _ => DbError::Forbidden { code, message: msg },
+        });
+    }
     let project_path = PathBuf::from(&project.path);
     let path_for_git = project_path.clone();
     let is_git = tokio::task::spawn_blocking(move || is_real_git_repo(&path_for_git))
@@ -1333,7 +1492,7 @@ pub async fn approve_and_spawn_workflow_af_delegation(
         .take(120)
         .collect::<String>();
     let start_body = json!({
-        "project": project.id,
+        "project": public_project_id,
         "requestId": request_id,
         "origin": origin_str,
         "title": title,
@@ -1355,7 +1514,7 @@ pub async fn approve_and_spawn_workflow_af_delegation(
     let pending_receipt = merge_origin_into_receipt(
         json!({
             "origin": origin_str,
-            "projectId": project.id,
+            "projectId": public_project_id,
             "projectName": project.name,
             "tainted": false,
         }),
@@ -1404,6 +1563,7 @@ pub async fn approve_and_spawn_workflow_af_delegation(
                 origin,
                 taint: false,
                 argv,
+                target_paths: None,
             },
             Value::Null,
             shutdown_rx,
@@ -1446,6 +1606,7 @@ struct PersistedSubmission {
     origin: DelegationOrigin,
     taint: bool,
     argv: Vec<String>,
+    target_paths: Option<Vec<String>>,
 }
 
 async fn submit_persisted_delegation(
@@ -1462,10 +1623,18 @@ async fn submit_persisted_delegation(
         origin,
         taint,
         argv,
+        target_paths,
     } = submission;
     let project_path = PathBuf::from(&project.path);
     let request_id = pending_record.request_id.clone();
     let origin_str = delegation_core_origin(&pending_record.step_id);
+
+    let initial_stored_project_id = project.id.clone();
+    let initial_public_project_id = run_db(db, move |d| {
+        Ok(resolve_public_project_id(d, &initial_stored_project_id))
+    })
+    .await
+    .unwrap_or_else(|_| project.id.clone());
 
     let is_workflow = matches!(origin, DelegationOrigin::Workflow { .. });
     let fail_or_needs_you =
@@ -1478,7 +1647,7 @@ async fn submit_persisted_delegation(
             receipt_json: Some(merge_origin_into_receipt(
                 json!({
                     "origin": origin_str,
-                    "projectId": project.id,
+                    "projectId": initial_public_project_id,
                     "projectName": project.name,
                     "tainted": taint,
                     "fallbackReasonCode": reason_code,
@@ -1730,6 +1899,39 @@ async fn submit_persisted_delegation(
     let preset = worker_preset_for_autonomy(effective_autonomy);
     let argv = with_exec_args(with_host_arg(argv, &host_id), preset.exec_args(provider));
 
+    let recheck_repo_id = project.id.clone();
+    let recheck_project = run_db(db, move |d| {
+        let current = d.get_project(&recheck_repo_id)?;
+        let public_id = resolve_public_project_id(d, &current.id);
+        Ok((current, public_id))
+    })
+    .await;
+    let (project, public_project_id) = match recheck_project {
+        Ok(pair) => pair,
+        Err(DbError::NotFound { .. }) => {
+            let code = not_called("project_not_found");
+            let reason = not_called_reason(code, "프로젝트를 찾을 수 없어");
+            let upd = fail_pending(code, reason.clone());
+            return fail_delegation(db, realtime, upd, code, reason, taint, prefill).await;
+        }
+        Err(err) => {
+            let code = not_called("delegation_persist_failed");
+            let reason =
+                not_called_reason(code, &format!("프로젝트 모드를 다시 확인하지 못해 ({err})"));
+            let upd = fail_pending(code, reason.clone());
+            return fail_delegation(db, realtime, upd, code, reason, taint, prefill).await;
+        }
+    };
+    if let Err((_, mode_code, mode_msg)) =
+        check_project_allows_code_delegation(&project, target_paths.as_deref())
+    {
+        let code = not_called(mode_code);
+        let reason = not_called_reason(code, &mode_msg);
+        let upd = fail_pending(code, reason.clone());
+        return fail_delegation(db, realtime, upd, code, reason, taint, prefill).await;
+    }
+    let project_path = PathBuf::from(&project.path);
+
     let shadow_db = Arc::clone(db);
     let shadow_data_dir = data_dir.to_path_buf();
     let shadow_host_mode = realtime.current_host_mode();
@@ -1852,7 +2054,7 @@ async fn submit_persisted_delegation(
             "branch": start_meta.branch,
             "worktree": start_meta.worktree,
             "origin": origin_str,
-            "projectId": project.id,
+            "projectId": public_project_id,
             "projectName": project.name,
             "tainted": taint,
         }),
@@ -2001,7 +2203,7 @@ async fn submit_persisted_delegation(
             db: Arc::clone(db),
             realtime: Arc::clone(realtime),
             data_dir: data_dir.to_path_buf(),
-            project_id: project.id.clone(),
+            project_id: public_project_id.clone(),
             project_name: project.name.clone(),
             project_path: project_path.clone(),
             delegation_id: record.delegation_id.clone(),
@@ -2021,7 +2223,7 @@ async fn submit_persisted_delegation(
         request_id,
         af_run_id: start_meta.af_run_id,
         status: record.status,
-        project_id: project.id,
+        project_id: public_project_id,
         project_name: project.name,
         project_path,
         branch: start_meta.branch,
@@ -2503,12 +2705,13 @@ pub fn resume_active_af_delegations_on_boot(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let stagger = Duration::from_millis((idx as u64).saturating_mul(250));
+        let public_project_id = resolve_public_project_id(&db, &project.id);
         spawn_af_delegation_poller_with_delay(
             AfDelegationPollContext {
                 db: Arc::clone(&db),
                 realtime: Arc::clone(&realtime),
                 data_dir: data_dir.clone(),
-                project_id: project.id,
+                project_id: public_project_id,
                 project_name: project.name,
                 project_path: PathBuf::from(&project.path),
                 delegation_id: rec.delegation_id,
@@ -2633,12 +2836,13 @@ pub fn resume_active_af_delegations_on_boot(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let stagger = Duration::from_millis((idx as u64).saturating_mul(250));
+        let public_project_id = resolve_public_project_id(&db, &project.id);
         spawn_af_delegation_poller_with_delay(
             AfDelegationPollContext {
                 db: Arc::clone(&db),
                 realtime: Arc::clone(&realtime),
                 data_dir: data_dir.clone(),
-                project_id: project.id,
+                project_id: public_project_id,
                 project_name: project.name,
                 project_path: PathBuf::from(&project.path),
                 delegation_id: rec.delegation_id,
@@ -2692,8 +2896,14 @@ async fn lookup_and_bind_workflow_af_run_or_needs_you(
     shutdown_rx: Option<watch::Receiver<bool>>,
 ) {
     let repo_id = rec.repo_id.clone();
-    let project = match run_db(db, move |d| d.get_project(&repo_id)).await {
-        Ok(p) if Path::new(&p.path).is_dir() => p,
+    let (project, public_project_id) = match run_db(db, move |d| {
+        let p = d.get_project(&repo_id)?;
+        let public_id = resolve_public_project_id(d, &p.id);
+        Ok((p, public_id))
+    })
+    .await
+    {
+        Ok((p, public_id)) if Path::new(&p.path).is_dir() => (p, public_id),
         _ => {
             mark_workflow_delegation_needs_you(
                 db,
@@ -2710,7 +2920,7 @@ async fn lookup_and_bind_workflow_af_run_or_needs_you(
     let argv = vec![
         "status".to_string(),
         "--project".to_string(),
-        project.id.clone(),
+        public_project_id.clone(),
         "--board".to_string(),
     ];
     let out = invoke_af_with_options(AfInvokeOptions {
@@ -2732,7 +2942,7 @@ async fn lookup_and_bind_workflow_af_run_or_needs_you(
         .and_then(|res| {
             parse_board_run_id_for_request_or_origin(
                 &res.stdout,
-                &project.id,
+                &public_project_id,
                 &rec.request_id,
                 &origin_str,
             )
@@ -2758,7 +2968,7 @@ async fn lookup_and_bind_workflow_af_run_or_needs_you(
             json!({
                 "afRunId": af_run_id,
                 "origin": origin_str,
-                "projectId": project.id,
+                "projectId": public_project_id,
                 "projectName": project.name,
                 "tainted": rec.taint != 0,
             }),
@@ -2785,7 +2995,7 @@ async fn lookup_and_bind_workflow_af_run_or_needs_you(
             db: Arc::clone(db),
             realtime: Arc::clone(realtime),
             data_dir: data_dir.to_path_buf(),
-            project_id: project.id,
+            project_id: public_project_id,
             project_name: project.name,
             project_path,
             delegation_id: updated.delegation_id,
@@ -3119,12 +3329,28 @@ async fn resubmit_pending_delegation(
     if wait_until_estop_clear(db, realtime, &mut shutdown_rx).await {
         return;
     }
-    let attempted_before = {
+    let (attempted_before, target_paths) = {
         let id = rec.delegation_id.clone();
         run_db(db, move |d| d.get_af_delegation_submit_state(&id))
             .await
-            .map(|state| state.start_attempted)
-            .unwrap_or(true)
+            .map(|state| {
+                let paths = state
+                    .submit_json
+                    .as_ref()
+                    .and_then(|v| v.get("targetPaths"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|v| !v.is_empty());
+                (state.start_attempted, paths)
+            })
+            .unwrap_or((true, None))
     };
     let early_failure = |code: &'static str| if attempted_before { "unknown" } else { code };
     let repo_id = rec.repo_id.clone();
@@ -3142,6 +3368,12 @@ async fn resubmit_pending_delegation(
             return;
         }
     };
+    if let Err((_, mode_code, _)) =
+        check_project_allows_code_delegation(&project, target_paths.as_deref())
+    {
+        fail_unconfirmed_delegation(db, &rec, &origin, None, early_failure(mode_code)).await;
+        return;
+    }
     if let Some(map) = start_body.as_object_mut() {
         map.insert(
             "requestId".to_string(),
@@ -3173,6 +3405,7 @@ async fn resubmit_pending_delegation(
             origin,
             taint,
             argv,
+            target_paths,
         },
         Value::Null,
         shutdown_rx,
@@ -4955,5 +5188,234 @@ mod tests {
             err.to_string().contains("abort pending write failed"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn project_mode_delegation_scope_enforcement() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-delegation-project-mode-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let coding_dir = dir.join("coding");
+        let general_dir = dir.join("general");
+        let mixed_dir = dir.join("mixed");
+        let outside_dir = dir.join("outside");
+        std::fs::create_dir_all(&coding_dir).expect("mkdir coding");
+        std::fs::create_dir_all(&general_dir).expect("mkdir general");
+        std::fs::create_dir_all(mixed_dir.join("src")).expect("mkdir mixed src");
+        std::fs::create_dir_all(mixed_dir.join("docs")).expect("mkdir mixed docs");
+        std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+        std::fs::write(mixed_dir.join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib");
+        std::fs::write(mixed_dir.join("docs/spec.md"), "spec\n").expect("write spec");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_dir, mixed_dir.join("src/escape")).expect("symlink");
+
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        let (coding_proj, _) = db
+            .create_project(&json!({
+                "id": "proj-coding",
+                "name": "Coding",
+                "path": coding_dir,
+                "projectMode": "coding"
+            }))
+            .expect("create coding");
+        let (general_proj, _) = db
+            .create_project(&json!({
+                "id": "proj-general",
+                "name": "General",
+                "path": general_dir,
+                "projectMode": "general"
+            }))
+            .expect("create general");
+        let (mixed_proj, _) = db
+            .create_project(&json!({
+                "id": "proj-mixed",
+                "name": "Mixed",
+                "path": mixed_dir,
+                "projectMode": "mixed",
+                "codeScopeGlobs": ["src/**"]
+            }))
+            .expect("create mixed");
+
+        assert!(check_project_allows_code_delegation(&coding_proj, None).is_ok());
+
+        let (gen_st, gen_code, _) = check_project_allows_code_delegation(&general_proj, None)
+            .expect_err("general project must reject code delegation");
+        assert_eq!(gen_st, http::StatusCode::BAD_REQUEST);
+        assert_eq!(gen_code, "general_project_delegation_forbidden");
+
+        let (req_st, req_code, _) = check_project_allows_code_delegation(&mixed_proj, None)
+            .expect_err("mixed without targetPaths must reject");
+        assert_eq!(req_st, http::StatusCode::FORBIDDEN);
+        assert_eq!(req_code, "scope_paths_required");
+
+        let mut missing_globs = mixed_proj.clone();
+        missing_globs.code_scope_globs = None;
+        let (miss_st, miss_code, _) =
+            check_project_allows_code_delegation(&missing_globs, Some(&["src/lib.rs".to_string()]))
+                .expect_err("mixed without globs must reject");
+        assert_eq!(miss_st, http::StatusCode::FORBIDDEN);
+        assert_eq!(miss_code, "outside_code_scope");
+
+        let (out_st, out_code, _) = check_project_allows_code_delegation(
+            &mixed_proj,
+            Some(&["src/lib.rs".to_string(), "docs/spec.md".to_string()]),
+        )
+        .expect_err("mixed with out-of-scope target must reject");
+        assert_eq!(out_st, http::StatusCode::FORBIDDEN);
+        assert_eq!(out_code, "outside_code_scope");
+
+        #[cfg(unix)]
+        {
+            let (esc_st, esc_code, _) = check_project_allows_code_delegation(
+                &mixed_proj,
+                Some(&["src/escape/secret.rs".to_string()]),
+            )
+            .expect_err("mixed symlink escape must reject");
+            assert_eq!(esc_st, http::StatusCode::FORBIDDEN);
+            assert_eq!(esc_code, "path_escape");
+        }
+
+        let (in_st, in_code, _) =
+            check_project_allows_code_delegation(&mixed_proj, Some(&["src/lib.rs".to_string()]))
+                .expect_err("mixed in-scope must fail closed as unenforceable");
+        assert_eq!(in_st, http::StatusCode::FORBIDDEN);
+        assert_eq!(in_code, "mixed_scope_unenforceable");
+
+        assert_eq!(
+            extract_delegation_target_paths(&json!({ "targetPaths": [" src/lib.rs "] }))
+                .expect("valid targetPaths"),
+            Some(vec!["src/lib.rs".to_string()])
+        );
+        assert!(extract_delegation_target_paths(&json!({ "targetPaths": [""] })).is_err());
+        assert!(extract_delegation_target_paths(&json!({ "targetPaths": "src/lib.rs" })).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resubmit_pending_delegation_rechecks_project_mode_and_scope() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-resubmit-mode-recheck-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let repo_dir = dir.join("repo");
+        std::fs::create_dir_all(repo_dir.join("src")).expect("mkdir src");
+        std::fs::write(repo_dir.join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib");
+
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        db.create_project(&json!({
+            "id": "proj-resubmit",
+            "name": "Resubmit",
+            "path": repo_dir,
+            "projectMode": "coding"
+        }))
+        .expect("create coding project");
+        let realtime = Arc::new(Batch4State::default());
+
+        let cases = [
+            (
+                "general",
+                json!({ "projectMode": "general" }),
+                None,
+                "general_project_delegation_forbidden",
+            ),
+            (
+                "mixed_missing_paths",
+                json!({ "projectMode": "mixed", "codeScopeGlobs": ["src/**"] }),
+                None,
+                "scope_paths_required",
+            ),
+            (
+                "mixed_outside_scope",
+                json!({ "projectMode": "mixed", "codeScopeGlobs": ["src/**"] }),
+                Some(vec!["docs/spec.md".to_string()]),
+                "outside_code_scope",
+            ),
+            (
+                "mixed_in_scope",
+                json!({ "projectMode": "mixed", "codeScopeGlobs": ["src/**"] }),
+                Some(vec!["src/lib.rs".to_string()]),
+                "mixed_scope_unenforceable",
+            ),
+        ];
+
+        for (label, patch, target_paths, expected_code) in cases {
+            db.update_project("proj-resubmit", &json!({ "projectMode": "coding" }))
+                .expect("reset project to coding");
+            let step_id = new_delegation_step_id();
+            let origin = DelegationOrigin::Bot {
+                bot_id: "bot-resubmit".to_string(),
+                conversation_id: None,
+            };
+            let run_id = delegation_run_id(&origin, &step_id);
+            let request_id = af_delegation_request_id(&run_id, &step_id);
+            let start_body = json!({
+                "project": "proj-resubmit",
+                "requestId": request_id,
+                "origin": delegation_core_origin(&step_id),
+                "title": label,
+                "task": "code task",
+                "managed": false,
+            });
+            let submit_json = match target_paths.as_ref() {
+                Some(paths) => json!({ "startBody": start_body, "targetPaths": paths }),
+                None => json!({ "startBody": start_body }),
+            };
+            let rec = db
+                .submit_af_delegation(
+                    &CreateAfDelegationInput {
+                        delegation_id: None,
+                        request_id,
+                        bot_id: "bot-resubmit".to_string(),
+                        run_id,
+                        step_id,
+                        repo_id: "proj-resubmit".to_string(),
+                        task: "code task".to_string(),
+                        taint: false,
+                        af_run_id: None,
+                        status: AF_DELEGATION_STATUS_PENDING.to_string(),
+                        receipt_json: None,
+                    },
+                    &submit_json,
+                    None,
+                )
+                .expect("enqueue pending coding delegation");
+
+            db.update_project("proj-resubmit", &patch)
+                .expect("change project mode after enqueue");
+
+            resubmit_pending_delegation(
+                &db,
+                &realtime,
+                &dir,
+                rec.clone(),
+                origin,
+                start_body,
+                None,
+            )
+            .await;
+
+            let updated = db
+                .get_af_delegation(&rec.delegation_id)
+                .expect("load updated delegation");
+            assert_eq!(updated.status, AF_DELEGATION_STATUS_FAILED, "{label}");
+            assert_eq!(
+                updated
+                    .receipt_json
+                    .as_ref()
+                    .and_then(|v| v.get("reason"))
+                    .and_then(Value::as_str),
+                Some(expected_code),
+                "{label}: {:?}",
+                updated.receipt_json
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

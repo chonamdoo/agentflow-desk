@@ -110,8 +110,8 @@ class AppNavigationContractTest {
             ).forEach {
                 add(PrimaryUiLabels.botRoleLabelKo(it))
             }
-            assertEquals("코드 정원사", PrimaryUiLabels.botRoleLabelKo("codebase-gardener"))
-            assertEquals("코드 정원사", PrimaryUiLabels.botRoleLabelKo("codebase_gardener"))
+            assertEquals("프로젝트 개선", PrimaryUiLabels.botRoleLabelKo("codebase-gardener"))
+            assertEquals("프로젝트 개선", PrimaryUiLabels.botRoleLabelKo("codebase_gardener"))
             listOf("mobile:standard", "mobile:readonly").forEach {
                 val localized = PrimaryUiLabels.mobileScopeLabelKo(it)
                 assertFalse("Raw wire scope leaked: $localized", localized.contains("mobile:"))

@@ -46,7 +46,7 @@ pub fn provision_missing(db: &DeskDb, projects: &[Value]) -> Result<(), DbError>
                 db.restore_registered_project(&existing.id)?;
             }
         } else if !ids.contains(id) {
-            db.create_project(&json!({"id": id, "path": path}))?;
+            db.create_project(&json!({"id": id, "path": path, "projectMode": "coding"}))?;
             paths.insert(key, None);
         }
     }
@@ -68,7 +68,7 @@ impl Registry {
         let Some(rows) = ProjectionReader::for_data_dir(dir).registered_projects()? else {
             return Self::local(db, archived);
         };
-        Self::from_rows(db, rows.into_iter(), archived)
+        Self::from_rows(db, rows.into_iter(), archived, true)
     }
 
     pub fn aliases(db: &DeskDb) -> Result<Self, DbError> {
@@ -78,7 +78,7 @@ impl Registry {
         let Some(rows) = ProjectionReader::for_data_dir(dir).registered_projects()? else {
             return Ok(Self::default());
         };
-        let mut registry = Self::from_rows(db, rows.into_iter(), true)?;
+        let mut registry = Self::from_rows(db, rows.into_iter(), true, false)?;
         registry.projects = Vec::new();
         Ok(registry)
     }
@@ -90,7 +90,7 @@ impl Registry {
         let Some(rows) = ProjectionReader::for_data_dir(dir).registered_projects()? else {
             return Ok(None);
         };
-        let registry = Self::from_rows(db, rows.into_iter(), true)?;
+        let registry = Self::from_rows(db, rows.into_iter(), true, false)?;
         if let Some(public) = registry.public.get(stored) {
             return Ok(Some(public.clone()));
         }
@@ -119,16 +119,28 @@ impl Registry {
                 p["path"].as_str().unwrap_or_default().to_owned(),
             )
         });
-        Self::from_rows(db, rows, false)
+        Self::from_rows(db, rows, false, true)
     }
 
     fn from_rows(
         db: &DeskDb,
         rows: impl ExactSizeIterator<Item = (String, String)>,
         archived: bool,
+        include_general: bool,
     ) -> Result<Self, DbError> {
         if rows.len() == 0 {
-            return Ok(Self::default());
+            if !include_general {
+                return Ok(Self::default());
+            }
+            let projects = db
+                .list_projects(archived)?
+                .into_iter()
+                .filter(|p| p.project_mode == af_desk_db::models::ProjectMode::General)
+                .collect();
+            return Ok(Self {
+                projects,
+                ..Self::default()
+            });
         }
         let stored = db.list_projects(true)?;
         let ids: HashMap<_, _> = stored
@@ -166,20 +178,34 @@ impl Registry {
                 result.projects.push(project);
             }
         }
+        if include_general {
+            for project in stored.into_iter().flatten() {
+                if project.project_mode == af_desk_db::models::ProjectMode::General
+                    && (archived || project.archived_at.is_none())
+                {
+                    result.projects.push(project);
+                }
+            }
+        }
         Ok(result)
     }
 
     pub fn register(db: &DeskDb, project: &Value) -> Result<(), DbError> {
         let id = project["id"].as_str().ok_or_else(ambiguous)?;
         let path = project["path"].as_str().ok_or_else(ambiguous)?;
-        let view = Self::from_rows(db, std::iter::once((id.to_owned(), path.to_owned())), true)?;
+        let view = Self::from_rows(
+            db,
+            std::iter::once((id.to_owned(), path.to_owned())),
+            true,
+            false,
+        )?;
         match view.projects.first() {
             Some(p) if p.archived_at.is_some() => {
                 db.restore_registered_project(view.storage.get(id).map_or(id, String::as_str))?;
             }
             Some(_) => {}
             None => {
-                db.create_project(&json!({"id": id, "path": path}))?;
+                db.create_project(&json!({"id": id, "path": path, "projectMode": "coding"}))?;
             }
         }
         Ok(())
@@ -464,6 +490,82 @@ mod tests {
             None
         );
         assert_eq!(Registry::verified_public_id(&db, "missing").unwrap(), None);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_mode_registry_includes_general_without_af_registration() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-registry-general-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let coding_path = dir.join("coding-repo");
+        let general_path = dir.join("general-notes");
+        let archived_general_path = dir.join("archived-notes");
+        let unreg_coding_path = dir.join("unreg-coding");
+        std::fs::create_dir_all(&coding_path).unwrap();
+        std::fs::create_dir_all(&general_path).unwrap();
+        std::fs::create_dir_all(&archived_general_path).unwrap();
+        std::fs::create_dir_all(&unreg_coding_path).unwrap();
+
+        let db = DeskDb::open(
+            &dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .unwrap();
+        db.create_project(
+            &json!({ "id": "p-coding", "path": coding_path, "projectMode": "coding" }),
+        )
+        .unwrap();
+        db.create_project(
+            &json!({ "id": "p-general", "path": general_path, "projectMode": "general" }),
+        )
+        .unwrap();
+        db.create_project(
+            &json!({ "id": "p-arch", "path": archived_general_path, "projectMode": "general" }),
+        )
+        .unwrap();
+        db.archive_project("p-arch").unwrap();
+        db.create_project(
+            &json!({ "id": "p-unreg-code", "path": unreg_coding_path, "projectMode": "coding" }),
+        )
+        .unwrap();
+
+        let empty_snap = Registry::snapshot(&db, Some(&json!({ "projects": [] }))).unwrap();
+        let empty_ids: Vec<&str> = empty_snap.projects.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(empty_ids, vec!["p-general"]);
+
+        let applied = af_desk_db::ProjectionWriter::for_data_dir(&dir)
+            .apply_snapshot_value(&json!({
+                "schema": "af-board/1",
+                "projects": [
+                    { "id": "p-coding", "path": coding_path, "board": { "runs": [] } }
+                ]
+            }))
+            .unwrap();
+        assert!(applied.is_complete());
+
+        let loaded = Registry::load(&db, false).unwrap();
+        let loaded_ids: HashSet<&str> = loaded.projects.iter().map(|p| p.id.as_str()).collect();
+        assert!(loaded_ids.contains("p-coding"));
+        assert!(loaded_ids.contains("p-general"));
+        assert!(!loaded_ids.contains("p-arch"));
+        assert!(!loaded_ids.contains("p-unreg-code"));
+
+        let loaded_arch = Registry::load(&db, true).unwrap();
+        let arch_ids: HashSet<&str> = loaded_arch.projects.iter().map(|p| p.id.as_str()).collect();
+        assert!(arch_ids.contains("p-arch"));
+
+        assert_eq!(
+            Registry::verified_public_id(&db, "p-general").unwrap(),
+            None
+        );
+        assert_eq!(
+            Registry::verified_public_id(&db, "p-coding").unwrap(),
+            Some("p-coding".to_string())
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

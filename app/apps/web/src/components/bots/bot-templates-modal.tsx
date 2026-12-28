@@ -9,6 +9,7 @@ import {
   ToneBadge,
 } from "./bot-design-tokens";
 import { BotImportPanel } from "./bot-import-panel";
+import { matchesPackSearchAlias } from "./bot-pack-copy";
 import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import {
   type BotTemplateCategory,
@@ -129,7 +130,8 @@ export function BotTemplatesModal({
         return (
           bot.name.toLowerCase().includes(q) ||
           bot.role.toLowerCase().includes(q) ||
-          bot.botId.toLowerCase().includes(q)
+          bot.botId.toLowerCase().includes(q) ||
+          (bot.originTemplateId ? matchesPackSearchAlias(bot.originTemplateId, q) : false)
         );
       })
     : [];
@@ -141,7 +143,8 @@ export function BotTemplatesModal({
           return (
             tpl.titleKo.toLowerCase().includes(q) ||
             tpl.summaryKo.toLowerCase().includes(q) ||
-            tpl.templateId.toLowerCase().includes(q)
+            tpl.templateId.toLowerCase().includes(q) ||
+            matchesPackSearchAlias(tpl.templateId, q)
           );
         }
         return true;
