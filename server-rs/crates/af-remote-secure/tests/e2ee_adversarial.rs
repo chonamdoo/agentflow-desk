@@ -2,16 +2,16 @@ use af_protocol::{
     REMOTE_CHALLENGE_LEN, REMOTE_CONTROL_FRAME_MAX_BYTES, REMOTE_HANDSHAKE_HASH_LEN,
     REMOTE_INNER_CHUNK_MAX_BYTES, REMOTE_PROTOCOL_VERSION, REMOTE_REPLAY_WINDOW_SIZE,
     REMOTE_RESUMPTION_TICKET_TTL_SECS, REMOTE_SESSION_ID_LEN, RedactedArray, RedactedBytes,
-    RemoteAuthOkPayload, RemoteAuthPayload, RemoteDirection, RemoteFrameKind, RemoteResumePayload,
-    RemoteRole,
+    RemoteAuthOkPayload, RemoteAuthPayload, RemoteDirection, RemoteFrameKind,
+    RemoteResumeOkPayload, RemoteResumePayload, RemoteRole,
 };
 use af_remote_secure::{
     AuthExpectation, AuthVerifyParams, DeviceAllowlist, HandoverCoordinator, HostPin,
     IdentityKeypair, NoiseInitiator, NoiseResponder, NoiseStaticKeypair, PairedDeviceRecord,
-    RekeyPolicy, ResumptionTicketIssuer, ResumptionTicketKey, SecureError, SecureTransport,
-    SequenceTracker, TicketIssueRequest, TicketScope, TransportAad, UnauthenticatedTransport,
-    auth_signing_transcript, build_prologue, resume_signing_transcript, verify_auth_payload,
-    verify_resume_signature,
+    RekeyPolicy, ResumeOkExpectation, ResumptionTicketIssuer, ResumptionTicketKey, SecureError,
+    SecureTransport, SequenceTracker, TicketIssueRequest, TicketScope, TransportAad,
+    UnauthenticatedTransport, auth_signing_transcript, build_prologue, resume_signing_transcript,
+    verify_auth_payload, verify_resume_signature,
 };
 
 struct TestFixture {
@@ -121,6 +121,32 @@ impl TestFixture {
         auth
     }
 
+    fn signed_resume(
+        &self,
+        handshake_hash: [u8; REMOTE_HANDSHAKE_HASH_LEN],
+        ticket: af_protocol::RemoteResumptionTicketEnvelope,
+        last_client_seq: u64,
+        last_server_seq: u64,
+    ) -> RemoteResumePayload {
+        let mut resume = RemoteResumePayload {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: self.host_id.clone(),
+            host_key_epoch: self.host_key_epoch,
+            device_id: self.device_id.clone(),
+            device_key_epoch: 1,
+            permission_epoch: 1,
+            role: RemoteRole::MobileStandard,
+            ticket,
+            last_client_seq,
+            last_server_seq,
+            noise_handshake_hash: RedactedArray(handshake_hash),
+            signature: RedactedBytes(Vec::new()),
+        };
+        let transcript = resume_signing_transcript(&resume).unwrap();
+        resume.signature = RedactedBytes(self.device_identity.sign(&transcript).unwrap().to_vec());
+        resume
+    }
+
     fn handshake(
         &self,
         session_id: [u8; REMOTE_SESSION_ID_LEN],
@@ -136,7 +162,7 @@ impl TestFixture {
         let challenge = [0x42; REMOTE_CHALLENGE_LEN];
         let auth = self.signed_auth(handshake_hash, "conn-1", 1, challenge);
         let peer = self.allowlist.get(&self.device_id).unwrap();
-        let server = server_unauth
+        let mut server = server_unauth
             .complete_auth(
                 &auth,
                 &AuthExpectation {
@@ -162,15 +188,25 @@ impl TestFixture {
             server_seq: 0,
             resumption_ticket: None,
         };
-        let client = client_unauth
+        let auth_ok_ct = server
+            .encrypt_frame(
+                RemoteFrameKind::AuthOk,
+                0,
+                0,
+                &auth_ok.encode().unwrap(),
+                now_secs,
+            )
+            .unwrap();
+        let (client, decrypted_auth_ok) = client_unauth
             .complete_initiator_auth_ok(
-                &auth_ok,
+                &auth_ok_ct,
                 &self.host_id,
                 self.host_key_epoch,
                 &self.device_id,
                 1,
             )
             .unwrap();
+        assert_eq!(decrypted_auth_ok, auth_ok);
         (client, server, handshake_hash)
     }
 }
@@ -230,19 +266,24 @@ fn pre_auth_blocks_business_frames_and_completes_typestate_handshake() {
         resumption_ticket: None,
     };
     let auth_ok_ct = server
-        .encrypt_frame(RemoteFrameKind::AuthOk, 0, 0, b"auth-ok-payload", 1_000)
+        .encrypt_frame(
+            RemoteFrameKind::AuthOk,
+            0,
+            0,
+            &auth_ok.encode().unwrap(),
+            1_000,
+        )
         .unwrap();
-    let auth_ok_frame = client_unauth.decrypt_control_frame(&auth_ok_ct).unwrap();
-    assert_eq!(auth_ok_frame.header.kind, RemoteFrameKind::AuthOk);
-    let mut client = client_unauth
+    let (mut client, decrypted_auth_ok) = client_unauth
         .complete_initiator_auth_ok(
-            &auth_ok,
+            &auth_ok_ct,
             &fixture.host_id,
             fixture.host_key_epoch,
             &fixture.device_id,
             1,
         )
         .unwrap();
+    assert_eq!(decrypted_auth_ok, auth_ok);
 
     let (mut rogue_client, mut victim_server, _) =
         fixture.handshake([0x12; REMOTE_SESSION_ID_LEN], 1_000, RekeyPolicy::default());
@@ -259,8 +300,16 @@ fn pre_auth_blocks_business_frames_and_completes_typestate_handshake() {
         Err(SecureError::DecryptFailed)
     );
     assert!(server_unauth2.is_closed());
+    assert_eq!(
+        server_unauth2.handshake_hash(),
+        &[0u8; REMOTE_HANDSHAKE_HASH_LEN]
+    );
     client_unauth2.close();
     assert!(client_unauth2.is_closed());
+    assert_eq!(
+        client_unauth2.handshake_hash(),
+        &[0u8; REMOTE_HANDSHAKE_HASH_LEN]
+    );
     assert!(victim_server.decrypt_frame(&forged_ct).is_ok());
 
     assert_eq!(client.sending_nonce(), 1);
@@ -668,12 +717,22 @@ fn truncated_and_oversized_frames_rejected() {
 #[test]
 fn deterministic_rekey_and_age_based_rekey_control_frame() {
     let fixture = TestFixture::new();
-    let policy = RekeyPolicy {
+    let msg_policy = RekeyPolicy {
         max_messages: 2,
         max_bytes: 1_024,
         max_age_secs: 30,
     };
-    let (mut client, mut server, _) = fixture.handshake([0x44; REMOTE_SESSION_ID_LEN], 100, policy);
+    let (mut client, mut server, _) =
+        fixture.handshake([0x44; REMOTE_SESSION_ID_LEN], 100, msg_policy);
+
+    assert_eq!(
+        client.encrypt_frame(RemoteFrameKind::Rekey, 0, 0, &2u64.to_be_bytes(), 100),
+        Err(SecureError::FrameTypeMismatch)
+    );
+    assert_eq!(
+        SecureError::FrameTypeMismatch.to_string(),
+        "unexpected decrypted frame type"
+    );
 
     let m1 = client
         .encrypt_frame(RemoteFrameKind::WsText, 0, 1, b"m1", 100)
@@ -685,20 +744,20 @@ fn deterministic_rekey_and_age_based_rekey_control_frame() {
         client.encrypt_frame(RemoteFrameKind::WsText, 0, 1, b"m3", 100),
         Err(SecureError::RekeyRequired)
     );
-
     assert_eq!(server.decrypt_frame(&m1).unwrap().payload, b"m1");
     assert_eq!(server.decrypt_frame(&m2).unwrap().payload, b"m2");
 
     let nonce_before = client.sending_nonce();
-    assert_eq!(client.rekey_outgoing(101).unwrap(), 2);
-    assert_eq!(client.sending_nonce(), nonce_before);
+    let (rekey_msg_ct, epoch2) = client.initiate_rekey(101).unwrap();
+    assert_eq!(epoch2, 2);
+    assert_eq!(client.sending_nonce(), nonce_before + 1);
+    let rekey_msg_frame = server.decrypt_frame(&rekey_msg_ct).unwrap();
+    assert_eq!(rekey_msg_frame.header.kind, RemoteFrameKind::Rekey);
+    assert_eq!(server.recv_epoch(), 2);
+
     let m3 = client
         .encrypt_frame(RemoteFrameKind::WsText, 0, 1, b"m3", 101)
         .unwrap();
-    assert_eq!(client.sending_nonce(), nonce_before + 1);
-
-    assert_eq!(server.decrypt_frame(&m3), Err(SecureError::RekeyRequired));
-    assert_eq!(server.rekey_incoming().unwrap(), 2);
     assert_eq!(server.decrypt_frame(&m3).unwrap().payload, b"m3");
 
     assert_eq!(
@@ -706,18 +765,137 @@ fn deterministic_rekey_and_age_based_rekey_control_frame() {
         Err(SecureError::RekeyRequired)
     );
 
-    let (rekey_ct, new_epoch) = client.initiate_rekey(131).unwrap();
-    assert_eq!(new_epoch, 3);
-    let rekey_frame = server.decrypt_frame(&rekey_ct).unwrap();
-    assert_eq!(rekey_frame.header.kind, RemoteFrameKind::Rekey);
+    let (rekey_age_ct, epoch3) = client.initiate_rekey(131).unwrap();
+    assert_eq!(epoch3, 3);
+    let rekey_age_frame = server.decrypt_frame(&rekey_age_ct).unwrap();
+    assert_eq!(rekey_age_frame.header.kind, RemoteFrameKind::Rekey);
     assert_eq!(server.recv_epoch(), 3);
-    let after_rekey = client
+    let after_age_rekey = client
         .encrypt_frame(RemoteFrameKind::WsText, 0, 1, b"epoch-3", 132)
         .unwrap();
     assert_eq!(
-        server.decrypt_frame(&after_rekey).unwrap().payload,
+        server.decrypt_frame(&after_age_rekey).unwrap().payload,
         b"epoch-3"
     );
+
+    let byte_policy = RekeyPolicy {
+        max_messages: 100,
+        max_bytes: 1_024,
+        max_age_secs: 60,
+    };
+    let (mut bclient, mut bserver, _) =
+        fixture.handshake([0x45; REMOTE_SESSION_ID_LEN], 200, byte_policy);
+    let chunk_a = vec![0x11u8; 512];
+    let chunk_b = vec![0x22u8; 512];
+    let b1 = bclient
+        .encrypt_frame(RemoteFrameKind::HttpData, 0, 1, &chunk_a, 200)
+        .unwrap();
+    let b2 = bclient
+        .encrypt_frame(RemoteFrameKind::HttpData, 0, 1, &chunk_b, 200)
+        .unwrap();
+    assert_eq!(
+        bclient.encrypt_frame(RemoteFrameKind::HttpData, 0, 1, b"x", 200),
+        Err(SecureError::RekeyRequired)
+    );
+    assert_eq!(bserver.decrypt_frame(&b1).unwrap().payload, chunk_a);
+    assert_eq!(bserver.decrypt_frame(&b2).unwrap().payload, chunk_b);
+
+    let (rekey_byte_ct, b_epoch2) = bclient.initiate_rekey(201).unwrap();
+    assert_eq!(b_epoch2, 2);
+    let rekey_byte_frame = bserver.decrypt_frame(&rekey_byte_ct).unwrap();
+    assert_eq!(rekey_byte_frame.header.kind, RemoteFrameKind::Rekey);
+    assert_eq!(bserver.recv_epoch(), 2);
+    let b3 = bclient
+        .encrypt_frame(RemoteFrameKind::HttpData, 0, 1, b"after-bytes", 202)
+        .unwrap();
+    assert_eq!(bserver.decrypt_frame(&b3).unwrap().payload, b"after-bytes");
+
+    let peer = fixture.allowlist.get(&fixture.device_id).unwrap();
+    let permissive = RekeyPolicy {
+        max_messages: 10,
+        max_bytes: 1_024,
+        max_age_secs: 60,
+    };
+    let strict = RekeyPolicy {
+        max_messages: 1,
+        max_bytes: 1_024,
+        max_age_secs: 60,
+    };
+    let mut init = NoiseInitiator::new(&fixture.device_noise, fixture.host_pin.clone()).unwrap();
+    let msg1 = init.write_msg1().unwrap();
+    let resp = NoiseResponder::new(
+        &fixture.host_noise,
+        fixture.host_id.clone(),
+        fixture.host_key_epoch,
+    )
+    .unwrap();
+    let (vresp, _) = resp.read_msg1(&msg1, &fixture.allowlist).unwrap();
+    let (msg2, s_unauth, s_hash) = vresp
+        .write_msg2([0x46; REMOTE_SESSION_ID_LEN], 1, 300, strict)
+        .unwrap();
+    let (c_unauth, c_hash) = init
+        .read_msg2(&msg2, [0x46; REMOTE_SESSION_ID_LEN], 1, 300, permissive)
+        .unwrap();
+    assert_eq!(c_hash, s_hash);
+    let challenge = [0x51; REMOTE_CHALLENGE_LEN];
+    let auth = fixture.signed_auth(c_hash, "conn-asym", 1, challenge);
+    let mut strict_server = s_unauth
+        .complete_auth(
+            &auth,
+            &AuthExpectation {
+                host_id: &fixture.host_id,
+                host_key_epoch: fixture.host_key_epoch,
+                connection_id: "conn-asym",
+                session_generation: 1,
+                challenge: &challenge,
+                peer_device: peer,
+                now_ms: 5_000,
+            },
+        )
+        .unwrap();
+    let auth_ok = RemoteAuthOkPayload {
+        protocol_version: REMOTE_PROTOCOL_VERSION,
+        host_id: fixture.host_id.clone(),
+        host_key_epoch: fixture.host_key_epoch,
+        device_id: fixture.device_id.clone(),
+        device_key_epoch: 1,
+        role: RemoteRole::MobileStandard,
+        allowed_project_ids: vec!["proj-1".to_owned()],
+        connection_generation: 1,
+        server_seq: 0,
+        resumption_ticket: None,
+    };
+    let auth_ok_ct = strict_server
+        .encrypt_frame(
+            RemoteFrameKind::AuthOk,
+            0,
+            0,
+            &auth_ok.encode().unwrap(),
+            300,
+        )
+        .unwrap();
+    let (mut perm_client, _) = c_unauth
+        .complete_initiator_auth_ok(
+            &auth_ok_ct,
+            &fixture.host_id,
+            fixture.host_key_epoch,
+            &fixture.device_id,
+            1,
+        )
+        .unwrap();
+    let f1 = perm_client
+        .encrypt_frame(RemoteFrameKind::WsText, 0, 1, b"first", 300)
+        .unwrap();
+    assert_eq!(strict_server.decrypt_frame(&f1).unwrap().payload, b"first");
+    let f2 = perm_client
+        .encrypt_frame(RemoteFrameKind::WsText, 0, 1, b"no-rekey", 300)
+        .unwrap();
+    assert_eq!(
+        strict_server.decrypt_frame(&f2),
+        Err(SecureError::RekeyRequired)
+    );
+    assert!(strict_server.is_closed());
+    assert_eq!(strict_server.session_id(), &[0u8; REMOTE_SESSION_ID_LEN]);
 }
 
 #[test]
@@ -1010,5 +1188,264 @@ fn sequence_tracker_rejects_replay_and_out_of_window() {
     assert_eq!(
         tracker.accept(100 - REMOTE_REPLAY_WINDOW_SIZE + 1),
         Err(SecureError::ReplayDetected)
+    );
+}
+
+#[test]
+fn typestate_resume_consumes_ticket_and_initiator_decrypts_server_ok() {
+    let fixture = TestFixture::new();
+    let key = ResumptionTicketKey::from_bytes([0x61; 32]).unwrap();
+    let mut issuer = ResumptionTicketIssuer::new(
+        fixture.host_id.clone(),
+        key,
+        REMOTE_RESUMPTION_TICKET_TTL_SECS,
+    )
+    .unwrap();
+    let peer = fixture.allowlist.get(&fixture.device_id).unwrap();
+
+    let ticket = issuer
+        .issue_ticket(TicketIssueRequest {
+            device_id: &fixture.device_id,
+            host_key_epoch: fixture.host_key_epoch,
+            device_key_epoch: 1,
+            permission_epoch: 1,
+            role: RemoteRole::MobileStandard,
+            client_seq: 4,
+            server_seq: 9,
+            now_ms: 1_000,
+        })
+        .unwrap();
+
+    let (mut bad_sig_c, bad_sig_s, bad_sig_hash) = fixture.unauthenticated_handshake(
+        [0x71; REMOTE_SESSION_ID_LEN],
+        1_000,
+        RekeyPolicy::default(),
+    );
+    let mut bad_sig_resume = fixture.signed_resume(bad_sig_hash, ticket.clone(), 4, 9);
+    bad_sig_resume.signature.0[0] ^= 0xff;
+    let bad_sig_ct = bad_sig_c
+        .encrypt_control_frame(
+            RemoteFrameKind::Resume,
+            &bad_sig_resume.encode().unwrap(),
+            1_000,
+        )
+        .unwrap();
+    assert_eq!(
+        bad_sig_s
+            .complete_resume(
+                &bad_sig_ct,
+                &fixture.host_id,
+                fixture.host_key_epoch,
+                peer,
+                &mut issuer,
+                2_000,
+            )
+            .unwrap_err(),
+        SecureError::SignatureInvalid
+    );
+    assert_eq!(issuer.consumed_count(), 0);
+
+    let (mut client_unauth, server_unauth, resume_hash) = fixture.unauthenticated_handshake(
+        [0x72; REMOTE_SESSION_ID_LEN],
+        1_000,
+        RekeyPolicy::default(),
+    );
+    let resume = fixture.signed_resume(resume_hash, ticket.clone(), 4, 9);
+    let resume_ct = client_unauth
+        .encrypt_control_frame(RemoteFrameKind::Resume, &resume.encode().unwrap(), 1_000)
+        .unwrap();
+    let (mut server, decoded_resume, verified_ticket) = server_unauth
+        .complete_resume(
+            &resume_ct,
+            &fixture.host_id,
+            fixture.host_key_epoch,
+            peer,
+            &mut issuer,
+            2_000,
+        )
+        .unwrap();
+    assert_eq!(decoded_resume.last_client_seq, 4);
+    assert_eq!(verified_ticket.server_seq, 9);
+    assert_eq!(issuer.consumed_count(), 1);
+
+    let next_ticket = issuer
+        .issue_ticket(TicketIssueRequest {
+            device_id: &fixture.device_id,
+            host_key_epoch: fixture.host_key_epoch,
+            device_key_epoch: 1,
+            permission_epoch: 1,
+            role: RemoteRole::MobileStandard,
+            client_seq: 5,
+            server_seq: 10,
+            now_ms: 2_000,
+        })
+        .unwrap();
+    let resume_ok = RemoteResumeOkPayload {
+        protocol_version: REMOTE_PROTOCOL_VERSION,
+        connection_generation: 2,
+        acked_client_seq: 4,
+        server_seq: 9,
+        resync_required: false,
+        next_ticket: next_ticket.clone(),
+    };
+    let resume_ok_ct = server
+        .encrypt_frame(
+            RemoteFrameKind::ResumeOk,
+            0,
+            0,
+            &resume_ok.encode().unwrap(),
+            1_000,
+        )
+        .unwrap();
+    let (mut client, decoded_resume_ok) = client_unauth
+        .complete_initiator_resume_ok(
+            &resume_ok_ct,
+            &ResumeOkExpectation {
+                host_id: &fixture.host_id,
+                host_key_epoch: fixture.host_key_epoch,
+                device_id: &fixture.device_id,
+                device_key_epoch: 1,
+                permission_epoch: 1,
+                role: RemoteRole::MobileStandard,
+            },
+        )
+        .unwrap();
+    assert_eq!(decoded_resume_ok, resume_ok);
+    let data_ct = client
+        .encrypt_frame(RemoteFrameKind::Ping, 0, 0, b"resumed-ping", 1_001)
+        .unwrap();
+    assert_eq!(
+        server.decrypt_frame(&data_ct).unwrap().payload,
+        b"resumed-ping"
+    );
+
+    let (mut replay_c, replay_s, replay_hash) = fixture.unauthenticated_handshake(
+        [0x73; REMOTE_SESSION_ID_LEN],
+        1_000,
+        RekeyPolicy::default(),
+    );
+    let replay_resume = fixture.signed_resume(replay_hash, ticket.clone(), 4, 9);
+    let replay_ct = replay_c
+        .encrypt_control_frame(
+            RemoteFrameKind::Resume,
+            &replay_resume.encode().unwrap(),
+            1_000,
+        )
+        .unwrap();
+    assert_eq!(
+        replay_s
+            .complete_resume(
+                &replay_ct,
+                &fixture.host_id,
+                fixture.host_key_epoch,
+                peer,
+                &mut issuer,
+                2_500,
+            )
+            .unwrap_err(),
+        SecureError::TicketReplayed
+    );
+
+    let (mut epoch_c, epoch_s, epoch_hash) = fixture.unauthenticated_handshake(
+        [0x74; REMOTE_SESSION_ID_LEN],
+        1_000,
+        RekeyPolicy::default(),
+    );
+    let epoch_resume = fixture.signed_resume(epoch_hash, next_ticket.clone(), 5, 10);
+    let epoch_ct = epoch_c
+        .encrypt_control_frame(
+            RemoteFrameKind::Resume,
+            &epoch_resume.encode().unwrap(),
+            1_000,
+        )
+        .unwrap();
+    let mut bumped_peer = peer.clone();
+    bumped_peer.permission_epoch = 2;
+    assert_eq!(
+        epoch_s
+            .complete_resume(
+                &epoch_ct,
+                &fixture.host_id,
+                fixture.host_key_epoch,
+                &bumped_peer,
+                &mut issuer,
+                2_600,
+            )
+            .unwrap_err(),
+        SecureError::PermissionEpochMismatch
+    );
+
+    let (missing_c, _missing_s, _) = fixture.unauthenticated_handshake(
+        [0x75; REMOTE_SESSION_ID_LEN],
+        1_000,
+        RekeyPolicy::default(),
+    );
+    assert_eq!(
+        missing_c
+            .complete_initiator_auth_ok(
+                &[],
+                &fixture.host_id,
+                fixture.host_key_epoch,
+                &fixture.device_id,
+                1,
+            )
+            .unwrap_err(),
+        SecureError::DecryptFailed
+    );
+
+    let (wrong_kind_c, mut wrong_kind_s, _) = fixture.unauthenticated_handshake(
+        [0x76; REMOTE_SESSION_ID_LEN],
+        1_000,
+        RekeyPolicy::default(),
+    );
+    let wrong_ok_ct = wrong_kind_s
+        .encrypt_control_frame(
+            RemoteFrameKind::ResumeOk,
+            &resume_ok.encode().unwrap(),
+            1_000,
+        )
+        .unwrap();
+    assert_eq!(
+        wrong_kind_c
+            .complete_initiator_auth_ok(
+                &wrong_ok_ct,
+                &fixture.host_id,
+                fixture.host_key_epoch,
+                &fixture.device_id,
+                1,
+            )
+            .unwrap_err(),
+        SecureError::FrameTypeMismatch
+    );
+
+    let (tampered_c, mut tampered_s, _) = fixture.unauthenticated_handshake(
+        [0x77; REMOTE_SESSION_ID_LEN],
+        1_000,
+        RekeyPolicy::default(),
+    );
+    let mut tampered_ct = tampered_s
+        .encrypt_control_frame(
+            RemoteFrameKind::ResumeOk,
+            &resume_ok.encode().unwrap(),
+            1_000,
+        )
+        .unwrap();
+    let tail = tampered_ct.len() - 1;
+    tampered_ct[tail] ^= 0x01;
+    assert_eq!(
+        tampered_c
+            .complete_initiator_resume_ok(
+                &tampered_ct,
+                &ResumeOkExpectation {
+                    host_id: &fixture.host_id,
+                    host_key_epoch: fixture.host_key_epoch,
+                    device_id: &fixture.device_id,
+                    device_key_epoch: 1,
+                    permission_epoch: 1,
+                    role: RemoteRole::MobileStandard,
+                },
+            )
+            .unwrap_err(),
+        SecureError::DecryptFailed
     );
 }

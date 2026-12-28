@@ -37,7 +37,7 @@ pub enum SecureError {
     DecryptFailed,
     #[error("transport encryption failed")]
     EncryptFailed,
-    #[error("frame type does not match authenticated AAD")]
+    #[error("unexpected decrypted frame type")]
     FrameTypeMismatch,
     #[error("replayed or duplicate sequence number")]
     ReplayDetected,

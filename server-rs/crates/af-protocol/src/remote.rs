@@ -672,6 +672,25 @@ impl fmt::Debug for RemoteEnvelope {
     }
 }
 
+fn encode_json_bounded<T>(
+    value: &T,
+    max_bytes: usize,
+    kind: &'static str,
+) -> Result<Vec<u8>, RemoteWireError>
+where
+    T: Serialize,
+{
+    let encoded = serde_json::to_vec(value).map_err(|_| RemoteWireError::InvalidField(kind))?;
+    if encoded.len() > max_bytes {
+        return Err(RemoteWireError::FrameTooLarge {
+            kind,
+            len: encoded.len(),
+            max: max_bytes,
+        });
+    }
+    Ok(encoded)
+}
+
 fn decode_json_bounded<T>(
     bytes: &[u8],
     max_bytes: usize,
@@ -905,6 +924,17 @@ pub struct RemoteAuthOkPayload {
 }
 
 impl RemoteAuthOkPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, RemoteWireError> {
+        self.validate()?;
+        encode_json_bounded(self, REMOTE_CONTROL_FRAME_MAX_BYTES, "auth_ok")
+    }
+
+    pub fn decode_and_validate(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        let payload: Self = decode_json_bounded(bytes, REMOTE_CONTROL_FRAME_MAX_BYTES, "auth_ok")?;
+        payload.validate()?;
+        Ok(payload)
+    }
+
     pub fn validate(&self) -> Result<(), RemoteWireError> {
         if self.protocol_version != REMOTE_PROTOCOL_VERSION {
             return Err(RemoteWireError::UnsupportedVersion(self.protocol_version));
@@ -946,6 +976,17 @@ pub struct RemoteResumePayload {
 }
 
 impl RemoteResumePayload {
+    pub fn encode(&self) -> Result<Vec<u8>, RemoteWireError> {
+        self.validate()?;
+        encode_json_bounded(self, REMOTE_CONTROL_FRAME_MAX_BYTES, "resume")
+    }
+
+    pub fn decode_and_validate(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        let payload: Self = decode_json_bounded(bytes, REMOTE_CONTROL_FRAME_MAX_BYTES, "resume")?;
+        payload.validate()?;
+        Ok(payload)
+    }
+
     pub fn validate(&self) -> Result<(), RemoteWireError> {
         if self.protocol_version != REMOTE_PROTOCOL_VERSION {
             return Err(RemoteWireError::UnsupportedVersion(self.protocol_version));
@@ -981,6 +1022,18 @@ pub struct RemoteResumeOkPayload {
 }
 
 impl RemoteResumeOkPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, RemoteWireError> {
+        self.validate()?;
+        encode_json_bounded(self, REMOTE_CONTROL_FRAME_MAX_BYTES, "resume_ok")
+    }
+
+    pub fn decode_and_validate(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        let payload: Self =
+            decode_json_bounded(bytes, REMOTE_CONTROL_FRAME_MAX_BYTES, "resume_ok")?;
+        payload.validate()?;
+        Ok(payload)
+    }
+
     pub fn validate(&self) -> Result<(), RemoteWireError> {
         if self.protocol_version != REMOTE_PROTOCOL_VERSION {
             return Err(RemoteWireError::UnsupportedVersion(self.protocol_version));

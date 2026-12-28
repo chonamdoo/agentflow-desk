@@ -8,12 +8,15 @@ use af_protocol::{
     RemoteResumeOkPayload, RemoteResumePayload, RemoteRole,
 };
 use snow::TransportState;
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::SecureError;
 use crate::handshake::{AuthVerifyParams, verify_auth_payload, verify_resume_signature};
 use crate::identity::PairedDeviceRecord;
-use crate::resume::SequenceTracker;
+use crate::resume::{
+    ResumptionTicketIssuer, SequenceTracker, TicketScope, VerifiedResumptionTicket,
+};
 
 pub const TRANSPORT_AAD_DOMAIN: &[u8] = b"nara-remote-rec-v1\0";
 pub const TRANSPORT_AAD_LEN: usize = TRANSPORT_AAD_DOMAIN.len() + REMOTE_SESSION_ID_LEN + 8 + 1;
@@ -160,9 +163,15 @@ impl UnauthenticatedTransport {
         if self.inner.is_closed() {
             return Err(SecureError::SessionClosed);
         }
-        let frame = self.inner.decrypt_frame(ciphertext)?;
+        let frame = match self.inner.decrypt_frame(ciphertext) {
+            Ok(frame) => frame,
+            Err(err) => {
+                self.close();
+                return Err(err);
+            }
+        };
         if !self.is_allowed_incoming(frame.header.kind) {
-            self.inner.close();
+            self.close();
             return Err(SecureError::UnauthenticatedFrame);
         }
         Ok(frame)
@@ -199,95 +208,207 @@ impl UnauthenticatedTransport {
 
     pub fn complete_resume(
         mut self,
-        payload: &RemoteResumePayload,
+        ciphertext: &[u8],
         expected_host_id: &str,
         expected_host_key_epoch: u64,
         peer_device: &PairedDeviceRecord,
-    ) -> Result<SecureTransport, SecureError> {
+        issuer: &mut ResumptionTicketIssuer,
+        now_ms: u64,
+    ) -> Result<
+        (
+            SecureTransport,
+            RemoteResumePayload,
+            VerifiedResumptionTicket,
+        ),
+        SecureError,
+    > {
         if self.inner.is_closed() {
             return Err(SecureError::SessionClosed);
         }
         if self.inner.is_initiator {
+            self.close();
             return Err(SecureError::AuthBindingMismatch("role"));
         }
-        verify_resume_signature(
-            payload,
+        let frame = self.decrypt_control_frame(ciphertext)?;
+        if frame.header.kind != RemoteFrameKind::Resume {
+            self.close();
+            return Err(SecureError::FrameTypeMismatch);
+        }
+        let payload = match RemoteResumePayload::decode_and_validate(&frame.payload) {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.close();
+                return Err(SecureError::Wire(err));
+            }
+        };
+        if let Err(err) = verify_resume_signature(
+            &payload,
             expected_host_id,
             expected_host_key_epoch,
             &self.handshake_hash,
             peer_device,
-        )?;
-        self.handshake_hash.zeroize();
-        let inner = std::mem::replace(&mut self.inner, SecureTransport::new_closed());
-        Ok(inner)
-    }
-
-    pub fn complete_initiator_auth_ok(
-        mut self,
-        auth_ok: &RemoteAuthOkPayload,
-        expected_host_id: &str,
-        expected_host_key_epoch: u64,
-        expected_device_id: &str,
-        expected_device_key_epoch: u64,
-    ) -> Result<SecureTransport, SecureError> {
-        if self.inner.is_closed() {
-            return Err(SecureError::SessionClosed);
+        ) {
+            self.close();
+            return Err(err);
         }
-        if !self.inner.is_initiator {
-            return Err(SecureError::AuthBindingMismatch("role"));
+        let scope = TicketScope {
+            device_id: &peer_device.device_id,
+            host_id: expected_host_id,
+            host_key_epoch: expected_host_key_epoch,
+            device_key_epoch: peer_device.device_key_epoch,
+            permission_epoch: peer_device.permission_epoch,
+            role: peer_device.role,
+        };
+        let ticket = match issuer.consume_ticket(&payload.ticket, &scope, now_ms) {
+            Ok(ticket) => ticket,
+            Err(err) => {
+                self.close();
+                return Err(err);
+            }
+        };
+        let id_match: bool = ticket
+            .ticket_id
+            .ct_eq(payload.ticket.ticket_id.as_bytes())
+            .into();
+        if !id_match {
+            self.close();
+            return Err(SecureError::TicketInvalid);
         }
-        auth_ok.validate()?;
-        if auth_ok.host_id != expected_host_id {
-            return Err(SecureError::AuthBindingMismatch("hostId"));
-        }
-        if auth_ok.host_key_epoch != expected_host_key_epoch {
-            return Err(SecureError::AuthBindingMismatch("hostKeyEpoch"));
-        }
-        if auth_ok.device_id != expected_device_id {
-            return Err(SecureError::AuthBindingMismatch("deviceId"));
-        }
-        if auth_ok.device_key_epoch != expected_device_key_epoch {
-            return Err(SecureError::DeviceEpochMismatch);
-        }
-        self.handshake_hash.zeroize();
-        let inner = std::mem::replace(&mut self.inner, SecureTransport::new_closed());
-        Ok(inner)
-    }
-
-    pub fn complete_initiator_resume_ok(
-        mut self,
-        resume_ok: &RemoteResumeOkPayload,
-        expected: &ResumeOkExpectation<'_>,
-    ) -> Result<SecureTransport, SecureError> {
-        if self.inner.is_closed() {
-            return Err(SecureError::SessionClosed);
-        }
-        if !self.inner.is_initiator {
-            return Err(SecureError::AuthBindingMismatch("role"));
-        }
-        resume_ok.validate()?;
-        let ticket = &resume_ok.next_ticket;
-        if ticket.host_id != expected.host_id {
+        if ticket.host_id != payload.host_id || ticket.host_id != expected_host_id {
+            self.close();
             return Err(SecureError::TicketMismatch("hostId"));
         }
-        if ticket.host_key_epoch != expected.host_key_epoch {
-            return Err(SecureError::TicketMismatch("hostKeyEpoch"));
-        }
-        if ticket.device_id != expected.device_id {
+        if ticket.device_id != payload.device_id || ticket.device_id != peer_device.device_id {
+            self.close();
             return Err(SecureError::TicketMismatch("deviceId"));
         }
-        if ticket.device_key_epoch != expected.device_key_epoch {
+        if ticket.host_key_epoch != payload.host_key_epoch
+            || ticket.host_key_epoch != expected_host_key_epoch
+        {
+            self.close();
+            return Err(SecureError::TicketMismatch("hostKeyEpoch"));
+        }
+        if ticket.device_key_epoch != payload.device_key_epoch
+            || ticket.device_key_epoch != peer_device.device_key_epoch
+        {
+            self.close();
             return Err(SecureError::TicketMismatch("deviceKeyEpoch"));
         }
-        if ticket.permission_epoch != expected.permission_epoch {
+        if ticket.permission_epoch != payload.permission_epoch
+            || ticket.permission_epoch != peer_device.permission_epoch
+        {
+            self.close();
             return Err(SecureError::TicketMismatch("permissionEpoch"));
         }
-        if ticket.role != expected.role {
+        if ticket.role != payload.role || ticket.role != peer_device.role {
+            self.close();
             return Err(SecureError::TicketMismatch("role"));
         }
         self.handshake_hash.zeroize();
         let inner = std::mem::replace(&mut self.inner, SecureTransport::new_closed());
-        Ok(inner)
+        Ok((inner, payload, ticket))
+    }
+
+    pub fn complete_initiator_auth_ok(
+        mut self,
+        ciphertext: &[u8],
+        expected_host_id: &str,
+        expected_host_key_epoch: u64,
+        expected_device_id: &str,
+        expected_device_key_epoch: u64,
+    ) -> Result<(SecureTransport, RemoteAuthOkPayload), SecureError> {
+        if self.inner.is_closed() {
+            return Err(SecureError::SessionClosed);
+        }
+        if !self.inner.is_initiator {
+            self.close();
+            return Err(SecureError::AuthBindingMismatch("role"));
+        }
+        let frame = self.decrypt_control_frame(ciphertext)?;
+        if frame.header.kind != RemoteFrameKind::AuthOk {
+            self.close();
+            return Err(SecureError::FrameTypeMismatch);
+        }
+        let auth_ok = match RemoteAuthOkPayload::decode_and_validate(&frame.payload) {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.close();
+                return Err(SecureError::Wire(err));
+            }
+        };
+        if auth_ok.host_id != expected_host_id {
+            self.close();
+            return Err(SecureError::AuthBindingMismatch("hostId"));
+        }
+        if auth_ok.host_key_epoch != expected_host_key_epoch {
+            self.close();
+            return Err(SecureError::AuthBindingMismatch("hostKeyEpoch"));
+        }
+        if auth_ok.device_id != expected_device_id {
+            self.close();
+            return Err(SecureError::AuthBindingMismatch("deviceId"));
+        }
+        if auth_ok.device_key_epoch != expected_device_key_epoch {
+            self.close();
+            return Err(SecureError::DeviceEpochMismatch);
+        }
+        self.handshake_hash.zeroize();
+        let inner = std::mem::replace(&mut self.inner, SecureTransport::new_closed());
+        Ok((inner, auth_ok))
+    }
+
+    pub fn complete_initiator_resume_ok(
+        mut self,
+        ciphertext: &[u8],
+        expected: &ResumeOkExpectation<'_>,
+    ) -> Result<(SecureTransport, RemoteResumeOkPayload), SecureError> {
+        if self.inner.is_closed() {
+            return Err(SecureError::SessionClosed);
+        }
+        if !self.inner.is_initiator {
+            self.close();
+            return Err(SecureError::AuthBindingMismatch("role"));
+        }
+        let frame = self.decrypt_control_frame(ciphertext)?;
+        if frame.header.kind != RemoteFrameKind::ResumeOk {
+            self.close();
+            return Err(SecureError::FrameTypeMismatch);
+        }
+        let resume_ok = match RemoteResumeOkPayload::decode_and_validate(&frame.payload) {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.close();
+                return Err(SecureError::Wire(err));
+            }
+        };
+        let ticket = &resume_ok.next_ticket;
+        if ticket.host_id != expected.host_id {
+            self.close();
+            return Err(SecureError::TicketMismatch("hostId"));
+        }
+        if ticket.host_key_epoch != expected.host_key_epoch {
+            self.close();
+            return Err(SecureError::TicketMismatch("hostKeyEpoch"));
+        }
+        if ticket.device_id != expected.device_id {
+            self.close();
+            return Err(SecureError::TicketMismatch("deviceId"));
+        }
+        if ticket.device_key_epoch != expected.device_key_epoch {
+            self.close();
+            return Err(SecureError::TicketMismatch("deviceKeyEpoch"));
+        }
+        if ticket.permission_epoch != expected.permission_epoch {
+            self.close();
+            return Err(SecureError::TicketMismatch("permissionEpoch"));
+        }
+        if ticket.role != expected.role {
+            self.close();
+            return Err(SecureError::TicketMismatch("role"));
+        }
+        self.handshake_hash.zeroize();
+        let inner = std::mem::replace(&mut self.inner, SecureTransport::new_closed());
+        Ok((inner, resume_ok))
     }
 }
 
@@ -457,7 +578,7 @@ impl SecureTransport {
         Ok((frame_bytes, new_epoch))
     }
 
-    pub fn rekey_outgoing(&mut self, now_secs: u64) -> Result<u64, SecureError> {
+    fn rekey_outgoing(&mut self, now_secs: u64) -> Result<u64, SecureError> {
         if self.closed {
             return Err(SecureError::SessionClosed);
         }
@@ -474,7 +595,7 @@ impl SecureTransport {
         Ok(next_epoch)
     }
 
-    pub fn rekey_incoming(&mut self) -> Result<u64, SecureError> {
+    fn rekey_incoming(&mut self) -> Result<u64, SecureError> {
         if self.closed {
             return Err(SecureError::SessionClosed);
         }
@@ -544,6 +665,9 @@ impl SecureTransport {
         if self.closed {
             return Err(SecureError::SessionClosed);
         }
+        if kind == RemoteFrameKind::Rekey {
+            return Err(SecureError::FrameTypeMismatch);
+        }
         if self.needs_send_rekey(now_secs, payload.len()) {
             return Err(SecureError::RekeyRequired);
         }
@@ -572,9 +696,7 @@ impl SecureTransport {
             ));
         }
         let expected_payload_len = ciphertext.len() - min_len;
-        if self.needs_recv_rekey(expected_payload_len) {
-            return Err(SecureError::RekeyRequired);
-        }
+        let rekey_limit_reached = self.needs_recv_rekey(expected_payload_len);
         let aad = TransportAad {
             session_id: self.session_id,
             epoch: self.recv_epoch,
@@ -602,8 +724,6 @@ impl SecureTransport {
             self.zeroize_secrets();
             return Err(err);
         }
-        self.recv_messages = self.recv_messages.saturating_add(1);
-        self.recv_bytes = self.recv_bytes.saturating_add(frame.payload.len() as u64);
         if frame.header.kind == RemoteFrameKind::Rekey {
             let Ok(bytes) = <[u8; 8]>::try_from(frame.payload.as_slice()) else {
                 self.zeroize_secrets();
@@ -615,7 +735,14 @@ impl SecureTransport {
                 return Err(SecureError::DecryptFailed);
             }
             self.rekey_incoming()?;
+            return Ok(frame);
         }
+        if rekey_limit_reached {
+            self.zeroize_secrets();
+            return Err(SecureError::RekeyRequired);
+        }
+        self.recv_messages = self.recv_messages.saturating_add(1);
+        self.recv_bytes = self.recv_bytes.saturating_add(frame.payload.len() as u64);
         Ok(frame)
     }
 
