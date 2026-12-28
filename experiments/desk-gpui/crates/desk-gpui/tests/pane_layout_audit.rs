@@ -3978,6 +3978,93 @@ fn check_sidebar_reveal(
     sidebar_reset(task_pane, cx);
 }
 
+fn sidebar_pinned_and_bot_fixture(pane: &mut TaskListPane) {
+    pane.projects = vec![ProjectSidebarItem {
+        id: "p-workout".to_string(),
+        name: "운동 기록 앱".to_string(),
+        branch: None,
+        working_count: 0,
+        merge_ready_count: 0,
+        pending_confirm_count: 0,
+        held: false,
+        tasks: Vec::new(),
+    }];
+    pane.sessions = vec![
+        TaskSessionItem {
+            id: "s-pin-proj".to_string(),
+            title: "운동 저장할 때 앱이 죽음".to_string(),
+            status: "idle".to_string(),
+            project_id: Some("p-workout".to_string()),
+            updated_at: "2026-12-28T12:00:00Z".to_string(),
+            pinned_at: Some("2026-12-28T12:00:00Z".to_string()),
+        },
+        TaskSessionItem {
+            id: "s-pin-gen".to_string(),
+            title: "주말 산책 코스 추천".to_string(),
+            status: "idle".to_string(),
+            project_id: None,
+            updated_at: "2026-12-28T11:00:00Z".to_string(),
+            pinned_at: Some("2026-12-28T11:00:00Z".to_string()),
+        },
+    ];
+    pane.bots = vec![
+        BotSidebarItem {
+            bot_id: "b-consent".to_string(),
+            title: "동의 확인 봇".to_string(),
+            working: false,
+            needs_confirm: false,
+            paused: false,
+            estopped: false,
+            is_primary: false,
+            permission_hint: None,
+            avatar_seed: Some("b-consent".to_string()),
+        },
+        BotSidebarItem {
+            bot_id: "b-deposit".to_string(),
+            title: "입금 봇".to_string(),
+            working: false,
+            needs_confirm: false,
+            paused: false,
+            estopped: false,
+            is_primary: false,
+            permission_hint: None,
+            avatar_seed: Some("b-deposit".to_string()),
+        },
+    ];
+}
+
+fn check_sidebar_pinned_and_bot_label_widths(
+    theme: ThemeMode,
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let probe = new_probe();
+    let task_pane = new_sidebar_scroll_pane(cx, theme, &probe, sidebar_pinned_and_bot_fixture);
+    let frame = sidebar_draw(&task_pane, &probe, 800.0, 3, window, cx);
+    for (key, min_w) in [
+        ("sidebar-pinned-0-title", 40.0),
+        ("sidebar-pinned-0-subtitle", 40.0),
+        ("sidebar-bot-0-label", 40.0),
+        ("sidebar-bot-1-label", 32.0),
+    ] {
+        let Some(bounds) = frame.map.get(key).copied() else {
+            failures.push(format!(
+                "sidebar_label_width ({theme:?}): missing probe {key}"
+            ));
+            continue;
+        };
+        let w = px_f(bounds.size.width);
+        let h = px_f(bounds.size.height);
+        println!("[sidebar_label_width] {key} ({theme:?}): {w:.1}x{h:.1}");
+        if w <= min_w || h <= 0.0 {
+            failures.push(format!(
+                "sidebar_label_width ({theme:?}): {key} collapsed ({w:.1}x{h:.1}, expected w > {min_w:.1})"
+            ));
+        }
+    }
+}
+
 fn measure_sidebar_scroll_regions(
     window: &mut Window,
     cx: &mut App,
@@ -3993,6 +4080,7 @@ fn measure_sidebar_scroll_regions(
     check_sidebar_shows_a_restored_session(&probe, theme, window, cx, failures);
     check_sidebar_no_overflow(theme, window, cx, failures);
     check_sidebar_stale_frame_clip(theme, window, cx, failures);
+    check_sidebar_pinned_and_bot_label_widths(theme, window, cx, failures);
 }
 
 fn measure_working_card(

@@ -11908,14 +11908,29 @@ impl Render for ThreadPane {
             {
                 (space::S1U, space::S1U)
             } else {
-                (space::S4U, spacing::CHAT_TAIL_BREATHING_PX)
+                (
+                    crate::theme::nara_layout::CENTER_TOP_FADE_HEIGHT_PX,
+                    spacing::CHAT_TAIL_BREATHING_PX,
+                )
             };
             let active_list = self.active_list_state();
-            let top_scroll = active_list.logical_scroll_top();
+            let viewport_bounds = active_list.viewport_bounds();
+            let has_top_overflow = match active_list.bounds_for_item(0) {
+                Some(first_bounds) if f32::from(viewport_bounds.size.height) > 0.0 => {
+                    f32::from(first_bounds.top())
+                        < f32::from(viewport_bounds.top())
+                            - crate::theme::nara_layout::OVERFLOW_FADE_THRESHOLD_PX
+                }
+                _ => {
+                    let max_offset = f32::from(active_list.max_offset_for_scrollbar().height);
+                    let scroll_y =
+                        (-f32::from(active_list.scroll_px_offset_for_scrollbar().y)).max(0.0);
+                    max_offset > crate::theme::nara_layout::OVERFLOW_FADE_THRESHOLD_PX
+                        && scroll_y > crate::theme::nara_layout::OVERFLOW_FADE_THRESHOLD_PX
+                }
+            };
             let center_fade_edges = crate::ui_components::nara::ScrollFadeEdges {
-                top: top_scroll.item_ix > 0
-                    || f32::from(top_scroll.offset_in_item)
-                        > crate::theme::nara_layout::OVERFLOW_FADE_THRESHOLD_PX,
+                top: has_top_overflow,
                 bottom: show_jump,
             };
             let center_fades = crate::ui_components::nara::render_scroll_fade_overlay_with_heights(

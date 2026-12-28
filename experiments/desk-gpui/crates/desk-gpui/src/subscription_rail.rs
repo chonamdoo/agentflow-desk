@@ -714,122 +714,15 @@ impl DeskApp {
         .on_click(cx.listener(|this, _, _, cx| {
             this.open_usage_overlay(cx);
         }));
-        if groups.is_empty() {
-            let status = self.provider_accounts_state.empty_subscription_label();
-            return SubscriptionFooter {
-                usage: usage.tooltip(build_room_hint_tooltip(status, palette)),
-                services: None,
-            };
-        }
-        let mut row = div()
-            .id("subscription-strip")
-            .flex()
-            .flex_shrink_0()
-            .gap(px(GAP))
-            .px(px(INSET))
-            .pb(px(space::S2U))
-            .bg(palette.sidebar_bg());
-        let mut button = |key: Selection, label: String| {
-            let handle = self
-                .subscription_focus
-                .rail
-                .entry(key.clone())
-                .or_insert_with(|| cx.focus_handle().tab_stop(true));
-            let selected = self.open_subscription.as_ref() == Some(&key);
-            let keyboard_key = key.clone();
-            div()
-                .id(gpui::SharedString::from(match &key {
-                    Selection::Provider(id) => format!("subscription-service-{id}"),
-                    Selection::Overflow => "subscription-more".to_string(),
-                    Selection::All => "settings-subscriptions".to_string(),
-                }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(HIT))
-                .rounded_full()
-                .relative()
-                .cursor_pointer()
-                .track_focus(handle)
-                .focus(|d| d.bg(rgb(palette.s3)))
-                .when(selected, |d| d.bg(rgb(palette.s3)))
-                .hover(|style| style.bg(rgb(palette.s2)))
-                .tooltip(build_room_hint_tooltip(label, palette))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.open_subscription = (!selected).then(|| key.clone());
-                        cx.notify();
-                    }),
-                )
-                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                    if matches!(event, gpui::ClickEvent::Keyboard(_)) {
-                        this.open_subscription = (!selected).then(|| keyboard_key.clone());
-                        cx.notify();
-                    }
-                }))
-        };
-        for group in &groups[..visible] {
-            let meter = &group.accounts[0];
-            let current = group.display_window(&self.provider_accounts_state);
-            let percent = current.and_then(|w| w.remaining_percent);
-            let rest = current
-                .filter(|w| w.is_limited && percent.is_none())
-                .map(|w| {
-                    lang_format!(
-                        lang,
-                        "{} 한도 도달",
-                        "{} limit reached",
-                        quota_period_label(&w.window_id, lang)
-                    )
-                })
-                .or_else(|| {
-                    current.zip(percent).map(|(w, p)| {
-                        lang_format!(
-                            lang,
-                            "{} {}% 남음",
-                            "{} {}% left",
-                            quota_period_label(&w.window_id, lang),
-                            p
-                        )
-                    })
-                })
-                .unwrap_or_else(|| {
-                    meter
-                        .status_label
-                        .clone()
-                        .unwrap_or_else(|| lang.text("한도 미제공", "Limit not provided").into())
-                });
-            let label = lang_format!(
-                lang,
-                "{} · {rest} · 구독 계정 {}개",
-                "{} · {rest} · {} subscription accounts",
-                meter.label,
-                group.accounts.len()
-            );
-            row = row.child(
-                button(Selection::Provider(group.id.clone()), label)
-                    .child(provider_mark(&group.id, component_size::ICON_MD)),
-            );
-        }
-        if groups.len() > visible {
-            let n = groups.len() - visible;
-            row = row.child(
-                button(
-                    Selection::Overflow,
-                    lang_format!(
-                        lang,
-                        "다른 구독 서비스 {n}개 보기",
-                        "View {n} more subscription services"
-                    ),
-                )
-                .text_size(px(type_scale::UI))
-                .child(format!("+{n}")),
-            );
-        }
+        let _ = (groups, visible);
+        let status = self.provider_accounts_state.empty_subscription_label();
         SubscriptionFooter {
-            usage,
-            services: Some(div().child(row).flex_shrink_0()),
+            usage: if groups.is_empty() {
+                usage.tooltip(build_room_hint_tooltip(status, palette))
+            } else {
+                usage
+            },
+            services: None,
         }
     }
 
