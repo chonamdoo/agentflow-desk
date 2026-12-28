@@ -21,6 +21,10 @@ impl Fixture {
     fn path(&self) -> &Path {
         self.dir.path()
     }
+
+    fn crate_rel(&self) -> String {
+        format!("server-rs/crates/{}", self.pkg)
+    }
 }
 
 fn unique_pkg() -> String {
@@ -108,6 +112,7 @@ fn fixture_with_pkg(
 ) -> Fixture {
     let dir = tempfile::tempdir().expect("temp dir");
     let root = dir.path();
+    let crate_rel = format!("server-rs/crates/{pkg}");
     run_in(root, "git", &["init", "-q"]);
     write(
         root,
@@ -117,7 +122,7 @@ fn fixture_with_pkg(
     write(
         root,
         "server-rs/Cargo.toml",
-        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/sample-crate\"]\n",
+        &format!("[workspace]\nresolver = \"2\"\nmembers = [\"crates/{pkg}\"]\n"),
     );
     write(
         root,
@@ -126,30 +131,22 @@ fn fixture_with_pkg(
     );
     write(
         root,
-        "server-rs/crates/sample-crate/Cargo.toml",
+        &format!("{crate_rel}/Cargo.toml"),
         &format!(
             "[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\ntest = false\n"
         ),
     );
     write(
         root,
-        "server-rs/crates/sample-crate/src/lib.rs",
+        &format!("{crate_rel}/src/lib.rs"),
         &format!("pub fn apply() {{}}\n{lib}"),
     );
+    write(root, &format!("{crate_rel}/src/main.rs"), "fn main() {}\n");
+    write(root, &format!("{crate_rel}/tests/foo.rs"), merged);
+    write(root, &format!("{crate_rel}/tests/bar.rs"), standalone);
     write(
         root,
-        "server-rs/crates/sample-crate/src/main.rs",
-        "fn main() {}\n",
-    );
-    write(root, "server-rs/crates/sample-crate/tests/foo.rs", merged);
-    write(
-        root,
-        "server-rs/crates/sample-crate/tests/bar.rs",
-        standalone,
-    );
-    write(
-        root,
-        "server-rs/crates/sample-crate/tests/suite/all.rs",
+        &format!("{crate_rel}/tests/suite/all.rs"),
         "#[path = \"../foo.rs\"]\nmod foo;\n",
     );
     let keys: String = (0..cases.len())
@@ -168,15 +165,15 @@ fn fixture_with_pkg(
             let mut entry = serde_json::json!({
                 "key": format!("k{i}"),
                 "status": "verified",
-                "consumerPath": "server-rs/crates/sample-crate/src/lib.rs",
+                "consumerPath": format!("{crate_rel}/src/lib.rs"),
                 "consumerSymbol": "apply",
                 "behaviorRunner": "cargo",
                 "behaviorPackage": pkg,
                 "behaviorTargetKind": if lib_case { "lib" } else { "test" },
                 "behaviorTestPath": if lib_case {
-                    "server-rs/crates/sample-crate/src/lib.rs".to_string()
+                    format!("{crate_rel}/src/lib.rs")
                 } else {
-                    format!("server-rs/crates/sample-crate/tests/{target}.rs")
+                    format!("{crate_rel}/tests/{target}.rs")
                 },
                 "behaviorTestId": test_id
             });
@@ -227,7 +224,7 @@ fn build_binary_list(fixture: &Fixture) -> (PathBuf, serde_json::Value) {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let crate_dir = root.join("server-rs/crates/sample-crate");
+    let crate_dir = root.join(fixture.crate_rel());
     let package_id = format!("path+file://{}#0.1.0", crate_dir.display());
     let mut binaries = serde_json::Map::new();
     let mut bin_exe = PathBuf::new();
@@ -404,7 +401,7 @@ fn broken_binary_lists_are_errors_instead_of_cargo_runs() {
     fs::write(&broken, missing.to_string()).expect("write list without executable");
     assert!(refused(broken.as_os_str()).contains("missing executable"));
 
-    let other = fixture("", PASSING, PASSING, &[("foo", "same")]);
+    let other = fixture_with_pkg(&dir.pkg, "", PASSING, PASSING, &[("foo", "same")]);
     let binaries = load(path.as_os_str(), dir.path()).expect("load list");
     let report = gate(other.path(), Some(&binaries));
     let [error] = report.errors.as_slice() else {
@@ -417,6 +414,7 @@ fn broken_binary_lists_are_errors_instead_of_cargo_runs() {
 fn gate_commands_ignore_the_test_binary_list_and_rebuild_with_cargo() {
     let dir = fixture("", PASSING, PASSING, &[("foo", "same")]);
     let root = dir.path();
+    let crate_rel = dir.crate_rel();
     write(
         root,
         release_audit_gate::AUDIT_MANIFEST_PATH,
@@ -428,7 +426,7 @@ fn gate_commands_ignore_the_test_binary_list_and_rebuild_with_cargo() {
     {{
       "package": "{}",
       "targetName": "bar",
-      "testPath": "server-rs/crates/sample-crate/tests/bar.rs",
+      "testPath": "{crate_rel}/tests/bar.rs",
       "testId": "same"
     }}
   ],
@@ -441,8 +439,8 @@ fn gate_commands_ignore_the_test_binary_list_and_rebuild_with_cargo() {
     let (list, _) = build_binary_list(&dir);
     let built_tree = runner_tree(root);
     let binaries = load(list.as_os_str(), root).expect("load list");
-    write(root, "server-rs/crates/sample-crate/tests/foo.rs", FAILING);
-    write(root, "server-rs/crates/sample-crate/tests/bar.rs", FAILING);
+    write(root, &format!("{crate_rel}/tests/foo.rs"), FAILING);
+    write(root, &format!("{crate_rel}/tests/bar.rs"), FAILING);
 
     let stale = release_audit_gate::check_repo_with_test_binaries(
         root,
@@ -489,14 +487,15 @@ fn listed_binaries_are_refused_once_the_source_tree_differs() {
     };
     judge().expect("same tree");
 
-    write(root, "server-rs/crates/sample-crate/tests/foo.rs", FAILING);
+    let crate_rel = dir.crate_rel();
+    write(root, &format!("{crate_rel}/tests/foo.rs"), FAILING);
     refused_as_stale();
-    write(root, "server-rs/crates/sample-crate/tests/foo.rs", PASSING);
+    write(root, &format!("{crate_rel}/tests/foo.rs"), PASSING);
     judge().expect("restored tree");
 
-    write(root, "server-rs/crates/sample-crate/src/added.rs", "");
+    write(root, &format!("{crate_rel}/src/added.rs"), "");
     refused_as_stale();
-    fs::remove_file(root.join("server-rs/crates/sample-crate/src/added.rs")).expect("remove");
+    fs::remove_file(root.join(format!("{crate_rel}/src/added.rs"))).expect("remove");
     judge().expect("restored tree");
 
     write(root, "server-rs/target/ignored-output", "not source");
@@ -532,7 +531,7 @@ fn hashing_the_worktree_leaves_the_real_index_and_objects_alone() {
     let committed = run_in(root, "git", &["rev-parse", "HEAD^{tree}"]);
     assert_eq!(worktree_tree_hash(root).expect("clean tree"), committed);
 
-    write(root, "server-rs/crates/sample-crate/tests/foo.rs", FAILING);
+    write(root, &format!("{}/tests/foo.rs", dir.crate_rel()), FAILING);
     write(root, "untracked.txt", "new");
     let index = fs::read(root.join(".git/index")).expect("index");
     let objects = run_in(root, "git", &["count-objects", "-v"]);
@@ -570,12 +569,12 @@ fn the_runner_and_the_reader_compute_the_same_tree() {
         assert_eq!(both(), committed);
         write(
             tree_root,
-            "server-rs/crates/sample-crate/tests/foo.rs",
+            &format!("{}/tests/foo.rs", dir.crate_rel()),
             FAILING,
         );
         let edited = both();
         assert_ne!(edited, committed);
-        write(tree_root, "server-rs/crates/sample-crate/src/added.rs", "");
+        write(tree_root, &format!("{}/src/added.rs", dir.crate_rel()), "");
         let added = both();
         assert_ne!(added, edited);
         write(tree_root, kept, "two");
