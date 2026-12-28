@@ -20,6 +20,7 @@ import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -198,10 +199,14 @@ class SessionWorkItemsRealServerE2eTest {
                 runCatching { screenList.performScrollToNode(backHeaderMatcher) }
                 composeRule.onNode(backHeaderMatcher).performScrollTo().performClick()
                 openSessionFromProjectTasks(secondSessionTitle)
-                scrollToTag("work_items_empty_text")
-                waitForText("등록된 세션 작업 항목이 없습니다.")
-                scrollToTag("session_work_items_card")
-                waitForText("0건")
+                composeRule.waitUntil("Empty checklist stays hidden", remainingMs()) {
+                    composeRule.onAllNodesWithTag("session_work_items_card").fetchSemanticsNodes().isEmpty()
+                }
+                composeRule.onNodeWithContentDescription("할 일").assertIsDisplayed().assertIsEnabled().performClick()
+                composeRule.waitUntil("Todo sheet visible", remainingMs()) {
+                    runCatching { composeRule.onNodeWithTag("session_todo_add_btn").isDisplayed() }.getOrDefault(false)
+                }
+                composeRule.onNodeWithTag("session_todo_close").performClick()
 
                 disengageChatAutoFollow()
                 runCatching { screenList.performScrollToNode(backHeaderMatcher) }

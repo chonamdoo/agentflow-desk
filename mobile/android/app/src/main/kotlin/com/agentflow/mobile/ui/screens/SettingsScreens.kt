@@ -330,7 +330,7 @@ fun SettingsScreen(
         }
         if (current == SettingsPage.KEYS) {
             item {
-                listOf("프로젝트 대화" to "2", "홈" to "3", "확인" to "5", "봇 대화" to "6", "전체 대화 검색" to "K", "설정" to ",").forEach { (name, key) ->
+                listOf("프로젝트 대화" to "2", "대화" to "3", "확인" to "5", "봇 대화" to "6", "전체 대화 검색" to "K", "설정" to ",").forEach { (name, key) ->
                     SettingsRow(name, subtitle = "Ctrl / Command + $key")
                 }
             }
@@ -548,7 +548,7 @@ fun SettingsScreen(
             } else {
                 item {
                     SectionLabel("역할별 기본 모델")
-                    SettingsRow("총괄", subtitle = "홈에서 여러 프로젝트의 요청을 조율합니다.", locked = true)
+                    SettingsRow("총괄", subtitle = "대화에서 여러 프로젝트의 요청을 조율합니다.", locked = true)
                     SettingsRow("프로젝트 매니저", subtitle = "프로젝트별 새 세션 기본값", onClick = onProjects)
                     SettingsRow("이미지와 보조 모델", onClick = { images = true })
                 }

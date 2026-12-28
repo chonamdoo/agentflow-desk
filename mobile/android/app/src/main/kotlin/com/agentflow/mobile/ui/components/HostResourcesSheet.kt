@@ -24,7 +24,14 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.dto.HostLocalServerDto
+
+internal fun executionHostLabel(host: HostProfile): String {
+    val place = if (host.transportKind == TailscaleTransportKind.LAN_FALLBACK) "로컬" else "원격"
+    return "$place · ${host.displayName}"
+}
 
 @Composable
 fun HostResourcesSheet(
@@ -34,6 +41,7 @@ fun HostResourcesSheet(
     modifier: Modifier = Modifier,
     onHidePressure: ((HostPressureHideMode) -> Unit)? = null,
     onShowPressure: () -> Unit = {},
+    executionHost: String? = null,
 ) {
     if (!state.sheetOpen) return
     NaraSheet(
@@ -47,6 +55,7 @@ fun HostResourcesSheet(
             currentProjectId = currentProjectId,
             onHidePressure = onHidePressure,
             onShowPressure = onShowPressure,
+            executionHost = executionHost,
         )
     }
 }
@@ -58,6 +67,7 @@ fun HostResourcesSheetBody(
     modifier: Modifier = Modifier,
     onHidePressure: ((HostPressureHideMode) -> Unit)? = null,
     onShowPressure: () -> Unit = {},
+    executionHost: String? = null,
 ) {
     val alert = HostResourcesFormatter.formatPressureAlert(state.visiblePressure, compact = false)
     Column(
@@ -68,6 +78,20 @@ fun HostResourcesSheetBody(
             .testTag("host-resources-sheet"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
+        if (!executionHost.isNullOrBlank()) {
+            NaraRow(
+                title = executionHost,
+                leading = {
+                    Icon(
+                        imageVector = DsIcons.Device,
+                        contentDescription = "실행 기기",
+                        tint = AgentFlowTokens.colors.fg3,
+                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                    )
+                },
+                modifier = Modifier.testTag("host-execution-host"),
+            )
+        }
         if (alert != null) {
             val detailReason = listOfNotNull(
                 alert.reason?.takeIf { it.isNotBlank() },

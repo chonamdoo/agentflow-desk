@@ -60,7 +60,6 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
@@ -151,6 +150,7 @@ internal fun UnifiedChatComposer(
     onLoadModels: (suspend (String) -> Result<List<ChatModelOption>>)? = null,
     onSelectModel: ((ChatModelOption?) -> Unit)? = null,
     onRefreshModels: (suspend (List<String>, Map<String, String>) -> List<Pair<String, String?>>)? = null,
+    permission: ChatRunPermission? = null,
     voiceController: VoiceInputController? = null,
     voiceContext: List<String?> = emptyList(),
     voiceReply: com.agentflow.mobile.core.model.RoomReplyTarget? = null,
@@ -194,7 +194,7 @@ internal fun UnifiedChatComposer(
     }
     val hasFiles = attachments.isNotEmpty()
     val voiceMode = activeVoice.state.isListening || activeVoice.pendingSend != null
-    val cardShape = RoundedCornerShape(if (hasFiles) AgentFlowRadius.xxl else AgentFlowComponentSize.composerRadius)
+    val cardShape = RoundedCornerShape(AgentFlowComponentSize.composerRadius)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val actionFocused by interactionSource.collectIsFocusedAsState()
@@ -350,13 +350,9 @@ internal fun UnifiedChatComposer(
         onStop?.invoke()
     }
 
-    val voiceColors = tokens.voiceComposer
-    val horizontalInset = if (hasFiles) {
-        AgentFlowSpacing.s2_5u
-    } else {
-        AgentFlowComposerMetrics.horizontalInset(LocalConfiguration.current.screenWidthDp)
-    }
-    val sideInset = if (hasFiles) AgentFlowSpacing.s2_5u else AgentFlowComposerMetrics.controlInset
+    val configuration = LocalConfiguration.current
+    val horizontalInset = AgentFlowComposerMetrics.horizontalInset(configuration.screenWidthDp)
+    val sideInset = AgentFlowComposerMetrics.sideInset
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -488,18 +484,7 @@ internal fun UnifiedChatComposer(
                     stateDescription = if (isInputFocused) "focused" else "unfocused"
                 }
                 .clip(cardShape)
-                .background(if (hasFiles) voiceColors.panel else tokens.mobileSurface, cardShape)
-                .then(
-                    if (isInputFocused) {
-                        Modifier.border(
-                            width = AgentFlowBorder.focus,
-                            color = tokens.ring,
-                            shape = cardShape,
-                        )
-                    } else {
-                        Modifier.border(AgentFlowBorder.hairline, if (hasFiles) voiceColors.line else tokens.line2, cardShape)
-                    },
-                ),
+                .background(tokens.lift, cardShape),
         ) {
             if (headerContextSlot != null) {
                 Box(
@@ -531,16 +516,19 @@ internal fun UnifiedChatComposer(
                 BoxWithConstraints(
                     Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = AgentFlowLegacySpacing.dp13)
-                        .padding(top = AgentFlowSpacing.s2_5u),
+                        .padding(top = AgentFlowSpacing.s3u),
                 ) {
+                    val rowWidth = maxWidth - AgentFlowComposerMetrics.textInset * 2
                     val chipWidth = if (attachments.size == 2) {
-                        minOf(maxWidth * 0.47f, (maxWidth - AgentFlowSpacing.s3u) / 2)
+                        minOf(rowWidth * 0.47f, (rowWidth - AgentFlowSpacing.s3u) / 2)
                     } else {
-                        maxWidth - AgentFlowSpacing.s1u
+                        rowWidth - AgentFlowSpacing.s1u
                     }.coerceAtLeast(AgentFlowComponentSize.controlMd)
                     Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        modifier = Modifier
+                            .testTag("composer-attachment-row")
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = AgentFlowComposerMetrics.textInset),
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -573,25 +561,33 @@ internal fun UnifiedChatComposer(
                         .padding(
                             start = effectiveSideInset,
                             end = effectiveSideInset,
-                            top = if (hasFiles) AgentFlowSpacing.s2u else AgentFlowComposerMetrics.topInset,
+                            top = if (hasFiles) AgentFlowComposerMetrics.attachmentGap else AgentFlowComposerMetrics.topInset,
                             bottom = AgentFlowComposerMetrics.controlInset,
                         ),
                 ) {
                 val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val minInputHeight = AgentFlowSpacing.s6u * fontScale
-                val maxInputHeight = minInputHeight * 4
+                val maxInputHeight = minOf(
+                    AgentFlowComposerMetrics.inputMaxHeight * fontScale,
+                    configuration.screenHeightDp.dp * AgentFlowComposerMetrics.INPUT_MAX_SCREEN_FRACTION,
+                ).coerceAtLeast(minInputHeight * 2)
 
-                val draftStyle = if (hasFiles) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge
-                val fileDraftHeight = AgentFlowSpacing.s9u + AgentFlowSpacing.s1u
-                Column(verticalArrangement = Arrangement.spacedBy(if (hasFiles) AgentFlowComposerMetrics.controlInset else 0.dp)) {
+                val draftStyle = MaterialTheme.typography.bodyLarge
+                val viewportMinHeight = if (hasFiles) {
+                    minInputHeight + AgentFlowComposerMetrics.inputVerticalInset * 2
+                } else {
+                    AgentFlowComponentSize.controlMd
+                }
+                Column {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .padding(horizontal = if (hasFiles) AgentFlowSpacing.s1_5u else AgentFlowSpacing.s2u)
-                                .heightIn(min = if (hasFiles) fileDraftHeight else AgentFlowComponentSize.controlMd)
-                                .testTag("composer-input-viewport"),
-                            contentAlignment = if (hasFiles) Alignment.TopStart else Alignment.CenterStart,
+                                .padding(horizontal = AgentFlowComposerMetrics.textInset - effectiveSideInset)
+                                .heightIn(min = viewportMinHeight)
+                                .testTag("composer-input-viewport")
+                                .padding(vertical = AgentFlowComposerMetrics.inputVerticalInset),
+                            contentAlignment = Alignment.CenterStart,
                         ) {
                             if (value.isEmpty()) {
                                 Text(
@@ -688,14 +684,9 @@ internal fun UnifiedChatComposer(
                                         alignment = LineHeightStyle.Alignment.Center,
                                         trim = LineHeightStyle.Trim.None,
                                     ),
-                                    color = when {
-                                        !enabled -> tokens.fg4
-                                        hasFiles -> voiceColors.fg
-                                        else -> tokens.fg
-                                    },
+                                    color = if (enabled) tokens.fg else tokens.fg4,
                                 ),
-                                cursorBrush = SolidColor(tokens.ring),
-                                maxLines = 4,
+                                cursorBrush = SolidColor(tokens.fg),
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                 keyboardActions = KeyboardActions(
                                     onSend = {
@@ -752,6 +743,7 @@ internal fun UnifiedChatComposer(
                                     onLoad = onLoadModels,
                                     onSelect = onSelectModel,
                                     onRefreshModels = onRefreshModels,
+                                    permission = permission,
                                     modifier = Modifier
                                         .weight(1f, fill = false)
                                         .testTag("composer-model-picker"),
@@ -787,11 +779,6 @@ internal fun UnifiedChatComposer(
                             ComposerPrimaryActionMode.SEND_DISABLED,
                             -> tokens.fg4
                         }
-                        val actionBorderColor = when {
-                            actionFocused -> tokens.ring
-                            primaryAction == ComposerPrimaryActionMode.STOP && tokens.isDark -> tokens.line2
-                            else -> null
-                        }
                         Box(
                             modifier = Modifier
                                 .size(AgentFlowComponentSize.controlMd)
@@ -803,12 +790,8 @@ internal fun UnifiedChatComposer(
                                 .clip(CircleShape)
                                 .background(actionBg, CircleShape)
                                 .then(
-                                    if (actionBorderColor != null) {
-                                        Modifier.border(
-                                            width = if (actionFocused) AgentFlowBorder.thick else AgentFlowBorder.hairline,
-                                            color = actionBorderColor,
-                                            shape = CircleShape,
-                                        )
+                                    if (actionFocused) {
+                                        Modifier.border(AgentFlowBorder.thick, tokens.ring, CircleShape)
                                     } else {
                                         Modifier
                                     },
@@ -907,7 +890,7 @@ private fun ComposerPlusIcon(onClick: () -> Unit) {
             .size(AgentFlowComponentSize.controlMd)
             .testTag("composer-plus-button")
             .clip(CircleShape)
-            .background(tokens.s2, CircleShape)
+            .background(tokens.liftControl, CircleShape)
             .then(
                 if (focused) {
                     Modifier.border(AgentFlowBorder.thick, tokens.ring, CircleShape)
@@ -954,7 +937,7 @@ private fun ComposerAttachmentChip(
                 .testTag("composer-attachment-${attachment.id}")
                 .heightIn(min = AgentFlowLegacySpacing.dp44)
                 .clip(shape)
-                .background(colors.chip, shape)
+                .background(tokens.liftControl, shape)
                 .padding(start = AgentFlowSpacing.s2u, end = if (onRemove == null) AgentFlowSpacing.s2u else 0.dp),
             horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp3),
             verticalAlignment = Alignment.CenterVertically,

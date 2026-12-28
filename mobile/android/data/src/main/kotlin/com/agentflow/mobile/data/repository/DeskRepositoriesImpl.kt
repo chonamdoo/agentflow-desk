@@ -562,6 +562,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     knownSessionIds = DeskMappers.mapKnownSessionIds(snapBody.sessions),
                     followupsEnabled = snapBody.settings?.followups?.enabled ?: true,
                     followupsSendOnClick = snapBody.settings?.followups?.sendOnClick ?: false,
+                    favoriteModels = snapBody.settings?.models?.favorites.orEmpty().mapNotNull(::favoriteModelOf).toSet(),
                     approvalFeedState = approvalFeedState,
                     parallelReviewAvailable = parallelReviewAvailable,
                     sideChatAvailable = sideChatAvailable,

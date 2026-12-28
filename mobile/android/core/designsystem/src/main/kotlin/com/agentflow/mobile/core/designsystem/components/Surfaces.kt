@@ -641,10 +641,16 @@ fun AgentFlowStartCard(
     stacked: Boolean,
     modifier: Modifier = Modifier,
     supportingText: String? = null,
+    compact: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    val minHeight = when {
+        !supportingText.isNullOrBlank() -> maxOf(AgentFlowSpacing.s9u, AgentFlowComponentSize.controlLg)
+        compact -> AgentFlowComponentSize.controlMd
+        else -> AgentFlowStartMetrics.cardMinHeight(stacked)
+    }
     val title: @Composable (Modifier) -> Unit = { placement ->
         Column(placement) {
             Text(
@@ -665,12 +671,11 @@ fun AgentFlowStartCard(
     }
     Column(
         modifier = modifier.fillMaxWidth()
-            .heightIn(min = if (supportingText.isNullOrBlank()) AgentFlowStartMetrics.cardMinHeight(stacked) else maxOf(AgentFlowSpacing.s9u, AgentFlowComponentSize.controlLg))
+            .heightIn(min = minHeight)
             .clip(shape)
-            .background(if (supportingText.isNullOrBlank()) colors.mobileSurface else colors.s2, shape)
-            .border(AgentFlowBorder.hairline, colors.line, shape)
+            .background(colors.lift, shape)
             .clickable(role = Role.Button, onClickLabel = actionLabel, onClick = onClick)
-            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowStartMetrics.cardPadding),
+            .padding(horizontal = AgentFlowSpacing.s4u, vertical = if (compact) AgentFlowSpacing.s2u else AgentFlowStartMetrics.cardPadding),
         verticalArrangement = Arrangement.spacedBy(AgentFlowStartMetrics.rowGap),
     ) {
         Row(

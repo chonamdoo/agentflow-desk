@@ -53,7 +53,6 @@ import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.SavedConversationRef
-import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.navigation.ShellAction
 import com.agentflow.mobile.navigation.StartupRestoreDecision
 import com.agentflow.mobile.navigation.TopLevelTab
@@ -65,6 +64,7 @@ import com.agentflow.mobile.navigation.isSameHostPairing
 import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.components.HostResourcesSheet
+import com.agentflow.mobile.ui.components.executionHostLabel
 import com.agentflow.mobile.ui.screens.AccountManagementBinding
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
@@ -720,6 +720,14 @@ fun AgentFlowAppShell(
             }
         }
     val providerDirectory = snapshot?.providers ?: ProviderDirectory()
+    val favoriteModels = rememberFavoriteModels(
+        host = activeHost,
+        stored = snapshot?.favoriteModels.orEmpty(),
+        writable = directoryHost != null && realtimeConnected,
+        workspace = workspace,
+        onSaved = homeViewModel::refresh,
+        onFailed = { snackbarHostState.showAgentFlowSnackbar(it) },
+    )
     val composerDirectorySource = remember(directoryHost, usageViewModel, providerDirectory) {
         directoryHost?.let { host ->
             com.agentflow.mobile.ui.components.ComposerDirectorySource(
@@ -797,6 +805,7 @@ fun AgentFlowAppShell(
                     }
                 },
                 com.agentflow.mobile.ui.components.LocalComposerDirectory provides composerDirectorySource,
+                com.agentflow.mobile.ui.components.LocalFavoriteModels provides favoriteModels,
                 com.agentflow.mobile.ui.components.LocalProviderDirectory provides (snapshot?.providers ?: ProviderDirectory()),
                 LocalSpeaker provides speaker,
             ) {
@@ -902,6 +911,7 @@ fun AgentFlowAppShell(
                             onReadMaterial = briefingViewModel::recentProjectMaterial,
                             onReadMaterialResult = briefingViewModel::recentProjectMaterialResult,
                             onCachedMaterial = briefingViewModel::cachedProjectMaterial,
+                            onOpenHostResources = if (hostResourcesState.offline) null else hostResourcesViewModel::openSheet,
                             onSelectModel = briefingViewModel::selectModel,
                             onRefreshModels = refreshModels,
                             projects = activeProjects,
@@ -2393,6 +2403,7 @@ fun AgentFlowAppShell(
             onDismiss = hostResourcesViewModel::closeSheet,
             onHidePressure = hostResourcesViewModel::hidePressure,
             onShowPressure = hostResourcesViewModel::showPressure,
+            executionHost = activeHost?.let(::executionHostLabel),
         )
         if (showCreateRoomSheet) {
             val installedBots = remember(snapshot?.bots) {

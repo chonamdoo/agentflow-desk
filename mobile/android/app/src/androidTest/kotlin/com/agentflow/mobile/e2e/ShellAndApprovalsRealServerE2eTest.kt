@@ -93,26 +93,22 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.onAllNodesWithText("agentflow-desk").onFirst().performClick()
             composeRule.waitForIdle()
             assertTrue(
-                "Selecting read-only agentflow-desk must show 읽기 전용 and a project picker without a duplicate clear button",
+                "Selecting agentflow-desk must close the sheet and keep only the project picker",
                 waitForCondition(10_000L) {
-                    composeRule.onAllNodesWithContentDescription("읽기 전용").fetchSemanticsNodes().isNotEmpty() &&
-                        hasTag("home-project-target-picker") && !hasTag("home-project-target-clear")
+                    hasTag("home-project-target-picker") && !hasTag("home-project-target-clear") &&
+                        !hasTag("home-composer-permission-mode")
                 },
             )
             Thread.sleep(600L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-home")
 
-            composeRule.onNodeWithTag("home-composer-permission-mode").assertIsDisplayed().performClick()
-            composeRule.waitForIdle()
-            assertTrue("Permission sheet must render real scope and policy", waitForNode("파일 변경 권한", 10_000L))
+            composeRule.onNodeWithTag("home-status-pill").assertIsDisplayed().performClick()
+            assertTrue("Host sheet must name the execution host", waitForCondition(10_000L) { hasTag("host-execution-host") })
             Espresso.pressBack()
-            composeRule.waitForIdle()
-            assertTrue(
-                "Permission sheet must dismiss cleanly back to Home",
-                waitForCondition(10_000L) { !hasAnyNodeWithText("파일 변경 권한") },
-            )
+            assertTrue("Host sheet must dismiss back to the chat", waitForCondition(10_000L) { !hasTag("host-execution-host") })
 
             composeRule.onNodeWithTag("home-project-target-picker").performClick()
+            assertTrue("The picker must show the project permission", waitForCondition(10_000L) { hasTag("project-target-permission") })
             assertTrue("The picker must offer Home", waitForNode("홈 전체", 10_000L))
             composeRule.onNodeWithTag("home-project-target-clear").assertIsDisplayed().performClick()
             composeRule.waitForIdle()

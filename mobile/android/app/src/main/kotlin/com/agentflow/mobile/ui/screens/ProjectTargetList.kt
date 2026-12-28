@@ -134,6 +134,7 @@ internal fun ProjectTargetList(
     onSelect: (String?) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    permissionNote: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var query by rememberSaveable { mutableStateOf("") }
@@ -163,6 +164,14 @@ internal fun ProjectTargetList(
                 style = MaterialTheme.typography.titleLarge,
             )
             TextButton(onDismiss) { Text("닫기", color = tokens.fg2) }
+        }
+        if (permissionNote != null) {
+            Text(
+                text = permissionNote,
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.fg2,
+                modifier = Modifier.testTag("project-target-permission"),
+            )
         }
         SearchInput("프로젝트 검색", query, { query = it }, Modifier.testTag("project-target-query")) {
             if (term.isNotEmpty()) matches.singleOrNull()?.let { onSelect(it.projectId) }

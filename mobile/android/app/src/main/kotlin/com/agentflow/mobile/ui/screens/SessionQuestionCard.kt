@@ -70,11 +70,7 @@ fun SessionQuestionCard(
         }
     }
     DsCard(modifier.hidesScrollToEnd(answerable && disabledReason == null).testTag("session-question-$requestId")) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
@@ -94,106 +90,106 @@ fun SessionQuestionCard(
                 isSent -> StatusPill("답변 전송됨", StatusTone.DONE)
                 else -> StatusPill("답변 필요", StatusTone.NEEDS)
             }
-        }
-        userQuestion.questions.forEach { question ->
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-            ) {
-                question.header?.let {
-                    Text(it, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
-                }
-                Text(question.question, style = MaterialTheme.typography.titleSmall, color = tokens.fg)
-                if (answerable) {
-                    SessionQuestionInput(
-                        requestId = requestId,
-                        question = question,
-                        selectedOptionIds = selected[question.id].orEmpty(),
-                        text = typed[question.id].orEmpty(),
-                        enabled = disabledReason == null && !isSending,
-                        onSelect = { optionIds ->
-                            selected = selected + (question.id to optionIds)
-                            if (!question.multiSelect) typed = typed - question.id
-                        },
-                        onType = { text ->
-                            typed = typed + (question.id to text)
-                            if (!question.multiSelect && text.isNotBlank()) selected = selected - question.id
-                        },
-                        onTypingChange = { typing ->
-                            if (question == userQuestion.questions.last()) typingLastAnswer = typing
-                        },
-                    )
-                } else {
-                    userQuestion.answers[question.id]?.takeIf { it.isNotEmpty() }?.let { values ->
-                        Text(
-                            "답변: ${question.displayAnswer(values)}",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg2,
+            userQuestion.questions.forEach { question ->
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                ) {
+                    question.header?.let {
+                        Text(it, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
+                    }
+                    Text(question.question, style = MaterialTheme.typography.titleSmall, color = tokens.fg)
+                    if (answerable) {
+                        SessionQuestionInput(
+                            requestId = requestId,
+                            question = question,
+                            selectedOptionIds = selected[question.id].orEmpty(),
+                            text = typed[question.id].orEmpty(),
+                            enabled = disabledReason == null && !isSending,
+                            onSelect = { optionIds ->
+                                selected = selected + (question.id to optionIds)
+                                if (!question.multiSelect) typed = typed - question.id
+                            },
+                            onType = { text ->
+                                typed = typed + (question.id to text)
+                                if (!question.multiSelect && text.isNotBlank()) selected = selected - question.id
+                            },
+                            onTypingChange = { typing ->
+                                if (question == userQuestion.questions.last()) typingLastAnswer = typing
+                            },
                         )
+                    } else {
+                        userQuestion.answers[question.id]?.takeIf { it.isNotEmpty() }?.let { values ->
+                            Text(
+                                "답변: ${question.displayAnswer(values)}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg2,
+                            )
+                        }
                     }
                 }
             }
-        }
-        when {
-            answerable -> {
-                Text(
-                    "제한 시간 안에 답하지 않으면 거절로 처리됩니다.",
+            when {
+                answerable -> {
+                    Text(
+                        "제한 시간 안에 답하지 않으면 거절로 처리됩니다.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
+                    )
+                    disabledReason?.takeIf { it.isNotBlank() }?.let {
+                        NoticeBox("지금은 답할 수 없습니다", it, tone = NoticeTone.WARN)
+                    }
+                    errorMessage?.let {
+                        NoticeBox("답변을 보내지 못했습니다", it, tone = NoticeTone.DANGER)
+                    }
+                    val answers = userQuestion.questions.mapNotNull { question ->
+                        question.answerValues(
+                            selectedOptionIds = selected[question.id].orEmpty(),
+                            text = typed[question.id].orEmpty(),
+                        )?.let { question.id to it }
+                    }.toMap()
+                    val complete = answers.size == userQuestion.questions.size
+                    if (disabledReason == null && !isSending && !complete) {
+                        Text(
+                            if (userQuestion.questions.size > 1) {
+                                "모든 질문에 답하면 보낼 수 있습니다."
+                            } else {
+                                "답을 고르거나 입력하면 보낼 수 있습니다."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.fg2,
+                            modifier = Modifier.testTag("session-question-incomplete-$requestId"),
+                        )
+                    }
+                    PrimaryActionButton(
+                        label = when {
+                            isSending -> "답변 보내는 중"
+                            errorMessage != null -> "답변 다시 보내기"
+                            else -> "답변 보내기"
+                        },
+                        onClick = { onAnswer(answers) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .bringIntoViewRequester(submitRequester)
+                            .testTag("session-question-submit-$requestId"),
+                        enabled = disabledReason == null && !isSending && complete,
+                    )
+                }
+                userQuestion.isPending -> Text(
+                    "답변을 보냈습니다. 에이전트가 이어서 진행합니다.",
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.fg3,
                 )
-                disabledReason?.takeIf { it.isNotBlank() }?.let {
-                    NoticeBox("지금은 답할 수 없습니다", it, tone = NoticeTone.WARN)
-                }
+                userQuestion.status != "completed" -> Text(
+                    "답변 없이 끝난 질문입니다.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg3,
+                )
+            }
+            if (!answerable && !isSent) {
                 errorMessage?.let {
                     NoticeBox("답변을 보내지 못했습니다", it, tone = NoticeTone.DANGER)
                 }
-                val answers = userQuestion.questions.mapNotNull { question ->
-                    question.answerValues(
-                        selectedOptionIds = selected[question.id].orEmpty(),
-                        text = typed[question.id].orEmpty(),
-                    )?.let { question.id to it }
-                }.toMap()
-                val complete = answers.size == userQuestion.questions.size
-                if (disabledReason == null && !isSending && !complete) {
-                    Text(
-                        if (userQuestion.questions.size > 1) {
-                            "모든 질문에 답하면 보낼 수 있습니다."
-                        } else {
-                            "답을 고르거나 입력하면 보낼 수 있습니다."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = tokens.fg2,
-                        modifier = Modifier.testTag("session-question-incomplete-$requestId"),
-                    )
-                }
-                PrimaryActionButton(
-                    label = when {
-                        isSending -> "답변 보내는 중"
-                        errorMessage != null -> "답변 다시 보내기"
-                        else -> "답변 보내기"
-                    },
-                    onClick = { onAnswer(answers) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .bringIntoViewRequester(submitRequester)
-                        .testTag("session-question-submit-$requestId"),
-                    enabled = disabledReason == null && !isSending && complete,
-                )
-            }
-            userQuestion.isPending -> Text(
-                "답변을 보냈습니다. 에이전트가 이어서 진행합니다.",
-                style = MaterialTheme.typography.bodySmall,
-                color = tokens.fg3,
-            )
-            userQuestion.status != "completed" -> Text(
-                "답변 없이 끝난 질문입니다.",
-                style = MaterialTheme.typography.bodySmall,
-                color = tokens.fg3,
-            )
-        }
-        if (!answerable && !isSent) {
-            errorMessage?.let {
-                NoticeBox("답변을 보내지 못했습니다", it, tone = NoticeTone.DANGER)
             }
         }
     }

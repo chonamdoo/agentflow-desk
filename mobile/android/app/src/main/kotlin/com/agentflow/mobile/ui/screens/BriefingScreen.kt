@@ -1,5 +1,8 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.model.CompactCommand
 import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import androidx.compose.animation.AnimatedVisibility
@@ -27,7 +30,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -38,7 +40,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -137,6 +138,7 @@ import com.agentflow.mobile.domain.repository.RecentSessionLogin
 import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
+import com.agentflow.mobile.ui.components.ChatRunPermission
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.HostConnectionLine
 import com.agentflow.mobile.ui.components.ConversationLoadingSkeleton
@@ -144,6 +146,7 @@ import com.agentflow.mobile.ui.components.LocalMobileMenu
 import com.agentflow.mobile.ui.components.MobileActionRow
 import com.agentflow.mobile.ui.components.MobileDrawerActions
 import com.agentflow.mobile.ui.components.MobileMenuDrawer
+import com.agentflow.mobile.ui.components.ServerRunPermission
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.ui.components.tabTopBarMinHeight
@@ -204,6 +207,7 @@ fun BriefingScreen(
     onReadMaterial: suspend (HostProfile, String) -> RecentProjectMaterial? = { _, _ -> null },
     onReadMaterialResult: (suspend (HostProfile, String) -> Result<RecentProjectMaterial?>)? = null,
     onCachedMaterial: (HostProfile, String) -> RecentProjectMaterial? = { _, _ -> null },
+    onOpenHostResources: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -350,19 +354,17 @@ fun BriefingScreen(
             .background(tokens.bg)
             .imePadding(),
     ) {
+        val permissionMode = resolveHomeComposerPermissionMode(writable = writable, selectedProject = selectedProject)
+        val readOnlyDevice = contentState is HomeContentState.Loaded && !hostOffline && !writable
         val showHeaderContext = isConnected && (projects.isNotEmpty() || state.selectedProjectId != null)
         val targetPicker: (@Composable () -> Unit)? = if (showHeaderContext) {
             {
                 HomeComposerContextRow(
                     projects = projects,
                     selectedProjectId = state.selectedProjectId,
-                    hostLabel = home.activeHost?.displayName,
-                    writable = writable,
-                    activeScope = activeScope,
+                    permissionMode = permissionMode,
                     disabled = state.isSending,
                     onSelect = onSelectProjectTarget,
-                    onOpenSettings = onOpenSettings,
-                    onOpenProjects = onOpenProjects,
                 )
             }
         } else {
@@ -388,7 +390,13 @@ fun BriefingScreen(
                 showConnectionGuide || (connectionNotice != null && it.action == HomeStatusPillAction.RETRY)
             },
             onOpenDrawer = { showQuickMenu = true },
-            onClickStatusPill = { handlePillAction(topStatusPill.action) },
+            onClickStatusPill = {
+                if (topStatusPill.tone == StatusTone.DONE && onOpenHostResources != null) {
+                    onOpenHostResources()
+                } else {
+                    handlePillAction(topStatusPill.action)
+                }
+            },
         )
         if (connectionNotice != null) {
             HostConnectionLine(
@@ -422,32 +430,35 @@ fun BriefingScreen(
                     onChoiceSelected = onChoiceSelected,
                 )
             } else {
-                HomeIdleCanvas(
-                    onOpenBots = onOpenBots,
-                    selectedProject = selectedProject,
-                    projects = projects,
-                    heroStatusPill = heroStatusPill,
-                    attentionSection = attentionSection,
-                    isLoading = isConversationLoading,
-                    showStarters = showStarters,
-                    hostStatus = hostStatus,
-                    activeScope = activeScope,
-                    isResumingHost = isResumingHost,
-                    onResumeHost = onResumeHost,
-                    onOpenHostDetail = onOpenHostDetail,
-                    onOpenApprovals = onOpenApprovals,
-                    onOpenQaList = onOpenQaList,
-                    onOpenProjectSession = onOpenProjectSession,
-                    activeHost = home.activeHost,
-                    onRecentSessionLogin = onRecentSessionLogin,
-                    canReadMaterials = !hostOffline && contentState is HomeContentState.Loaded && home.snapshot?.projectMaterialsAvailable == true,
-                    snapshotTime = home.snapshot?.generatedAt,
-                    onReadMaterial = onReadMaterial,
-                    onReadMaterialResult = onReadMaterialResult,
-                    onCachedMaterial = onCachedMaterial,
-                    onClickHeroPill = { heroStatusPill?.let { handlePillAction(it.action) } },
-                    onSelectStarter = handleStarterSelected,
-                )
+                BoxWithConstraints {
+                    HomeIdleCanvas(
+                        viewportHeight = maxHeight,
+                        onOpenBots = onOpenBots,
+                        selectedProject = selectedProject,
+                        projects = projects,
+                        heroStatusPill = heroStatusPill,
+                        attentionSection = attentionSection,
+                        isLoading = isConversationLoading,
+                        showStarters = showStarters,
+                        hostStatus = hostStatus,
+                        activeScope = activeScope,
+                        isResumingHost = isResumingHost,
+                        onResumeHost = onResumeHost,
+                        onOpenHostDetail = onOpenHostDetail,
+                        onOpenApprovals = onOpenApprovals,
+                        onOpenQaList = onOpenQaList,
+                        onOpenProjectSession = onOpenProjectSession,
+                        activeHost = home.activeHost,
+                        onRecentSessionLogin = onRecentSessionLogin,
+                        canReadMaterials = !hostOffline && contentState is HomeContentState.Loaded && home.snapshot?.projectMaterialsAvailable == true,
+                        snapshotTime = home.snapshot?.generatedAt,
+                        onReadMaterial = onReadMaterial,
+                        onReadMaterialResult = onReadMaterialResult,
+                        onCachedMaterial = onCachedMaterial,
+                        onClickHeroPill = { heroStatusPill?.let { handlePillAction(it.action) } },
+                        onSelectStarter = handleStarterSelected,
+                    )
+                }
             }
         }
 
@@ -545,7 +556,23 @@ fun BriefingScreen(
             },
             value = state.input,
             placeholder = "메시지 또는 작업을 입력하세요…",
-            footerSlot = if (selectedProject != null) targetPicker else null,
+            footerSlot = if (selectedProject != null || readOnlyDevice) {
+                {
+                    Column {
+                        if (selectedProject != null) targetPicker?.invoke()
+                        if (readOnlyDevice) {
+                            Text(
+                                text = projectSessionLockNoticeText(ProjectSessionComposerLockReason.READ_ONLY),
+                                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s2u),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.fg3,
+                            )
+                        }
+                    }
+                }
+            } else {
+                null
+            },
             leadingActionSlot = {
                 val model = selectedProject?.defaultModel?.trim()
                 if (isConnected && !hostOffline && !model.isNullOrEmpty()) {
@@ -591,6 +618,7 @@ fun BriefingScreen(
             onLoadModels = onLoadModels,
             onSelectModel = onSelectModel,
             onRefreshModels = onRefreshModels.takeIf { canSelectModel },
+            permission = permissionMode?.let { ChatRunPermission(it.label, it.detail) } ?: ServerRunPermission,
             voiceContext = listOf(sessionId, state.selectedProjectId, pickedBotId, activeScope),
             attachments = state.attachments,
             onRemoveAttachment = onRemoveAttachment,
@@ -951,6 +979,7 @@ private fun FloatingConnectionStatusPill(
 
 @Composable
 private fun HomeIdleCanvas(
+    viewportHeight: Dp,
     onOpenBots: () -> Unit,
     selectedProject: RegisteredProject?,
     projects: List<RegisteredProject>,
@@ -979,7 +1008,6 @@ private fun HomeIdleCanvas(
 ) {
     val tokens = AgentFlowTokens.colors
     val config = LocalConfiguration.current
-    val stacked = AgentFlowStartMetrics.stacked(config.screenWidthDp)
     val recentSession = remember(projects, selectedProject?.projectId) {
         val targetId = selectedProject?.projectId
         projects.asSequence()
@@ -991,7 +1019,9 @@ private fun HomeIdleCanvas(
             }
             .maxByOrNull { (_, session) -> session.updatedAtEpochMs }
     }
-    val neutralStart = showStarters && selectedProject == null && heroStatusPill == null &&
+    val compact = AgentFlowStartMetrics.compact(viewportHeight, showStarters && recentSession != null, LocalDensity.current.fontScale)
+    val stacked = !compact && AgentFlowStartMetrics.stacked(config.screenWidthDp)
+    val neutralStart = !compact && showStarters && selectedProject == null && heroStatusPill == null &&
         attentionSection == null && recentSession == null && (hostStatus == null || hostStatus.mode == HostMode.NORMAL)
     val arrangement = if (selectedProject != null) {
         Arrangement.spacedBy(AgentFlowSpacing.s4u + AgentFlowSpacing.s0_5u)
@@ -1058,10 +1088,13 @@ private fun HomeIdleCanvas(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = AgentFlowSpacing.s4u, bottom = AgentFlowSpacing.s1u)
+                        .padding(
+                            top = if (compact) 0.dp else AgentFlowSpacing.s4u,
+                            bottom = if (compact) 0.dp else AgentFlowSpacing.s1u,
+                        )
                         .testTag("home-welcome-header"),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = if (neutralStart) Arrangement.Top else Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    verticalArrangement = if (neutralStart || compact) Arrangement.Top else Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     val headingSize = AgentFlowStartMetrics.heading(config.screenWidthDp)
                     val lineHeight = if (neutralStart) {
@@ -1069,11 +1102,11 @@ private fun HomeIdleCanvas(
                     } else {
                         headingSize * AgentFlowStartMetrics.headingLineRatio
                     }
-                    BrandLogo(size = AgentFlowStartMetrics.logo)
-                    val titleSlot = if (neutralStart) {
-                        Modifier.padding(top = AgentFlowStartMetrics.logoGap, bottom = AgentFlowStartMetrics.directoryGap)
-                    } else {
-                        Modifier
+                    if (!compact) BrandLogo(size = AgentFlowStartMetrics.logo)
+                    val titleSlot = when {
+                        neutralStart -> Modifier.padding(top = AgentFlowStartMetrics.logoGap, bottom = AgentFlowStartMetrics.directoryGap)
+                        compact -> Modifier.padding(bottom = AgentFlowStartMetrics.directoryGap)
+                        else -> Modifier
                     }
                     Box(titleSlot) {
                         Text(
@@ -1137,8 +1170,7 @@ private fun HomeIdleCanvas(
                         .fillMaxWidth()
                         .heightIn(min = AgentFlowSpacing.s8u)
                         .clip(shape)
-                        .background(tokens.s1, shape)
-                        .border(AgentFlowBorder.hairline, tokens.line, shape)
+                        .background(tokens.lift, shape)
                         .clickable(role = Role.Button, onClickLabel = "이전 대화 열기") {
                             onOpenProjectSession(project.projectId, project.name, session.sessionId)
                         }
@@ -1239,6 +1271,7 @@ private fun HomeIdleCanvas(
             if (showStarters) {
                 HomeStarterList(
                     stacked = stacked,
+                    compact = compact,
                     items = HomeBriefingHelpers.homeStartItems(selectedProject, material.takeUnless { awaitingMaterial }),
                     loadingFirst = awaitingMaterial,
                     onSelect = onSelectStarter,
@@ -1327,6 +1360,7 @@ private fun ProjectMaterialPreview(material: RecentProjectMaterial, refreshing: 
 @Composable
 private fun HomeStarterList(
     stacked: Boolean,
+    compact: Boolean,
     items: List<HomeStarterItem>,
     loadingFirst: Boolean,
     onSelect: (HomeStarterItem, FocusRequester) -> Unit,
@@ -1382,6 +1416,7 @@ private fun HomeStarterList(
                     trailingIcon = trailingIcon,
                     actionLabel = actionLabel,
                     stacked = stacked,
+                    compact = compact,
                     modifier = Modifier.focusRequester(rowFocus).testTag("home-starter-row-${item.id}"),
                     onClick = { onSelect(item, rowFocus) },
                 )
@@ -1404,8 +1439,7 @@ private fun HomeStarterUndoBanner(
             .fillMaxWidth()
             .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u)
             .clip(shape)
-            .background(tokens.s1, shape)
-            .border(AgentFlowBorder.hairline, tokens.line2, shape)
+            .background(tokens.lift, shape)
             .padding(start = AgentFlowSpacing.s3u, end = AgentFlowSpacing.s1u, top = AgentFlowSpacing.s1u, bottom = AgentFlowSpacing.s1u)
             .testTag("home-starter-undo-banner"),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -2080,8 +2114,7 @@ private fun QuickMenuSheetRow(
             .fillMaxWidth()
             .heightIn(min = AgentFlowLegacySpacing.dp56)
             .clip(rowShape)
-            .background(tokens.s2, rowShape)
-            .border(AgentFlowBorder.hairline, tokens.line, rowShape)
+            .background(tokens.liftControl, rowShape)
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
@@ -2105,13 +2138,9 @@ private fun QuickMenuSheetRow(
 private fun HomeComposerContextRow(
     projects: List<RegisteredProject>,
     selectedProjectId: String?,
-    hostLabel: String?,
-    writable: Boolean,
-    activeScope: String,
+    permissionMode: HomeComposerPermissionMode?,
     disabled: Boolean,
     onSelect: (String?) -> Unit,
-    onOpenSettings: () -> Unit,
-    onOpenProjects: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -2124,11 +2153,6 @@ private fun HomeComposerContextRow(
         }
     }
     val selected = selectedProjectId?.let { id -> projects.firstOrNull { it.projectId == id } }
-    val permissionMode = resolveHomeComposerPermissionMode(
-        writable = writable,
-        selectedProject = selected,
-    )
-    var showPermissionSheet by rememberSaveable(selectedProjectId, permissionMode) { mutableStateOf(false) }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -2173,18 +2197,6 @@ private fun HomeComposerContextRow(
                     )
                 } else {
                     if (selected != null) {
-                        if (!hostLabel.isNullOrBlank()) {
-                            Icon(DsIcons.Device, null, Modifier.size(AgentFlowComponentSize.iconSm), tint = tokens.fg3)
-                            Text(
-                                text = hostLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = tokens.fg3,
-                                modifier = Modifier.weight(1f, fill = false),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text("·", style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
-                        }
                         Icon(DsIcons.Folder, null, Modifier.size(AgentFlowComponentSize.iconSm), tint = tokens.fg3)
                     }
                     Text(
@@ -2199,37 +2211,6 @@ private fun HomeComposerContextRow(
             }
         }
 
-        if (permissionMode != null) {
-            Row(
-                modifier = Modifier
-                    .widthIn(min = AgentFlowSpacing.s8u)
-                    .heightIn(min = AgentFlowSpacing.s8u)
-                    .clip(RoundedCornerShape(AgentFlowRadius.md))
-                    .clickable(role = Role.Button, onClickLabel = "파일 변경 권한 확인") {
-                        showPermissionSheet = true
-                    }
-                    .padding(horizontal = AgentFlowSpacing.s1u)
-                    .testTag("home-composer-permission-mode"),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = if (permissionMode.isReadOnly) DsIcons.Lock else DsIcons.Shield,
-                    contentDescription = permissionMode.label.takeIf { permissionMode.isReadOnly },
-                    tint = tokens.fg3,
-                    modifier = Modifier.size(AgentFlowSpacing.s3_5u),
-                )
-                if (!permissionMode.isReadOnly) {
-                    Text(
-                        text = permissionMode.label,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = tokens.fg3,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
     }
 
     if (expanded) {
@@ -2237,6 +2218,7 @@ private fun HomeComposerContextRow(
             ProjectTargetList(
                 projects = projects,
                 selectedId = selectedProjectId,
+                permissionNote = permissionMode?.takeIf { selected != null }?.let { "실행 권한 · ${it.label}\n${it.detail}" },
                 onSelect = { id ->
                     expanded = false
                     if (!disabled) onSelect(id)
@@ -2246,75 +2228,6 @@ private fun HomeComposerContextRow(
         }
     }
 
-    if (showPermissionSheet && permissionMode != null) {
-        AgentFlowModalBottomSheet(onDismissRequest = { showPermissionSheet = false }) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .navigationBarsPadding()
-                    .padding(horizontal = AgentFlowSpacing.s5u)
-                    .padding(bottom = AgentFlowSpacing.s6u),
-                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-            ) {
-                Text(
-                    text = "파일 변경 권한",
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = tokens.fg,
-                )
-                DsCard {
-                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                imageVector = if (permissionMode.isReadOnly) DsIcons.Lock else DsIcons.Shield,
-                                contentDescription = null,
-                                tint = tokens.accent,
-                                modifier = Modifier.size(AgentFlowLegacySpacing.dp18),
-                            )
-                            Text(
-                                text = permissionMode.label,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = tokens.fg,
-                            )
-                        }
-                        Text(
-                            text = permissionMode.detail,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg2,
-                        )
-                        Text(
-                            text = "기기 권한: $activeScope · 정책: ${permissionMode.policyLabel}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = tokens.fg3,
-                        )
-                    }
-                }
-                QuickMenuSheetRow(
-                    title = "기기 · 권한 설정",
-                    subtitle = "연결된 기기와 권한 범위 확인",
-                    icon = Icons.Outlined.Settings,
-                    onClick = {
-                        showPermissionSheet = false
-                        onOpenSettings()
-                    },
-                )
-                if (projects.isNotEmpty()) {
-                    QuickMenuSheetRow(
-                        title = "프로젝트 목록",
-                        subtitle = "프로젝트별 실행 권한 확인",
-                        icon = DsIcons.Folder,
-                        onClick = {
-                            showPermissionSheet = false
-                            onOpenProjects()
-                        },
-                    )
-                }
-            }
-        }
-    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

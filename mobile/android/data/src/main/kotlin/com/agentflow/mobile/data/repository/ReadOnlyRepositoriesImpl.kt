@@ -601,7 +601,7 @@ class QuickInstructionRepositoryImpl @Inject constructor(
             val err = parseApiError(response.errorBody()?.string())
             throw IllegalStateException(
                 err?.message?.takeIf { it.isNotBlank() }
-                    ?: "홈 대화를 불러오지 못했습니다 (HTTP ${response.code()})",
+                    ?: "대화를 불러오지 못했습니다 (HTTP ${response.code()})",
             )
         }
         DeskMappers.mapProjectSession(sessionDto)
