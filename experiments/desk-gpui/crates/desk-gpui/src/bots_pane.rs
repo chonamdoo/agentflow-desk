@@ -13604,11 +13604,16 @@ impl BotsPane {
                 .px(px(space::S6U))
                 .flex()
                 .justify_center()
-                .on_children_prepainted(move |children, _, _| {
+                .on_children_prepainted(move |children, window, _| {
                     if let Some(col) = children.first() {
                         let vp_x = f32::from(list_for_measure.viewport_bounds().origin.x);
                         let col_left = (f32::from(col.origin.x) - vp_x).max(0.0);
-                        measured_col_probe.set(Some(col_left));
+                        let prev = measured_col_probe.replace(Some(col_left));
+                        if prev
+                            .is_none_or(|p| (p - col_left).abs() >= crate::theme::border::HAIRLINE)
+                        {
+                            window.request_animation_frame();
+                        }
                     }
                 })
                 .child(
@@ -13797,7 +13802,17 @@ impl BotsPane {
                     .size_full(),
                 )
                 .child(reading_column_probe)
-                .when_some(bot_rail_overlay, |el, rail| el.child(rail))
+                .when_some(bot_rail_overlay, |el, rail| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom(px(spacing::CHAT_TAIL_BREATHING_PX))
+                            .left_0()
+                            .right_0()
+                            .child(rail),
+                    )
+                })
                 .into_any_element()
         } else {
             let mut feed_inner = div()

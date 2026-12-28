@@ -499,6 +499,19 @@ pub fn resolve_explored_entry_index(
     (slot.representative_idx < entries.len()).then_some(slot.representative_idx)
 }
 
+fn resolve_explored_slot_for_id(
+    entries: &[TurnRailEntry],
+    range: RailRange,
+    explored_id: &str,
+    slot_count: usize,
+) -> Option<usize> {
+    entries
+        .iter()
+        .position(|e| e.id == explored_id)
+        .filter(|&idx| idx >= range.start && idx < range.end)
+        .and_then(|idx| slot_index_for_turn(range, idx, slot_count))
+}
+
 pub type JumpHandler = Arc<dyn Fn(TurnRailEntry, &mut Window, &mut gpui::App) + 'static>;
 pub type ToggleBookmarkHandler =
     Arc<dyn Fn(TurnRailEntry, &mut gpui::App) -> Result<BookmarkToggleOutcome, String> + 'static>;
@@ -915,6 +928,23 @@ impl TurnJumpRail {
             .and_then(|vp| self.compute_geometry(vp))
     }
 
+    fn sync_explored_slot_for_geometry(&mut self, geom: &RailGeometry) {
+        let Some(explored_id) = self.explored_id.as_deref() else {
+            return;
+        };
+        let range = self.current_range();
+        let next_slot =
+            resolve_explored_slot_for_id(&self.entries, range, explored_id, geom.slot_count);
+        if self.explored_slot != next_slot {
+            self.explored_slot = next_slot;
+            self.slot_cache = None;
+        }
+        if next_slot.is_none() {
+            self.explored_id = None;
+            self.bridge_origin = None;
+        }
+    }
+
     fn current_slots_cached(&mut self, geom: &RailGeometry) -> Vec<SlotView> {
         let range = self.current_range();
         let key = SlotCacheKey {
@@ -1148,6 +1178,7 @@ pub fn render_turn_jump_rail(
         this.set_layout_inputs(viewport_bounds, measured_column_left);
         let geom = this.compute_geometry(viewport_bounds)?;
         this.last_geometry = Some(geom);
+        this.sync_explored_slot_for_geometry(&geom);
         let slots = this.current_slots_cached(&geom);
         let explored = this.explored_slot.and_then(|ix| slots.get(ix).cloned());
         let explored_idx = explored.as_ref().and_then(|slot| {
@@ -1779,5 +1810,49 @@ mod tests {
         assert_eq!(cleaned, "첫 줄 둘째 줄");
         let truncated = sanitize_rail_text("가나다라마바사아자차", 4);
         assert_eq!(truncated, "가나다라…");
+    }
+
+    #[test]
+    fn height_resize_recomputes_explored_slot_for_explored_id() {
+        let entries = sample_entries(500);
+        let range = RailRange { start: 0, end: 500 };
+        let target_idx = 350;
+        let target_id = "t-350";
+
+        let tall_geom = compute_rail_layout(1440.0, 900.0, 0.0, 380.0, 500, false, false).unwrap();
+        let short_geom = compute_rail_layout(1440.0, 200.0, 0.0, 380.0, 500, false, false).unwrap();
+        assert!(tall_geom.slot_count > short_geom.slot_count);
+
+        let tall_slot =
+            resolve_explored_slot_for_id(&entries, range, target_id, tall_geom.slot_count).unwrap();
+        let short_slot =
+            resolve_explored_slot_for_id(&entries, range, target_id, short_geom.slot_count)
+                .unwrap();
+        assert_ne!(tall_slot, short_slot);
+
+        let tall_slots = build_slots(&entries, range, &tall_geom, None, Some(tall_slot));
+        assert!(
+            tall_slots[tall_slot].start <= target_idx && target_idx < tall_slots[tall_slot].end
+        );
+        assert!(tall_slots[tall_slot].is_explored);
+
+        let short_slots = build_slots(&entries, range, &short_geom, None, Some(short_slot));
+        assert!(
+            short_slots[short_slot].start <= target_idx && target_idx < short_slots[short_slot].end
+        );
+        assert!(short_slots[short_slot].is_explored);
+        assert_eq!(
+            resolve_explored_entry_index(&entries, Some(target_id), &short_slots[short_slot]),
+            Some(target_idx)
+        );
+        assert_eq!(
+            resolve_explored_slot_for_id(&entries, range, "missing", short_geom.slot_count),
+            None
+        );
+        let sub_range = RailRange { start: 0, end: 100 };
+        assert_eq!(
+            resolve_explored_slot_for_id(&entries, sub_range, target_id, short_geom.slot_count),
+            None
+        );
     }
 }

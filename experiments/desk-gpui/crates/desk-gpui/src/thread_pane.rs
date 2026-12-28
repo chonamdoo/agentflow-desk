@@ -12160,11 +12160,16 @@ impl Render for ThreadPane {
                 .px(px(space::S6U))
                 .flex()
                 .justify_center()
-                .on_children_prepainted(move |children, _, _| {
+                .on_children_prepainted(move |children, window, _| {
                     if let Some(col) = children.first() {
                         let vp_x = f32::from(list_for_measure.viewport_bounds().origin.x);
                         let col_left = (f32::from(col.origin.x) - vp_x).max(0.0);
-                        measured_col_probe.set(Some(col_left));
+                        let prev = measured_col_probe.replace(Some(col_left));
+                        if prev
+                            .is_none_or(|p| (p - col_left).abs() >= crate::theme::border::HAIRLINE)
+                        {
+                            window.request_animation_frame();
+                        }
                     }
                 })
                 .child(
@@ -12483,9 +12488,19 @@ impl Render for ThreadPane {
                     .pt(px(top))
                     .pb(px(bottom)),
                     )
-                    .child(reading_column_probe)
                     .children(center_fades)
-                    .when_some(rail_overlay_el, |el, rail| el.child(rail)),
+                    .child(reading_column_probe)
+                    .when_some(rail_overlay_el, |el, rail| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(top))
+                                .bottom(px(bottom))
+                                .left_0()
+                                .right_0()
+                                .child(rail),
+                        )
+                    }),
                 )
                 .when(show_jump, |body| {
                     body.child(
