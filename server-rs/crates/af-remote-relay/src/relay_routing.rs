@@ -29,7 +29,7 @@ struct ClientSlot {
 }
 
 struct QueuedOutbound {
-    outbound: OutboundEnvelope,
+    envelope: RelayEnvelope,
     is_control: bool,
 }
 
@@ -39,7 +39,6 @@ struct OutboundQueueState {
     data_len: usize,
     control_cap: usize,
     data_cap: usize,
-    next_seq: u64,
     closed: bool,
 }
 
@@ -51,13 +50,12 @@ impl OutboundQueueState {
         } else {
             self.data_len = self.data_len.saturating_sub(1);
         }
-        Some(item.outbound.envelope)
+        Some(item.envelope)
     }
 
     fn push(&mut self, envelope: RelayEnvelope, is_control: bool) {
-        let seq = next_seq(&mut self.next_seq);
         self.entries.push_back(QueuedOutbound {
-            outbound: OutboundEnvelope { seq, envelope },
+            envelope,
             is_control,
         });
         if is_control {
@@ -139,7 +137,6 @@ fn outbound_channel(control_cap: usize, data_cap: usize) -> (OutboundSender, Out
             data_len: 0,
             control_cap,
             data_cap,
-            next_seq: 1,
             closed: false,
         }),
         notify: Notify::new(),
@@ -150,6 +147,16 @@ fn outbound_channel(control_cap: usize, data_cap: usize) -> (OutboundSender, Out
         },
         OutboundMerger { inner },
     )
+}
+
+impl Drop for OutboundMerger {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.entries.clear();
+        state.control_len = 0;
+        state.data_len = 0;
+    }
 }
 
 impl OutboundMerger {
@@ -195,12 +202,6 @@ struct HostSlot {
     recent_sessions: HashMap<String, (Instant, u64)>,
     recent_order: VecDeque<(String, Instant, u64)>,
     next_recent_generation: u64,
-}
-
-fn next_seq(counter: &mut u64) -> u64 {
-    let seq = *counter;
-    *counter = counter.wrapping_add(1);
-    seq
 }
 
 impl HostSlot {
@@ -1149,6 +1150,38 @@ mod tests {
         assert!(e5.is_none());
     }
 
+    #[test]
+    fn dropping_outbound_merger_rejects_sends_and_clears_queue() {
+        let (tx, rx) = outbound_channel(4, 4);
+        let r1 = [1u8; 16];
+        assert!(tx.try_send_data(RelayEnvelope::data(r1, Bytes::from_static(b"d1"))));
+        assert!(tx.try_send_control(RelayEnvelope::control(
+            EnvelopeKind::ClientAttached,
+            r1,
+            Bytes::from_static(b"c1"),
+        )));
+
+        drop(rx);
+
+        {
+            let state = tx.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(state.closed);
+            assert!(state.entries.is_empty());
+            assert_eq!(state.control_len, 0);
+            assert_eq!(state.data_len, 0);
+        }
+        assert!(!tx.try_send_control(RelayEnvelope::control(
+            EnvelopeKind::ClientDetached,
+            r1,
+            Bytes::from_static(b"c2"),
+        )));
+        assert!(!tx.try_send_control_pair(
+            RelayEnvelope::control(EnvelopeKind::ClientDetached, r1, Bytes::from_static(b"p1")),
+            RelayEnvelope::control(EnvelopeKind::ClientAttached, r1, Bytes::from_static(b"p2")),
+        ));
+        assert!(!tx.try_send_data(RelayEnvelope::data(r1, Bytes::from_static(b"d2"))));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn client_attached_always_precedes_data_under_concurrent_enqueue_and_drops() {
         let mut secrets = HashMap::new();
@@ -1179,6 +1212,7 @@ mod tests {
         let consumer = tokio::spawn(async move {
             let mut attached: HashMap<RouteId, Option<u64>> = HashMap::new();
             let mut detached_count = 0usize;
+            let mut data_count = 0usize;
             while let Some(env) = host.outbound.next().await {
                 match env.kind {
                     EnvelopeKind::ClientAttached => {
@@ -1193,6 +1227,7 @@ mod tests {
                             assert!(seq > prev);
                         }
                         *last = Some(seq);
+                        data_count += 1;
                     }
                     EnvelopeKind::ClientDetached => {
                         assert!(attached.remove(&env.route_id).is_some());
@@ -1203,7 +1238,7 @@ mod tests {
                     }
                 }
             }
-            detached_count
+            (detached_count, data_count)
         });
 
         let tasks = 8usize;
@@ -1213,6 +1248,7 @@ mod tests {
             let hub = Arc::clone(&hub);
             handles.push(tokio::spawn(async move {
                 let mut attached_total = 0usize;
+                let mut accepted_data_total = 0usize;
                 for round in 0..rounds {
                     let slot = format!("s-{task_idx}-{round}");
                     let conn_id = format!("c-{task_idx}-{round}");
@@ -1234,26 +1270,33 @@ mod tests {
                             client.route_id,
                             payload,
                         ) {
-                            Ok(()) | Err(ForwardError::Backpressure) => {}
+                            Ok(()) => accepted_data_total += 1,
+                            Err(ForwardError::Backpressure) => {}
                             Err(other) => panic!("unexpected forward error: {other:?}"),
                         }
                     }
                     hub.detach_client("host-1", host_gen, client.route_id, "done");
                 }
-                attached_total
+                (attached_total, accepted_data_total)
             }));
         }
 
         let mut expected_total = 0usize;
+        let mut accepted_data_count = 0usize;
         for h in handles {
-            expected_total += h.await.unwrap();
+            let (attached, accepted_data) = h.await.unwrap();
+            expected_total += attached;
+            accepted_data_count += accepted_data;
         }
         hub.unregister_host("host-1", host_gen);
 
-        let detached_count = tokio::time::timeout(Duration::from_secs(5), consumer)
-            .await
-            .unwrap()
-            .unwrap();
+        let (detached_count, received_data_count) =
+            tokio::time::timeout(Duration::from_secs(5), consumer)
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(detached_count, expected_total);
+        assert!(accepted_data_count > 0);
+        assert_eq!(received_data_count, accepted_data_count);
     }
 }

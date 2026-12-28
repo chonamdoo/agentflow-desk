@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -980,12 +981,23 @@ async fn host_processes_activate_route_and_ping_under_sustained_outbound_flood()
     let pending_route = pending_env.route_id;
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let flood_sent = Arc::new(AtomicU64::new(0));
+    let host_seen_data = Arc::new(AtomicU64::new(0));
     let mut flood_tasks = Vec::new();
     for mut flooder in flooders {
         let rx = stop_rx.clone();
+        let sent = Arc::clone(&flood_sent);
+        let seen = Arc::clone(&host_seen_data);
         flood_tasks.push(tokio::spawn(async move {
             let payload = Bytes::from_static(&[0x42u8; 64]);
             while !*rx.borrow() {
+                let in_flight = sent
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(seen.load(Ordering::Relaxed));
+                if in_flight >= 512 {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 if flooder
                     .send(Message::Binary(payload.clone()))
                     .await
@@ -993,6 +1005,7 @@ async fn host_processes_activate_route_and_ping_under_sustained_outbound_flood()
                 {
                     break;
                 }
+                sent.fetch_add(1, Ordering::Relaxed);
             }
         }));
     }
@@ -1001,7 +1014,13 @@ async fn host_processes_activate_route_and_ping_under_sustained_outbound_flood()
     let warmup_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while seen_data < 20 && tokio::time::Instant::now() < warmup_deadline {
         match tokio::time::timeout(Duration::from_secs(1), host.next()).await {
-            Ok(Some(Ok(Message::Binary(_)))) => seen_data += 1,
+            Ok(Some(Ok(Message::Binary(raw)))) => {
+                let env = RelayEnvelope::decode(&raw, max_payload).unwrap();
+                if env.kind == EnvelopeKind::Data {
+                    seen_data += 1;
+                    host_seen_data.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             Ok(Some(Ok(Message::Ping(p)))) => {
                 let _ = host.send(Message::Pong(p)).await;
             }
@@ -1009,6 +1028,7 @@ async fn host_processes_activate_route_and_ping_under_sustained_outbound_flood()
         }
     }
     assert!(seen_data >= 20);
+    let warmup_sent = flood_sent.load(Ordering::Relaxed);
 
     let activate = RelayEnvelope::control(EnvelopeKind::ActivateRoute, pending_route, Bytes::new())
         .encode(max_payload)
@@ -1028,7 +1048,9 @@ async fn host_processes_activate_route_and_ping_under_sustained_outbound_flood()
         match msg {
             Message::Binary(raw) => {
                 let env = RelayEnvelope::decode(&raw, max_payload).unwrap();
-                if env.kind == EnvelopeKind::ClientDetached && env.route_id == active_route {
+                if env.kind == EnvelopeKind::Data {
+                    host_seen_data.fetch_add(1, Ordering::Relaxed);
+                } else if env.kind == EnvelopeKind::ClientDetached && env.route_id == active_route {
                     let meta: ClientDetachedPayload = serde_json::from_slice(&env.payload).unwrap();
                     assert_eq!(meta.reason, "handover");
                     saw_handover_detach = true;
@@ -1042,13 +1064,26 @@ async fn host_processes_activate_route_and_ping_under_sustained_outbound_flood()
         }
     }
 
+    assert!(saw_handover_detach);
+    assert!(saw_ping);
+    for task in &flood_tasks {
+        assert!(
+            !task.is_finished(),
+            "flood task exited before ActivateRoute and Ping completed"
+        );
+    }
+    let sent_after = flood_sent.load(Ordering::Relaxed);
+    assert!(
+        sent_after > warmup_sent,
+        "expected flood sent count ({sent_after}) > warmup ({warmup_sent})"
+    );
+    assert_eq!(server.metrics().snapshot().backpressure_disconnects, 0);
+
     let _ = stop_tx.send(true);
     for task in flood_tasks {
         let _ = task.await;
     }
 
-    assert!(saw_handover_detach);
-    assert!(saw_ping);
     server.shutdown().await;
 }
 
@@ -1087,14 +1122,26 @@ async fn client_receives_pong_under_sustained_outbound_flood() {
     let route_id = recv_envelope(&mut host, max_payload).await.route_id;
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let flood_sent = Arc::new(AtomicU64::new(0));
+    let client_seen_data = Arc::new(AtomicU64::new(0));
+    let task_sent = Arc::clone(&flood_sent);
+    let task_seen = Arc::clone(&client_seen_data);
     let flood_task = tokio::spawn(async move {
         let frame = RelayEnvelope::data(route_id, Bytes::from_static(&[0x33u8; 64]))
             .encode(max_payload)
             .unwrap();
         while !*stop_rx.borrow() {
+            let in_flight = task_sent
+                .load(Ordering::Relaxed)
+                .saturating_sub(task_seen.load(Ordering::Relaxed));
+            if in_flight >= 1024 {
+                tokio::task::yield_now().await;
+                continue;
+            }
             if host.send(Message::Binary(frame.clone())).await.is_err() {
                 break;
             }
+            task_sent.fetch_add(1, Ordering::Relaxed);
             tokio::task::yield_now().await;
         }
     });
@@ -1106,11 +1153,13 @@ async fn client_receives_pong_under_sustained_outbound_flood() {
             tokio::time::timeout(Duration::from_secs(1), client.next()).await
         {
             seen_data += 1;
+            client_seen_data.fetch_add(1, Ordering::Relaxed);
         } else {
             break;
         }
     }
     assert!(seen_data >= 20);
+    let warmup_sent = flood_sent.load(Ordering::Relaxed);
 
     let marker = Bytes::from_static(b"fair-pong");
     client.send(Message::Ping(marker.clone())).await.unwrap();
@@ -1124,16 +1173,31 @@ async fn client_receives_pong_under_sustained_outbound_flood() {
             .expect("timed out waiting for Pong under outbound flood")
             .expect("client stream ended")
             .expect("client ws error");
-        if let Message::Pong(payload) = msg
-            && payload == marker
-        {
-            saw_pong = true;
+        match msg {
+            Message::Binary(_) => {
+                client_seen_data.fetch_add(1, Ordering::Relaxed);
+            }
+            Message::Pong(payload) if payload == marker => {
+                saw_pong = true;
+            }
+            _ => {}
         }
     }
+
+    assert!(saw_pong);
+    assert!(
+        !flood_task.is_finished(),
+        "flood task exited before Pong completed"
+    );
+    let sent_after = flood_sent.load(Ordering::Relaxed);
+    assert!(
+        sent_after > warmup_sent,
+        "expected flood sent count ({sent_after}) > warmup ({warmup_sent})"
+    );
+    assert_eq!(server.metrics().snapshot().backpressure_disconnects, 0);
 
     let _ = stop_tx.send(true);
     let _ = flood_task.await;
 
-    assert!(saw_pong);
     server.shutdown().await;
 }
