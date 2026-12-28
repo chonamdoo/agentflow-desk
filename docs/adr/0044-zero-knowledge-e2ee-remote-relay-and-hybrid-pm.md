@@ -16,7 +16,7 @@
 
 ## 1. 배경 및 대안 비교
 
-현재 원격 진입은 `local`(`127.0.0.1:4317`), `ssh-attach`(`127.0.0.1:4327`), `tailscale-remote`(Tailscale Serve → 임시 loopback 포트) 3종뿐이다(`server-rs/crates/af-desk-server/src/auth.rs:425-434`). GCP `afdesk-vm`은 IPv4/IPv6 공인 인바운드를 모두 차단한다(`deploy/vm/gcp/firewall-zero-ingress.sh:245-255`). 일반 사용자에게는 VPN 설치 없는 로그인 기반 접속과 모바일 Wi-Fi ↔ 5G/LTE 무중단 전환, 그리고 클라우드 코딩과 로컬 MacBook QA/빌드의 병렬 실행이 필요하다.
+현재 원격 진입은 `local`(`127.0.0.1:4317`), `ssh-attach`(`127.0.0.1:4327`), `tailscale-remote`(Tailscale Serve → 임시 loopback 포트) 3종뿐이다(`server-rs/crates/af-desk-server/src/auth.rs:425-434`). GCP `afdesk-vm`은 IPv4/IPv6 공인 인바운드를 모두 차단한다(`deploy/vm/gcp/firewall-zero-ingress.sh:245-269`). 일반 사용자에게는 VPN 설치 없는 로그인 기반 접속과 모바일 Wi-Fi ↔ 5G/LTE 무중단 전환, 그리고 클라우드 코딩과 로컬 MacBook QA/빌드의 병렬 실행이 필요하다.
 
 | 항목 | 기존 Tailscale Serve/SSH | 일반 HTTP 종료 터널 | 채택: 영지식 E2EE 중계(`encrypted-remote`) |
 |---|---|---|---|
@@ -55,7 +55,7 @@
 
 - 로그인은 OIDC Authorization Code Flow + PKCE `S256` + Passkey 우선을 사용하고, 네이티브 앱은 시스템 브라우저를 쓴다.
 - 데이터 평면은 Rust 공용 코어에서 **`Noise_IK_25519_AESGCM_SHA256`**(X25519, HKDF-SHA256, AES-256-GCM), ECDSA P-256/SHA-256 신원 서명, 결정적 CBOR 직렬화, TLS 1.3 WSS(`nara-remote-v1`)를 사용한다.
-- 키 역할을 분리한다: `HostIdentityKey`, `HostNoiseKey`, `DeviceIdentityKey`(가능한 환경에서 Secure Enclave/StrongBox 하드웨어 보호 P-256), `DeviceNoiseKey`, 연결별 `EphemeralKey`/`TrafficKey`, `RelayAdmissionKey`.
+- 키 역할을 분리한다: `HostIdentityKey`, `HostNoiseKey`, `DeviceIdentityKey`(네이티브 iOS Secure Enclave · Android StrongBox/TEE · Mac Keychain Secure Enclave 하드웨어 보호 P-256 키; Web은 비내보내기 `SubtleCrypto`/Passkey 결속 P-256 키로 제한하며 검증 불가·비보호 키는 거절하는 fail-closed 정책), `DeviceNoiseKey`, 연결별 `EphemeralKey`/`TrafficKey`, `RelayAdmissionKey`.
 - 기기 서명 키와 Noise 공개키를 승인 기록에 함께 결속해, Noise 키만 유출돼도 접근이 완료되지 않게 한다.
 - 최초 기기 등록은 **128비트 이상 1회용 `invite_secret`(만료 2분 이내) QR** 또는 **등록 승인 권한이 있는 기존 승인 기기의 서명**으로만 수행한다. 계정 로그인만으로 새 기기를 자동 승인하지 않는다.
 - 기기에는 최초 확인한 호스트 공개키를 고정한다. 검색 서버가 내려준 새 공개키를 자동 신뢰하지 않으며, 정상 키 교체는 기존+새 신원 키 이중 서명과 단조 증가 `host_key_epoch`로만 수락한다.
@@ -66,7 +66,7 @@
 
 ### 2.3 공인 인바운드 0개 및 서울 아웃바운드 중계
 
-- 개인 PC, GCP Cloud Worker(`afdesk-vm`), Cloud Sandbox, iOS·Android 모두 **공인 인바운드 포트 0개**를 유지한다(`deploy/vm/gcp/firewall-zero-ingress.sh:245-255`).
+- 개인 PC, GCP Cloud Worker(`afdesk-vm`), Cloud Sandbox, iOS·Android 모두 **공인 인바운드 포트 0개**를 유지한다(`deploy/vm/gcp/firewall-zero-ingress.sh:245-269`).
 - 양쪽 호스트가 서울(`asia-northeast3`) `af-remote-relay`로 아웃바운드 연결을 연다. 중계 서버만 `HTTPS/WSS 443`(및 Phase 2 선택적 `QUIC 443/udp`)을 연다.
 - GCP VM 생성 옵션의 `--no-service-account`, `--no-scopes`(`deploy/vm/gcp/create-vm.sh:171-172`)는 그대로 유지한다. 해외 리전 자동 우회를 금지하는 `KR-only` 정책 옵션을 둔다.
 - 스냅샷 복원 호스트 복제를 막기 위해 `quarantine`·`adopting` 가드를 유지하고, 복원 상태에서는 중계 등록·데이터 연결 차단, 원본 호스트 폐기 확인, 새 호스트 신원 발급, `host_key_epoch` 갱신, 기존 복구 티켓 무효화를 강제한다.
@@ -85,23 +85,23 @@
 - **중복 실행 방지**: 기존 `clientMessageId` 멱등성(`design/SPEC/CONTRACTS.md:3029-3032`, `server-rs/crates/af-desk-db/src/write_sessions.rs:7581` `409 idempotency_key_conflict`)을 그대로 재사용한다. 중복 방지 계약이 없는 요청은 자동 재전송하지 않는다.
 - **이벤트 재생**: 기존 DB 저장 이벤트 커서를 재사용한다.
   - WebSocket `/ws`: `fromSeq` 재구독(`server-rs/crates/af-desk-server/src/features/realtime/ws_hub.rs:494-499`), 보관 기간 초과 시 `resync` 후 스냅샷 재조회.
-  - SSE(`/api/ag-ui/bots/:botId/stream`, `/api/bots/:botId/computer/stream`): `Last-Event-ID: r:<run>,g:<global>`(`server-rs/crates/af-desk-server/src/features/realtime/sse_streams.rs:164`).
+  - SSE: AG-UI(`/api/ag-ui/bots/:botId/stream`)는 `Last-Event-ID: r:<run>,g:<global>`(`server-rs/crates/af-desk-server/src/features/realtime/sse_streams.rs:37,164`), 컴퓨터(`/api/bots/:botId/computer/stream`)는 `Last-Event-ID: g:<global>`(`server-rs/crates/af-desk-server/src/features/realtime/sse_streams.rs:46,868`).
   - 화면 상태 반영 후 커서를 저장하고, 권한 변경 시 이전 커서 범위도 새 권한으로 재검사한다.
 - **OS 연동 및 백그라운드 푸시**: iOS는 상시 `NWPathMonitor`, Android는 VPN 비의존 `ConnectivityManager` 콜백을 사용한다(현재 `TailscaleNetworkMonitor.swift`의 단발 확인과 분리). 장시간 백그라운드에서는 소켓을 닫고 최소 정보만 담은 불투명 푸시(`wakeId`만 포함, 프로젝트명·`sessionId` 미포함)로 깨운다.
 
 ### 2.5 하이브리드 PM(`role: "pm"`) 멀티호스트 병렬 실행
 
 - **단일 정본 `af` 원장**: 프로젝트마다 정본 호스트(GCP Cloud Worker 또는 Local MacBook)를 하나만 둔다. 원격 작업자는 결과를 제출할 뿐 `run.done`을 직접 생성하지 않는다.
-- **능력 기반 병렬 배정**: 각 실행 노드는 시작 시 도구·환경을 검사해 서명된 `WorkerCapabilities`(예: `macos`, `xcode`, `ios_simulator`, `android_emulator`, `gpui` vs `linux`, `rust`, `web_e2e`)를 등록한다. 이는 Desk 서버 자체 표지(`CONTRACTS.md §28`)와 분리한다. PM(`pm_runtime.rs:2751`)은 기존 `plan_slices`·`plan_sha`·`estop_epoch` 사람 승인 범위 안에서 독립 작업을 Cloud Sandbox와 MacBook에 동시 배정한다. 노드 오프라인 시 대상 플랫폼·저장소·커밋·권한·모델·샌드박스 수준을 조용히 대체하지 않는다.
+- **능력 기반 병렬 배정**: 각 실행 노드는 시작 시 도구·환경을 검사해 서명된 `WorkerCapabilities`(예: `macos`, `xcode`, `ios_simulator`, `android_emulator`, `gpui` vs `linux`, `rust`, `web_e2e`)를 등록한다. 이는 Desk 서버 자체 표지(`CONTRACTS.md §28`)와 분리한다. PM(`server-rs/crates/af-desk-server/src/orchestration/pm_runtime.rs:2751`)은 기존 `plan_slices`·`plan_sha`·`estop_epoch` 사람 승인 범위 안에서 독립 작업을 Cloud Sandbox와 MacBook에 동시 배정한다. 노드 오프라인 시 대상 플랫폼·저장소·커밋·권한·모델·샌드박스 수준을 조용히 대체하지 않는다.
 - **이중 서명 허가와 고정 실행기**: 클라우드 PM 호스트가 완전히 침해돼도 맥북에서 임의 셸 명령을 실행할 수 없도록, 맥북은 (1) 클라우드 외부 승인 기기가 서명한 `OwnerApprovedPlan`과 (2) 현재 PM 호스트가 서명한 `WorkerTaskLease`를 모두 검증한다. 허용 명령은 사전 등록된 실행기(`macos.gpui.build`, `macos.gpui.test`, `ios.simulator.build`, `ios.simulator.qa`, `android.emulator.build`, `android.emulator.qa`)로 고정한다.
 - **역할별 키 분리와 횡적 이동 차단**: 맥북은 개인 서버(`MacHost*`), 빌드 작업자(`MacWorker*`), QA 노드(`MacQaNode*`), 화면 공급자(`MacSurface*`) 키를 분리한다. Cloud Sandbox → MacBook 직접 연결 및 임의 호출은 기본 거절한다. `qa:node`는 `/api/qa-node/*`와 `GET /api/health` 외 접근을 차단한다(`server-rs/crates/af-desk-server/src/auth.rs:1284-1288`).
 - **서명된 Git bundle 전달**: 공유 파일시스템 없이 승인된 커밋을 서명된 Git bundle로 E2EE 분할 전송한다. 맥북은 승인 서명·임대 대상·크기·SHA-256·`git bundle verify`·커밋 객체·허용 경로를 모두 검증한 뒤 전용 체크아웃에서만 빌드한다.
 - **§27 QA 임대·증거 결속 및 MacBook 잠자기 대응**:
-  - 기존 §27 6단계 빌드 결속과 `isAfRunDone: false`를 그대로 유지한다.
+  - 기존 §27.3 5단계 빌드·설치 결속 사슬과 `isAfRunDone: false`를 그대로 유지하고, 아래 하이브리드 임대 검증(`coordinator_host_id`별 저널 분리·활성 임대 재검증·`H0`–`H3` 이중 서명)을 그 사슬과 나란히 추가 적용한다.
   - 기본 주기(`DEFAULT_HEARTBEAT_MS = 5_000`, `DEFAULT_LEASE_TTL_MS = 60_000`, `server-rs/crates/af-qa-node/src/runner.rs:26-27`)와 서버 단조 시계 만료 판정을 유지한다.
   - `queued`는 대기 유지, `leased` 만료는 `queued` 복귀, `running` 만료는 `unknown`(자동 재실행 금지).
-  - 정본 호스트 간 요청 ID 충돌을 막기 위해 `af-qa-node` 저널 디렉터리(`server-rs/crates/af-qa-node/src/journal.rs:205-215`)를 `coordinator_host_id`별로 분리한다.
-  - E2EE 분할 증거 업로드(논리 조각 `256 KiB`, 내부 `12 KiB`, 중계 레코드 `16 KiB` 제안)는 시작 시 전체 크기를 예약해 기존 한도(파일 `20 MiB`, 작업 `200 MiB`, 전체 `5 GiB`, 최소 여유 `2 GB`)를 유지하고, 과거 임대 기록이 아닌 **현재 활성 임대·`leaseId`·노드·인증 세션**을 전송 시작과 최종 저장 양쪽에서 검사한다.
+  - 정본 호스트 간 요청 ID 충돌을 막기 위해 `af-qa-node` 저널 디렉터리(`server-rs/crates/af-qa-node/src/journal.rs:205-219`)를 `coordinator_host_id`별로 분리한다.
+  - E2EE 분할 증거 업로드(논리 조각 `256 KiB`, 내부 `12 KiB`, 중계 레코드 `16 KiB` 제안)는 시작 시 전체 크기를 예약해 기존 한도(파일 `20 MiB`, 작업 `200 MiB`, 전체 `5 GiB`, 최소 여유 `2 GiB`)를 유지하고, 과거 임대 기록이 아닌 **현재 활성 임대·`leaseId`·노드·인증 세션**을 전송 시작과 최종 저장 양쪽에서 검사한다.
   - `NSWorkspace` 잠자기/깨어남 알림 및 로컬 감독자로 잠자기 시 신규 작업 수락을 중지한다. 클라우드 코딩 작업은 MacBook 상태와 무관하게 계속 실행한다.
   - 실시간 Simulator/Emulator 미러링은 `qa:node`에 합치지 않고 별도 화면 공급자 신원으로 **휴대폰 ↔ MacBook 직접 E2EE 채널**(LAN → P2P → 서울 중계)을 구성하며, 기존 `/ws/live-surface`·`AFLS` 헤더·`controlEpoch`·민감 화면 차단을 그대로 적용한다.
 - **초기 출시 우선 범위**: 코딩 에이전트는 정본 호스트 감독 아래 Cloud Sandbox에서 실행하고, 맥북은 승인된 빌드·시험·QA 노드로 참여한다. 원격 코딩 워커는 `af` 코어 감독·취소·회수 계약 확장 후 연다.
@@ -123,10 +123,10 @@
 | 권한(`mobile:readonly` 기본)·프로젝트 범위·기본 거절 목록 | mDNS/Bonjour/NsdManager LAN 탐색 보조 | 표준 검색 또는 수동 후보 목록으로 동등 UX 충족 시 |
 | 기기 철회·세대 펜싱(`connection_generation`)·복구 티켓 폐기 | ICE/WebRTC/QUIC 경로 선택 최적화 및 NAT 진단 화면 | OS/표준 전송 스택이 동등 경로 전환 성능을 기본 제공 시 |
 | `clientMessageId` 중복 방지·저장 이벤트 재생 규칙 | 공급자별 Sandbox 생성 어댑터·화면 압축 최적화 | 표준 런타임·코덱으로 대체 시 |
-| 프로젝트별 단일 정본 `af` 원장·`run.done`·§27 6단계 결속 | 임시 연결 통계·장비별 자원 예측 휴리스틱 | 코어 관측 API로 대체 시 |
+| 프로젝트별 단일 정본 `af` 원장·`run.done`·§27.3 5단계 결속 사슬 | 임시 연결 통계·장비별 자원 예측 휴리스틱 | 코어 관측 API로 대체 시 |
 | 기존 `tailscale-remote`·`ssh-attach` 보호 경계 | 신규 실험적 고속 경로 | 안정화·승격 또는 실측 효익 미달 시 |
 
-- **`AFDESK_B_OFF=1` 불변식**: Class B 어댑터를 꺼도 Class A의 암호화 검증, 기기/호스트 키 고정, 권한·프로젝트 스코프, 철회, 재전송 방지, `quarantine`/`adopting` 차단, 평문 전환 금지, §27 6단계 결속은 절대 약화되지 않는다.
+- **`AFDESK_B_OFF=1` 불변식**: Class B 어댑터를 꺼도 Class A의 암호화 검증, 기기/호스트 키 고정, 권한·프로젝트 스코프, 철회, 재전송 방지, `quarantine`/`adopting` 차단, 평문 전환 금지, §27.3 5단계 결속 사슬은 절대 약화되지 않는다.
 - 제안 패키지 경계: `af-protocol`(원격 프레임·오류·작업자 DTO), `af-remote-core`/`af-remote-secure`(Noise·신원·프레임·복구), `af-remote-client`(경로 선택·재연결·커서), `af-remote-relay`(독립 중계 전용, DB/`af`/프로바이더 무의존), `af-worker-node`(맥북 빌드 감독), `af-qa-node`(전송 추상화 `QaNodeTransport`).
 
 ---
@@ -197,7 +197,7 @@
 ## 6. 미확인(`[미확인]`) 항목
 
 1. 현재 Tailscale 운영 환경의 실제 `direct`/`peer-relay`/`DERP` 비율 및 Serve SSE 버퍼링 기여 여부.
-2. `create-vm.sh:174`에 `--shielded-vtpm` 플래그가 설정돼 있으나, 실제 런타임 vTPM 키 봉인 구현 가능 여부.
+2. `deploy/vm/gcp/create-vm.sh:174`에 `--shielded-vtpm` 플래그가 설정돼 있으나, 실제 런타임 vTPM 키 봉인 구현 가능 여부.
 3. Android 기기별 StrongBox 지원율 및 대상 브라우저별 Web Crypto X25519 지원 일관성.
 4. Rust 신규 의존성 조합(`snow`, `p256`, `zeroize`, `secrecy`, `minicbor`, `wasm-bindgen`, `quinn`, `str0m`)의 전 플랫폼 빌드·보안 감사 이력.
 5. Windows 호스트 전체 서버 호환성.
@@ -211,6 +211,6 @@
 
 - **이번 PR(`R0-03`) 반영**:
   - `CONTRACTS.md §7.6`: `encrypted-remote` 옵트인 행 및 Fail-Closed·전환 불변식 불릿 추가.
-  - `CONTRACTS.md §27.2`: `qa:node`의 옵트인 `encrypted-remote` 아웃바운드 E2EE 전송 선택지 명시(6단계 결속·공인 인바운드 0개·현재 활성 임대 검증·호스트별 저널 분리).
-  - `CONTRACTS.md §28`: 예약 기능 표지 `encrypted_remote`(기본 `Unavailable(Disabled)`, `routes: []`, `capabilities.schema: 1`) 및 향후 하이브리드 `workers.*` 표지 노트 추가.
+  - `CONTRACTS.md §27.2`: `qa:node`의 옵트인 `encrypted-remote` 아웃바운드 E2EE 전송 선택지 명시(§27.3 5단계 결속 사슬·공인 인바운드 0개·현재 활성 임대 검증·호스트별 저널 분리, 단독 승인 QA와 향후 `H0`–`H3` 하이브리드 이중 서명 구분).
+  - `CONTRACTS.md §28`: 예약 기능 표지 `remote.encrypted`(기본 `Unavailable(Disabled)`, `routes: []`, `capabilities.schema: 1`, `<domain>.<feature>` 규약) 및 향후 하이브리드 `workers.*` 표지 노트 추가.
 - **후속 PR(`R1`·`H0`+) 반영 대상**: `§0`(고장 모델), `§7.3`(원격 워커 실행·호스트 배정), `§11`(원격 전송 오류 코드), `§18.4`(PM 병렬 계획 노드 결속), `§30`(실행 정책), `§53`(코딩 작업자), `§54`(PM 작업 세션).
