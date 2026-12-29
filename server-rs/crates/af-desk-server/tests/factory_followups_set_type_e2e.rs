@@ -897,6 +897,45 @@ async fn spot_check_handles_definite_vs_ambiguous_gh_failures_across_restart() {
 
 #[tokio::test]
 async fn spot_check_rejects_invalid_requests_and_missing_samples_without_writing() {
+    fn response_without_durations(response: &Value) -> Value {
+        let mut normalized = response.clone();
+        if let Some(obj) = normalized.as_object_mut() {
+            obj.remove("stageDurations");
+            obj.remove("totalDurationMs");
+        }
+        normalized
+    }
+
+    fn assert_seeded_item_fields(actual: &Value, seeded: &Value, label: &str) {
+        assert_eq!(actual.get("id"), seeded.get("id"), "{label}: id");
+        assert_eq!(
+            actual.get("spotCheck"),
+            seeded.get("spotCheck"),
+            "{label}: spotCheck"
+        );
+        assert_eq!(
+            actual.get("postMerge"),
+            Some(&Value::Null),
+            "{label}: postMerge"
+        );
+    }
+
+    fn assert_response_unchanged(before: &Value, after: &Value, label: &str) {
+        assert_eq!(
+            response_without_durations(after),
+            response_without_durations(before),
+            "{label}: response changed"
+        );
+        assert!(
+            before["updatedAt"].is_string(),
+            "{label}: updatedAt missing"
+        );
+        assert_eq!(
+            after["updatedAt"], before["updatedAt"],
+            "{label}: updatedAt"
+        );
+    }
+
     let (root, _dir_guard) = unique_temp_dir("spot-validation");
     let log = root.join("gh.log");
     let gh = write_fake_gh(&root, &log);
@@ -907,18 +946,20 @@ async fn spot_check_rejects_invalid_requests_and_missing_samples_without_writing
         .create_project(&json!({ "name": "Validation", "path": repo }))
         .unwrap();
     let sample = pending_sample();
+    let seeded_sample = json!({ "id": "sample", "spotCheck": sample });
     db.upsert_factory_item(
         &project.id,
         Some("sample"),
         "merged",
         "issue:1",
-        &json!({ "id": "sample", "spotCheck": sample }),
+        &seeded_sample,
     )
     .unwrap();
     let detail = format!("/api/projects/{}/factory/items/sample", project.id);
     let check = format!("{detail}/spot-check");
     let (st, before) = http_req(port, Method::GET, &detail, None).await;
     assert_eq!(st, StatusCode::OK);
+    assert_seeded_item_fields(&before["item"], &seeded_sample, "sample");
     for body in [
         json!({}),
         json!({ "note": "missing decision" }),
@@ -947,8 +988,7 @@ async fn spot_check_rejects_invalid_requests_and_missing_samples_without_writing
         assert_eq!(err["error"]["code"], "invalid_request");
         let (st, after) = http_req(port, Method::GET, &detail, None).await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(after["item"], before["item"]);
-        assert_eq!(after["updatedAt"], before["updatedAt"]);
+        assert_response_unchanged(&before, &after, "sample");
     }
 
     let mut filed = pending_sample();
@@ -983,6 +1023,7 @@ async fn spot_check_rejects_invalid_requests_and_missing_samples_without_writing
         let detail = format!("/api/projects/{}/factory/items/{id}", project.id);
         let (st, before) = http_req(port, Method::GET, &detail, None).await;
         assert_eq!(st, StatusCode::OK);
+        assert_seeded_item_fields(&before["item"], &item, id);
         for body in [
             json!({ "state": "looks_good", "note": null }),
             json!({ "verdict": "problem", "note": "retry failed" }),
@@ -996,12 +1037,10 @@ async fn spot_check_rejects_invalid_requests_and_missing_samples_without_writing
             .await;
             assert_eq!(st, StatusCode::CONFLICT, "{id}: {err}");
             assert_eq!(err["error"]["code"], "spot_check_not_pending");
+            let (st, after) = http_req(port, Method::GET, &detail, None).await;
+            assert_eq!(st, StatusCode::OK);
+            assert_response_unchanged(&before, &after, id);
         }
-        let (st, after) = http_req(port, Method::GET, &detail, None).await;
-        assert_eq!(st, StatusCode::OK);
-        item["postMerge"] = Value::Null;
-        assert_eq!(after["item"], item);
-        assert_eq!(after["updatedAt"], before["updatedAt"]);
     }
     assert!(!log.exists());
 }
