@@ -17,6 +17,7 @@ import { useI18n } from "@/lib/i18n";
 import { useLivePollInterval } from "@/lib/live-poll";
 import { useSession } from "@/lib/queries";
 import { isNotGitRepo } from "@/lib/session-workspace";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useAskForPullRequest, usePullRequestOffer } from "./open-pr";
 import { PrRequestedButton, PushToastPrAction } from "./open-pr-controls";
@@ -29,14 +30,17 @@ import { PrRequestedButton, PushToastPrAction } from "./open-pr-controls";
 export function useGitStatus(sessionId: string) {
   const client = useClient();
   const session = useSession(sessionId);
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const pollMs = useLivePollInterval(15_000, Boolean(session && isActive(session.status)));
   return useQuery({
     queryKey: ["git-status", sessionId],
     queryFn: () => client.gitStatus(sessionId),
+    enabled: !hostOriginExpired,
     retry: false,
     refetchInterval: (query) => (isNotGitRepo(query.state.error) ? false : pollMs),
     refetchIntervalInBackground: false,
-    refetchOnWindowFocus: "always",
+    refetchOnWindowFocus: () =>
+      useConnectionStore.getState().hostOriginExpired ? false : "always",
   });
 }
 

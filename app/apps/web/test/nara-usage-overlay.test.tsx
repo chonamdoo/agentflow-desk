@@ -1624,4 +1624,31 @@ describe("NaraUsageOverlay rendering contract", () => {
     );
     expect(screen.queryByText("선택한 기간에 이 계정의 사용 기록이 없어요.")).toBeNull();
   });
+
+  it("shows hostReconnect.expired once without a reconnect button when hostOriginExpired is true", () => {
+    render(
+      <NaraUsageOverlay
+        open
+        onClose={vi.fn()}
+        limitsInputs={[]}
+        hosts={[{ id: "mac-a", name: "집 Mac" }]}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        offline
+        hostOriginExpired
+        onRetryConnection={vi.fn()}
+        nowMs={BASE_NOW}
+      />,
+    );
+    const notice = screen.getByTestId("usage-connection-notice");
+    expect(notice.getAttribute("data-state")).toBe("reauth-required");
+    expect(notice.textContent).toContain("만료");
+    expect(screen.queryByTestId("usage-connection-retry")).toBeNull();
+  });
 });

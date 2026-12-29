@@ -1,7 +1,9 @@
 import type { HealthResponse } from "@codeden/contracts";
 import type { QueryClient } from "@tanstack/react-query";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import type { CodeDenClient } from "./api/client";
+import { ApiRequestError } from "./api/http";
 import { snapshotKey } from "./queries";
 
 const HOST_HEARTBEAT_INTERVAL_MS = 5_000;
@@ -50,17 +52,59 @@ export async function probeHostHealth(
   const missThreshold = opts.missThreshold ?? HOST_HEARTBEAT_MISS_THRESHOLD;
   const now = opts.now ?? Date.now;
   const store = useConnectionStore.getState();
+  if (store.hostOriginExpired) return false;
   const wasDisconnected = store.disconnected;
+  const guard = {
+    authEpoch: getComposerDraftAuthEpoch(),
+    connectionPeriod: store.connectionPeriod,
+    hostInstanceId: store.hostInstanceId,
+    accountScope: store.accountScope,
+    origin: store.draftScope?.origin ?? null,
+  };
+  const isSameEpochAndPeriod = () => {
+    const conn = useConnectionStore.getState();
+    return (
+      getComposerDraftAuthEpoch() === guard.authEpoch &&
+      conn.connectionPeriod === guard.connectionPeriod &&
+      conn.accountScope === guard.accountScope &&
+      (guard.origin === null ||
+        conn.draftScope === null ||
+        conn.draftScope.origin === guard.origin) &&
+      conn.auth !== "unauthorized"
+    );
+  };
 
   try {
     const health: HealthResponse = await withTimeout(client.getHealth(), timeoutMs);
-    useConnectionStore.getState().markHealthy(now(), health);
+    const current = useConnectionStore.getState();
+    const hostMatches =
+      current.hostInstanceId === null ||
+      current.hostInstanceId === guard.hostInstanceId ||
+      (health.instanceId !== undefined && current.hostInstanceId === health.instanceId);
+    if (!isSameEpochAndPeriod() || current.hostOriginExpired || !hostMatches) {
+      return false;
+    }
+    current.markHealthy(now(), health);
     if (wasDisconnected) {
       void queryClient.refetchQueries({ queryKey: snapshotKey });
     }
     return true;
-  } catch {
-    useConnectionStore.getState().recordHeartbeatMiss(now(), missThreshold);
+  } catch (error) {
+    if (
+      !isSameEpochAndPeriod() ||
+      useConnectionStore.getState().hostInstanceId !== guard.hostInstanceId
+    ) {
+      return false;
+    }
+    if (
+      error instanceof ApiRequestError &&
+      error.status === 403 &&
+      error.code === "forbidden_host"
+    ) {
+      useConnectionStore.getState().markHostOriginExpired(now());
+    } else {
+      useConnectionStore.getState().recordHeartbeatMiss(now(), missThreshold);
+    }
     return false;
   }
 }
@@ -80,7 +124,7 @@ export function startHostHeartbeat(
   let pendingReconnectProbe = false;
 
   const tick = async () => {
-    if (stopped) return;
+    if (stopped || useConnectionStore.getState().hostOriginExpired) return;
     if (inFlight) {
       if (useConnectionStore.getState().disconnected) {
         pendingReconnectProbe = true;
@@ -92,7 +136,8 @@ export function startHostHeartbeat(
       await probeHostHealth(client, queryClient, { timeoutMs, missThreshold, now });
     } finally {
       inFlight = false;
-      if (pendingReconnectProbe && !stopped && useConnectionStore.getState().disconnected) {
+      const conn = useConnectionStore.getState();
+      if (pendingReconnectProbe && !stopped && conn.disconnected && !conn.hostOriginExpired) {
         pendingReconnectProbe = false;
         void tick();
       } else {
@@ -107,7 +152,10 @@ export function startHostHeartbeat(
   let hiddenAt: number | null = typeof document !== "undefined" && document.hidden ? now() : null;
   const shouldPause = () => {
     const conn = useConnectionStore.getState();
-    return socketState === "open" && !conn.disconnected && conn.missedHeartbeats === 0;
+    return (
+      conn.hostOriginExpired ||
+      (socketState === "open" && !conn.disconnected && conn.missedHeartbeats === 0)
+    );
   };
   const schedule = () => {
     clearTimeout(timer);
@@ -134,10 +182,13 @@ export function startHostHeartbeat(
     const prevSocketState = socketState;
     socketState = state;
     if (!stopped) {
-      if (prevSocketState === "open" && state !== "open") {
-        void tick();
-      } else if (state === "open" && useConnectionStore.getState().disconnected) {
-        void tick();
+      const conn = useConnectionStore.getState();
+      if (!conn.hostOriginExpired) {
+        if (prevSocketState === "open" && state !== "open") {
+          void tick();
+        } else if (state === "open" && conn.disconnected) {
+          void tick();
+        }
       }
       reschedule();
     }
@@ -147,7 +198,9 @@ export function startHostHeartbeat(
   const offConnection = useConnectionStore.subscribe((next, prev) => {
     if (
       !stopped &&
-      (next.disconnected !== prev.disconnected || next.missedHeartbeats !== prev.missedHeartbeats)
+      (next.disconnected !== prev.disconnected ||
+        next.missedHeartbeats !== prev.missedHeartbeats ||
+        next.hostOriginExpired !== prev.hostOriginExpired)
     ) {
       reschedule();
     }
@@ -163,6 +216,10 @@ export function startHostHeartbeat(
     const hiddenFor = hiddenAt === null ? 0 : now() - hiddenAt;
     hiddenAt = null;
     const conn = useConnectionStore.getState();
+    if (conn.hostOriginExpired) {
+      reschedule();
+      return;
+    }
     if (conn.disconnected || socketState !== "open" || hiddenFor >= hiddenIntervalMs) {
       void tick();
       schedule();
@@ -175,7 +232,7 @@ export function startHostHeartbeat(
   }
 
   const onOnline = () => {
-    if (!stopped) {
+    if (!stopped && !useConnectionStore.getState().hostOriginExpired) {
       void tick();
       reschedule();
     }

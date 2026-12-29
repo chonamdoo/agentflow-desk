@@ -76,12 +76,13 @@ export function useRightPanelAutoOpen(
 ): number {
   const client = useClient();
   const session = useSession(sessionId);
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const gitPollMs = useLivePollInterval(15_000, Boolean(session && isActive(session.status)));
   const autoOpenRightForSession = useLayoutStore((s) => s.autoOpenRightForSession);
   const dismissedForSession = useLayoutStore((s) =>
     sessionId ? Boolean(s.dismissedRightForSession[sessionId]) : false,
   );
-  const enabled = Boolean(sessionId && hasWorkbench);
+  const enabled = Boolean(sessionId && hasWorkbench && !hostOriginExpired);
   const git = useQuery({
     queryKey: ["git-status", sessionId ?? ""],
     queryFn: () => client.gitStatus(sessionId ?? ""),
@@ -90,7 +91,8 @@ export function useRightPanelAutoOpen(
     retry: false,
     refetchInterval: (query) => (isNotGitRepo(query.state.error) ? false : gitPollMs),
     refetchIntervalInBackground: false,
-    refetchOnWindowFocus: "always",
+    refetchOnWindowFocus: () =>
+      useConnectionStore.getState().hostOriginExpired ? false : "always",
   });
   const diffEnabled = enabled && Boolean(session?.rootThreadId);
   const diff = useQuery({
@@ -200,8 +202,9 @@ export function SessionRightStack({
     if (flowDialogOpen) setFlowDialogOpen(false);
   }
   const liveSurfaces = useLiveSurfaceSession(sessionId, { enabled: showOverview });
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
 
-  const enabled = Boolean(showOverview && sessionId && hasWorkbench);
+  const enabled = Boolean(showOverview && sessionId && hasWorkbench && !hostOriginExpired);
   const git = useQuery({
     queryKey: ["git-status", sessionId],
     queryFn: () => client.gitStatus(sessionId),
