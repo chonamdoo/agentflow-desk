@@ -4,9 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
 import { StatusDot } from "@/components/common/status-dot";
 import { HostDisconnectBanner, HostModeBanner } from "@/components/shell/host-mode-banner";
+import { createFetcher } from "@/lib/api/http";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { startHostHeartbeat } from "@/lib/host-connection";
+import { purgePersistedComposerDrafts, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -367,5 +369,89 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
       useConnectionStore.getState().setSocket("open");
     });
     expect(screen.queryByTestId("host-disconnect-banner")).toBeNull();
+  });
+
+  it("classifies plain-text 403 Forbidden host as reauth-required without purging drafts, and keeps Forbidden origin distinct", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response("Forbidden origin", {
+          status: 403,
+          headers: { "content-type": "text/plain; charset=UTF-8" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response("Forbidden host", {
+          status: 403,
+          headers: { "content-type": "text/plain; charset=UTF-8" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      useConnectionStore.setState({
+        auth: "ok",
+        socket: "open",
+        disconnected: false,
+        hostOriginExpired: false,
+        checkingDrafts: false,
+        draftScope: {
+          origin: "http://afold.localhost:4318",
+          hostEnvironmentId: "env-1",
+          accountScope: null,
+          deviceId: null,
+        },
+      });
+      useComposerStore.getState().setText("sess-1", "수신 화면 초안");
+
+      const fetcher = createFetcher("http://afold.localhost:4318");
+      await expect(
+        fetcher.post("/sessions/sess-1/messages", { input: { text: "ping" } }),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: "forbidden_origin",
+        message: "Forbidden origin",
+      });
+      expect(useConnectionStore.getState().hostOriginExpired).toBe(false);
+      expect(useConnectionStore.getState().auth).toBe("ok");
+
+      const baseClient = createMockClient();
+      const view = renderWithClient(<HostDisconnectBanner />, baseClient);
+      const getHealth = vi.fn(() => baseClient.getHealth());
+      const stopHeartbeat = startHostHeartbeat({ ...baseClient, getHealth }, view.queryClient);
+      try {
+        await expect(
+          fetcher.post("/sessions/sess-1/messages", { input: { text: "ping" } }),
+        ).rejects.toMatchObject({
+          status: 403,
+          code: "forbidden_host",
+          message: "Forbidden host",
+        });
+
+        expect(useConnectionStore.getState().hostOriginExpired).toBe(true);
+        expect(useConnectionStore.getState().disconnected).toBe(true);
+        expect(useConnectionStore.getState().auth).toBe("ok");
+        expect(useComposerStore.getState().drafts["sess-1"]?.text).toBe("수신 화면 초안");
+
+        const banners = screen.getAllByTestId("host-disconnect-banner");
+        expect(banners).toHaveLength(1);
+        const banner = banners[0];
+        expect(banner?.getAttribute("data-state")).toBe("reauth-required");
+        expect(banner?.textContent).toContain("만료");
+        expect(banner?.querySelector(".animate-spin")).toBeNull();
+        expect(screen.queryByTestId("host-disconnect-retry")).toBeNull();
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(15_000);
+        });
+        expect(getHealth).toHaveBeenCalledTimes(0);
+      } finally {
+        stopHeartbeat();
+      }
+    } finally {
+      purgePersistedComposerDrafts();
+      useConnectionStore.setState({ auth: "unknown", draftScope: null });
+    }
   });
 });

@@ -2,6 +2,7 @@ import type { HealthResponse } from "@codeden/contracts";
 import type { QueryClient } from "@tanstack/react-query";
 import { useConnectionStore } from "@/stores/connection";
 import type { CodeDenClient } from "./api/client";
+import { ApiRequestError } from "./api/http";
 import { snapshotKey } from "./queries";
 
 const HOST_HEARTBEAT_INTERVAL_MS = 5_000;
@@ -59,8 +60,16 @@ export async function probeHostHealth(
       void queryClient.refetchQueries({ queryKey: snapshotKey });
     }
     return true;
-  } catch {
-    useConnectionStore.getState().recordHeartbeatMiss(now(), missThreshold);
+  } catch (error) {
+    if (
+      error instanceof ApiRequestError &&
+      error.status === 403 &&
+      error.code === "forbidden_host"
+    ) {
+      useConnectionStore.getState().markHostOriginExpired(now());
+    } else {
+      useConnectionStore.getState().recordHeartbeatMiss(now(), missThreshold);
+    }
     return false;
   }
 }
@@ -107,7 +116,10 @@ export function startHostHeartbeat(
   let hiddenAt: number | null = typeof document !== "undefined" && document.hidden ? now() : null;
   const shouldPause = () => {
     const conn = useConnectionStore.getState();
-    return socketState === "open" && !conn.disconnected && conn.missedHeartbeats === 0;
+    return (
+      conn.hostOriginExpired ||
+      (socketState === "open" && !conn.disconnected && conn.missedHeartbeats === 0)
+    );
   };
   const schedule = () => {
     clearTimeout(timer);
@@ -147,7 +159,9 @@ export function startHostHeartbeat(
   const offConnection = useConnectionStore.subscribe((next, prev) => {
     if (
       !stopped &&
-      (next.disconnected !== prev.disconnected || next.missedHeartbeats !== prev.missedHeartbeats)
+      (next.disconnected !== prev.disconnected ||
+        next.missedHeartbeats !== prev.missedHeartbeats ||
+        next.hostOriginExpired !== prev.hostOriginExpired)
     ) {
       reschedule();
     }

@@ -170,8 +170,18 @@ const VISIBLE_ASCII_RE = /^[\x21-\x7e]+$/;
 const AUTH_LOSS_FORBIDDEN_CODES = new Set([
   "readonly_forbidden",
   "forbidden_origin",
+  "forbidden_host",
   "token_revoked",
 ]);
+
+function classifyPlainForbiddenBody(
+  rawText: string,
+): { code: "forbidden_host" | "forbidden_origin"; message: string } | undefined {
+  const trimmed = rawText.trim();
+  if (trimmed === "Forbidden host") return { code: "forbidden_host", message: trimmed };
+  if (trimmed === "Forbidden origin") return { code: "forbidden_origin", message: trimmed };
+  return undefined;
+}
 
 const MOBILE_DEVICE_REFUSAL = "This endpoint is not permitted for this mobile session.";
 
@@ -284,6 +294,8 @@ export function createFetcher(
         lockedEpoch = getComposerDraftAuthEpoch();
         fetcherOpts.onAuthLoss?.(401);
       }
+      const plainForbiddenClone =
+        res.status === 403 && typeof res.clone === "function" ? res.clone() : null;
       const payload = (await res.json().catch(() => null)) as {
         error?:
           | string
@@ -302,6 +314,10 @@ export function createFetcher(
         diagnostic?: unknown;
         currentSha256?: string | null;
       } | null;
+      const plainForbidden =
+        plainForbiddenClone !== null && payload === null
+          ? classifyPlainForbiddenBody(await plainForbiddenClone.text().catch(() => ""))
+          : undefined;
       const parsedDiagnostic =
         payload?.diagnostic !== undefined
           ? AfStartRefusalDiagnostic.safeParse(payload.diagnostic)
@@ -333,14 +349,20 @@ export function createFetcher(
           ? payload.error.botId.trim()
           : undefined;
       const conflictBody = res.status === 409 && payload !== null ? payload : undefined;
-      const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
+      const errCode =
+        plainForbidden?.code ??
+        (typeof payload?.error === "string" ? payload.error : payload?.error?.code);
       const errMessage =
-        typeof payload?.error === "string"
+        plainForbidden?.message ??
+        (typeof payload?.error === "string"
           ? payload.error === "feature_disabled" && payload.feature
             ? `Feature "${payload.feature}" is disabled`
             : payload.error
-          : payload?.error?.message;
+          : payload?.error?.message);
       if (res.status === 403 && epoch === getComposerDraftAuthEpoch()) {
+        if (errCode === "forbidden_host") {
+          useConnectionStore.getState().markHostOriginExpired(Date.now());
+        }
         if (isReadonlyMobileForbiddenResponse(method, path, errCode, errMessage)) {
           useConnectionStore.getState().setViewOnly(sentInPeriod);
         }
