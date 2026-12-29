@@ -3357,7 +3357,7 @@ async fn remote_work_parallel_mac_qa_cloud_isolation_reconnect_stop_and_expiry()
         bundle_sha256: BUNDLE_SHA.to_owned(),
         bundle_max_bytes: 4096,
         issued_at_ms: cloud_now.saturating_sub(100),
-        expires_at_ms: cloud_now.saturating_add(900),
+        expires_at_ms: cloud_now.saturating_add(60_000),
         pm_host_signature: RedactedBytes(vec![0u8; af_protocol::REMOTE_P256_SIG_LEN]),
     };
     lease_cloud.pm_host_signature = RedactedBytes(
@@ -3397,7 +3397,7 @@ async fn remote_work_parallel_mac_qa_cloud_isolation_reconnect_stop_and_expiry()
         slice_id: "slice-par-queued-stop",
         executor: FixedMacExecutor::IosSimulatorQa,
         issued_at_ms: q_now.saturating_sub(100),
-        expires_at_ms: q_now.saturating_add(160),
+        expires_at_ms: q_now.saturating_add(60_000),
     });
     lease_queued_stop.pm_host_signature = RedactedBytes(
         host_identity
@@ -3419,7 +3419,16 @@ async fn remote_work_parallel_mac_qa_cloud_isolation_reconnect_stop_and_expiry()
         .0,
         StatusCode::CREATED
     );
-    tokio::time::sleep(Duration::from_millis(240)).await;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE remote_work_leases
+             SET expires_at_ms = issued_at_ms + 1
+             WHERE host_id = ?1 AND lease_id = 'lease-par-queued-stop'",
+            [HOST_ID],
+        )?;
+        Ok(())
+    })
+    .unwrap();
     let (status, sweep) = owner_http(
         port,
         "POST",
@@ -3470,6 +3479,169 @@ async fn remote_work_parallel_mac_qa_cloud_isolation_reconnect_stop_and_expiry()
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(reissue_err["error"]["code"], "lease_slice_stopped");
+
+    let sup_now = now_ms();
+    let mut lease_sup_1 = make_lease(LeaseSpec {
+        lease_id: "lease-par-sup-1",
+        target_node_id: "dev-qa-ios-par",
+        request_id: "req-par-sup",
+        platform: "ios",
+        attempt: 1,
+        plan_id: "plan-par-mac",
+        slice_id: "slice-par-sup",
+        executor: FixedMacExecutor::IosSimulatorQa,
+        issued_at_ms: sup_now.saturating_sub(100),
+        expires_at_ms: sup_now.saturating_add(60_000),
+    });
+    lease_sup_1.pm_host_signature = RedactedBytes(
+        host_identity
+            .sign(&worker_task_lease_signing_transcript(&lease_sup_1).unwrap())
+            .unwrap()
+            .to_vec(),
+    );
+    assert_eq!(
+        owner_http(
+            port,
+            "POST",
+            "/api/remote-work/leases",
+            Some(&json!({
+                "projectId": PROJECT_ID, "sessionId": SESSION_ID, "lease": lease_sup_1,
+                "ownedPaths": ["mobile/ios-sup/**"], "requiredCapabilities": ["ios_simulator"],
+            }))
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE remote_work_leases
+             SET expires_at_ms = issued_at_ms + 1
+             WHERE host_id = ?1 AND lease_id = 'lease-par-sup-1'",
+            [HOST_ID],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let (status, sweep_sup) = owner_http(
+        port,
+        "POST",
+        "/api/remote-work/leases/sweep",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sweep_sup["requeued"], 1);
+
+    let mut lease_sup_2 = make_lease(LeaseSpec {
+        lease_id: "lease-par-sup-2",
+        target_node_id: "dev-qa-ios-par",
+        request_id: "req-par-sup",
+        platform: "ios",
+        attempt: 2,
+        plan_id: "plan-par-mac",
+        slice_id: "slice-par-sup",
+        executor: FixedMacExecutor::IosSimulatorQa,
+        issued_at_ms: now_ms().saturating_sub(50),
+        expires_at_ms: now_ms().saturating_add(60_000),
+    });
+    lease_sup_2.pm_host_signature = RedactedBytes(
+        host_identity
+            .sign(&worker_task_lease_signing_transcript(&lease_sup_2).unwrap())
+            .unwrap()
+            .to_vec(),
+    );
+    assert_eq!(
+        owner_http(
+            port,
+            "POST",
+            "/api/remote-work/leases",
+            Some(&json!({
+                "projectId": PROJECT_ID, "sessionId": SESSION_ID, "lease": lease_sup_2,
+                "ownedPaths": ["mobile/ios-sup/**"], "requiredCapabilities": ["ios_simulator"],
+            }))
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        remote_http(
+            &state,
+            &qa_ios_sess,
+            Method::POST,
+            "/api/qa-node/leases/lease-par-sup-2/ack",
+            Some(&json!({})),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (stale_stop_st, stale_stop_body) = owner_http(
+        port,
+        "POST",
+        "/api/remote-work/leases/lease-par-sup-1/stop",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(
+        stale_stop_st,
+        StatusCode::CONFLICT,
+        "stale_stop_body={stale_stop_body}"
+    );
+    assert_eq!(stale_stop_body["error"]["code"], "stale_lease");
+    let (_, sup_1_after) =
+        owner_http(port, "GET", "/api/remote-work/leases/lease-par-sup-1", None).await;
+    assert_eq!(sup_1_after["lease"]["state"], "queued");
+    assert_eq!(sup_1_after["lease"]["stopRequested"], false);
+    let (_, sup_2_after) =
+        owner_http(port, "GET", "/api/remote-work/leases/lease-par-sup-2", None).await;
+    assert_eq!(sup_2_after["lease"]["state"], "running");
+    assert_eq!(
+        remote_http(
+            &state,
+            &qa_ios_sess,
+            Method::POST,
+            "/api/qa-node/leases/lease-par-sup-2/fail",
+            Some(&json!({
+                "responseId": "resp-par-sup-2-fail",
+                "passed": false,
+                "resultSha256": RESULT_SHA_2,
+            })),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let mut lease_sup_3 = make_lease(LeaseSpec {
+        lease_id: "lease-par-sup-3",
+        target_node_id: "dev-qa-ios-par",
+        request_id: "req-par-sup",
+        platform: "ios",
+        attempt: 3,
+        plan_id: "plan-par-mac",
+        slice_id: "slice-par-sup",
+        executor: FixedMacExecutor::IosSimulatorQa,
+        issued_at_ms: now_ms().saturating_sub(50),
+        expires_at_ms: now_ms().saturating_add(60_000),
+    });
+    lease_sup_3.pm_host_signature = RedactedBytes(
+        host_identity
+            .sign(&worker_task_lease_signing_transcript(&lease_sup_3).unwrap())
+            .unwrap()
+            .to_vec(),
+    );
+    let (retry_st, retry_body) = owner_http(
+        port,
+        "POST",
+        "/api/remote-work/leases",
+        Some(&json!({
+            "projectId": PROJECT_ID, "sessionId": SESSION_ID, "lease": lease_sup_3,
+            "ownedPaths": ["mobile/ios-sup/**"], "requiredCapabilities": ["ios_simulator"],
+        })),
+    )
+    .await;
+    assert_eq!(retry_st, StatusCode::CREATED, "retry_body={retry_body}");
 
     let qa_and_sess_2 = {
         let mut hub = state.encrypted_remote_hub.lock().unwrap();
@@ -3552,7 +3724,16 @@ async fn remote_work_parallel_mac_qa_cloud_isolation_reconnect_stop_and_expiry()
         StatusCode::OK
     );
 
-    tokio::time::sleep(Duration::from_millis(750)).await;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE remote_work_leases
+             SET expires_at_ms = issued_at_ms + 1
+             WHERE host_id = ?1 AND lease_id = 'lease-par-cloud'",
+            [HOST_ID],
+        )?;
+        Ok(())
+    })
+    .unwrap();
     let cloud_ev = {
         let resv = EvidenceUploadReservation {
             upload_id: "up-par-cloud-exp".to_owned(),

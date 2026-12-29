@@ -4343,6 +4343,38 @@ impl crate::AccessDb<'_> {
                     .ok_or_else(|| not_found("lease_not_found", "Work lease not found"))?;
                 if matches!(lease.state.as_str(), "leased" | "queued") {
                     let from_state = lease.state.as_str();
+                    if from_state == "queued" {
+                        let superseded: Option<i64> = tx
+                            .query_row(
+                                "SELECT 1 FROM remote_work_leases
+                                 WHERE host_id = ?1 AND plan_id = ?2 AND slice_id = ?3
+                                   AND lease_id != ?4
+                                   AND (
+                                       state IN ('leased', 'running')
+                                       OR created_at_ms > ?5
+                                       OR rowid > (
+                                           SELECT rowid FROM remote_work_leases
+                                           WHERE host_id = ?1 AND lease_id = ?4
+                                       )
+                                   )
+                                 LIMIT 1",
+                                params![
+                                    host_id,
+                                    lease.plan_id,
+                                    lease.slice_id,
+                                    lease_id,
+                                    to_i64(lease.created_at_ms, "createdAtMs")?,
+                                ],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        if superseded.is_some() {
+                            return Err(conflict(
+                                "stale_lease",
+                                "Queued work lease was superseded by a newer lease for this slice",
+                            ));
+                        }
+                    }
                     tx.execute(
                         "UPDATE remote_work_leases
                          SET stop_requested = 1, state = 'cancelled', terminal_reason = 'stop_requested', updated_at_ms = ?1
