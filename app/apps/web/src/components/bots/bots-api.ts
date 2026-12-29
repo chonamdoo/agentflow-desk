@@ -290,7 +290,12 @@ function mapApiRoutineToEditorItem(r: BotApiRoutineRow) {
     triggerKind: r.triggerKind ?? "cron",
     paused: r.paused === true || r.watchDisabled === true || r.state === "paused",
     ...(r.promptMd ? { promptMd: r.promptMd } : {}),
-    ...(r.scheduleMode ? { scheduleMode: r.scheduleMode } : {}),
+    ...(r.scheduleMode
+      ? {
+          scheduleMode:
+            String(r.scheduleMode) === "weekdays" ? ("weekly" as const) : r.scheduleMode,
+        }
+      : {}),
     ...(r.timezone ? { timezone: r.timezone } : {}),
     ...(r.timeOfDay ? { timeOfDay: r.timeOfDay } : {}),
     ...(Array.isArray(r.daysOfWeek) ? { daysOfWeek: normalizeDaysOfWeek(r.daysOfWeek) } : {}),

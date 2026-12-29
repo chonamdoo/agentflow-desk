@@ -240,7 +240,7 @@ export interface RoutineDraftFormProps {
   readonly externalError?: string | null;
   readonly onCancel: () => void;
   readonly onSubmit: (
-    payload: BotRoutineMutationInput & { readonly title: string; readonly deepDrill?: boolean },
+    payload: BotRoutineMutationInput & { readonly deepDrill?: boolean },
   ) => void | Promise<void>;
 }
 
@@ -269,71 +269,97 @@ export function RoutineDraftForm({
     ? "run_once_on_wake"
     : "skip";
 
-  const initialMode: RoutineScheduleMode = initialRoutine
-    ? (initialRoutine.scheduleMode ?? (initialRoutine.cron ? "custom" : "daily"))
-    : "daily";
-  const initialTz = normalizeRoutineTimezone(initialRoutine?.timezone, defaultTz);
-  const initialTime =
-    initialRoutine?.timeOfDay ?? parseCronFixedTime(initialRoutine?.cron) ?? "09:00";
-  const initialDays =
-    initialRoutine?.daysOfWeek && initialRoutine.daysOfWeek.length > 0
-      ? [...initialRoutine.daysOfWeek]
-      : ["mon", "tue", "wed", "thu", "fri"];
-  const initialDom = initialRoutine?.dayOfMonth ?? 1;
-  const initialIntervalUnit: "minutes" | "hours" = initialRoutine?.intervalHours
-    ? "hours"
-    : "minutes";
-  const initialIntervalValue =
-    initialRoutine?.intervalHours ?? initialRoutine?.intervalMinutes ?? 15;
-  const initialCron = initialRoutine?.cron ?? "0 9 * * 1-5";
-  const initialQuietEnabled = Boolean(initialRoutine?.quietHours);
-  const initialQuietStart = initialRoutine?.quietHours?.start ?? "22:00";
-  const initialQuietEnd = initialRoutine?.quietHours?.end ?? "07:00";
+  const [baseline] = useState(() => {
+    const rawMode = initialRoutine?.scheduleMode as string | undefined;
+    const isWeekdays = rawMode === "weekdays";
+    const resolvedMode: RoutineScheduleMode = initialRoutine
+      ? isWeekdays
+        ? "weekly"
+        : (initialRoutine.scheduleMode ?? (initialRoutine.cron ? "custom" : "daily"))
+      : "daily";
+    const resolvedMissed: "skip" | "run_once_on_wake" | "catch_up" =
+      mode === "edit"
+        ? (initialRoutine?.missedPolicy ?? "skip")
+        : initialRoutine?.missedPolicy || defaultMissedPolicy;
+    return {
+      title: initialRoutine?.name ?? "",
+      promptMd: initialRoutine?.promptMd ?? "",
+      mode: resolvedMode,
+      timezone: normalizeRoutineTimezone(initialRoutine?.timezone, defaultTz),
+      timeOfDay: initialRoutine?.timeOfDay ?? parseCronFixedTime(initialRoutine?.cron) ?? "09:00",
+      daysOfWeek:
+        initialRoutine?.daysOfWeek && initialRoutine.daysOfWeek.length > 0
+          ? [...initialRoutine.daysOfWeek]
+          : ["mon", "tue", "wed", "thu", "fri"],
+      dayOfMonth: initialRoutine?.dayOfMonth ?? 1,
+      intervalUnit: (initialRoutine?.intervalHours ? "hours" : "minutes") as "minutes" | "hours",
+      intervalValue: initialRoutine?.intervalHours ?? initialRoutine?.intervalMinutes ?? 15,
+      cron: initialRoutine?.cron ?? "0 9 * * 1-5",
+      missedPolicy: resolvedMissed,
+      overlapPolicy: (initialRoutine?.overlapPolicy ?? "skip") as "skip" | "queue" | "run_anyway",
+      quietEnabled: Boolean(initialRoutine?.quietHours),
+      quietStart: initialRoutine?.quietHours?.start ?? "22:00",
+      quietEnd: initialRoutine?.quietHours?.end ?? "07:00",
+      quietHadExisting: Boolean(initialRoutine?.quietHours),
+      quietTimezone: initialRoutine?.quietHours?.timezone,
+      workflowId: initialRoutine?.workflowId ?? "",
+    };
+  });
 
-  const [titleDraft, setTitleDraft] = useState(initialRoutine?.name ?? "");
-  const [promptDraft, setPromptDraft] = useState(initialRoutine?.promptMd ?? "");
-  const [scheduleMode, setScheduleMode] = useState<RoutineScheduleMode>(initialMode);
-  const [timezoneDraft, setTimezoneDraft] = useState(initialTz);
-  const [timeDraft, setTimeDraft] = useState(initialTime);
-  const [daysOfWeek, setDaysOfWeek] = useState<string[]>(initialDays);
-  const [dayOfMonth, setDayOfMonth] = useState(initialDom);
-  const [intervalUnit, setIntervalUnit] = useState<"minutes" | "hours">(initialIntervalUnit);
-  const [intervalValue, setIntervalValue] = useState(initialIntervalValue);
-  const [customCron, setCustomCron] = useState(initialCron);
+  const [titleDraft, setTitleDraft] = useState(baseline.title);
+  const [promptDraft, setPromptDraft] = useState(baseline.promptMd);
+  const [scheduleMode, setScheduleMode] = useState<RoutineScheduleMode>(baseline.mode);
+  const [timezoneDraft, setTimezoneDraft] = useState(baseline.timezone);
+  const [timeDraft, setTimeDraft] = useState(baseline.timeOfDay);
+  const [daysOfWeek, setDaysOfWeek] = useState<string[]>(baseline.daysOfWeek);
+  const [dayOfMonth, setDayOfMonth] = useState(baseline.dayOfMonth);
+  const [intervalUnit, setIntervalUnit] = useState<"minutes" | "hours">(baseline.intervalUnit);
+  const [intervalValue, setIntervalValue] = useState(baseline.intervalValue);
+  const [customCron, setCustomCron] = useState(baseline.cron);
   const [missedPolicy, setMissedPolicy] = useState<"skip" | "run_once_on_wake" | "catch_up">(
-    initialRoutine?.missedPolicy || defaultMissedPolicy,
+    baseline.missedPolicy,
   );
   const effectiveMissedPolicy: "skip" | "run_once_on_wake" | "catch_up" =
     !runOnceOnWakeAvailable && mode === "create" && missedPolicy === "run_once_on_wake"
       ? "skip"
       : missedPolicy;
   const [overlapPolicy, setOverlapPolicy] = useState<"skip" | "queue" | "run_anyway">(
-    initialRoutine?.overlapPolicy ?? "skip",
+    baseline.overlapPolicy,
   );
-  const [quietEnabled, setQuietEnabled] = useState(initialQuietEnabled);
-  const [quietStart, setQuietStart] = useState(initialQuietStart);
-  const [quietEnd, setQuietEnd] = useState(initialQuietEnd);
-  const [workflowId, setWorkflowId] = useState(initialRoutine?.workflowId ?? "");
+  const [quietEnabled, setQuietEnabled] = useState(baseline.quietEnabled);
+  const [quietStart, setQuietStart] = useState(baseline.quietStart);
+  const [quietEnd, setQuietEnd] = useState(baseline.quietEnd);
+  const [workflowId, setWorkflowId] = useState(baseline.workflowId);
   const [deepDrill, setDeepDrill] = useState(false);
   const lastSaidRef = useRef({ title: "", promptMd: "" });
   const [localError, setLocalError] = useState<string | null>(null);
   const intlTimeZone = toIntlTimeZone(timezoneDraft);
   const sameDays =
-    daysOfWeek.length === initialDays.length && daysOfWeek.every((d) => initialDays.includes(d));
+    daysOfWeek.length === baseline.daysOfWeek.length &&
+    daysOfWeek.every((d) => baseline.daysOfWeek.includes(d));
   const scheduleChanged =
     mode === "create" ||
-    scheduleMode !== initialMode ||
-    timezoneDraft !== initialTz ||
-    timeDraft.trim() !== initialTime.trim() ||
+    scheduleMode !== baseline.mode ||
+    timezoneDraft !== baseline.timezone ||
+    timeDraft.trim() !== baseline.timeOfDay.trim() ||
     !sameDays ||
-    dayOfMonth !== initialDom ||
-    intervalUnit !== initialIntervalUnit ||
-    intervalValue !== initialIntervalValue ||
-    customCron.trim() !== initialCron.trim();
+    dayOfMonth !== baseline.dayOfMonth ||
+    intervalUnit !== baseline.intervalUnit ||
+    intervalValue !== baseline.intervalValue ||
+    customCron.trim() !== baseline.cron.trim();
   const quietChanged =
     mode === "create" ||
-    quietEnabled !== initialQuietEnabled ||
-    (quietEnabled && (quietStart !== initialQuietStart || quietEnd !== initialQuietEnd));
+    quietEnabled !== baseline.quietEnabled ||
+    (quietEnabled && (quietStart !== baseline.quietStart || quietEnd !== baseline.quietEnd));
+  const titleChanged = mode === "create" || titleDraft.trim() !== baseline.title.trim();
+  const promptChanged =
+    mode === "create"
+      ? Boolean(promptDraft.trim())
+      : promptDraft.trim() !== baseline.promptMd.trim();
+  const missedPolicyChanged = mode === "create" || effectiveMissedPolicy !== baseline.missedPolicy;
+  const overlapPolicyChanged = mode === "create" || overlapPolicy !== baseline.overlapPolicy;
+  const workflowChanged =
+    mode === "create" || (workflowId.trim() || null) !== (baseline.workflowId.trim() || null);
 
   const previewCron = computePreviewCron({
     scheduleMode,
@@ -398,7 +424,6 @@ export function RoutineDraftForm({
     | { readonly error: string }
     | {
         readonly payload: BotRoutineMutationInput & {
-          readonly title: string;
           readonly deepDrill?: boolean;
         };
       } => {
@@ -437,21 +462,16 @@ export function RoutineDraftForm({
         }
       }
     }
-    const quietTz = initialRoutine?.quietHours
-      ? initialRoutine.quietHours.timezone
+    const quietTz = baseline.quietHadExisting
+      ? baseline.quietTimezone
       : !UTC_OFFSET_RE.test(timezoneDraft.trim())
         ? timezoneDraft
         : undefined;
     const payload: BotRoutineMutationInput & {
-      readonly title: string;
       readonly deepDrill?: boolean;
     } = {
-      title: cleanTitle,
-      ...(mode === "edit"
-        ? { promptMd: promptDraft.trim() }
-        : promptDraft.trim()
-          ? { promptMd: promptDraft.trim() }
-          : {}),
+      ...(titleChanged ? { title: cleanTitle } : {}),
+      ...(promptChanged ? { promptMd: promptDraft.trim() } : {}),
       ...(scheduleChanged
         ? {
             scheduleMode,
@@ -469,8 +489,8 @@ export function RoutineDraftForm({
             ...(scheduleMode === "custom" ? { cron: customCron.trim() } : {}),
           }
         : {}),
-      missedPolicy: effectiveMissedPolicy,
-      overlapPolicy,
+      ...(missedPolicyChanged ? { missedPolicy: effectiveMissedPolicy } : {}),
+      ...(overlapPolicyChanged ? { overlapPolicy } : {}),
       ...(quietChanged
         ? {
             quietHours: quietEnabled
@@ -482,7 +502,7 @@ export function RoutineDraftForm({
               : null,
           }
         : {}),
-      workflowId: workflowId.trim() || null,
+      ...(workflowChanged ? { workflowId: workflowId.trim() || null } : {}),
       ...(mode === "create" && deepDrill ? { deepDrill } : {}),
     };
     return { payload };
@@ -917,7 +937,7 @@ export function RoutineEditor({
   };
 
   const handleCreate = async (
-    payload: BotRoutineMutationInput & { readonly title: string; readonly deepDrill?: boolean },
+    payload: BotRoutineMutationInput & { readonly deepDrill?: boolean },
   ) => {
     const busyKey = "__create__";
     if (!beginBusyKey(busyKey)) return;
@@ -925,6 +945,7 @@ export function RoutineEditor({
     try {
       await createBotRoutine(botId, {
         ...payload,
+        title: payload.title ?? "",
         paused: true,
       });
       setCreating(false);
@@ -937,10 +958,7 @@ export function RoutineEditor({
     }
   };
 
-  const handleSave = async (
-    routineId: string,
-    payload: BotRoutineMutationInput & { readonly title: string },
-  ) => {
+  const handleSave = async (routineId: string, payload: BotRoutineMutationInput) => {
     const busyKey = `save:${routineId}`;
     if (!beginBusyKey(busyKey)) return;
     setErrorMsg(null);

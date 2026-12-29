@@ -58,6 +58,7 @@ const SCHEDULE_MODES: readonly RoutineScheduleMode[] = [
 
 function asScheduleMode(raw: string | null | undefined): RoutineScheduleMode | undefined {
   if (!raw) return undefined;
+  if (raw === "weekdays") return "weekly";
   return SCHEDULE_MODES.includes(raw as RoutineScheduleMode)
     ? (raw as RoutineScheduleMode)
     : undefined;
@@ -177,8 +178,7 @@ export function SchedulesSettings({
   const routines = calendarQuery.data?.routines ?? [];
   const selectedBotMissing =
     selectedBotId !== "" &&
-    !botsQuery.isLoading &&
-    !botsQuery.isError &&
+    botsQuery.data !== undefined &&
     !bots.some((b) => b.botId === selectedBotId);
   const effectiveSelectedBotId =
     selectedBotId && bots.some((b) => b.botId === selectedBotId)
@@ -271,7 +271,7 @@ export function SchedulesSettings({
   };
 
   const handleCreate = async (
-    payload: BotRoutineMutationInput & { readonly title: string; readonly deepDrill?: boolean },
+    payload: BotRoutineMutationInput & { readonly deepDrill?: boolean },
   ) => {
     if (!effectiveSelectedBotId) {
       setCreateError(isKo ? "담당 봇을 선택해 주세요." : "Select an assigned bot.");
@@ -282,6 +282,7 @@ export function SchedulesSettings({
       try {
         await createBotRoutine(effectiveSelectedBotId, {
           ...payload,
+          title: payload.title ?? "",
           paused: true,
         });
         await refreshSchedules(effectiveSelectedBotId);
@@ -312,9 +313,7 @@ export function SchedulesSettings({
     });
   };
 
-  const handleSaveDetail = async (
-    payload: BotRoutineMutationInput & { readonly title: string },
-  ) => {
+  const handleSaveDetail = async (payload: BotRoutineMutationInput) => {
     if (!selectedRef || !freshRoutine) return;
     setEditError(null);
     await runExclusive("save", async () => {

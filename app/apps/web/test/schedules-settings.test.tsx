@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RoutineEditor } from "@/components/bots/routine-editor";
 import { SchedulesSettings } from "@/components/settings/schedules-settings";
@@ -428,16 +428,7 @@ describe("SchedulesSettings (#4288)", () => {
       const patch = server.requests.find(
         (r) => r.method === "PATCH" && r.path === "/api/bots/bot-alpha/routines/rt-rich",
       );
-      expect(patch?.body).toMatchObject({
-        title: "수정된 점검",
-        missedPolicy: "catch_up",
-        overlapPolicy: "queue",
-        workflowId: "wf-1",
-      });
-      expect(patch?.body).not.toHaveProperty("timezone");
-      expect(patch?.body).not.toHaveProperty("quietHours");
-      expect(patch?.body).not.toHaveProperty("intervalMinutes");
-      expect(patch?.body).not.toHaveProperty("daysOfWeek");
+      expect(patch?.body).toEqual({ title: "수정된 점검" });
     });
 
     act(() => useConnectionStore.setState({ disconnected: true }));
@@ -655,9 +646,13 @@ describe("SchedulesSettings (#4288)", () => {
       },
     ];
     let currentBots = [...bots];
+    let failBots = false;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://127.0.0.1:4317");
-      if (url.pathname === "/api/bots") return json({ bots: currentBots });
+      if (url.pathname === "/api/bots") {
+        if (failBots) return json({ error: { message: "bots offline" } }, 500);
+        return json({ bots: currentBots });
+      }
       if (url.pathname === "/api/bots/status") return json({ estop: false });
       if (url.pathname === "/api/schedules/calendar") {
         return json({
@@ -690,9 +685,84 @@ describe("SchedulesSettings (#4288)", () => {
     expect((screen.getByTestId("settings-schedule-bot-select") as HTMLSelectElement).value).toBe(
       "",
     );
+    failBots = true;
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ["settings", "schedules", "bots"] });
+    });
+    expect(screen.getByTestId("settings-schedule-bot-missing")).toBeTruthy();
+    expect((screen.getByTestId("settings-schedule-bot-select") as HTMLSelectElement).value).toBe(
+      "",
+    );
     fireEvent.change(screen.getByTestId("routine-title-input"), { target: { value: "테스트" } });
     fireEvent.click(screen.getByTestId("routine-save-btn"));
     expect((await screen.findByRole("alert")).textContent).toContain("담당 봇을 선택");
+  });
+
+  it("keeps unset missedPolicy as skip, maps mobile weekdays to weekly with time input, and sends only edited fields during concurrent updates", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      if (init?.method === "PATCH" && url.pathname.endsWith("/routines/rt-conc")) {
+        return json({ routineId: "rt-conc", paused: true, state: "paused" });
+      }
+      return json({});
+    });
+    const { rerender } = render(
+      <RoutineEditor
+        botId="bot-alpha"
+        routines={[
+          {
+            routineId: "rt-conc",
+            name: "모바일 평일",
+            triggerKind: "cron",
+            paused: true,
+            promptMd: "초기 지침",
+            scheduleMode: "weekdays" as never,
+            timeOfDay: "09:00",
+            overlapPolicy: "queue",
+            workflowId: "wf-init",
+            quietHours: { start: "22:00", end: "07:00", timezone: "Asia/Seoul" },
+          },
+        ]}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("routine-edit-btn-rt-conc"));
+    expect((screen.getByTestId("routine-mode-select") as HTMLSelectElement).value).toBe("weekly");
+    expect((screen.getByTestId("routine-time-input") as HTMLInputElement).value).toBe("09:00");
+    expect((screen.getByTestId("routine-missed-policy-select") as HTMLSelectElement).value).toBe(
+      "skip",
+    );
+
+    rerender(
+      <RoutineEditor
+        botId="bot-alpha"
+        routines={[
+          {
+            routineId: "rt-conc",
+            name: "모바일 평일",
+            triggerKind: "cron",
+            paused: true,
+            promptMd: "타 기기 수정 지침",
+            scheduleMode: "weekdays" as never,
+            timeOfDay: "10:00",
+            overlapPolicy: "run_anyway",
+            workflowId: "wf-other",
+            quietHours: { start: "23:00", end: "06:00", timezone: "Asia/Seoul" },
+          },
+        ]}
+      />,
+    );
+
+    fireEvent.change(screen.getByTestId("routine-title-input"), {
+      target: { value: "제목만 변경" },
+    });
+    fireEvent.click(screen.getByTestId("routine-save-btn"));
+    await waitFor(() => {
+      const patchCall = fetchSpy.mock.calls.find(
+        ([input, init]) => init?.method === "PATCH" && String(input).includes("/routines/rt-conc"),
+      );
+      expect(patchCall).toBeTruthy();
+      expect(JSON.parse(String(patchCall?.[1]?.body))).toEqual({ title: "제목만 변경" });
+    });
   });
 
   it("validates empty weekdays on weekly schedule in RoutineEditor", async () => {

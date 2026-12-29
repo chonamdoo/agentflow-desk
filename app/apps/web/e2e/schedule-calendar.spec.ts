@@ -216,10 +216,12 @@ test("settings schedules real-server create paused, preserve existing fields on 
       headers,
       data: {
         title: "모바일 주간 일정",
-        scheduleMode: "weekly",
+        scheduleMode: "weekdays",
         timeOfDay: "08:15",
         daysOfWeek: [1, 3, 5],
         timezone: "Asia/Seoul",
+        overlapPolicy: "queue",
+        quietHours: { start: "22:00", end: "07:00", timezone: "Asia/Seoul" },
         promptMd: "모바일에서 만든 일정",
         paused: true,
       },
@@ -318,9 +320,65 @@ test("settings schedules real-server create paused, preserve existing fields on 
 
     await page.getByTestId("settings-schedule-back-btn").click();
     await expect(page).toHaveURL(/\/settings\/schedules$/);
+
+    await page.getByTestId(`settings-schedule-row-${mobileWeeklyId}`).click();
+    await expect(page.getByTestId("settings-schedule-detail-edit")).toBeEnabled();
+    await page.getByTestId("settings-schedule-detail-edit").click();
+    await expect(page.getByTestId("routine-mode-select")).toHaveValue("weekly");
+    await expect(page.getByTestId("routine-time-input")).toHaveValue("08:15");
+    await expect(page.getByTestId("routine-missed-policy-select")).toHaveValue("skip");
+
+    const otherClientPatch = await page.request.patch(
+      `${server.url}/api/bots/sched-alpha/routines/${encodeURIComponent(mobileWeeklyId)}`,
+      {
+        headers,
+        data: { timeOfDay: "10:15", promptMd: "타 기기에서 바꾼 지침" },
+      },
+    );
+    expect(otherClientPatch.ok(), await otherClientPatch.text()).toBe(true);
+
+    await page.getByTestId("routine-title-input").fill("모바일 주간 제목만 수정");
+    await page.getByTestId("routine-save-btn").click();
+    await expect(page.getByTestId("settings-schedule-detail")).toContainText(
+      "모바일 주간 제목만 수정",
+    );
+
+    const mobileAfterRes = await page.request.get(`${server.url}/api/bots/sched-alpha/routines`, {
+      headers,
+    });
+    expect(mobileAfterRes.ok()).toBe(true);
+    const mobileAfter = (
+      (await mobileAfterRes.json()) as {
+        routines: Array<{
+          routineId: string;
+          title: string;
+          scheduleMode?: string;
+          timeOfDay?: string;
+          promptMd?: string;
+          missedPolicy?: string;
+          overlapPolicy?: string;
+          quietHours?: { start: string; end: string; timezone?: string };
+        }>;
+      }
+    ).routines.find((r) => r.routineId === mobileWeeklyId);
+    expect(mobileAfter).toMatchObject({
+      title: "모바일 주간 제목만 수정",
+      scheduleMode: "weekdays",
+      timeOfDay: "10:15",
+      promptMd: "타 기기에서 바꾼 지침",
+      overlapPolicy: "queue",
+      quietHours: { start: "22:00", end: "07:00", timezone: "Asia/Seoul" },
+    });
+    expect(mobileAfter?.missedPolicy).toBeUndefined();
+
+    await page.getByTestId("settings-schedule-back-btn").click();
+    await expect(page).toHaveURL(/\/settings\/schedules$/);
     await page.reload();
     await expect(page.getByTestId("settings-schedules-list")).toContainText("기존 심화 루틴 수정");
     await expect(page.getByTestId("settings-schedules-list")).toContainText("새 일시정지 일정");
+    await expect(page.getByTestId("settings-schedules-list")).toContainText(
+      "모바일 주간 제목만 수정",
+    );
   } finally {
     await server.stop();
   }
