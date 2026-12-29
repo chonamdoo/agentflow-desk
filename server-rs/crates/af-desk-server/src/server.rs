@@ -1819,6 +1819,36 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_improvement_reviewer_runner(
+        &self,
+        runner: Option<
+            Arc<dyn crate::self_improvement::project_improvement::ImprovementReviewerRunner>,
+        >,
+    ) {
+        *self
+            .state
+            .batch3_state
+            .test_improvement_reviewer_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = runner;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_improvement_proposal_runner(
+        &self,
+        runner: Option<
+            Arc<dyn crate::self_improvement::project_improvement::ImprovementProposalRunner>,
+        >,
+    ) {
+        *self
+            .state
+            .batch3_state
+            .test_improvement_proposal_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = runner;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_telegram_receive_interval(&self, interval: Option<Duration>) {
         *self
             .state

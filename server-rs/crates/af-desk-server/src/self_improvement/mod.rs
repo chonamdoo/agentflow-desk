@@ -1,3 +1,4 @@
+pub mod project_improvement;
 pub mod retro_proposals;
 
 use std::collections::{BTreeMap, HashMap};
@@ -1059,6 +1060,10 @@ pub async fn handle_project_route(
             ctx.csp_host,
             ctx.skip_csp,
         ));
+    }
+
+    if sub == "/reports" || sub.starts_with("/reports/") {
+        return project_improvement::handle_reports_route(method, &pid, sub, ctx).await;
     }
 
     if sub == "/impossible" && matches!(*method, Method::GET | Method::HEAD | Method::POST) {

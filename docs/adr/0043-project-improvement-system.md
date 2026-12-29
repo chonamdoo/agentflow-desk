@@ -7,7 +7,7 @@
 
 **코딩 점검은 코드 작업을 할 때만 실행한다.** 일반 프로젝트에서는 기록, 비용과 속도, 반복 실패, 문서와 교훈을 점검한다. 한 프로젝트에서 후보를 최대 3건까지 보여 준다. 독립 검토를 거쳐 소유자가 승인한 1건만 처리한다. 첫 코딩 적용 대상은 `agentflow-desk`다.
 
-이 문서는 구현 제안이다. 기존 [실행 계약](../../design/SPEC/CONTRACTS.md)을 암묵적으로 바꾸지 않는다. **`P0-00b`의 `§25.3`(일반 빈 프로젝트 생성·용도·범위), `§26`(비코딩 초안·승인), `§28`(`projects.modes` 표지) 및 `ADR-0005` `D1` 부분 개정은 소유자 `design-change` 승인을 기록하고 정본(`CONTRACTS.md`, `ADR-0005`)에 반영했다**(2026-12-28). `P0-05`·`P0-06`에서 필요한 후속 `§26`·`§28` 확장은 별도의 [구현 안내 §8](../../design/SPEC/IMPLEMENTER-GUIDE.md#8-설계-변경-절차) `design-change` 승인과 정본 반영이 여전히 필요하다. P0-00a는 현행 계약 안에서 쓰기를 제한하므로 이 승인을 기다리지 않는다. 아래 예시와 기준값은 실측 결과가 아니다.
+이 문서는 구현 제안이다. 기존 [실행 계약](../../design/SPEC/CONTRACTS.md)을 암묵적으로 바꾸지 않는다. **`P0-00b`의 `§25.3`(일반 빈 프로젝트 생성·용도·범위), `§26`(비코딩 초안·승인), `§28`(`projects.modes` 표지) 및 `ADR-0005` `D1` 부분 개정은 소유자 `design-change` 승인을 기록하고 정본(`CONTRACTS.md`, `ADR-0005`)에 반영했다**(2026-12-28). **`P0-05`·`P0-06`의 `§26`(`/api/projects/{projectId}/self-improvement/reports`·`/{reportId}`·`/{reportId}/refute`·`/{reportId}/select` 및 오류 코드)와 `§28`(`bots.project_improvement`·`bots.project_improvement_handoff`) 확장도 소유자 `design-change` 승인(2026-12-29 07:52 KST)을 기록하고 정본(`CONTRACTS.md`)에 반영했다.** `bots.project_improvement_handoff`는 `P0-06` 구현·검증이 끝날 때까지 `disabled`로 유지한다. P0-00a는 현행 계약 안에서 쓰기를 제한하므로 이 승인을 기다리지 않는다. 아래 예시와 기준값은 실측 결과가 아니다.
 
 ## 1. 사용자가 보는 이름과 동작
 

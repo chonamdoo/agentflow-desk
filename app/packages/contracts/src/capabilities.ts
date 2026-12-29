@@ -83,6 +83,8 @@ export const CapabilityId = z.enum([
   "providers.openai_responses",
   "providers.google_generate_content",
   "bots.memory_restore_review",
+  "bots.project_improvement",
+  "bots.project_improvement_handoff",
   "personal_assist.connector_read",
   "personal_assist.web_read",
   "personal_assist.web_handoff",

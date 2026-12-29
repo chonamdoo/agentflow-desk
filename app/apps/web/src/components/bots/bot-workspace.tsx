@@ -245,7 +245,12 @@ import {
   type CommitRoomCardResult,
   checkRoomDelivery,
   commitRoomCard,
+  createImprovementReport,
   fetchBotResultChecklist,
+  type GetImprovementReportResponse,
+  getImprovementReport,
+  type ImprovementReport,
+  type ImprovementReportSource,
   type PostBotRoomMessagePayload,
   type PostBotRoomMessageResult,
   type PostStopBotRoomResult,
@@ -253,6 +258,7 @@ import {
   patchBotResultChecklistItem,
   postBotRoomMessage,
   postResolveBotBrowserWall,
+  refuteImprovementCandidate,
   type RoomActionKind,
   type RoomActionProposalOption,
   type RoomReplyTarget,
@@ -405,6 +411,7 @@ export interface BotRosterItem {
   name: string;
   role: string;
   originTemplateId?: string | null;
+  projectId?: string | null;
   isPrimary: boolean;
   roomEligible?: boolean;
   status: "idle" | "thinking" | "browsing" | "waiting" | "delegating" | "paused";
@@ -1392,6 +1399,391 @@ function computeOuterScrollTop(
       : listRect.bottom;
   const maxTop = Math.max(0, parent.scrollHeight - parent.clientHeight);
   return Math.max(0, Math.min(maxTop, parent.scrollTop + anchorBottom - parentRect.bottom));
+}
+
+function makeStableClientId(prefix: string): string {
+  const random =
+    typeof globalThis.crypto?.randomUUID === "function"
+      ? globalThis.crypto.randomUUID().replaceAll("-", "")
+      : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}_${random}`;
+}
+
+function parseStructuredImprovementReport(raw: string): ImprovementReport | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (obj.schema !== "improvement-report/1") return null;
+    if (typeof obj.projectId !== "string" || !obj.projectId.trim()) return null;
+    if (typeof obj.asOfMs !== "number" || !Number.isFinite(obj.asOfMs)) return null;
+    if (!Array.isArray(obj.coverage) || !Array.isArray(obj.measurements)) return null;
+    if (!Array.isArray(obj.findings) || !Array.isArray(obj.gaps)) return null;
+    return parsed as ImprovementReport;
+  } catch {
+    return null;
+  }
+}
+
+export function BotImprovementReportPanel({
+  botId,
+  conversationId,
+  initialProjectId = "",
+  locked,
+}: {
+  readonly botId: string;
+  readonly conversationId: string;
+  readonly initialProjectId?: string;
+  readonly locked: boolean;
+}) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const [projectId, setProjectId] = useState(initialProjectId);
+  const [reportId, setReportId] = useState("");
+  const [inputMode, setInputMode] = useState<"message" | "structured">("message");
+  const [sourceMessageId, setSourceMessageId] = useState("");
+  const [structuredJson, setStructuredJson] = useState("");
+  const [report, setReport] = useState<GetImprovementReportResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [busyCandidateId, setBusyCandidateId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const submitKeysRef = useRef<Map<string, string>>(new Map());
+  const refuteKeysRef = useRef<Map<string, string>>(new Map());
+  const mountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
+  const scopeKey = `${botId}|${conversationId}|${initialProjectId}|${projectId}`;
+  const scopeRef = useRef(scopeKey);
+  if (scopeRef.current !== scopeKey) {
+    scopeRef.current = scopeKey;
+    requestSeqRef.current += 1;
+  }
+
+  const attachLifecycleRef = useCallback((node: HTMLDetailsElement | null) => {
+    mountedRef.current = node !== null;
+    if (node === null) {
+      requestSeqRef.current += 1;
+    }
+  }, []);
+
+  const isActiveRequest = (seq: number, reqScope: string): boolean =>
+    mountedRef.current && scopeRef.current === reqScope && requestSeqRef.current === seq;
+
+  const getStableSubmitKey = (intentKey: string): string => {
+    const existing = submitKeysRef.current.get(intentKey);
+    if (existing) return existing;
+    const next = makeStableClientId("report");
+    submitKeysRef.current.set(intentKey, next);
+    return next;
+  };
+
+  const getStableRefuteKey = (intentKey: string): string => {
+    const existing = refuteKeysRef.current.get(intentKey);
+    if (existing) return existing;
+    const next = makeStableClientId("refute");
+    refuteKeysRef.current.set(intentKey, next);
+    return next;
+  };
+
+  const fetchReportForSeq = async (pid: string, rid: string, seq: number, reqScope: string) => {
+    setLoading(true);
+    setError(null);
+    setNotice(null);
+    const res = await getImprovementReport(pid, rid);
+    if (!isActiveRequest(seq, reqScope)) return;
+    setLoading(false);
+    if (!res.ok) {
+      setReport(null);
+      setError(res.error || t("bots.improvement.loadFailed"));
+      return;
+    }
+    setReport(res.data);
+  };
+
+  const loadReport = async (pidOverride?: string, ridOverride?: string) => {
+    const pid = (pidOverride ?? projectId).trim();
+    const rid = (ridOverride ?? reportId).trim();
+    if (!pid || !rid) return;
+    const seq = ++requestSeqRef.current;
+    await fetchReportForSeq(pid, rid, seq, scopeKey);
+  };
+
+  const submitReport = async () => {
+    const pid = projectId.trim();
+    if (!pid || !conversationId || locked) return;
+    let source: ImprovementReportSource;
+    let rawIntentPayload: string;
+    if (inputMode === "message") {
+      const mid = sourceMessageId.trim();
+      if (!mid) return;
+      source = { messageId: mid };
+      rawIntentPayload = `msg:${mid}`;
+    } else {
+      const parsed = parseStructuredImprovementReport(structuredJson.trim());
+      if (!parsed) {
+        setError(t("bots.improvement.invalidJson"));
+        return;
+      }
+      source = parsed;
+      rawIntentPayload = `json:${JSON.stringify(parsed)}`;
+    }
+    const intentKey = `${pid}|${botId}|${conversationId}|${rawIntentPayload}`;
+    const clientMessageId = getStableSubmitKey(intentKey);
+    const seq = ++requestSeqRef.current;
+    const reqScope = scopeKey;
+    setCreating(true);
+    setError(null);
+    setNotice(null);
+    const res = await createImprovementReport(pid, {
+      botId,
+      conversationId,
+      clientMessageId,
+      report: source,
+    });
+    if (!isActiveRequest(seq, reqScope)) return;
+    setCreating(false);
+    if (!res.ok) {
+      setError(res.error || t("bots.improvement.createFailed"));
+      return;
+    }
+    submitKeysRef.current.delete(intentKey);
+    setReportId(res.data.reportId);
+    await fetchReportForSeq(pid, res.data.reportId, seq, reqScope);
+  };
+
+  const requestRefutation = async (candidateId: string) => {
+    if (!report || locked) return;
+    const targetProjectId = report.projectId;
+    const targetReportId = report.reportId;
+    const targetRevision = report.revision;
+    const intentKey = `${targetProjectId}|${targetReportId}|${targetRevision}|${candidateId}`;
+    const clientMessageId = getStableRefuteKey(intentKey);
+    const seq = ++requestSeqRef.current;
+    const reqScope = scopeKey;
+    setBusyCandidateId(candidateId);
+    setError(null);
+    setNotice(null);
+    const res = await refuteImprovementCandidate(targetProjectId, targetReportId, {
+      candidateId,
+      expectedRevision: targetRevision,
+      clientMessageId,
+    });
+    if (!isActiveRequest(seq, reqScope)) return;
+    setBusyCandidateId(null);
+    if (!res.ok) {
+      setError(res.error || t("bots.improvement.refuteFailed"));
+      return;
+    }
+    refuteKeysRef.current.delete(intentKey);
+    setNotice(t("bots.improvement.refuteRequested"));
+    const refreshed = await getImprovementReport(targetProjectId, targetReportId);
+    if (!isActiveRequest(seq, reqScope)) return;
+    if (refreshed.ok) {
+      setReport(refreshed.data);
+    }
+  };
+
+  const canSubmit =
+    !locked &&
+    !creating &&
+    Boolean(projectId.trim()) &&
+    Boolean(conversationId) &&
+    (inputMode === "message" ? Boolean(sourceMessageId.trim()) : Boolean(structuredJson.trim()));
+
+  return (
+    <details
+      ref={attachLifecycleRef}
+      open={open}
+      onToggle={(event) => {
+        event.stopPropagation();
+        setOpen(event.currentTarget.open);
+      }}
+      data-testid="inspector-disclosure-project-improvement"
+      className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
+    >
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[length:var(--t-2xs)] font-semibold text-foreground">
+        <span>{t("bots.improvement.title")}</span>
+        {report ? (
+          <span className="font-mono text-[length:var(--t-2xs)] text-muted-foreground tabular-nums">
+            r{report.revision}
+          </span>
+        ) : null}
+      </summary>
+      {open ? (
+        <div
+          data-testid="bot-improvement-report"
+          className="mt-2 flex flex-col gap-2 text-xs"
+        >
+          <div className="flex flex-col gap-1.5">
+            <input
+              type="text"
+              value={projectId}
+              onChange={(event) => {
+                requestSeqRef.current += 1;
+                setProjectId(event.target.value);
+                setLoading(false);
+                setCreating(false);
+                setBusyCandidateId(null);
+                setError(null);
+                setNotice(null);
+                setReport(null);
+              }}
+              placeholder={t("bots.improvement.projectIdPlaceholder")}
+              aria-label={t("bots.improvement.projectIdPlaceholder")}
+              className="rounded-[var(--r-sm)] border border-[var(--line,var(--border))] bg-background px-2 py-1 text-xs"
+            />
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={reportId}
+                onChange={(event) => setReportId(event.target.value)}
+                placeholder={t("bots.improvement.reportIdPlaceholder")}
+                aria-label={t("bots.improvement.reportIdPlaceholder")}
+                className="min-w-0 flex-1 rounded-[var(--r-sm)] border border-[var(--line,var(--border))] bg-background px-2 py-1 text-xs"
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={loading || !projectId.trim() || !reportId.trim()}
+                onClick={() => void loadReport()}
+              >
+                {t("bots.improvement.load")}
+              </Button>
+            </div>
+            <div className="flex gap-1.5" role="group" aria-label={t("bots.improvement.title")}>
+              <Button
+                type="button"
+                size="sm"
+                variant={inputMode === "message" ? "default" : "outline"}
+                onClick={() => {
+                  setInputMode("message");
+                  setError(null);
+                }}
+              >
+                {t("bots.improvement.modeMessage")}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={inputMode === "structured" ? "default" : "outline"}
+                onClick={() => {
+                  setInputMode("structured");
+                  setError(null);
+                }}
+              >
+                {t("bots.improvement.modeStructured")}
+              </Button>
+            </div>
+            {inputMode === "message" ? (
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={sourceMessageId}
+                  onChange={(event) => setSourceMessageId(event.target.value)}
+                  placeholder={t("bots.improvement.messageIdPlaceholder")}
+                  aria-label={t("bots.improvement.messageIdPlaceholder")}
+                  className="min-w-0 flex-1 rounded-[var(--r-sm)] border border-[var(--line,var(--border))] bg-background px-2 py-1 text-xs"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!canSubmit}
+                  onClick={() => void submitReport()}
+                >
+                  {creating ? t("bots.improvement.creating") : t("bots.improvement.create")}
+                </Button>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                <textarea
+                  value={structuredJson}
+                  onChange={(event) => setStructuredJson(event.target.value)}
+                  placeholder={t("bots.improvement.structuredPlaceholder")}
+                  aria-label={t("bots.improvement.structuredPlaceholder")}
+                  rows={4}
+                  className="min-w-0 rounded-[var(--r-sm)] border border-[var(--line,var(--border))] bg-background px-2 py-1 font-mono text-[length:var(--t-2xs)]"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!canSubmit}
+                  onClick={() => void submitReport()}
+                >
+                  {creating ? t("bots.improvement.creating") : t("bots.improvement.create")}
+                </Button>
+              </div>
+            )}
+          </div>
+          {loading ? (
+            <p role="status" className="text-muted-foreground">
+              {t("bots.improvement.loading")}
+            </p>
+          ) : null}
+          {error ? (
+            <p role="alert" className="text-destructive">
+              {error}
+            </p>
+          ) : null}
+          {notice ? (
+            <p role="status" className="text-muted-foreground">
+              {notice}
+            </p>
+          ) : null}
+          {report ? (
+            <div className="flex flex-col gap-2" data-testid="bot-improvement-candidates">
+              <p className="text-muted-foreground">
+                {t(`bots.improvement.status.${report.statusCode}`)} · r{report.revision}
+              </p>
+              {report.candidates.length === 0 ? (
+                <p className="text-muted-foreground">{t("bots.improvement.noCandidates")}</p>
+              ) : (
+                <ul className="divide-y divide-[var(--line)]">
+                  {report.candidates.map((cand) => (
+                    <li key={cand.id} className="flex flex-col gap-1 py-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-medium text-foreground">{cand.target}</span>
+                        <span className="shrink-0 text-muted-foreground">
+                          {t(`bots.improvement.risk.${cand.risk}`)} ·{" "}
+                          {t(`bots.improvement.verdict.${cand.verdict}`)}
+                        </span>
+                      </div>
+                      <p className="break-words text-muted-foreground">{cand.task}</p>
+                      {cand.reasonCode ? (
+                        <p className="font-mono text-[length:var(--t-2xs)] text-muted-foreground">
+                          {cand.reasonCode}
+                        </p>
+                      ) : null}
+                      <div className="pt-1">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={locked || busyCandidateId === cand.id}
+                          onClick={() => void requestRefutation(cand.id)}
+                        >
+                          {busyCandidateId === cand.id
+                            ? t("bots.improvement.refuting")
+                            : t("bots.improvement.refute")}
+                        </Button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          ) : (
+            <p className="text-muted-foreground">{t("bots.improvement.empty")}</p>
+          )}
+        </div>
+      ) : null}
+    </details>
+  );
 }
 
 export function BotWorkspace({
@@ -2681,6 +3073,10 @@ export function BotWorkspace({
 
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const resultChecklistsSupported = isCapabilityAvailable(capabilities, "bots.result_checklists");
+  const projectImprovementSupported = isCapabilityAvailable(
+    capabilities,
+    "bots.project_improvement",
+  );
   const materialsCopy = useMemo(() => getProjectMaterialsCopy(lang), [lang]);
   const ambientQueryClient = useContext(QueryClientContext);
   const checklistQueryClient = ambientQueryClient ?? fallbackChecklistQueryClient;
@@ -8089,6 +8485,16 @@ export function BotWorkspace({
                   />
                 )}
               </details>
+
+              {projectImprovementSupported ? (
+                <BotImprovementReportPanel
+                  key={`improvement:${activeBot.botId}:${activeConversationId ?? ""}:${activeBot.projectId ?? ""}`}
+                  botId={activeBot.botId}
+                  conversationId={activeConversationId ?? ""}
+                  initialProjectId={activeBot.projectId ?? ""}
+                  locked={viewOnly || changesLocked || Boolean(bootHold)}
+                />
+              ) : null}
 
               <details
                 key={`library-disclosure:${activeBot.botId}`}

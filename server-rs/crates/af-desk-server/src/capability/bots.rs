@@ -1,7 +1,26 @@
 use super::{
-    Capability, ProbeCtx, Reason, Row, State, Verb, available, computer_control,
+    Capability, ProbeCtx, Reason, Row, State, Verb, available, computer_control, disabled,
     live_browser_available, route,
 };
+
+pub(crate) fn project_improvement_enabled_for_settings(
+    settings: Option<&serde_json::Value>,
+) -> bool {
+    settings.is_some_and(|s| af_desk_db::read_self_improvement_settings(s).enabled)
+}
+
+fn project_improvement_state(probe: &ProbeCtx<'_>) -> State {
+    let persisted = match probe.settings_value() {
+        Some(_) => None,
+        None => probe.data_dir_path().map(af_desk_db::read_settings_json),
+    };
+    let settings = probe.settings_value().or(persisted.as_ref());
+    if project_improvement_enabled_for_settings(settings) {
+        State::Available
+    } else {
+        State::Unavailable(Reason::Disabled)
+    }
+}
 
 pub(crate) fn memory_restore_review_enabled_for_settings(
     settings: Option<&serde_json::Value>,
@@ -116,5 +135,25 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/bots/backups/memory-restore/unforget"),
         ],
         state: memory_restore_review_state,
+    },
+    Row {
+        capability: Capability::BotsProjectImprovement,
+        routes: &[
+            route(Verb::Post, "/api/projects/*/self-improvement/reports"),
+            route(Verb::Get, "/api/projects/*/self-improvement/reports/*"),
+            route(
+                Verb::Post,
+                "/api/projects/*/self-improvement/reports/*/refute",
+            ),
+        ],
+        state: project_improvement_state,
+    },
+    Row {
+        capability: Capability::BotsProjectImprovementHandoff,
+        routes: &[route(
+            Verb::Post,
+            "/api/projects/*/self-improvement/reports/*/select",
+        )],
+        state: disabled,
     },
 ];

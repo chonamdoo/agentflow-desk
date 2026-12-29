@@ -22,6 +22,14 @@ use af_protocol::host_mode::{
     HostResourcesChangedPayload, HostResourcesSnapshot, HostResumeResponse, HostServerSource,
     HostStatusResponse,
 };
+use af_protocol::project_improvement::{
+    CoverageRetention, CreateImprovementReportRequest, CreateImprovementReportResponse,
+    GetImprovementReportResponse, ImprovementCandidateRisk, ImprovementCandidateSummary,
+    ImprovementFinding, ImprovementGap, ImprovementMeasurementRecord, ImprovementMessageReportRef,
+    ImprovementReport, ImprovementReportSource, ImprovementReportStatus, Observation,
+    RefutationVerdict, RefuteImprovementCandidateRequest, RefuteImprovementCandidateResponse,
+    SourceCoverage, Span,
+};
 use af_protocol::settings::{
     AfAttachBackoffSettings, AfProgressSettings, ImageEngineSetting, MAX_ATTACHMENTS_PER_MESSAGE,
     MAX_FACTORY_FIX_ATTEMPTS, MAX_REVIEW_ROUNDS, READ_ALOUD_FULL_MAX_CHARS,
@@ -219,6 +227,25 @@ pub fn build_default_registry() -> ContractRegistry {
     r.register_type::<BotDirectWriteScope>("bots.ts");
     r.register_type::<BotEffectiveWriteScope>("bots.ts");
     r.register_type::<BotWriteScopeReason>("bots.ts");
+    r.register_type::<CoverageRetention>("bots.ts");
+    r.register_type::<CreateImprovementReportRequest>("bots.ts");
+    r.register_type::<CreateImprovementReportResponse>("bots.ts");
+    r.register_type::<GetImprovementReportResponse>("bots.ts");
+    r.register_type::<ImprovementCandidateRisk>("bots.ts");
+    r.register_type::<ImprovementCandidateSummary>("bots.ts");
+    r.register_type::<ImprovementFinding>("bots.ts");
+    r.register_type::<ImprovementGap>("bots.ts");
+    r.register_type::<ImprovementMeasurementRecord>("bots.ts");
+    r.register_type::<ImprovementMessageReportRef>("bots.ts");
+    r.register_type::<ImprovementReport>("bots.ts");
+    r.register_type::<ImprovementReportSource>("bots.ts");
+    r.register_type::<ImprovementReportStatus>("bots.ts");
+    r.register_type::<Observation>("bots.ts");
+    r.register_type::<RefutationVerdict>("bots.ts");
+    r.register_type::<RefuteImprovementCandidateRequest>("bots.ts");
+    r.register_type::<RefuteImprovementCandidateResponse>("bots.ts");
+    r.register_type::<SourceCoverage>("bots.ts");
+    r.register_type::<Span>("bots.ts");
     r.register_type::<Capabilities>("capabilities.ts");
     r.register_type::<CapabilityId>("capabilities.ts");
     r.register_type::<CapabilityState>("capabilities.ts");

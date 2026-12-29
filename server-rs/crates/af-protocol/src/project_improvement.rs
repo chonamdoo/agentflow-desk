@@ -15,6 +15,79 @@ pub const IMPROVEMENT_IMPLEMENTED_CHECKS: [&str; 5] =
     ["history", "compute", "tools", "tests", "ci"];
 pub const IMPROVEMENT_LOCAL_CHECKS: [&str; 5] = ["history", "compute", "tools", "tests", "ci"];
 pub const IMPROVEMENT_COMMIT_REQUIRED_CHECKS: [&str; 2] = ["tests", "ci"];
+pub const IMPROVEMENT_REQUIRED_GENERAL_CHECKS: [&str; 3] =
+    ["evidence_refs", "scope_check", "report_consistency"];
+pub const IMPROVEMENT_REQUIRED_CODING_CHECKS: [&str; 4] = [
+    "evidence_refs",
+    "scope_check",
+    "report_consistency",
+    "head_commit",
+];
+
+pub fn required_refutation_checks(check_scope: &str) -> &'static [&'static str] {
+    if check_scope == "coding" {
+        &IMPROVEMENT_REQUIRED_CODING_CHECKS
+    } else {
+        &IMPROVEMENT_REQUIRED_GENERAL_CHECKS
+    }
+}
+
+fn canonical_f64_token(value: f64) -> String {
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    format!("{:016x}", normalized.to_bits())
+}
+
+fn observation_digest_value(obs: &Observation) -> serde_json::Value {
+    serde_json::json!({
+        "commit": obs.commit,
+        "environment": obs.environment,
+        "inputDigest": obs.input_digest,
+        "valueBits": canonical_f64_token(obs.value),
+        "samples": obs.samples,
+        "evidenceRefs": obs.evidence_refs,
+    })
+}
+
+pub fn canonical_candidate_evidence_payload(
+    project_id: &str,
+    finding: &ImprovementFinding,
+    commit: Option<&str>,
+    measurement_ids: &[String],
+    evidence_refs: &[String],
+    verified_refs: &[String],
+    measurements: &[&ImprovementMeasurementRecord],
+) -> String {
+    let measurement_values: Vec<serde_json::Value> = measurements
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "id": m.id,
+                "projectId": m.project_id,
+                "check": m.check,
+                "target": m.target,
+                "metric": m.metric,
+                "unit": m.unit,
+                "lowerIsBetter": m.lower_is_better,
+                "before": observation_digest_value(&m.before),
+                "after": m.after.as_ref().map(observation_digest_value),
+                "improvementBits": m.improvement.map(canonical_f64_token),
+                "improvementPctBits": m.improvement_pct.map(canonical_f64_token),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "projectId": project_id,
+        "check": finding.check,
+        "target": finding.target,
+        "reasonCode": finding.reason_code,
+        "commit": commit,
+        "measurementIds": measurement_ids,
+        "evidenceRefs": evidence_refs,
+        "verifiedRefs": verified_refs,
+        "measurements": measurement_values,
+    })
+    .to_string()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImprovementValidationError {
@@ -40,9 +113,12 @@ impl fmt::Display for ImprovementValidationError {
 impl std::error::Error for ImprovementValidationError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Span {
+    #[cfg_attr(feature = "ts-gen", ts(type = "number"))]
     pub from_ms: i64,
+    #[cfg_attr(feature = "ts-gen", ts(type = "number"))]
     pub until_ms: i64,
 }
 
@@ -382,6 +458,7 @@ impl ImprovementInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Observation {
     pub commit: Option<String>,
@@ -437,6 +514,7 @@ impl Observation {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImprovementMeasurementRecord {
     pub id: String,
@@ -525,6 +603,7 @@ impl ImprovementMeasurementRecord {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum CoverageRetention {
     Sufficient,
@@ -534,6 +613,7 @@ pub enum CoverageRetention {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SourceCoverage {
     pub device_id: String,
@@ -543,6 +623,7 @@ pub struct SourceCoverage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImprovementFinding {
     pub check: String,
@@ -551,7 +632,26 @@ pub struct ImprovementFinding {
     pub reason_code: String,
 }
 
+impl ImprovementFinding {
+    pub fn validate(&self, field: &str) -> Result<(), ImprovementValidationError> {
+        for (key, value) in [
+            ("check", self.check.as_str()),
+            ("target", self.target.as_str()),
+            ("reasonCode", self.reason_code.as_str()),
+        ] {
+            if value.trim().is_empty() {
+                return Err(ImprovementValidationError::new(
+                    format!("{field}.{key}"),
+                    "empty_field",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImprovementGap {
     pub check: String,
@@ -560,16 +660,50 @@ pub struct ImprovementGap {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImprovementReport {
     pub schema: String,
     pub project_id: String,
     pub commit: Option<String>,
+    #[cfg_attr(feature = "ts-gen", ts(type = "number"))]
     pub as_of_ms: i64,
     pub coverage: Vec<SourceCoverage>,
     pub measurements: Vec<ImprovementMeasurementRecord>,
     pub findings: Vec<ImprovementFinding>,
     pub gaps: Vec<ImprovementGap>,
+}
+
+impl ImprovementReport {
+    pub fn validate(&self, field: &str) -> Result<(), ImprovementValidationError> {
+        if self.schema != IMPROVEMENT_REPORT_SCHEMA {
+            return Err(ImprovementValidationError::new(
+                format!("{field}.schema"),
+                "unsupported_schema",
+            ));
+        }
+        if self.project_id.trim().is_empty() {
+            return Err(ImprovementValidationError::new(
+                format!("{field}.projectId"),
+                "empty_field",
+            ));
+        }
+        if let Some(commit) = self.commit.as_deref()
+            && !is_full_commit_hex(commit)
+        {
+            return Err(ImprovementValidationError::new(
+                format!("{field}.commit"),
+                "invalid_commit",
+            ));
+        }
+        for (idx, measurement) in self.measurements.iter().enumerate() {
+            measurement.validate(&format!("{field}.measurements[{idx}]"))?;
+        }
+        for (idx, finding) in self.findings.iter().enumerate() {
+            finding.validate(&format!("{field}.findings[{idx}]"))?;
+        }
+        Ok(())
+    }
 }
 
 pub fn is_sha256_hex(value: &str) -> bool {
@@ -581,6 +715,219 @@ pub fn is_full_commit_hex(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RefutationVerdict {
+    Proceed,
+    Keep,
+    NeedsCheck,
+}
+
+impl RefutationVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Proceed => "proceed",
+            Self::Keep => "keep",
+            Self::NeedsCheck => "needs_check",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "proceed" => Some(Self::Proceed),
+            "keep" => Some(Self::Keep),
+            "needs_check" => Some(Self::NeedsCheck),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ImprovementReportStatus {
+    Running,
+    Ready,
+    Failed,
+}
+
+impl ImprovementReportStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Ready => "ready",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "running" => Some(Self::Running),
+            "ready" => Some(Self::Ready),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ImprovementCandidateRisk {
+    Low,
+    Medium,
+    High,
+}
+
+impl ImprovementCandidateRisk {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImprovementMessageReportRef {
+    pub message_id: String,
+}
+
+impl ImprovementMessageReportRef {
+    pub fn validate(&self, field: &str) -> Result<(), ImprovementValidationError> {
+        validate_alias(&self.message_id, format!("{field}.messageId"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(untagged)]
+pub enum ImprovementReportSource {
+    MessageRef(ImprovementMessageReportRef),
+    Structured(Box<ImprovementReport>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateImprovementReportRequest {
+    pub bot_id: String,
+    pub conversation_id: String,
+    pub client_message_id: String,
+    pub report: ImprovementReportSource,
+}
+
+impl CreateImprovementReportRequest {
+    pub fn validate(&self) -> Result<(), ImprovementValidationError> {
+        validate_alias(&self.bot_id, "botId".to_string())?;
+        validate_alias(&self.conversation_id, "conversationId".to_string())?;
+        validate_alias(&self.client_message_id, "clientMessageId".to_string())?;
+        match &self.report {
+            ImprovementReportSource::MessageRef(msg_ref) => msg_ref.validate("report"),
+            ImprovementReportSource::Structured(report) => report.validate("report"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateImprovementReportResponse {
+    pub report_id: String,
+    #[cfg_attr(feature = "ts-gen", ts(type = "number"))]
+    pub revision: u64,
+    pub message_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImprovementCandidateSummary {
+    pub id: String,
+    pub target: String,
+    pub task: String,
+    pub risk: ImprovementCandidateRisk,
+    pub measurement_ids: Vec<String>,
+    pub verdict: RefutationVerdict,
+    pub reason_code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GetImprovementReportResponse {
+    pub report_id: String,
+    #[cfg_attr(feature = "ts-gen", ts(type = "number"))]
+    pub revision: u64,
+    pub project_id: String,
+    pub conversation_id: String,
+    pub status_code: ImprovementReportStatus,
+    pub candidates: Vec<ImprovementCandidateSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RefuteImprovementCandidateRequest {
+    pub candidate_id: String,
+    #[cfg_attr(feature = "ts-gen", ts(type = "number"))]
+    pub expected_revision: u64,
+    pub client_message_id: String,
+}
+
+impl RefuteImprovementCandidateRequest {
+    pub fn validate(&self) -> Result<(), ImprovementValidationError> {
+        validate_alias(&self.candidate_id, "candidateId".to_string())?;
+        if self.expected_revision < 1 {
+            return Err(ImprovementValidationError::new(
+                "expectedRevision",
+                "invalid_revision",
+            ));
+        }
+        validate_alias(&self.client_message_id, "clientMessageId".to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RefuteImprovementCandidateResponse {
+    pub report_id: String,
+    pub candidate_id: String,
+    pub review_turn_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostRefutationOutcome {
+    pub report_id: String,
+    pub candidate_id: String,
+    pub expected_revision: u64,
+    pub base_sha: Option<String>,
+    pub evidence_digest: String,
+    pub proposer_id: String,
+    pub reviewer_id: String,
+    pub review_turn_id: String,
+    pub checks: Vec<String>,
+    pub evidence_refs: Vec<String>,
+    pub counter_evidence: Vec<String>,
+    pub unchecked: Vec<String>,
+    pub verdict: RefutationVerdict,
 }
 
 fn validate_alias(value: &str, field: String) -> Result<(), ImprovementValidationError> {
@@ -1056,6 +1403,300 @@ mod tests {
         assert_eq!(
             blank_need.validate("samples[1]").unwrap_err().reason_code,
             "empty_field"
+        );
+    }
+
+    #[test]
+    fn validates_refutation_dtos_and_rejects_unknown_fields() {
+        assert_eq!(
+            RefutationVerdict::parse_strict("proceed"),
+            Some(RefutationVerdict::Proceed)
+        );
+        assert_eq!(
+            RefutationVerdict::parse_strict("keep"),
+            Some(RefutationVerdict::Keep)
+        );
+        assert_eq!(
+            RefutationVerdict::parse_strict("needs_check"),
+            Some(RefutationVerdict::NeedsCheck)
+        );
+        assert_eq!(RefutationVerdict::parse_strict("approve"), None);
+        assert_eq!(RefutationVerdict::parse_strict("PROCEED"), None);
+
+        let create_msg: CreateImprovementReportRequest = serde_json::from_value(json!({
+            "botId": "bot-1",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-1",
+            "report": { "messageId": "msg-1" }
+        }))
+        .expect("parse message ref");
+        assert_eq!(create_msg.validate(), Ok(()));
+
+        let forged = json!({
+            "botId": "bot-1",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-1",
+            "report": { "messageId": "msg-1" },
+            "verdict": "proceed"
+        });
+        assert!(serde_json::from_value::<CreateImprovementReportRequest>(forged).is_err());
+
+        let forged_in_ref = json!({
+            "botId": "bot-1",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-1",
+            "report": { "messageId": "msg-1", "verdict": "proceed" }
+        });
+        assert!(serde_json::from_value::<CreateImprovementReportRequest>(forged_in_ref).is_err());
+
+        let refute: RefuteImprovementCandidateRequest = serde_json::from_value(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-2"
+        }))
+        .expect("parse refute");
+        assert_eq!(refute.validate(), Ok(()));
+
+        let mut bad_rev = refute.clone();
+        bad_rev.expected_revision = 0;
+        assert_eq!(
+            bad_rev.validate().unwrap_err().reason_code,
+            "invalid_revision"
+        );
+
+        let unknown_verdict = json!({
+            "reportId": "rep-1",
+            "revision": 1,
+            "projectId": "proj-1",
+            "conversationId": "conv-1",
+            "statusCode": "ready",
+            "candidates": [{
+                "id": "cand-1",
+                "target": "tool-a",
+                "task": "trim reads",
+                "risk": "low",
+                "measurementIds": ["m1"],
+                "verdict": "auto_approve",
+                "reasonCode": null
+            }]
+        });
+        assert!(serde_json::from_value::<GetImprovementReportResponse>(unknown_verdict).is_err());
+
+        let valid_get = GetImprovementReportResponse {
+            report_id: "rep-1".to_string(),
+            revision: 1,
+            project_id: "proj-1".to_string(),
+            conversation_id: "conv-1".to_string(),
+            status_code: ImprovementReportStatus::Ready,
+            candidates: vec![ImprovementCandidateSummary {
+                id: "cand-1".to_string(),
+                target: "tool-a".to_string(),
+                task: "trim reads".to_string(),
+                risk: ImprovementCandidateRisk::Low,
+                measurement_ids: vec!["m1".to_string()],
+                verdict: RefutationVerdict::NeedsCheck,
+                reason_code: Some("refutation_required".to_string()),
+            }],
+        };
+        let wire = serde_json::to_value(&valid_get).expect("serialize get");
+        assert_eq!(wire["statusCode"], "ready");
+        assert_eq!(wire["candidates"][0]["verdict"], "needs_check");
+        assert_eq!(
+            serde_json::from_value::<GetImprovementReportResponse>(wire).expect("roundtrip"),
+            valid_get
+        );
+
+        let bad_measurement_report = json!({
+            "botId": "bot-1",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-bad-m",
+            "report": {
+                "schema": IMPROVEMENT_REPORT_SCHEMA,
+                "projectId": "proj-1",
+                "commit": null,
+                "asOfMs": 1_798_416_000_000i64,
+                "coverage": [],
+                "measurements": [{
+                    "id": "m1",
+                    "projectId": "proj-1",
+                    "check": "tools",
+                    "target": "read_file",
+                    "metric": "ms",
+                    "unit": "ms",
+                    "lowerIsBetter": true,
+                    "before": {
+                        "commit": null,
+                        "environment": "lab",
+                        "inputDigest": DIGEST,
+                        "value": -5.0,
+                        "samples": 1,
+                        "evidenceRefs": ["call-1"]
+                    },
+                    "after": null,
+                    "improvement": null,
+                    "improvementPct": null,
+                    "reproduce": ["replay"],
+                    "rollback": "none",
+                    "verifiedScope": [],
+                    "unverifiedScope": []
+                }],
+                "findings": [],
+                "gaps": []
+            }
+        });
+        let parsed_bad_m: CreateImprovementReportRequest =
+            serde_json::from_value(bad_measurement_report).expect("parse bad m");
+        assert_eq!(
+            parsed_bad_m.validate().unwrap_err().reason_code,
+            "invalid_value"
+        );
+
+        let empty_finding_report = json!({
+            "botId": "bot-1",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-bad-f",
+            "report": {
+                "schema": IMPROVEMENT_REPORT_SCHEMA,
+                "projectId": "proj-1",
+                "commit": null,
+                "asOfMs": 1_798_416_000_000i64,
+                "coverage": [],
+                "measurements": [],
+                "findings": [{
+                    "check": " ",
+                    "target": "read_file",
+                    "measurementIds": [],
+                    "reasonCode": "slow_tool"
+                }],
+                "gaps": []
+            }
+        });
+        let parsed_bad_f: CreateImprovementReportRequest =
+            serde_json::from_value(empty_finding_report).expect("parse bad f");
+        assert_eq!(
+            parsed_bad_f.validate().unwrap_err().reason_code,
+            "empty_field"
+        );
+    }
+
+    #[test]
+    fn canonical_candidate_evidence_payload_changes_on_metric_target_check_or_input_digest() {
+        let base_obs = Observation {
+            commit: None,
+            environment: "lab-a".to_string(),
+            input_digest: DIGEST.to_string(),
+            value: 42.0,
+            samples: 1,
+            evidence_refs: vec!["call-1".to_string()],
+        };
+        let base_m = ImprovementMeasurementRecord {
+            id: "m1".to_string(),
+            project_id: "proj-1".to_string(),
+            check: "tools".to_string(),
+            target: "read_file".to_string(),
+            metric: "duration_ms".to_string(),
+            unit: "ms".to_string(),
+            lower_is_better: true,
+            before: base_obs.clone(),
+            after: None,
+            improvement: None,
+            improvement_pct: None,
+            reproduce: vec!["replay".to_string()],
+            rollback: "none".to_string(),
+            verified_scope: vec!["conv-1".to_string()],
+            unverified_scope: Vec::new(),
+        };
+        let base_f = ImprovementFinding {
+            check: "tools".to_string(),
+            target: "read_file".to_string(),
+            measurement_ids: vec!["m1".to_string()],
+            reason_code: "slow_tool".to_string(),
+        };
+        let base_payload = canonical_candidate_evidence_payload(
+            "proj-1",
+            &base_f,
+            None,
+            &["m1".to_string()],
+            &["call-1".to_string()],
+            &["call-1".to_string()],
+            &[&base_m],
+        );
+
+        let mut changed_val = base_m.clone();
+        changed_val.before.value = 999.0;
+        let val_payload = canonical_candidate_evidence_payload(
+            "proj-1",
+            &base_f,
+            None,
+            &["m1".to_string()],
+            &["call-1".to_string()],
+            &["call-1".to_string()],
+            &[&changed_val],
+        );
+        assert_ne!(base_payload, val_payload);
+
+        let mut changed_digest = base_m.clone();
+        changed_digest.before.input_digest = "b".repeat(64);
+        let digest_payload = canonical_candidate_evidence_payload(
+            "proj-1",
+            &base_f,
+            None,
+            &["m1".to_string()],
+            &["call-1".to_string()],
+            &["call-1".to_string()],
+            &[&changed_digest],
+        );
+        assert_ne!(base_payload, digest_payload);
+
+        let mut changed_target = base_f.clone();
+        changed_target.target = "write_file".to_string();
+        let target_payload = canonical_candidate_evidence_payload(
+            "proj-1",
+            &changed_target,
+            None,
+            &["m1".to_string()],
+            &["call-1".to_string()],
+            &["call-1".to_string()],
+            &[&base_m],
+        );
+        assert_ne!(base_payload, target_payload);
+
+        let mut changed_check = base_f.clone();
+        changed_check.check = "compute".to_string();
+        let check_payload = canonical_candidate_evidence_payload(
+            "proj-1",
+            &changed_check,
+            None,
+            &["m1".to_string()],
+            &["call-1".to_string()],
+            &["call-1".to_string()],
+            &[&base_m],
+        );
+        assert_ne!(base_payload, check_payload);
+
+        let mut neg_zero = base_m.clone();
+        neg_zero.before.value = -0.0;
+        let mut pos_zero = base_m;
+        pos_zero.before.value = 0.0;
+        assert_eq!(
+            canonical_candidate_evidence_payload(
+                "proj-1",
+                &base_f,
+                None,
+                &["m1".to_string()],
+                &["call-1".to_string()],
+                &["call-1".to_string()],
+                &[&neg_zero],
+            ),
+            canonical_candidate_evidence_payload(
+                "proj-1",
+                &base_f,
+                None,
+                &["m1".to_string()],
+                &["call-1".to_string()],
+                &["call-1".to_string()],
+                &[&pos_zero],
+            )
         );
     }
 }

@@ -106,6 +106,7 @@ pub mod bot_templates;
 pub mod bot_turn_context;
 pub mod bot_workflows;
 pub mod document_drafts;
+pub mod project_improvement;
 pub mod read_bots;
 pub mod routine_failure_notice;
 pub mod skill_release;

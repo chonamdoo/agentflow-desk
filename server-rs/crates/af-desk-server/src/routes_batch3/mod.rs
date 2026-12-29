@@ -121,6 +121,14 @@ pub struct Batch3State {
     pub test_webhook_wake_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WebhookWakeRunner>>>,
     #[cfg(any(test, feature = "test-support"))]
+    pub test_improvement_reviewer_runner: Mutex<
+        Option<Arc<dyn crate::self_improvement::project_improvement::ImprovementReviewerRunner>>,
+    >,
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_improvement_proposal_runner: Mutex<
+        Option<Arc<dyn crate::self_improvement::project_improvement::ImprovementProposalRunner>>,
+    >,
+    #[cfg(any(test, feature = "test-support"))]
     pub test_telegram_receive_interval: Mutex<Option<Duration>>,
 }
 
@@ -204,6 +212,10 @@ impl Batch3State {
             test_workflow_step_runner: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             test_webhook_wake_runner: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            test_improvement_reviewer_runner: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            test_improvement_proposal_runner: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             test_telegram_receive_interval: Default::default(),
         }
