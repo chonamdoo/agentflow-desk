@@ -603,7 +603,22 @@ private fun HtmlPreviewTable(node: HtmlPreviewNode.Table) {
                 minWidth = maxWidth,
                 density = density,
             )
-            val stretchColumns = naturalTableWidth < tableWidth
+            val displayColumnWidths = remember(columnWidths, tableWidth, density) {
+                with(density) {
+                    val naturalPx = columnWidths.map { it.roundToPx() }
+                    val targetPx = tableWidth.roundToPx()
+                    val extraPx = targetPx - naturalPx.sum()
+                    if (extraPx <= 0 || naturalPx.isEmpty()) {
+                        columnWidths
+                    } else {
+                        val baseShare = extraPx / naturalPx.size
+                        val remainder = extraPx % naturalPx.size
+                        naturalPx.mapIndexed { idx, basePx ->
+                            (basePx + baseShare + if (idx < remainder) 1 else 0).toDp()
+                        }
+                    }
+                }
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -619,16 +634,12 @@ private fun HtmlPreviewTable(node: HtmlPreviewNode.Table) {
                                 .testTag("html-result-table-header"),
                         ) {
                             (0 until colCount).forEach { colIdx ->
-                                val widthModifier = if (stretchColumns) {
-                                    Modifier.weight(columnWidths[colIdx].value.coerceAtLeast(1f))
-                                } else {
-                                    Modifier.width(columnWidths[colIdx])
-                                }
                                 Text(
                                     text = node.headers.getOrNull(colIdx).orEmpty(),
                                     style = headerStyle,
                                     color = tokens.fg3,
-                                    modifier = widthModifier
+                                    modifier = Modifier
+                                        .width(displayColumnWidths[colIdx])
                                         .padding(horizontal = cellHorizontalPadding, vertical = AgentFlowSpacing.s1u),
                                 )
                             }
@@ -641,16 +652,12 @@ private fun HtmlPreviewTable(node: HtmlPreviewNode.Table) {
                         Row(modifier = Modifier.fillMaxWidth()) {
                             (0 until colCount).forEach { colIdx ->
                                 val isRowHeader = colIdx == 0 && node.headers.isNotEmpty()
-                                val widthModifier = if (stretchColumns) {
-                                    Modifier.weight(columnWidths[colIdx].value.coerceAtLeast(1f))
-                                } else {
-                                    Modifier.width(columnWidths[colIdx])
-                                }
                                 Text(
                                     text = row.getOrNull(colIdx).orEmpty(),
                                     style = if (isRowHeader) firstColStyle else cellStyle,
                                     color = if (isRowHeader) tokens.fg else tokens.fg2,
-                                    modifier = widthModifier
+                                    modifier = Modifier
+                                        .width(displayColumnWidths[colIdx])
                                         .padding(horizontal = cellHorizontalPadding, vertical = AgentFlowSpacing.s1u),
                                 )
                             }

@@ -6,6 +6,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.performSemanticsAction
 import com.agentflow.mobile.ui.screens.HtmlResultCard
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -1108,17 +1110,53 @@ class SessionHtmlArtifactsTest {
                 ),
             ),
         )
+        val boundaryHeaders = listOf(
+            "A".repeat(205),
+            "B".repeat(479),
+            "C".repeat(378),
+            "D".repeat(440),
+        )
+        val boundaryRows = listOf("r0", "r1", "r2", "r3")
+        val boundaryPreview = HtmlResultPreview(
+            schema = SessionHtmlArtifacts.SCHEMA_VERSION,
+            supported = true,
+            strippedCount = 0,
+            truncated = false,
+            nodes = listOf(
+                HtmlPreviewNode.Table(
+                    caption = null,
+                    headers = boundaryHeaders,
+                    rows = listOf(boundaryRows),
+                ),
+            ),
+        )
         var measuredDensity = 0f
         var showDense by mutableStateOf(false)
+        var boundaryTablePx by mutableStateOf<Int?>(null)
         composeRule.setContent {
-            measuredDensity = LocalDensity.current.density
+            val d = LocalDensity.current
+            measuredDensity = d.density
+            val activePreview = when {
+                boundaryTablePx != null -> boundaryPreview
+                showDense -> denseWidePreview
+                else -> headerOnlyPreview
+            }
+            val activePageId = when {
+                boundaryTablePx != null -> "tbl-450-boundary-${boundaryTablePx}"
+                showDense -> "tbl-450-dense"
+                else -> "tbl-450-hdr"
+            }
+            val boxModifier = boundaryTablePx?.let { targetPx ->
+                val outerWidth = with(d) { (targetPx + 12.dp.roundToPx() * 2).toDp() }
+                Modifier.requiredWidth(outerWidth)
+            } ?: Modifier.width(328.dp)
             AgentFlowTheme {
-                Box(Modifier.width(328.dp)) {
+                Box(boxModifier) {
                     HtmlResultCard(
-                        pageId = if (showDense) "tbl-450-dense" else "tbl-450-hdr",
+                        pageId = activePageId,
                         title = "measure.html",
                         rawSource = rawHtml,
-                        htmlPreview = if (showDense) denseWidePreview else headerOnlyPreview,
+                        htmlPreview = activePreview,
                     )
                 }
             }
@@ -1198,5 +1236,33 @@ class SessionHtmlArtifactsTest {
         val lastCell = composeRule.onNodeWithText("42").getUnclippedBoundsInRoot()
         assertTrue(lastHeader.right <= viewportAfter.right + 1.dp)
         assertTrue(lastCell.right <= viewportAfter.right + 1.dp)
+
+        val expectedPadPx = 46
+        listOf(1687, 1688).forEach { targetPx ->
+            composeRule.runOnIdle { boundaryTablePx = targetPx }
+            composeRule.waitForIdle()
+            val bScroll = composeRule.onNodeWithTag("html-result-table-scroll").getBoundsInRoot()
+            val actualTablePx = (bScroll.width.value * measuredDensity).roundToInt()
+            assertEquals("boundary tablePx mismatch", targetPx, actualTablePx)
+            var totalCellPx = 0
+            boundaryHeaders.forEachIndexed { idx, hdr ->
+                val layouts = mutableListOf<TextLayoutResult>()
+                composeRule.onNodeWithText(hdr)
+                    .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+                val res = layouts.single()
+                val maxW = res.layoutInput.constraints.maxWidth
+                val neededW = ceil(res.getLineRight(0)).toInt()
+                assertEquals("Expected single line at ${targetPx}px col $idx", 1, res.lineCount)
+                assertTrue(
+                    "Short by ${neededW - maxW}px at ${targetPx}px col $idx",
+                    maxW >= neededW,
+                )
+                totalCellPx += maxW + expectedPadPx
+                val hBounds = composeRule.onNodeWithText(hdr).getUnclippedBoundsInRoot()
+                val rBounds = composeRule.onNodeWithText(boundaryRows[idx]).getUnclippedBoundsInRoot()
+                assertTrue(abs((hBounds.left - rBounds.left).value) <= 1f)
+            }
+            assertEquals("Lossless sum mismatch at ${targetPx}px", targetPx, totalCellPx)
+        }
     }
 }
