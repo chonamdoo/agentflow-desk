@@ -1572,23 +1572,28 @@ export function BotImprovementReportPanel({
     setBusyCandidateId(candidateId);
     setError(null);
     setNotice(null);
-    const res = await refuteImprovementCandidate(targetProjectId, targetReportId, {
-      candidateId,
-      expectedRevision: targetRevision,
-      clientMessageId,
-    });
-    if (!isActiveRequest(seq, reqScope)) return;
-    setBusyCandidateId(null);
-    if (!res.ok) {
-      setError(res.error || t("bots.improvement.refuteFailed"));
-      return;
-    }
-    refuteKeysRef.current.delete(intentKey);
-    setNotice(t("bots.improvement.refuteRequested"));
-    const refreshed = await getImprovementReport(targetProjectId, targetReportId);
-    if (!isActiveRequest(seq, reqScope)) return;
-    if (refreshed.ok) {
-      setReport(refreshed.data);
+    try {
+      const res = await refuteImprovementCandidate(targetProjectId, targetReportId, {
+        candidateId,
+        expectedRevision: targetRevision,
+        clientMessageId,
+      });
+      if (!isActiveRequest(seq, reqScope)) return;
+      if (!res.ok) {
+        setError(res.error || t("bots.improvement.refuteFailed"));
+        return;
+      }
+      refuteKeysRef.current.delete(intentKey);
+      setNotice(t("bots.improvement.refuteRequested"));
+      const refreshed = await getImprovementReport(targetProjectId, targetReportId);
+      if (!isActiveRequest(seq, reqScope)) return;
+      if (refreshed.ok) {
+        setReport(refreshed.data);
+      }
+    } finally {
+      if (isActiveRequest(seq, reqScope)) {
+        setBusyCandidateId(null);
+      }
     }
   };
 

@@ -256,6 +256,13 @@ describe("BotImprovementReportPanel lifecycle", () => {
       ),
     );
     await waitFor(() => expect(getCount).toBe(4));
+    expect((screen.getByRole("button", { name: "Load" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Submit" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(
+      (screen.getByRole("button", { name: "Requesting…" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
     refreshDeferred.resolve(jsonResponse(sampleReport("proj-2", "rep-1", "suite-2")));
     expect(await screen.findByText("Independent refutation requested.")).toBeTruthy();
     await waitFor(() => {

@@ -7297,6 +7297,52 @@ async fn improvement_refutation_r2_fixes() {
     })
     .to_string();
 
+    let mk_tests_duration_receipt = |target: &str, samples: u64, duration_ms: f64| {
+        json!({
+            "headCommitSha": commit_a,
+            "kind": "tests",
+            "target": target,
+            "samples": samples,
+            "passed": true,
+            "durationMs": duration_ms,
+            "checks": [{ "kind": "tests", "target": target, "samples": samples, "passed": true, "durationMs": duration_ms }]
+        })
+        .to_string()
+    };
+    let receipt_med_100 = mk_tests_duration_receipt("suite-med", 1, 100.0);
+    let receipt_med_200 = mk_tests_duration_receipt("suite-med", 1, 200.0);
+    let receipt_med_300 = mk_tests_duration_receipt("suite-med", 1, 300.0);
+    let receipt_med_500 = mk_tests_duration_receipt("suite-med", 1, 500.0);
+    let receipt_med_multi = mk_tests_duration_receipt("suite-med", 2, 100.0);
+    let mk_tests_count_receipt = |passed_val: Value| {
+        json!({
+            "headCommitSha": commit_a,
+            "kind": "tests",
+            "target": "suite-cnt",
+            "samples": 1,
+            "passed": true,
+            "checks": [{ "kind": "tests", "target": "suite-cnt", "samples": 1, "status": "passed", "passed": passed_val, "failed": 0, "ignored": 1 }]
+        })
+        .to_string()
+    };
+    let receipt_cnt_2 = mk_tests_count_receipt(json!(2));
+    let receipt_cnt_3 = mk_tests_count_receipt(json!(3));
+    let receipt_cnt_frac = mk_tests_count_receipt(json!(2.5));
+    let mk_ci_duration_receipt = |target: &str, duration_ms: f64| {
+        json!({
+            "headCommitSha": commit_a,
+            "kind": "ci",
+            "target": target,
+            "samples": 1,
+            "passed": true,
+            "durationMs": duration_ms,
+            "checks": [{ "kind": "ci", "target": target, "samples": 1, "passed": true, "durationMs": duration_ms }]
+        })
+        .to_string()
+    };
+    let receipt_ci_med_100 = mk_ci_duration_receipt("ci-med", 100.0);
+    let receipt_ci_med_300 = mk_ci_duration_receipt("ci-med", 300.0);
+
     let receipt_ci_s1 = json!({
         "headCommitSha": commit_a,
         "kind": "ci",
@@ -7448,6 +7494,24 @@ async fn improvement_refutation_r2_fixes() {
                  VALUES ('deleg-ci-s1', 'req-ci-s1', 'bot-prop', 'run-ci-s1', 'step-real-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k-ci-s1', 0, 'afrun-ci-s1', 'DONE_VERIFIED', 1005, ?2)",
                 af_desk_db::rusqlite::params![&pid_a_seed, receipt_ci_s1],
             )?;
+            for (did, rid, run_id, key, af_run_id, receipt) in [
+                ("deleg-med-100", "req-med-100", "run-med-100", "k-med-100", "afrun-med-100", &receipt_med_100),
+                ("deleg-med-200", "req-med-200", "run-med-200", "k-med-200", "afrun-med-200", &receipt_med_200),
+                ("deleg-med-300", "req-med-300", "run-med-300", "k-med-300", "afrun-med-300", &receipt_med_300),
+                ("deleg-med-500", "req-med-500", "run-med-500", "k-med-500", "afrun-med-500", &receipt_med_500),
+                ("deleg-med-multi", "req-med-multi", "run-med-multi", "k-med-multi", "afrun-med-multi", &receipt_med_multi),
+                ("deleg-cnt-2", "req-cnt-2", "run-cnt-2", "k-cnt-2", "afrun-cnt-2", &receipt_cnt_2),
+                ("deleg-cnt-3", "req-cnt-3", "run-cnt-3", "k-cnt-3", "afrun-cnt-3", &receipt_cnt_3),
+                ("deleg-cnt-frac", "req-cnt-frac", "run-cnt-frac", "k-cnt-frac", "afrun-cnt-frac", &receipt_cnt_frac),
+                ("deleg-ci-med-100", "req-ci-med-100", "run-ci-med-100", "k-ci-med-100", "afrun-ci-med-100", &receipt_ci_med_100),
+                ("deleg-ci-med-300", "req-ci-med-300", "run-ci-med-300", "k-ci-med-300", "afrun-ci-med-300", &receipt_ci_med_300),
+            ] {
+                tx.execute(
+                    "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, receipt_json) \
+                     VALUES (?1, ?2, 'bot-prop', ?3, 'step-real-1', ?4, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', ?5, 0, ?6, 'DONE_VERIFIED', 1005, ?7)",
+                    af_desk_db::rusqlite::params![did, rid, run_id, &pid_a_seed, key, af_run_id, receipt],
+                )?;
+            }
             let structured_event = json!([{
                 "kind": "project_improvement_measurement",
                 "projectId": &pid_a_seed,
@@ -7686,6 +7750,245 @@ async fn improvement_refutation_r2_fixes() {
                 Some(&commit_a_rec),
             )
             .expect("verify structured ok")
+        );
+        let mk_multi_obs = |refs: &[&str], samples: u32, value: f64| {
+            af_protocol::project_improvement::Observation {
+                commit: Some(commit_a_rec.clone()),
+                environment: "lab-a".to_string(),
+                input_digest: soul_sha.to_string(),
+                value,
+                samples,
+                evidence_refs: refs.iter().map(|s| (*s).to_string()).collect(),
+            }
+        };
+        assert!(
+            db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-med-odd-ok",
+                    "tests",
+                    "suite-med",
+                    "test_total",
+                    "ms",
+                    mk_multi_obs(
+                        &["deleg-med-500", "deleg-med-100", "deleg-med-300"],
+                        3,
+                        300.0
+                    )
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("median odd ok")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-med-odd-sum-bad",
+                    "tests",
+                    "suite-med",
+                    "test_total",
+                    "ms",
+                    mk_multi_obs(
+                        &["deleg-med-500", "deleg-med-100", "deleg-med-300"],
+                        3,
+                        900.0
+                    )
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("median odd rejects sum")
+        );
+        assert!(
+            db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-med-even-ok",
+                    "tests",
+                    "suite-med",
+                    "test_total",
+                    "ms",
+                    mk_multi_obs(&["deleg-med-100", "deleg-med-200"], 2, 150.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("median even ok")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-med-even-sum-bad",
+                    "tests",
+                    "suite-med",
+                    "test_total",
+                    "ms",
+                    mk_multi_obs(&["deleg-med-100", "deleg-med-200"], 2, 300.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("median even rejects sum")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-med-mixed-multi-bad",
+                    "tests",
+                    "suite-med",
+                    "test_total",
+                    "ms",
+                    mk_multi_obs(&["deleg-med-multi", "deleg-med-200"], 3, 150.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("median rejects mixed multi-sample receipt")
+        );
+        assert!(
+            db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-ci-med-ok",
+                    "ci",
+                    "ci-med",
+                    "critical_path",
+                    "ms",
+                    mk_multi_obs(&["deleg-ci-med-100", "deleg-ci-med-300"], 2, 200.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("critical_path median ok")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-ci-med-sum-bad",
+                    "ci",
+                    "ci-med",
+                    "critical_path",
+                    "ms",
+                    mk_multi_obs(&["deleg-ci-med-100", "deleg-ci-med-300"], 2, 400.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("critical_path median rejects sum")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-cnt-bad-unit-ms",
+                    "tests",
+                    "suite-cnt",
+                    "passed_count",
+                    "ms",
+                    mk_multi_obs(&["deleg-cnt-2", "deleg-cnt-3"], 2, 5.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("passed_count rejects ms unit")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-cnt-frac-obs",
+                    "tests",
+                    "suite-cnt",
+                    "passed_count",
+                    "count",
+                    mk_multi_obs(&["deleg-cnt-2", "deleg-cnt-3"], 2, 5.5)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("passed_count rejects fractional value")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-cnt-frac-receipt",
+                    "tests",
+                    "suite-cnt",
+                    "passed_count",
+                    "count",
+                    mk_multi_obs(&["deleg-cnt-frac"], 1, 2.5)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("passed_count rejects fractional receipt")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-status-bad-unit",
+                    "tests",
+                    "suite-cnt",
+                    "status",
+                    "ms",
+                    mk_multi_obs(&["deleg-cnt-2"], 1, 2.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("status rejects ms unit")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-ignored-bad-unit",
+                    "tests",
+                    "suite-cnt",
+                    "ignored_count",
+                    "%",
+                    mk_multi_obs(&["deleg-cnt-2", "deleg-cnt-3"], 2, 2.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("ignored_count rejects percent unit")
+        );
+        assert!(
+            db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-cnt-ok",
+                    "tests",
+                    "suite-cnt",
+                    "passed_count",
+                    "count",
+                    mk_multi_obs(&["deleg-cnt-2", "deleg-cnt-3"], 2, 5.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("passed_count ok")
         );
         assert!(
             !db.verify_improvement_measurement_evidence(
@@ -7954,6 +8257,130 @@ async fn improvement_refutation_r2_fixes() {
         sum_ok_got["candidates"][0]["reasonCode"],
         "refutation_required"
     );
+
+    let r3_metric_report = |id: &str,
+                            target: &str,
+                            metric: &str,
+                            unit: &str,
+                            value: f64,
+                            refs: &[&str]| {
+        json!({
+            "schema": "improvement-report/1",
+            "projectId": project_a,
+            "commit": commit_a,
+            "asOfMs": 1798416000000i64,
+            "coverage": [],
+            "measurements": [{
+                "id": id,
+                "projectId": project_a,
+                "check": "tests",
+                "target": target,
+                "metric": metric,
+                "unit": unit,
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": commit_a,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": value,
+                    "samples": refs.len(),
+                    "evidenceRefs": refs
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-tests"],
+                "rollback": "none",
+                "verifiedScope": [target],
+                "unverifiedScope": []
+            }],
+            "findings": [{ "check": "tests", "target": target, "measurementIds": [id], "reasonCode": "r3_metric_check" }],
+            "gaps": []
+        })
+    };
+    for (cm, id, target, metric, unit, value, refs, expected_reason) in [
+        (
+            "cm-r3-test-total-100",
+            "m-tt-100",
+            "suite-s",
+            "test_total",
+            "ms",
+            100.0,
+            &["deleg-tests-s1", "deleg-tests-s2"][..],
+            "refutation_required",
+        ),
+        (
+            "cm-r3-test-total-200",
+            "m-tt-200",
+            "suite-s",
+            "test_total",
+            "ms",
+            200.0,
+            &["deleg-tests-s1", "deleg-tests-s2"][..],
+            "evidence_unverified",
+        ),
+        (
+            "cm-r3-passed-count-ms",
+            "m-pc-ms",
+            "suite-cnt",
+            "passed_count",
+            "ms",
+            5.0,
+            &["deleg-cnt-2", "deleg-cnt-3"][..],
+            "evidence_unverified",
+        ),
+        (
+            "cm-r3-passed-count-frac",
+            "m-pc-frac",
+            "suite-cnt",
+            "passed_count",
+            "count",
+            5.5,
+            &["deleg-cnt-2", "deleg-cnt-3"][..],
+            "evidence_unverified",
+        ),
+        (
+            "cm-r3-passed-count-ok",
+            "m-pc-ok",
+            "suite-cnt",
+            "passed_count",
+            "count",
+            5.0,
+            &["deleg-cnt-2", "deleg-cnt-3"][..],
+            "refutation_required",
+        ),
+    ] {
+        let (st_c, created) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/projects/{project_a}/self-improvement/reports"),
+            Some(json!({
+                "botId": "bot-prop",
+                "conversationId": "conv-r2",
+                "clientMessageId": cm,
+                "report": r3_metric_report(id, target, metric, unit, value, refs)
+            })),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::CREATED, "{cm}: {created}");
+        let rid = created["reportId"].as_str().unwrap();
+        let (st_g, got) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/projects/{project_a}/self-improvement/reports/{rid}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_g, StatusCode::OK, "{cm}: {got}");
+        assert_eq!(
+            got["candidates"][0]["verdict"], "needs_check",
+            "{cm}: {got}"
+        );
+        assert_eq!(
+            got["candidates"][0]["reasonCode"], expected_reason,
+            "{cm}: {got}"
+        );
+    }
 
     let alias_a = "public-alias-a";
     let alias_b = "public-alias-b";
