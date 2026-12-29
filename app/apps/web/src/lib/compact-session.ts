@@ -1,7 +1,7 @@
 import type { ProviderInfo, Session, UiLanguage } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { usageKeys } from "@/components/usage/api";
-import { useCompactionStatusStore } from "@/stores/compaction-status";
+import { latestTurnIdOf, useCompactionStatusStore } from "@/stores/compaction-status";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useClient } from "./api";
@@ -126,7 +126,12 @@ export function useCompactSession(session: Session) {
         throw createOfflineApiError(isKo ? "ko" : "en");
       }
       const targetSessionId = session.id;
-      const requestSeq = useCompactionStatusStore.getState().begin(targetSessionId, focus ?? null);
+      const initialTranscript = useTranscriptsStore.getState().byId[targetSessionId];
+      const initialThreadId = initialTranscript?.rootThreadId ?? session.rootThreadId;
+      const initialAnchorTurnId = latestTurnIdOf(initialTranscript, initialThreadId);
+      const requestSeq = useCompactionStatusStore
+        .getState()
+        .begin(targetSessionId, focus ?? null, initialAnchorTurnId);
       try {
         if (focus) {
           await client.compactSession(targetSessionId, { focus });
@@ -135,9 +140,7 @@ export function useCompactSession(session: Session) {
         }
         const transcript = useTranscriptsStore.getState().byId[targetSessionId];
         const threadId = transcript?.rootThreadId ?? session.rootThreadId;
-        const turnIds = threadId ? transcript?.threads[threadId]?.turnIds : undefined;
-        const anchorTurnId =
-          turnIds && turnIds.length > 0 ? (turnIds[turnIds.length - 1] ?? null) : null;
+        const anchorTurnId = latestTurnIdOf(transcript, threadId);
         useCompactionStatusStore.getState().succeed(targetSessionId, requestSeq, anchorTurnId);
         return targetSessionId;
       } catch (error) {

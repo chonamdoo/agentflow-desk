@@ -1432,4 +1432,97 @@ describe("realtime runner status", () => {
       queryKey: sessionFlowKey(targetSessionId),
     });
   });
+
+  it("invalidates cached session query when a turn event arrives for an unretained session", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const targetSessionId = snapshot.sessions[0]?.id ?? "session-1";
+    const threadId = snapshot.sessions[0]?.rootThreadId ?? `th-${targetSessionId}`;
+
+    useTranscriptsStore.getState().clearAll();
+    stop = startRealtime(client, queryClient);
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq);
+
+    invalidateSpy.mockClear();
+    push({
+      type: "events",
+      events: [
+        {
+          seq: snapshot.seq + 1,
+          sessionId: targetSessionId,
+          ts: snapshot.generatedAt,
+          type: "agent.turn.completed",
+          payload: {
+            sessionId: targetSessionId,
+            threadId,
+            turnId: "turn-bg-1",
+          },
+        },
+      ],
+    });
+    await expect
+      .poll(() =>
+        invalidateSpy.mock.calls.some(
+          (call) =>
+            JSON.stringify(call[0]) === JSON.stringify({ queryKey: ["session", targetSessionId] }),
+        ),
+      )
+      .toBe(true);
+
+    const targetSession = snapshot.sessions[0];
+    if (!targetSession) throw new Error("Missing session in snapshot");
+    useTranscriptsStore.getState().load(
+      {
+        seq: snapshot.seq + 1,
+        session: { ...targetSession, id: targetSessionId, rootThreadId: threadId },
+        threads: [
+          {
+            id: threadId,
+            sessionId: targetSessionId,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: snapshot.generatedAt,
+          },
+        ],
+        turns: [],
+        items: [],
+        earlierTurns: 0,
+      },
+      { replace: true },
+    );
+    invalidateSpy.mockClear();
+    push({
+      type: "events",
+      events: [
+        {
+          seq: snapshot.seq + 2,
+          sessionId: targetSessionId,
+          ts: snapshot.generatedAt,
+          type: "agent.turn.completed",
+          payload: {
+            sessionId: targetSessionId,
+            threadId,
+            turnId: "turn-live-2",
+          },
+        },
+      ],
+    });
+    await expect
+      .poll(() =>
+        invalidateSpy.mock.calls.some(
+          (call) =>
+            JSON.stringify(call[0]) ===
+            JSON.stringify({ queryKey: usageKeys.session(targetSessionId) }),
+        ),
+      )
+      .toBe(true);
+    expect(invalidateSpy).not.toHaveBeenCalledWith({
+      queryKey: ["session", targetSessionId],
+    });
+  });
 });

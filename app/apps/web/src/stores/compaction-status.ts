@@ -14,7 +14,7 @@ export interface CompactionStatusEntry {
 export interface CompactionStatusState {
   bySession: Record<string, CompactionStatusEntry>;
   nextSeq: number;
-  begin: (sessionId: string, focus?: string | null) => number;
+  begin: (sessionId: string, focus?: string | null, anchorTurnId?: string | null) => number;
   succeed: (sessionId: string, requestSeq: number, anchorTurnId?: string | null) => void;
   fail: (sessionId: string, requestSeq: number, error: string) => void;
   recordRefusal: (sessionId: string, error: string) => void;
@@ -34,7 +34,7 @@ const IDLE_ENTRY: CompactionStatusEntry = {
 export const useCompactionStatusStore = create<CompactionStatusState>()((set, get) => ({
   bySession: {},
   nextSeq: 1,
-  begin: (sessionId, focus = null) => {
+  begin: (sessionId, focus = null, anchorTurnId = null) => {
     const seq = get().nextSeq;
     set((state) => ({
       nextSeq: seq + 1,
@@ -45,7 +45,7 @@ export const useCompactionStatusStore = create<CompactionStatusState>()((set, ge
           requestSeq: seq,
           error: null,
           focus: focus ?? null,
-          anchorTurnId: null,
+          anchorTurnId: anchorTurnId ?? null,
         },
       },
     }));
@@ -62,7 +62,7 @@ export const useCompactionStatusStore = create<CompactionStatusState>()((set, ge
             ...current,
             phase: "done",
             error: null,
-            anchorTurnId: anchorTurnId ?? null,
+            anchorTurnId: current.anchorTurnId ?? anchorTurnId ?? null,
           },
         },
       };

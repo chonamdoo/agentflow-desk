@@ -773,6 +773,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       const knownSession = queryClient
         .getQueryData<Snapshot>(snapshotKey)
         ?.sessions.find((s) => s.id === env.sessionId);
+      const hasTranscript = Boolean(useTranscriptsStore.getState().byId[env.sessionId]);
       useTranscriptsStore.getState().apply(env.sessionId, env.payload, env.seq, env.ts, {
         hostInstanceId: conn().hostInstanceId,
         ...(knownSession !== undefined ? { projectId: knownSession.projectId ?? null } : {}),
@@ -782,6 +783,15 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       if (env.payload.type === "session.updated" && env.payload.commands !== undefined) {
         void queryClient.invalidateQueries({ queryKey: ["commands", env.sessionId] });
+      }
+      if (
+        !hasTranscript &&
+        (env.payload.type === "turn.started" ||
+          env.payload.type === "turn.completed" ||
+          env.payload.type === "turn.failed" ||
+          env.payload.type === "turn.interrupted")
+      ) {
+        void queryClient.invalidateQueries({ queryKey: ["session", env.sessionId] });
       }
       if (
         env.payload.type === "turn.completed" ||

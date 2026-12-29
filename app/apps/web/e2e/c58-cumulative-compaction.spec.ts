@@ -1361,6 +1361,42 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
         await waitIdle(server.url, server.token, sid);
         await expect(page.getByTestId("compaction-status-bar")).toHaveCount(0);
       }
+
+      if (i === 2) {
+        const cleanSiblingTarget = targets[1];
+        const cleanSiblingSid = cleanSiblingTarget ? (sessionIds[cleanSiblingTarget.id] ?? "") : "";
+        expect(cleanSiblingSid).not.toBe("");
+        const cleanSiblingLink = page.locator(`a[href="/sessions/${cleanSiblingSid}"]`).first();
+        const originLink = page.locator(`a[href="/sessions/${sid}"]`).first();
+        await expect(cleanSiblingLink, `${target.id} sidebar link`).toBeVisible();
+        await cleanSiblingLink.click();
+        await expect(page).toHaveURL(new RegExp(`/sessions/${cleanSiblingSid}$`));
+        await expect(page.getByTestId("transcript-scroll")).toBeVisible();
+        await expect(page.getByTestId("compaction-status-bar")).toHaveCount(0);
+
+        const remoteReplyText = `[USAGE:tokens] remote reply after compact ${target.id}`;
+        await fetchJson(
+          server.url,
+          "POST",
+          `/sessions/${encodeURIComponent(sid)}/messages`,
+          server.token,
+          { text: remoteReplyText },
+        );
+        await waitIdle(server.url, server.token, sid);
+
+        await expect(originLink, `${target.id} return sidebar link`).toBeVisible();
+        await originLink.click();
+        await expect(page).toHaveURL(new RegExp(`/sessions/${sid}$`));
+        await expect(page.getByTestId("transcript-scroll")).toBeVisible();
+        await expect(
+          page.getByTestId("transcript-scroll").getByText(remoteReplyText).first(),
+        ).toBeVisible();
+        await expect(
+          page.getByTestId("transcript-scroll").getByText(turnText).first(),
+        ).toBeVisible();
+        await expect(page.getByTestId("compaction-status-bar")).toHaveCount(0);
+        await expect(page.locator(".message-box .message-body").first()).toHaveText(draftText);
+      }
     }
 
     await lcCtx.close();
