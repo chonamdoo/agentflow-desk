@@ -2842,6 +2842,13 @@ done\n"
         assert_eq!(cache.current_generation("sub/agy-nested"), 1);
         assert_eq!(cache.current_generation(host_key), before_nested + 1);
 
+        for normalized_id in [format!("{id_a}/"), format!("{id_a}/.")] {
+            let before_norm = cache.current_generation(host_key);
+            super::clear_agy_account_state_in(&cache, &data_dir, &normalized_id);
+            assert_eq!(cache.current_generation(&normalized_id), 1);
+            assert_eq!(cache.current_generation(host_key), before_norm + 1);
+        }
+
         let file_profile = data_dir.join("profiles/agy-file");
         fs::write(&file_profile, "").unwrap();
         let before_file = cache.current_generation(host_key);

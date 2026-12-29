@@ -812,7 +812,8 @@ pub fn has_isolated_agy_profile_dir(data_dir: &Path, account_id: &str) -> bool {
     let mut comps = Path::new(trimmed).components();
     if !matches!(
         (comps.next(), comps.next()),
-        (Some(std::path::Component::Normal(_)), None)
+        (Some(std::path::Component::Normal(name)), None)
+            if name.as_encoded_bytes() == trimmed.as_bytes()
     ) {
         return false;
     }
