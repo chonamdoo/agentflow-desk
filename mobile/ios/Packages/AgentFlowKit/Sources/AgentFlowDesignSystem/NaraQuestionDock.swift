@@ -102,6 +102,27 @@ public struct NaraQuestionDockPayload: Identifiable, Equatable, Hashable, Sendab
         return false
     }
 
+    public func formatSideChatFollowUp(questionIndex: Int, followUpText: String) -> String {
+        let clamped = questions.isEmpty ? 0 : min(max(questionIndex, 0), questions.count - 1)
+        var lines = ["[원래 질문]"]
+        if let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cleanTitle.isEmpty,
+           cleanTitle != NaraQuestionDockCopy.titleSingle {
+            lines.append(cleanTitle)
+        }
+        if !questions.isEmpty {
+            let question = questions[clamped]
+            lines.append(question.prompt)
+            if !question.options.isEmpty {
+                lines.append("선택지: \(question.options.map(\.label).joined(separator: " / "))")
+            }
+        }
+        lines.append("")
+        lines.append("[추가 질문]")
+        lines.append(followUpText.trimmingCharacters(in: .whitespacesAndNewlines))
+        return lines.joined(separator: "\n")
+    }
+
     public static func from(userQuestion: SessionUserQuestion) -> NaraQuestionDockPayload {
         let items = userQuestion.questions.map { question in
             let options = question.options.map { option in
@@ -232,7 +253,7 @@ public enum NaraQuestionDockCopy {
     public static let recommendedBadge = "추천"
     public static let nextAction = "다음"
     public static let previousAction = "이전"
-    public static let sendAction = "보내기"
+    public static let sendAction = "답변 보내기"
     public static let sendingAction = "보내는 중…"
     public static let retryAction = "다시 보내기"
     public static let dismissAction = "답하지 않고 닫기"

@@ -465,10 +465,45 @@ pub fn question_dock_collapsed_summary(remaining_unanswered: usize, total: usize
 
 pub fn question_dock_submit_label(current_index: usize, total: usize) -> &'static str {
     if total <= 1 || current_index + 1 >= total {
-        "보내기"
+        "답변 보내기"
     } else {
         "다음"
     }
+}
+
+pub fn format_question_side_chat_prompt(
+    payload: &QuestionDockPayload,
+    question_index: usize,
+    follow_up: &str,
+) -> String {
+    let clamped = if payload.questions.is_empty() {
+        0
+    } else {
+        question_index.min(payload.questions.len() - 1)
+    };
+    let mut lines = vec!["[원래 질문]".to_string()];
+    if let Some(title) = payload.title.as_deref().map(str::trim)
+        && !title.is_empty()
+        && title != "질문"
+    {
+        lines.push(title.to_string());
+    }
+    if let Some(prompt) = payload.questions.get(clamped) {
+        lines.push(prompt.question.clone());
+        if !prompt.options.is_empty() {
+            let opts = prompt
+                .options
+                .iter()
+                .map(|o| o.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            lines.push(format!("선택지: {opts}"));
+        }
+    }
+    lines.push(String::new());
+    lines.push("[추가 질문]".to_string());
+    lines.push(follow_up.trim().to_string());
+    lines.join("\n")
 }
 
 pub fn question_dock_placeholder(prompt: &QuestionDockPrompt) -> &'static str {
@@ -1648,5 +1683,53 @@ mod tests {
         assert!(short <= nara_layout::QUESTION_DOCK_SHORT_MAX_HEIGHT_PX);
         assert!(short >= nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX);
         assert!(normal > short);
+    }
+
+    #[test]
+    fn submit_label_and_side_chat_prompt_match_contract() {
+        assert_eq!(question_dock_submit_label(0, 2), "다음");
+        assert_eq!(question_dock_submit_label(1, 2), "답변 보내기");
+        assert_eq!(question_dock_submit_label(0, 1), "답변 보내기");
+
+        let payload = QuestionDockPayload {
+            key: QuestionDockKey::Respond {
+                session_id: "s1".into(),
+                request_id: "r1".into(),
+            },
+            source: QuestionDockSource::Respond {
+                inbox_id: "i1".into(),
+                request_id: "r1".into(),
+                item_id: "it1".into(),
+            },
+            title: Some("배포 확인".into()),
+            questions: vec![QuestionDockPrompt {
+                id: "q1".into(),
+                question: "어느 앱부터 맞출까요?".into(),
+                multi_select: false,
+                allow_free_text: true,
+                options: vec![
+                    QuestionDockOption {
+                        id: "web".into(),
+                        label: "웹".into(),
+                        description: None,
+                        recommended: false,
+                    },
+                    QuestionDockOption {
+                        id: "mac".into(),
+                        label: "Mac".into(),
+                        description: None,
+                        recommended: false,
+                    },
+                ],
+            }],
+            turn_active: true,
+        };
+        let prompt = format_question_side_chat_prompt(&payload, 0, "  추가 질문\n둘째 줄  ");
+        assert!(prompt.contains("[원래 질문]"));
+        assert!(prompt.contains("배포 확인"));
+        assert!(prompt.contains("어느 앱부터 맞출까요?"));
+        assert!(prompt.contains("선택지: 웹 / Mac"));
+        assert!(prompt.contains("[추가 질문]\n추가 질문\n둘째 줄"));
+        assert!(!prompt.contains("기타 답변"));
     }
 }

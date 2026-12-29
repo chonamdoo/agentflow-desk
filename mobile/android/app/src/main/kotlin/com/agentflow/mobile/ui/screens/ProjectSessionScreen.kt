@@ -79,6 +79,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionClosed
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDock
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockState
+import com.agentflow.mobile.core.designsystem.components.nara.formatQuestionSideChatPrompt
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
@@ -1161,6 +1162,9 @@ fun ProjectSessionScreen(
         if (useLegacyChip) {
             liveSurfaceChipSlot?.invoke()
         }
+        var questionFollowUpNotice by remember(state.sessionId, activeDockState?.source?.key) {
+            mutableStateOf<String?>(null)
+        }
         if (canShowQuestionDock) {
             val dockSource = activeDockState.source
             val dockDisabledReason = resolveQuestionDockDisabledReason(
@@ -1221,7 +1225,8 @@ fun ProjectSessionScreen(
                 errorMessage = dockErrorMessage,
                 onStop = if (dockSource.via == NaraQuestionVia.RESPOND && canInterrupt) openInterruptAlert else null,
             )
-        } else if (state.isDeleted) {
+        }
+        if (state.isDeleted) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1304,6 +1309,16 @@ fun ProjectSessionScreen(
                 state.recall.sendBlockReason != null ||
                 state.recall.isVerifyingForSend
             val starterNoticeBanner: (@Composable () -> Unit)? = when {
+                questionFollowUpNotice != null -> {
+                    {
+                        NoticeBox(
+                            title = "추가 질문을 보내지 못했어요",
+                            body = questionFollowUpNotice.orEmpty(),
+                            tone = NoticeTone.WARN,
+                            modifier = Modifier.testTag("question-followup-blocked-notice"),
+                        )
+                    }
+                }
                 state.starter.sendBlockNotice != null -> {
                     {
                         NoticeBox(
@@ -1382,8 +1397,34 @@ fun ProjectSessionScreen(
                 },
                 canSend = lockReason == null && !composerBusy && (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
                 isSending = composerBusy,
-                onEdit = onEditInput,
-                onSend = onSendMessage,
+                onEdit = { next ->
+                    if (questionFollowUpNotice != null) questionFollowUpNotice = null
+                    onEditInput(next)
+                },
+                onSend = {
+                    if (canShowQuestionDock && activeDockState != null) {
+                        val trimmedFollowUp = state.inputText.trim()
+                        val blockReason = when {
+                            trimmedFollowUp.isEmpty() -> "추가 질문을 입력해 주세요."
+                            state.attachments.isNotEmpty() -> "추가 질문에는 첨부 파일을 붙일 수 없어요. 첨부를 빼고 다시 보내 주세요."
+                            effectiveOffline -> "오프라인이라 추가 질문을 보낼 수 없어요. 연결되면 다시 보내 주세요."
+                            session?.isSideChat == true -> "이미 곁가지 대화에서는 다시 곁가지 질문을 시작할 수 없어요."
+                            lockReason == ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 추가 질문을 보낼 수 없어요."
+                            lockReason != null -> projectSessionLockNoticeText(lockReason)
+                            !sideChatAvailable -> "현재 연결된 서버에서 읽기 전용 보조 대화(side_chat)를 지원하지 않아요. 글은 그대로 보존했어요."
+                            !providerSupportsReadOnly -> "이 AI는 읽기 전용 모드를 지원하지 않아 추가 질문을 보낼 수 없어요. 글은 그대로 보존했어요."
+                            else -> null
+                        }
+                        if (blockReason != null) {
+                            questionFollowUpNotice = blockReason
+                        } else {
+                            questionFollowUpNotice = null
+                            onOpenSideChat(formatQuestionSideChatPrompt(activeDockState, trimmedFollowUp))
+                        }
+                    } else {
+                        onSendMessage()
+                    }
+                },
                 isRunning = isTurnActive,
                 isStopping = state.isInterrupting,
                 onStop = if (canInterrupt) openInterruptAlert else null,

@@ -5757,6 +5757,13 @@
 
   [data-e810-shell="true"][data-keyboard-open="true"]
     .nara-qdk[data-question-dock-expanded="true"]
+    .nara-qsb {
+    flex: none;
+    overflow: visible;
+  }
+
+  [data-e810-shell="true"][data-keyboard-open="true"]
+    .nara-qdk[data-question-dock-expanded="true"]
     .nara-qsi-field {
     max-height: min(64px, max(28px, calc(var(--app-vvh, 100dvh) - 180px)));
   }

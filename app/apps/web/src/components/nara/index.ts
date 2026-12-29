@@ -42,6 +42,7 @@ export {
   findUserQuestionInSnapshots,
   formatA2UiMessagesReply,
   formatQuestionCollapsedSummary,
+  formatQuestionSideChatPrompt,
   fromUserQuestionItem,
   getQuestionFormatError,
   initialSelectionsFromA2Ui,

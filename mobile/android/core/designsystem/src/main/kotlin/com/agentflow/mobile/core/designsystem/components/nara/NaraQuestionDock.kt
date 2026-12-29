@@ -36,6 +36,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -43,6 +44,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -63,7 +65,7 @@ object NaraQuestionDockCopy {
     const val RECOMMENDED_BADGE = "추천"
     const val NEXT_ACTION = "다음"
     const val PREVIOUS_ACTION = "이전"
-    const val SUBMIT_ACTION = "보내기"
+    const val SUBMIT_ACTION = "답변 보내기"
     const val RETRY_ACTION = "답변 다시 보내기"
     const val TYPED_BLOCKS_SELECT = "적은 글을 지우면 고를 수 있어요"
     const val OTHER_ANSWER_LABEL = "기타 답변"
@@ -90,6 +92,25 @@ object NaraQuestionDockCopy {
         if (unansweredCount > 0) "질문 ${unansweredCount}개 남음" else "답 ${totalCount}개 고름"
 
     fun missingQuestionNotice(index: Int): String = "${index + 1}번 질문에 아직 답하지 않았어요"
+}
+
+fun formatQuestionSideChatPrompt(state: NaraQuestionDockState, followUpText: String): String {
+    val question = state.currentQuestion
+    val lines = buildList {
+        add("[원래 질문]")
+        val title = state.source.title?.trim().orEmpty()
+        if (title.isNotEmpty() && title != NaraQuestionDockCopy.SINGLE_HEADER) {
+            add(title)
+        }
+        add(question.prompt)
+        if (question.options.isNotEmpty()) {
+            add("선택지: ${question.options.joinToString(" / ") { it.label }}")
+        }
+        add("")
+        add("[추가 질문]")
+        add(followUpText.trim())
+    }
+    return lines.joinToString("\n")
 }
 
 @Immutable
@@ -602,79 +623,115 @@ fun NaraQuestionDock(
                     )
                 }
 
-                if (isTightLandscape && question.allowFreeText) {
+                val actionsRow: @Composable () -> Unit = {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(
-                                horizontal = resolvedPad,
-                                vertical = AgentFlowSpacing.s1u,
-                            )
-                            .testTag("nara-question-footer-$keyPrefix"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                    ) {
-                        renderInputBox(Modifier.weight(1f))
-                        if (state.safeIndex > 0) {
-                            renderPrevButton()
-                        }
-                        if (source.via == NaraQuestionVia.RESPOND && onStop != null && !offline) {
-                            renderStopButton()
-                        }
-                        renderSubmitButton()
-                    }
-                } else {
-                    if (question.allowFreeText) {
-                        renderInputBox(
+                        modifier = if (isTightLandscape && question.allowFreeText) {
+                            Modifier.testTag("nara-question-footer-$keyPrefix")
+                        } else {
                             Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = resolvedPad),
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(
-                                horizontal = resolvedPad,
-                                vertical = if (isCompactNow) AgentFlowSpacing.s1_5u else AgentFlowSpacing.s2_5u,
-                            )
-                            .testTag("nara-question-footer-$keyPrefix"),
+                                .testTag("nara-question-footer-$keyPrefix")
+                        },
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     ) {
                         if (state.safeIndex > 0) {
                             renderPrevButton()
                         }
-                        when {
-                            hasOtherText -> Text(
-                                text = NaraQuestionDockCopy.otherAnswerHint(question.multiSelect),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = tokens.fg3,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            controlsEnabled && !isSending && !state.canAdvanceOrSubmit -> Text(
-                                text = if (state.isMultiQuestion) {
-                                    "모든 질문에 답하면 보낼 수 있습니다."
-                                } else {
-                                    "답을 고르거나 입력하면 보낼 수 있습니다."
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = tokens.fg3,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("session-question-incomplete-$keyPrefix"),
-                            )
-                            else -> Spacer(Modifier.weight(1f))
+                        if (!(isTightLandscape && question.allowFreeText)) {
+                            when {
+                                hasOtherText -> Text(
+                                    text = NaraQuestionDockCopy.otherAnswerHint(question.multiSelect),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.fg3,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                controlsEnabled && !isSending && !state.canAdvanceOrSubmit -> Text(
+                                    text = if (state.isMultiQuestion) {
+                                        "모든 질문에 답하면 보낼 수 있습니다."
+                                    } else {
+                                        "답을 고르거나 입력하면 보낼 수 있습니다."
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.fg3,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("session-question-incomplete-$keyPrefix"),
+                                )
+                                else -> Spacer(Modifier.weight(1f))
+                            }
                         }
                         if (source.via == NaraQuestionVia.RESPOND && onStop != null && !offline) {
                             renderStopButton()
                         }
                         renderSubmitButton()
+                    }
+                }
+
+                val sideBySide = isTightLandscape && question.allowFreeText
+                val dockVerticalPad = when {
+                    sideBySide -> AgentFlowSpacing.s1u
+                    isCompactNow -> AgentFlowSpacing.s1_5u
+                    else -> AgentFlowSpacing.s2_5u
+                }
+                Layout(
+                    content = {
+                        if (question.allowFreeText) {
+                            renderInputBox(Modifier)
+                        }
+                        actionsRow()
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            horizontal = resolvedPad,
+                            vertical = if (sideBySide) dockVerticalPad else AgentFlowSpacing.zero,
+                        ),
+                ) { measurables, constraints ->
+                    val maxW = constraints.maxWidth
+                    if (sideBySide && measurables.size == 2) {
+                        val gapPx = AgentFlowSpacing.s2u.roundToPx()
+                        val actionsPlaceable = measurables[1].measure(
+                            Constraints(minWidth = 0, maxWidth = maxW),
+                        )
+                        val inputMaxW = (maxW - actionsPlaceable.width - gapPx).coerceAtLeast(0)
+                        val inputPlaceable = measurables[0].measure(
+                            Constraints(minWidth = inputMaxW, maxWidth = inputMaxW),
+                        )
+                        val rowHeight = maxOf(inputPlaceable.height, actionsPlaceable.height)
+                        layout(maxW, rowHeight) {
+                            inputPlaceable.placeRelative(0, (rowHeight - inputPlaceable.height) / 2)
+                            actionsPlaceable.placeRelative(
+                                maxW - actionsPlaceable.width,
+                                (rowHeight - actionsPlaceable.height) / 2,
+                            )
+                        }
+                    } else if (measurables.size == 2) {
+                        val bottomPadPx = dockVerticalPad.roundToPx()
+                        val inputPlaceable = measurables[0].measure(
+                            Constraints(minWidth = maxW, maxWidth = maxW),
+                        )
+                        val actionsPlaceable = measurables[1].measure(
+                            Constraints(minWidth = maxW, maxWidth = maxW),
+                        )
+                        val totalHeight = inputPlaceable.height + actionsPlaceable.height + bottomPadPx * 2
+                        layout(maxW, totalHeight) {
+                            inputPlaceable.placeRelative(0, 0)
+                            actionsPlaceable.placeRelative(0, inputPlaceable.height + bottomPadPx)
+                        }
+                    } else {
+                        val bottomPadPx = dockVerticalPad.roundToPx()
+                        val actionsPlaceable = measurables[0].measure(
+                            Constraints(minWidth = maxW, maxWidth = maxW),
+                        )
+                        val totalHeight = actionsPlaceable.height + bottomPadPx * 2
+                        layout(maxW, totalHeight) {
+                            actionsPlaceable.placeRelative(0, bottomPadPx)
+                        }
                     }
                 }
             }

@@ -353,7 +353,7 @@ final class NaraQuestionDockAndLayoutTests: XCTestCase {
 
         var state = NaraQuestionDockState()
         XCTAssertEqual(state.headerTitle(in: payload), "질문")
-        XCTAssertEqual(state.primaryButtonTitle(in: payload), "보내기")
+        XCTAssertEqual(state.primaryButtonTitle(in: payload), "답변 보내기")
         XCTAssertFalse(state.canAdvanceOrSubmit(in: payload))
 
         XCTAssertTrue(state.toggleOption("o0", in: payload.questions[0]))
@@ -410,7 +410,7 @@ final class NaraQuestionDockAndLayoutTests: XCTestCase {
 
         state.step(by: 1, in: payload)
         XCTAssertEqual(state.headerTitle(in: payload), "질문 2 / 2")
-        XCTAssertEqual(state.primaryButtonTitle(in: payload), "보내기")
+        XCTAssertEqual(state.primaryButtonTitle(in: payload), "답변 보내기")
         XCTAssertTrue(state.toggleOption("chat", in: q2))
         state.setFreeText("사용량", in: q2)
         XCTAssertEqual(state.effectiveAnswerValues(for: q2), ["chat", "usage"])
@@ -433,6 +433,31 @@ final class NaraQuestionDockAndLayoutTests: XCTestCase {
             .submitMessages(text: "앱 화면 맞추기\n어느 앱부터 맞출까요?: 웹\n어느 화면을 넣을까요?: 대화, 설정 추가")
         )
         XCTAssertEqual(state.takeSavedComposerDraft(), "원래 쓰던 초안")
+    }
+
+    func testFormatSideChatFollowUpIncludesOnlyOriginalQuestionOptionsAndFollowUp() {
+        let q1 = NaraQuestionItem(
+            id: "order",
+            prompt: "어느 앱부터 맞출까요?",
+            options: [
+                NaraQuestionOption(id: "web", label: "웹"),
+                NaraQuestionOption(id: "ios", label: "iPhone")
+            ],
+            multiSelect: false
+        )
+        let payload = NaraQuestionDockPayload(
+            id: "express-1",
+            source: .a2uiMessages(blockId: "express-1", title: "앱 화면 맞추기"),
+            title: "앱 화면 맞추기",
+            questions: [q1]
+        )
+        let formatted = payload.formatSideChatFollowUp(questionIndex: 0, followUpText: "  추가 질문\n둘째 줄  ")
+        XCTAssertTrue(formatted.contains("[원래 질문]"))
+        XCTAssertTrue(formatted.contains("앱 화면 맞추기"))
+        XCTAssertTrue(formatted.contains("어느 앱부터 맞출까요?"))
+        XCTAssertTrue(formatted.contains("선택지: 웹 / iPhone"))
+        XCTAssertTrue(formatted.contains("[추가 질문]\n추가 질문\n둘째 줄"))
+        XCTAssertFalse(formatted.contains("기타 답변"))
     }
 
     func testFlatA2UiExpressQuestionCardDecodesRecommendedAndDescription() throws {

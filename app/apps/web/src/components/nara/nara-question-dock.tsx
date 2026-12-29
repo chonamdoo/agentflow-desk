@@ -189,6 +189,7 @@ export interface NaraQuestionDockProps {
   readonly onCancel?: () => void;
   readonly onStop?: () => void;
   readonly onExpandedChange?: (expanded: boolean) => void;
+  readonly onStepChange?: (stepIndex: number) => void;
   readonly className?: string;
 }
 
@@ -209,6 +210,7 @@ export function NaraQuestionDock({
   onCancel,
   onStop,
   onExpandedChange,
+  onStepChange,
   className,
 }: NaraQuestionDockProps) {
   const viewport = useViewport();
@@ -291,9 +293,25 @@ export function NaraQuestionDock({
         return;
       }
       if (typeof ResizeObserver === "undefined") return;
-      const observer = new ResizeObserver(() => syncTextareaHeight(node));
+      let lastWidth = node.getBoundingClientRect().width;
+      let rafId = 0;
+      const observer = new ResizeObserver(() => {
+        const nextWidth = node.getBoundingClientRect().width;
+        if (nextWidth === lastWidth) return;
+        lastWidth = nextWidth;
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          syncTextareaHeight(node);
+        });
+      });
       observer.observe(node);
-      return () => observer.disconnect();
+      return () => {
+        if (rafId) cancelAnimationFrame(rafId);
+        observer.disconnect();
+        textareaRef.current = null;
+        setComposing(false);
+      };
     },
     [syncTextareaHeight],
   );
@@ -322,6 +340,7 @@ export function NaraQuestionDock({
     (nextStep: number) => {
       const clamped = Math.min(Math.max(nextStep, 0), Math.max(payload.questions.length - 1, 0));
       setStepIndex(clamped);
+      onStepChange?.(clamped);
       setComposing(false);
       setSingleSelectNotice(null);
       optionRefs.current = [];
@@ -330,7 +349,7 @@ export function NaraQuestionDock({
         measure();
       }
     },
-    [bodyRef, measure, payload.questions.length],
+    [bodyRef, measure, onStepChange, payload.questions.length],
   );
 
   const toggleCollapsed = useCallback(() => {
@@ -509,7 +528,7 @@ export function NaraQuestionDock({
 
   if (!currentQuestion) return null;
 
-  const primaryLabel = isLastStep ? (submitLabelOverride ?? "보내기") : "다음";
+  const primaryLabel = isLastStep ? (submitLabelOverride ?? "답변 보내기") : "다음";
   const headerText = isMultiQuestion
     ? `질문 ${safeStep + 1} / ${payload.questions.length}`
     : "질문";

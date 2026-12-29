@@ -120,7 +120,7 @@ describe("QuestionCard", () => {
     fireEvent.click(screen.getByRole("radio", { name: /Backoff/ }));
     expect(next.disabled).toBe(false);
     fireEvent.click(next);
-    const send = screen.getByRole("button", { name: "보내기" }) as HTMLButtonElement;
+    const send = screen.getByRole("button", { name: "답변 보내기" }) as HTMLButtonElement;
     expect(send.disabled).toBe(true);
     fireEvent.change(screen.getByPlaceholderText("기타 답변"), {
       target: { value: "Dead-letter it" },

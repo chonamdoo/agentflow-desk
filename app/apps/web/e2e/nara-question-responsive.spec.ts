@@ -474,7 +474,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await page.getByTestId("question-dock-option-1").click();
     await page.getByTestId("question-dock-submit").click();
     await expect(page.getByTestId("question-dock-header")).toHaveText("질문 3 / 3");
-    await expect(page.getByTestId("question-dock-submit")).toHaveText("보내기");
+    await expect(page.getByTestId("question-dock-submit")).toHaveText("답변 보내기");
     await page.getByTestId("question-dock-option-1").click();
     await page.getByTestId("question-dock-submit").click();
 
@@ -555,7 +555,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await expect(dock).toHaveAttribute("data-question-via", "respond");
     await expect(page.getByTestId("question-dock-header")).toHaveText("질문");
     await expect(page.getByTestId("question-dock-recommended-0")).toHaveText("추천");
-    await expect(page.getByTestId("question-dock-submit")).toHaveText("보내기");
+    await expect(page.getByTestId("question-dock-submit")).toHaveText("답변 보내기");
     await assertBorderlessLift(page);
 
     await expect(page.getByTestId("question-dock-input")).toHaveCount(0);

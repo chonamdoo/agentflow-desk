@@ -15,6 +15,7 @@ import {
   decisionBlockKey,
   effectiveQuestionAnswer,
   formatA2UiMessagesReply,
+  formatQuestionSideChatPrompt,
   fromUserQuestionItem,
   initialSelectionsFromA2Ui,
   matchesA2UiExpressReply,
@@ -429,7 +430,7 @@ describe("NaraQuestionDock interaction", () => {
     fireEvent.click(screen.getByTestId("question-dock-submit"));
 
     expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 3 / 3");
-    expect(screen.getByTestId("question-dock-submit").textContent).toBe("보내기");
+    expect(screen.getByTestId("question-dock-submit").textContent).toBe("답변 보내기");
     fireEvent.click(screen.getByTestId("question-dock-option-1"));
     fireEvent.click(screen.getByTestId("question-dock-submit"));
 
@@ -668,7 +669,7 @@ describe("NaraQuestionDock interaction", () => {
     fireEvent.click(screen.getByTestId("question-dock-submit"));
 
     expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 3 / 3");
-    expect(screen.getByTestId("question-dock-submit").textContent).toBe("보내기");
+    expect(screen.getByTestId("question-dock-submit").textContent).toBe("답변 보내기");
     fireEvent.click(screen.getByTestId("question-dock-option-0"));
     expect((screen.getByTestId("question-dock-submit") as HTMLButtonElement).disabled).toBe(true);
     expect(onSubmit).not.toHaveBeenCalled();
@@ -1130,5 +1131,15 @@ describe("responsive-tier state machine", () => {
       if (origHeight) Object.defineProperty(window, "innerHeight", origHeight);
       if (origVv) Object.defineProperty(window, "visualViewport", origVv);
     }
+  });
+
+  it("formats side_chat follow-up with only original question, options, and follow-up text", () => {
+    const payload = parseA2UiExpressQuestionCard(FLAT_MULTI_EXPRESS)!;
+    const prompt = formatQuestionSideChatPrompt(payload, 0, "장문 추가 질문\n둘째 줄");
+    expect(prompt).toContain("[원래 질문]");
+    expect(prompt).toContain(payload.questions[0]!.question);
+    expect(prompt).toContain("선택지:");
+    expect(prompt).toContain("[추가 질문]\n장문 추가 질문\n둘째 줄");
+    expect(prompt).not.toContain("기타 답변");
   });
 });
