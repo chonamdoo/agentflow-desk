@@ -151,6 +151,36 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::DeniedForMobile,
     ),
     route_policy(
+        "/api/workers",
+        "/api/workers",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/workers/**",
+        "/api/workers/status",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/cloud-web",
+        "/api/cloud-web",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/cloud-web/**",
+        "/api/cloud-web/status",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/remote-work",
+        "/api/remote-work",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/remote-work/**",
+        "/api/remote-work/status",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
         "/api/network",
         "/api/network",
         MobileReadScopePolicy::DeniedForMobile,
@@ -278,6 +308,16 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
     route_policy(
         "/api/providers/*/update/**",
         "/api/providers/codex/update/status",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/providers/runtime-settings",
+        "/api/providers/runtime-settings",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/providers/runtime-settings/**",
+        "/api/providers/runtime-settings/validate",
         MobileReadScopePolicy::DeniedForMobile,
     ),
     route_policy(
@@ -1767,6 +1807,18 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     ),
     event_policy(
         "channel_pairing.revoked",
+        RealtimeEventScopePolicy::OwnerOnly,
+    ),
+    event_policy(
+        "remote.work_lease.result",
+        RealtimeEventScopePolicy::OwnerOnly,
+    ),
+    event_policy(
+        "remote.work_lease.expired",
+        RealtimeEventScopePolicy::OwnerOnly,
+    ),
+    event_policy(
+        "remote.work_lease.unknown",
         RealtimeEventScopePolicy::OwnerOnly,
     ),
     event_policy(
@@ -3973,6 +4025,24 @@ mod tests {
                 "channel_pairing.revoked",
                 None,
                 json!({ "id": "rec-1", "provider": "slack", "status": "revoked" }),
+                [true, false, false, false, false],
+            ),
+            (
+                "remote.work_lease.result",
+                Some(sess_alpha.id.as_str()),
+                json!({ "leaseId": "lease-1", "status": "reported", "isAfRunDone": false }),
+                [true, false, false, false, false],
+            ),
+            (
+                "remote.work_lease.expired",
+                Some(sess_alpha.id.as_str()),
+                json!({ "leaseId": "lease-2", "status": "unknown", "isAfRunDone": false }),
+                [true, false, false, false, false],
+            ),
+            (
+                "remote.work_lease.unknown",
+                Some(sess_alpha.id.as_str()),
+                json!({ "leaseId": "lease-3", "status": "unknown", "isAfRunDone": false }),
                 [true, false, false, false, false],
             ),
             (

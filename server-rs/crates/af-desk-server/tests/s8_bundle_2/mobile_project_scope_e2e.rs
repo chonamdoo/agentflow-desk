@@ -628,6 +628,7 @@ const DYNAMIC_EVENT_SITES: &[(&str, &str)] = &[
         "af-desk-db-access/src/personal_connections/actions.rs",
         "&format!(\"personal_action.{}\", entry.event_kind)",
     ),
+    ("af-desk-db-access/src/remote_trust.rs", "event_type"),
     ("af-desk-db-core/src/handle.rs", "event_type"),
     ("af-desk-db-core/src/handle.rs", "event_type"),
     (
@@ -740,6 +741,7 @@ const NAMES_THAT_ARE_NOT_EVENTS: &[&str] = &[
     "connector.ops.read",
     "deliverable.invalid",
     "github.com",
+    "github.token",
     "issue.invalid",
     "personal_assist.access_revoked",
     "personal_assist.connector_read",
@@ -758,6 +760,8 @@ const NAMES_THAT_ARE_NOT_EVENTS: &[&str] = &[
     "providers.fallbacks",
     "providers.projects",
     "qa.read",
+    "remote.encrypted",
+    "remote.origin.url",
     "session.end",
     "session.finished",
     "session.idle",
@@ -1015,6 +1019,9 @@ fn exhaustive_realtime_events_and_frames_declare_project_scope_policy() {
         "connector.updated",
         "channel_ticket.delivery_completed",
         "channel_ticket.delivery_failed",
+        "remote.work_lease.result",
+        "remote.work_lease.expired",
+        "remote.work_lease.unknown",
     ] {
         assert!(
             realtime_event_policy(dynamic_event).is_some(),
@@ -11001,6 +11008,21 @@ async fn approved_realtime_events_respect_owner_and_project_ws_boundaries() {
             json!({ "id": "pair-owner-only", "provider": "slack", "status": "pending" }),
         ),
         (
+            "remote.work_lease.result",
+            Some(fx.alpha_session.as_str()),
+            json!({ "leaseId": "lease-owner-result", "status": "reported", "isAfRunDone": false }),
+        ),
+        (
+            "remote.work_lease.expired",
+            Some(fx.alpha_session.as_str()),
+            json!({ "leaseId": "lease-owner-expired", "status": "unknown", "isAfRunDone": false }),
+        ),
+        (
+            "remote.work_lease.unknown",
+            Some(fx.alpha_session.as_str()),
+            json!({ "leaseId": "lease-owner-unknown", "status": "unknown", "isAfRunDone": false }),
+        ),
+        (
             "git.updated",
             Some(fx.alpha_session.as_str()),
             json!({
@@ -11112,6 +11134,9 @@ async fn approved_realtime_events_respect_owner_and_project_ws_boundaries() {
             "{token}"
         );
         assert_eq!(seen.contains("pair-owner-only"), is_owner, "{token}");
+        assert_eq!(seen.contains("lease-owner-result"), is_owner, "{token}");
+        assert_eq!(seen.contains("lease-owner-expired"), is_owner, "{token}");
+        assert_eq!(seen.contains("lease-owner-unknown"), is_owner, "{token}");
         assert_eq!(
             seen.contains("UNREGISTERED_EVENT"),
             !is_restricted,
@@ -11131,6 +11156,79 @@ async fn approved_realtime_events_respect_owner_and_project_ws_boundaries() {
             !is_restricted && !is_readonly,
             "{token}"
         );
+    }
+
+    for (method, path, body, owner_status) in [
+        (
+            "GET",
+            "/api/providers/runtime-settings",
+            None,
+            StatusCode::OK,
+        ),
+        (
+            "HEAD",
+            "/api/providers/runtime-settings",
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "GET",
+            "/api/remote-work/status",
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "GET",
+            "/api/remote-work/plans",
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "GET",
+            "/api/remote-work/leases",
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "POST",
+            "/api/remote-work/leases/sweep",
+            Some(json!({})),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "POST",
+            "/api/remote-work/leases/sample-id/stop",
+            Some(json!({})),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "GET",
+            "/api/remote-work/unregistered-check",
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let (owner_st, owner_bytes) =
+            send_raw(fx.port, Some(TEST_TOKEN), method, path, body.as_ref()).await;
+        assert_eq!(
+            owner_st,
+            owner_status,
+            "owner {method} {path}: {}",
+            String::from_utf8_lossy(&owner_bytes)
+        );
+        for token in [
+            UNRESTRICTED_PHONE,
+            "cds_2616_alpha_std",
+            "cds_2616_alpha_ro",
+        ] {
+            let (st, raw_bytes) = send_raw(fx.port, Some(token), method, path, body.as_ref()).await;
+            assert_eq!(
+                st,
+                StatusCode::FORBIDDEN,
+                "{token} {method} {path}: {}",
+                String::from_utf8_lossy(&raw_bytes)
+            );
+        }
     }
     fx.stop().await;
 }
