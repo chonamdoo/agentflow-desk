@@ -901,12 +901,11 @@ mod tests {
                 crate::UsageInitiatorKind::Owner,
             )
             .expect("parent");
-        let (allowed_plain, _) = db
-            .create_session(
-                &json!({ "id": "collide-x", "projectId": project_a.id, "role": "worker", "provider": "codex" }),
-                crate::UsageInitiatorKind::Owner,
-            )
-            .expect("allowed plain");
+        db.create_session(
+            &json!({ "id": "collide-x", "projectId": project_a.id, "role": "worker", "provider": "codex" }),
+            crate::UsageInitiatorKind::Owner,
+        )
+        .expect("allowed plain");
         let (allowed_space, _) = db
             .create_session(
                 &json!({ "id": "foreign a", "projectId": project_a.id, "role": "worker", "provider": "codex" }),
@@ -919,12 +918,11 @@ mod tests {
                 crate::UsageInitiatorKind::Owner,
             )
             .expect("foreign lead space");
-        let (foreign_double_space, _) = db
-            .create_session(
-                &json!({ "id": "foreign  a", "projectId": project_b.id, "role": "worker", "provider": "codex" }),
-                crate::UsageInitiatorKind::Owner,
-            )
-            .expect("foreign double space");
+        db.create_session(
+            &json!({ "id": "foreign  a", "projectId": project_b.id, "role": "worker", "provider": "codex" }),
+            crate::UsageInitiatorKind::Owner,
+        )
+        .expect("foreign double space");
         let (foreign_sym, _) = db
             .create_session(
                 &json!({ "id": "sym-root", "projectId": project_b.id, "role": "worker", "provider": "codex" }),
@@ -1090,9 +1088,6 @@ mod tests {
             .expect("manual step passes empty scope");
         assert!(empty_saved.editable);
         assert_eq!(empty_saved.steps, vec![manual_step]);
-
-        assert_eq!(allowed_plain.id, "collide-x");
-        assert_eq!(foreign_double_space.id, "foreign  a");
     }
 
     #[test]
@@ -1542,5 +1537,135 @@ mod tests {
             .expect("scoped get dash two");
         assert!(loaded.editable);
         assert_eq!(loaded.steps, allowed_steps);
+    }
+
+    #[test]
+    fn scoped_flow_allows_distinct_64_char_boundary_ids_and_blocks_real_truncation_collisions() {
+        let db = open_db();
+        let project_a = db
+            .create_project(&json!({ "name": "BoundA", "path": "/tmp/bound-a" }))
+            .expect("project a")
+            .0;
+        let project_b = db
+            .create_project(&json!({ "name": "BoundB", "path": "/tmp/bound-b" }))
+            .expect("project b")
+            .0;
+        let (parent, _) = db
+            .create_session(
+                &json!({ "projectId": project_a.id, "role": "worker", "provider": "claude" }),
+                crate::UsageInitiatorKind::Owner,
+            )
+            .expect("parent");
+        let p_deleg = "a".repeat(52);
+        let p_child = "a".repeat(57);
+        let p_deleg_trunc = "a".repeat(53);
+        let p_child_trunc = "a".repeat(58);
+        let allowed_deleg_space = format!(" {p_deleg}");
+        let allowed_child_space = format!(" {p_child}");
+        let foreign_deleg_64 = format!("{p_deleg}b");
+        let foreign_child_64 = format!("{p_child}b");
+        let foreign_deleg_trunc = format!("{p_deleg_trunc}b");
+        let foreign_child_trunc = format!("{p_child_trunc}b");
+
+        for sid in [
+            allowed_deleg_space.as_str(),
+            p_deleg.as_str(),
+            allowed_child_space.as_str(),
+            p_child.as_str(),
+        ] {
+            db.create_session(
+                &json!({ "id": sid, "projectId": project_a.id, "role": "worker", "provider": "codex" }),
+                crate::UsageInitiatorKind::Owner,
+            )
+            .expect("allowed boundary session");
+        }
+        for sid in [
+            foreign_deleg_64.as_str(),
+            foreign_child_64.as_str(),
+            foreign_deleg_trunc.as_str(),
+            foreign_child_trunc.as_str(),
+        ] {
+            db.create_session(
+                &json!({ "id": sid, "projectId": project_b.id, "role": "worker", "provider": "codex" }),
+                crate::UsageInitiatorKind::Owner,
+            )
+            .expect("foreign boundary session");
+        }
+
+        let make_step = |id: String, label: &str| SessionFlowStep {
+            id,
+            label: label.to_string(),
+            status: SessionFlowStepStatus::Pending,
+            owner_kind: SessionFlowOwnerKind::Provider,
+            owner_name: "codex".to_string(),
+            provider_id: Some("codex".to_string()),
+        };
+        let allowed_steps = vec![
+            make_step(
+                format!("delegation-{allowed_deleg_space}"),
+                "허용 공백 위임",
+            ),
+            make_step(format!("delegation-{p_deleg}"), "허용 63자 위임"),
+            make_step(format!("child:{allowed_child_space}"), "허용 공백 자식"),
+            make_step(format!("child:{p_child}"), "허용 63자 자식"),
+        ];
+        let scope = std::slice::from_ref(&project_a.id);
+        let (saved, _) = db
+            .set_session_flow(&parent.id, &allowed_steps, Some(scope))
+            .expect("distinct 64-char boundary ids must be allowed");
+        assert!(saved.editable);
+        assert_eq!(saved.steps, allowed_steps);
+
+        let loaded = db
+            .get_session_flow(&parent.id, true, Some(scope))
+            .expect("scoped get distinct boundary ids");
+        assert!(loaded.editable);
+        assert_eq!(loaded.steps, allowed_steps);
+
+        let blocked_steps = vec![
+            make_step(format!("delegation-{p_deleg_trunc}"), "절단 위임"),
+            make_step(format!("delegation-{}-2", "a".repeat(51)), "중복 절단 위임"),
+            make_step(format!("child:{p_child_trunc}"), "절단 자식"),
+            make_step(format!("child:{}-2", "a".repeat(56)), "중복 절단 자식"),
+        ];
+        let manual = make_step("step-safe".to_string(), "안전 단계");
+        db.handle()
+            .with_conn(|conn| {
+                let mut rows = blocked_steps.clone();
+                rows.push(manual.clone());
+                conn.execute(
+                    "INSERT INTO session_flows (session_id, steps_json)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(session_id) DO UPDATE SET steps_json = excluded.steps_json",
+                    rusqlite::params![&parent.id, &serde_json::to_string(&rows)?],
+                )?;
+                Ok(())
+            })
+            .expect("seed truncation collisions");
+
+        let scoped_blocked = db
+            .get_session_flow(&parent.id, true, Some(scope))
+            .expect("scoped get truncation collisions");
+        assert!(!scoped_blocked.editable);
+        assert_eq!(scoped_blocked.steps, vec![manual]);
+
+        db.set_session_flow(&parent.id, &[], None)
+            .expect("owner clear");
+        for step in &blocked_steps {
+            let err = db
+                .set_session_flow(&parent.id, std::slice::from_ref(step), Some(scope))
+                .expect_err("must block real truncation collision");
+            assert!(
+                matches!(
+                    err,
+                    DbError::Forbidden {
+                        code: "flow_step_out_of_scope",
+                        ..
+                    }
+                ),
+                "step '{}' unexpected err: {err:?}",
+                step.id
+            );
+        }
     }
 }

@@ -1264,7 +1264,7 @@ mod tests {
     async fn session_flow_http_blocks_whitespace_symmetric_derived_work_items_and_empty_reserved() {
         let bench = Bench::new();
         let path_a = format!("/api/sessions/{}/flow", bench.session_a);
-        let (allowed_plain, _) = bench
+        bench
             .db
             .create_session(
                 &json!({ "id": "http-col", "projectId": bench.project_a, "role": "worker", "provider": "codex" }),
@@ -1472,8 +1472,6 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{ok_patch}");
         assert_eq!(ok_patch["editable"], true);
         assert_eq!(ok_patch["steps"], json!([manual]));
-
-        assert_eq!(allowed_plain.id, "http-col");
     }
 
     #[tokio::test]
@@ -1928,5 +1926,196 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{fetched}");
         assert_eq!(fetched["editable"], true);
         assert_eq!(fetched["steps"], steps);
+    }
+
+    #[tokio::test]
+    async fn session_flow_http_allows_distinct_64_char_boundary_ids_and_blocks_real_truncation() {
+        let bench = Bench::new();
+        let path_a = format!("/api/sessions/{}/flow", bench.session_a);
+        let p_deleg = "a".repeat(52);
+        let p_child = "a".repeat(57);
+        let p_deleg_trunc = "a".repeat(53);
+        let p_child_trunc = "a".repeat(58);
+        let allowed_deleg_space = format!(" {p_deleg}");
+        let allowed_child_space = format!(" {p_child}");
+
+        for sid in [
+            allowed_deleg_space.as_str(),
+            p_deleg.as_str(),
+            allowed_child_space.as_str(),
+            p_child.as_str(),
+        ] {
+            bench
+                .db
+                .create_session(
+                    &json!({ "id": sid, "projectId": bench.project_a, "role": "worker", "provider": "codex" }),
+                    af_desk_db::UsageInitiatorKind::Owner,
+                )
+                .expect("allowed boundary session");
+        }
+        for sid in [
+            format!("{p_deleg}b"),
+            format!("{p_child}b"),
+            format!("{p_deleg_trunc}b"),
+            format!("{p_child_trunc}b"),
+        ] {
+            bench
+                .db
+                .create_session(
+                    &json!({ "id": sid, "projectId": bench.project_b, "role": "worker", "provider": "codex" }),
+                    af_desk_db::UsageInitiatorKind::Owner,
+                )
+                .expect("foreign boundary session");
+        }
+
+        let allowed_steps = json!([
+            {
+                "id": format!("delegation-{allowed_deleg_space}"),
+                "label": "허용 공백 위임",
+                "status": "pending",
+                "ownerKind": "provider",
+                "ownerName": "codex",
+                "providerId": "codex"
+            },
+            {
+                "id": format!("delegation-{p_deleg}"),
+                "label": "허용 63자 위임",
+                "status": "pending",
+                "ownerKind": "provider",
+                "ownerName": "codex",
+                "providerId": "codex"
+            },
+            {
+                "id": format!("child:{allowed_child_space}"),
+                "label": "허용 공백 자식",
+                "status": "active",
+                "ownerKind": "provider",
+                "ownerName": "codex",
+                "providerId": "codex"
+            },
+            {
+                "id": format!("child:{p_child}"),
+                "label": "허용 63자 자식",
+                "status": "active",
+                "ownerKind": "provider",
+                "ownerName": "codex",
+                "providerId": "codex"
+            }
+        ]);
+        let std_tok = bench.pair_mobile("mobile:standard", vec![bench.project_a.clone()]);
+        let (status, saved) = bench
+            .call(
+                "mobile:standard",
+                Some(&std_tok),
+                Method::PATCH,
+                &path_a,
+                Some(&json!({ "steps": allowed_steps })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["editable"], true);
+        assert_eq!(saved["steps"], allowed_steps);
+
+        let (status, fetched) = bench
+            .call(
+                "mobile:standard",
+                Some(&std_tok),
+                Method::GET,
+                &path_a,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{fetched}");
+        assert_eq!(fetched["editable"], true);
+        assert_eq!(fetched["steps"], allowed_steps);
+
+        let blocked = [
+            (format!("delegation-{p_deleg_trunc}"), "절단 위임"),
+            (format!("delegation-{}-2", "a".repeat(51)), "중복 절단 위임"),
+            (format!("child:{p_child_trunc}"), "절단 자식"),
+            (format!("child:{}-2", "a".repeat(56)), "중복 절단 자식"),
+        ];
+        let manual = json!({
+            "id": "step-safe",
+            "label": "안전 단계",
+            "status": "active",
+            "ownerKind": "human",
+            "ownerName": "나",
+            "providerId": null
+        });
+        bench
+            .db
+            .handle()
+            .with_conn(|conn| {
+                let mut rows: Vec<Value> = blocked
+                    .iter()
+                    .map(|(id, label)| {
+                        json!({
+                            "id": id,
+                            "label": label,
+                            "status": "pending",
+                            "ownerKind": "provider",
+                            "ownerName": "codex",
+                            "providerId": "codex"
+                        })
+                    })
+                    .collect();
+                rows.push(manual.clone());
+                conn.execute(
+                    "INSERT INTO session_flows (session_id, steps_json)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(session_id) DO UPDATE SET steps_json = excluded.steps_json",
+                    af_desk_db::rusqlite::params![&bench.session_a, &serde_json::to_string(&rows)?],
+                )?;
+                Ok(())
+            })
+            .expect("seed truncation collisions");
+
+        let (status, scoped) = bench
+            .call(
+                "mobile:standard",
+                Some(&std_tok),
+                Method::GET,
+                &path_a,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{scoped}");
+        assert_eq!(scoped["editable"], false);
+        assert_eq!(scoped["steps"], json!([manual]));
+
+        let (status, cleared) = bench
+            .call(
+                OWNER,
+                None,
+                Method::PATCH,
+                &path_a,
+                Some(&json!({ "steps": [] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{cleared}");
+
+        for (step_id, label) in &blocked {
+            let (status, err) = bench
+                .call(
+                    "mobile:standard",
+                    Some(&std_tok),
+                    Method::PATCH,
+                    &path_a,
+                    Some(&json!({
+                        "steps": [{
+                            "id": step_id,
+                            "label": label,
+                            "status": "pending",
+                            "ownerKind": "provider",
+                            "ownerName": "codex",
+                            "providerId": "codex"
+                        }]
+                    })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{step_id}: {err}");
+            assert_eq!(err["error"]["code"], "flow_step_out_of_scope");
+        }
     }
 }

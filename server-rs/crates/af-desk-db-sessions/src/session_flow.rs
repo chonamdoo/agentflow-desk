@@ -460,7 +460,6 @@ impl ScopeSessionIndex {
             } => (prefix, raw_ref, trimmed_ref),
         };
         let trimmed_step_id = step_id.trim();
-        let is_truncated = trimmed_step_id.chars().count() >= MAX_SESSION_FLOW_STEP_ID_LEN;
         let raw_base = strip_dedup_suffix(raw_ref);
         let trimmed_base = strip_dedup_suffix(trimmed_ref);
         let sanitized_ref = sanitize_single_line(trimmed_ref, MAX_SESSION_FLOW_STEP_ID_LEN);
@@ -518,14 +517,7 @@ impl ScopeSessionIndex {
                 || matches_base_or_dedup_suffix(&canonical_trimmed, base)
                 || matches_base_or_dedup_suffix(&canonical_sanitized, base)
                 || matches_base_or_dedup_suffix(&canonical_sanitized, normalized_base);
-            let prefix_match = is_truncated
-                && (entry.raw.starts_with(raw_ref)
-                    || entry.raw.starts_with(trimmed_ref)
-                    || raw_base.is_some_and(|b| entry.raw.starts_with(b))
-                    || trimmed_base.is_some_and(|b| entry.raw.starts_with(b))
-                    || entry.normalized.starts_with(&sanitized_ref)
-                    || sanitized_base.is_some_and(|b| entry.normalized.starts_with(b)));
-            if dedup_match || prefix_match {
+            if dedup_match {
                 return true;
             }
         }
