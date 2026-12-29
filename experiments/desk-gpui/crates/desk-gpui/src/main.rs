@@ -5350,7 +5350,6 @@ impl DeskApp {
         let backend_for_bot_browser_caps = backend.clone();
         let backend_for_bot_browser_wall = backend.clone();
         let bot_delete_tx = backend.ui_tx.clone();
-        let backend_for_rt_toggle = backend.clone();
         let backend_for_rt_del = backend.clone();
         let backend_for_rt_dry = backend.clone();
         let backend_for_wf_dry = backend.clone();
@@ -5450,17 +5449,6 @@ impl DeskApp {
                             routine,
                             workflows: None,
                         });
-                    }),
-                    on_toggle_routine_paused: Arc::new(move |bot_id, routine_id, paused| {
-                        backend_for_rt_toggle.patch_bot_routine(
-                            bot_id,
-                            routine_id,
-                            desk_protocol::PatchBotRoutineRequest {
-                                paused: Some(paused),
-                                ..Default::default()
-                            },
-                            false,
-                        );
                     }),
                     on_delete_routine: Arc::new(move |bot_id, routine_id| {
                         backend_for_rt_del.delete_bot_routine(bot_id, routine_id, false);
@@ -6404,9 +6392,27 @@ impl DeskApp {
             )
         });
         let words_backend = backend.clone();
+        let workflows_backend = backend.clone();
         routine_modal.update(cx, |modal, _| {
             modal.read_words =
                 Arc::new(move |text, done| words_backend.read_schedule_words(text, done));
+            modal.load_workflows = Arc::new(move |bot_id, done| {
+                let conn_gen = workflows_backend.connection_generation();
+                let (Some(client), _) = workflows_backend.scoped_client() else {
+                    let _ = done.try_send(Err("Nara 서버에 연결되지 않았습니다.".to_string()));
+                    return;
+                };
+                let live = workflows_backend.realtime_gen.clone();
+                workflows_backend.runtime.spawn(async move {
+                    let res = client
+                        .list_bot_workflows(&bot_id)
+                        .await
+                        .map_err(|err| backend::format_automation_api_error_ko(&err));
+                    if live.load(std::sync::atomic::Ordering::Acquire) == conn_gen {
+                        let _ = done.send(res).await;
+                    }
+                });
+            });
         });
         let backend_for_workflow_save = backend.clone();
         let workflow_close_tx = backend.ui_tx.clone();
@@ -6579,7 +6585,6 @@ impl DeskApp {
         let backend_sched_reload = backend.clone();
         let backend_sched_edit = backend.clone();
         let backend_sched_run = backend.clone();
-        let backend_sched_pause = backend.clone();
         let backend_sched_delete = backend.clone();
         let backend_hs_refresh = backend.clone();
         let hs_client_slot = client_slot.clone();
@@ -6640,17 +6645,6 @@ impl DeskApp {
                     }),
                     on_run_routine: Arc::new(move |bot_id, routine_id| {
                         backend_sched_run.run_bot_routine(bot_id, routine_id);
-                    }),
-                    on_toggle_pause: Arc::new(move |bot_id, routine_id, paused| {
-                        backend_sched_pause.patch_bot_routine(
-                            bot_id,
-                            routine_id,
-                            desk_protocol::PatchBotRoutineRequest {
-                                paused: Some(paused),
-                                ..Default::default()
-                            },
-                            false,
-                        );
                     }),
                     on_delete_routine: Arc::new(move |bot_id, routine_id| {
                         backend_sched_delete.delete_bot_routine(bot_id, routine_id, false);
@@ -18630,22 +18624,52 @@ impl DeskApp {
                 routine,
                 workflows,
             } => {
-                let workflows =
-                    workflows.unwrap_or_else(|| self.bots_pane.read(cx).workflows_for_bot(&bot_id));
+                let explicit_workflows = workflows;
+                let initial_workflows = explicit_workflows
+                    .clone()
+                    .unwrap_or_else(|| self.bots_pane.read(cx).workflows_for_bot(&bot_id));
                 let host_mode = self.surface_state.host_mode.mode;
                 let estop_active = self.bots_pane.read(cx).estop_active();
+                let (bot_options, mut workflows_by_bot) = {
+                    let bots_pane = self.bots_pane.read(cx);
+                    let mut opts = Vec::new();
+                    let mut wf_map = std::collections::BTreeMap::new();
+                    for bot in bots_pane.bots() {
+                        if bot.state.trim().eq_ignore_ascii_case("archived") {
+                            continue;
+                        }
+                        opts.push((bot.bot_id.clone(), display_bot_title(bot).to_string()));
+                        let cached = bots_pane.workflows_for_bot(&bot.bot_id);
+                        if !cached.is_empty() {
+                            wf_map.insert(
+                                bot.bot_id.clone(),
+                                crate::routine_modal::BotWorkflowsLoadState::Loaded(cached),
+                            );
+                        }
+                    }
+                    (opts, wf_map)
+                };
+                if let Some(loaded) = explicit_workflows {
+                    workflows_by_bot.insert(
+                        bot_id.clone(),
+                        crate::routine_modal::BotWorkflowsLoadState::Loaded(loaded),
+                    );
+                }
                 self.show_routine_modal = true;
                 self.pending_routine_focus = true;
                 self.pending_thread_focus = false;
                 self.pending_bot_focus = false;
                 self.routine_modal.update(cx, |modal, cx| {
+                    modal.state.set_bot_options(bot_options);
+                    modal.state.set_workflows_by_bot(workflows_by_bot);
                     modal.state.reset_for_bot(
                         bot_id,
                         routine.as_ref(),
-                        workflows,
+                        initial_workflows,
                         host_mode,
                         estop_active,
                     );
+                    modal.ensure_initial_workflows_loaded(cx);
                     cx.notify();
                 });
                 cx.notify();
@@ -29859,14 +29883,31 @@ impl DeskApp {
                 body.child(self.render_factory_settings_card(palette, cx))
                     .child(self.render_self_improvement_settings_card(palette, cx))
                     .child(
-                        ui_components::render_secondary_button(
-                            "settings-automations",
-                            lang.text("자동화와 예약 작업", "Automations and schedules"),
-                            palette,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_session_submode(CenterMode::Automations, window, cx);
-                        })),
+                        ui_components::render_wrap_row_tight()
+                            .child(
+                                ui_components::render_secondary_button(
+                                    "settings-schedule",
+                                    lang.text("예약 일정 열기", "Open schedules"),
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_session_submode(CenterMode::Schedule, window, cx);
+                                })),
+                            )
+                            .child(
+                                ui_components::render_secondary_button(
+                                    "settings-automations",
+                                    lang.text("자동화와 예약 작업", "Automations and schedules"),
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_session_submode(
+                                        CenterMode::Automations,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                            ),
                     )
             })
             .when(
