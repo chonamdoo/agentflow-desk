@@ -170,7 +170,10 @@ pub async fn authorize(req: GuardedRequest<'_>) -> Result<Authorized, Box<Respon
             && req.path.starts_with("/api/qa-node/"))
             || (session.permission_scope()
                 == crate::encrypted_remote_ingress::REMOTE_SCOPE_WORKER_BUILD
-                && req.path.starts_with("/api/workers/")))
+                && req.path.starts_with("/api/workers/"))
+            || (session.permission_scope()
+                == crate::encrypted_remote_ingress::REMOTE_SCOPE_CLOUD_WEB_CHECK
+                && req.path.starts_with("/api/cloud-web/")))
     {
         return pass(scope, false);
     }

@@ -368,6 +368,8 @@ pub async fn try_handle_batch2(
         || trimmed.starts_with("/remote-work/")
         || trimmed == "/workers"
         || trimmed.starts_with("/workers/")
+        || trimmed == "/cloud-web"
+        || trimmed.starts_with("/cloud-web/")
         || trimmed == "/qa-node/capabilities"
         || trimmed == "/qa-node/status"
         || trimmed == "/qa-node/leases"

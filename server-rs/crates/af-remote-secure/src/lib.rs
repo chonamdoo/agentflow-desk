@@ -33,7 +33,8 @@ pub use enrollment::{
     QaWorkerIdentityPosture, QaWorkerPostureError, QrInviteStore,
     device_enrollment_approval_transcript, device_enrollment_proof_transcript,
     enforce_qa_worker_isolation, host_key_fingerprint, host_key_rotation_transcript,
-    verify_dual_signed_plan_and_lease, verify_evidence_chunk_integrity,
+    verify_dual_signed_cloud_plan_and_lease, verify_dual_signed_plan_and_lease,
+    verify_evidence_chunk_integrity,
 };
 pub use error::SecureError;
 pub use handshake::{

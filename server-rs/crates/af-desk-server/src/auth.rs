@@ -1316,6 +1316,7 @@ pub fn is_cds_denied_path_with_flags(
     }
     if matches_path_prefix(path, "/api/qa-node")
         || matches_path_prefix(path, "/api/workers")
+        || matches_path_prefix(path, "/api/cloud-web")
         || matches_path_prefix(path, "/api/remote-work")
         || matches_path_prefix(path, "/mcp")
         || matches_path_prefix(path, "/runner")

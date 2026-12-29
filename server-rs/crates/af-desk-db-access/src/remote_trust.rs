@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 
 use af_protocol::hybrid_worker::{
-    FixedMacExecutor, HybridWorkerError, OwnerApprovedPlan, WorkerTaskLease,
+    CloudWebTaskLease, FixedCloudExecutor, FixedMacExecutor, HybridWorkerError,
+    OwnerApprovedCloudPlan, OwnerApprovedPlan, WorkerTaskLease,
 };
 use af_protocol::remote::{
     ApprovedDeviceRecord, KeyProtectionLevel, REMOTE_MAX_PROJECT_IDS, REMOTE_MAX_SCOPE_LEN,
@@ -22,6 +23,7 @@ const REMOTE_SCOPE_MOBILE_STANDARD: &str = "mobile:standard";
 const REMOTE_SCOPE_DESKTOP_ATTACH: &str = "desktop:attach";
 const REMOTE_SCOPE_QA_NODE: &str = "qa:node";
 const REMOTE_SCOPE_WORKER_BUILD: &str = "worker:build";
+const REMOTE_SCOPE_CLOUD_WEB_CHECK: &str = "cloud:web_check";
 const REMOTE_SCOPE_OWNER: &str = "owner";
 const MAX_TICKET_TTL_MS: u64 = REMOTE_RESUMPTION_TICKET_TTL_SECS * 1_000;
 const P256_SIG_HEX_LEN: usize = REMOTE_P256_SIG_LEN * 2;
@@ -122,7 +124,8 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
                         'mobile_standard',
                         'desktop_attach',
                         'qa_node',
-                        'worker_build'
+                        'worker_build',
+                        'cloud_web_check'
                     )
                 ),
                 issued_at_ms INTEGER NOT NULL,
@@ -203,6 +206,9 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
                 result_recorded_at_ms INTEGER,
                 terminal_reason TEXT,
                 is_af_run_done INTEGER NOT NULL DEFAULT 0 CHECK (is_af_run_done = 0),
+                owned_paths_json TEXT NOT NULL DEFAULT '[]' CHECK (
+                    json_valid(owned_paths_json) AND json_type(owned_paths_json) = 'array'
+                ),
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
                 PRIMARY KEY (host_id, lease_id),
@@ -219,6 +225,30 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
                 ON remote_work_leases(host_id, state, expires_at_ms);
             CREATE INDEX IF NOT EXISTS idx_remote_work_leases_target_node
                 ON remote_work_leases(host_id, target_node_id, state);
+            CREATE TABLE IF NOT EXISTS remote_work_lease_evidence (
+                host_id TEXT NOT NULL,
+                lease_id TEXT NOT NULL,
+                upload_id TEXT NOT NULL,
+                coordinator_host_id TEXT NOT NULL,
+                auth_session_id TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                artifact_rel_path TEXT NOT NULL,
+                file_bytes INTEGER NOT NULL CHECK (file_bytes >= 1),
+                file_sha256 TEXT NOT NULL CHECK (
+                    length(file_sha256) = 64 AND file_sha256 NOT GLOB '*[^0-9a-f]*'
+                ),
+                chunk_count INTEGER NOT NULL CHECK (chunk_count >= 1),
+                commit_sha TEXT NOT NULL CHECK (
+                    length(commit_sha) = 40 AND commit_sha NOT GLOB '*[^0-9a-f]*'
+                ),
+                bundle_sha256 TEXT NOT NULL CHECK (
+                    length(bundle_sha256) = 64 AND bundle_sha256 NOT GLOB '*[^0-9a-f]*'
+                ),
+                recorded_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (host_id, lease_id, upload_id),
+                UNIQUE (host_id, lease_id, artifact_rel_path),
+                FOREIGN KEY (host_id, lease_id) REFERENCES remote_work_leases(host_id, lease_id) ON DELETE RESTRICT
+            );
             CREATE TABLE IF NOT EXISTS remote_work_lease_responses (
                 host_id TEXT NOT NULL,
                 lease_id TEXT NOT NULL,
@@ -252,8 +282,91 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
             CREATE INDEX IF NOT EXISTS idx_remote_work_lease_history_lease
                 ON remote_work_lease_history(host_id, lease_id, history_id);",
         )?;
+        let has_owned_paths: bool = {
+            let mut stmt = tx.prepare("PRAGMA table_info('remote_work_leases')")?;
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            cols.iter().any(|c| c == "owned_paths_json")
+        };
+        if !has_owned_paths {
+            tx.execute_batch(
+                "ALTER TABLE remote_work_leases ADD COLUMN owned_paths_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(owned_paths_json) AND json_type(owned_paths_json) = 'array');",
+            )?;
+        }
         Ok(())
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RemoteLeaseExecutor {
+    Mac(FixedMacExecutor),
+    Cloud(FixedCloudExecutor),
+}
+
+impl RemoteLeaseExecutor {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mac(exec) => exec.as_str(),
+            Self::Cloud(exec) => exec.as_str(),
+        }
+    }
+
+    pub const fn as_mac(self) -> Option<FixedMacExecutor> {
+        match self {
+            Self::Mac(exec) => Some(exec),
+            Self::Cloud(_) => None,
+        }
+    }
+
+    pub const fn as_cloud(self) -> Option<FixedCloudExecutor> {
+        match self {
+            Self::Mac(_) => None,
+            Self::Cloud(exec) => Some(exec),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWorkLeaseEvidenceRow {
+    pub host_id: String,
+    pub lease_id: String,
+    pub upload_id: String,
+    pub coordinator_host_id: String,
+    pub auth_session_id: String,
+    pub node_id: String,
+    pub artifact_rel_path: String,
+    pub file_bytes: u64,
+    pub file_sha256: String,
+    pub chunk_count: u32,
+    pub commit_sha: String,
+    pub bundle_sha256: String,
+    pub recorded_at_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordRemoteWorkLeaseEvidenceInput<'a> {
+    pub host_id: &'a str,
+    pub lease_id: &'a str,
+    pub upload_id: &'a str,
+    pub coordinator_host_id: &'a str,
+    pub auth_session_id: &'a str,
+    pub node_id: &'a str,
+    pub artifact_rel_path: &'a str,
+    pub file_bytes: u64,
+    pub file_sha256: &'a str,
+    pub chunk_count: u32,
+    pub commit_sha: &'a str,
+    pub bundle_sha256: &'a str,
+    pub recorded_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteWorkEvidenceUsage {
+    pub job_used_bytes: u64,
+    pub total_active_used_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,7 +513,7 @@ pub struct RemoteApprovedPlanRow {
     pub project_id: String,
     pub plan_sha: String,
     pub estop_epoch: u64,
-    pub allowed_executors: Vec<FixedMacExecutor>,
+    pub allowed_executors: Vec<RemoteLeaseExecutor>,
     pub allowed_commit_sha: String,
     pub owner_device_id: String,
     pub owner_key_epoch: u64,
@@ -418,12 +531,49 @@ impl RemoteApprovedPlanRow {
         let mut sig = [0u8; REMOTE_P256_SIG_LEN];
         decode_lower_hex_exact(&self.signature_hex, &mut sig)
             .map_err(|_| invalid_input("invalid_plan_signature", "Invalid plan signature"))?;
+        let mut mac_executors = Vec::with_capacity(self.allowed_executors.len());
+        for exec in &self.allowed_executors {
+            mac_executors.push(exec.as_mac().ok_or_else(|| {
+                forbidden(
+                    "executor_lane_mismatch",
+                    "Cloud executor plan cannot be used as a Mac plan",
+                )
+            })?);
+        }
         Ok(OwnerApprovedPlan {
             plan_id: self.plan_id.clone(),
             project_id: self.project_id.clone(),
             plan_sha: self.plan_sha.clone(),
             estop_epoch: self.estop_epoch,
-            allowed_executors: self.allowed_executors.clone(),
+            allowed_executors: mac_executors,
+            allowed_commit_sha: self.allowed_commit_sha.clone(),
+            owner_device_id: self.owner_device_id.clone(),
+            owner_key_epoch: self.owner_key_epoch,
+            issued_at_ms: self.issued_at_ms,
+            expires_at_ms: self.expires_at_ms,
+            signature: af_protocol::RedactedBytes(sig.to_vec()),
+        })
+    }
+
+    pub fn to_owner_approved_cloud_plan(&self) -> Result<OwnerApprovedCloudPlan, DbError> {
+        let mut sig = [0u8; REMOTE_P256_SIG_LEN];
+        decode_lower_hex_exact(&self.signature_hex, &mut sig)
+            .map_err(|_| invalid_input("invalid_plan_signature", "Invalid plan signature"))?;
+        let mut cloud_executors = Vec::with_capacity(self.allowed_executors.len());
+        for exec in &self.allowed_executors {
+            cloud_executors.push(exec.as_cloud().ok_or_else(|| {
+                forbidden(
+                    "executor_lane_mismatch",
+                    "Mac executor plan cannot be used as a cloud web plan",
+                )
+            })?);
+        }
+        Ok(OwnerApprovedCloudPlan {
+            plan_id: self.plan_id.clone(),
+            project_id: self.project_id.clone(),
+            plan_sha: self.plan_sha.clone(),
+            estop_epoch: self.estop_epoch,
+            allowed_executors: cloud_executors,
             allowed_commit_sha: self.allowed_commit_sha.clone(),
             owner_device_id: self.owner_device_id.clone(),
             owner_key_epoch: self.owner_key_epoch,
@@ -448,7 +598,7 @@ pub struct RemoteWorkLeaseRow {
     pub plan_id: String,
     pub plan_sha: String,
     pub slice_id: String,
-    pub executor: FixedMacExecutor,
+    pub executor: RemoteLeaseExecutor,
     pub commit_sha: String,
     pub bundle_sha256: String,
     pub bundle_max_bytes: u64,
@@ -464,6 +614,7 @@ pub struct RemoteWorkLeaseRow {
     pub result_recorded_at_ms: Option<u64>,
     pub terminal_reason: Option<String>,
     pub is_af_run_done: bool,
+    pub owned_paths: Vec<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -473,6 +624,12 @@ impl RemoteWorkLeaseRow {
         let mut sig = [0u8; REMOTE_P256_SIG_LEN];
         decode_lower_hex_exact(&self.pm_host_signature_hex, &mut sig)
             .map_err(|_| invalid_input("invalid_lease_signature", "Invalid lease signature"))?;
+        let executor = self.executor.as_mac().ok_or_else(|| {
+            forbidden(
+                "executor_lane_mismatch",
+                "Cloud web lease cannot be decoded as a Mac worker lease",
+            )
+        })?;
         Ok(WorkerTaskLease {
             lease_id: self.lease_id.clone(),
             coordinator_host_id: self.coordinator_host_id.clone(),
@@ -484,7 +641,38 @@ impl RemoteWorkLeaseRow {
             plan_id: self.plan_id.clone(),
             plan_sha: self.plan_sha.clone(),
             slice_id: self.slice_id.clone(),
-            executor: self.executor,
+            executor,
+            commit_sha: self.commit_sha.clone(),
+            bundle_sha256: self.bundle_sha256.clone(),
+            bundle_max_bytes: self.bundle_max_bytes,
+            issued_at_ms: self.issued_at_ms,
+            expires_at_ms: self.expires_at_ms,
+            pm_host_signature: af_protocol::RedactedBytes(sig.to_vec()),
+        })
+    }
+
+    pub fn to_cloud_web_task_lease(&self) -> Result<CloudWebTaskLease, DbError> {
+        let mut sig = [0u8; REMOTE_P256_SIG_LEN];
+        decode_lower_hex_exact(&self.pm_host_signature_hex, &mut sig)
+            .map_err(|_| invalid_input("invalid_lease_signature", "Invalid lease signature"))?;
+        let executor = self.executor.as_cloud().ok_or_else(|| {
+            forbidden(
+                "executor_lane_mismatch",
+                "Mac worker lease cannot be decoded as a cloud web lease",
+            )
+        })?;
+        Ok(CloudWebTaskLease {
+            lease_id: self.lease_id.clone(),
+            coordinator_host_id: self.coordinator_host_id.clone(),
+            coordinator_key_epoch: self.coordinator_key_epoch,
+            target_node_id: self.target_node_id.clone(),
+            request_id: self.request_id.clone(),
+            platform: self.platform.clone(),
+            attempt: self.attempt,
+            plan_id: self.plan_id.clone(),
+            plan_sha: self.plan_sha.clone(),
+            slice_id: self.slice_id.clone(),
+            executor,
             commit_sha: self.commit_sha.clone(),
             bundle_sha256: self.bundle_sha256.clone(),
             bundle_max_bytes: self.bundle_max_bytes,
@@ -701,6 +889,7 @@ fn remote_role_str(role: RemoteRole) -> &'static str {
         RemoteRole::DesktopAttach => "desktop_attach",
         RemoteRole::QaNode => "qa_node",
         RemoteRole::WorkerBuild => "worker_build",
+        RemoteRole::CloudWebCheck => "cloud_web_check",
     }
 }
 
@@ -720,6 +909,7 @@ fn is_allowed_remote_scope(scope: &str) -> bool {
             | REMOTE_SCOPE_DESKTOP_ATTACH
             | REMOTE_SCOPE_QA_NODE
             | REMOTE_SCOPE_WORKER_BUILD
+            | REMOTE_SCOPE_CLOUD_WEB_CHECK
     )
 }
 
@@ -807,29 +997,69 @@ fn validate_executor_allowed_for_scope(
                 executor.as_str()
             ),
         )),
-        REMOTE_SCOPE_MOBILE_READONLY
+        REMOTE_SCOPE_CLOUD_WEB_CHECK
+        | REMOTE_SCOPE_MOBILE_READONLY
         | REMOTE_SCOPE_MOBILE_STANDARD
         | REMOTE_SCOPE_DESKTOP_ATTACH
         | _ => Err(forbidden(
             "node_scope_not_executable",
-            format!("Device scope {scope} cannot execute remote work leases"),
+            format!("Device scope {scope} cannot execute remote Mac work leases"),
         )),
     }
 }
 
-fn parse_executor_str(raw: &str) -> Result<FixedMacExecutor, DbError> {
-    FixedMacExecutor::ALL
+fn validate_cloud_executor_allowed_for_scope(
+    scope: &str,
+    executor: FixedCloudExecutor,
+) -> Result<(), DbError> {
+    match (scope, executor) {
+        (REMOTE_SCOPE_CLOUD_WEB_CHECK, FixedCloudExecutor::CloudWebE2e) => Ok(()),
+        _ => Err(forbidden(
+            "executor_not_allowed_for_scope",
+            format!(
+                "Cloud executor {} is not permitted for scope {scope}",
+                executor.as_str()
+            ),
+        )),
+    }
+}
+
+fn validate_lease_executor_allowed_for_scope(
+    scope: &str,
+    executor: RemoteLeaseExecutor,
+) -> Result<(), DbError> {
+    match executor {
+        RemoteLeaseExecutor::Mac(exec) => validate_executor_allowed_for_scope(scope, exec),
+        RemoteLeaseExecutor::Cloud(exec) => validate_cloud_executor_allowed_for_scope(scope, exec),
+    }
+}
+
+fn parse_executor_str(raw: &str) -> Result<RemoteLeaseExecutor, DbError> {
+    if let Some(exec) = FixedMacExecutor::ALL
         .iter()
         .copied()
         .find(|e| e.as_str() == raw)
-        .ok_or_else(|| invalid_input("invalid_executor", format!("Unknown executor: {raw}")))
+    {
+        return Ok(RemoteLeaseExecutor::Mac(exec));
+    }
+    if let Some(exec) = FixedCloudExecutor::ALL
+        .iter()
+        .copied()
+        .find(|e| e.as_str() == raw)
+    {
+        return Ok(RemoteLeaseExecutor::Cloud(exec));
+    }
+    Err(invalid_input(
+        "invalid_executor",
+        format!("Unknown executor: {raw}"),
+    ))
 }
 
 fn parse_json_strings(raw: &str) -> Vec<String> {
     serde_json::from_str(raw).unwrap_or_default()
 }
 
-fn parse_json_executors(raw: &str) -> Result<Vec<FixedMacExecutor>, DbError> {
+fn parse_json_executors(raw: &str) -> Result<Vec<RemoteLeaseExecutor>, DbError> {
     let names: Vec<String> = serde_json::from_str(raw)?;
     names.into_iter().map(|n| parse_executor_str(&n)).collect()
 }
@@ -928,6 +1158,7 @@ fn map_plan_row(row: &Row<'_>) -> Result<RemoteApprovedPlanRow, DbError> {
 
 fn map_lease_row(row: &Row<'_>) -> Result<RemoteWorkLeaseRow, DbError> {
     let executor_raw: String = row.get(11)?;
+    let owned_paths_raw: String = row.get(27)?;
     Ok(RemoteWorkLeaseRow {
         lease_id: row.get(0)?,
         host_id: row.get(1)?,
@@ -956,8 +1187,27 @@ fn map_lease_row(row: &Row<'_>) -> Result<RemoteWorkLeaseRow, DbError> {
         result_recorded_at_ms: row.get::<_, Option<i64>>(24)?.map(from_i64),
         terminal_reason: row.get(25)?,
         is_af_run_done: row.get::<_, i64>(26)? != 0,
-        created_at_ms: from_i64(row.get(27)?),
-        updated_at_ms: from_i64(row.get(28)?),
+        owned_paths: parse_json_strings(&owned_paths_raw),
+        created_at_ms: from_i64(row.get(28)?),
+        updated_at_ms: from_i64(row.get(29)?),
+    })
+}
+
+fn map_lease_evidence_row(row: &Row<'_>) -> rusqlite::Result<RemoteWorkLeaseEvidenceRow> {
+    Ok(RemoteWorkLeaseEvidenceRow {
+        host_id: row.get(0)?,
+        lease_id: row.get(1)?,
+        upload_id: row.get(2)?,
+        coordinator_host_id: row.get(3)?,
+        auth_session_id: row.get(4)?,
+        node_id: row.get(5)?,
+        artifact_rel_path: row.get(6)?,
+        file_bytes: from_i64(row.get(7)?),
+        file_sha256: row.get(8)?,
+        chunk_count: u32::try_from(row.get::<_, i64>(9)?).unwrap_or(1),
+        commit_sha: row.get(10)?,
+        bundle_sha256: row.get(11)?,
+        recorded_at_ms: from_i64(row.get(12)?),
     })
 }
 
@@ -1012,7 +1262,8 @@ const LEASE_SELECT: &str = "SELECT lease_id, host_id, coordinator_host_id, coord
     target_node_id, request_id, platform, attempt, plan_id, plan_sha, slice_id, executor,
     commit_sha, bundle_sha256, bundle_max_bytes, pm_host_signature_hex, session_id, issued_at_ms,
     expires_at_ms, state, stop_requested, result_response_id, result_sha256, result_passed,
-    result_recorded_at_ms, terminal_reason, is_af_run_done, created_at_ms, updated_at_ms
+    result_recorded_at_ms, terminal_reason, is_af_run_done, owned_paths_json, created_at_ms,
+    updated_at_ms
     FROM remote_work_leases";
 
 fn get_host_on_conn(
@@ -1267,10 +1518,45 @@ fn verify_owner_device_for_plan_on_conn(
     Ok(owner_device)
 }
 
-fn verify_lease_authority_on_conn(
+enum LeaseAuthorityRef<'a> {
+    Mac(&'a WorkerTaskLease),
+    Cloud(&'a CloudWebTaskLease),
+}
+
+impl<'a> LeaseAuthorityRef<'a> {
+    fn coordinator_key_epoch(&self) -> u64 {
+        match self {
+            Self::Mac(l) => l.coordinator_key_epoch,
+            Self::Cloud(l) => l.coordinator_key_epoch,
+        }
+    }
+
+    fn plan_id(&self) -> &str {
+        match self {
+            Self::Mac(l) => &l.plan_id,
+            Self::Cloud(l) => &l.plan_id,
+        }
+    }
+
+    fn target_node_id(&self) -> &str {
+        match self {
+            Self::Mac(l) => &l.target_node_id,
+            Self::Cloud(l) => &l.target_node_id,
+        }
+    }
+
+    fn executor(&self) -> RemoteLeaseExecutor {
+        match self {
+            Self::Mac(l) => RemoteLeaseExecutor::Mac(l.executor),
+            Self::Cloud(l) => RemoteLeaseExecutor::Cloud(l.executor),
+        }
+    }
+}
+
+fn verify_lease_authority_any_on_conn(
     conn: &Connection,
     host_id: &str,
-    lease: &WorkerTaskLease,
+    lease: LeaseAuthorityRef<'_>,
     expected_project_id: &str,
     session_id: &str,
     expected_node_key_epoch: Option<u64>,
@@ -1278,7 +1564,7 @@ fn verify_lease_authority_on_conn(
 ) -> Result<(RemoteApprovedPlanRow, RemoteDevicePermissionRow), DbError> {
     let host = get_host_on_conn(conn, host_id)?
         .ok_or_else(|| not_found("host_not_found", "Host identity not initialized"))?;
-    if host.host_key_epoch != lease.coordinator_key_epoch {
+    if host.host_key_epoch != lease.coordinator_key_epoch() {
         return Err(forbidden(
             "host_key_epoch_mismatch",
             "Lease coordinatorKeyEpoch does not match current host epoch",
@@ -1291,7 +1577,7 @@ fn verify_lease_authority_on_conn(
         ));
     }
     let current_estop = current_estop_epoch_u64(conn)?;
-    let plan_row = get_plan_on_conn(conn, host_id, &lease.plan_id)?
+    let plan_row = get_plan_on_conn(conn, host_id, lease.plan_id())?
         .ok_or_else(|| not_found("plan_not_found", "Approved plan not found"))?;
     if plan_row.status != "active" || plan_row.revoked_at_ms.is_some() {
         return Err(forbidden("plan_revoked", "Approved plan is not active"));
@@ -1314,20 +1600,29 @@ fn verify_lease_authority_on_conn(
         &plan_row.project_id,
         now_ms,
     )?;
-    if plan_row.owner_device_id == lease.target_node_id {
+    if plan_row.owner_device_id == lease.target_node_id() {
         return Err(forbidden(
             "self_approval_forbidden",
             "Target worker node cannot approve its own work plan",
         ));
     }
-    let plan = plan_row.to_owner_approved_plan()?;
-    plan.enforce_lease_within_plan(lease, expected_project_id, current_estop, now_ms)
-        .map_err(map_hybrid_err)?;
-    let target_node = get_device_on_conn(conn, host_id, &lease.target_node_id)?
+    match lease {
+        LeaseAuthorityRef::Mac(mac_lease) => {
+            let plan = plan_row.to_owner_approved_plan()?;
+            plan.enforce_lease_within_plan(mac_lease, expected_project_id, current_estop, now_ms)
+                .map_err(map_hybrid_err)?;
+        }
+        LeaseAuthorityRef::Cloud(cloud_lease) => {
+            let plan = plan_row.to_owner_approved_cloud_plan()?;
+            plan.enforce_lease_within_plan(cloud_lease, expected_project_id, current_estop, now_ms)
+                .map_err(map_hybrid_err)?;
+        }
+    }
+    let target_node = get_device_on_conn(conn, host_id, lease.target_node_id())?
         .ok_or_else(|| not_found("target_node_not_found", "Target worker node not registered"))?;
     let required_epoch = expected_node_key_epoch.unwrap_or(target_node.device_key_epoch);
     verify_device_active_row(&target_node, required_epoch, None, now_ms)?;
-    validate_executor_allowed_for_scope(&target_node.permission_scope, lease.executor)?;
+    validate_lease_executor_allowed_for_scope(&target_node.permission_scope, lease.executor())?;
     if target_node.project_scope_restricted
         && !target_node
             .allowed_project_ids
@@ -1340,6 +1635,43 @@ fn verify_lease_authority_on_conn(
         ));
     }
     Ok((plan_row, target_node))
+}
+
+fn verify_row_lease_authority_on_conn(
+    conn: &Connection,
+    host_id: &str,
+    lease: &RemoteWorkLeaseRow,
+    expected_project_id: &str,
+    session_id: &str,
+    expected_node_key_epoch: Option<u64>,
+    now_ms: u64,
+) -> Result<(RemoteApprovedPlanRow, RemoteDevicePermissionRow), DbError> {
+    match lease.executor {
+        RemoteLeaseExecutor::Mac(_) => {
+            let mac_lease = lease.to_worker_task_lease()?;
+            verify_lease_authority_any_on_conn(
+                conn,
+                host_id,
+                LeaseAuthorityRef::Mac(&mac_lease),
+                expected_project_id,
+                session_id,
+                expected_node_key_epoch,
+                now_ms,
+            )
+        }
+        RemoteLeaseExecutor::Cloud(_) => {
+            let cloud_lease = lease.to_cloud_web_task_lease()?;
+            verify_lease_authority_any_on_conn(
+                conn,
+                host_id,
+                LeaseAuthorityRef::Cloud(&cloud_lease),
+                expected_project_id,
+                session_id,
+                expected_node_key_epoch,
+                now_ms,
+            )
+        }
+    }
 }
 
 fn invalidate_active_lease_on_conn(
@@ -1446,25 +1778,35 @@ fn insert_lease_response_ignore_on_conn(
     Ok(())
 }
 
-fn record_plan_on_tx(
+fn record_plan_fields_on_tx(
     tx: &Connection,
     host_id: &str,
-    plan: &OwnerApprovedPlan,
+    plan_id: &str,
+    project_id: &str,
+    plan_sha: &str,
+    estop_epoch: u64,
+    allowed_executors: Vec<RemoteLeaseExecutor>,
+    allowed_commit_sha: &str,
+    owner_device_id: &str,
+    owner_key_epoch: u64,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+    signature_bytes: &[u8],
     now_ms: u64,
 ) -> Result<RemoteApprovedPlanRow, DbError> {
-    let executors: Vec<&str> = plan.allowed_executors.iter().map(|e| e.as_str()).collect();
+    let executors: Vec<&str> = allowed_executors.iter().map(|e| e.as_str()).collect();
     let executors_json = serde_json::to_string(&executors)?;
-    let signature_hex = encode_lower_hex(plan.signature.as_slice());
+    let signature_hex = encode_lower_hex(signature_bytes);
     if signature_hex.len() != P256_SIG_HEX_LEN {
         return Err(invalid_input(
             "invalid_plan_signature",
             "Invalid plan signature length",
         ));
     }
-    let estop_epoch_i = to_i64(plan.estop_epoch, "estopEpoch")?;
-    let owner_epoch_i = to_i64(plan.owner_key_epoch, "ownerKeyEpoch")?;
-    let issued_i = to_i64(plan.issued_at_ms, "issuedAtMs")?;
-    let expires_i = to_i64(plan.expires_at_ms, "expiresAtMs")?;
+    let estop_epoch_i = to_i64(estop_epoch, "estopEpoch")?;
+    let owner_epoch_i = to_i64(owner_key_epoch, "ownerKeyEpoch")?;
+    let issued_i = to_i64(issued_at_ms, "issuedAtMs")?;
+    let expires_i = to_i64(expires_at_ms, "expiresAtMs")?;
     let now_i = to_i64(now_ms, "nowMs")?;
     let host = get_host_on_conn(tx, host_id)?
         .ok_or_else(|| not_found("host_not_found", "Host identity not initialized"))?;
@@ -1475,33 +1817,30 @@ fn record_plan_on_tx(
         ));
     }
     let current_estop = current_estop_epoch_u64(tx)?;
-    if plan.estop_epoch != current_estop {
+    if estop_epoch != current_estop {
         return Err(forbidden(
             "estop_epoch_mismatch",
-            format!(
-                "Plan estopEpoch {} does not match current {current_estop}",
-                plan.estop_epoch
-            ),
+            format!("Plan estopEpoch {estop_epoch} does not match current {current_estop}"),
         ));
     }
     let _owner_device = verify_owner_device_for_plan_on_conn(
         tx,
         &host,
-        &plan.owner_device_id,
-        plan.owner_key_epoch,
-        &plan.project_id,
+        owner_device_id,
+        owner_key_epoch,
+        project_id,
         now_ms,
     )?;
-    if let Some(existing) = get_plan_on_conn(tx, host_id, &plan.plan_id)? {
-        if existing.project_id == plan.project_id
-            && existing.plan_sha == plan.plan_sha
-            && existing.estop_epoch == plan.estop_epoch
-            && existing.allowed_executors == plan.allowed_executors
-            && existing.allowed_commit_sha == plan.allowed_commit_sha
-            && existing.owner_device_id == plan.owner_device_id
-            && existing.owner_key_epoch == plan.owner_key_epoch
-            && existing.issued_at_ms == plan.issued_at_ms
-            && existing.expires_at_ms == plan.expires_at_ms
+    if let Some(existing) = get_plan_on_conn(tx, host_id, plan_id)? {
+        if existing.project_id == project_id
+            && existing.plan_sha == plan_sha
+            && existing.estop_epoch == estop_epoch
+            && existing.allowed_executors == allowed_executors
+            && existing.allowed_commit_sha == allowed_commit_sha
+            && existing.owner_device_id == owner_device_id
+            && existing.owner_key_epoch == owner_key_epoch
+            && existing.issued_at_ms == issued_at_ms
+            && existing.expires_at_ms == expires_at_ms
             && existing.signature_hex == signature_hex
         {
             return Ok(existing);
@@ -1519,13 +1858,13 @@ fn record_plan_on_tx(
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'active', NULL, ?13, ?13)",
         params![
             host_id,
-            plan.plan_id,
-            plan.project_id,
-            plan.plan_sha,
+            plan_id,
+            project_id,
+            plan_sha,
             estop_epoch_i,
             executors_json,
-            plan.allowed_commit_sha,
-            plan.owner_device_id,
+            allowed_commit_sha,
+            owner_device_id,
             owner_epoch_i,
             issued_i,
             expires_i,
@@ -1533,57 +1872,178 @@ fn record_plan_on_tx(
             now_i,
         ],
     )?;
-    get_plan_on_conn(tx, host_id, &plan.plan_id)?
+    get_plan_on_conn(tx, host_id, plan_id)?
         .ok_or_else(|| not_found("plan_not_found", "Approved plan row missing after insert"))
 }
 
-fn issue_lease_on_tx(
+fn record_plan_on_tx(
     tx: &Connection,
     host_id: &str,
-    lease: &WorkerTaskLease,
+    plan: &OwnerApprovedPlan,
+    now_ms: u64,
+) -> Result<RemoteApprovedPlanRow, DbError> {
+    let allowed_executors: Vec<RemoteLeaseExecutor> = plan
+        .allowed_executors
+        .iter()
+        .copied()
+        .map(RemoteLeaseExecutor::Mac)
+        .collect();
+    record_plan_fields_on_tx(
+        tx,
+        host_id,
+        &plan.plan_id,
+        &plan.project_id,
+        &plan.plan_sha,
+        plan.estop_epoch,
+        allowed_executors,
+        &plan.allowed_commit_sha,
+        &plan.owner_device_id,
+        plan.owner_key_epoch,
+        plan.issued_at_ms,
+        plan.expires_at_ms,
+        plan.signature.as_slice(),
+        now_ms,
+    )
+}
+
+fn record_cloud_plan_on_tx(
+    tx: &Connection,
+    host_id: &str,
+    plan: &OwnerApprovedCloudPlan,
+    now_ms: u64,
+) -> Result<RemoteApprovedPlanRow, DbError> {
+    let allowed_executors: Vec<RemoteLeaseExecutor> = plan
+        .allowed_executors
+        .iter()
+        .copied()
+        .map(RemoteLeaseExecutor::Cloud)
+        .collect();
+    record_plan_fields_on_tx(
+        tx,
+        host_id,
+        &plan.plan_id,
+        &plan.project_id,
+        &plan.plan_sha,
+        plan.estop_epoch,
+        allowed_executors,
+        &plan.allowed_commit_sha,
+        &plan.owner_device_id,
+        plan.owner_key_epoch,
+        plan.issued_at_ms,
+        plan.expires_at_ms,
+        plan.signature.as_slice(),
+        now_ms,
+    )
+}
+
+fn issue_lease_any_on_tx(
+    tx: &Connection,
+    host_id: &str,
+    lease_ref: LeaseAuthorityRef<'_>,
     expected_project_id: &str,
     session_id: &str,
+    owned_paths: &[String],
     now_ms: u64,
 ) -> Result<RemoteWorkLeaseRow, DbError> {
-    let sig_hex = encode_lower_hex(lease.pm_host_signature.as_slice());
+    let (
+        lease_id,
+        coord_host_id,
+        coord_epoch,
+        target_node_id,
+        request_id,
+        platform,
+        attempt,
+        plan_id,
+        plan_sha,
+        slice_id,
+        executor,
+        commit_sha,
+        bundle_sha256,
+        bundle_max_bytes,
+        issued_at_ms,
+        expires_at_ms,
+        sig_bytes,
+    ) = match lease_ref {
+        LeaseAuthorityRef::Mac(l) => (
+            l.lease_id.as_str(),
+            l.coordinator_host_id.as_str(),
+            l.coordinator_key_epoch,
+            l.target_node_id.as_str(),
+            l.request_id.as_str(),
+            l.platform.as_str(),
+            l.attempt,
+            l.plan_id.as_str(),
+            l.plan_sha.as_str(),
+            l.slice_id.as_str(),
+            RemoteLeaseExecutor::Mac(l.executor),
+            l.commit_sha.as_str(),
+            l.bundle_sha256.as_str(),
+            l.bundle_max_bytes,
+            l.issued_at_ms,
+            l.expires_at_ms,
+            l.pm_host_signature.as_slice(),
+        ),
+        LeaseAuthorityRef::Cloud(l) => (
+            l.lease_id.as_str(),
+            l.coordinator_host_id.as_str(),
+            l.coordinator_key_epoch,
+            l.target_node_id.as_str(),
+            l.request_id.as_str(),
+            l.platform.as_str(),
+            l.attempt,
+            l.plan_id.as_str(),
+            l.plan_sha.as_str(),
+            l.slice_id.as_str(),
+            RemoteLeaseExecutor::Cloud(l.executor),
+            l.commit_sha.as_str(),
+            l.bundle_sha256.as_str(),
+            l.bundle_max_bytes,
+            l.issued_at_ms,
+            l.expires_at_ms,
+            l.pm_host_signature.as_slice(),
+        ),
+    };
+    let sig_hex = encode_lower_hex(sig_bytes);
     if sig_hex.len() != P256_SIG_HEX_LEN {
         return Err(invalid_input(
             "invalid_lease_signature",
             "Invalid lease signature length",
         ));
     }
-    let coord_epoch_i = to_i64(lease.coordinator_key_epoch, "coordinatorKeyEpoch")?;
-    let bundle_max_i = to_i64(lease.bundle_max_bytes, "bundleMaxBytes")?;
-    let issued_i = to_i64(lease.issued_at_ms, "issuedAtMs")?;
-    let expires_i = to_i64(lease.expires_at_ms, "expiresAtMs")?;
+    let coord_epoch_i = to_i64(coord_epoch, "coordinatorKeyEpoch")?;
+    let bundle_max_i = to_i64(bundle_max_bytes, "bundleMaxBytes")?;
+    let issued_i = to_i64(issued_at_ms, "issuedAtMs")?;
+    let expires_i = to_i64(expires_at_ms, "expiresAtMs")?;
     let now_i = to_i64(now_ms, "nowMs")?;
-    let (_plan_row, _target_node) = verify_lease_authority_on_conn(
+    let owned_paths_json = serde_json::to_string(owned_paths)?;
+    let (_plan_row, _target_node) = verify_lease_authority_any_on_conn(
         tx,
         host_id,
-        lease,
+        lease_ref,
         expected_project_id,
         session_id,
         None,
         now_ms,
     )?;
-    if let Some(existing) = get_lease_on_conn(tx, host_id, &lease.lease_id)? {
-        if existing.coordinator_host_id == lease.coordinator_host_id
-            && existing.coordinator_key_epoch == lease.coordinator_key_epoch
-            && existing.target_node_id == lease.target_node_id
-            && existing.request_id == lease.request_id
-            && existing.platform == lease.platform
-            && existing.attempt == lease.attempt
-            && existing.plan_id == lease.plan_id
-            && existing.plan_sha == lease.plan_sha
-            && existing.slice_id == lease.slice_id
-            && existing.executor == lease.executor
-            && existing.commit_sha == lease.commit_sha
-            && existing.bundle_sha256 == lease.bundle_sha256
-            && existing.bundle_max_bytes == lease.bundle_max_bytes
+    if let Some(existing) = get_lease_on_conn(tx, host_id, lease_id)? {
+        if existing.coordinator_host_id == coord_host_id
+            && existing.coordinator_key_epoch == coord_epoch
+            && existing.target_node_id == target_node_id
+            && existing.request_id == request_id
+            && existing.platform == platform
+            && existing.attempt == attempt
+            && existing.plan_id == plan_id
+            && existing.plan_sha == plan_sha
+            && existing.slice_id == slice_id
+            && existing.executor == executor
+            && existing.commit_sha == commit_sha
+            && existing.bundle_sha256 == bundle_sha256
+            && existing.bundle_max_bytes == bundle_max_bytes
             && existing.pm_host_signature_hex == sig_hex
-            && existing.issued_at_ms == lease.issued_at_ms
-            && existing.expires_at_ms == lease.expires_at_ms
+            && existing.issued_at_ms == issued_at_ms
+            && existing.expires_at_ms == expires_at_ms
             && existing.session_id == session_id
+            && existing.owned_paths == owned_paths
         {
             return Ok(existing);
         }
@@ -1598,7 +2058,7 @@ fn issue_lease_on_tx(
              WHERE host_id = ?1 AND request_id = ?2 AND platform = ?3 AND attempt = ?4
                AND state IN ('leased', 'running', 'unknown', 'reported', 'cancelled')
              LIMIT 1",
-            params![host_id, lease.request_id, lease.platform, lease.attempt],
+            params![host_id, request_id, platform, attempt],
             |r| r.get(0),
         )
         .optional()?;
@@ -1616,7 +2076,7 @@ fn issue_lease_on_tx(
            AND state IN ('leased', 'running', 'unknown', 'reported', 'cancelled')",
     )?;
     let prior_slices: Vec<(String, i64, Option<i64>, i64)> = slice_stmt
-        .query_map(params![host_id, lease.plan_id, lease.slice_id], |r| {
+        .query_map(params![host_id, plan_id, slice_id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1645,13 +2105,10 @@ fn issue_lease_on_tx(
         let expected_attempt = max_prev_attempt
             .checked_add(1)
             .ok_or_else(|| conflict("counter_exhausted", "Attempt counter overflow"))?;
-        if lease.attempt != expected_attempt {
+        if attempt != expected_attempt {
             return Err(conflict(
                 "lease_attempt_sequence_invalid",
-                format!(
-                    "Retry after failure must use attempt {expected_attempt}, got {}",
-                    lease.attempt
-                ),
+                format!("Retry after failure must use attempt {expected_attempt}, got {attempt}"),
             ));
         }
     }
@@ -1662,38 +2119,39 @@ fn issue_lease_on_tx(
             commit_sha, bundle_sha256, bundle_max_bytes, pm_host_signature_hex, session_id,
             issued_at_ms, expires_at_ms, state, stop_requested, result_response_id,
             result_sha256, result_passed, result_recorded_at_ms, terminal_reason,
-            is_af_run_done, created_at_ms, updated_at_ms
+            is_af_run_done, owned_paths_json, created_at_ms, updated_at_ms
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, 'leased', 0, NULL, NULL, NULL, NULL, NULL, 0, ?20, ?20
+            ?18, ?19, 'leased', 0, NULL, NULL, NULL, NULL, NULL, 0, ?20, ?21, ?21
          )",
         params![
-            lease.lease_id,
+            lease_id,
             host_id,
-            lease.coordinator_host_id,
+            coord_host_id,
             coord_epoch_i,
-            lease.target_node_id,
-            lease.request_id,
-            lease.platform,
-            lease.attempt,
-            lease.plan_id,
-            lease.plan_sha,
-            lease.slice_id,
-            lease.executor.as_str(),
-            lease.commit_sha,
-            lease.bundle_sha256,
+            target_node_id,
+            request_id,
+            platform,
+            attempt,
+            plan_id,
+            plan_sha,
+            slice_id,
+            executor.as_str(),
+            commit_sha,
+            bundle_sha256,
             bundle_max_i,
             sig_hex,
             session_id,
             issued_i,
             expires_i,
+            owned_paths_json,
             now_i,
         ],
     )?;
     insert_lease_history_on_conn(
         tx,
         LeaseHistoryEntry {
-            lease_id: &lease.lease_id,
+            lease_id,
             host_id,
             from_state: None,
             to_state: "leased",
@@ -1704,8 +2162,27 @@ fn issue_lease_on_tx(
             occurred_at_ms: now_ms,
         },
     )?;
-    get_lease_on_conn(tx, host_id, &lease.lease_id)?
+    get_lease_on_conn(tx, host_id, lease_id)?
         .ok_or_else(|| not_found("lease_not_found", "Work lease row missing after insert"))
+}
+
+fn issue_lease_on_tx(
+    tx: &Connection,
+    host_id: &str,
+    lease: &WorkerTaskLease,
+    expected_project_id: &str,
+    session_id: &str,
+    now_ms: u64,
+) -> Result<RemoteWorkLeaseRow, DbError> {
+    issue_lease_any_on_tx(
+        tx,
+        host_id,
+        LeaseAuthorityRef::Mac(lease),
+        expected_project_id,
+        session_id,
+        &[],
+        now_ms,
+    )
 }
 
 fn verify_device_active_row(
@@ -2270,7 +2747,7 @@ impl crate::AccessDb<'_> {
                         continue;
                     };
                     let target_affected = lease.target_node_id == input.device_id
-                        && (validate_executor_allowed_for_scope(
+                        && (validate_lease_executor_allowed_for_scope(
                             input.permission_scope,
                             lease.executor,
                         )
@@ -2741,13 +3218,14 @@ impl crate::AccessDb<'_> {
         })
     }
 
-    pub fn record_remote_approved_plan_and_issue_lease(
+    pub fn record_remote_approved_plan_and_issue_lease_with_paths(
         &self,
         host_id: &str,
         plan: &OwnerApprovedPlan,
         lease: &WorkerTaskLease,
         expected_project_id: &str,
         session_id: &str,
+        owned_paths: &[String],
         now_ms: u64,
     ) -> Result<(RemoteApprovedPlanRow, RemoteWorkLeaseRow), DbError> {
         validate_id(host_id, "hostId")?;
@@ -2764,11 +3242,305 @@ impl crate::AccessDb<'_> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let plan_row = record_plan_on_tx(tx, host_id, plan, now_ms)?;
-                let lease_row =
-                    issue_lease_on_tx(tx, host_id, lease, expected_project_id, session_id, now_ms)?;
+                let lease_row = issue_lease_any_on_tx(
+                    tx,
+                    host_id,
+                    LeaseAuthorityRef::Mac(lease),
+                    expected_project_id,
+                    session_id,
+                    owned_paths,
+                    now_ms,
+                )?;
                 Ok((plan_row, lease_row))
             })
         })
+    }
+
+    pub fn issue_remote_work_lease_with_paths(
+        &self,
+        host_id: &str,
+        lease: &WorkerTaskLease,
+        expected_project_id: &str,
+        session_id: &str,
+        owned_paths: &[String],
+        now_ms: u64,
+    ) -> Result<RemoteWorkLeaseRow, DbError> {
+        validate_id(host_id, "hostId")?;
+        validate_id(expected_project_id, "projectId")?;
+        validate_id(session_id, "sessionId")?;
+        lease.validate(now_ms).map_err(map_hybrid_err)?;
+        if lease.coordinator_host_id != host_id {
+            return Err(forbidden(
+                "coordinator_host_mismatch",
+                "Lease coordinatorHostId does not match canonical hostId",
+            ));
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                issue_lease_any_on_tx(
+                    tx,
+                    host_id,
+                    LeaseAuthorityRef::Mac(lease),
+                    expected_project_id,
+                    session_id,
+                    owned_paths,
+                    now_ms,
+                )
+            })
+        })
+    }
+
+    pub fn record_remote_approved_cloud_plan(
+        &self,
+        host_id: &str,
+        plan: &OwnerApprovedCloudPlan,
+        now_ms: u64,
+    ) -> Result<RemoteApprovedPlanRow, DbError> {
+        validate_id(host_id, "hostId")?;
+        plan.validate(now_ms).map_err(map_hybrid_err)?;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                record_cloud_plan_on_tx(tx, host_id, plan, now_ms)
+            })
+        })
+    }
+
+    pub fn record_remote_approved_cloud_plan_and_issue_lease(
+        &self,
+        host_id: &str,
+        plan: &OwnerApprovedCloudPlan,
+        lease: &CloudWebTaskLease,
+        expected_project_id: &str,
+        session_id: &str,
+        owned_paths: &[String],
+        now_ms: u64,
+    ) -> Result<(RemoteApprovedPlanRow, RemoteWorkLeaseRow), DbError> {
+        validate_id(host_id, "hostId")?;
+        validate_id(expected_project_id, "projectId")?;
+        validate_id(session_id, "sessionId")?;
+        plan.validate(now_ms).map_err(map_hybrid_err)?;
+        lease.validate(now_ms).map_err(map_hybrid_err)?;
+        if lease.coordinator_host_id != host_id {
+            return Err(forbidden(
+                "coordinator_host_mismatch",
+                "Lease coordinatorHostId does not match canonical hostId",
+            ));
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let plan_row = record_cloud_plan_on_tx(tx, host_id, plan, now_ms)?;
+                let lease_row = issue_lease_any_on_tx(
+                    tx,
+                    host_id,
+                    LeaseAuthorityRef::Cloud(lease),
+                    expected_project_id,
+                    session_id,
+                    owned_paths,
+                    now_ms,
+                )?;
+                Ok((plan_row, lease_row))
+            })
+        })
+    }
+
+    pub fn issue_remote_cloud_work_lease(
+        &self,
+        host_id: &str,
+        lease: &CloudWebTaskLease,
+        expected_project_id: &str,
+        session_id: &str,
+        owned_paths: &[String],
+        now_ms: u64,
+    ) -> Result<RemoteWorkLeaseRow, DbError> {
+        validate_id(host_id, "hostId")?;
+        validate_id(expected_project_id, "projectId")?;
+        validate_id(session_id, "sessionId")?;
+        lease.validate(now_ms).map_err(map_hybrid_err)?;
+        if lease.coordinator_host_id != host_id {
+            return Err(forbidden(
+                "coordinator_host_mismatch",
+                "Lease coordinatorHostId does not match canonical hostId",
+            ));
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                issue_lease_any_on_tx(
+                    tx,
+                    host_id,
+                    LeaseAuthorityRef::Cloud(lease),
+                    expected_project_id,
+                    session_id,
+                    owned_paths,
+                    now_ms,
+                )
+            })
+        })
+    }
+
+    pub fn record_remote_work_lease_evidence(
+        &self,
+        input: RecordRemoteWorkLeaseEvidenceInput<'_>,
+    ) -> Result<RemoteWorkLeaseEvidenceRow, DbError> {
+        validate_id(input.host_id, "hostId")?;
+        validate_id(input.lease_id, "leaseId")?;
+        validate_id(input.upload_id, "uploadId")?;
+        validate_sha256_lower(input.file_sha256, "fileSha256")?;
+        validate_sha256_lower(input.bundle_sha256, "bundleSha256")?;
+        let file_bytes_i = to_i64(input.file_bytes, "fileBytes")?;
+        let chunk_count_i = i64::from(input.chunk_count);
+        let recorded_i = to_i64(input.recorded_at_ms, "recordedAtMs")?;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                if let Some(prev) = tx
+                    .query_row(
+                        "SELECT host_id, lease_id, upload_id, coordinator_host_id, auth_session_id,
+                                node_id, artifact_rel_path, file_bytes, file_sha256, chunk_count,
+                                commit_sha, bundle_sha256, recorded_at_ms
+                         FROM remote_work_lease_evidence
+                         WHERE host_id = ?1 AND lease_id = ?2 AND upload_id = ?3 LIMIT 1",
+                        params![input.host_id, input.lease_id, input.upload_id],
+                        map_lease_evidence_row,
+                    )
+                    .optional()?
+                {
+                    if prev.file_sha256 == input.file_sha256
+                        && prev.artifact_rel_path == input.artifact_rel_path
+                        && prev.file_bytes == input.file_bytes
+                        && prev.node_id == input.node_id
+                    {
+                        return Ok(prev);
+                    }
+                    return Err(conflict(
+                        "evidence_upload_conflict",
+                        "Evidence uploadId already recorded with different metadata.",
+                    ));
+                }
+                if let Some(prev_sha) = tx
+                    .query_row(
+                        "SELECT file_sha256 FROM remote_work_lease_evidence
+                         WHERE host_id = ?1 AND lease_id = ?2 AND artifact_rel_path = ?3 LIMIT 1",
+                        params![input.host_id, input.lease_id, input.artifact_rel_path],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    && prev_sha != input.file_sha256
+                {
+                    return Err(conflict(
+                        "artifact_conflict",
+                        "Evidence path already recorded with a different digest.",
+                    ));
+                }
+                tx.execute(
+                    "INSERT INTO remote_work_lease_evidence(
+                        host_id, lease_id, upload_id, coordinator_host_id, auth_session_id,
+                        node_id, artifact_rel_path, file_bytes, file_sha256, chunk_count,
+                        commit_sha, bundle_sha256, recorded_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        input.host_id,
+                        input.lease_id,
+                        input.upload_id,
+                        input.coordinator_host_id,
+                        input.auth_session_id,
+                        input.node_id,
+                        input.artifact_rel_path,
+                        file_bytes_i,
+                        input.file_sha256,
+                        chunk_count_i,
+                        input.commit_sha,
+                        input.bundle_sha256,
+                        recorded_i,
+                    ],
+                )?;
+                tx.query_row(
+                    "SELECT host_id, lease_id, upload_id, coordinator_host_id, auth_session_id,
+                            node_id, artifact_rel_path, file_bytes, file_sha256, chunk_count,
+                            commit_sha, bundle_sha256, recorded_at_ms
+                     FROM remote_work_lease_evidence
+                     WHERE host_id = ?1 AND lease_id = ?2 AND upload_id = ?3 LIMIT 1",
+                    params![input.host_id, input.lease_id, input.upload_id],
+                    map_lease_evidence_row,
+                )
+                .map_err(DbError::from)
+            })
+        })
+    }
+
+    pub fn list_remote_work_lease_evidence(
+        &self,
+        host_id: &str,
+        lease_id: &str,
+    ) -> Result<Vec<RemoteWorkLeaseEvidenceRow>, DbError> {
+        validate_id(host_id, "hostId")?;
+        validate_id(lease_id, "leaseId")?;
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT host_id, lease_id, upload_id, coordinator_host_id, auth_session_id,
+                        node_id, artifact_rel_path, file_bytes, file_sha256, chunk_count,
+                        commit_sha, bundle_sha256, recorded_at_ms
+                 FROM remote_work_lease_evidence
+                 WHERE host_id = ?1 AND lease_id = ?2
+                 ORDER BY recorded_at_ms ASC, upload_id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![host_id, lease_id], map_lease_evidence_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn remote_work_evidence_usage_bytes(
+        &self,
+        host_id: &str,
+        lease_id: &str,
+        now_ms: u64,
+    ) -> Result<RemoteWorkEvidenceUsage, DbError> {
+        validate_id(host_id, "hostId")?;
+        validate_id(lease_id, "leaseId")?;
+        let now_i = to_i64(now_ms, "nowMs")?;
+        self.with_conn(|conn| {
+            let job_used: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(file_bytes), 0) FROM remote_work_lease_evidence
+                 WHERE host_id = ?1 AND lease_id = ?2",
+                params![host_id, lease_id],
+                |r| r.get(0),
+            )?;
+            let total_active: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(e.file_bytes), 0)
+                 FROM remote_work_lease_evidence e
+                 INNER JOIN remote_work_leases l
+                   ON l.host_id = e.host_id AND l.lease_id = e.lease_id
+                 WHERE e.host_id = ?1
+                   AND l.state IN ('leased', 'running')
+                   AND l.expires_at_ms > ?2",
+                params![host_id, now_i],
+                |r| r.get(0),
+            )?;
+            Ok(RemoteWorkEvidenceUsage {
+                job_used_bytes: from_i64(job_used),
+                total_active_used_bytes: from_i64(total_active),
+            })
+        })
+    }
+
+    pub fn record_remote_approved_plan_and_issue_lease(
+        &self,
+        host_id: &str,
+        plan: &OwnerApprovedPlan,
+        lease: &WorkerTaskLease,
+        expected_project_id: &str,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<(RemoteApprovedPlanRow, RemoteWorkLeaseRow), DbError> {
+        self.record_remote_approved_plan_and_issue_lease_with_paths(
+            host_id,
+            plan,
+            lease,
+            expected_project_id,
+            session_id,
+            &[],
+            now_ms,
+        )
     }
 
     pub fn revoke_remote_approved_plan(
@@ -2949,11 +3721,10 @@ impl crate::AccessDb<'_> {
                 }
                 let plan_row = get_plan_on_conn(tx, host_id, &lease.plan_id)?
                     .ok_or_else(|| not_found("plan_not_found", "Approved plan not found"))?;
-                let lease_contract = lease.to_worker_task_lease()?;
-                if let Err(err) = verify_lease_authority_on_conn(
+                if let Err(err) = verify_row_lease_authority_on_conn(
                     tx,
                     host_id,
-                    &lease_contract,
+                    &lease,
                     &plan_row.project_id,
                     &lease.session_id,
                     Some(node_key_epoch),
@@ -3132,11 +3903,10 @@ impl crate::AccessDb<'_> {
                         }
                         let plan_row = get_plan_on_conn(tx, input.host_id, &lease.plan_id)?
                             .ok_or_else(|| not_found("plan_not_found", "Approved plan not found"))?;
-                        let lease_contract = lease.to_worker_task_lease()?;
-                        if let Err(err) = verify_lease_authority_on_conn(
+                        if let Err(err) = verify_row_lease_authority_on_conn(
                             tx,
                             input.host_id,
-                            &lease_contract,
+                            &lease,
                             &plan_row.project_id,
                             &lease.session_id,
                             Some(input.node_key_epoch),

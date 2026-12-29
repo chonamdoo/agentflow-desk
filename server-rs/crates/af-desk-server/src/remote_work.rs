@@ -1,15 +1,17 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DbError;
 use af_desk_db::remote_trust::{
-    RemoteApprovedPlanRow, RemoteWorkLeaseRow, SubmitRemoteWorkLeaseResultInput,
+    RecordRemoteWorkLeaseEvidenceInput, RemoteApprovedPlanRow, RemoteLeaseExecutor,
+    RemoteWorkLeaseEvidenceRow, RemoteWorkLeaseRow, SubmitRemoteWorkLeaseResultInput,
 };
 use af_protocol::hybrid_worker::{
-    ChunkedEvidenceHeader, EvidenceUploadReservation, HYBRID_QA_IS_AF_RUN_DONE, OwnerApprovedPlan,
-    SignedWorkerCapabilities, WorkerCapabilityTag, WorkerTaskLease,
-    parse_qa_completion_payload_strict, validate_evidence_budgets, validate_lower_sha256,
+    ChunkedEvidenceHeader, CloudWebTaskLease, EvidenceUploadReservation, HYBRID_QA_IS_AF_RUN_DONE,
+    OwnerApprovedCloudPlan, OwnerApprovedPlan, SignedCloudCapabilities, SignedWorkerCapabilities,
+    WorkerCapabilityTag, WorkerTaskLease, parse_qa_completion_payload_strict,
+    validate_evidence_budgets, validate_lower_sha256,
 };
 use af_protocol::validate_remote_identifier;
 use bytes::Bytes;
@@ -22,9 +24,9 @@ use serde_json::{Value, json};
 use crate::auth::{IngressMode, tokens_equal};
 use crate::config::HostMode;
 use crate::encrypted_remote_ingress::{
-    ActiveLeaseScope, ENCRYPTED_REMOTE_DISABLED_CODE, EncryptedRemoteSessionHub,
-    REMOTE_SCOPE_QA_NODE, REMOTE_SCOPE_WORKER_BUILD, RecordedLeaseEvidence, RemoteIngressError,
-    VerifiedRemoteSession, check_host_mode_for_tunnel_request,
+    ENCRYPTED_REMOTE_DISABLED_CODE, EncryptedRemoteSessionHub, REMOTE_SCOPE_CLOUD_WEB_CHECK,
+    REMOTE_SCOPE_QA_NODE, REMOTE_SCOPE_WORKER_BUILD, RemoteIngressError, VerifiedRemoteSession,
+    check_host_mode_for_tunnel_request,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body};
@@ -42,6 +44,20 @@ struct IssueLeaseRequest {
     #[serde(default)]
     plan: Option<OwnerApprovedPlan>,
     lease: WorkerTaskLease,
+    #[serde(default)]
+    owned_paths: Vec<String>,
+    #[serde(default)]
+    required_capabilities: Vec<WorkerCapabilityTag>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IssueCloudLeaseRequest {
+    project_id: String,
+    session_id: String,
+    #[serde(default)]
+    plan: Option<OwnerApprovedCloudPlan>,
+    lease: CloudWebTaskLease,
     #[serde(default)]
     owned_paths: Vec<String>,
     #[serde(default)]
@@ -92,6 +108,20 @@ fn err_resp(
 
 fn err_triple_resp(ctx: &Batch2Context<'_>, err: ErrTriple) -> Response<Full<Bytes>> {
     err_resp(ctx, err.0, err.1, &err.2)
+}
+
+fn db_err_to_triple(err: DbError) -> ErrTriple {
+    match err {
+        DbError::NotFound { code, message } => (StatusCode::NOT_FOUND, code, message),
+        DbError::Conflict { code, message } => (StatusCode::CONFLICT, code, message),
+        DbError::Forbidden { code, message } => (StatusCode::FORBIDDEN, code, message),
+        DbError::InvalidInput { code, message } => (StatusCode::BAD_REQUEST, code, message),
+        other => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            other.to_string(),
+        ),
+    }
 }
 
 fn remote_ingress_err_resp(
@@ -178,6 +208,7 @@ fn classify_handshake_error(msg: &str) -> (StatusCode, &'static str) {
         || msg.contains("host_key_epoch_mismatch")
         || msg.contains("executor_not_allowed_for_scope")
         || msg.contains("node_scope_not_executable")
+        || msg.contains("plan_lane_mismatch")
     {
         (StatusCode::FORBIDDEN, "dual_signature_rejected")
     } else {
@@ -298,11 +329,65 @@ fn normalize_owned_paths(raw_paths: &[String]) -> Result<Vec<String>, ErrTriple>
     Ok(normalized.into_iter().collect())
 }
 
-fn check_scope_conflicts(
+fn resolve_owned_paths(
+    db: &af_desk_db::DeskDb,
+    project_id: &str,
+    plan_id: &str,
+    slice_id: &str,
+    raw_paths: &[String],
+) -> Result<Vec<String>, ErrTriple> {
+    if !raw_paths.is_empty() {
+        return normalize_owned_paths(raw_paths);
+    }
+    let slices = db
+        .list_pm_plan_slices(project_id, plan_id)
+        .map_err(db_err_to_triple)?;
+    let from_slice = slices
+        .into_iter()
+        .find(|s| s.slice_id == slice_id)
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s.declared_owned_paths_json).ok())
+        .unwrap_or_default();
+    normalize_owned_paths(&from_slice)
+}
+
+fn check_db_scope_conflicts(
+    db: &af_desk_db::DeskDb,
+    host_id: &str,
+    project_id: &str,
     candidate_paths: &[String],
-    active_scopes: &[ActiveLeaseScope],
+    now_ms: u64,
 ) -> Result<(), ErrTriple> {
-    for active in active_scopes {
+    db.sweep_expired_remote_work_leases(host_id, now_ms)
+        .map_err(db_err_to_triple)?;
+    let plans: BTreeMap<String, RemoteApprovedPlanRow> = db
+        .list_remote_approved_plans(host_id)
+        .map_err(db_err_to_triple)?
+        .into_iter()
+        .map(|p| (p.plan_id.clone(), p))
+        .collect();
+    let leases = db
+        .list_remote_work_leases(host_id, None)
+        .map_err(db_err_to_triple)?;
+    for active in leases {
+        if !matches!(active.state.as_str(), "leased" | "running") {
+            continue;
+        }
+        let same_project = plans
+            .get(&active.plan_id)
+            .is_none_or(|p| p.project_id == project_id);
+        if !same_project {
+            continue;
+        }
+        if active.owned_paths.is_empty() {
+            return Err((
+                StatusCode::CONFLICT,
+                "file_scope_conflict",
+                format!(
+                    "active lease {} has unknown owned paths; refusing overlapping dispatch",
+                    active.lease_id
+                ),
+            ));
+        }
         for cand in candidate_paths {
             for existing in &active.owned_paths {
                 if overlaps_on_tracked_tree(cand, existing, &[]) {
@@ -321,11 +406,71 @@ fn check_scope_conflicts(
     Ok(())
 }
 
+fn verify_worker_lease_access(
+    db: &af_desk_db::DeskDb,
+    host_id: &str,
+    lease_id: &str,
+    session: &VerifiedRemoteSession,
+    expect_cloud: bool,
+    now_ms: u64,
+) -> Result<(RemoteWorkLeaseRow, RemoteApprovedPlanRow), ErrTriple> {
+    let lease = db
+        .get_remote_work_lease(host_id, lease_id)
+        .map_err(db_err_to_triple)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "lease_not_found",
+                "Work lease not found.".to_owned(),
+            )
+        })?;
+    if lease.target_node_id != session.device_id() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "lease_node_mismatch",
+            "Work lease is assigned to a different node.".to_owned(),
+        ));
+    }
+    let is_cloud_lease = matches!(lease.executor, RemoteLeaseExecutor::Cloud(_));
+    if is_cloud_lease != expect_cloud {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Work lease executor lane does not match this worker endpoint.".to_owned(),
+        ));
+    }
+    let plan = db
+        .get_remote_approved_plan(host_id, &lease.plan_id)
+        .map_err(db_err_to_triple)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "plan_not_found",
+                "Approved plan not found.".to_owned(),
+            )
+        })?;
+    if !session.allows_project(&plan.project_id) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "project_scope_denied",
+            "Work lease project is outside session scope.".to_owned(),
+        ));
+    }
+    db.verify_remote_device_active(
+        host_id,
+        session.device_id(),
+        session.device_key_epoch(),
+        Some(session.permission_epoch()),
+        now_ms,
+    )
+    .map_err(|err| (StatusCode::FORBIDDEN, "forbidden", err.to_string()))?;
+    Ok((lease, plan))
+}
+
 fn lease_json(
     lease: &RemoteWorkLeaseRow,
     plan: Option<&RemoteApprovedPlanRow>,
-    owned_paths: Vec<String>,
-    evidence: Vec<RecordedLeaseEvidence>,
+    evidence: Vec<RemoteWorkLeaseEvidenceRow>,
 ) -> Value {
     json!({
         "leaseId": lease.lease_id,
@@ -354,7 +499,7 @@ fn lease_json(
         "resultPassed": lease.result_passed,
         "resultRecordedAtMs": lease.result_recorded_at_ms,
         "terminalReason": lease.terminal_reason,
-        "ownedPaths": owned_paths,
+        "ownedPaths": lease.owned_paths,
         "evidence": evidence,
         "isAfRunDone": HYBRID_QA_IS_AF_RUN_DONE,
         "createdAtMs": lease.created_at_ms,
@@ -377,6 +522,18 @@ pub async fn handle(
             ctx,
             REMOTE_SCOPE_WORKER_BUILD,
             "/workers/jobs",
+            false,
+        )
+        .await;
+    }
+    if path == "/cloud-web" || path.starts_with("/cloud-web/") {
+        return handle_worker_lane(
+            method,
+            path,
+            ctx,
+            REMOTE_SCOPE_CLOUD_WEB_CHECK,
+            "/cloud-web/jobs",
+            true,
         )
         .await;
     }
@@ -386,8 +543,15 @@ pub async fn handle(
         || path == "/qa-node/leases"
         || path.starts_with("/qa-node/leases/")
     {
-        return handle_worker_lane(method, path, ctx, REMOTE_SCOPE_QA_NODE, "/qa-node/leases")
-            .await;
+        return handle_worker_lane(
+            method,
+            path,
+            ctx,
+            REMOTE_SCOPE_QA_NODE,
+            "/qa-node/leases",
+            false,
+        )
+        .await;
     }
     None
 }
@@ -414,7 +578,7 @@ async fn handle_owner_remote_work(
     if rest == "/status" && *method == Method::GET {
         let db = Arc::clone(ctx.db);
         let res = tokio::task::spawn_blocking(move || -> Result<Value, ErrTriple> {
-            let (host_id, host_key_epoch, enabled, workers) = {
+            let (host_id, host_key_epoch, enabled, workers, cloud_workers) = {
                 let hub = hub_arc.lock().map_err(|_| {
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -427,12 +591,33 @@ async fn handle_owner_remote_work(
                     hub.config().host_key_epoch,
                     hub.is_enabled(),
                     hub.list_worker_capabilities(),
+                    hub.list_cloud_capabilities(),
                 )
             };
+            db.sweep_expired_remote_work_leases(&host_id, now_ms)
+                .map_err(db_err_to_triple)?;
             let leases = db
                 .list_remote_work_leases(&host_id, None)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
+                .map_err(db_err_to_triple)?;
             let worker_items: Vec<Value> = workers
+                .into_iter()
+                .map(|w| {
+                    let online = w.is_online(now_ms);
+                    json!({
+                        "nodeId": w.node_id,
+                        "role": w.role.as_str(),
+                        "hostKeyEpoch": w.host_key_epoch,
+                        "deviceKeyEpoch": w.device_key_epoch,
+                        "permissionEpoch": w.permission_epoch,
+                        "capabilities": w.capabilities,
+                        "allowedExecutors": w.allowed_executors,
+                        "online": online,
+                        "lastHeartbeatMs": w.last_heartbeat_ms,
+                        "expiresAtMs": w.expires_at_ms,
+                    })
+                })
+                .collect();
+            let cloud_items: Vec<Value> = cloud_workers
                 .into_iter()
                 .map(|w| {
                     let online = w.is_online(now_ms);
@@ -461,6 +646,7 @@ async fn handle_owner_remote_work(
                 "hostId": host_id,
                 "hostKeyEpoch": host_key_epoch,
                 "workers": worker_items,
+                "cloudWorkers": cloud_items,
                 "leaseCounts": {
                     "total": leases.len(),
                     "active": active_count,
@@ -544,6 +730,43 @@ async fn handle_owner_remote_work(
         });
     }
 
+    if rest == "/cloud-plans" && *method == Method::POST {
+        let plan: OwnerApprovedCloudPlan = match serde_json::from_slice(ctx.body) {
+            Ok(p) => p,
+            Err(err) => {
+                return Some(err_resp(
+                    ctx,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_plan",
+                    &err.to_string(),
+                ));
+            }
+        };
+        let db = Arc::clone(ctx.db);
+        let res = tokio::task::spawn_blocking(move || {
+            let hub = hub_arc
+                .lock()
+                .map_err(|_| RemoteIngressError::SessionClosed)?;
+            hub.record_approved_cloud_plan_verified(&db, &plan, now_ms)
+        })
+        .await;
+        return Some(match res {
+            Ok(Ok(row)) => json_response_opts(
+                StatusCode::CREATED,
+                &json!({ "plan": row, "isAfRunDone": HYBRID_QA_IS_AF_RUN_DONE }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Ok(Err(err)) => remote_ingress_err_resp(ctx, err),
+            Err(_) => err_resp(
+                ctx,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "task_failed",
+                "Failed to record approved cloud plan.",
+            ),
+        });
+    }
+
     if let Some(sub) = rest.strip_prefix("/plans/")
         && let Some(plan_id) = sub.strip_suffix("/revoke")
         && *method == Method::POST
@@ -554,19 +777,14 @@ async fn handle_owner_remote_work(
         };
         let db = Arc::clone(ctx.db);
         let res = tokio::task::spawn_blocking(move || -> Result<RemoteApprovedPlanRow, DbError> {
-            let (host_id, row) = {
-                let mut hub = hub_arc.lock().map_err(|_| DbError::Conflict {
+            let host_id = {
+                let hub = hub_arc.lock().map_err(|_| DbError::Conflict {
                     code: "hub_lock_poisoned",
                     message: "Remote work hub lock failed.".to_owned(),
                 })?;
-                let host_id = hub.config().host_id.clone();
-                let row = db.revoke_remote_approved_plan(&host_id, &plan_id, now_ms)?;
-                let active_ids = active_lease_ids_on_db(&db, &host_id)?;
-                let _ = hub.prune_and_list_active_lease_scopes(&active_ids, "");
-                (host_id, row)
+                hub.config().host_id.clone()
             };
-            let _ = host_id;
-            Ok(row)
+            db.revoke_remote_approved_plan(&host_id, &plan_id, now_ms)
         })
         .await;
         return Some(match res {
@@ -589,14 +807,14 @@ async fn handle_owner_remote_work(
     if rest == "/leases/sweep" && *method == Method::POST {
         let db = Arc::clone(ctx.db);
         let res = tokio::task::spawn_blocking(move || -> Result<Value, DbError> {
-            let mut hub = hub_arc.lock().map_err(|_| DbError::Conflict {
-                code: "hub_lock_poisoned",
-                message: "Remote work hub lock failed.".to_owned(),
-            })?;
-            let host_id = hub.config().host_id.clone();
+            let host_id = {
+                let hub = hub_arc.lock().map_err(|_| DbError::Conflict {
+                    code: "hub_lock_poisoned",
+                    message: "Remote work hub lock failed.".to_owned(),
+                })?;
+                hub.config().host_id.clone()
+            };
             let report = db.sweep_expired_remote_work_leases(&host_id, now_ms)?;
-            let active_ids = active_lease_ids_on_db(&db, &host_id)?;
-            let _ = hub.prune_and_list_active_lease_scopes(&active_ids, "");
             Ok(json!({
                 "hostId": host_id,
                 "requeued": report.requeued,
@@ -626,12 +844,15 @@ async fn handle_owner_remote_work(
         let node_filter = query.get("nodeId").filter(|s| !s.is_empty()).cloned();
         let db = Arc::clone(ctx.db);
         let res = tokio::task::spawn_blocking(move || -> Result<Value, DbError> {
-            let hub = hub_arc.lock().map_err(|_| DbError::Conflict {
-                code: "hub_lock_poisoned",
-                message: "Remote work hub lock failed.".to_owned(),
-            })?;
-            let host_id = hub.config().host_id.clone();
-            let plans: std::collections::BTreeMap<String, RemoteApprovedPlanRow> = db
+            let host_id = {
+                let hub = hub_arc.lock().map_err(|_| DbError::Conflict {
+                    code: "hub_lock_poisoned",
+                    message: "Remote work hub lock failed.".to_owned(),
+                })?;
+                hub.config().host_id.clone()
+            };
+            db.sweep_expired_remote_work_leases(&host_id, now_ms)?;
+            let plans: BTreeMap<String, RemoteApprovedPlanRow> = db
                 .list_remote_approved_plans(&host_id)?
                 .into_iter()
                 .map(|p| (p.plan_id.clone(), p))
@@ -650,17 +871,11 @@ async fn handle_owner_remote_work(
                         .is_some_and(|plan| &plan.project_id == pid)
                 });
             }
-            let items: Vec<Value> = leases
-                .iter()
-                .map(|l| {
-                    let owned = hub
-                        .get_lease_scope(&l.lease_id)
-                        .map(|s| s.owned_paths)
-                        .unwrap_or_default();
-                    let ev = hub.list_lease_evidence(&l.lease_id);
-                    lease_json(l, plans.get(&l.plan_id), owned, ev)
-                })
-                .collect();
+            let mut items = Vec::with_capacity(leases.len());
+            for l in &leases {
+                let ev = db.list_remote_work_lease_evidence(&host_id, &l.lease_id)?;
+                items.push(lease_json(l, plans.get(&l.plan_id), ev));
+            }
             Ok(json!({
                 "hostId": host_id,
                 "leases": items,
@@ -704,22 +919,14 @@ async fn handle_owner_remote_work(
         }
         let db = Arc::clone(ctx.db);
         let res = tokio::task::spawn_blocking(move || -> Result<Value, ErrTriple> {
-            let owned_paths = if req.owned_paths.is_empty() {
-                let slices = db
-                    .list_pm_plan_slices(&req.project_id, &req.lease.plan_id)
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
-                let from_slice = slices
-                    .into_iter()
-                    .find(|s| s.slice_id == req.lease.slice_id)
-                    .and_then(|s| {
-                        serde_json::from_str::<Vec<String>>(&s.declared_owned_paths_json).ok()
-                    })
-                    .unwrap_or_default();
-                normalize_owned_paths(&from_slice)?
-            } else {
-                normalize_owned_paths(&req.owned_paths)?
-            };
-            let mut hub = hub_arc.lock().map_err(|_| {
+            let owned_paths = resolve_owned_paths(
+                &db,
+                &req.project_id,
+                &req.lease.plan_id,
+                &req.lease.slice_id,
+                &req.owned_paths,
+            )?;
+            let hub = hub_arc.lock().map_err(|_| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "hub_lock_poisoned",
@@ -734,38 +941,34 @@ async fn handle_owner_remote_work(
                 &req.required_capabilities,
                 now_ms,
             )?;
-            let active_ids = active_lease_ids_on_db(&db, &host_id)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
-            let active_scopes =
-                hub.prune_and_list_active_lease_scopes(&active_ids, &req.project_id);
-            check_scope_conflicts(&owned_paths, &active_scopes)?;
+            check_db_scope_conflicts(&db, &host_id, &req.project_id, &owned_paths, now_ms)?;
 
             let (plan_row, lease_row) = match req.plan.as_ref() {
                 Some(plan) => hub
-                    .record_approved_plan_and_issue_lease_verified(
+                    .record_approved_plan_and_issue_lease_with_paths_verified(
                         &db,
                         plan,
                         &req.lease,
                         &req.project_id,
                         &req.session_id,
+                        &owned_paths,
                         now_ms,
                     )
                     .map_err(map_remote_ingress_triple)?,
                 None => {
                     let lease_row = hub
-                        .issue_lease_for_existing_plan_verified(
+                        .issue_lease_for_existing_plan_with_paths_verified(
                             &db,
                             &req.lease,
                             &req.project_id,
                             &req.session_id,
+                            &owned_paths,
                             now_ms,
                         )
                         .map_err(map_remote_ingress_triple)?;
                     let plan_row = db
                         .get_remote_approved_plan(&host_id, &lease_row.plan_id)
-                        .map_err(|e| {
-                            (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string())
-                        })?
+                        .map_err(db_err_to_triple)?
                         .ok_or_else(|| {
                             (
                                 StatusCode::NOT_FOUND,
@@ -776,16 +979,9 @@ async fn handle_owner_remote_work(
                     (plan_row, lease_row)
                 }
             };
-            hub.record_lease_scope(ActiveLeaseScope {
-                lease_id: lease_row.lease_id.clone(),
-                project_id: plan_row.project_id.clone(),
-                session_id: lease_row.session_id.clone(),
-                target_node_id: lease_row.target_node_id.clone(),
-                owned_paths: owned_paths.clone(),
-            });
             Ok(json!({
                 "plan": plan_row,
-                "lease": lease_json(&lease_row, Some(&plan_row), owned_paths, Vec::new()),
+                "lease": lease_json(&lease_row, Some(&plan_row), Vec::new()),
                 "isAfRunDone": HYBRID_QA_IS_AF_RUN_DONE,
             }))
         })
@@ -804,6 +1000,111 @@ async fn handle_owner_remote_work(
         });
     }
 
+    if rest == "/cloud-leases" && *method == Method::POST {
+        let req: IssueCloudLeaseRequest = match serde_json::from_slice(ctx.body) {
+            Ok(r) => r,
+            Err(err) => {
+                return Some(err_resp(
+                    ctx,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_lease_request",
+                    &err.to_string(),
+                ));
+            }
+        };
+        if validate_remote_identifier(&req.project_id, "projectId").is_err()
+            || validate_remote_identifier(&req.session_id, "sessionId").is_err()
+        {
+            return Some(err_resp(
+                ctx,
+                StatusCode::BAD_REQUEST,
+                "invalid_identifier",
+                "projectId and sessionId must be valid identifiers.",
+            ));
+        }
+        let db = Arc::clone(ctx.db);
+        let res = tokio::task::spawn_blocking(move || -> Result<Value, ErrTriple> {
+            let owned_paths = resolve_owned_paths(
+                &db,
+                &req.project_id,
+                &req.lease.plan_id,
+                &req.lease.slice_id,
+                &req.owned_paths,
+            )?;
+            let hub = hub_arc.lock().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "hub_lock_poisoned",
+                    "Remote work hub lock failed.".to_owned(),
+                )
+            })?;
+            let host_id = hub.config().host_id.clone();
+            hub.ensure_cloud_worker_eligible_for_lease(
+                &db,
+                &req.lease,
+                &req.project_id,
+                &req.required_capabilities,
+                now_ms,
+            )?;
+            check_db_scope_conflicts(&db, &host_id, &req.project_id, &owned_paths, now_ms)?;
+
+            let (plan_row, lease_row) = match req.plan.as_ref() {
+                Some(plan) => hub
+                    .record_approved_cloud_plan_and_issue_lease_verified(
+                        &db,
+                        plan,
+                        &req.lease,
+                        &req.project_id,
+                        &req.session_id,
+                        &owned_paths,
+                        now_ms,
+                    )
+                    .map_err(map_remote_ingress_triple)?,
+                None => {
+                    let lease_row = hub
+                        .issue_cloud_lease_for_existing_plan_verified(
+                            &db,
+                            &req.lease,
+                            &req.project_id,
+                            &req.session_id,
+                            &owned_paths,
+                            now_ms,
+                        )
+                        .map_err(map_remote_ingress_triple)?;
+                    let plan_row = db
+                        .get_remote_approved_plan(&host_id, &lease_row.plan_id)
+                        .map_err(db_err_to_triple)?
+                        .ok_or_else(|| {
+                            (
+                                StatusCode::NOT_FOUND,
+                                "plan_not_found",
+                                "Approved plan not found.".to_owned(),
+                            )
+                        })?;
+                    (plan_row, lease_row)
+                }
+            };
+            Ok(json!({
+                "plan": plan_row,
+                "lease": lease_json(&lease_row, Some(&plan_row), Vec::new()),
+                "isAfRunDone": HYBRID_QA_IS_AF_RUN_DONE,
+            }))
+        })
+        .await;
+        return Some(match res {
+            Ok(Ok(val)) => {
+                json_response_opts(StatusCode::CREATED, &val, ctx.csp_host, ctx.skip_csp)
+            }
+            Ok(Err(err)) => err_triple_resp(ctx, err),
+            Err(_) => err_resp(
+                ctx,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "task_failed",
+                "Failed to issue cloud work lease.",
+            ),
+        });
+    }
+
     if let Some(sub) = rest.strip_prefix("/leases/") {
         if let Some(lease_id) = sub.strip_suffix("/stop")
             && *method == Method::POST
@@ -814,24 +1115,19 @@ async fn handle_owner_remote_work(
             };
             let db = Arc::clone(ctx.db);
             let res = tokio::task::spawn_blocking(move || -> Result<Value, DbError> {
-                let mut hub = hub_arc.lock().map_err(|_| DbError::Conflict {
-                    code: "hub_lock_poisoned",
-                    message: "Remote work hub lock failed.".to_owned(),
-                })?;
-                let host_id = hub.config().host_id.clone();
+                let host_id = {
+                    let hub = hub_arc.lock().map_err(|_| DbError::Conflict {
+                        code: "hub_lock_poisoned",
+                        message: "Remote work hub lock failed.".to_owned(),
+                    })?;
+                    hub.config().host_id.clone()
+                };
                 let lease =
                     db.request_remote_work_lease_stop(&host_id, &lease_id, "host-owner", now_ms)?;
-                if !matches!(lease.state.as_str(), "leased" | "running") {
-                    hub.remove_lease_scope(&lease_id);
-                }
                 let plan = db.get_remote_approved_plan(&host_id, &lease.plan_id)?;
-                let owned = hub
-                    .get_lease_scope(&lease.lease_id)
-                    .map(|s| s.owned_paths)
-                    .unwrap_or_default();
-                let ev = hub.list_lease_evidence(&lease.lease_id);
+                let ev = db.list_remote_work_lease_evidence(&host_id, &lease.lease_id)?;
                 Ok(json!({
-                    "lease": lease_json(&lease, plan.as_ref(), owned, ev),
+                    "lease": lease_json(&lease, plan.as_ref(), ev),
                     "isAfRunDone": HYBRID_QA_IS_AF_RUN_DONE,
                 }))
             })
@@ -854,24 +1150,22 @@ async fn handle_owner_remote_work(
             };
             let db = Arc::clone(ctx.db);
             let res = tokio::task::spawn_blocking(move || -> Result<Option<Value>, DbError> {
-                let hub = hub_arc.lock().map_err(|_| DbError::Conflict {
-                    code: "hub_lock_poisoned",
-                    message: "Remote work hub lock failed.".to_owned(),
-                })?;
-                let host_id = hub.config().host_id.clone();
+                let host_id = {
+                    let hub = hub_arc.lock().map_err(|_| DbError::Conflict {
+                        code: "hub_lock_poisoned",
+                        message: "Remote work hub lock failed.".to_owned(),
+                    })?;
+                    hub.config().host_id.clone()
+                };
                 let Some(lease) = db.get_remote_work_lease(&host_id, &lease_id)? else {
                     return Ok(None);
                 };
                 let plan = db.get_remote_approved_plan(&host_id, &lease.plan_id)?;
                 let history = db.list_remote_work_lease_history(&host_id, &lease_id)?;
                 let responses = db.list_remote_work_lease_responses(&host_id, &lease_id)?;
-                let owned = hub
-                    .get_lease_scope(&lease.lease_id)
-                    .map(|s| s.owned_paths)
-                    .unwrap_or_default();
-                let ev = hub.list_lease_evidence(&lease.lease_id);
+                let ev = db.list_remote_work_lease_evidence(&host_id, &lease.lease_id)?;
                 Ok(Some(json!({
-                    "lease": lease_json(&lease, plan.as_ref(), owned, ev),
+                    "lease": lease_json(&lease, plan.as_ref(), ev),
                     "plan": plan,
                     "history": history,
                     "responses": responses,
@@ -909,6 +1203,7 @@ async fn handle_worker_lane(
     ctx: &Batch2Context<'_>,
     expected_scope: &str,
     lease_base_path: &str,
+    is_cloud_lane: bool,
 ) -> Option<Response<Full<Bytes>>> {
     let session = match require_worker_session(ctx, expected_scope) {
         Ok(s) => s,
@@ -925,8 +1220,58 @@ async fn handle_worker_lane(
     let b1 = ctx.as_batch1();
 
     let is_register = (expected_scope == REMOTE_SCOPE_QA_NODE && path == "/qa-node/capabilities")
-        || (expected_scope == REMOTE_SCOPE_WORKER_BUILD && path == "/workers/register");
+        || (expected_scope == REMOTE_SCOPE_WORKER_BUILD && path == "/workers/register")
+        || (expected_scope == REMOTE_SCOPE_CLOUD_WEB_CHECK && path == "/cloud-web/capabilities");
     if is_register && *method == Method::POST {
+        if is_cloud_lane {
+            let caps: SignedCloudCapabilities = match serde_json::from_slice(ctx.body) {
+                Ok(c) => c,
+                Err(err) => {
+                    return Some(err_resp(
+                        ctx,
+                        StatusCode::BAD_REQUEST,
+                        "invalid_worker_capabilities",
+                        &err.to_string(),
+                    ));
+                }
+            };
+            let db = Arc::clone(ctx.db);
+            let res = tokio::task::spawn_blocking(move || {
+                let mut hub = hub_arc.lock().map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "hub_lock_poisoned",
+                        "Remote work hub lock failed.".to_owned(),
+                    )
+                })?;
+                hub.register_cloud_capabilities(&db, &session, &caps, now_ms)
+            })
+            .await;
+            return Some(match res {
+                Ok(Ok(entry)) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({
+                        "nodeId": entry.node_id,
+                        "role": entry.role.as_str(),
+                        "hostKeyEpoch": entry.host_key_epoch,
+                        "capabilities": entry.capabilities,
+                        "allowedExecutors": entry.allowed_executors,
+                        "online": entry.is_online(now_ms),
+                        "expiresAtMs": entry.expires_at_ms,
+                        "isAfRunDone": HYBRID_QA_IS_AF_RUN_DONE,
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Ok(Err(err)) => err_triple_resp(ctx, err),
+                Err(_) => err_resp(
+                    ctx,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "task_failed",
+                    "Failed to register cloud capabilities.",
+                ),
+            });
+        }
         let caps: SignedWorkerCapabilities = match serde_json::from_slice(ctx.body) {
             Ok(c) => c,
             Err(err) => {
@@ -977,7 +1322,8 @@ async fn handle_worker_lane(
     }
 
     let is_heartbeat = (expected_scope == REMOTE_SCOPE_QA_NODE && path == "/qa-node/heartbeat")
-        || (expected_scope == REMOTE_SCOPE_WORKER_BUILD && path == "/workers/heartbeat");
+        || (expected_scope == REMOTE_SCOPE_WORKER_BUILD && path == "/workers/heartbeat")
+        || (expected_scope == REMOTE_SCOPE_CLOUD_WEB_CHECK && path == "/cloud-web/heartbeat");
     if is_heartbeat && *method == Method::POST {
         let req: WorkerHeartbeatRequest = if ctx.body.is_empty() {
             WorkerHeartbeatRequest {
@@ -1008,7 +1354,7 @@ async fn handle_worker_lane(
             ));
         }
         let db = Arc::clone(ctx.db);
-        let res = tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || -> Result<Value, ErrTriple> {
             let mut hub = hub_arc.lock().map_err(|_| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1016,22 +1362,29 @@ async fn handle_worker_lane(
                     "Remote work hub lock failed.".to_owned(),
                 )
             })?;
-            hub.heartbeat_worker(&db, &session, req.online, now_ms)
-        })
-        .await;
-        return Some(match res {
-            Ok(Ok(entry)) => json_response_opts(
-                StatusCode::OK,
-                &json!({
+            if is_cloud_lane {
+                let entry = hub.heartbeat_cloud_worker(&db, &session, req.online, now_ms)?;
+                Ok(json!({
                     "nodeId": entry.node_id,
                     "online": entry.is_online(now_ms),
                     "lastHeartbeatMs": entry.last_heartbeat_ms,
                     "expiresAtMs": entry.expires_at_ms,
                     "isAfRunDone": HYBRID_QA_IS_AF_RUN_DONE,
-                }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
+                }))
+            } else {
+                let entry = hub.heartbeat_worker(&db, &session, req.online, now_ms)?;
+                Ok(json!({
+                    "nodeId": entry.node_id,
+                    "online": entry.is_online(now_ms),
+                    "lastHeartbeatMs": entry.last_heartbeat_ms,
+                    "expiresAtMs": entry.expires_at_ms,
+                    "isAfRunDone": HYBRID_QA_IS_AF_RUN_DONE,
+                }))
+            }
+        })
+        .await;
+        return Some(match res {
+            Ok(Ok(val)) => json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp),
             Ok(Err(err)) => err_triple_resp(ctx, err),
             Err(_) => err_resp(
                 ctx,
@@ -1043,33 +1396,58 @@ async fn handle_worker_lane(
     }
 
     let is_status = (expected_scope == REMOTE_SCOPE_QA_NODE && path == "/qa-node/status")
-        || (expected_scope == REMOTE_SCOPE_WORKER_BUILD && path == "/workers/status");
+        || (expected_scope == REMOTE_SCOPE_WORKER_BUILD && path == "/workers/status")
+        || (expected_scope == REMOTE_SCOPE_CLOUD_WEB_CHECK && path == "/cloud-web/status");
     if is_status && *method == Method::GET {
         let db = Arc::clone(ctx.db);
         let res = tokio::task::spawn_blocking(move || -> Result<Value, DbError> {
-            let (host_id, cap) = {
+            let (host_id, registered, online, capabilities, allowed_executors) = {
                 let hub = hub_arc.lock().map_err(|_| DbError::Conflict {
                     code: "hub_lock_poisoned",
                     message: "Remote work hub lock failed.".to_owned(),
                 })?;
-                (
-                    hub.config().host_id.clone(),
-                    hub.get_worker_capability(session.device_id()),
-                )
+                if is_cloud_lane {
+                    let cap = hub.get_cloud_capability(session.device_id());
+                    (
+                        hub.config().host_id.clone(),
+                        cap.is_some(),
+                        cap.as_ref().is_some_and(|c| c.is_online(now_ms)),
+                        cap.as_ref()
+                            .and_then(|c| serde_json::to_value(&c.capabilities).ok()),
+                        cap.as_ref()
+                            .and_then(|c| serde_json::to_value(&c.allowed_executors).ok()),
+                    )
+                } else {
+                    let cap = hub.get_worker_capability(session.device_id());
+                    (
+                        hub.config().host_id.clone(),
+                        cap.is_some(),
+                        cap.as_ref().is_some_and(|c| c.is_online(now_ms)),
+                        cap.as_ref()
+                            .and_then(|c| serde_json::to_value(&c.capabilities).ok()),
+                        cap.as_ref()
+                            .and_then(|c| serde_json::to_value(&c.allowed_executors).ok()),
+                    )
+                }
             };
-            let leases = db
+            db.sweep_expired_remote_work_leases(&host_id, now_ms)?;
+            let active_leases = db
                 .list_remote_work_leases(&host_id, None)?
                 .into_iter()
-                .filter(|l| l.target_node_id == session.device_id())
+                .filter(|l| {
+                    l.target_node_id == session.device_id()
+                        && matches!(l.state.as_str(), "leased" | "running")
+                        && matches!(l.executor, RemoteLeaseExecutor::Cloud(_)) == is_cloud_lane
+                })
                 .count();
             Ok(json!({
                 "hostId": host_id,
                 "nodeId": session.device_id(),
-                "registered": cap.is_some(),
-                "online": cap.as_ref().is_some_and(|c| c.is_online(now_ms)),
-                "capabilities": cap.as_ref().map(|c| &c.capabilities),
-                "allowedExecutors": cap.as_ref().map(|c| &c.allowed_executors),
-                "assignedLeaseCount": leases,
+                "registered": registered,
+                "online": online,
+                "capabilities": capabilities,
+                "allowedExecutors": allowed_executors,
+                "assignedLeaseCount": active_leases,
                 "isAfRunDone": HYBRID_QA_IS_AF_RUN_DONE,
             }))
         })
@@ -1089,34 +1467,35 @@ async fn handle_worker_lane(
     if path == lease_base_path && *method == Method::GET {
         let db = Arc::clone(ctx.db);
         let res = tokio::task::spawn_blocking(move || -> Result<Value, DbError> {
-            let hub = hub_arc.lock().map_err(|_| DbError::Conflict {
-                code: "hub_lock_poisoned",
-                message: "Remote work hub lock failed.".to_owned(),
-            })?;
-            let host_id = hub.config().host_id.clone();
-            let plans: std::collections::BTreeMap<String, RemoteApprovedPlanRow> = db
+            let host_id = {
+                let hub = hub_arc.lock().map_err(|_| DbError::Conflict {
+                    code: "hub_lock_poisoned",
+                    message: "Remote work hub lock failed.".to_owned(),
+                })?;
+                hub.config().host_id.clone()
+            };
+            db.sweep_expired_remote_work_leases(&host_id, now_ms)?;
+            let plans: BTreeMap<String, RemoteApprovedPlanRow> = db
                 .list_remote_approved_plans(&host_id)?
                 .into_iter()
                 .map(|p| (p.plan_id.clone(), p))
                 .collect();
-            let items: Vec<Value> = db
+            let filtered: Vec<RemoteWorkLeaseRow> = db
                 .list_remote_work_leases(&host_id, None)?
                 .into_iter()
                 .filter(|l| {
                     l.target_node_id == session.device_id()
+                        && matches!(l.executor, RemoteLeaseExecutor::Cloud(_)) == is_cloud_lane
                         && plans
                             .get(&l.plan_id)
                             .is_some_and(|p| session.allows_project(&p.project_id))
                 })
-                .map(|l| {
-                    let owned = hub
-                        .get_lease_scope(&l.lease_id)
-                        .map(|s| s.owned_paths)
-                        .unwrap_or_default();
-                    let ev = hub.list_lease_evidence(&l.lease_id);
-                    lease_json(&l, plans.get(&l.plan_id), owned, ev)
-                })
                 .collect();
+            let mut items = Vec::with_capacity(filtered.len());
+            for l in &filtered {
+                let ev = db.list_remote_work_lease_evidence(&host_id, &l.lease_id)?;
+                items.push(lease_json(l, plans.get(&l.plan_id), ev));
+            }
             Ok(json!({
                 "hostId": host_id,
                 "nodeId": session.device_id(),
@@ -1156,51 +1535,29 @@ async fn handle_worker_lane(
         (None, &Method::GET) => {
             let db = Arc::clone(ctx.db);
             let res = tokio::task::spawn_blocking(move || -> Result<Value, ErrTriple> {
-                let hub = hub_arc.lock().map_err(|_| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "hub_lock_poisoned",
-                        "Remote work hub lock failed.".to_owned(),
-                    )
-                })?;
-                let host_id = hub.config().host_id.clone();
-                let lease = db
-                    .get_remote_work_lease(&host_id, &lease_id)
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?
-                    .ok_or_else(|| {
+                let host_id = {
+                    let hub = hub_arc.lock().map_err(|_| {
                         (
-                            StatusCode::NOT_FOUND,
-                            "lease_not_found",
-                            "Work lease not found.".to_owned(),
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "hub_lock_poisoned",
+                            "Remote work hub lock failed.".to_owned(),
                         )
                     })?;
-                if lease.target_node_id != session.device_id() {
-                    return Err((
-                        StatusCode::FORBIDDEN,
-                        "lease_node_mismatch",
-                        "Work lease is assigned to a different node.".to_owned(),
-                    ));
-                }
-                let plan = db
-                    .get_remote_approved_plan(&host_id, &lease.plan_id)
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?;
-                if plan
-                    .as_ref()
-                    .is_some_and(|p| !session.allows_project(&p.project_id))
-                {
-                    return Err((
-                        StatusCode::FORBIDDEN,
-                        "project_scope_denied",
-                        "Work lease project is outside session scope.".to_owned(),
-                    ));
-                }
-                let owned = hub
-                    .get_lease_scope(&lease.lease_id)
-                    .map(|s| s.owned_paths)
-                    .unwrap_or_default();
-                let ev = hub.list_lease_evidence(&lease.lease_id);
+                    hub.config().host_id.clone()
+                };
+                let (lease, plan) = verify_worker_lease_access(
+                    &db,
+                    &host_id,
+                    &lease_id,
+                    &session,
+                    is_cloud_lane,
+                    now_ms,
+                )?;
+                let ev = db
+                    .list_remote_work_lease_evidence(&host_id, &lease.lease_id)
+                    .map_err(db_err_to_triple)?;
                 Ok(json!({
-                    "lease": lease_json(&lease, plan.as_ref(), owned, ev),
+                    "lease": lease_json(&lease, Some(&plan), ev),
                     "isAfRunDone": HYBRID_QA_IS_AF_RUN_DONE,
                 }))
             })
@@ -1218,42 +1575,46 @@ async fn handle_worker_lane(
         }
         (Some("ack"), &Method::POST) => {
             let db = Arc::clone(ctx.db);
-            let res = tokio::task::spawn_blocking(move || -> Result<Value, DbError> {
+            let res = tokio::task::spawn_blocking(move || -> Result<Value, ErrTriple> {
                 let host_id = {
-                    let hub = hub_arc.lock().map_err(|_| DbError::Conflict {
-                        code: "hub_lock_poisoned",
-                        message: "Remote work hub lock failed.".to_owned(),
+                    let hub = hub_arc.lock().map_err(|_| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "hub_lock_poisoned",
+                            "Remote work hub lock failed.".to_owned(),
+                        )
                     })?;
                     hub.config().host_id.clone()
                 };
-                let lease = db.start_remote_work_lease(
+                let (_existing, plan) = verify_worker_lease_access(
+                    &db,
                     &host_id,
                     &lease_id,
-                    session.device_id(),
-                    session.device_key_epoch(),
+                    &session,
+                    is_cloud_lane,
                     now_ms,
                 )?;
-                let plan = db.get_remote_approved_plan(&host_id, &lease.plan_id)?;
-                let (owned, ev) = hub_arc
-                    .lock()
-                    .map(|hub| {
-                        (
-                            hub.get_lease_scope(&lease.lease_id)
-                                .map(|s| s.owned_paths)
-                                .unwrap_or_default(),
-                            hub.list_lease_evidence(&lease.lease_id),
-                        )
-                    })
-                    .unwrap_or_default();
+                let lease = db
+                    .start_remote_work_lease(
+                        &host_id,
+                        &lease_id,
+                        session.device_id(),
+                        session.device_key_epoch(),
+                        now_ms,
+                    )
+                    .map_err(db_err_to_triple)?;
+                let ev = db
+                    .list_remote_work_lease_evidence(&host_id, &lease.lease_id)
+                    .map_err(db_err_to_triple)?;
                 Ok(json!({
-                    "lease": lease_json(&lease, plan.as_ref(), owned, ev),
+                    "lease": lease_json(&lease, Some(&plan), ev),
                     "isAfRunDone": HYBRID_QA_IS_AF_RUN_DONE,
                 }))
             })
             .await;
             Some(match res {
                 Ok(Ok(val)) => json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp),
-                Ok(Err(err)) => db_error_response(err, &b1),
+                Ok(Err(err)) => err_triple_resp(ctx, err),
                 Err(_) => err_resp(
                     ctx,
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1276,31 +1637,26 @@ async fn handle_worker_lane(
             };
             let db = Arc::clone(ctx.db);
             let res = tokio::task::spawn_blocking(move || -> Result<Value, ErrTriple> {
-                let mut hub = hub_arc.lock().map_err(|_| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "hub_lock_poisoned",
-                        "Remote work hub lock failed.".to_owned(),
-                    )
-                })?;
-                let host_id = hub.config().host_id.clone();
-                let lease = db
-                    .get_remote_work_lease(&host_id, &lease_id)
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "db_error", e.to_string()))?
-                    .ok_or_else(|| {
+                let host_id = {
+                    let hub = hub_arc.lock().map_err(|_| {
                         (
-                            StatusCode::NOT_FOUND,
-                            "lease_not_found",
-                            "Work lease not found.".to_owned(),
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "hub_lock_poisoned",
+                            "Remote work hub lock failed.".to_owned(),
                         )
                     })?;
-                if lease.target_node_id != session.device_id() {
-                    return Err((
-                        StatusCode::FORBIDDEN,
-                        "lease_node_mismatch",
-                        "Work lease is assigned to a different node.".to_owned(),
-                    ));
-                }
+                    hub.config().host_id.clone()
+                };
+                db.sweep_expired_remote_work_leases(&host_id, now_ms)
+                    .map_err(db_err_to_triple)?;
+                let (lease, _plan) = verify_worker_lease_access(
+                    &db,
+                    &host_id,
+                    &lease_id,
+                    &session,
+                    is_cloud_lane,
+                    now_ms,
+                )?;
                 if !matches!(lease.state.as_str(), "leased" | "running")
                     || lease.stop_requested
                     || now_ms >= lease.expires_at_ms
@@ -1330,7 +1686,9 @@ async fn handle_worker_lane(
                             .to_owned(),
                     ));
                 }
-                let (job_used, total_used) = hub.evidence_usage_bytes(&lease_id);
+                let usage = db
+                    .remote_work_evidence_usage_bytes(&host_id, &lease_id, now_ms)
+                    .map_err(db_err_to_triple)?;
                 let evidence = match (req.reservation.as_ref(), req.chunk_header.as_ref()) {
                     (Some(resv), chunk_opt) => {
                         if resv.lease_id != lease_id
@@ -1350,8 +1708,8 @@ async fn handle_worker_lane(
                         })?;
                         validate_evidence_budgets(
                             resv.file_bytes,
-                            job_used.max(resv.job_used_bytes),
-                            total_used.max(resv.total_used_bytes),
+                            usage.job_used_bytes.max(resv.job_used_bytes),
+                            usage.total_active_used_bytes.max(resv.total_used_bytes),
                             resv.available_free_bytes,
                         )
                         .map_err(|e| {
@@ -1395,20 +1753,22 @@ async fn handle_worker_lane(
                                 "Evidence reservation requires chunkHeader.fileSha256.".to_owned(),
                             ));
                         }
-                        RecordedLeaseEvidence {
-                            upload_id: resv.upload_id.clone(),
-                            lease_id: lease_id.clone(),
-                            coordinator_host_id: host_id.clone(),
-                            auth_session_id: session.connection_id().to_owned(),
-                            node_id: session.device_id().to_owned(),
-                            artifact_rel_path: resv.artifact_rel_path.clone(),
+                        db.record_remote_work_lease_evidence(RecordRemoteWorkLeaseEvidenceInput {
+                            host_id: &host_id,
+                            lease_id: &lease_id,
+                            upload_id: &resv.upload_id,
+                            coordinator_host_id: &host_id,
+                            auth_session_id: session.connection_id(),
+                            node_id: session.device_id(),
+                            artifact_rel_path: &resv.artifact_rel_path,
                             file_bytes: resv.file_bytes,
-                            file_sha256: file_sha,
+                            file_sha256: &file_sha,
                             chunk_count,
-                            commit_sha: lease.commit_sha.clone(),
-                            bundle_sha256: lease.bundle_sha256.clone(),
+                            commit_sha: &lease.commit_sha,
+                            bundle_sha256: &lease.bundle_sha256,
                             recorded_at_ms: now_ms,
-                        }
+                        })
+                        .map_err(db_err_to_triple)?
                     }
                     _ => {
                         return Err((
@@ -1418,7 +1778,6 @@ async fn handle_worker_lane(
                         ));
                     }
                 };
-                hub.record_lease_evidence(evidence.clone())?;
                 Ok(json!({
                     "evidence": evidence,
                     "isAfRunDone": HYBRID_QA_IS_AF_RUN_DONE,
@@ -1499,6 +1858,14 @@ async fn handle_worker_lane(
                 ));
             }
             let qa_completion_raw = body.get("qaCompletion").map(Value::to_string);
+            if is_cloud_lane && qa_completion_raw.is_some() {
+                return Some(err_resp(
+                    ctx,
+                    StatusCode::FORBIDDEN,
+                    "qa_completion_rejected",
+                    "Cloud web check lease cannot submit Mac qaCompletion payload.",
+                ));
+            }
             let parsed_qa = match qa_completion_raw.as_deref() {
                 Some(raw) => match parse_qa_completion_payload_strict(raw) {
                     Ok(payload) => Some(payload),
@@ -1548,116 +1915,106 @@ async fn handle_worker_lane(
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             let db = Arc::clone(ctx.db);
-            let res = tokio::task::spawn_blocking(
-                move || -> Result<Value, Result<DbError, ErrTriple>> {
-                    let host_id = {
-                        let hub = hub_arc.lock().map_err(|_| {
-                            Err((
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "hub_lock_poisoned",
-                                "Remote work hub lock failed.".to_owned(),
-                            ))
-                        })?;
-                        hub.config().host_id.clone()
-                    };
-                    let existing = db
-                        .get_remote_work_lease(&host_id, &lease_id)
-                        .map_err(Ok)?
-                        .ok_or_else(|| {
-                            Err((
-                                StatusCode::NOT_FOUND,
-                                "lease_not_found",
-                                "Work lease not found.".to_owned(),
-                            ))
-                        })?;
-                    if existing.target_node_id != session.device_id() {
-                        return Err(Err((
+            let res = tokio::task::spawn_blocking(move || -> Result<Value, ErrTriple> {
+                let host_id = {
+                    let hub = hub_arc.lock().map_err(|_| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "hub_lock_poisoned",
+                            "Remote work hub lock failed.".to_owned(),
+                        )
+                    })?;
+                    hub.config().host_id.clone()
+                };
+                let (existing, plan) = verify_worker_lease_access(
+                    &db,
+                    &host_id,
+                    &lease_id,
+                    &session,
+                    is_cloud_lane,
+                    now_ms,
+                )?;
+                if let Some(ref commit) = claimed_commit
+                    && commit != &existing.commit_sha
+                {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "commit_sha_mismatch",
+                        "Result commitSha does not match approved lease commitSha.".to_owned(),
+                    ));
+                }
+                if let Some(ref bundle) = claimed_bundle
+                    && bundle != &existing.bundle_sha256
+                {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "bundle_sha_mismatch",
+                        "Result bundleSha256 does not match approved lease bundleSha256."
+                            .to_owned(),
+                    ));
+                }
+                if let Some(ref sid) = claimed_session
+                    && sid != &existing.session_id
+                {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "lease_session_mismatch",
+                        "Result sessionId does not match lease origin session.".to_owned(),
+                    ));
+                }
+                if let Some(ref qa) = parsed_qa {
+                    let RemoteLeaseExecutor::Mac(mac_exec) = existing.executor else {
+                        return Err((
                             StatusCode::FORBIDDEN,
-                            "lease_node_mismatch",
-                            "Work lease is assigned to a different node.".to_owned(),
-                        )));
-                    }
-                    if let Some(ref commit) = claimed_commit
-                        && commit != &existing.commit_sha
-                    {
-                        return Err(Err((
-                            StatusCode::FORBIDDEN,
-                            "commit_sha_mismatch",
-                            "Result commitSha does not match approved lease commitSha.".to_owned(),
-                        )));
-                    }
-                    if let Some(ref bundle) = claimed_bundle
-                        && bundle != &existing.bundle_sha256
-                    {
-                        return Err(Err((
-                            StatusCode::FORBIDDEN,
-                            "bundle_sha_mismatch",
-                            "Result bundleSha256 does not match approved lease bundleSha256."
+                            "qa_completion_rejected",
+                            "Cloud web check lease cannot submit Mac qaCompletion payload."
                                 .to_owned(),
-                        )));
-                    }
-                    if let Some(ref sid) = claimed_session
-                        && sid != &existing.session_id
+                        ));
+                    };
+                    if qa.lease_id != lease_id
+                        || qa.node_id != session.device_id()
+                        || qa.executor != mac_exec
+                        || qa.evidence_sha256 != result_sha256
+                        || qa.passed != passed
                     {
-                        return Err(Err((
-                            StatusCode::FORBIDDEN,
-                            "lease_session_mismatch",
-                            "Result sessionId does not match lease origin session.".to_owned(),
-                        )));
-                    }
-                    if let Some(ref qa) = parsed_qa
-                        && (qa.lease_id != lease_id
-                            || qa.node_id != session.device_id()
-                            || qa.executor != existing.executor
-                            || qa.evidence_sha256 != result_sha256
-                            || qa.passed != passed)
-                    {
-                        return Err(Err((
+                        return Err((
                             StatusCode::FORBIDDEN,
                             "qa_completion_mismatch",
                             "qaCompletion payload does not match lease or result fields."
                                 .to_owned(),
-                        )));
+                        ));
                     }
-                    let expected_session = existing.session_id.clone();
-                    let outcome = db
-                        .submit_remote_work_lease_result(SubmitRemoteWorkLeaseResultInput {
-                            host_id: &host_id,
-                            lease_id: &lease_id,
-                            expected_session_id: &expected_session,
-                            node_id: session.device_id(),
-                            node_key_epoch: session.device_key_epoch(),
-                            response_id: &response_id,
-                            result_sha256: &result_sha256,
-                            passed,
-                            is_af_run_done: false,
-                            now_ms,
-                        })
-                        .map_err(Ok)?;
-                    let plan = db
-                        .get_remote_approved_plan(&host_id, &outcome.lease.plan_id)
-                        .map_err(Ok)?;
-                    let (owned, ev) = hub_arc
-                        .lock()
-                        .map(|mut hub| {
-                            hub.remove_lease_scope(&lease_id);
-                            (Vec::new(), hub.list_lease_evidence(&lease_id))
-                        })
-                        .unwrap_or_default();
-                    Ok(json!({
-                        "disposition": outcome.disposition,
-                        "eventSeq": outcome.event_seq,
-                        "evidenceCount": ev.len(),
-                        "lease": lease_json(&outcome.lease, plan.as_ref(), owned, ev),
-                        "isAfRunDone": HYBRID_QA_IS_AF_RUN_DONE,
-                    }))
-                },
-            )
+                }
+                let expected_session = existing.session_id.clone();
+                let outcome = db
+                    .submit_remote_work_lease_result(SubmitRemoteWorkLeaseResultInput {
+                        host_id: &host_id,
+                        lease_id: &lease_id,
+                        expected_session_id: &expected_session,
+                        node_id: session.device_id(),
+                        node_key_epoch: session.device_key_epoch(),
+                        response_id: &response_id,
+                        result_sha256: &result_sha256,
+                        passed,
+                        is_af_run_done: false,
+                        now_ms,
+                    })
+                    .map_err(db_err_to_triple)?;
+                let ev = db
+                    .list_remote_work_lease_evidence(&host_id, &lease_id)
+                    .map_err(db_err_to_triple)?;
+                Ok(json!({
+                    "disposition": outcome.disposition,
+                    "eventSeq": outcome.event_seq,
+                    "evidenceCount": ev.len(),
+                    "lease": lease_json(&outcome.lease, Some(&plan), ev),
+                    "isAfRunDone": HYBRID_QA_IS_AF_RUN_DONE,
+                }))
+            })
             .await;
             Some(match res {
                 Ok(Ok(val)) => json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp),
-                Ok(Err(Ok(db_err))) => db_error_response(db_err, &b1),
-                Ok(Err(Err(triple))) => err_triple_resp(ctx, triple),
+                Ok(Err(err)) => err_triple_resp(ctx, err),
                 Err(_) => err_resp(
                     ctx,
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1668,18 +2025,6 @@ async fn handle_worker_lane(
         }
         _ => None,
     }
-}
-
-fn active_lease_ids_on_db(
-    db: &af_desk_db::DeskDb,
-    host_id: &str,
-) -> Result<BTreeSet<String>, DbError> {
-    Ok(db
-        .list_remote_work_leases(host_id, None)?
-        .into_iter()
-        .filter(|l| matches!(l.state.as_str(), "leased" | "running"))
-        .map(|l| l.lease_id)
-        .collect())
 }
 
 fn map_remote_ingress_triple(err: RemoteIngressError) -> ErrTriple {

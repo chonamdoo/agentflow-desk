@@ -1,6 +1,8 @@
 pub use af_desk_db_access::remote_trust::*;
 
-use af_protocol::hybrid_worker::{OwnerApprovedPlan, WorkerTaskLease};
+use af_protocol::hybrid_worker::{
+    CloudWebTaskLease, OwnerApprovedCloudPlan, OwnerApprovedPlan, WorkerTaskLease,
+};
 use af_protocol::remote::{
     ApprovedDeviceRecord, REMOTE_P256_PUBKEY_LEN, REMOTE_TICKET_ID_LEN, REMOTE_X25519_KEY_LEN,
 };
@@ -159,6 +161,119 @@ impl DeskDb {
         now_ms: u64,
     ) -> Result<RemoteApprovedPlanRow, crate::DbError> {
         AccessDb(&self.handle).record_remote_approved_plan(host_id, plan, now_ms)
+    }
+
+    pub fn record_remote_approved_plan_and_issue_lease_with_paths(
+        &self,
+        host_id: &str,
+        plan: &OwnerApprovedPlan,
+        lease: &WorkerTaskLease,
+        expected_project_id: &str,
+        session_id: &str,
+        owned_paths: &[String],
+        now_ms: u64,
+    ) -> Result<(RemoteApprovedPlanRow, RemoteWorkLeaseRow), crate::DbError> {
+        AccessDb(&self.handle).record_remote_approved_plan_and_issue_lease_with_paths(
+            host_id,
+            plan,
+            lease,
+            expected_project_id,
+            session_id,
+            owned_paths,
+            now_ms,
+        )
+    }
+
+    pub fn issue_remote_work_lease_with_paths(
+        &self,
+        host_id: &str,
+        lease: &WorkerTaskLease,
+        expected_project_id: &str,
+        session_id: &str,
+        owned_paths: &[String],
+        now_ms: u64,
+    ) -> Result<RemoteWorkLeaseRow, crate::DbError> {
+        AccessDb(&self.handle).issue_remote_work_lease_with_paths(
+            host_id,
+            lease,
+            expected_project_id,
+            session_id,
+            owned_paths,
+            now_ms,
+        )
+    }
+
+    pub fn record_remote_approved_cloud_plan(
+        &self,
+        host_id: &str,
+        plan: &OwnerApprovedCloudPlan,
+        now_ms: u64,
+    ) -> Result<RemoteApprovedPlanRow, crate::DbError> {
+        AccessDb(&self.handle).record_remote_approved_cloud_plan(host_id, plan, now_ms)
+    }
+
+    pub fn record_remote_approved_cloud_plan_and_issue_lease(
+        &self,
+        host_id: &str,
+        plan: &OwnerApprovedCloudPlan,
+        lease: &CloudWebTaskLease,
+        expected_project_id: &str,
+        session_id: &str,
+        owned_paths: &[String],
+        now_ms: u64,
+    ) -> Result<(RemoteApprovedPlanRow, RemoteWorkLeaseRow), crate::DbError> {
+        AccessDb(&self.handle).record_remote_approved_cloud_plan_and_issue_lease(
+            host_id,
+            plan,
+            lease,
+            expected_project_id,
+            session_id,
+            owned_paths,
+            now_ms,
+        )
+    }
+
+    pub fn issue_remote_cloud_work_lease(
+        &self,
+        host_id: &str,
+        lease: &CloudWebTaskLease,
+        expected_project_id: &str,
+        session_id: &str,
+        owned_paths: &[String],
+        now_ms: u64,
+    ) -> Result<RemoteWorkLeaseRow, crate::DbError> {
+        AccessDb(&self.handle).issue_remote_cloud_work_lease(
+            host_id,
+            lease,
+            expected_project_id,
+            session_id,
+            owned_paths,
+            now_ms,
+        )
+    }
+
+    pub fn record_remote_work_lease_evidence(
+        &self,
+        input: RecordRemoteWorkLeaseEvidenceInput<'_>,
+    ) -> Result<RemoteWorkLeaseEvidenceRow, crate::DbError> {
+        AccessDb(&self.handle).record_remote_work_lease_evidence(input)
+    }
+
+    pub fn list_remote_work_lease_evidence(
+        &self,
+        host_id: &str,
+        lease_id: &str,
+    ) -> Result<Vec<RemoteWorkLeaseEvidenceRow>, crate::DbError> {
+        AccessDb(&self.handle).list_remote_work_lease_evidence(host_id, lease_id)
+    }
+
+    pub fn remote_work_evidence_usage_bytes(
+        &self,
+        host_id: &str,
+        lease_id: &str,
+        now_ms: u64,
+    ) -> Result<RemoteWorkEvidenceUsage, crate::DbError> {
+        AccessDb(&self.handle).remote_work_evidence_usage_bytes(host_id, lease_id, now_ms)
     }
 
     pub fn record_remote_approved_plan_and_issue_lease(
