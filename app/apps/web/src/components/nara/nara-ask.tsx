@@ -35,6 +35,38 @@ export function AskCardHeader({ className, ...props }: React.ComponentProps<"div
   );
 }
 
+export function AskCheckFirstButton({
+  onClick,
+  loading = false,
+  disabled = false,
+  variant = "card",
+  className,
+}: {
+  onClick?: () => void;
+  loading?: boolean;
+  disabled?: boolean;
+  variant?: "card" | "dock";
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled || loading}
+      aria-busy={loading || undefined}
+      data-testid="nara-ask-check-first"
+      className={cn(
+        variant === "dock"
+          ? "nara-qsn nara-focus-inset"
+          : "nara-focus-inset inline-flex min-h-[var(--sz-control-md)] items-center justify-center rounded-[var(--r-md)] bg-[var(--action)] px-[var(--s4u)] text-[length:var(--t-body)] font-semibold text-[var(--action-ink)] disabled:cursor-default disabled:opacity-60",
+        className,
+      )}
+    >
+      {loading ? "확인 중…" : "먼저 확인하기"}
+    </button>
+  );
+}
+
 export function AskCardActions({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
@@ -245,14 +277,7 @@ export function NaraAsk({
             <span className="h-9 w-20 rounded-[var(--r-md)] bg-[var(--s2)]" />
           </>
         ) : unknownOutcome ? (
-          <button
-            type="button"
-            onClick={onCheckFirst}
-            data-testid="nara-ask-check-first"
-            className="nara-focus-inset inline-flex min-h-9 items-center rounded-[var(--r-md)] bg-[var(--action)] px-4 text-[length:var(--t-body)] font-semibold text-[var(--action-ink)]"
-          >
-            먼저 확인하기
-          </button>
+          <AskCheckFirstButton onClick={onCheckFirst} />
         ) : (
           <>
             {onSecondary && (

@@ -1,14 +1,28 @@
-import type { ItemOf, RuntimeResponse, Snapshot } from "@codeden/contracts";
+import type { ItemOf, RuntimeResponse } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { MessageCircleQuestion } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
+  beginQuestionOutcomeCheck,
+  beginQuestionSubmission,
   classifyRespondError,
+  clearQuestionOutcome,
+  endQuestionOutcomeCheck,
+  endQuestionSubmission,
   fromUserQuestionItem,
+  isUncertainQuestionOutcomeError,
+  markQuestionOutcomeUncertain,
   NaraQuestionAnsweredSummary,
   NaraQuestionClosedNotice,
   NaraQuestionDock,
+  patchInboxRequestStatus,
+  QUESTION_STILL_OPEN_NOTICE,
+  questionOutcomeKey,
+  recheckRespondQuestionOutcome,
+  updateQuestionOutcomeEntry,
+  useQuestionOutcomeEntry,
+  useQuestionSubmissionPending,
 } from "@/components/nara";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
@@ -36,61 +50,171 @@ export function QuestionCard({
   const queryClient = useQueryClient();
   const readOnlyReason = useReadOnlyReason();
   const offline = useClientDisconnected();
-  const inFlightRef = useRef(false);
+  const questionScopeKey = questionOutcomeKey(sessionId, `respond:${item.requestId}`);
+  const outcomeEntry = useQuestionOutcomeEntry(questionScopeKey);
+  const submissionPending = useQuestionSubmissionPending(questionScopeKey);
+  const currentScopeKeyRef = useRef(questionScopeKey);
+  currentScopeKeyRef.current = questionScopeKey;
+  const [syncedScopeKey, setSyncedScopeKey] = useState(questionScopeKey);
   const [closed, setClosed] = useState(false);
-  const payload = useMemo(() => fromUserQuestionItem(item), [item]);
-  const pending = item.status === "in_progress";
+  const [openNotice, setOpenNotice] = useState<string | null>(null);
+  const [errorText, setErrorText] = useState<string | null>(null);
+  const [checkedItem, setCheckedItem] = useState<{
+    readonly scopeKey: string;
+    readonly item: ItemOf<"user_question">;
+  } | null>(null);
+  const [settledScopeKey, setSettledScopeKey] = useState<string | null>(null);
+
+  if (syncedScopeKey !== questionScopeKey) {
+    setSyncedScopeKey(questionScopeKey);
+    setClosed(false);
+    setOpenNotice(null);
+    setErrorText(null);
+    setCheckedItem(null);
+    setSettledScopeKey(null);
+  }
+
+  const effectiveItem =
+    item.status !== "in_progress"
+      ? item
+      : checkedItem && checkedItem.scopeKey === questionScopeKey
+        ? checkedItem.item
+        : item;
+  const payload = useMemo(() => fromUserQuestionItem(effectiveItem), [effectiveItem]);
+  const pending = effectiveItem.status === "in_progress";
   const isClosed = closedProp || closed;
+  const unknownOutcome = outcomeEntry !== null;
+  const checkFirstState = outcomeEntry?.state ?? "idle";
+  const checkFirstMessage = unknownOutcome ? outcomeEntry.message : openNotice;
 
   const submit = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: (response: RuntimeResponse) => {
+    mutationFn: ({
+      targetSessionId,
+      targetRequestId,
+      response,
+    }: {
+      targetScopeKey: string;
+      targetSessionId: string;
+      targetRequestId: string;
+      response: RuntimeResponse;
+    }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return client.respond(sessionId, item.requestId, response);
+      return client.respond(targetSessionId, targetRequestId, response);
     },
-    onSuccess: () => {
-      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-        s
-          ? {
-              ...s,
-              inbox: s.inbox.map((entry) =>
-                entry.sessionId === sessionId &&
-                entry.requestId === item.requestId &&
-                entry.status === "open"
-                  ? { ...entry, status: "resolved" }
-                  : entry,
-              ),
-            }
-          : s,
-      );
-      void queryClient.invalidateQueries({ queryKey: snapshotKey });
-      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+    onMutate: ({ targetScopeKey }) => {
+      if (currentScopeKeyRef.current !== targetScopeKey) return;
+      setErrorText(null);
+      setOpenNotice(null);
     },
-    onError: (e) => {
+    onSuccess: (_data, { targetScopeKey, targetSessionId, targetRequestId }) => {
+      clearQuestionOutcome(targetScopeKey);
+      patchInboxRequestStatus(queryClient, targetSessionId, targetRequestId, "resolved");
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
-      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ["session", targetSessionId] });
+      if (currentScopeKeyRef.current === targetScopeKey) {
+        setSettledScopeKey(targetScopeKey);
+      }
+    },
+    onError: (e, { targetScopeKey, targetSessionId }) => {
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      void queryClient.invalidateQueries({ queryKey: ["session", targetSessionId] });
       const kind = classifyRespondError(e);
       if (kind === "already_settled" || kind === "turn_not_active") {
-        setClosed(true);
+        clearQuestionOutcome(targetScopeKey);
+        if (currentScopeKeyRef.current === targetScopeKey) {
+          setClosed(true);
+          setOpenNotice(null);
+        }
         return;
+      }
+      if (isUncertainQuestionOutcomeError(e)) {
+        markQuestionOutcomeUncertain(targetScopeKey);
+        if (currentScopeKeyRef.current === targetScopeKey) {
+          setErrorText(null);
+          setOpenNotice(null);
+        }
+        return;
+      }
+      if (currentScopeKeyRef.current === targetScopeKey) {
+        setErrorText(e.message);
       }
       toast.error("Couldn't send your answer", { description: e.message });
     },
-    onSettled: () => {
-      inFlightRef.current = false;
+    onSettled: (_data, _error, { targetScopeKey }) => {
+      endQuestionSubmission(targetScopeKey);
     },
   });
+
+  const handleCheckFirst = async () => {
+    const targetScopeKey = questionScopeKey;
+    const targetSessionId = sessionId;
+    const targetItemId = item.id;
+    const targetRequestId = item.requestId;
+    const generation = beginQuestionOutcomeCheck(targetScopeKey);
+    if (generation === null) return;
+    if (currentScopeKeyRef.current === targetScopeKey) {
+      setOpenNotice(null);
+    }
+    try {
+      const result = await recheckRespondQuestionOutcome({
+        client,
+        queryClient,
+        sessionId: targetSessionId,
+        itemId: targetItemId,
+        requestId: targetRequestId,
+        lang,
+      });
+      if (result.kind === "settled") {
+        const cleared = clearQuestionOutcome(targetScopeKey, generation);
+        if (cleared && currentScopeKeyRef.current === targetScopeKey) {
+          if (result.item) {
+            setCheckedItem({ scopeKey: targetScopeKey, item: result.item });
+          }
+          setOpenNotice(null);
+        }
+        return;
+      }
+      if (result.kind === "missing") {
+        const cleared = clearQuestionOutcome(targetScopeKey, generation);
+        if (cleared && currentScopeKeyRef.current === targetScopeKey) {
+          setClosed(true);
+          setOpenNotice(null);
+        }
+        return;
+      }
+      if (result.kind === "open") {
+        const cleared = clearQuestionOutcome(targetScopeKey, generation);
+        if (cleared && currentScopeKeyRef.current === targetScopeKey) {
+          setOpenNotice(QUESTION_STILL_OPEN_NOTICE);
+        }
+        return;
+      }
+      updateQuestionOutcomeEntry(targetScopeKey, generation, {
+        state: "error",
+        message: result.message,
+      });
+    } finally {
+      endQuestionOutcomeCheck(targetScopeKey);
+    }
+  };
 
   if (!pending) {
     return (
       <NaraQuestionAnsweredSummary
         payload={payload}
-        answers={item.answers ?? {}}
-        status={item.status === "completed" ? "completed" : item.status === "declined" ? "declined" : "cancelled"}
-        decidedBy={item.decidedBy}
+        answers={effectiveItem.answers ?? {}}
+        status={
+          effectiveItem.status === "completed"
+            ? "completed"
+            : effectiveItem.status === "declined"
+              ? "declined"
+              : "cancelled"
+        }
+        decidedBy={effectiveItem.decidedBy}
       />
     );
   }
@@ -113,21 +237,33 @@ export function QuestionCard({
     );
   }
 
+  const isBusyForCurrent = submissionPending || settledScopeKey === questionScopeKey;
+
   const sendResponse = (response: RuntimeResponse) => {
-    if (inFlightRef.current || submit.isPending || submit.isSuccess || readOnlyReason || offline) {
+    if (isBusyForCurrent || unknownOutcome || readOnlyReason || offline) {
       return;
     }
-    inFlightRef.current = true;
-    submit.mutate(response);
+    if (!beginQuestionSubmission(questionScopeKey)) return;
+    submit.mutate({
+      targetScopeKey: questionScopeKey,
+      targetSessionId: sessionId,
+      targetRequestId: item.requestId,
+      response,
+    });
   };
 
   return (
     <NaraQuestionDock
       payload={payload}
       mode="standalone"
-      pending={submit.isPending || submit.isSuccess}
+      pending={isBusyForCurrent}
       offline={offline}
       disabledReason={readOnlyReason}
+      errorText={errorText}
+      unknownOutcome={unknownOutcome}
+      checkFirstState={checkFirstState}
+      checkFirstMessage={checkFirstMessage}
+      onCheckFirst={() => void handleCheckFirst()}
       onSubmit={(answers) => sendResponse({ kind: "answer", answers })}
       onCancel={item.mcpServer ? () => sendResponse({ kind: "cancel" }) : undefined}
     />
