@@ -966,6 +966,22 @@ impl AuthCheckCoordinator {
         }
     }
 
+    pub fn clear_pin_at_generation(&self, account_id: &str, generation: i64) {
+        if let Ok(mut guard) = self.trackers.lock() {
+            let entry = guard.entry(account_id.to_string()).or_default();
+            entry.current_generation = generation;
+            entry.backoff_attempt = 0;
+            entry.next_retry_at = None;
+            entry.last_committed = None;
+            entry.pinned_subject = None;
+            entry.pinned_org = None;
+            entry.offline = false;
+        }
+        if let Ok(mut map) = self.in_flight.lock() {
+            map.retain(|k, _| k.account_id != account_id);
+        }
+    }
+
     pub fn pin_expected_identity(
         &self,
         account_id: &str,
