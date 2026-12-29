@@ -8,6 +8,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -91,7 +92,7 @@ class NotificationDeepLinkRealServerE2eTest {
             )
             val deadlineMs = System.currentTimeMillis() + 45_000L
             while (System.currentTimeMillis() < deadlineMs) {
-                if (hasAnyText("홈") && !hasAnyText("코드가 같습니다") && !hasAnyText("대화로")) {
+                if (composeRule.hasAllBottomTabs() && !hasAnyText("코드가 같습니다") && !hasAnyText("대화로")) {
                     break
                 }
                 var clicked = false
@@ -117,7 +118,7 @@ class NotificationDeepLinkRealServerE2eTest {
                     Thread.sleep(300L)
                 }
             }
-            waitForText("홈", timeoutMs = 20_000L)
+            composeRule.waitForBottomTab("대화", timeoutMs = 20_000L)
 
             dispatchDeepLink(activity, context, approvalUri)
             waitForTag("notif-deeplink-lock-overlay", timeoutMs = 15_000L)

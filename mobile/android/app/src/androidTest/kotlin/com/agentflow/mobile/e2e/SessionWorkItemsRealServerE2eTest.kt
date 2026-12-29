@@ -15,6 +15,7 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -289,9 +290,7 @@ class SessionWorkItemsRealServerE2eTest {
     }
 
     private fun openProjectSession(sessionTitle: String) {
-        waitForText("대화")
-        val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
-        composeRule.onNode(tab and hasText("프로젝트")).assertIsDisplayed().assertIsEnabled().performClick()
+        composeRule.clickBottomTab("프로젝트", timeoutMs = remainingMs())
 
         composeRule.waitUntil("Project visible", remainingMs()) {
             runCatching {

@@ -13,6 +13,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -69,9 +70,7 @@ class ShellAndApprovalsRealServerE2eTest {
 
             assertTrue(
                 "All 3 bottom tabs must appear after pairing",
-                waitForNode("대화", 20_000L) &&
-                    waitForNode("확인", 20_000L) &&
-                    waitForNode("프로젝트", 20_000L),
+                waitForCondition(20_000L) { composeRule.hasAllBottomTabs() },
             )
             assertHomeReady(
                 stage = "dark-home",
@@ -84,7 +83,7 @@ class ShellAndApprovalsRealServerE2eTest {
                     "noDefaultPolicyBadge" to { !hasTag("home-composer-permission-mode") },
                 ),
             )
-            composeRule.onNode(hasText("대화").and(isSelectable())).assertIsSelected()
+            composeRule.onNode(bottomTabMatcher("대화")).assertIsSelected()
             composeRule.onNodeWithText("서버 정책").assertDoesNotExist()
 
             composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
@@ -148,7 +147,10 @@ class ShellAndApprovalsRealServerE2eTest {
             )
             Espresso.pressBack()
             composeRule.waitForIdle()
-            assertTrue("Must return to Home after prior session re-entry", waitForNode("대화", 15_000L))
+            assertTrue(
+                "Must return to Home after prior session re-entry",
+                waitForCondition(15_000L) { composeRule.hasBottomTab("대화") },
+            )
 
             clickTab("확인")
             assertTrue(
@@ -331,7 +333,10 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.waitForIdle()
 
             postControl(ctrlUrl, "/__test_ctrl/theme?mode=light")
-            assertTrue("Bottom tabs must remain ready after light theme switch", waitForNode("대화", 20_000L))
+            assertTrue(
+                "Bottom tabs must remain ready after light theme switch",
+                waitForCondition(20_000L) { composeRule.hasBottomTab("대화") },
+            )
             Thread.sleep(600L)
             composeRule.waitForIdle()
             clickTab("확인")
@@ -491,8 +496,7 @@ class ShellAndApprovalsRealServerE2eTest {
         runCatching { composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
 
     private fun clickTab(label: String) {
-        composeRule.onNode(hasText(label).and(isSelectable())).assertIsDisplayed().performClick()
-        composeRule.waitForIdle()
+        composeRule.clickBottomTab(label)
     }
 
     private fun completeInitialPairing() {

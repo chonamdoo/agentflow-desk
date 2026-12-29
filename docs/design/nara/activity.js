@@ -30,7 +30,7 @@ arrow.disabled=!S.toe
 const agentState=k=>k=='run'?'작업 중':k=='ok'?'완료':'멈춤'
 const sheetAgents=()=>S.workers?.length?S.workers:jj().sub?.[S.mo]||SUBT
 const agentRows=()=>sheetAgents().map(([w,t,s,k,branch],n)=>{
-const stop=k=='run'?`<button class="ib agent-stop" data-a="agentStop:${n}" aria-label="${esq(t)} 멈추기"${mro()?' disabled':''}>${i('stop',18)}</button>`:''
+const stop=``
 const meta=`<small class="agent-meta">${agentState(k)} · ${elt(s)} · ${logo(w)} · <span title="${esq(branch)}">${esc(branch)}</span></small>`
 return pt('row',`<i class="agent-dot ${k}" aria-hidden="true"></i><span class="tx"><b>${esc(t)}</b>${meta}</span>${stop}<button class="ib" data-a="agentDetail:${n}" aria-label="${esq(t)} 상세 보기">${i('r',18)}</button>`,'rw agent-row','div',`data-a="agentDetail:${n}"`)
 }).join('')
@@ -43,13 +43,7 @@ return SHB('에이전트 상세',`<div class="agent-info"><h2>${esc(t)}</h2>${kv
 return SHB(`에이전트<small aria-live="polite">${runningAgents(items)}개 실행 중</small>`,agentRows(),0,'agents-sheet')
 }
 const agentActions={
-agentDetail:n=>{Z.v.agentIndex=+n;HD.sheet('agentDetail')},
-agentStop:n=>{
-const items=sheetAgents()
-if(items[n]?.[3]!='run'||mro()||dis())return
-S.workers=structuredClone(items)
-S.workers[n][3]='stop'
-}}
+agentDetail:n=>{Z.v.agentIndex=+n;HD.sheet('agentDetail')}}
 const agentSummary=()=>{
 const items=sessionAgents()
 return items.length?C.row(i('branch',16),`하위 작업 ${items.length}`,`실행 중 ${runningAgents(items)}`,'','sheet:n_c_sub'):''

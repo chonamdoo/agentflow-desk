@@ -19,6 +19,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
@@ -146,6 +147,7 @@ class UnpairedHomeTest {
             )
         }
         compose.onAllNodesWithText("무엇을 할까요?").onFirst().assertIsDisplayed()
+        compose.onNodeWithText("말로 적으면 돼요. 코딩이 아니어도 괜찮아요.").assertDoesNotExist()
         compose.onNodeWithText("연결한 뒤에 보낼 수 있어요.").assertDoesNotExist()
         compose.onNodeWithTag("home-status-pill").assertDoesNotExist()
         compose.runOnIdle { home = home.copy(connectionLost = true) }
@@ -157,9 +159,17 @@ class UnpairedHomeTest {
         compose.onNodeWithText("다시 연결").performClick()
         compose.runOnIdle { home = home.copy(authExpired = true) }
         compose.onNodeWithTag("host-connection-line").assertDoesNotExist()
-        compose.onNodeWithText("재연결 필요").assertIsDisplayed()
-        compose.onNodeWithTag("home-status-pill").performClick()
-        compose.runOnIdle { home = HomeUiState() }
+        compose.onNodeWithTag("home-status-pill").assertDoesNotExist()
+        compose.onAllNodesWithText(NaraReconnectionCopy.COMPOSER_CLEARED).assertCountEquals(1)
+        compose.onAllNodesWithText(NaraReconnectionCopy.ACTION_RECONNECT).assertCountEquals(1)
+        compose.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()
+        compose.runOnIdle { stopped = true }
+        compose.onNodeWithTag("home-status-pill").assertIsDisplayed()
+        compose.onNodeWithText("정지 중").assertIsDisplayed()
+        compose.runOnIdle {
+            stopped = false
+            home = HomeUiState()
+        }
         assertGuide()
         compose.runOnIdle { assertEquals(listOf("retry", "pair"), actions) }
     }

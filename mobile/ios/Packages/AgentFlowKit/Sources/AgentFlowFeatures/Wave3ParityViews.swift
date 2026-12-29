@@ -226,6 +226,7 @@ struct UsageSettingsSectionView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     let connection: ConnectionStore
+    var hasShellConnectionBanner: Bool = false
     @State private var preferences: UsagePreferences?
     @State private var timezoneDraft = ""
     @State private var warnPercentDraft = ""
@@ -243,7 +244,7 @@ struct UsageSettingsSectionView: View {
         let isInputLocked = !canEdit || isSaving
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             SectionHeading(text: "사용량 · 예산 설정")
-            if let errorMessage {
+            if let errorMessage, !hasShellConnectionBanner {
                 RefusalNoticeBanner(title: "사용량 설정 오류", detail: errorMessage)
             }
             if let statusMessage {
