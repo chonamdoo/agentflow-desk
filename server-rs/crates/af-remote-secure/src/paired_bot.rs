@@ -30,6 +30,7 @@ const ID_RANDOM_BYTES: usize = 16;
 const DEFAULT_MAX_PAIRING_ATTEMPTS: u32 = 5;
 const DEFAULT_MAX_ACTIVE_CODES: usize = 256;
 const MAX_STORED_TOKENS: usize = 8_192;
+const MAX_CONSUMED_REFRESH_PER_FAMILY: usize = 32;
 const MAX_REFRESH_TOKEN_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 const UNKNOWN_CODE_WINDOW_MS: u64 = 60 * 1_000;
 const MAX_UNKNOWN_CODE_ATTEMPTS_CAP: usize = 64;
@@ -456,6 +457,7 @@ impl PairedBotRegistry {
         ttl_ms: Option<u64>,
         now_ms: u64,
     ) -> Result<IssuedPairingCode, PairedBotError> {
+        self.require_enabled()?;
         validate_pkce_challenge_s256(&code_challenge_s256)?;
         self.issue_code_internal(
             PairedBotGrantType::AuthorizationCode,
@@ -509,8 +511,12 @@ impl PairedBotRegistry {
         self.require_enabled()?;
         if let Some(ref bot_id) = target_bot_id {
             validate_paired_bot_id(bot_id)?;
+            self.check_public_text_safety(bot_id, None)?;
         }
         validate_allowed_room_ids(&allowed_room_ids)?;
+        for room_id in &allowed_room_ids {
+            self.check_public_text_safety(room_id, None)?;
+        }
         let effective_ttl = ttl_ms.unwrap_or(self.config.pairing_ttl_ms);
         if effective_ttl == 0 || effective_ttl > PAIRED_BOT_MAX_PAIRING_TTL_MS {
             return Err(PairedBotError::InvalidConfig("pairing_ttl_ms"));
@@ -682,12 +688,17 @@ impl PairedBotRegistry {
         let avatar = req.avatar.clone();
         let color = req.color.clone();
 
-        if let Err(err) = self.check_profile_text_safety(
-            &display_name,
-            &role,
-            avatar.as_deref(),
-            color.as_deref(),
-        ) {
+        if let Err(err) = self
+            .check_public_text_safety(&req.bot_id, None)
+            .and_then(|()| {
+                self.check_profile_text_safety(
+                    &display_name,
+                    &role,
+                    avatar.as_deref(),
+                    color.as_deref(),
+                )
+            })
+        {
             self.codes[code_idx].attempts = self.codes[code_idx].attempts.saturating_add(1);
             return Err(err);
         }
@@ -966,6 +977,9 @@ impl PairedBotRegistry {
         {
             self.check_public_text_safety(reported_model, Some(access_token))?;
         }
+        if let Some(ref handoff_bot_id) = response.handoff_bot_id {
+            self.check_public_text_safety(handoff_bot_id, Some(access_token))?;
+        }
         if !bot.availability.is_ready() {
             return Err(PairedBotError::BotUnavailable(bot.availability.clone()));
         }
@@ -1066,9 +1080,31 @@ impl PairedBotRegistry {
                 active_families.insert(token.token_family_id.clone());
             }
         }
-        self.refresh_tokens.retain(|token| {
-            let is_live = !token.revoked && !token.consumed && token.expires_at_ms > effective_now;
-            is_live || active_families.contains(&token.token_family_id)
+        let mut kept_consumed: BTreeMap<String, usize> = BTreeMap::new();
+        let mut keep = vec![false; self.refresh_tokens.len()];
+        for (idx, token) in self.refresh_tokens.iter().enumerate().rev() {
+            if token.revoked || token.expires_at_ms <= effective_now {
+                continue;
+            }
+            if !token.consumed {
+                keep[idx] = true;
+                continue;
+            }
+            if active_families.contains(&token.token_family_id) {
+                let count = kept_consumed
+                    .entry(token.token_family_id.clone())
+                    .or_insert(0);
+                if *count < MAX_CONSUMED_REFRESH_PER_FAMILY {
+                    *count += 1;
+                    keep[idx] = true;
+                }
+            }
+        }
+        let mut idx = 0usize;
+        self.refresh_tokens.retain(|_| {
+            let retained = keep[idx];
+            idx += 1;
+            retained
         });
     }
 
@@ -1324,34 +1360,7 @@ fn contains_loopback_address(text: &str) -> bool {
 }
 
 fn is_token_delimiter(c: char) -> bool {
-    c.is_whitespace()
-        || matches!(
-            c,
-            '\'' | '"'
-                | '`'
-                | '/'
-                | '\\'
-                | '?'
-                | '#'
-                | '&'
-                | '='
-                | ','
-                | ';'
-                | '@'
-                | '('
-                | ')'
-                | '{'
-                | '}'
-                | '<'
-                | '>'
-                | '|'
-                | '!'
-                | '~'
-                | '*'
-                | '+'
-                | '$'
-                | '^'
-        )
+    !(c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '[' | ']' | '%'))
 }
 
 fn is_forbidden_ip(ip: IpAddr) -> bool {
@@ -1595,6 +1604,10 @@ mod tests {
         assert!(!reg.is_enabled());
         assert_eq!(
             reg.issue_pairing_code(vec!["room-1".to_owned()], None, 1_000),
+            Err(PairedBotError::FeatureDisabled)
+        );
+        assert_eq!(
+            reg.issue_authorization_code("bad".to_owned(), vec!["room-1".to_owned()], None, 1_000,),
             Err(PairedBotError::FeatureDisabled)
         );
         let req = pairing_req("pb_code_dummy", "muse-ai", "Muse External");
@@ -2877,6 +2890,16 @@ mod tests {
             "127.0.0.1: 연결 실패",
             "dial tcp 127.0.0.1:4317: connection refused",
             "connect ::1: refused",
+            "127.0.0.1에 연결할 수 없습니다",
+            "localhost로 접속 실패",
+            "localhost에서",
+            "::1에서 거부됨",
+            "[::1]에",
+            "127.0.0.1:4317에서",
+            "호스트127.0.0.1에서",
+            "0.0.0.0으로 바인딩",
+            "room-127.0.0.1",
+            "room_127.0.0.1",
         ];
 
         for addr in blocked {
@@ -2994,5 +3017,153 @@ mod tests {
             ),
             Err(PairedBotError::PairingCodeInvalid)
         );
+    }
+
+    #[test]
+    fn long_lived_active_family_bounds_consumed_refresh_tokens_without_cache_full() {
+        let access_ttl = 1_000;
+        let refresh_ttl = 10_000;
+        let mut reg = PairedBotRegistry::new(PairedBotConfig {
+            enabled: true,
+            access_token_ttl_ms: access_ttl,
+            refresh_token_ttl_ms: refresh_ttl,
+            ..PairedBotConfig::default()
+        })
+        .expect("registry");
+
+        let code = reg
+            .issue_pairing_code(vec!["room-1".to_owned()], None, 1_000)
+            .expect("code");
+        let mut current = reg
+            .exchange_pairing_code(&pairing_req(code.code.expose(), "muse-ai", "Muse"), 1_000)
+            .expect("pair");
+        let first_refresh = current.refresh_token.expose().to_owned();
+        let mut now = 1_000u64;
+        let mut previous_refresh = first_refresh.clone();
+
+        for _ in 0..(MAX_CONSUMED_REFRESH_PER_FAMILY + 16) {
+            now += 10;
+            previous_refresh = current.refresh_token.expose().to_owned();
+            current = reg
+                .refresh_token("muse-ai", &previous_refresh, now)
+                .expect("rapid rotation never hits CacheFull");
+            assert!(reg.refresh_tokens.len() <= MAX_CONSUMED_REFRESH_PER_FAMILY + 2);
+        }
+
+        assert_eq!(
+            reg.refresh_token("muse-ai", &first_refresh, now + 1),
+            Err(PairedBotError::TokenInvalid)
+        );
+        assert_eq!(
+            reg.refresh_token("muse-ai", &previous_refresh, now + 1),
+            Err(PairedBotError::RefreshTokenReplayed)
+        );
+
+        let mut time_reg = PairedBotRegistry::new(PairedBotConfig {
+            enabled: true,
+            access_token_ttl_ms: access_ttl,
+            refresh_token_ttl_ms: refresh_ttl,
+            ..PairedBotConfig::default()
+        })
+        .expect("time registry");
+        let tc = time_reg
+            .issue_pairing_code(vec!["room-1".to_owned()], None, 1_000)
+            .expect("tc");
+        let mut tcur = time_reg
+            .exchange_pairing_code(&pairing_req(tc.code.expose(), "muse-time", "Muse"), 1_000)
+            .expect("tpair");
+        let mut tnow = 1_000u64;
+        let mut prev_t = tcur.refresh_token.expose().to_owned();
+        for _ in 0..(MAX_STORED_TOKENS + 64) {
+            tnow += access_ttl;
+            prev_t = tcur.refresh_token.expose().to_owned();
+            tcur = time_reg
+                .refresh_token("muse-time", &prev_t, tnow)
+                .expect("long-lived refresh never hits CacheFull");
+        }
+        assert!(time_reg.refresh_tokens.len() <= MAX_CONSUMED_REFRESH_PER_FAMILY + 2);
+        assert_eq!(
+            time_reg.refresh_token("muse-time", &prev_t, tnow + 1),
+            Err(PairedBotError::RefreshTokenReplayed)
+        );
+    }
+
+    #[test]
+    fn public_identifier_guards_reject_loopback_and_secrets() {
+        let mut reg = enabled_registry();
+        let active_code = reg
+            .issue_pairing_code(vec!["room-1".to_owned()], None, 1_000)
+            .expect("active code");
+        let pair = reg
+            .exchange_pairing_code(
+                &pairing_req(active_code.code.expose(), "muse-ai", "Muse External"),
+                1_100,
+            )
+            .expect("pair");
+        let unused_code = reg
+            .issue_pairing_code(vec!["room-1".to_owned()], None, 1_200)
+            .expect("unused code");
+
+        let lowercase_secret = format!("pb_code_{}", "a".repeat(22));
+        reg.codes.push(StoredPairingCode {
+            code_hash: hash_with_domain(PAIRING_CODE_HASH_DOMAIN, lowercase_secret.as_bytes()),
+            grant_type: PairedBotGrantType::Pairing,
+            target_bot_id: None,
+            code_challenge_s256: None,
+            allowed_room_ids: vec!["room-1".to_owned()],
+            issued_at_ms: 1_200,
+            expires_at_ms: 1_200 + PAIRED_BOT_MAX_PAIRING_TTL_MS,
+            attempts: 0,
+            consumed: false,
+        });
+
+        for bad_room in [
+            "127.0.0.1",
+            "localhost",
+            "::1",
+            "0.0.0.0",
+            "room-127.0.0.1",
+            "room_127.0.0.1",
+            pair.access_token.expose(),
+            pair.refresh_token.expose(),
+            unused_code.code.expose(),
+            lowercase_secret.as_str(),
+        ] {
+            assert_eq!(
+                reg.issue_pairing_code(vec![bad_room.to_owned()], None, 1_300),
+                Err(PairedBotError::SecretLeakDetected),
+                "allowed_room_ids should reject {bad_room}"
+            );
+        }
+
+        let bot_code = reg
+            .issue_pairing_code(vec!["room-1".to_owned()], None, 1_400)
+            .expect("bot code");
+        for bad_bot_id in ["localhost", "my-localhost", lowercase_secret.as_str()] {
+            assert_eq!(
+                reg.exchange_pairing_code(
+                    &pairing_req(bot_code.code.expose(), bad_bot_id, "Ext Bot"),
+                    1_401
+                ),
+                Err(PairedBotError::SecretLeakDetected),
+                "bot_id should reject {bad_bot_id}"
+            );
+        }
+
+        let req = make_request("t-handoff", "muse-ai", "room-1", 1);
+        for bad_handoff in ["localhost", "my-localhost", lowercase_secret.as_str()] {
+            let mut resp = valid_response("t-handoff", "muse-ai", "room-1", 1, "ok");
+            resp.handoff_bot_id = Some(bad_handoff.to_owned());
+            assert_eq!(
+                reg.validate_turn_response(&req, pair.access_token.expose(), &resp, 1_500),
+                Err(PairedBotError::SecretLeakDetected),
+                "handoff_bot_id should reject {bad_handoff}"
+            );
+        }
+
+        let mut ok_resp = valid_response("t-handoff", "muse-ai", "room-1", 1, "ok");
+        ok_resp.handoff_bot_id = Some("external-bot-a".to_owned());
+        reg.validate_turn_response(&req, pair.access_token.expose(), &ok_resp, 1_500)
+            .expect("safe handoff_bot_id accepted");
     }
 }
