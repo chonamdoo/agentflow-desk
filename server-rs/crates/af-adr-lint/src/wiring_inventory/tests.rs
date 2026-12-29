@@ -215,6 +215,229 @@ impl DeskClient {
 }
 
 #[test]
+fn rust_extractor_tracks_personal_parity_and_timeout_helpers_and_rejects_external_urls() {
+    let rust_src = r#"
+impl DeskClient {
+    pub async fn extra_helpers(&self, bot_id: &str, direct: bool, dynamic_tail: &str, origin: &str) -> Result<(), DeskError> {
+        let _ = self.personal_send_json(Method::GET, "api/personal-connections/management", Option::<&()>::None).await;
+        let perm_path = if direct {
+            "api/personal-connections/chat-permission"
+        } else {
+            "api/personal-connections/workflow-permission"
+        };
+        let _ = self.personal_send_json(Method::PUT, perm_path, Some(&body)).await;
+        let msg_path = format!("api/bots/{}/messages?limit=1", encode_segment(bot_id));
+        let _ = self.personal_send_json(Method::GET, &msg_path, Option::<&()>::None).await;
+        let _ = self.personal_send_json(Method::GET, "https://external.example.com/api/ignored-personal", Option::<&()>::None).await;
+        let _ = self.personal_send_json(Method::GET, "unrelated /api/not-a-route mention", Option::<&()>::None).await;
+        // self.personal_send_json(Method::GET, "api/commented-out-personal", None);
+
+        let _ = self.parity_bot_json(Method::GET, bot_id, "dashboard", None).await;
+        let _ = self.parity_bot_json(Method::POST, "alpha", "/dashboard/confirm", Some(&body)).await;
+        let checklist_tail = format!("result-checklists/{}/items/{}", encode_path_segment("b"), encode_path_segment("i"));
+        let _ = self.parity_bot_json(Method::PATCH, bot_id, &checklist_tail, Some(&body)).await;
+        let _ = self.parity_bot_json(Method::GET, bot_id, "", None).await;
+        let _ = self.parity_bot_json(Method::POST, bot_id, dynamic_tail, None).await;
+        let _ = self.parity_bot_json(Method::POST, bot_id, "https://evil.example/api/inner", None).await;
+
+        let local_url = self.config().http_url("api/lsp/install/approve")?;
+        let _ = self.post_url_json_with_timeout(local_url, &req, timeout).await;
+        let loopback_ip = Url::parse("http://127.0.0.1:4327/api/local-ip?mode=fast")?;
+        let _ = self.post_url_json_with_timeout(loopback_ip, &req, timeout).await;
+        let loopback_host = Url::parse("http://localhost:4327/api/local-host")?;
+        let _ = self.post_url_json_with_timeout(loopback_host, &req, timeout).await;
+        let loopback_v6 = Url::parse("http://[::1]:4327/api/local-v6")?;
+        let _ = self.post_url_json_with_timeout(loopback_v6, &req, timeout).await;
+        let local_base = Url::parse("http://127.0.0.1:4327/")?;
+        let local_joined = local_base.join("api/local-joined")?;
+        let _ = self.post_url_json_with_timeout(local_joined, &req, timeout).await;
+
+        let ext_https = Url::parse("https://external.example.com/api/ext-https")?;
+        let _ = self.post_url_json_with_timeout(ext_https, &req, timeout).await;
+        let ext_http = Url::parse("http://external.example.com/api/ext-http")?;
+        let _ = self.post_url_json_with_timeout(ext_http, &req, timeout).await;
+        let ext_userinfo = Url::parse("http://user:pass@127.0.0.1:4327/api/ext-userinfo")?;
+        let _ = self.post_url_json_with_timeout(ext_userinfo, &req, timeout).await;
+        let ext_lookalike = Url::parse("http://127.0.0.1.evil.example/api/ext-lookalike")?;
+        let _ = self.post_url_json_with_timeout(ext_lookalike, &req, timeout).await;
+        let ext_tls_loopback = Url::parse("https://127.0.0.1:4327/api/ext-tls-loopback")?;
+        let _ = self.post_url_json_with_timeout(ext_tls_loopback, &req, timeout).await;
+        let ext_proto_rel = Url::parse("//external.example.com/api/ext-proto-rel")?;
+        let _ = self.post_url_json_with_timeout(ext_proto_rel, &req, timeout).await;
+        let ext_base = Url::parse("https://external.example.com/v1/")?;
+        let ext_joined = ext_base.join("api/ext-joined")?;
+        let _ = self.post_url_json_with_timeout(ext_joined, &req, timeout).await;
+        let ext_abs_join = local_base.join("https://external.example.com/api/ext-abs-join")?;
+        let _ = self.post_url_json_with_timeout(ext_abs_join, &req, timeout).await;
+        let dyn_origin = Url::parse(&format!("{origin}/api/dyn-origin"))?;
+        let _ = self.post_url_json_with_timeout(dyn_origin, &req, timeout).await;
+        Ok(())
+    }
+}
+"#;
+    let calls = extract_rust_calls(rust_src, "extra_helpers.rs").expect("parse");
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    for expected in [
+        ("GET", "/api/personal-connections/management"),
+        ("PUT", "/api/personal-connections/chat-permission"),
+        ("PUT", "/api/personal-connections/workflow-permission"),
+        ("GET", "/api/bots/{param}/messages"),
+        ("GET", "/api/bots/{param}/dashboard"),
+        ("POST", "/api/bots/{param}/dashboard/confirm"),
+        (
+            "PATCH",
+            "/api/bots/{param}/result-checklists/{param}/items/{param}",
+        ),
+        ("GET", "/api/bots/{param}"),
+        ("POST", "/api/bots/{param}/{param}"),
+        ("POST", "/api/bots/{param}/https:/evil.example/api/inner"),
+        ("POST", "/api/lsp/install/approve"),
+        ("POST", "/api/local-ip"),
+        ("POST", "/api/local-host"),
+        ("POST", "/api/local-v6"),
+        ("POST", "/api/local-joined"),
+    ] {
+        assert!(
+            pairs.contains(&expected),
+            "missing {expected:?} in {pairs:?}"
+        );
+    }
+    for forbidden in [
+        "/api/ignored-personal",
+        "/api/not-a-route",
+        "/api/commented-out-personal",
+        "/api/inner",
+        "/api/ext-https",
+        "/api/ext-http",
+        "/api/ext-userinfo",
+        "/api/ext-lookalike",
+        "/api/ext-tls-loopback",
+        "/api/ext-proto-rel",
+        "/api/ext-joined",
+        "/api/ext-abs-join",
+        "/api/dyn-origin",
+    ] {
+        assert!(
+            !pairs.iter().any(|(_, p)| *p == forbidden),
+            "unexpected {forbidden} in {pairs:?}"
+        );
+    }
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let personal_path = "experiments/desk-gpui/crates/desk-protocol/src/personal_connections.rs";
+    let parity_path = "experiments/desk-gpui/crates/desk-protocol/src/parity.rs";
+    let lsp_path = "experiments/desk-gpui/crates/desk-protocol/src/lsp.rs";
+
+    let personal_src = std::fs::read_to_string(root.join(personal_path)).expect("read personal");
+    let parity_src = std::fs::read_to_string(root.join(parity_path)).expect("read parity");
+    let lsp_src = std::fs::read_to_string(root.join(lsp_path)).expect("read lsp");
+
+    let personal_mutated = personal_src.replacen(
+        "\"api/personal-connections/management\"",
+        "\"api/personal-connections/management-mutated\"",
+        1,
+    );
+    assert_ne!(personal_mutated, personal_src);
+    let personal_mut_calls = extract_rust_calls(&personal_mutated, personal_path).expect("parse");
+    assert!(
+        personal_mut_calls
+            .iter()
+            .any(|c| c.method == "GET" && c.path == "/api/personal-connections/management-mutated")
+    );
+    assert!(
+        !personal_mut_calls
+            .iter()
+            .any(|c| c.method == "GET" && c.path == "/api/personal-connections/management")
+    );
+
+    let parity_mutated =
+        parity_src.replacen("\"dashboard/confirm\"", "\"dashboard/confirm-mutated\"", 1);
+    assert_ne!(parity_mutated, parity_src);
+    let parity_mut_calls = extract_rust_calls(&parity_mutated, parity_path).expect("parse");
+    assert!(
+        parity_mut_calls
+            .iter()
+            .any(|c| c.method == "POST" && c.path == "/api/bots/{param}/dashboard/confirm-mutated")
+    );
+    assert!(
+        !parity_mut_calls
+            .iter()
+            .any(|c| c.method == "POST" && c.path == "/api/bots/{param}/dashboard/confirm")
+    );
+
+    let lsp_mutated = lsp_src.replacen(
+        "\"api/lsp/install/approve\"",
+        "\"api/lsp/install/approve-mutated\"",
+        1,
+    );
+    assert_ne!(lsp_mutated, lsp_src);
+    let lsp_mut_calls = extract_rust_calls(&lsp_mutated, lsp_path).expect("parse");
+    assert!(
+        lsp_mut_calls
+            .iter()
+            .any(|c| c.method == "POST" && c.path == "/api/lsp/install/approve-mutated")
+    );
+    assert!(
+        !lsp_mut_calls
+            .iter()
+            .any(|c| c.method == "POST" && c.path == "/api/lsp/install/approve")
+    );
+
+    let repo_calls = collect_rust_repo_calls(&root).expect("collect rust repo calls");
+    let repo_pairs: Vec<_> = repo_calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    for expected in [
+        ("GET", "/api/personal-connections/management"),
+        ("POST", "/api/personal-connections/slack-link"),
+        ("POST", "/api/personal-connections/imap-link"),
+        ("PUT", "/api/personal-connections/alias"),
+        ("POST", "/api/connectors/{param}/oauth/start"),
+        ("POST", "/api/connectors/{param}/oauth/complete"),
+        ("POST", "/api/connectors/{param}/oauth/cancel"),
+        ("POST", "/api/connectors/{param}/oauth/refresh"),
+        ("POST", "/api/connectors/{param}/oauth/revoke-preview"),
+        ("POST", "/api/connectors/{param}/oauth/revoke"),
+        ("DELETE", "/api/personal-connections/revoke/{param}"),
+        ("PUT", "/api/personal-connections/chat-permission"),
+        ("PUT", "/api/personal-connections/workflow-permission"),
+        ("GET", "/api/bots"),
+        ("GET", "/api/bots/{param}/messages"),
+        ("GET", "/api/bots/{param}/workflows"),
+        ("POST", "/api/bots/{param}/messages"),
+        ("POST", "/api/bots/{param}/workflows/{param}/run"),
+        ("GET", "/api/personal-connections/actions"),
+        ("GET", "/api/personal-connections/actions/{param}"),
+        ("GET", "/api/personal-connections/actions/{param}/audit"),
+        ("GET", "/api/bots/{param}/dashboard"),
+        ("POST", "/api/bots/{param}/dashboard/confirm"),
+        ("POST", "/api/bots/{param}/dashboard/delete"),
+        ("POST", "/api/bots/{param}/dashboard/restore"),
+        ("POST", "/api/bots/{param}/dashboard/revoke"),
+        ("POST", "/api/bots/{param}/memory"),
+        ("PATCH", "/api/bots/{param}/memory/{param}"),
+        ("POST", "/api/bots/{param}/memory/{param}/approve"),
+        ("POST", "/api/bots/{param}/memory/expire"),
+        ("GET", "/api/bots/{param}/result-checklists/{param}"),
+        (
+            "PATCH",
+            "/api/bots/{param}/result-checklists/{param}/items/{param}",
+        ),
+        ("POST", "/api/lsp/install/action"),
+        ("POST", "/api/lsp/install/approve"),
+    ] {
+        assert!(
+            repo_pairs.contains(&expected),
+            "missing real repo route {expected:?}"
+        );
+    }
+}
+
+#[test]
 fn rust_extractor_recovers_preview_room_fallback_and_respects_cfg_and_receiver_bounds() {
     let src = r#"
 impl DeskClient {
