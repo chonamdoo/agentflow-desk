@@ -1636,9 +1636,7 @@ impl ProviderAdapter for ClaudeAdapter {
             .or_else(|| snap.account_email.clone());
         snap.identity_org = res.record.identity_org_id.clone();
         snap.failure_class = res.record.failure_class.map(|c| c.as_str().to_string());
-        if res.record.auth_generation > 0 {
-            snap.auth_generation = Some(res.record.auth_generation as i64);
-        }
+        snap.auth_generation = Some(ctx.auth_generation);
         let verification_state = match res.record.verification_state.as_str() {
             "verified" => crate::account_auth_runtime::AccountVerificationState::Verified,
             "needs_login" => crate::account_auth_runtime::AccountVerificationState::NeedsLogin,

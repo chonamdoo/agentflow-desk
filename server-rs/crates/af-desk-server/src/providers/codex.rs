@@ -778,7 +778,7 @@ impl ProviderAdapter for CodexAdapter {
         }
         let prev_map = crate::provider_secrets_store::read_probes_map(ctx.data_dir);
         let prev_snap = prev_map.get(ctx.account_id);
-        let snap = super::codex_auth::probe_codex_account_for_route(
+        let mut snap = super::codex_auth::probe_codex_account_for_route(
             super::codex_auth::CodexRouteProbeInput {
                 bin: &bin,
                 data_dir: ctx.data_dir,
@@ -792,6 +792,7 @@ impl ProviderAdapter for CodexAdapter {
         )
         .await
         .snapshot;
+        snap.auth_generation = Some(ctx.auth_generation);
         let verification_state = match snap.verification_state.as_deref() {
             Some("verified") => crate::account_auth_runtime::AccountVerificationState::Verified,
             Some("needs_login") => {

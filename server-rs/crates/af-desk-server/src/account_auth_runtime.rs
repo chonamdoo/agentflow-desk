@@ -966,9 +966,12 @@ impl AuthCheckCoordinator {
         }
     }
 
-    pub fn clear_pin_at_generation(&self, account_id: &str, generation: i64) {
+    pub fn clear_pin_at_generation(&self, account_id: &str, generation: i64) -> bool {
         if let Ok(mut guard) = self.trackers.lock() {
             let entry = guard.entry(account_id.to_string()).or_default();
+            if entry.current_generation > generation {
+                return false;
+            }
             entry.current_generation = generation;
             entry.backoff_attempt = 0;
             entry.next_retry_at = None;
@@ -980,6 +983,7 @@ impl AuthCheckCoordinator {
         if let Ok(mut map) = self.in_flight.lock() {
             map.retain(|k, _| k.account_id != account_id);
         }
+        true
     }
 
     pub fn pin_expected_identity(
@@ -2421,6 +2425,40 @@ mod tests {
             AuthCommitOutcome::Committed(res)
                 if res.verification_state == AccountVerificationState::Verified
                     && res.identity_subject.as_deref() == Some("fresh@example.test")
+        ));
+    }
+
+    #[test]
+    fn clear_pin_at_generation_never_rewinds_after_concurrent_logout() {
+        let clock = Arc::new(ManualRuntimeClock::new(Utc::now()));
+        let coord = AuthCheckCoordinator::with_clock(clock);
+        coord.sync_generation("acc-r", 2);
+        coord.pin_expected_identity("acc-r", Some("old@example.test".to_string()), None);
+
+        coord.invalidate_account("acc-r", 3);
+        assert_eq!(coord.current_generation("acc-r"), 3);
+
+        assert!(!coord.clear_pin_at_generation("acc-r", 2));
+        assert_eq!(coord.current_generation("acc-r"), 3);
+
+        let stale = AuthCheckResult {
+            account_id: "acc-r".to_string(),
+            auth_generation: 2,
+            verification_state: AccountVerificationState::Verified,
+            isolation_status: AccountIsolationStatus::IsolatedVerified,
+            identity_source: AccountIdentitySource::CliStatus,
+            identity_subject: Some("old@example.test".to_string()),
+            identity_org: None,
+            failure_class: None,
+            error_message: None,
+            retry_after_secs: None,
+        };
+        assert!(matches!(
+            coord.commit_result("acc-r", stale, 60),
+            AuthCommitOutcome::RejectedStaleGeneration {
+                expected: 3,
+                observed: 2
+            }
         ));
     }
 }
