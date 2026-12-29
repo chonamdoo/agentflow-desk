@@ -11158,54 +11158,62 @@ async fn approved_realtime_events_respect_owner_and_project_ws_boundaries() {
         );
     }
 
-    for (method, path, body, owner_status) in [
+    for (method, path, body, owner_status, owner_err_code) in [
         (
             "GET",
             "/api/providers/runtime-settings",
             None,
             StatusCode::OK,
+            None,
         ),
         (
             "HEAD",
             "/api/providers/runtime-settings",
             None,
             StatusCode::NOT_FOUND,
+            None,
         ),
         (
             "GET",
             "/api/remote-work/status",
             None,
             StatusCode::SERVICE_UNAVAILABLE,
+            None,
         ),
         (
             "GET",
             "/api/remote-work/plans",
             None,
             StatusCode::SERVICE_UNAVAILABLE,
+            None,
         ),
         (
             "GET",
             "/api/remote-work/leases",
             None,
             StatusCode::SERVICE_UNAVAILABLE,
+            None,
         ),
         (
             "POST",
             "/api/remote-work/leases/sweep",
             Some(json!({})),
             StatusCode::SERVICE_UNAVAILABLE,
+            None,
         ),
         (
             "POST",
             "/api/remote-work/leases/sample-id/stop",
             Some(json!({})),
             StatusCode::SERVICE_UNAVAILABLE,
+            None,
         ),
         (
             "GET",
             "/api/remote-work/unregistered-check",
             None,
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::NOT_FOUND,
+            Some("not_found"),
         ),
     ] {
         let (owner_st, owner_bytes) =
@@ -11216,6 +11224,13 @@ async fn approved_realtime_events_respect_owner_and_project_ws_boundaries() {
             "owner {method} {path}: {}",
             String::from_utf8_lossy(&owner_bytes)
         );
+        if let Some(expected_code) = owner_err_code {
+            let owner_json: Value = serde_json::from_slice(&owner_bytes).expect("json");
+            assert_eq!(
+                owner_json["error"]["code"], expected_code,
+                "owner {method} {path}: {owner_json}"
+            );
+        }
         for token in [
             UNRESTRICTED_PHONE,
             "cds_2616_alpha_std",

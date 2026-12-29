@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
+use af_desk_server::chat_attachments::encode_base64;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::project_materials::encode_material_id;
 use af_desk_server::server::spawn_server;
@@ -1163,10 +1164,23 @@ done
     let captured = fs::read_to_string(&captured_env_file).expect("read captured agy home");
     assert_eq!(captured.trim(), agy_profile.display().to_string());
     let args = fs::read_to_string(&captured_args_file).expect("read captured agy args");
+    let expected_att_dir = fs::canonicalize(root.join("data"))
+        .expect("canonical data dir")
+        .join("chat-attachments")
+        .join("sessions-v2")
+        .join(af_desk_db::write::sha256_lower_hex(sid.as_bytes()));
+    assert_eq!(
+        af_desk_server::chat_attachments::session_attachments_dir_if_exists(
+            &root.join("data"),
+            &sid
+        ),
+        Some(expected_att_dir.clone())
+    );
     assert_eq!(
         args.trim(),
         format!(
-            "acp --stdio --process-per-session --gemini-dir {} --app-data-dir review",
+            "acp --stdio --process-per-session --add-dir {} --gemini-dir {} --app-data-dir review",
+            expected_att_dir.display(),
             af_desk_server::agy_account::isolated_acp_home(&agy_profile)
                 .unwrap()
                 .display()
@@ -1340,11 +1354,14 @@ async fn empty_message_returns_400_without_interrupting_and_attachment_only_exec
     fs::create_dir_all(&repo_dir).expect("repo");
 
     let calls_log = root.join("calls.log");
+    let count_log = root.join("count.log");
     let fake_cli = root.join("fake-claude");
     let script = format!(
         "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
+         echo invoked >> \"{}\"\n\
          echo \"$@\" >> \"{}\"\n\
          echo '{{\"result\":\"첨부 확인 완료\",\"session_id\":\"att-sess-1\"}}'\n",
+        count_log.display(),
         calls_log.display()
     );
     write_executable(&fake_cli, &script);
@@ -1405,6 +1422,43 @@ async fn empty_message_returns_400_without_interrupting_and_attachment_only_exec
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(blank_err["error"]["code"], "empty_message");
 
+    let (st, incomplete_err) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "input": {
+                "text": "",
+                "attachments": [{ "name": "trace.log", "kind": "file" }]
+            }
+        })),
+    )
+    .await
+    .expect("incomplete attachment message");
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(incomplete_err["error"]["code"], "empty_message");
+
+    let (st, missing_err) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "input": {
+                "text": "",
+                "attachments": [{
+                    "type": "file",
+                    "mediaType": "text/plain",
+                    "name": "missing.log",
+                    "source": { "type": "artifact", "artifactId": "art-missing-4589" }
+                }]
+            }
+        })),
+    )
+    .await
+    .expect("missing artifact reference");
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(missing_err["error"]["code"], "attachment_unavailable");
+
     let (st, snap_after_err) = http_req(
         port,
         Method::GET,
@@ -1421,7 +1475,10 @@ async fn empty_message_returns_400_without_interrupting_and_attachment_only_exec
             .expect("turns")
             .is_empty()
     );
+    assert!(!count_log.exists());
 
+    let trace_bytes = b"trace line 1\ntrace line 2\n";
+    let trace_b64 = encode_base64(trace_bytes);
     let (st, att_resp) = http_req(
         port,
         Method::POST,
@@ -1429,7 +1486,12 @@ async fn empty_message_returns_400_without_interrupting_and_attachment_only_exec
         Some(json!({
             "input": {
                 "text": "",
-                "attachments": [{ "name": "trace.log", "kind": "file" }]
+                "attachments": [{
+                    "type": "file",
+                    "mediaType": "text/plain",
+                    "name": "trace.log",
+                    "source": { "type": "base64", "data": trace_b64 }
+                }]
             }
         })),
     )
@@ -1440,12 +1502,21 @@ async fn empty_message_returns_400_without_interrupting_and_attachment_only_exec
 
     let snap = wait_for_session_idle(port, &sid, 1).await;
     assert_eq!(snap["session"]["status"], "idle");
+    assert_eq!(snap["turns"].as_array().expect("turns").len(), 1);
     assert_eq!(snap["turns"][0]["status"], "completed");
     assert_eq!(snap["items"][0]["item"]["kind"], "user_message");
+    assert!(
+        snap["items"][0]["item"]["input"]["attachments"][0]["source"]["artifactId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
     assert_eq!(snap["items"][1]["item"]["kind"], "assistant_message");
     assert_eq!(snap["items"][1]["item"]["text"], "첨부 확인 완료");
+    let count_text = fs::read_to_string(&count_log).expect("read invocation count");
+    assert_eq!(count_text.lines().count(), 1);
     let log_text = fs::read_to_string(&calls_log).expect("read calls");
     assert!(log_text.contains("trace.log"));
+    assert!(log_text.contains(&format!("{} bytes", trace_bytes.len())));
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
@@ -1556,16 +1627,40 @@ async fn concurrent_messages_and_interrupt_never_drop_turns_or_leave_running() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn assert_switch_alternatives(msg: &str, current: &str, expected: &[&str]) {
+    let prefix = "하단 모델 선택에서 다른 프로바이더(";
+    let suffix = ")나 계정으로 전환";
+    let rest = msg
+        .split_once(prefix)
+        .unwrap_or_else(|| panic!("missing switch hint prefix in: {msg}"))
+        .1;
+    let raw = rest
+        .split_once(suffix)
+        .unwrap_or_else(|| panic!("missing switch hint suffix in: {msg}"))
+        .0;
+    let actual: Vec<&str> = raw.split(", ").filter(|s| !s.is_empty()).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for id in &actual {
+        assert_ne!(
+            *id, current,
+            "current provider {current} must be excluded: {actual:?}"
+        );
+        assert!(seen.insert(*id), "duplicate provider {id} in: {actual:?}");
+    }
+    assert_eq!(actual, expected, "unexpected switch alternatives in: {msg}");
+}
+
 #[test]
 fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
     let claude_429 = r#"{"type":"result","subtype":"success","is_error":true,"duration_ms":12,"duration_api_ms":10,"num_turns":1,"result":"You've hit your weekly limit · resets Dec 1 at 1pm (Asia/Seoul)","session_id":"sess-secret-1","usage":{"input_tokens":5},"api_error_status":429,"api_error_type":"rate_limit_error","api_error":"usage_limit_reached","credential_expires_at":"2026-12-01T00:00:00Z"}"#;
     let (code, msg) = extract_cli_error("claude", claude_429, "", Some(1));
     assert_eq!(code, "usage_limit_reached");
     assert!(msg.contains("You've hit your weekly limit"));
-    assert!(msg.contains("하단 모델 선택에서 다른 프로바이더(codex, agy)나 계정으로 전환"));
+    assert_switch_alternatives(&msg, "claude", &["codex", "agy", "grok"]);
     assert!(!msg.contains("credential_expires_at"));
     assert!(!msg.contains("duration_api_ms"));
     assert!(!msg.contains("session_id"));
+    assert!(!msg.contains("sess-secret-1"));
     assert!(!msg.contains('{'));
     assert!(!msg.contains('}'));
 
@@ -1586,7 +1681,7 @@ fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
     let (codex_rl_code, codex_rl_msg) = extract_cli_error("codex", codex_rate_limit, "", Some(1));
     assert_eq!(codex_rl_code, "usage_limit_reached");
     assert!(codex_rl_msg.contains("Rate limit reached for requests"));
-    assert!(codex_rl_msg.contains("claude, agy"));
+    assert_switch_alternatives(&codex_rl_msg, "codex", &["claude", "agy", "grok"]);
 
     let agy_auth = r#"{"error":{"message":"Unauthorized: token expired","status":401},"session_id":"agy-s-1"}"#;
     let (agy_code, agy_msg) = extract_cli_error("agy", agy_auth, "", Some(1));
@@ -1692,11 +1787,25 @@ async fn claude_429_json_on_exit_one_and_exit_zero_fails_cleanly_without_raw_jso
         assert_eq!(items[1]["item"]["status"], "failed");
         assert_eq!(items[1]["item"]["error"]["code"], "usage_limit_reached");
 
+        let (st_api_snap, api_snap) = http_req(port, Method::GET, "/api/snapshot", None)
+            .await
+            .expect("get snapshot");
+        assert_eq!(st_api_snap, StatusCode::OK);
+        let snapshot_alternatives: Vec<&str> = api_snap["providers"]
+            .as_array()
+            .expect("snapshot providers")
+            .iter()
+            .filter(|p| p["enabled"] == true)
+            .filter_map(|p| p["id"].as_str())
+            .filter(|id| *id != "claude")
+            .collect();
+        assert_eq!(snapshot_alternatives, vec!["codex", "agy", "grok"]);
+
         let err_msg = items[1]["item"]["error"]["message"]
             .as_str()
             .expect("error message");
         assert!(err_msg.contains("You've hit your weekly limit"));
-        assert!(err_msg.contains("하단 모델 선택에서 다른 프로바이더(codex, agy)나 계정으로 전환"));
+        assert_switch_alternatives(err_msg, "claude", &["codex", "agy", "grok"]);
         assert!(!err_msg.contains("credential_expires_at"));
         assert!(!err_msg.contains("duration_api_ms"));
         assert!(!err_msg.contains("sess-429-leak"));

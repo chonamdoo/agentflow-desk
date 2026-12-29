@@ -1399,10 +1399,13 @@ async fn boot_retry_marks_unknown_only_on_not_found_and_preserves_pending_on_tra
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let not_found_receipt = rig_not_found.record().receipt_json.expect("receipt");
+    assert_eq!(not_found_receipt["afAbort"], "unknown");
     assert_eq!(
-        rig_not_found.record().receipt_json.expect("receipt")["afAbort"],
-        "unknown"
+        not_found_receipt["afAbortReason"],
+        "af_abort_target_unavailable"
     );
+    assert_eq!(abort_calls(&rig_not_found.root), 0);
 
     let rig_transient = Rig::new().await;
     FakeAf::new(&rig_transient.repo.base, Some(&rig_transient.repo.base))
@@ -1422,9 +1425,10 @@ async fn boot_retry_marks_unknown_only_on_not_found_and_preserves_pending_on_tra
     let query_blocked_clone = Arc::clone(&query_blocked);
     let fail_hit = Arc::new(Notify::new());
     let fail_hit_clone = Arc::clone(&fail_hit);
-    rig_transient
+    let query_only: i64 = rig_transient
         .db
-        .with_conn(|conn| {
+        .with_read_conn(|conn| {
+            let query_only: i64 = conn.query_row("PRAGMA query_only;", [], |r| r.get(0))?;
             conn.create_scalar_function(
                 "nd_wp13b_query_fail",
                 0,
@@ -1440,6 +1444,13 @@ async fn boot_retry_marks_unknown_only_on_not_found_and_preserves_pending_on_tra
                     }
                 },
             )?;
+            Ok(query_only)
+        })
+        .expect("register transient query scalar on read pool connection");
+    assert_eq!(query_only, 1);
+    rig_transient
+        .db
+        .with_conn(|conn| {
             conn.execute_batch(
                 "PRAGMA foreign_keys = OFF;
                  ALTER TABLE projects RENAME TO projects_hidden;
@@ -1462,6 +1473,7 @@ async fn boot_retry_marks_unknown_only_on_not_found_and_preserves_pending_on_tra
     query_blocked.store(0, Ordering::Release);
     let receipt = rig_transient.record().receipt_json.expect("receipt");
     assert_eq!(receipt["afAbort"], "pending", "{receipt}");
+    assert_eq!(abort_calls(&rig_transient.root), 0);
     af_desk_server::features::af_cli::delegation::resume_active_af_delegations_on_boot(
         Arc::clone(&rig_transient.db),
         Arc::new(Batch4State::default()),
@@ -1472,6 +1484,7 @@ async fn boot_retry_marks_unknown_only_on_not_found_and_preserves_pending_on_tra
         let updated = rig_transient.record().receipt_json.expect("receipt");
         if updated["afAbort"] != "pending" {
             assert_eq!(updated["afAbort"], "ok", "{updated}");
+            assert_eq!(abort_calls(&rig_transient.root), 1);
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

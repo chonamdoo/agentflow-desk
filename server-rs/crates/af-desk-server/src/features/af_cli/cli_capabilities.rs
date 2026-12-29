@@ -129,7 +129,10 @@ pub(crate) trait AfProbeRunner: Send + Sync {
 }
 
 #[derive(Default)]
-pub(crate) struct ProcessAfProbeRunner;
+pub(crate) struct ProcessAfProbeRunner {
+    #[cfg(any(test, feature = "test-support"))]
+    data_dir: Option<PathBuf>,
+}
 
 async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
@@ -168,6 +171,8 @@ impl AfProbeRunner for ProcessAfProbeRunner {
     ) -> AfProbeFuture<'a> {
         Box::pin(async move {
             let mut cmd = Command::new(executable);
+            #[cfg(any(test, feature = "test-support"))]
+            crate::af_exec::apply_test_af_exec_env(&mut cmd, self.data_dir.as_deref());
             cmd.args(args)
                 .current_dir(cwd)
                 .env_remove("AF_HUMAN_SURFACE")
@@ -315,7 +320,11 @@ pub(crate) struct ProbeRequest<'a> {
 
 impl AfCliCapabilityProbe {
     pub fn new(data_dir: Option<PathBuf>) -> Self {
-        Self::with_runner(data_dir, Arc::new(ProcessAfProbeRunner))
+        let runner = Arc::new(ProcessAfProbeRunner {
+            #[cfg(any(test, feature = "test-support"))]
+            data_dir: data_dir.clone(),
+        });
+        Self::with_runner(data_dir, runner)
     }
 
     pub(crate) fn with_runner(data_dir: Option<PathBuf>, runner: Arc<dyn AfProbeRunner>) -> Self {

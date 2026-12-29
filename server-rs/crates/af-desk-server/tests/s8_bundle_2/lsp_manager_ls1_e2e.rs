@@ -427,6 +427,8 @@ async fn real_server_lsp_owner_lifecycle_and_ssh_mobile_denials() {
         StatusCode::OK,
         "status after cancel: {cancelled_status}"
     );
+    assert_eq!(cancelled_status["totalSpawns"], json!(0));
+    assert_eq!(cancelled_status["activeInstances"], json!(0));
     let rust_server = cancelled_status["servers"]
         .as_array()
         .and_then(|arr| arr.iter().find(|s| s["language"] == "rust"))

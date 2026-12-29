@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use af_desk_db::DeskDb;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server};
 use bytes::Bytes;
@@ -266,15 +265,14 @@ impl Harness {
         fs::write(self.log_dir.join("probe"), project_ref).expect("probe");
     }
 
-    async fn wait_idle(&self, sid: &str, turns: usize) -> Value {
+    async fn wait_idle_until(&self, sid: &str, ready: impl Fn(&Value) -> bool) -> Value {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
             let (st, detail) = self
                 .req(Method::GET, &format!("/api/sessions/{sid}"), None)
                 .await;
             assert_eq!(st, StatusCode::OK, "{detail}");
-            let done = detail["turns"].as_array().map_or(0, Vec::len);
-            if detail["session"]["status"] == "idle" && done >= turns {
+            if detail["session"]["status"] == "idle" && ready(&detail) {
                 return detail;
             }
             assert!(
@@ -283,6 +281,13 @@ impl Harness {
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+    }
+
+    async fn wait_idle(&self, sid: &str, turns: usize) -> Value {
+        self.wait_idle_until(sid, |detail| {
+            detail["turns"].as_array().map_or(0, Vec::len) >= turns
+        })
+        .await
     }
 
     async fn role_sessions(&self) -> Value {
@@ -551,7 +556,7 @@ async fn ambiguous_home_target_returns_card_without_wake_and_confirm_consumes_on
     h.finish().await;
 }
 
-async fn set_estop_on(h: &Harness) {
+async fn set_estop_on(h: &Harness) -> i64 {
     let (st, on) = h
         .req(
             Method::POST,
@@ -560,6 +565,8 @@ async fn set_estop_on(h: &Harness) {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{on}");
+    assert_eq!(on["active"], true, "{on}");
+    on["estopEpoch"].as_i64().expect("estopEpoch")
 }
 
 fn server_db_path(h: &Harness) -> std::path::PathBuf {
@@ -584,15 +591,50 @@ fn reopen_role_session_row(h: &Harness, sid: &str) {
     assert_eq!(changed, 1);
 }
 
-fn release_estop(h: &Harness) -> i64 {
-    let db = DeskDb::open(
-        &server_db_path(h),
-        Some(&af_desk_db::test_support::migrations_dir()),
-    )
-    .expect("open db");
-    db.set_estop(false).expect("release estop");
-    let (_, _, epoch) = db.get_estop_state().expect("estop state");
-    epoch
+async fn release_estop(h: &Harness) -> i64 {
+    let (st, off) = h
+        .req(
+            Method::POST,
+            "/api/bots/estop",
+            Some(json!({ "active": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{off}");
+    assert_eq!(off["active"], false, "{off}");
+    off["estopEpoch"].as_i64().expect("estopEpoch")
+}
+
+async fn queue_messages(h: &Harness, sid: &str) -> Vec<Value> {
+    let (st, queue) = h
+        .req(Method::GET, &format!("/api/sessions/{sid}/queue"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{queue}");
+    queue["messages"].as_array().expect("messages").clone()
+}
+
+fn turn_statuses(detail: &Value) -> Vec<&str> {
+    detail["turns"]
+        .as_array()
+        .expect("turns")
+        .iter()
+        .map(|t| t["status"].as_str().expect("turn status"))
+        .collect()
+}
+
+fn user_texts(detail: &Value) -> Vec<&str> {
+    detail["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|item| item["item"]["kind"].as_str().expect("item kind") == "user_message")
+        .map(|item| {
+            item["item"]
+                .pointer("/input/text")
+                .or_else(|| item["item"].get("text"))
+                .and_then(Value::as_str)
+                .expect("user message text")
+        })
+        .collect()
 }
 
 async fn pm_session(h: &Harness, project_id: &str) -> String {
@@ -612,7 +654,7 @@ async fn estop_refuses_every_role_turn_path_and_bindings_stay_retryable_after_re
     let h = Harness::start("estop").await;
     let (alpha, _) = h.project("Alpha").await;
     let (dup_a, dup_a_epoch) = h.project("Dup").await;
-    h.project("Dup").await;
+    let (dup_b, _) = h.project("Dup").await;
     let pm_sid = pm_session(&h, &alpha).await;
     let (st, queued) = h
         .req(
@@ -644,7 +686,7 @@ async fn estop_refuses_every_role_turn_path_and_bindings_stay_retryable_after_re
         "requestId": "rq-estop-1",
     });
 
-    set_estop_on(&h).await;
+    let engaged_epoch = set_estop_on(&h).await;
     let attempts = [
         (
             "/api/orchestration/home/project-request".to_string(),
@@ -686,6 +728,10 @@ async fn estop_refuses_every_role_turn_path_and_bindings_stay_retryable_after_re
         );
     }
     assert_eq!(h.call_count(), 0);
+    let held_queue = queue_messages(&h, &pm_sid).await;
+    assert_eq!(held_queue.len(), 1, "{held_queue:?}");
+    assert_eq!(held_queue[0]["id"], qid);
+    assert_eq!(held_queue[0]["input"]["text"], "queued step");
     let roles = h.role_sessions().await;
     assert!(roles["orchestrator"].is_null(), "{roles}");
     assert!(roles["pms"].get(&dup_a).is_none(), "{roles}");
@@ -699,7 +745,24 @@ async fn estop_refuses_every_role_turn_path_and_bindings_stay_retryable_after_re
     assert_eq!(st, StatusCode::OK, "{pm_list}");
     assert_eq!(pm_list.as_array().map(Vec::len), Some(1), "{pm_list}");
 
-    let epoch = release_estop(&h);
+    let epoch = release_estop(&h).await;
+    assert_eq!(
+        epoch,
+        engaged_epoch + 1,
+        "engaged={engaged_epoch} released={epoch}"
+    );
+    assert_eq!(h.call_count(), 0);
+    let released_queue = queue_messages(&h, &pm_sid).await;
+    assert_eq!(released_queue.len(), 1, "{released_queue:?}");
+    assert_eq!(released_queue[0]["id"], qid);
+    assert_eq!(released_queue[0]["input"]["text"], "queued step");
+    let (st, pm_before_request) = h
+        .req(Method::GET, &format!("/api/sessions/{pm_sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{pm_before_request}");
+    assert_eq!(pm_before_request["session"]["status"], "idle");
+    assert!(turn_statuses(&pm_before_request).is_empty());
+
     let (st, delivered) = h
         .req(
             Method::POST,
@@ -708,15 +771,54 @@ async fn estop_refuses_every_role_turn_path_and_bindings_stay_retryable_after_re
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{delivered}");
+    assert_eq!(delivered["projectId"], alpha);
+    assert_eq!(delivered["sessionId"], pm_sid);
     assert_eq!(delivered["wake"]["estopEpoch"], epoch);
-    h.wait_idle(delivered["sessionId"].as_str().expect("sid"), 1)
+    let pm_detail = h
+        .wait_idle_until(&pm_sid, |detail| {
+            turn_statuses(detail) == ["completed", "completed"]
+        })
         .await;
+    assert_eq!(pm_detail["session"]["projectId"], alpha);
+    assert_eq!(
+        user_texts(&pm_detail),
+        ["Start the refactor", "queued step"]
+    );
+    assert!(queue_messages(&h, &pm_sid).await.is_empty());
+    assert_eq!(h.call_count(), 2);
+    let call1 = argv(&h.call(1)).join("\n");
+    assert!(call1.contains("Start the refactor"), "{call1}");
+    assert!(!call1.contains("queued step"), "{call1}");
+    assert!(!call1.contains("Fix the dup"), "{call1}");
+    let call2 = argv(&h.call(2)).join("\n");
+    assert!(call2.contains("queued step"), "{call2}");
+    assert!(!call2.contains("Start the refactor"), "{call2}");
+    assert!(!call2.contains("Fix the dup"), "{call2}");
+
     let (st, confirmed) = h.req(Method::POST, &confirm_path, Some(confirm)).await;
     assert_eq!(st, StatusCode::OK, "{confirmed}");
     assert_eq!(confirmed["projectId"], dup_a);
-    h.wait_idle(confirmed["sessionId"].as_str().expect("sid"), 1)
+    assert_eq!(confirmed["wake"]["estopEpoch"], epoch);
+    let dup_sid = confirmed["sessionId"].as_str().expect("sid");
+    assert_ne!(dup_sid, pm_sid);
+    let dup_detail = h
+        .wait_idle_until(dup_sid, |detail| turn_statuses(detail) == ["completed"])
         .await;
-    assert_eq!(h.call_count(), 2);
+    assert_eq!(dup_detail["session"]["projectId"], dup_a);
+    assert_eq!(user_texts(&dup_detail), ["Fix the dup"]);
+    assert_eq!(h.call_count(), 3);
+    let call3 = argv(&h.call(3)).join("\n");
+    assert!(call3.contains("Fix the dup"), "{call3}");
+    assert!(!call3.contains("Start the refactor"), "{call3}");
+    assert!(!call3.contains("queued step"), "{call3}");
+    assert!(h.role_sessions().await["pms"].get(&dup_b).is_none());
+    let (st, pm_after) = h
+        .req(Method::GET, &format!("/api/sessions/{pm_sid}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{pm_after}");
+    assert_eq!(pm_after["session"]["status"], "idle");
+    assert_eq!(turn_statuses(&pm_after), ["completed", "completed"]);
+    assert_eq!(user_texts(&pm_after), ["Start the refactor", "queued step"]);
 
     h.finish().await;
 }
@@ -1155,7 +1257,9 @@ async fn halt_running_role_turn(label: &str, halt: Halt) {
             assert!(out.get("error").is_none(), "{out}");
             assert_ne!(out["result"]["isError"], json!(true), "{out}");
         }
-        Halt::HttpEstop => set_estop_on(&h).await,
+        Halt::HttpEstop => {
+            set_estop_on(&h).await;
+        }
         Halt::Interrupt => {
             let (st, out) = h
                 .req(
