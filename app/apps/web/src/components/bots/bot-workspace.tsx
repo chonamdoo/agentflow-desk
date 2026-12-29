@@ -1508,6 +1508,8 @@ export function BotImprovementReportPanel({
     const rid = (ridOverride ?? reportId).trim();
     if (!pid || !rid) return;
     const seq = ++requestSeqRef.current;
+    setCreating(false);
+    setBusyCandidateId(null);
     await fetchReportForSeq(pid, rid, seq, scopeKey);
   };
 
@@ -1534,6 +1536,8 @@ export function BotImprovementReportPanel({
     const clientMessageId = getStableSubmitKey(intentKey);
     const seq = ++requestSeqRef.current;
     const reqScope = scopeKey;
+    setLoading(false);
+    setBusyCandidateId(null);
     setCreating(true);
     setError(null);
     setNotice(null);
@@ -1563,6 +1567,8 @@ export function BotImprovementReportPanel({
     const clientMessageId = getStableRefuteKey(intentKey);
     const seq = ++requestSeqRef.current;
     const reqScope = scopeKey;
+    setLoading(false);
+    setCreating(false);
     setBusyCandidateId(candidateId);
     setError(null);
     setNotice(null);
@@ -1586,9 +1592,10 @@ export function BotImprovementReportPanel({
     }
   };
 
+  const isBusy = loading || creating || busyCandidateId !== null;
   const canSubmit =
     !locked &&
-    !creating &&
+    !isBusy &&
     Boolean(projectId.trim()) &&
     Boolean(conversationId) &&
     (inputMode === "message" ? Boolean(sourceMessageId.trim()) : Boolean(structuredJson.trim()));
@@ -1648,7 +1655,7 @@ export function BotImprovementReportPanel({
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={loading || !projectId.trim() || !reportId.trim()}
+                disabled={isBusy || !projectId.trim() || !reportId.trim()}
                 onClick={() => void loadReport()}
               >
                 {t("bots.improvement.load")}
@@ -1764,7 +1771,7 @@ export function BotImprovementReportPanel({
                           type="button"
                           size="sm"
                           variant="outline"
-                          disabled={locked || busyCandidateId === cand.id}
+                          disabled={locked || isBusy}
                           onClick={() => void requestRefutation(cand.id)}
                         >
                           {busyCandidateId === cand.id

@@ -7440,6 +7440,11 @@ async fn improvement_refutation_r2_fixes() {
             )?;
             tx.execute(
                 "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, receipt_json) \
+                 VALUES ('deleg-tests-s2', 'req-tests-s2', 'bot-prop', 'run-tests-s2', 'step-real-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k-tests-s2', 0, 'afrun-tests-s2', 'DONE_VERIFIED', 1005, ?2)",
+                af_desk_db::rusqlite::params![&pid_a_seed, receipt_tests_s1],
+            )?;
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, receipt_json) \
                  VALUES ('deleg-ci-s1', 'req-ci-s1', 'bot-prop', 'run-ci-s1', 'step-real-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k-ci-s1', 0, 'afrun-ci-s1', 'DONE_VERIFIED', 1005, ?2)",
                 af_desk_db::rusqlite::params![&pid_a_seed, receipt_ci_s1],
             )?;
@@ -7858,6 +7863,196 @@ async fn improvement_refutation_r2_fixes() {
             "evidence_unverified"
         );
     }
+
+    let multi_sample_report = |value: f64| {
+        json!({
+            "schema": "improvement-report/1",
+            "projectId": project_a,
+            "commit": commit_a,
+            "asOfMs": 1798416000000i64,
+            "coverage": [],
+            "measurements": [{
+                "id": "m-sum-2",
+                "projectId": project_a,
+                "check": "tests",
+                "target": "suite-s",
+                "metric": "duration_sum",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": commit_a,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": value,
+                    "samples": 2,
+                    "evidenceRefs": ["deleg-tests-s1", "deleg-tests-s2"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-tests"],
+                "rollback": "none",
+                "verifiedScope": ["suite-s"],
+                "unverifiedScope": []
+            }],
+            "findings": [{ "check": "tests", "target": "suite-s", "measurementIds": ["m-sum-2"], "reasonCode": "multi_sample_sum" }],
+            "gaps": []
+        })
+    };
+    let (st_sum_bad, sum_bad_created) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-r2",
+            "clientMessageId": "cm-r2-sum-100",
+            "report": multi_sample_report(100.0)
+        })),
+    )
+    .await;
+    assert_eq!(st_sum_bad, StatusCode::CREATED, "{sum_bad_created}");
+    let sum_bad_rid = sum_bad_created["reportId"].as_str().unwrap();
+    let (st_sum_bad_get, sum_bad_got) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{sum_bad_rid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_sum_bad_get, StatusCode::OK, "{sum_bad_got}");
+    assert_eq!(sum_bad_got["candidates"][0]["verdict"], "needs_check");
+    assert_eq!(
+        sum_bad_got["candidates"][0]["reasonCode"],
+        "evidence_unverified"
+    );
+
+    let (st_sum_ok, sum_ok_created) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-r2",
+            "clientMessageId": "cm-r2-sum-200",
+            "report": multi_sample_report(200.0)
+        })),
+    )
+    .await;
+    assert_eq!(st_sum_ok, StatusCode::CREATED, "{sum_ok_created}");
+    let sum_ok_rid = sum_ok_created["reportId"].as_str().unwrap();
+    let (st_sum_ok_get, sum_ok_got) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{sum_ok_rid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_sum_ok_get, StatusCode::OK, "{sum_ok_got}");
+    assert_eq!(sum_ok_got["candidates"][0]["verdict"], "needs_check");
+    assert_eq!(
+        sum_ok_got["candidates"][0]["reasonCode"],
+        "refutation_required"
+    );
+
+    let alias_a = "public-alias-a";
+    let alias_b = "public-alias-b";
+    let writer = af_desk_db::projection_writer::ProjectionWriter::for_data_dir(&data_dir);
+    writer
+        .apply_snapshot_value(&json!({
+            "schema": "af-board/1",
+            "projects": [
+                { "id": alias_a, "path": proj_a_dir.display().to_string(), "board": { "runs": [] } },
+                { "id": alias_b, "path": proj_b_dir.display().to_string(), "board": { "runs": [] } }
+            ]
+        }))
+        .expect("write projection aliases");
+
+    let alias_report = |meas_pid: &str| {
+        json!({
+            "schema": "improvement-report/1",
+            "projectId": alias_a,
+            "commit": commit_a,
+            "asOfMs": 1798416000000i64,
+            "coverage": [],
+            "measurements": [{
+                "id": "m-alias-ok",
+                "projectId": meas_pid,
+                "check": "tests",
+                "target": "suite-s",
+                "metric": "duration_sum",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": commit_a,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 200.0,
+                    "samples": 2,
+                    "evidenceRefs": ["deleg-tests-s1", "deleg-tests-s2"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-tests"],
+                "rollback": "none",
+                "verifiedScope": ["suite-s"],
+                "unverifiedScope": []
+            }],
+            "findings": [{ "check": "tests", "target": "suite-s", "measurementIds": ["m-alias-ok"], "reasonCode": "alias_verified" }],
+            "gaps": []
+        })
+    };
+    let (st_alias_ok, alias_ok_created) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{alias_a}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-r2",
+            "clientMessageId": "cm-r2-alias-ok",
+            "report": alias_report(alias_a)
+        })),
+    )
+    .await;
+    assert_eq!(st_alias_ok, StatusCode::CREATED, "{alias_ok_created}");
+    let alias_ok_rid = alias_ok_created["reportId"].as_str().unwrap();
+    let (st_alias_get, alias_got) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{alias_a}/self-improvement/reports/{alias_ok_rid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_alias_get, StatusCode::OK, "{alias_got}");
+    assert_eq!(alias_got["candidates"][0]["verdict"], "needs_check");
+    assert_eq!(
+        alias_got["candidates"][0]["reasonCode"],
+        "refutation_required"
+    );
+
+    let (st_alias_mismatch, alias_mismatch_res) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{alias_a}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-r2",
+            "clientMessageId": "cm-r2-alias-mismatch",
+            "report": alias_report(alias_b)
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_alias_mismatch,
+        StatusCode::BAD_REQUEST,
+        "{alias_mismatch_res}"
+    );
+    assert_eq!(alias_mismatch_res["error"]["code"], "invalid_request");
+
+    let _ = fs::remove_file(data_dir.join("projection.db"));
+    let _ = fs::remove_file(data_dir.join("projection.db-wal"));
+    let _ = fs::remove_file(data_dir.join("projection.db-shm"));
 
     let secret_report = json!({
         "schema": "improvement-report/1",

@@ -1324,23 +1324,33 @@ async fn handle_create_report(project_id: &str, ctx: &Batch3Context<'_>) -> Resp
     };
     let (resolved_report, source_kind, source_message_id, proposal_turn_id) = match &req.report {
         ImprovementReportSource::Structured(report) => {
-            let mut report_pid = report.project_id.clone();
-            let pid_check = report_pid.clone();
+            let mut normalized = (**report).clone();
             let sp = storage_pid.clone();
-            let matches_project = run_db(ctx.db, move |db| {
-                Registry::aliases(db)?.storage_id(&mut report_pid);
-                Ok(report_pid == sp || pid_check == sp)
+            let normalized = match run_db(ctx.db, move |db| {
+                let aliases = Registry::aliases(db)?;
+                let mut report_pid = normalized.project_id.clone();
+                aliases.storage_id(&mut report_pid);
+                if report_pid != sp {
+                    return Ok(Err("report.projectId does not match route projectId"));
+                }
+                normalized.project_id = sp.clone();
+                for m in &mut normalized.measurements {
+                    let mut m_pid = m.project_id.clone();
+                    aliases.storage_id(&mut m_pid);
+                    if m_pid != sp {
+                        return Ok(Err("measurement.projectId does not match route projectId"));
+                    }
+                    m.project_id = sp.clone();
+                }
+                Ok(Ok(normalized))
             })
             .await
-            .unwrap_or(false);
-            if !matches_project {
-                return ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "report.projectId does not match route projectId",
-                );
-            }
-            ((**report).clone(), "structured", None, None)
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(msg)) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_request", msg),
+                Err(err) => return map_db_err(ctx, err),
+            };
+            (normalized, "structured", None, None)
         }
         ImprovementReportSource::MessageRef(msg_ref) => {
             let bot_id = req.bot_id.clone();

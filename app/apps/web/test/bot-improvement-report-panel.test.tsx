@@ -158,4 +158,116 @@ describe("BotImprovementReportPanel lifecycle", () => {
     nextDeferred.resolve(jsonResponse(sampleReport("proj-2", "rep-stale", "proj-2-target")));
     expect(await screen.findByText("proj-2-target")).toBeTruthy();
   });
+
+  it("disables sibling actions while busy and never leaves buttons stuck after supersession", async () => {
+    const initialLoadDeferred = deferredResponse();
+    const reloadDeferred = deferredResponse();
+    const createDeferred = deferredResponse();
+    const proj2LoadDeferred = deferredResponse();
+    const refuteDeferred = deferredResponse();
+    const refreshDeferred = deferredResponse();
+    let getCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (init?.method === "POST" && url.endsWith("/refute")) {
+        return refuteDeferred.promise;
+      }
+      if (init?.method === "POST" && url.endsWith("/reports")) {
+        return createDeferred.promise;
+      }
+      getCount += 1;
+      if (getCount === 1) return initialLoadDeferred.promise;
+      if (getCount === 2) return reloadDeferred.promise;
+      if (getCount === 3) return proj2LoadDeferred.promise;
+      return refreshDeferred.promise;
+    });
+
+    openPanel("proj-1");
+    fireEvent.change(screen.getByPlaceholderText("Report ID"), { target: { value: "rep-1" } });
+    fireEvent.change(screen.getByPlaceholderText("Report message ID"), {
+      target: { value: "msg-src-1" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Load" }));
+    expect((screen.getByRole("button", { name: "Load" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Submit" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    initialLoadDeferred.resolve(jsonResponse(sampleReport("proj-1", "rep-1", "suite-1")));
+    expect(await screen.findByText("suite-1")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Load" }));
+    expect((screen.getByRole("button", { name: "Load" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Submit" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(
+      (screen.getByRole("button", { name: "Request refutation" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    reloadDeferred.resolve(jsonResponse(sampleReport("proj-1", "rep-1", "suite-1")));
+    await waitFor(() =>
+      expect((screen.getByRole("button", { name: "Load" }) as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(await screen.findByRole("button", { name: "Submitting…" })).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Load" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Submitting…" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Request refutation" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    fireEvent.change(screen.getByPlaceholderText("Project ID"), { target: { value: "proj-2" } });
+    expect((screen.getByRole("button", { name: "Load" }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole("button", { name: "Submit" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    createDeferred.resolve(
+      jsonResponse({ reportId: "rep-stale", revision: 1, messageId: "msg-stale" }, 201),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect((screen.getByRole("button", { name: "Submit" }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Load" }));
+    proj2LoadDeferred.resolve(jsonResponse(sampleReport("proj-2", "rep-1", "suite-2")));
+    expect(await screen.findByText("suite-2")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Request refutation" }));
+    expect(await screen.findByRole("button", { name: "Requesting…" })).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Load" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Submit" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(
+      (screen.getByRole("button", { name: "Requesting…" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    refuteDeferred.resolve(
+      jsonResponse(
+        { reportId: "rep-1", candidateId: "cand-1", reviewTurnId: "revturn-2" },
+        202,
+      ),
+    );
+    await waitFor(() => expect(getCount).toBe(4));
+    refreshDeferred.resolve(jsonResponse(sampleReport("proj-2", "rep-1", "suite-2")));
+    expect(await screen.findByText("Independent refutation requested.")).toBeTruthy();
+    await waitFor(() => {
+      expect((screen.getByRole("button", { name: "Load" }) as HTMLButtonElement).disabled).toBe(
+        false,
+      );
+      expect((screen.getByRole("button", { name: "Submit" }) as HTMLButtonElement).disabled).toBe(
+        false,
+      );
+      expect(
+        (screen.getByRole("button", { name: "Request refutation" }) as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+  });
 });

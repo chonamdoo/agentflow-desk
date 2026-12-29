@@ -1282,15 +1282,29 @@ fn verify_tool_observation_on_conn(
     }
 }
 
-fn verify_delegation_metric_in_obj(
+enum DelegationMetricSample {
+    DurationMs(f64),
+    Count(f64),
+    Bool(bool),
+    ExitCode(f64),
+}
+
+enum DelegationMetricAccum {
+    Empty,
+    DurationMs(f64),
+    Count(f64),
+    Bool(bool),
+    ExitCode(bool),
+}
+
+fn extract_delegation_metric_in_obj(
     obj: &serde_json::Map<String, Value>,
     sub: Option<&serde_json::Map<String, Value>>,
     target: &str,
     metric_norm: &str,
     unit: &str,
-    expected_value: f64,
     passed: bool,
-) -> bool {
+) -> Option<DelegationMetricSample> {
     let stored_target = sub
         .and_then(|s| {
             s.get("target")
@@ -1306,7 +1320,7 @@ fn verify_delegation_metric_in_obj(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if stored_target != Some(target.trim()) {
-        return false;
+        return None;
     }
     let lookup_f64 = |keys: &[&str]| -> Option<f64> {
         for key in keys {
@@ -1325,35 +1339,34 @@ fn verify_delegation_metric_in_obj(
     };
     match metric_norm {
         "duration_ms" | "duration_sum" | "duration" | "test_total" | "seconds" => {
-            let Some(factor) = unit_to_ms_factor(unit) else {
-                return false;
-            };
-            let ms = sub
-                .and_then(extract_duration_ms)
-                .or_else(|| extract_duration_ms(obj));
-            ms.is_some_and(|v| f64_matches(v / factor, expected_value))
+            unit_to_ms_factor(unit)?;
+            sub.and_then(extract_duration_ms)
+                .or_else(|| extract_duration_ms(obj))
+                .map(DelegationMetricSample::DurationMs)
         }
         "status" | "passed" | "run_done_verified" => {
             if matches!(
                 unit.trim().to_ascii_lowercase().as_str(),
                 "bool" | "status" | "flag" | "pass"
             ) {
-                passed && f64_matches(1.0, expected_value)
+                Some(DelegationMetricSample::Bool(passed))
             } else {
-                lookup_f64(&["passed"]).is_some_and(|v| f64_matches(v, expected_value))
+                lookup_f64(&["passed"])
+                    .filter(|v| *v >= 0.0)
+                    .map(DelegationMetricSample::Count)
             }
         }
-        "passed_count" => lookup_f64(&["passed"]).is_some_and(|v| f64_matches(v, expected_value)),
-        "failed" | "failed_count" => {
-            lookup_f64(&["failed"]).is_some_and(|v| f64_matches(v, expected_value))
-        }
-        "ignored" | "ignored_count" => {
-            lookup_f64(&["ignored"]).is_some_and(|v| f64_matches(v, expected_value))
-        }
-        "exit_code" => {
-            lookup_f64(&["exitCode", "exit_code"]).is_some_and(|v| f64_matches(v, expected_value))
-        }
-        _ => false,
+        "passed_count" => lookup_f64(&["passed"])
+            .filter(|v| *v >= 0.0)
+            .map(DelegationMetricSample::Count),
+        "failed" | "failed_count" => lookup_f64(&["failed"])
+            .filter(|v| *v >= 0.0)
+            .map(DelegationMetricSample::Count),
+        "ignored" | "ignored_count" => lookup_f64(&["ignored"])
+            .filter(|v| *v >= 0.0)
+            .map(DelegationMetricSample::Count),
+        "exit_code" => lookup_f64(&["exitCode", "exit_code"]).map(DelegationMetricSample::ExitCode),
+        _ => None,
     }
 }
 
@@ -1401,6 +1414,7 @@ fn verify_commit_execution_observation_on_conn(
     let mut seen_delegations = HashSet::new();
     let mut seen_runs = HashSet::new();
     let mut total_samples = 0u64;
+    let mut accum = DelegationMetricAccum::Empty;
     for ev_ref in &obs.evidence_refs {
         if !seen_refs.insert(ev_ref.as_str()) {
             continue;
@@ -1414,7 +1428,7 @@ fn verify_commit_execution_observation_on_conn(
                 row.get::<_, Option<String>>(4)?,
             ))
         })?;
-        let mut matched_samples: Option<u64> = None;
+        let mut matched_sample: Option<(u64, DelegationMetricSample)> = None;
         let mut matched_already_seen = false;
         for r in rows {
             let (delegation_id, af_run_id, receipt, run_done_sha, tamper_sha) = r?;
@@ -1443,15 +1457,9 @@ fn verify_commit_execution_observation_on_conn(
                     })
                 })
             });
-            if verify_delegation_metric_in_obj(
-                &obj,
-                sub,
-                target,
-                &metric_norm,
-                unit,
-                obs.value,
-                true,
-            ) && let Some(sample_count) = extract_delegation_samples(&obj, sub)
+            if let Some(metric_sample) =
+                extract_delegation_metric_in_obj(&obj, sub, target, &metric_norm, unit, true)
+                && let Some(sample_count) = extract_delegation_samples(&obj, sub)
             {
                 let run_id = af_run_id.as_deref().filter(|s| !s.is_empty());
                 if seen_delegations.contains(&delegation_id)
@@ -1464,17 +1472,57 @@ fn verify_commit_execution_observation_on_conn(
                 if let Some(id) = run_id {
                     seen_runs.insert(id.to_string());
                 }
-                matched_samples = Some(sample_count);
+                matched_sample = Some((sample_count, metric_sample));
                 break;
             }
         }
-        if let Some(sample_count) = matched_samples {
+        if let Some((sample_count, metric_sample)) = matched_sample {
             total_samples = total_samples.saturating_add(sample_count);
+            accum = match (accum, metric_sample) {
+                (DelegationMetricAccum::Empty, DelegationMetricSample::DurationMs(ms)) => {
+                    DelegationMetricAccum::DurationMs(ms)
+                }
+                (
+                    DelegationMetricAccum::DurationMs(sum),
+                    DelegationMetricSample::DurationMs(ms),
+                ) => DelegationMetricAccum::DurationMs(sum + ms),
+                (DelegationMetricAccum::Empty, DelegationMetricSample::Count(v)) => {
+                    DelegationMetricAccum::Count(v)
+                }
+                (DelegationMetricAccum::Count(sum), DelegationMetricSample::Count(v)) => {
+                    DelegationMetricAccum::Count(sum + v)
+                }
+                (DelegationMetricAccum::Empty, DelegationMetricSample::Bool(b)) => {
+                    DelegationMetricAccum::Bool(b)
+                }
+                (DelegationMetricAccum::Bool(all), DelegationMetricSample::Bool(b)) => {
+                    DelegationMetricAccum::Bool(all && b)
+                }
+                (DelegationMetricAccum::Empty, DelegationMetricSample::ExitCode(code)) => {
+                    DelegationMetricAccum::ExitCode(f64_matches(code, obs.value))
+                }
+                (DelegationMetricAccum::ExitCode(all), DelegationMetricSample::ExitCode(code)) => {
+                    DelegationMetricAccum::ExitCode(all && f64_matches(code, obs.value))
+                }
+                _ => return Ok(false),
+            };
         } else if !matched_already_seen {
             return Ok(false);
         }
     }
-    Ok(total_samples > 0 && total_samples == u64::from(obs.samples))
+    if total_samples == 0 || total_samples != u64::from(obs.samples) {
+        return Ok(false);
+    }
+    let value_ok = match accum {
+        DelegationMetricAccum::Empty => false,
+        DelegationMetricAccum::DurationMs(sum_ms) => {
+            unit_to_ms_factor(unit).is_some_and(|factor| f64_matches(sum_ms / factor, obs.value))
+        }
+        DelegationMetricAccum::Count(sum) => f64_matches(sum, obs.value),
+        DelegationMetricAccum::Bool(all_passed) => all_passed && f64_matches(1.0, obs.value),
+        DelegationMetricAccum::ExitCode(all_match) => all_match,
+    };
+    Ok(value_ok)
 }
 
 fn structured_entry_matches_measurement(
