@@ -1871,6 +1871,20 @@ async fn http_diff_marks_truncated_for_untracked_caps_and_patch_truncated_and_ha
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    let mono_files: Vec<&str> = mono_resp["files"]
+        .as_array()
+        .expect("mono files")
+        .iter()
+        .map(|f| f["path"].as_str().expect("mono file path"))
+        .collect();
+    assert_eq!(
+        mono_files,
+        vec![
+            "packages/api/src/lib.rs",
+            "packages/api/src/untracked_sub.rs",
+        ],
+        "{mono_resp}"
+    );
     let mono_policy = &mono_resp["commentPolicy"];
     assert_eq!(mono_policy["checked"], json!(true));
     assert_eq!(
@@ -1893,7 +1907,11 @@ async fn http_diff_marks_truncated_for_untracked_caps_and_patch_truncated_and_ha
         .collect();
     assert_eq!(
         mono_violations,
-        vec![("packages/api/src/lib.rs", 3), ("src/untracked_sub.rs", 2),]
+        vec![
+            ("packages/api/src/lib.rs", 3),
+            ("packages/api/src/untracked_sub.rs", 2),
+        ],
+        "{mono_policy}"
     );
 
     srv_task.abort();
