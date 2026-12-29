@@ -614,6 +614,7 @@ try {
     assert.equal(features.length, 264);
     pending.unshift(...features);
     pending.push(...jobs);
+    const actionChecks = { action783: 0, action949: 0, action950: 0, action580: 0, action581: 0, action582: 0, action583: 0 };
     async function verify() {
       const page = await context.newPage();
       page.setDefaultTimeout(9000);
@@ -879,7 +880,8 @@ try {
           await frame.locator(".flowScroll[inert]").waitFor();
           assert.equal(await frame.locator(".netline:visible").count(), 1, label);
         }
-        if (label === "+action783") {
+        if (target === "action783") {
+          actionChecks.action783++;
           const ask = frame.locator('[data-part="ask"]');
           const checkBtn = ask.getByTestId("nara-ask-check-first");
           const note = ask.getByTestId("ask-draft-note");
@@ -922,10 +924,12 @@ try {
           await drop();
           await frame.locator(".flowScroll[inert]").waitFor();
           assert.ok(await checkBtn.isDisabled(), label);
-        } else if (label === "+action949") {
+        } else if (target === "action949") {
+          actionChecks.action949++;
           const log = frame.locator(".historyLog");
           const compose = frame.getByLabel("메시지", { exact: true });
           const threadDock = frame.locator(".threadDock");
+          const trigger = frame.getByTestId("turn-rail-mobile-trigger");
           await frame.getByTestId("turn-rail-slider").waitFor();
           await frame.getByTestId("turn-rail-preview-card").waitFor();
           await log.waitFor();
@@ -934,8 +938,14 @@ try {
           await frame.getByTestId("live-surface-chip").click();
           await frame.getByTestId("live-surface-canvas").waitFor();
           assert.ok(await threadDock.isVisible(), label);
-          const startTop = await log.evaluate(el => el.scrollTop);
-          await frame.getByTestId("turn-rail-mobile-trigger").click();
+          const startTop = await log.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(el.scrollTop)))));
+          await trigger.click();
+          await frame.locator(".jumpIndex").waitFor();
+          await frame.locator(".jumpIndex").evaluate(el => new Promise(r => requestAnimationFrame(r)));
+          await page.keyboard.press("Escape");
+          await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
+          assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
+          await trigger.click();
           await frame.getByTestId("turn-rail-filter-bookmarked").click();
           await frame.locator(".indexedQuestion button").first().click();
           const jumpedTop = await log.evaluate(el => el.scrollTop);
@@ -949,7 +959,8 @@ try {
           assert.equal(await compose.inputValue(), "보존할 초안", label);
           assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
           assert.ok(await threadDock.isVisible(), label);
-        } else if (label === "+action950") {
+        } else if (target === "action950") {
+          actionChecks.action950++;
           const log = frame.locator(".historyLog");
           const compose = frame.getByLabel("메시지", { exact: true });
           const trigger = frame.getByTestId("turn-rail-mobile-trigger");
@@ -960,6 +971,7 @@ try {
           const box = await backdrop.boundingBox();
           await backdrop.click({ position: { x: Math.max(8, box.width - 8), y: Math.max(8, Math.min(24, box.height / 2)) } });
           await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
+          assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
           await log.waitFor();
           const triggerBox = await trigger.boundingBox();
           const logBox = await log.boundingBox();
@@ -967,7 +979,19 @@ try {
           await compose.fill("좁은 창 초안");
           await frame.getByTestId("live-surface-chip").click();
           await frame.getByTestId("live-surface-canvas").waitFor();
-          const startTop = await log.evaluate(el => el.scrollTop);
+          const startTop = await log.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(el.scrollTop)))));
+          await trigger.click();
+          await frame.locator(".jumpIndex").waitFor();
+          await frame.locator(".jumpIndex").evaluate(el => new Promise(r => requestAnimationFrame(r)));
+          await page.keyboard.press("Escape");
+          await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
+          assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
+          const afterEscTop = await log.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(el.scrollTop)))));
+          assert.ok(Math.abs(afterEscTop - startTop) <= 2, label);
+          await trigger.click();
+          await frame.getByTestId("turn-rail-mobile-close").click();
+          await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
+          assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
           await trigger.click();
           await frame.getByTestId("turn-rail-filter-bookmarked").click();
           await frame.locator(".indexedQuestion button").first().click();
@@ -979,7 +1003,8 @@ try {
           assert.ok(Math.abs(restoredTop - startTop) <= 2, label);
           assert.equal(await compose.inputValue(), "좁은 창 초안", label);
           assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
-        } else if (label === "+action580") {
+        } else if (target === "action580") {
+          actionChecks.action580++;
           await frame.getByTestId("inspector-disclosure-routines").click();
           await frame.getByTestId("routine-create-btn").click();
           await frame.getByTestId("routine-bot-select").selectOption("보리");
@@ -1004,27 +1029,50 @@ try {
           await detail.getByRole("button", { name: "목록으로", exact: true }).click();
           assert.equal(await frame.locator('[data-flow="580"]').getByText("활성", { exact: true }).count(), 1, label);
           assert.equal(await frame.locator('[data-flow="580"]').getByText("멈춤", { exact: true }).count(), 1, label);
-        } else if (label === "+action581") {
+        } else if (target === "action581") {
+          actionChecks.action581++;
           await frame.getByTestId("routine-say-input").fill("매월 15일 오전 9시 30분 정산");
           await frame.getByTestId("routine-say-fill").click();
           await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
           assert.equal(await frame.getByTestId("routine-mode-select").inputValue(), "monthly", label);
           assert.equal(await frame.getByTestId("routine-day-of-month-input").inputValue(), "15", label);
           assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:30", label);
+          await frame.getByTestId("routine-say-input").fill("매월 15일 21:00 정산");
+          await frame.getByTestId("routine-say-fill").click();
+          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+          assert.equal(await frame.getByTestId("routine-mode-select").inputValue(), "monthly", label);
+          assert.equal(await frame.getByTestId("routine-day-of-month-input").inputValue(), "15", label);
+          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "21:00", label);
           assert.equal(await frame.locator('[data-flow="581"] button[data-testid^="routine-detail-btn-"]').count(), 1, label);
-        } else if (label === "+action582") {
+        } else if (target === "action582") {
+          actionChecks.action582++;
           await frame.getByTestId("routine-mode-select").selectOption("interval");
           const interval = frame.getByTestId("routine-interval-value");
           await interval.fill("0");
           assert.equal(await interval.inputValue(), "1", label);
           await frame.getByTestId("routine-interval-unit").waitFor();
+          await frame.getByTestId("routine-title-input").fill("월간 검증");
           await frame.getByTestId("routine-mode-select").selectOption("monthly");
-          await frame.getByTestId("routine-day-of-month-input").waitFor();
+          const dom = frame.getByTestId("routine-day-of-month-input");
+          await dom.waitFor();
           await frame.getByTestId("routine-time-input").waitFor();
+          await dom.fill("");
+          assert.equal(await dom.inputValue(), "", label);
+          await frame.getByTestId("routine-next-runs-preview").getByText("표현식을 확인해 주세요", { exact: true }).waitFor();
+          await frame.getByTestId("routine-save-btn").click();
+          await frame.getByText("매월 일자는 1~31 사이로 입력해 주세요.", { exact: true }).waitFor();
+          await dom.fill("32");
+          await frame.getByTestId("routine-next-runs-preview").getByText("표현식을 확인해 주세요", { exact: true }).waitFor();
+          await frame.getByTestId("routine-save-btn").click();
+          await frame.getByText("매월 일자는 1~31 사이로 입력해 주세요.", { exact: true }).waitFor();
+          await dom.fill("31");
+          const skipFeb = await frame.getByTestId("routine-next-runs-preview").innerText();
+          assert.ok(skipFeb.includes("12. 31.") && skipFeb.includes("1. 31.") && skipFeb.includes("3. 31."), label);
           await frame.getByTestId("routine-mode-select").selectOption("cron");
           await frame.getByTestId("routine-custom-cron-input").fill("invalid");
           await frame.getByTestId("routine-next-runs-preview").getByText("표현식을 확인해 주세요", { exact: true }).waitFor();
-        } else if (label === "+action583") {
+        } else if (target === "action583") {
+          actionChecks.action583++;
           await frame.getByTestId("routine-save-btn").click();
           await frame.getByText("스케줄 이름을 입력해 주세요.", { exact: true }).waitFor();
         }
@@ -1041,8 +1089,11 @@ try {
       }
     }
     await Promise.all(Array.from({ length: 4 }, verify));
+    for (const [key, count] of Object.entries(actionChecks)) {
+      assert.ok(count >= 2, `${key} 검증이 두 테마에서 실행되지 않았습니다: ${count}`);
+    }
     assert.deepEqual(errors, []);
-    const checks = { rows: seen.size, links: jobs.length, screens: ids.size, requests: requestsCount, coverage: coverage.length, features: features.length };
+    const checks = { rows: seen.size, links: jobs.length, screens: ids.size, requests: requestsCount, coverage: coverage.length, features: features.length, actionChecks };
     console.log(JSON.stringify(mode === "focused" ? { checks, failures: [] } : { ...checks, dimensions }));
   }
 } finally {
