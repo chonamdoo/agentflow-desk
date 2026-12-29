@@ -87,13 +87,29 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
             throw httpFailure(response, "Android 에뮬레이터 목록을 불러오지 못했습니다")
         }
         body.devices
-            .filter {
-                it.platform == LiveSurfaceKind.ANDROID.wire &&
-                    it.state == ANDROID_READY_STATE &&
-                    it.deviceId.startsWith(ANDROID_EMULATOR_PREFIX)
+            .mapNotNull { device ->
+                if (device.platform != LiveSurfaceKind.ANDROID.wire) return@mapNotNull null
+                val id = device.deviceId
+                when {
+                    device.state == ANDROID_READY_STATE && id.startsWith(ANDROID_EMULATOR_PREFIX) ->
+                        LiveSurfaceTarget(
+                            id = id,
+                            name = device.name.ifBlank { id },
+                            isStopped = false,
+                        )
+                    device.state == ANDROID_STOPPED_STATE &&
+                        id.startsWith(ANDROID_AVD_PREFIX) &&
+                        id.removePrefix(ANDROID_AVD_PREFIX).isNotBlank() ->
+                        LiveSurfaceTarget(
+                            id = id,
+                            name = device.name.ifBlank { id.removePrefix(ANDROID_AVD_PREFIX) },
+                            isStopped = true,
+                        )
+                    else -> null
+                }
             }
-            .map { LiveSurfaceTarget(id = it.deviceId, name = it.name.ifBlank { it.deviceId }) }
             .distinctBy { it.id }
+            .sortedBy { it.isStopped }
     }
 
     override suspend fun issueTicket(surfaceId: String): Result<LiveSurfaceTicket> = runCatchingSuspend {
@@ -254,6 +270,8 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
 
     private companion object {
         const val ANDROID_READY_STATE = "device"
+        const val ANDROID_STOPPED_STATE = "stopped"
         const val ANDROID_EMULATOR_PREFIX = "emulator-"
+        const val ANDROID_AVD_PREFIX = "avd:"
     }
 }

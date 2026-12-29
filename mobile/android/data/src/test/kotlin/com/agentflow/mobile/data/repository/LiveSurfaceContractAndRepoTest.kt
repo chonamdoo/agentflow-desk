@@ -203,10 +203,12 @@ class LiveSurfaceContractAndRepoTest {
 
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(
-                    """{"devices":[{"platform":"android","deviceId":"emulator-5554","name":"Pixel 8","state":"device"},{"platform":"android","deviceId":"R3CN30","name":"내 휴대폰","state":"device"},{"platform":"android","deviceId":"avd:Tablet","name":"Tablet","state":"stopped"},{"platform":"android","deviceId":"emulator-5556","name":"Old","state":"offline"},{"platform":"ios","deviceId":"emulator-9","name":"iPhone","state":"device"}]}""",
+                    """{"devices":[{"platform":"android","deviceId":"avd:Tablet","name":"Tablet","state":"stopped"},{"platform":"android","deviceId":"emulator-5554","name":"Pixel 8","state":"device"},{"platform":"android","deviceId":"R3CN30","name":"내 휴대폰","state":"device"},{"platform":"android","deviceId":"avd:","name":"Bad","state":"stopped"},{"platform":"android","deviceId":"emulator-5556","name":"Old","state":"offline"},{"platform":"ios","deviceId":"emulator-9","name":"iPhone","state":"device"}]}""",
                 ),
             )
-            assertEquals(listOf("emulator-5554"), repo.listAndroidTargets().getOrThrow().map { it.id })
+            val targets = repo.listAndroidTargets().getOrThrow()
+            assertEquals(listOf("emulator-5554", "avd:Tablet"), targets.map { it.id })
+            assertEquals(listOf(false, true), targets.map { it.isStopped })
         } finally {
             server.shutdown()
         }

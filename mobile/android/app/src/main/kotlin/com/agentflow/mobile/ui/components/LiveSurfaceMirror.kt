@@ -76,6 +76,7 @@ import com.agentflow.mobile.core.model.LiveSurfaceConstants
 import com.agentflow.mobile.core.model.LiveSurfaceControlOwner
 import com.agentflow.mobile.core.model.LiveSurfaceKey
 import com.agentflow.mobile.core.model.LiveSurfaceKind
+import com.agentflow.mobile.core.model.LiveSurfaceState
 import com.agentflow.mobile.core.model.formatLiveSurfaceTime
 import com.agentflow.mobile.core.model.liveSurfaceKindLabel
 import com.agentflow.mobile.viewmodel.LiveSurfaceUiState
@@ -269,8 +270,10 @@ internal fun LiveSurfaceMirrorContent(
     val sensitiveRedacted = state.sensitiveRedacted ||
         active.reasonCode == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN
     val canControlNow = state.canSendControlInput
+    val isStarting = active.state == LiveSurfaceState.STARTING
+    val isBootFailed = active.state == LiveSurfaceState.ERROR && active.reasonCode == "boot_timeout"
     val canInteract = !state.controlBlocked && active.canControl &&
-        !state.isDisconnected && !state.isReconnecting
+        !isStarting && !state.isDisconnected && !state.isReconnecting
     val showHome = canInteract && active.actions.home
     val showBack = canInteract && active.actions.back && active.kind != LiveSurfaceKind.IOS
     val showRecents = canInteract && active.actions.swipe &&
@@ -589,11 +592,16 @@ internal fun LiveSurfaceMirrorContent(
                 if (state.isReconnecting || state.isDisconnected) {
                     val lastFrameSuffix = formatLiveSurfaceTime(state.lastFrameAt)
                         ?.let { " · 마지막 화면 $it" }.orEmpty()
+                    val retryAction = if (isBootFailed && onOpenPicker != null) onOpenPicker else onReconnect
                     NaraNote(
-                        title = if (state.isReconnecting) "다시 연결하는 중" else "연결이 끊겼어요",
+                        title = when {
+                            isBootFailed -> "기기를 켜지 못했어요"
+                            state.isReconnecting -> "다시 연결하는 중"
+                            else -> "연결이 끊겼어요"
+                        },
                         reason = (state.errorMessage ?: "화면 연결 상태를 확인해 주세요.") + lastFrameSuffix,
-                        actionLabel = "다시 연결",
-                        onAction = onReconnect,
+                        actionLabel = if (isBootFailed && onOpenPicker != null) "다시 선택" else "다시 연결",
+                        onAction = retryAction,
                         isError = state.isDisconnected,
                         modifier = Modifier
                             .padding(horizontal = AgentFlowSpacing.s3u)
@@ -770,9 +778,15 @@ internal fun LiveSurfaceMirrorContent(
                             Text(
                                 text = when {
                                     state.openingKind != null -> "${liveSurfaceKindLabel(state.openingKind)} 여는 중…"
+                                    isStarting -> if (active.displayName.startsWith("avd:")) {
+                                        "가상 기기를 창 없이 켜는 중…"
+                                    } else {
+                                        "기기를 켜는 중…"
+                                    }
                                     sensitiveRedacted -> "가려 둔 화면이에요"
                                     deviceLocked -> "잠금이 풀리면 다시 보여요"
                                     state.isReconnecting -> "다시 연결하는 중…"
+                                    isBootFailed -> "기기를 켜지 못했어요"
                                     state.isDisconnected -> "연결이 끊겼어요"
                                     state.isPaused -> "화면이 잠시 멈췄어요"
                                     else -> "화면을 불러오는 중…"
@@ -876,7 +890,7 @@ internal fun LiveSurfaceMirrorContent(
                         SecondaryActionButton(
                             label = if (isLocalOwner) "돌려주기" else "넘겨받기",
                             onClick = if (isLocalOwner) onReleaseControl else onClaimControl,
-                            enabled = !state.isDisconnected && !state.isReconnecting,
+                            enabled = !isStarting && !state.isDisconnected && !state.isReconnecting,
                             modifier = Modifier.testTag("live-surface-control-toggle"),
                         )
                     }

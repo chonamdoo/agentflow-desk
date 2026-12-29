@@ -580,6 +580,82 @@ class LiveSurfaceDeviceSwitchTest {
         vm.detachSession()
     }
 
+    @Test
+    fun singleStoppedAvdRequiresExplicitSelectionAndBootErrorsAreExplained() = runVmTest {
+        val desk = Desk()
+        desk.targets = listOf(LiveSurfaceTarget("avd:Pixel_Mirror", "Pixel Mirror", isStopped = true))
+        val vm = attached(desk)
+        vm.openPicker()
+        vm.openKind(LiveSurfaceKind.ANDROID)
+        runCurrent()
+
+        assertTrue(desk.created.isEmpty())
+        assertTrue(vm.state.value.pickerOpen)
+        assertEquals(listOf("avd:Pixel_Mirror"), vm.state.value.targetChoices.map { it.id })
+
+        desk.createError = LiveSurfaceHttpException(404, "missing", code = "device_not_found")
+        vm.openKind(LiveSurfaceKind.ANDROID, "avd:Pixel_Mirror")
+        runCurrent()
+        assertEquals(
+            "선택한 Android 가상 기기를 찾지 못했어요. 목록을 새로고침한 뒤 다시 눌러 주세요.",
+            vm.state.value.openFailure,
+        )
+
+        desk.createError = LiveSurfaceHttpException(400, "bad", code = "invalid_target_id")
+        vm.openKind(LiveSurfaceKind.ANDROID, "avd:Pixel_Mirror")
+        runCurrent()
+        assertEquals(
+            "Android 가상 기기 이름이 올바르지 않아요. 목록을 새로고침한 뒤 다시 눌러 주세요.",
+            vm.state.value.openFailure,
+        )
+
+        desk.createError = null
+        vm.openKind(LiveSurfaceKind.ANDROID, "avd:Pixel_Mirror")
+        runCurrent()
+        assertEquals(LiveSurfaceKind.ANDROID to "avd:Pixel_Mirror", desk.created.last())
+        assertTrue(vm.state.value.isOpen)
+
+        goLive(desk, "s-android")
+        desk.listener.onError("device_booting", "still booting", retryable = false)
+        runCurrent()
+        assertEquals("기기를 켜는 중이에요. 다 켜진 뒤 조작해 주세요.", vm.state.value.errorMessage)
+
+        desk.listener.onStateChanged("s-android", LiveSurfaceState.ERROR, null, "boot_timeout", "timeout")
+        runCurrent()
+        assertEquals(
+            "Android 가상 기기가 제시간에 켜지지 않았어요. 다시 시도하거나 컴퓨터에서 확인해 주세요.",
+            vm.state.value.errorMessage,
+        )
+        vm.detachSession()
+    }
+
+    @Test
+    fun closeOverlayReleasesLocalControlKeepsDraftAndLeavesDeviceAlive() = runVmTest {
+        val desk = Desk(listOf(surface(LiveSurfaceKind.ANDROID)))
+        val vm = attached(desk)
+        vm.openOverlay("s-android")
+        runCurrent()
+        goLive(desk, "s-android")
+
+        vm.claimControl()
+        desk.listener.onControlChanged("s-android", 2L, LiveSurfaceControlOwner.USER, "나", true)
+        runCurrent()
+        vm.setTextInputOpen(true)
+        vm.editTextDraft("유지할 초안")
+        assertTrue(vm.state.value.holdsLocalControlLease)
+
+        vm.closeOverlay()
+        runCurrent()
+
+        assertEquals(1, desk.releases)
+        assertEquals(listOf("s-android"), desk.closedStreams)
+        assertTrue(desk.deleted.isEmpty())
+        assertFalse(vm.state.value.isOpen)
+        assertFalse(vm.state.value.holdsLocalControlLease)
+        assertEquals("유지할 초안", vm.state.value.textInputDraft)
+        vm.detachSession()
+    }
+
     private companion object {
         fun surface(kind: LiveSurfaceKind) = LiveSurfaceSummary(
             surfaceId = "s-${kind.wire}",

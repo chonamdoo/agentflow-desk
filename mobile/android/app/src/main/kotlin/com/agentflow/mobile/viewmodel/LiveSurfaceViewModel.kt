@@ -20,6 +20,7 @@ import com.agentflow.mobile.core.model.formatLiveSurfaceChipLabel
 import com.agentflow.mobile.core.model.liveCapabilityReasonText
 import com.agentflow.mobile.core.model.liveSurfaceKindLabel
 import com.agentflow.mobile.core.model.liveSurfaceOpenErrorText
+import com.agentflow.mobile.core.model.liveSurfaceStateErrorText
 import com.agentflow.mobile.core.model.validateLiveSurfaceText
 import com.agentflow.mobile.core.model.validateNormalizedPoint
 import com.agentflow.mobile.domain.repository.LiveSurfaceEventListener
@@ -304,11 +305,13 @@ class LiveSurfaceViewModel internal constructor(
                         failOpen(NO_ANDROID_TARGET_MESSAGE)
                         return@launch
                     }
-                    if (targets.size > 1) {
+                    val single = targets.singleOrNull()
+                    if (single != null && !single.isStopped) {
+                        single.id
+                    } else {
                         offerTargets(targets)
                         return@launch
                     }
-                    targets.single().id
                 }
             }
             createAndShow(sessionId, kind, target, sessionGen, sequence)
@@ -461,12 +464,13 @@ class LiveSurfaceViewModel internal constructor(
                 activeBefore.controlEpoch == activeAfter.controlEpoch &&
                 activeAfter.controlOwner == LiveSurfaceControlOwner.USER &&
                 activeAfter.canControl
+            val clearDraft = activeChanged || (current.isOpen && !keepLease)
             current.copy(
                 surfaces = merged.toImmutableList(),
                 activeSurfaceId = nextActiveId,
                 holdsLocalControlLease = keepLease,
-                textInputOpen = if (activeChanged || !keepLease) false else current.textInputOpen,
-                textInputDraft = if (activeChanged || !keepLease) "" else current.textInputDraft,
+                textInputOpen = if (clearDraft) false else current.textInputOpen,
+                textInputDraft = if (clearDraft) "" else current.textInputDraft,
             )
         }
     }
@@ -547,6 +551,10 @@ class LiveSurfaceViewModel internal constructor(
         pendingControlClaim = false
         pendingControlAction = null
         pendingTextInput = null
+        val heldState = _state.value
+        if (heldState.holdsLocalControlLease) {
+            heldState.activeSurface?.let { activeStream?.releaseControl(it.controlEpoch) }
+        }
         closeStreamOnly()
         _frameBytes.value = null
         _state.update {
@@ -1046,7 +1054,11 @@ class LiveSurfaceViewModel internal constructor(
                                     lastFrameAt = lastFrameAt ?: it.lastFrameAt,
                                     sensitiveRedacted = redacted,
                                     deviceLocked = locked,
-                                    errorMessage = if (state == LiveSurfaceState.ERROR) message else it.errorMessage,
+                                    errorMessage = if (state == LiveSurfaceState.ERROR) {
+                                        liveSurfaceStateErrorText(reasonCode, message)
+                                    } else {
+                                        it.errorMessage
+                                    },
                                 )
                             }
                             if (state == LiveSurfaceState.LIVE) resumeAfterForcedPause()
@@ -1228,7 +1240,8 @@ class LiveSurfaceViewModel internal constructor(
                                         LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN,
                                         LiveSurfaceConstants.ERROR_DEVICE_LOCKED,
                                         -> it.errorMessage
-                                        else -> message.ifBlank { "실행 화면 오류가 발생했어요." }
+                                        else -> liveSurfaceStateErrorText(normalizedCode, message)
+                                            ?: "실행 화면 오류가 발생했어요."
                                     },
                                 )
                             }
@@ -1438,7 +1451,7 @@ class LiveSurfaceViewModel internal constructor(
         const val IDLE_DELETE_REFRESH_DELAY_MS: Long = 2_500L
         private const val READ_ONLY_OPEN_MESSAGE: String = "이 휴대폰은 보기만 할 수 있어요. 화면은 허용한 컴퓨터에서 열어 주세요."
         private const val NO_ANDROID_TARGET_MESSAGE: String =
-            "켜진 Android 에뮬레이터가 없어요. 컴퓨터에서 에뮬레이터를 켠 뒤 다시 눌러 주세요."
+            "켜진 Android 에뮬레이터가 없어요. 가상 기기를 만들거나 켠 뒤 다시 눌러 주세요."
         private val TERMINAL_TICKET_STATUSES: Set<Int> = setOf(401, 403, 404, 409, 410)
         private val TERMINAL_SURFACE_CLOSE_CODES: Set<String> = setOf(
             "surface_deleted",

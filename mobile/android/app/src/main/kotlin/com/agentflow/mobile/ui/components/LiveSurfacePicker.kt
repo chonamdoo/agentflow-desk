@@ -120,10 +120,21 @@ internal fun ColumnScope.LiveSurfacePickerContent(
                 color = tokens.fg,
             )
             state.targetChoices.forEach { target ->
+                val subtitle = when {
+                    target.isStopped && target.id != target.name -> "선택하면 창 없이 시작 · ${target.id}"
+                    target.isStopped -> "선택하면 창 없이 시작"
+                    target.id != target.name -> target.id
+                    else -> null
+                }
                 NaraRow(
                     title = target.name,
-                    subtitle = target.id.takeIf { it != target.name },
-                    onClick = { onOpenKind(LiveSurfaceKind.ANDROID, target.id) },
+                    subtitle = subtitle,
+                    trailing = if (target.isStopped) "꺼짐" else "실행 중",
+                    onClick = if (state.openingKind == null) {
+                        { onOpenKind(LiveSurfaceKind.ANDROID, target.id) }
+                    } else {
+                        null
+                    },
                     modifier = Modifier.testTag("live-surface-target-${target.id}"),
                 )
             }

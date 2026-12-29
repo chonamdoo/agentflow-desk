@@ -82,7 +82,10 @@ class LiveSurfacePickerUiTest {
         activeSurfaceId = "s-android",
         pickerOpen = true,
         openFailure = "Chrome 화면을 다른 작업에서 쓰고 있어요. 그 화면을 닫은 뒤 다시 눌러 주세요.",
-        targetChoices = persistentListOf(LiveSurfaceTarget("emulator-5554", "Pixel 8"), LiveSurfaceTarget("emulator-5556", "Tablet")),
+        targetChoices = persistentListOf(
+            LiveSurfaceTarget("emulator-5554", "Pixel 8", isStopped = false),
+            LiveSurfaceTarget("avd:Tablet", "Tablet", isStopped = true),
+        ),
     )
 
     private fun bounds(tag: String): Rect = compose.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
@@ -117,13 +120,16 @@ class LiveSurfacePickerUiTest {
                 "live-surface-reason-ios",
                 "live-surface-open-failure",
                 "live-surface-target-emulator-5554",
-                "live-surface-target-emulator-5556",
+                "live-surface-target-avd:Tablet",
                 "live-surface-picker-caption",
             ).map(::bounds)
             stacked.zipWithNext().forEach { (upper, lower) -> assertTrue(lower.top >= upper.bottom) }
             stacked.forEach { assertTrue(it.left >= 0f && it.right <= width * density) }
             save(host, "live-surface-picker-${if (theme) "dark" else "light"}-$width.png")
         }
+        compose.onNodeWithText("실행 중").assertIsDisplayed()
+        compose.onNodeWithText("꺼짐").assertIsDisplayed()
+        compose.onNodeWithText("선택하면 창 없이 시작 · avd:Tablet").assertIsDisplayed()
         compose.onNodeWithText("iOS 시뮬레이터: 컴퓨터에 iOS 시뮬레이터 도구가 없어요.").assertIsDisplayed()
         compose.onNodeWithTag("live-surface-tile-ios").assertIsNotEnabled()
         compose.onNodeWithTag("live-surface-tile-android").assertIsEnabled().performClick()
@@ -212,6 +218,34 @@ class LiveSurfacePickerUiTest {
         compose.runOnIdle { state = state.copy(capabilities = ALL_LIVE_CAPABILITIES, deviceLocked = true) }
         compose.onNodeWithTag("live-surface-locked-notice").assertExists()
         compose.onNodeWithText("잠금이 풀리면 다시 보여요").assertExists()
+        compose.onAllNodesWithTag("live-surface-frame-image").assertCountEquals(0)
+
+        val booting = android.copy(
+            state = LiveSurfaceState.STARTING,
+            displayName = "avd:Pixel_Mirror",
+            reasonCode = null,
+        )
+        compose.runOnIdle {
+            state = state.copy(
+                surfaces = persistentListOf(booting),
+                activeSurfaceId = "s-android",
+                deviceLocked = false,
+                sensitiveRedacted = false,
+            )
+        }
+        compose.onNodeWithText("가상 기기를 창 없이 켜는 중…").assertIsDisplayed()
+        compose.onAllNodesWithTag("live-surface-home").assertCountEquals(0)
+        compose.onNodeWithTag("live-surface-control-toggle").assertIsNotEnabled()
+
+        val bootFailed = booting.copy(state = LiveSurfaceState.ERROR, reasonCode = "boot_timeout")
+        compose.runOnIdle {
+            state = state.copy(
+                surfaces = persistentListOf(bootFailed),
+                errorMessage = "Android 가상 기기가 제시간에 켜지지 않았어요. 다시 시도하거나 컴퓨터에서 확인해 주세요.",
+            )
+        }
+        compose.onNodeWithTag("live-surface-reconnect-banner").assertIsDisplayed()
+        compose.onNodeWithTag("live-surface-placeholder").assertIsDisplayed()
         compose.onAllNodesWithTag("live-surface-frame-image").assertCountEquals(0)
     }
 
