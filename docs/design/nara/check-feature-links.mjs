@@ -253,7 +253,11 @@ try {
       const frame = index.frameLocator("iframe");
       await frame.getByRole("radio").first().click();
       await frame.locator(".replyCard > [role=status]").waitFor();
-      for (const [width, height] of [[901, 313], [920, 450]]) {
+      for (const [width, height] of [[680, 313], [920, 450], [901, 313]]) {
+        if (width === 901) {
+          await frame.locator("body").evaluate(el => el.ownerDocument.defaultView.dispatchEvent(new Event("nara-drop")));
+          await frame.locator(".netline").waitFor();
+        }
         await index.locator("iframe").evaluate((el, [w, h]) => {
           el.style.width = w + "px";
           el.style.height = h + "px";
@@ -266,6 +270,13 @@ try {
             && rect(".replyContinue").bottom <= el.getBoundingClientRect().bottom + 1;
         }), platform + width);
       }
+      await frame.locator(".replyContinue").click();
+      await frame.locator(".replyWrite textarea").fill("추가 조건");
+      assert.ok(await frame.locator(".replyActions").evaluate(el => {
+        const [previous, next] = Array.from(el.querySelectorAll("button"), button => button.getBoundingClientRect());
+        const box = el.getBoundingClientRect();
+        return previous.left >= box.left - 1 && previous.right <= next.left && next.right <= box.right + 1;
+      }), platform);
     }
     await index.goto(legacy("st_pair", "Mac"));
     await index.waitForURL(url => url.searchParams.get("platform") === "phone");
@@ -361,6 +372,10 @@ try {
               await drop();
               await frame.locator(".releaseAsk").waitFor({ state: "detached" });
               assert.ok(await frame.getByRole("button", { name: "지금 업데이트" }).isDisabled());
+              await press("다시 연결");
+              await frame.locator(".netline").waitFor({ state: "detached" });
+              assert.equal(await frame.locator(".releaseAsk").count(), 0);
+              assert.ok(await frame.getByRole("button", { name: "지금 업데이트" }).isEnabled());
             }
             if (target === "updates") {
               await press(/^Codex/);
