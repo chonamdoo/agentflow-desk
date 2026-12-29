@@ -543,6 +543,32 @@ process.exit(mode === 'exit1_all_passed' || failed > 0 ? 1 : 0)
   return { vitestLog, playwrightLog, viteLog }
 }
 
+test('catalog changes run the current screens and hold a broken prototype independently of components',t=>{
+  const {commit,run}=setup(t)
+  const dir='docs/design/nara/'
+  const path=dir+'Nara-설정-비교.html'
+  const base=seedWebBase(commit,{
+    [dir+'components.html']:'<body>ok</body>',
+    [dir+'index.html']:'<body>index</body>',
+    [dir+'Nara-피처맵.html']:'<body>map</body>',
+    'docs/qa/desk-feature-map.md':'| row |',
+    [dir+'check-feature-links.mjs']:`
+      import {readFileSync} from 'node:fs'
+      const ok=readFileSync('${path}','utf8').includes('working')
+      const [, ,mode,query]=process.argv
+      const matched=query==='894행'
+      console.log(JSON.stringify(mode==='pair' ?
+        {matched:Number(matched),targetVisible:matched,errors:0} :
+        {checks:{rows:1,links:1,screens:1,requests:1},failures:ok?[]:[{rule:'screens',kind:'empty'}]}))
+    `
+  })
+  const pass=run(commit(path,'<body>working</body>'),{base})
+  assert.deepEqual([pass.result.state,pass.result.targets],['passed',['design-catalog']])
+  const broken=run(commit(path,'<body></body>'),{base})
+  assert.equal(broken.result.state,'held')
+  assert.ok(broken.result.reasons.includes('failed:focused'))
+})
+
 test('design preview runs browser input and negative control probes and fails on defects',t=>{
   const {cwd,evidence,commit,run}=setup(t)
   const setupBase=seedWebBase(commit,{'docs/design/nara/components.html':'<html><body>base</body></html>\n'})

@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 import { createPureMemo, runQa } from './qa-run.mjs'
 import { fixtureList, gitChanges, needsList, planQa } from './qa-scope.mjs'
 import { buildRecord, existingChecks } from './qa-shadow.mjs'
-import { conflictProbes, designProbes, pmComposerProbes } from './qa-web-probes.mjs'
+import { conflictProbes, designCatalogProbes, designProbes, pmComposerProbes } from './qa-web-probes.mjs'
 
 const here = realpathSync(fileURLToPath(import.meta.url))
 const digest = value => createHash('sha256').update(value).digest('hex')
@@ -106,10 +106,14 @@ const sidebarTest = 'app/apps/web/test/sidebar-project-group-layout.test.tsx'
 const executionTest = 'tools/local-verification/qa-execute.test.mjs'
 const webProbesFile = 'tools/local-verification/qa-web-probes.mjs'
 const commandFiles = ['tools/local-verification/qa-execute.mjs',executionTest,'tools/local-verification/qa-run.md',webProbesFile]
-const designFiles = [
+const catalogFiles = [
+  'docs/design/nara/check-feature-links.mjs',
   'docs/design/nara/index.html',
   'docs/design/nara/Nara-피처맵.html',
-  'docs/design/nara/Nara-설정-비교.html',
+  'docs/design/nara/Nara-설정-비교.html'
+]
+const designFiles = [
+  'docs/design/nara/check.mjs',
   'docs/design/nara/components.html',
   'docs/design/nara/ui.css',
   'docs/design/nara/data.js',
@@ -506,6 +510,8 @@ const catalog = [{
   id:'adapter',files:[completion,adapterTest],checks:every,probes:adapterProbes
 },{
   id:'sidebar',files:[sidebar,sidebarTest],checks:['focused','pair','mutation'],probes:sidebarProbes
+},{
+  id:'design-catalog',files:catalogFiles,checks:['focused','pair'],probes:designCatalogProbes
 },{
   id:'design-preview',files:designFiles,checks:['focused','pair'],probes:designProbes
 },{

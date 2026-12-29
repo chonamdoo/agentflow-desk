@@ -15,7 +15,7 @@ const screens = new Map([
   ["set", mobile ? "prefs" : "accounts"],
   ["find", mobile ? "running" : "search"],
   ["ask", mobile ? "pairedConfirm" : "approve"],
-  ["model", mobile ? "paired" : "modelList"]
+  ["model", mobile ? "action694" : "modelList"]
 ])
 const screen = screens.get(q.get("at") || q.get("sheet"))
 if (screen || q.has("screen")) {
