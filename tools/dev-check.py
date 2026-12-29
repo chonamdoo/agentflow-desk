@@ -159,7 +159,7 @@ def client_scope_lock_path(folder, scope):
     return folder / f"af-desk-{os.getuid()}-client-{platform}-{digest}.lock"
 
 
-CONFIG_TARGET_DIR_RE = re.compile(r'\b(?:build\.)?target-dir\s*=')
+CONFIG_TARGET_DIR_RE = re.compile(r'''(?:\btarget-dir|"target-dir"|'target-dir')\s*=''')
 
 
 def rust_task_base(task):
@@ -185,49 +185,65 @@ def cargo_target_dir_overridden(args):
     for flag in it:
         if flag == "--target-dir" or flag.startswith("--target-dir="):
             return True
-        if flag == "--config" and CONFIG_TARGET_DIR_RE.search(next(it, "")):
-            return True
-        if flag.startswith("--config=") and CONFIG_TARGET_DIR_RE.search(flag.split("=", 1)[1]):
-            return True
+        if flag == "--config":
+            value = next(it, "")
+            if "=" not in value or CONFIG_TARGET_DIR_RE.search(value):
+                return True
+        elif flag.startswith("--config="):
+            value = flag.split("=", 1)[1]
+            if "=" not in value or CONFIG_TARGET_DIR_RE.search(value):
+                return True
     return False
 
 
-def rust_target_fallback_allowed(task, args, parallel):
-    if not parallel or TASKS[task][0] != "rust" or task == "build":
-        return False
-    flags = args[:args.index("--")] if "--" in args else args
-    return "--no-run" not in flags and not cargo_target_dir_overridden(args)
-
-
-def safe_existing_target_dir(path):
+def has_warm_cargo_cache(path):
+    build_dir = path / "debug" / "build"
     try:
-        info = os.lstat(path)
+        info = os.lstat(build_dir)
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        with os.scandir(build_dir) as entries:
+            return next(entries, None) is not None
     except OSError:
         return False
-    return (stat.S_ISDIR(info.st_mode)
-            and info.st_uid == os.getuid()
-            and os.access(path, os.W_OK | os.X_OK))
+
+
+def resolve_target_fallback(raw):
+    text = str(raw).strip()
+    if not text:
+        raise ValueError("invalid --target-fallback: empty path")
+    path = Path(text)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"invalid --target-fallback '{raw}': {exc.strerror or exc}") from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"invalid --target-fallback '{raw}': must be a real directory")
+    if info.st_uid != os.getuid():
+        raise ValueError(f"invalid --target-fallback '{raw}': owned by another user")
+    if not os.access(path, os.W_OK | os.X_OK):
+        raise ValueError(f"invalid --target-fallback '{raw}': not writable")
+    if not has_warm_cargo_cache(path):
+        raise ValueError(f"invalid --target-fallback '{raw}': missing warm debug/build cache")
+    return os.path.realpath(path)
 
 
 def rust_target_candidates(task, args, env=None, parallel=False, extra_targets=()):
     primary = rust_target_scope(task, env)
     if primary is None:
         return []
-    if not rust_target_fallback_allowed(task, args, parallel):
+    if not extra_targets:
         return [primary]
-    base = rust_task_base(task)
+    if not parallel or task != "server-check":
+        raise ValueError("--target-fallback is only supported with --parallel server-check")
+    if cargo_target_dir_overridden(args):
+        return [primary]
     seen = {primary[0]}
     candidates = [primary]
-    for raw in (*extra_targets, base / "target"):
-        text = str(raw).strip()
-        if not text:
-            continue
-        path = Path(text)
-        if not path.is_absolute():
-            path = base / path
-        if not safe_existing_target_dir(path):
-            continue
-        resolved = os.path.realpath(path)
+    for raw in extra_targets:
+        resolved = resolve_target_fallback(raw)
         if resolved in seen:
             continue
         seen.add(resolved)
@@ -301,49 +317,94 @@ def acquire_any(handles, reason, deadline):
         time.sleep(min(delay, 0.25))
 
 
-def acquire_scope(stack, folder, lane, scope, deadline, fallback_scopes=()):
-    _, label = scope
-    reason = f"client-{label}" if lane == "client" else label
-    primary_path = scope_lock_path(folder, lane, scope)
-    seen = {primary_path}
-    unique_candidates = [(scope, primary_path)]
-    for fallback in fallback_scopes:
-        path = scope_lock_path(folder, lane, fallback)
-        if path not in seen:
-            seen.add(path)
-            unique_candidates.append((fallback, path))
-    if len(unique_candidates) == 1:
-        handle = stack.enter_context(lock_file(primary_path))
-        acquire_blocking(handle, fcntl.LOCK_EX, reason, deadline)
-        return scope
-    opened = []
+def try_admit_fallback(stack, folder, lane, fallback_scopes):
+    prefix = folder / f"af-desk-{os.getuid()}"
+    slots = LANE_SLOTS.get(lane, 1)
+    names = [f"{prefix}-{lane}.lock"] + [f"{prefix}-{lane}-{n}.lock" for n in range(2, slots + 1)]
+    slot_handle = None
+    legacy = None
+    fb_handle = None
     try:
-        for candidate, path in unique_candidates:
-            opened.append((candidate, lock_file(path)))
-        while True:
-            for candidate, handle in opened:
+        for name in reversed(names):
+            candidate = lock_file(Path(name))
+            try:
+                fcntl.flock(candidate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                candidate.close()
+                continue
+            slot_handle = candidate
+            break
+        if slot_handle is None:
+            return None
+        with lock_file(Path(f"{prefix}-admission.lock")) as gate:
+            try:
+                fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            level = pressure()
+            if level != 1:
+                return None
+            legacy_cand = lock_file(folder / "af-heavy.lock")
+            try:
+                fcntl.flock(legacy_cand, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                legacy_cand.close()
+                return None
+            legacy = legacy_cand
+            for fallback in fallback_scopes:
+                cand = lock_file(scope_lock_path(folder, lane, fallback))
                 try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(cand, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
+                    cand.close()
                     continue
-                opened.remove((candidate, handle))
-                stack.enter_context(handle)
-                return candidate
-            delay = deadline - time.monotonic()
-            if delay <= 0:
-                raise TimeoutError(reason)
-            time.sleep(min(delay, 0.25))
+                fb_handle = cand
+                stack.enter_context(fb_handle)
+                stack.enter_context(slot_handle)
+                stack.enter_context(legacy)
+                fb_handle = slot_handle = legacy = None
+                return level, True, fallback
+        return None
     finally:
-        for _, handle in opened:
-            handle.close()
+        for handle in (fb_handle, slot_handle, legacy):
+            if handle is not None:
+                handle.close()
 
 
 def admit(stack, folder, lane, parallel, deadline, scope=None, fallback_scopes=(), chosen_scope=None):
     prefix = folder / f"af-desk-{os.getuid()}"
     if scope is not None:
-        selected = acquire_scope(stack, folder, lane, scope, deadline, fallback_scopes=fallback_scopes)
+        _, label = scope
+        reason = f"client-{label}" if lane == "client" else label
+        primary_path = scope_lock_path(folder, lane, scope)
+        unique_fallbacks = []
+        seen = {primary_path}
+        for fallback in fallback_scopes:
+            path = scope_lock_path(folder, lane, fallback)
+            if path not in seen:
+                seen.add(path)
+                unique_fallbacks.append(fallback)
+        primary_handle = lock_file(primary_path)
+        if unique_fallbacks and parallel and lane == "rust":
+            try:
+                fcntl.flock(primary_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                primary_handle.close()
+                fast = try_admit_fallback(stack, folder, lane, unique_fallbacks)
+                if fast is not None:
+                    level, shared, selected = fast
+                    if chosen_scope is not None:
+                        chosen_scope.append(selected)
+                    return level, shared
+                primary_handle = stack.enter_context(lock_file(primary_path))
+                acquire_blocking(primary_handle, fcntl.LOCK_EX, reason, deadline)
+            else:
+                stack.enter_context(primary_handle)
+        else:
+            stack.enter_context(primary_handle)
+            acquire_blocking(primary_handle, fcntl.LOCK_EX, reason, deadline)
         if chosen_scope is not None:
-            chosen_scope.append(selected)
+            chosen_scope.append(scope)
     legacy = stack.enter_context(lock_file(folder / "af-heavy.lock"))
     slots = LANE_SLOTS.get(lane, 1) if parallel else 1
     names = [f"{prefix}-{lane}.lock"] + [f"{prefix}-{lane}-{n}.lock" for n in range(2, slots + 1)]
@@ -2031,6 +2092,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
     start = time.monotonic()
     tools = toolchain(task, env, args) if cacheable(task, args) else None
     target_fallback_used = False
+    selected_target_dir = None
     with ExitStack() as stack:
         try:
             record, key = reserve(stack, folder, task, args, tools, start + wait, require_passed=require_passed)
@@ -2059,7 +2121,8 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 scope=scope, fallback_scopes=fallback_scopes, chosen_scope=selected_scopes,
             )
             if lane == "rust" and selected_scopes and selected_scopes[0] != scope:
-                env["CARGO_TARGET_DIR"] = selected_scopes[0][0]
+                selected_target_dir = selected_scopes[0][0]
+                env["CARGO_TARGET_DIR"] = selected_target_dir
                 target_fallback_used = True
         except TimeoutError as exc:
             report(task=task, waiting_for=str(exc), wait_s=round(time.monotonic() - start, 3), exit=75)
@@ -2088,6 +2151,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
     extra_report = {"sccache": sccache_enabled} if lane == "rust" else {}
     if target_fallback_used:
         extra_report["target_fallback"] = True
+        extra_report["target_dir"] = selected_target_dir
     report(task=task, lane=lane, cached=False, shared=shared, pressure=level, exit=code,
            wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
            cpu_s=cpu, max_rss_bytes=rss, **extra_report)
@@ -2182,6 +2246,8 @@ def main():
         except (OSError, ValueError) as exc:
             print(f"dev-check: {exc}", file=sys.stderr)
             return 1
+    if opts.target_fallback and (task != "server-check" or not opts.parallel):
+        parser.error("--target-fallback is only supported with --parallel server-check")
     if opts.parallel and not parallel_eligible(task, args):
         if task in ("server", "gpui"):
             parser.error(
