@@ -91,7 +91,7 @@ final class ConnectionsCapabilitiesTests: XCTestCase {
         {
           "id": "slack",
           "canReceive": true,
-          "canDraft": false,
+          "canDraft": true,
           "canSendAfterApproval": true,
           "supportsSmtp": false,
           "readOnlyMode": false,
@@ -301,6 +301,14 @@ final class ConnectionsCapabilitiesTests: XCTestCase {
         XCTAssertTrue(whatsapp.requiresApprovalForSend)
         XCTAssertEqual(whatsapp.summaryKo, "수신 · 승인 후 발송")
 
+        let slack = ChannelCapability.resolve(kind: "slack", serverCapabilities: decoded)
+        XCTAssertTrue(slack.canRead)
+        XCTAssertTrue(slack.canDraft)
+        XCTAssertTrue(slack.canSend)
+        XCTAssertTrue(slack.requiresApprovalForSend)
+        XCTAssertFalse(slack.isDraftOnly)
+        XCTAssertEqual(slack.summaryKo, "수신 · 초안 · 승인 후 발송")
+
         let telegram = ChannelCapability.resolve(kind: "telegram", serverCapabilities: decoded)
         XCTAssertTrue(telegram.canRead)
         XCTAssertTrue(telegram.supportsAutoIngest)
@@ -458,7 +466,7 @@ final class ConnectionsCapabilitiesTests: XCTestCase {
             "optInDefaultOff": true,
             "fixedSecurityLocks": ["read_only"],
             "oneClickRevoke": true,
-            "catalog": []
+            "catalog": [{ "id": "muse_ai", "status": "planned" }]
           }
         }
         """
@@ -486,7 +494,7 @@ final class ConnectionsCapabilitiesTests: XCTestCase {
             "optInDefaultOff": true,
             "fixedSecurityLocks": ["read_only"],
             "oneClickRevoke": true,
-            "catalog": []
+            "catalog": [{ "id": "muse_ai", "status": "planned" }]
           }
         }
         """
@@ -494,9 +502,177 @@ final class ConnectionsCapabilitiesTests: XCTestCase {
             try DtoMapper.decodeConnectionsCapabilities(from: Data(emptyChannelIdJSON.utf8))
         )
 
-        let duplicateCatalogJSON = """
+        let emptyChannelsJSON = """
         {
           "channels": [],
+          "mcp": { "scopeModes": ["all_allowed_bots"], "desktopOnlyInstall": true },
+          "externalBots": {
+            "pairingSupported": false,
+            "optInDefaultOff": true,
+            "fixedSecurityLocks": ["read_only"],
+            "oneClickRevoke": true,
+            "catalog": [{ "id": "muse_ai", "status": "planned" }]
+          }
+        }
+        """
+        XCTAssertThrowsError(
+            try DtoMapper.decodeConnectionsCapabilities(from: Data(emptyChannelsJSON.utf8))
+        )
+
+        let emptyScopeModesJSON = """
+        {
+          "channels": [
+            {
+              "id": "gmail",
+              "canReceive": true,
+              "canDraft": true,
+              "canSendAfterApproval": true,
+              "supportsSmtp": false,
+              "readOnlyMode": false,
+              "requiresDesktopSetup": true,
+              "supportsAutoIngest": false
+            }
+          ],
+          "mcp": { "scopeModes": [], "desktopOnlyInstall": true },
+          "externalBots": {
+            "pairingSupported": false,
+            "optInDefaultOff": true,
+            "fixedSecurityLocks": ["read_only"],
+            "oneClickRevoke": true,
+            "catalog": [{ "id": "muse_ai", "status": "planned" }]
+          }
+        }
+        """
+        XCTAssertThrowsError(
+            try DtoMapper.decodeConnectionsCapabilities(from: Data(emptyScopeModesJSON.utf8))
+        )
+
+        let duplicateScopeModesJSON = """
+        {
+          "channels": [
+            {
+              "id": "gmail",
+              "canReceive": true,
+              "canDraft": true,
+              "canSendAfterApproval": true,
+              "supportsSmtp": false,
+              "readOnlyMode": false,
+              "requiresDesktopSetup": true,
+              "supportsAutoIngest": false
+            }
+          ],
+          "mcp": { "scopeModes": ["all_allowed_bots", " ALL_ALLOWED_BOTS "], "desktopOnlyInstall": true },
+          "externalBots": {
+            "pairingSupported": false,
+            "optInDefaultOff": true,
+            "fixedSecurityLocks": ["read_only"],
+            "oneClickRevoke": true,
+            "catalog": [{ "id": "muse_ai", "status": "planned" }]
+          }
+        }
+        """
+        XCTAssertThrowsError(
+            try DtoMapper.decodeConnectionsCapabilities(from: Data(duplicateScopeModesJSON.utf8))
+        )
+
+        let emptyLocksArrayJSON = """
+        {
+          "channels": [
+            {
+              "id": "gmail",
+              "canReceive": true,
+              "canDraft": true,
+              "canSendAfterApproval": true,
+              "supportsSmtp": false,
+              "readOnlyMode": false,
+              "requiresDesktopSetup": true,
+              "supportsAutoIngest": false
+            }
+          ],
+          "mcp": { "scopeModes": ["all_allowed_bots"], "desktopOnlyInstall": true },
+          "externalBots": {
+            "pairingSupported": false,
+            "optInDefaultOff": true,
+            "fixedSecurityLocks": [],
+            "oneClickRevoke": true,
+            "catalog": [{ "id": "muse_ai", "status": "planned" }]
+          }
+        }
+        """
+        XCTAssertThrowsError(
+            try DtoMapper.decodeConnectionsCapabilities(from: Data(emptyLocksArrayJSON.utf8))
+        )
+
+        let duplicateLocksJSON = """
+        {
+          "channels": [
+            {
+              "id": "gmail",
+              "canReceive": true,
+              "canDraft": true,
+              "canSendAfterApproval": true,
+              "supportsSmtp": false,
+              "readOnlyMode": false,
+              "requiresDesktopSetup": true,
+              "supportsAutoIngest": false
+            }
+          ],
+          "mcp": { "scopeModes": ["all_allowed_bots"], "desktopOnlyInstall": true },
+          "externalBots": {
+            "pairingSupported": false,
+            "optInDefaultOff": true,
+            "fixedSecurityLocks": ["read_only", " READ_ONLY "],
+            "oneClickRevoke": true,
+            "catalog": [{ "id": "muse_ai", "status": "planned" }]
+          }
+        }
+        """
+        XCTAssertThrowsError(
+            try DtoMapper.decodeConnectionsCapabilities(from: Data(duplicateLocksJSON.utf8))
+        )
+
+        let emptyCatalogJSON = """
+        {
+          "channels": [
+            {
+              "id": "gmail",
+              "canReceive": true,
+              "canDraft": true,
+              "canSendAfterApproval": true,
+              "supportsSmtp": false,
+              "readOnlyMode": false,
+              "requiresDesktopSetup": true,
+              "supportsAutoIngest": false
+            }
+          ],
+          "mcp": { "scopeModes": ["all_allowed_bots"], "desktopOnlyInstall": true },
+          "externalBots": {
+            "pairingSupported": false,
+            "optInDefaultOff": true,
+            "fixedSecurityLocks": ["read_only"],
+            "oneClickRevoke": true,
+            "catalog": []
+          }
+        }
+        """
+        XCTAssertThrowsError(
+            try DtoMapper.decodeConnectionsCapabilities(from: Data(emptyCatalogJSON.utf8))
+        )
+
+        let duplicateCatalogJSON = """
+        {
+          "channels": [
+            {
+              "id": "gmail",
+              "canReceive": true,
+              "canDraft": true,
+              "canSendAfterApproval": true,
+              "supportsSmtp": false,
+              "readOnlyMode": false,
+              "requiresDesktopSetup": true,
+              "supportsAutoIngest": false
+            }
+          ],
           "mcp": { "scopeModes": ["all_allowed_bots"], "desktopOnlyInstall": true },
           "externalBots": {
             "pairingSupported": false,
@@ -516,14 +692,25 @@ final class ConnectionsCapabilitiesTests: XCTestCase {
 
         let emptyLockJSON = """
         {
-          "channels": [],
+          "channels": [
+            {
+              "id": "gmail",
+              "canReceive": true,
+              "canDraft": true,
+              "canSendAfterApproval": true,
+              "supportsSmtp": false,
+              "readOnlyMode": false,
+              "requiresDesktopSetup": true,
+              "supportsAutoIngest": false
+            }
+          ],
           "mcp": { "scopeModes": ["all_allowed_bots"], "desktopOnlyInstall": true },
           "externalBots": {
             "pairingSupported": false,
             "optInDefaultOff": true,
             "fixedSecurityLocks": [""],
             "oneClickRevoke": true,
-            "catalog": []
+            "catalog": [{ "id": "muse_ai", "status": "planned" }]
           }
         }
         """
@@ -579,9 +766,15 @@ final class ConnectionsCapabilitiesTests: XCTestCase {
 
         let strings = [
             UnifiedConnectionsCopy.externalBotReadOnlyNotice,
+            UnifiedConnectionsCopy.externalBotDesktopCheckTitle,
             UnifiedConnectionsCopy.externalBotStatusTitle,
             UnifiedConnectionsCopy.externalBotCatalogTitle,
             UnifiedConnectionsCopy.externalBotMobileListUnavailableNote,
+            UnifiedConnectionsCopy.capabilityUnknownSummary,
+            UnifiedConnectionsCopy.gmailCatalogCapability,
+            UnifiedConnectionsCopy.threadsCatalogCapability,
+            UnifiedConnectionsCopy.capabilitiesIdleTitle,
+            UnifiedConnectionsCopy.capabilitiesMissingChannelTitle,
             UnifiedConnectionsCopy.externalBotPairingEnabledLabel,
             UnifiedConnectionsCopy.externalBotPairingDisabledLabel,
             UnifiedConnectionsCopy.externalBotDefaultOffLabel,
@@ -650,5 +843,263 @@ final class ConnectionsCapabilitiesTests: XCTestCase {
         XCTAssertFalse(linkedinPlaceholder.capability.canRead)
         XCTAssertTrue(linkedinPlaceholder.capability.canSend)
         XCTAssertEqual(linkedinPlaceholder.capability.summaryKo, "수신 미지원 · 승인 후 발송")
+
+        let gmailPlaceholder = try XCTUnwrap(merged.first { $0.kind == "gmail" })
+        XCTAssertTrue(gmailPlaceholder.isCatalogPlaceholder)
+        XCTAssertFalse(gmailPlaceholder.capability.canSend)
+        XCTAssertFalse(gmailPlaceholder.capability.requiresApprovalForSend)
+        XCTAssertFalse(gmailPlaceholder.requiresSendApprovalNote)
+        XCTAssertEqual(gmailPlaceholder.capability.summaryKo, UnifiedConnectionsCopy.gmailCatalogCapability)
+
+        let threadsPlaceholder = try XCTUnwrap(merged.first { $0.kind == "threads" })
+        XCTAssertTrue(threadsPlaceholder.isCatalogPlaceholder)
+        XCTAssertFalse(threadsPlaceholder.capability.canSend)
+        XCTAssertFalse(threadsPlaceholder.capability.requiresApprovalForSend)
+        XCTAssertFalse(threadsPlaceholder.requiresSendApprovalNote)
+        XCTAssertEqual(threadsPlaceholder.capability.summaryKo, UnifiedConnectionsCopy.threadsCatalogCapability)
+    }
+
+    func testPerAccountScopesGateGmailAndThreadsSendApprovalNotes() throws {
+        let caps = try DtoMapper.decodeConnectionsCapabilities(from: Data(Self.serverFixtureJSON.utf8))
+
+        let gmailNoScope = UnifiedChannelRowModel(
+            summary: ConnectorHealthSummary(
+                id: "g-none",
+                kind: "gmail",
+                label: "Gmail Empty",
+                transportMode: "oauth_polling",
+                state: "connected",
+                hasCredentials: true,
+                scopes: []
+            ),
+            serverCapabilities: caps
+        )
+        XCTAssertFalse(gmailNoScope.capability.canSend)
+        XCTAssertFalse(gmailNoScope.capability.requiresApprovalForSend)
+        XCTAssertTrue(gmailNoScope.capability.readOnlyMode)
+        XCTAssertEqual(gmailNoScope.capability.summaryKo, "읽기 전용")
+        XCTAssertFalse(gmailNoScope.requiresSendApprovalNote)
+
+        let gmailReadOnly = UnifiedChannelRowModel(
+            summary: ConnectorHealthSummary(
+                id: "g-ro",
+                kind: "gmail",
+                label: "Gmail Read",
+                transportMode: "oauth_polling",
+                state: "connected",
+                hasCredentials: true,
+                scopes: ["https://www.googleapis.com/auth/gmail.readonly"]
+            ),
+            serverCapabilities: caps
+        )
+        XCTAssertFalse(gmailReadOnly.capability.canSend)
+        XCTAssertFalse(gmailReadOnly.capability.requiresApprovalForSend)
+        XCTAssertTrue(gmailReadOnly.capability.readOnlyMode)
+        XCTAssertEqual(gmailReadOnly.capability.summaryKo, "읽기 전용")
+        XCTAssertFalse(gmailReadOnly.requiresSendApprovalNote)
+
+        for sendScope in [
+            "https://mail.google.com/",
+            "https://www.googleapis.com/auth/gmail.send",
+            "https://www.googleapis.com/auth/gmail.modify",
+            " HTTPS://WWW.GOOGLEAPIS.COM/AUTH/GMAIL.SEND "
+        ] {
+            let gmailSendable = UnifiedChannelRowModel(
+                summary: ConnectorHealthSummary(
+                    id: "g-send",
+                    kind: "gmail",
+                    label: "Gmail Send",
+                    transportMode: "oauth_polling",
+                    state: "connected",
+                    hasCredentials: true,
+                    scopes: ["https://www.googleapis.com/auth/gmail.readonly", sendScope]
+                ),
+                serverCapabilities: caps
+            )
+            XCTAssertTrue(gmailSendable.capability.canSend, "Expected sendable for \(sendScope)")
+            XCTAssertTrue(gmailSendable.requiresSendApprovalNote, "Expected approval note for \(sendScope)")
+        }
+
+        let threadsNoScope = UnifiedChannelRowModel(
+            summary: ConnectorHealthSummary(
+                id: "t-none",
+                kind: "threads",
+                label: "Threads Empty",
+                transportMode: "oauth_rest",
+                state: "connected",
+                hasCredentials: true,
+                scopes: []
+            ),
+            serverCapabilities: caps
+        )
+        XCTAssertFalse(threadsNoScope.capability.canSend)
+        XCTAssertTrue(threadsNoScope.capability.readOnlyMode)
+        XCTAssertEqual(threadsNoScope.capability.summaryKo, "읽기 전용")
+        XCTAssertFalse(threadsNoScope.requiresSendApprovalNote)
+
+        let threadsBasic = UnifiedChannelRowModel(
+            summary: ConnectorHealthSummary(
+                id: "t-basic",
+                kind: "threads",
+                label: "Threads Basic",
+                transportMode: "oauth_rest",
+                state: "connected",
+                hasCredentials: true,
+                scopes: ["threads_basic"]
+            ),
+            serverCapabilities: caps
+        )
+        XCTAssertFalse(threadsBasic.capability.canSend)
+        XCTAssertTrue(threadsBasic.capability.readOnlyMode)
+        XCTAssertEqual(threadsBasic.capability.summaryKo, "읽기 전용")
+        XCTAssertFalse(threadsBasic.requiresSendApprovalNote)
+
+        let threadsPublish = UnifiedChannelRowModel(
+            summary: ConnectorHealthSummary(
+                id: "t-pub",
+                kind: "threads",
+                label: "Threads Publish",
+                transportMode: "oauth_rest",
+                state: "connected",
+                hasCredentials: true,
+                scopes: ["threads_basic", "THREADS_CONTENT_PUBLISH"]
+            ),
+            serverCapabilities: caps
+        )
+        XCTAssertTrue(threadsPublish.capability.canSend)
+        XCTAssertTrue(threadsPublish.requiresSendApprovalNote)
+    }
+
+    func testMissingCapabilitiesAndReadOnlyModeFlagFailClosed() throws {
+        let caps = try DtoMapper.decodeConnectionsCapabilities(from: Data(Self.serverFixtureJSON.utf8))
+        let gmailWithoutCaps = UnifiedChannelRowModel(
+            summary: ConnectorHealthSummary(
+                id: "g-nil",
+                kind: "gmail",
+                label: "Gmail",
+                transportMode: "oauth_polling",
+                state: "connected",
+                hasCredentials: true,
+                scopes: ["https://www.googleapis.com/auth/gmail.send"]
+            ),
+            serverCapabilities: nil
+        )
+        XCTAssertFalse(gmailWithoutCaps.isCapabilityConfirmed)
+        XCTAssertFalse(gmailWithoutCaps.capability.canSend)
+        XCTAssertFalse(gmailWithoutCaps.capability.requiresApprovalForSend)
+        XCTAssertTrue(gmailWithoutCaps.capability.readOnlyMode)
+        XCTAssertEqual(gmailWithoutCaps.capability.summaryKo, UnifiedConnectionsCopy.capabilityUnknownSummary)
+        XCTAssertFalse(gmailWithoutCaps.requiresSendApprovalNote)
+
+        let missingChannelCaps = ConnectionsCapabilities(
+            channels: caps.channels.filter { $0.id != "slack" },
+            mcp: caps.mcp,
+            externalBots: caps.externalBots
+        )
+        let slackMissing = UnifiedChannelRowModel(
+            summary: ConnectorHealthSummary(
+                id: "s-miss",
+                kind: "slack",
+                label: "Slack",
+                transportMode: "socket",
+                state: "connected",
+                hasCredentials: true
+            ),
+            serverCapabilities: missingChannelCaps
+        )
+        XCTAssertFalse(slackMissing.isCapabilityConfirmed)
+        XCTAssertFalse(slackMissing.capability.canSend)
+        XCTAssertFalse(slackMissing.capability.requiresApprovalForSend)
+        XCTAssertTrue(slackMissing.capability.readOnlyMode)
+        XCTAssertFalse(slackMissing.requiresSendApprovalNote)
+
+        let contradictoryReadOnly = ChannelCapability.fromServer(
+            ServerChannelCapability(
+                id: "gmail",
+                canReceive: true,
+                canDraft: true,
+                canSendAfterApproval: true,
+                supportsSmtp: false,
+                readOnlyMode: true,
+                requiresDesktopSetup: true,
+                supportsAutoIngest: false
+            )
+        )
+        XCTAssertTrue(contradictoryReadOnly.readOnlyMode)
+        XCTAssertFalse(contradictoryReadOnly.canDraft)
+        XCTAssertFalse(contradictoryReadOnly.canSend)
+        XCTAssertFalse(contradictoryReadOnly.requiresApprovalForSend)
+        XCTAssertFalse(contradictoryReadOnly.isDraftOnly)
+        XCTAssertEqual(contradictoryReadOnly.summaryKo, "읽기 전용")
+    }
+
+    func testRefreshPreservesLoadedStateAndCancellationNeverSticksLoading() throws {
+        let caps = try DtoMapper.decodeConnectionsCapabilities(from: Data(Self.serverFixtureJSON.utf8))
+
+        let initialPrevious = UnifiedConnectionsCapabilitiesState.idle
+        XCTAssertEqual(initialPrevious.stateForLoadStart(), .loading)
+        XCTAssertEqual(initialPrevious.stateAfterCancellation(), .idle)
+
+        let loadingPrevious = UnifiedConnectionsCapabilitiesState.loading
+        XCTAssertEqual(loadingPrevious.stateForLoadStart(), .loading)
+        XCTAssertEqual(loadingPrevious.stateAfterCancellation(), .idle)
+
+        let loadedPrevious = UnifiedConnectionsCapabilitiesState.loaded(caps)
+        XCTAssertEqual(loadedPrevious.stateForLoadStart(), .loaded(caps))
+        XCTAssertEqual(loadedPrevious.stateAfterCancellation(), .loaded(caps))
+
+        let failedPrevious = UnifiedConnectionsCapabilitiesState.failed("오류")
+        XCTAssertEqual(failedPrevious.stateForLoadStart(), .loading)
+        XCTAssertEqual(failedPrevious.stateAfterCancellation(), .failed("오류"))
+
+        XCTAssertTrue(UnifiedConnectionsCapabilitiesState.isCancellation(CancellationError()))
+        XCTAssertTrue(UnifiedConnectionsCapabilitiesState.isCancellation(URLError(.cancelled)))
+        XCTAssertFalse(UnifiedConnectionsCapabilitiesState.isCancellation(URLError(.timedOut)))
+    }
+
+    func testExternalConnectorStatusDTODecodesScopesWithEmptyFallback() throws {
+        let withScopes = """
+        {
+          "id": "c-1",
+          "kind": "gmail",
+          "label": "Gmail",
+          "transportMode": "oauth_polling",
+          "state": "connected",
+          "scopes": ["https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.send"]
+        }
+        """
+        let dtoWith = try JSONDecoder().decode(ExternalConnectorStatusDTO.self, from: Data(withScopes.utf8))
+        let mappedWith = DtoMapper.mapConnector(dtoWith)
+        XCTAssertEqual(
+            mappedWith.scopes,
+            ["https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.send"]
+        )
+
+        let withoutScopes = """
+        {
+          "id": "c-2",
+          "kind": "gmail",
+          "label": "Gmail",
+          "transportMode": "oauth_polling",
+          "state": "connected"
+        }
+        """
+        let dtoWithout = try JSONDecoder().decode(ExternalConnectorStatusDTO.self, from: Data(withoutScopes.utf8))
+        let mappedWithout = DtoMapper.mapConnector(dtoWithout)
+        XCTAssertEqual(mappedWithout.scopes, [])
+
+        let legacySummaryJSON = """
+        {
+          "id": "c-3",
+          "kind": "gmail",
+          "label": "Gmail",
+          "transportMode": "oauth_polling",
+          "state": "connected",
+          "hasCredentials": true,
+          "boundBotCount": 1
+        }
+        """
+        let legacySummary = try JSONDecoder().decode(ConnectorHealthSummary.self, from: Data(legacySummaryJSON.utf8))
+        XCTAssertEqual(legacySummary.scopes, [])
     }
 }

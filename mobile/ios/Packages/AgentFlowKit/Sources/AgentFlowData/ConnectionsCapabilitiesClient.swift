@@ -40,6 +40,9 @@ extension DtoMapper {
     public static func mapConnectionsCapabilities(
         _ dto: ConnectionsCapabilitiesResponseDTO
     ) throws -> ConnectionsCapabilities {
+        guard !dto.channels.isEmpty else {
+            throw DomainError.invalidInput("연결 권한 정보의 채널 목록이 비어 있습니다.")
+        }
         var seenChannels = Set<String>()
         var channels: [ServerChannelCapability] = []
         channels.reserveCapacity(dto.channels.count)
@@ -66,6 +69,10 @@ extension DtoMapper {
             )
         }
 
+        guard !dto.mcp.scopeModes.isEmpty else {
+            throw DomainError.invalidInput("도구 범위 설정 목록이 비어 있습니다.")
+        }
+        var seenScopeModes = Set<String>()
         var scopeModes: [String] = []
         scopeModes.reserveCapacity(dto.mcp.scopeModes.count)
         for mode in dto.mcp.scopeModes {
@@ -73,9 +80,16 @@ extension DtoMapper {
             guard !trimmed.isEmpty else {
                 throw DomainError.invalidInput("도구 범위 설정 값이 비어 있습니다.")
             }
+            guard seenScopeModes.insert(trimmed.lowercased()).inserted else {
+                throw DomainError.invalidInput("도구 범위 설정 목록에 중복된 값이 있습니다.")
+            }
             scopeModes.append(trimmed)
         }
 
+        guard !dto.externalBots.fixedSecurityLocks.isEmpty else {
+            throw DomainError.invalidInput("외부 봇 보안 잠금 목록이 비어 있습니다.")
+        }
+        var seenLocks = Set<String>()
         var fixedLocks: [String] = []
         fixedLocks.reserveCapacity(dto.externalBots.fixedSecurityLocks.count)
         for lock in dto.externalBots.fixedSecurityLocks {
@@ -83,9 +97,15 @@ extension DtoMapper {
             guard !trimmed.isEmpty else {
                 throw DomainError.invalidInput("외부 봇 보안 잠금 값이 비어 있습니다.")
             }
+            guard seenLocks.insert(trimmed.lowercased()).inserted else {
+                throw DomainError.invalidInput("외부 봇 보안 잠금 목록에 중복된 값이 있습니다.")
+            }
             fixedLocks.append(trimmed)
         }
 
+        guard !dto.externalBots.catalog.isEmpty else {
+            throw DomainError.invalidInput("외부 봇 목록이 비어 있습니다.")
+        }
         var seenCatalog = Set<String>()
         var catalog: [ExternalBotCatalogEntry] = []
         catalog.reserveCapacity(dto.externalBots.catalog.count)

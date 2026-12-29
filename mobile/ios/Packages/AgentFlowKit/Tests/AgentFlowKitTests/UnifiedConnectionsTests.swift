@@ -97,10 +97,15 @@ final class UnifiedConnectionsTests: XCTestCase {
                 state: "connected",
                 hasCredentials: true,
                 accountLabel: "owner@example.com",
+                scopes: ["https://www.googleapis.com/auth/gmail.send"],
                 boundBotCount: 1
             )
         )
-        XCTAssertTrue(connectedGmail.requiresSendApprovalNote)
+        XCTAssertFalse(connectedGmail.isCapabilityConfirmed)
+        XCTAssertFalse(connectedGmail.capability.canSend)
+        XCTAssertTrue(connectedGmail.capability.readOnlyMode)
+        XCTAssertEqual(connectedGmail.capability.summaryKo, UnifiedConnectionsCopy.capabilityUnknownSummary)
+        XCTAssertFalse(connectedGmail.requiresSendApprovalNote)
 
         let connectedImap = UnifiedChannelRowModel(
             summary: ConnectorHealthSummary(
@@ -115,7 +120,7 @@ final class UnifiedConnectionsTests: XCTestCase {
             )
         )
         XCTAssertFalse(connectedImap.requiresSendApprovalNote)
-        XCTAssertEqual(connectedImap.capability.summaryKo, "읽기 전용 · SMTP 발송 미지원")
+        XCTAssertEqual(connectedImap.capability.summaryKo, UnifiedConnectionsCopy.capabilityUnknownSummary)
         XCTAssertEqual(UserFacingCopy.channelName("imap_smtp"), "IMAP")
 
         let connectedThreads = UnifiedChannelRowModel(
@@ -130,7 +135,7 @@ final class UnifiedConnectionsTests: XCTestCase {
             )
         )
         XCTAssertFalse(connectedThreads.requiresSendApprovalNote)
-        XCTAssertEqual(connectedThreads.capability.summaryKo, "초안 전용")
+        XCTAssertEqual(connectedThreads.capability.summaryKo, UnifiedConnectionsCopy.capabilityUnknownSummary)
     }
 
     func testExpiredChannelPreservesSettingsNoteAndHidesSendApprovalNote() {
@@ -201,9 +206,12 @@ final class UnifiedConnectionsTests: XCTestCase {
         XCTAssertNil(state.revokeErrorMessage)
     }
 
-    func testExternalBotEmptyCopyIsHonestAboutMacManagement() {
-        XCTAssertTrue(UnifiedConnectionsCopy.externalBotEmptyDetail.contains("Mac에서 관리"))
-        XCTAssertFalse(UnifiedConnectionsCopy.externalBotEmptyDetail.contains("연결되면 여기서 상태 확인과 연결 해제를 할 수 있어요"))
+    func testExternalBotDesktopCheckCopyAvoidsContradictoryEmptyClaim() {
+        XCTAssertEqual(
+            UnifiedConnectionsCopy.externalBotMobileListUnavailableNote,
+            "연결된 외부 봇 목록과 연결·해제는 데스크톱(웹·Mac)에서 확인할 수 있어요."
+        )
+        XCTAssertFalse(UnifiedConnectionsCopy.externalBotMobileListUnavailableNote.contains("연결된 외부 봇이 없어요"))
         XCTAssertEqual(UnifiedConnectionsCopy.sendApprovalRequiredNote, "보내기 전 승인 필요")
         XCTAssertEqual(UnifiedConnectionsCopy.channelTicketsEntryTitle, "승인 티켓")
         XCTAssertEqual(UnifiedConnectionsCopy.channelInboundEntryTitle, "외부 수신")
@@ -363,8 +371,8 @@ final class UnifiedConnectionsTests: XCTestCase {
                 UnifiedConnectionsCopy.expiredLoginLabel,
                 UnifiedConnectionsCopy.expiredSettingsPreservedNote,
                 UnifiedConnectionsCopy.externalBotPermissionBadge,
-                UnifiedConnectionsCopy.externalBotEmptyTitle,
-                UnifiedConnectionsCopy.externalBotEmptyDetail,
+                UnifiedConnectionsCopy.externalBotDesktopCheckTitle,
+                UnifiedConnectionsCopy.externalBotMobileListUnavailableNote,
                 bot.permissionLabelKo,
                 bot.scopeSummaryKo
             ]
@@ -396,7 +404,7 @@ final class UnifiedConnectionsTests: XCTestCase {
         let merged = UnifiedConnectionsCatalog.mergeChannels([existing])
         let imapEntries = merged.filter { $0.kind.lowercased().contains("imap") }
         XCTAssertEqual(imapEntries.count, 1)
-        XCTAssertEqual(imapEntries.first?.capability.summaryKo, "읽기 전용 · SMTP 발송 미지원")
+        XCTAssertEqual(imapEntries.first?.capability.summaryKo, UnifiedConnectionsCopy.capabilityUnknownSummary)
         XCTAssertFalse(merged.contains { $0.title.contains("SMTP") })
     }
 }

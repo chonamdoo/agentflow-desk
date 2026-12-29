@@ -39,19 +39,23 @@ public enum UnifiedConnectionsCopy {
     public static let expiredLoginLabel = "다시 로그인 필요"
     public static let expiredSettingsPreservedNote = "기존 봇·대화방 설정은 그대로 유지돼요"
     public static let externalBotPermissionBadge = "읽기 전용 · 도구 실행 꺼짐"
-    public static let externalBotEmptyTitle = "연결된 외부 봇이 없어요"
-    public static let externalBotEmptyDetail = "외부 봇 연결과 해제는 Mac에서 관리해요. 모바일에서는 아직 목록 조회와 연결 해제를 지원하지 않아요."
+    public static let externalBotDesktopCheckTitle = "데스크톱에서 확인"
     public static let externalBotReadOnlyNotice = "외부 봇 연결·해제는 데스크톱(웹·Mac)에서 할 수 있어요."
     public static let externalBotDesktopManagedLabel = "Mac에서 관리"
     public static let externalBotStatusTitle = "외부 봇 상태 요약"
     public static let externalBotCatalogTitle = "연동 예정 외부 봇"
-    public static let externalBotMobileListUnavailableNote = "모바일에서는 개별 외부 봇 목록과 실행 상태를 조회할 수 없어요."
+    public static let externalBotMobileListUnavailableNote = "연결된 외부 봇 목록과 연결·해제는 데스크톱(웹·Mac)에서 확인할 수 있어요."
     public static let externalBotPairingEnabledLabel = "연결 지원 켜짐"
     public static let externalBotPairingDisabledLabel = "연결 지원 꺼짐"
     public static let externalBotDefaultOffLabel = "기본값 꺼짐"
     public static let externalBotDefaultOnLabel = "기본값 켜짐"
     public static let externalBotOneClickRevokeLabel = "한 번에 연결 해제 지원"
     public static let externalBotDesktopRevokeLabel = "데스크톱에서 연결 해제"
+    public static let capabilityUnknownSummary = "권한 정보 확인 필요"
+    public static let gmailCatalogCapability = "읽기 · 검색 · 발송 권한 허용 시 승인 후 발송"
+    public static let threadsCatalogCapability = "읽기 · 게시 권한 허용 시 승인 후 발송"
+    public static let capabilitiesIdleTitle = "연결 권한 정보를 확인해야 해요"
+    public static let capabilitiesMissingChannelTitle = "일부 채널의 권한 정보를 확인하지 못했어요"
     public static let capabilitiesLoadingLabel = "연결 권한 정보를 불러오는 중이에요"
     public static let capabilitiesLoadErrorTitle = "연결 권한 정보를 불러오지 못했어요"
     public static let capabilitiesRetryLabel = "다시 시도"
@@ -163,6 +167,97 @@ public struct ChannelCapability: Equatable, Sendable {
         self.summaryKo = summaryKo
     }
 
+    public static let gmailSendScopes: Set<String> = [
+        "https://mail.google.com/",
+        "https://www.googleapis.com/auth/gmail.send",
+        "https://www.googleapis.com/auth/gmail.modify"
+    ]
+
+    public static let threadsPublishScopes: Set<String> = [
+        "threads_content_publish"
+    ]
+
+    public static func isScopeGatedSendChannel(kind: String) -> Bool {
+        let normalized = ServerChannelCapability.normalizeChannelId(kind)
+        return normalized == "gmail" || normalized == "threads"
+    }
+
+    public static func hasSendScope(kind: String, accountScopes: [String]) -> Bool {
+        let normalizedKind = ServerChannelCapability.normalizeChannelId(kind)
+        let normalizedScopes = Set(
+            accountScopes
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        switch normalizedKind {
+        case "gmail":
+            return !normalizedScopes.isDisjoint(with: gmailSendScopes)
+        case "threads":
+            return !normalizedScopes.isDisjoint(with: threadsPublishScopes)
+        default:
+            return true
+        }
+    }
+
+    public static func unavailable(
+        summaryKo: String = UnifiedConnectionsCopy.capabilityUnknownSummary
+    ) -> ChannelCapability {
+        ChannelCapability(
+            canRead: false,
+            canSearch: false,
+            canDraft: false,
+            canSend: false,
+            requiresApprovalForSend: false,
+            isDraftOnly: false,
+            supportsSmtp: false,
+            readOnlyMode: true,
+            requiresDesktopSetup: true,
+            supportsAutoIngest: false,
+            summaryKo: summaryKo
+        )
+    }
+
+    public func applyingAccountScopes(kind: String, accountScopes: [String]) -> ChannelCapability {
+        guard canSend, !Self.hasSendScope(kind: kind, accountScopes: accountScopes) else {
+            return self
+        }
+        return ChannelCapability(
+            canRead: canRead,
+            canSearch: canSearch,
+            canDraft: false,
+            canSend: false,
+            requiresApprovalForSend: false,
+            isDraftOnly: false,
+            supportsSmtp: supportsSmtp,
+            readOnlyMode: true,
+            requiresDesktopSetup: requiresDesktopSetup,
+            supportsAutoIngest: supportsAutoIngest,
+            summaryKo: canRead ? "읽기 전용" : "사용 불가"
+        )
+    }
+
+    public func forUnconnectedCatalog(kind: String) -> ChannelCapability {
+        let normalized = ServerChannelCapability.normalizeChannelId(kind)
+        guard canSend, Self.isScopeGatedSendChannel(kind: normalized) else {
+            return self
+        }
+        return ChannelCapability(
+            canRead: canRead,
+            canSearch: canSearch,
+            canDraft: false,
+            canSend: false,
+            requiresApprovalForSend: false,
+            isDraftOnly: false,
+            supportsSmtp: supportsSmtp,
+            readOnlyMode: readOnlyMode,
+            requiresDesktopSetup: requiresDesktopSetup,
+            supportsAutoIngest: supportsAutoIngest,
+            summaryKo: normalized == "gmail"
+                ? UnifiedConnectionsCopy.gmailCatalogCapability
+                : UnifiedConnectionsCopy.threadsCatalogCapability
+        )
+    }
+
     public static func resolve(
         kind: String,
         serverCapabilities: ConnectionsCapabilities?
@@ -170,13 +265,15 @@ public struct ChannelCapability: Equatable, Sendable {
         if let entry = serverCapabilities?.channel(for: kind) {
             return fromServer(entry)
         }
-        return resolve(kind: kind)
+        return unavailable()
     }
 
     public static func fromServer(_ entry: ServerChannelCapability) -> ChannelCapability {
         let normalized = ServerChannelCapability.normalizeChannelId(entry.id)
         let isReadOnly = entry.readOnlyMode || (entry.canReceive && !entry.canDraft && !entry.canSendAfterApproval)
-        let isDraftOnly = entry.canDraft && !entry.canSendAfterApproval
+        let canSend = !isReadOnly && entry.canSendAfterApproval
+        let canDraft = !isReadOnly && entry.canDraft
+        let isDraftOnly = canDraft && !canSend
         let summaryKo = serverSummaryKo(
             normalizedKind: normalized,
             entry: entry,
@@ -186,9 +283,9 @@ public struct ChannelCapability: Equatable, Sendable {
         return ChannelCapability(
             canRead: entry.canReceive,
             canSearch: normalized == "gmail" && entry.canReceive,
-            canDraft: entry.canDraft,
-            canSend: entry.canSendAfterApproval,
-            requiresApprovalForSend: entry.canSendAfterApproval,
+            canDraft: canDraft,
+            canSend: canSend,
+            requiresApprovalForSend: canSend,
             isDraftOnly: isDraftOnly,
             supportsSmtp: entry.supportsSmtp,
             readOnlyMode: isReadOnly,
@@ -334,6 +431,27 @@ public enum UnifiedConnectionsCapabilitiesState: Equatable, Sendable {
         if case .failed(let message) = self { return message }
         return nil
     }
+
+    public static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return true
+        }
+        return false
+    }
+
+    public func stateForLoadStart() -> UnifiedConnectionsCapabilitiesState {
+        loadedValue == nil ? .loading : self
+    }
+
+    public func stateAfterCancellation() -> UnifiedConnectionsCapabilitiesState {
+        if case .loading = self {
+            return .idle
+        }
+        return self
+    }
 }
 
 public struct ExternalBotCatalogRowModel: Identifiable, Equatable, Sendable {
@@ -429,9 +547,10 @@ public struct UnifiedChannelRowModel: Identifiable, Equatable, Sendable {
     public let faultLabelKo: String?
     public let boundBotCount: Int
     public let isCatalogPlaceholder: Bool
+    public let isCapabilityConfirmed: Bool
 
     public var requiresSendApprovalNote: Bool {
-        !isCatalogPlaceholder && isConnected && !isExpired && capability.canSend && capability.requiresApprovalForSend
+        !isCatalogPlaceholder && isCapabilityConfirmed && isConnected && !isExpired && capability.canSend && capability.requiresApprovalForSend
     }
 
     public init(
@@ -456,10 +575,13 @@ public struct UnifiedChannelRowModel: Identifiable, Equatable, Sendable {
             return value
         }
         self.accountSubtitle = parts.isEmpty ? nil : parts.joined(separator: " · ")
+        let confirmed = serverCapabilities?.channel(for: summary.kind) != nil
+        self.isCapabilityConfirmed = confirmed
         self.capability = ChannelCapability.resolve(
             kind: summary.kind,
             serverCapabilities: serverCapabilities
         )
+        .applyingAccountScopes(kind: summary.kind, accountScopes: summary.scopes)
         self.isConnected = lowerState == "connected" && !expired
         self.isExpired = expired
         if expired {
@@ -486,10 +608,13 @@ public struct UnifiedChannelRowModel: Identifiable, Equatable, Sendable {
         self.kind = catalogKind
         self.title = title
         self.accountSubtitle = nil
+        let confirmed = serverCapabilities?.channel(for: catalogKind) != nil
+        self.isCapabilityConfirmed = confirmed
         self.capability = ChannelCapability.resolve(
             kind: catalogKind,
             serverCapabilities: serverCapabilities
         )
+        .forUnconnectedCatalog(kind: catalogKind)
         self.isConnected = false
         self.isExpired = false
         self.statusLabelKo = "미연결"
@@ -1129,7 +1254,10 @@ public struct UnifiedConnectionsView: View {
         error: String?,
         palette: AgentFlowPalette
     ) -> some View {
-        capabilitiesFeedbackBanner(palette: palette)
+        capabilitiesFeedbackBanner(
+            palette: palette,
+            hasUnconfirmedChannels: rows.contains(where: { !$0.isCapabilityConfirmed })
+        )
         if let error, !error.isEmpty {
             Text(ExternalBotFaultKind.sanitizeCopy(error))
                 .font(AgentFlowFont.xxs)
@@ -1360,11 +1488,14 @@ public struct UnifiedConnectionsView: View {
         }
 
         if externalBots.isEmpty {
-            monochromeEmptyCard(
-                title: UnifiedConnectionsCopy.externalBotEmptyTitle,
-                detail: UnifiedConnectionsCopy.externalBotEmptyDetail,
-                palette: palette
-            )
+            if capabilitiesSummary == nil {
+                monochromeEmptyCard(
+                    title: UnifiedConnectionsCopy.externalBotDesktopCheckTitle,
+                    detail: UnifiedConnectionsCopy.externalBotMobileListUnavailableNote,
+                    palette: palette
+                )
+                .accessibilityIdentifier("connections-external-bot-desktop-check")
+            }
         } else {
             VStack(spacing: 0) {
                 ForEach(Array(externalBots.enumerated()), id: \.element.id) { index, bot in
@@ -1498,11 +1629,48 @@ public struct UnifiedConnectionsView: View {
     }
 
     @ViewBuilder
-    private func capabilitiesFeedbackBanner(palette: AgentFlowPalette) -> some View {
+    private func capabilitiesFeedbackBanner(
+        palette: AgentFlowPalette,
+        hasUnconfirmedChannels: Bool = false
+    ) -> some View {
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
         switch capabilitiesState {
-        case .idle, .loaded:
-            EmptyView()
+        case .loaded:
+            if hasUnconfirmedChannels {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Text(UnifiedConnectionsCopy.capabilitiesMissingChannelTitle)
+                        .font(AgentFlowFont.ui.weight(.medium))
+                        .foregroundStyle(palette.fg)
+                    monochromeActionButton(UnifiedConnectionsCopy.capabilitiesRetryLabel, palette: palette) {
+                        Task { @MainActor in
+                            await loadConnections(scope: DirectoryScope(connection.state), refreshBots: false)
+                        }
+                    }
+                    .accessibilityIdentifier("connections-capabilities-retry")
+                }
+                .padding(AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(shape.fill(palette.s1))
+                .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                .accessibilityIdentifier("connections-capabilities-incomplete")
+            }
+        case .idle:
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                Text(UnifiedConnectionsCopy.capabilitiesIdleTitle)
+                    .font(AgentFlowFont.ui.weight(.medium))
+                    .foregroundStyle(palette.fg)
+                monochromeActionButton(UnifiedConnectionsCopy.capabilitiesRetryLabel, palette: palette) {
+                    Task { @MainActor in
+                        await loadConnections(scope: DirectoryScope(connection.state), refreshBots: false)
+                    }
+                }
+                .accessibilityIdentifier("connections-capabilities-retry")
+            }
+            .padding(AgentFlowSpace.u3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(shape.fill(palette.s1))
+            .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .accessibilityIdentifier("connections-capabilities-idle")
         case .loading:
             HStack(spacing: AgentFlowSpace.u2) {
                 ProgressView()
@@ -1632,6 +1800,9 @@ public struct UnifiedConnectionsView: View {
 
     @MainActor
     private func loadConnections(scope: DirectoryScope, refreshBots: Bool) async {
+        guard scope == DirectoryScope(connection.state) else {
+            return
+        }
         loadGeneration &+= 1
         let generation = loadGeneration
         guard scope.profile != nil, let client = connection.state.workspace else {
@@ -1645,7 +1816,8 @@ public struct UnifiedConnectionsView: View {
             bots.send(.loadMcpInstalls)
         }
         let request = WorkspaceRequest(connection.state)
-        capabilitiesState = .loading
+        let previousCapabilitiesState = capabilitiesState
+        capabilitiesState = previousCapabilitiesState.stateForLoadStart()
         async let capabilitiesResult: Result<ConnectionsCapabilities, Error> = {
             do {
                 return .success(try await client.connectionsCapabilities())
@@ -1662,22 +1834,22 @@ public struct UnifiedConnectionsView: View {
         }()
 
         let resolvedCapabilities = await capabilitiesResult
-        let resolvedCatalog = await catalogResult
-
         switch resolvedCapabilities {
         case .success(let value):
             if generation == loadGeneration, scope == DirectoryScope(connection.state), request.accepts(connection) {
                 capabilitiesState = .loaded(value)
             }
         case .failure(let error):
-            if !(error is CancellationError),
-               generation == loadGeneration,
-               scope == DirectoryScope(connection.state),
-               request.accepts(connection, error: error) {
-                capabilitiesState = .failed(UserFacingCopy.errorMessageKo(error))
+            if generation == loadGeneration, scope == DirectoryScope(connection.state) {
+                if UnifiedConnectionsCapabilitiesState.isCancellation(error) {
+                    capabilitiesState = previousCapabilitiesState.stateAfterCancellation()
+                } else if request.accepts(connection, error: error) {
+                    capabilitiesState = .failed(UserFacingCopy.errorMessageKo(error))
+                }
             }
         }
 
+        let resolvedCatalog = await catalogResult
         switch resolvedCatalog {
         case .success(let catalog):
             if generation == loadGeneration, scope == DirectoryScope(connection.state), request.accepts(connection) {
@@ -1686,7 +1858,7 @@ public struct UnifiedConnectionsView: View {
                 catalogError = nil
             }
         case .failure(let error):
-            if !(error is CancellationError),
+            if !UnifiedConnectionsCapabilitiesState.isCancellation(error),
                generation == loadGeneration,
                scope == DirectoryScope(connection.state),
                request.accepts(connection, error: error) {
