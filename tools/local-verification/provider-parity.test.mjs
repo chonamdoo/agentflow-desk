@@ -13,9 +13,17 @@ const parseBar = raw => sort(raw.split('|').map(item => item.trim()).filter(Bool
 function extractSupportedProviders(src) {
   const match = src.match(/supported_providers!\s*\{([\s\S]*?)\}/)
   assert.ok(match, 'missing supported_providers! invocation')
-  const list = sort([...match[1].matchAll(/^\s*([A-Z][A-Za-z0-9_]*)\s*=>/gm)].map(m => m[1].toLowerCase()))
-  assert.ok(list.length > 0, 'empty supported_providers! list')
-  return list
+  const lines = match[1].split('\n')
+  const list = []
+  for (let i = 0; i < lines.length; i++) {
+    const prev = (lines[i - 1] ?? '').trim()
+    if (prev.includes('synthetic-provider')) continue
+    const arm = lines[i].match(/^\s*([A-Z][A-Za-z0-9_]*)\s*=>/)
+    if (arm) list.push(arm[1].toLowerCase())
+  }
+  const sorted = sort(list)
+  assert.ok(sorted.length > 0, 'empty supported_providers! list')
+  return sorted
 }
 
 const specs = [
@@ -98,13 +106,13 @@ test('all tool provider lists match supported_providers! in providers/mod.rs', (
 
 test('removing one provider from any list fails parity check', () => {
   const mutations = [
-    ['tools/local-verification/complete.sh', s => s.replace('claude|codex|agy)', 'claude|codex)')],
-    ['tools/local-verification/managed-task.mjs', s => s.replace('(claude|codex|agy):', '(claude|codex):')],
-    ['tools/local-verification/qa-run.mjs', s => s.replace("['claude','codex','agy']", "['claude','codex']")],
-    ['tools/local-verification/qa-execute.mjs', s => s.replace("['claude','codex','agy']", "['claude','codex']")],
-    ['tools/local-verification/verify.mjs', s => s.replace("['claude', 'codex', 'agy']", "['claude', 'codex']")],
-    ['tools/skill-eval-loop/qa-behavior-replay.mjs', s => s.replace('["claude", "codex", "agy"]', '["claude", "codex"]')],
-    ['tools/dev-stop-hook.sh', s => s.replace(/\n\s*agy\)[^\n]+/, '')]
+    ['tools/local-verification/complete.sh', s => s.replace('claude|codex|agy|grok)', 'claude|codex|agy)')],
+    ['tools/local-verification/managed-task.mjs', s => s.replace('(claude|codex|agy|grok):', '(claude|codex|agy):')],
+    ['tools/local-verification/qa-run.mjs', s => s.replace("['claude','codex','agy','grok']", "['claude','codex','agy']")],
+    ['tools/local-verification/qa-execute.mjs', s => s.replace("['claude','codex','agy','grok']", "['claude','codex','agy']")],
+    ['tools/local-verification/verify.mjs', s => s.replace("['claude', 'codex', 'agy', 'grok']", "['claude', 'codex', 'agy']")],
+    ['tools/skill-eval-loop/qa-behavior-replay.mjs', s => s.replace('["claude", "codex", "agy", "grok"]', '["claude", "codex", "agy"]')],
+    ['tools/dev-stop-hook.sh', s => s.replace(/\n\s*grok\)[^\n]+/, '')]
   ]
   for (const [file, mutate] of mutations) {
     const original = read(file)

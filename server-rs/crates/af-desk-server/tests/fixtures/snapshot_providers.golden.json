@@ -163,6 +163,57 @@
         "reasoningOutsideOutput": true
       },
       "minUsageIntervalSecs": 300
+    },
+    {
+      "id": "grok",
+      "botBindingHarness": "grok",
+      "displayName": "Grok Build",
+      "aliases": [],
+      "enabled": true,
+      "setupLabel": "Grok Build",
+      "setupSubtitle": "xAI Grok CLI",
+      "loginCommand": "grok login",
+      "loginDeferredToSession": false,
+      "manualRefreshOnly": false,
+      "modelRefresh": "background",
+      "capabilities": {
+        "reasoningEffort": true,
+        "routingTools": false,
+        "autoFallback": false,
+        "afCodingDelegation": false,
+        "readOnly": true,
+        "liveTodoStream": false,
+        "liveSubagentStream": false,
+        "officialLogin": false,
+        "identityVerification": false,
+        "isolatedMultiProfile": false,
+        "individualLogout": false,
+        "concurrentMultiAccount": false,
+        "perAccountUsageSource": false,
+        "latestVersionCheck": false,
+        "optInAutoUpdate": false,
+        "interactiveQuestion": false,
+        "subagentStop": false,
+        "historyHide": false,
+        "hooks": false,
+        "skillSwitches": false,
+        "mcpSse": false,
+        "visualDecision": "unsupported"
+      },
+      "skillsDir": null,
+      "projectSkillsDir": null,
+      "subagentDir": null,
+      "subagentFormat": "none",
+      "cliSyncSupported": false,
+      "cliSyncPath": null,
+      "configRoot": "grok",
+      "limitScope": "account",
+      "usageMode": "per_turn_delta",
+      "usageTokens": {
+        "inputIncludesCacheWrites": false,
+        "reasoningOutsideOutput": false
+      },
+      "minUsageIntervalSecs": 60
     }
   ]
 }

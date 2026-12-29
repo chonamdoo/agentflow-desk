@@ -114,7 +114,6 @@ pub(crate) fn is_direct_api_harness(harness: &str) -> bool {
 
 const NON_REGISTRY_BINDING_HARNESSES: &[&str] = &[
     "gemini",
-    "grok",
     "ollama",
     "lmstudio",
     "acp",

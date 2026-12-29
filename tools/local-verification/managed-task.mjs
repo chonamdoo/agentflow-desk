@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 
 const commit = /^[0-9a-f]{40}$/
 const projectId = /^[\w.][\w.-]{0,127}$/
-const assignment = /^(claude|codex|agy):([1-9][0-9]{0,14}):([A-Za-z0-9_.:][A-Za-z0-9_.:-]{0,255})(?:@(\/[^\0\r\n]*))?$/
+const assignment = /^(claude|codex|agy|grok):([1-9][0-9]{0,14}):([A-Za-z0-9_.:][A-Za-z0-9_.:-]{0,255})(?:@(\/[^\0\r\n]*))?$/
 const limits = { git: 10000, ledger: 10000, evidence: 300000, grace: 2000 }
 const check = (ok, reason) => { if (!ok) throw new Error(reason) }
 const blocked = reason => ({ state: 'blocked', reason })

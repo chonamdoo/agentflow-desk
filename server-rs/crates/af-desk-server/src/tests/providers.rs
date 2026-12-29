@@ -311,7 +311,7 @@ fn declared_fields_match_the_rules_the_current_consumers_apply() {
 
         let expected_min_interval = match provider {
             SupportedProvider::Agy => crate::account_auth_runtime::AGY_USAGE_MIN_INTERVAL_SECS,
-            SupportedProvider::Claude | SupportedProvider::Codex => {
+            SupportedProvider::Claude | SupportedProvider::Codex | SupportedProvider::Grok => {
                 crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS
             }
             #[cfg(feature = "synthetic-provider")]
@@ -344,6 +344,7 @@ fn declared_fields_match_the_rules_the_current_consumers_apply() {
                 false,
                 false,
             ),
+            SupportedProvider::Grok => (UsageMode::PerTurnDelta, false, false, false, false, false),
             #[cfg(feature = "synthetic-provider")]
             _ => (UsageMode::PerTurnDelta, false, false, false, false, false),
         };

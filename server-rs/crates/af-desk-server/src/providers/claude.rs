@@ -2811,6 +2811,7 @@ fn claude_usage_object_has_token_fields(usage: &Value) -> bool {
                 "cache_read_input_tokens",
                 "cacheReadInputTokens",
                 "cache_read_tokens",
+                "cacheReadTokens",
                 "cached_input_tokens",
             ],
         )
@@ -2821,6 +2822,7 @@ fn claude_usage_object_has_token_fields(usage: &Value) -> bool {
                 "cache_creation_input_tokens",
                 "cacheCreationInputTokens",
                 "cache_write_tokens",
+                "cacheWriteTokens",
             ],
         )
         .is_some()
@@ -2878,6 +2880,7 @@ fn apply_claude_message_usage_record(
             "cache_read_input_tokens",
             "cacheReadInputTokens",
             "cache_read_tokens",
+            "cacheReadTokens",
             "cached_input_tokens",
         ],
     )
@@ -2889,6 +2892,7 @@ fn apply_claude_message_usage_record(
             "cache_creation_input_tokens",
             "cacheCreationInputTokens",
             "cache_write_tokens",
+            "cacheWriteTokens",
         ],
     )
     .unwrap_or(0)
@@ -3084,6 +3088,7 @@ fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
                 "cache_read_input_tokens",
                 "cacheReadInputTokens",
                 "cache_read_tokens",
+                "cacheReadTokens",
                 "cached_input_tokens",
             ],
         );
@@ -3093,6 +3098,7 @@ fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
                 "cache_creation_input_tokens",
                 "cacheCreationInputTokens",
                 "cache_write_tokens",
+                "cacheWriteTokens",
             ],
         );
         let reas_opt = json_i64(
