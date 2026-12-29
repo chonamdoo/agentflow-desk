@@ -254,10 +254,8 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let af_attach_digest = af_view.as_deref().map(|view| view.snapshot_state_digest());
             let can_use_rev_cache = !matches!(af_attach_digest, Some(None));
             let af_attach_digest_str = af_attach_digest.flatten();
-            let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let machine_state_root =
+                af_desk_routes::af_exec::read_effective_af_state_root(&data_dir);
             let reval_ctx = current_revalidate_ctx();
             let rev_key = if can_use_rev_cache && let Some(rc) = reval_ctx.as_ref() {
                 let rev_inputs = SnapshotRevInputs {
@@ -602,10 +600,8 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
             let data_dir = ctx.data_dir.to_path_buf();
             let af_view = ctx.af_attach.clone();
-            let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let machine_state_root =
+                af_desk_routes::af_exec::read_effective_af_state_root(&data_dir);
             if scope.is_restricted() {
                 let res = run_db(ctx.db, move |db| {
                     let projection = ProjectionReader::for_data_dir(&data_dir);
