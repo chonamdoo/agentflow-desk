@@ -1373,13 +1373,16 @@ enum RelaySelectEvent {
     IdleCheck,
 }
 
-async fn next_relay_select_event(
-    ws: &mut RelayWsStream,
+async fn next_relay_select_event<S>(
+    ws: &mut S,
     stop_rx: &mut watch::Receiver<bool>,
     mode_check: &mut tokio::time::Interval,
     reply_rx: &mut mpsc::Receiver<OutgoingHttpReply>,
     idle_check: &mut tokio::time::Interval,
-) -> RelaySelectEvent {
+) -> RelaySelectEvent
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
     tokio::select! {
         biased;
         _ = wait_for_stop(stop_rx) => RelaySelectEvent::Stop,
@@ -4538,37 +4541,35 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn select_prefers_buffered_ping_over_overdue_idle_and_still_times_out_when_silent() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().unwrap();
-        let accept_task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            tokio_tungstenite::accept_async(stream).await.unwrap()
-        });
-        let tcp = TcpStream::connect(addr).await.unwrap();
-        let req = format!("ws://{addr}/").into_client_request().unwrap();
-        let (mut host_ws, _) =
-            tokio_tungstenite::client_async_with_config(req, RelayIo::Plain(tcp), None)
-                .await
-                .unwrap();
-        let mut relay_ws = accept_task.await.unwrap();
+    struct ChannelWsStream(mpsc::Receiver<Result<Message, tokio_tungstenite::tungstenite::Error>>);
 
-        tokio::time::pause();
+    impl futures_util::Stream for ChannelWsStream {
+        type Item = Result<Message, tokio_tungstenite::tungstenite::Error>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn select_prefers_buffered_ping_over_overdue_idle_and_still_times_out_when_silent() {
         let idle_timeout = Duration::from_secs(60);
-        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
         let mut mode_check = tokio::time::interval(Duration::from_secs(3600));
         mode_check.tick().await;
         let mut idle_check = tokio::time::interval(Duration::from_secs(5));
         idle_check.tick().await;
-        let (_reply_tx, mut reply_rx) = mpsc::channel::<OutgoingHttpReply>(4);
+        let (reply_tx, mut reply_rx) = mpsc::channel::<OutgoingHttpReply>(4);
+        let (inbound_tx, inbound_rx) = mpsc::channel(4);
+        let mut host_ws = ChannelWsStream(inbound_rx);
         let mut last_inbound = tokio::time::Instant::now();
 
-        relay_ws
-            .send(Message::Ping(Bytes::from_static(b"slow-reply-ping")))
-            .await
+        inbound_tx
+            .try_send(Ok(Message::Ping(Bytes::from_static(b"slow-reply-ping"))))
             .unwrap();
-        std::thread::sleep(Duration::from_millis(25));
         tokio::time::advance(idle_timeout + Duration::from_secs(1)).await;
         assert!(last_inbound.elapsed() >= idle_timeout);
 
@@ -4584,13 +4585,10 @@ mod tests {
             RelaySelectEvent::Incoming(Some(Ok(Message::Ping(payload)))) => {
                 assert_eq!(payload.as_ref(), b"slow-reply-ping");
                 last_inbound = tokio::time::Instant::now();
-                assert!(ws_send_timeout(&mut host_ws, Message::Pong(payload)).await);
             }
             _ => panic!("expected buffered ping before overdue idle_check"),
         }
-        let pong = relay_ws.next().await.unwrap().unwrap();
-        assert_eq!(pong, Message::Pong(Bytes::from_static(b"slow-reply-ping")));
-        assert!(last_inbound.elapsed() < idle_timeout);
+        assert_eq!(last_inbound.elapsed(), Duration::ZERO);
 
         tokio::time::advance(idle_timeout + Duration::from_secs(1)).await;
         let idle_event = next_relay_select_event(
@@ -4604,6 +4602,54 @@ mod tests {
         assert!(matches!(idle_event, RelaySelectEvent::IdleCheck));
         assert!(last_inbound.elapsed() >= idle_timeout);
 
-        ws_close_timeout(&mut host_ws).await;
+        reply_tx
+            .try_send(OutgoingHttpReply {
+                route_id: [0x11u8; ROUTE_ID_LEN],
+                connection_id: "conn-order".to_owned(),
+                stream_id: 1,
+                payload: OutgoingPayload::Error {
+                    code: "test",
+                    message: "order".to_owned(),
+                },
+            })
+            .unwrap();
+        inbound_tx
+            .try_send(Ok(Message::Ping(Bytes::from_static(b"order-ping"))))
+            .unwrap();
+        let reply_event = next_relay_select_event(
+            &mut host_ws,
+            &mut stop_rx,
+            &mut mode_check,
+            &mut reply_rx,
+            &mut idle_check,
+        )
+        .await;
+        assert!(matches!(reply_event, RelaySelectEvent::Reply(Some(_))));
+
+        stop_tx.send(true).unwrap();
+        let stop_event = next_relay_select_event(
+            &mut host_ws,
+            &mut stop_rx,
+            &mut mode_check,
+            &mut reply_rx,
+            &mut idle_check,
+        )
+        .await;
+        assert!(matches!(stop_event, RelaySelectEvent::Stop));
+        let ping_after_stop_clear = {
+            stop_tx.send(false).unwrap();
+            next_relay_select_event(
+                &mut host_ws,
+                &mut stop_rx,
+                &mut mode_check,
+                &mut reply_rx,
+                &mut idle_check,
+            )
+            .await
+        };
+        assert!(matches!(
+            ping_after_stop_clear,
+            RelaySelectEvent::Incoming(Some(Ok(Message::Ping(_))))
+        ));
     }
 }
