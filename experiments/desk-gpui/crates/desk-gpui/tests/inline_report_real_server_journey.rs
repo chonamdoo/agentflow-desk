@@ -1,5 +1,7 @@
 use std::cell::RefCell;
-use std::io::{BufRead, BufReader};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -9,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    DeskClient, DeskConfig, InlineReportRole, Item, ParsedInlineReportEntry, ReportFallbackReason,
-    StartSessionOutcome, StartSessionRequest, extract_inline_report_entries,
+    ArtifactHtmlPreviewResponse, DeskClient, DeskConfig, InlineReportRole, Item,
+    ParsedInlineReportEntry, ReportFallbackReason, StartSessionOutcome, StartSessionRequest,
+    extract_inline_report_entries, is_attributed_html_turn_artifact,
     message_has_decision_inline_block,
 };
 use gpui::{
@@ -21,7 +24,12 @@ use gpui::{
 use serde_json::Value;
 
 use crate::inline_report_view::render_inline_report_group;
+use crate::session_html_view::{
+    ExpandedOverlayKeyAction, HtmlResultCardActions, HtmlResultCardIds, SessionHtmlPreviewState,
+    expanded_overlay_key_action, render_html_result_card, render_html_result_expanded_overlay,
+};
 use crate::theme::{ThemeMode, ThemePalette};
+use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
 
 struct RealServer {
     child: Child,
@@ -39,21 +47,36 @@ impl Drop for RealServer {
     }
 }
 
-fn write_fake_provider(path: &Path) {
-    std::fs::write(
-        path,
+fn write_fake_provider(path: &Path, emit_html_result: bool) {
+    let html_step = if emit_html_result {
+        "cat <<'HTML' > result.html\n\
+         <h1>실제 서버 결과</h1><p>안전 본문</p>\
+         <table><thead><tr><th>항목</th><th>값</th></tr></thead>\
+         <tbody><tr><td>건수</td><td>42</td></tr></tbody></table>\
+         <script>window.__blocked=1</script>\
+         <img src=\"https://blocked.example/remote.png\">\n\
+         HTML\n"
+    } else {
+        ""
+    };
+    let script = format!(
         "#!/bin/sh\n\
          if [ \"$1\" = \"--version\" ]; then echo '2.1.300 (Claude Code)'; exit 0; fi\n\
-         if [ \"$1\" = \"auth\" ]; then echo '{\"loggedIn\":true}'; exit 0; fi\n\
+         if [ \"$1\" = \"auth\" ]; then echo '{{\"loggedIn\":true}}'; exit 0; fi\n\
          cat >/dev/null 2>&1 || true\n\
-         echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"REPORT_BASE_READY\",\"session_id\":\"inline-rep-1\"}'\n",
-    )
-    .expect("write fake provider");
+         {html_step}\
+         echo '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"REPORT_BASE_READY\",\"session_id\":\"inline-rep-1\"}}'\n"
+    );
+    std::fs::write(path, script).expect("write fake provider");
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
         .expect("chmod fake provider");
 }
 
 fn start_server() -> RealServer {
+    start_server_with_turn_results(false)
+}
+
+fn start_server_with_turn_results(enable_turn_results: bool) -> RealServer {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -70,13 +93,12 @@ fn start_server() -> RealServer {
         std::fs::create_dir_all(dir).expect("mkdir");
     }
     let provider = bin_dir.join("claude");
-    write_fake_provider(&provider);
+    write_fake_provider(&provider, enable_turn_results);
     let token = format!("gpui-inline-rep-token-{nanos}");
-    let mut child = Command::new(crate::test_server_bin::af_desk_server_bin())
-        .env("HOME", &home)
+    let mut cmd = Command::new(crate::test_server_bin::af_desk_server_bin());
+    cmd.env("HOME", &home)
         .env("AFDESK_HOME", &home)
         .env("AFDESK_TEST", "1")
-        .env("AFDESK_B_OFF", "1")
         .env("AFDESK_ISOLATED_BIN_DIR", &bin_dir)
         .env("AFDESK_TEST_PROVIDER_BIN", &provider)
         .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
@@ -89,9 +111,11 @@ fn start_server() -> RealServer {
         .arg("--migrations-dir")
         .arg(crate::test_server_bin::migrations_dir())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn af-desk-server");
+        .stderr(Stdio::null());
+    if !enable_turn_results {
+        cmd.env("AFDESK_B_OFF", "1");
+    }
+    let mut child = cmd.spawn().expect("spawn af-desk-server");
     let mut reader = BufReader::new(child.stdout.take().expect("server stdout"));
     let mut url = None;
     let mut line = String::new();
@@ -226,14 +250,18 @@ fn seed_report_messages(db_path: &Path, session_id: &str) {
 struct ProbeRoot {
     done: Rc<RefCell<bool>>,
     groups: Arc<Vec<Vec<ParsedInlineReportEntry>>>,
+    html_preview: Arc<ArtifactHtmlPreviewResponse>,
     server: Arc<Mutex<Option<RealServer>>>,
+    html_server: Arc<Mutex<Option<RealServer>>>,
 }
 
 impl Render for ProbeRoot {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let done = Rc::clone(&self.done);
         let groups = Arc::clone(&self.groups);
+        let html_preview = Arc::clone(&self.html_preview);
         let server = Arc::clone(&self.server);
+        let html_server = Arc::clone(&self.html_server);
         canvas(
             move |_bounds, win, cx| {
                 if *done.borrow() {
@@ -248,14 +276,36 @@ impl Render for ProbeRoot {
                             }
                         }
                     }
+                    if let Some(first_report) = groups.first() {
+                        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                            for width in [360.0_f32, 900.0_f32] {
+                                for show_raw in [false, true] {
+                                    for expanded in [false, true] {
+                                        measure_html_coexistence_render(
+                                            win,
+                                            cx,
+                                            width,
+                                            first_report,
+                                            &html_preview,
+                                            mode,
+                                            (show_raw, expanded),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }));
                 if let Ok(mut slot) = server.lock() {
+                    drop(slot.take());
+                }
+                if let Ok(mut slot) = html_server.lock() {
                     drop(slot.take());
                 }
                 match res {
                     Ok(()) => {
                         println!(
-                            "inline_report_real_server_journey: PASS (groups={}, Dark+Light x 360/900px)",
+                            "inline_report_real_server_journey: PASS (groups={}, html_coexist=true, Dark+Light x 360/900px)",
                             groups.len()
                         );
                         std::process::exit(0);
@@ -323,6 +373,307 @@ fn measure_render(
             "vertical crush on child[{idx}] at {width}px: {cw:.1}x{ch:.1}"
         );
     }
+}
+
+fn measure_html_coexistence_render(
+    win: &mut Window,
+    cx: &mut App,
+    width: f32,
+    entries: &[ParsedInlineReportEntry],
+    preview: &ArtifactHtmlPreviewResponse,
+    mode: ThemeMode,
+    view: (bool, bool),
+) {
+    let (show_raw, expanded) = view;
+    let palette = ThemePalette::for_mode(mode);
+    let captured = Rc::new(RefCell::new(None::<Bounds<Pixels>>));
+    let capture_clone = Rc::clone(&captured);
+    let html_card = render_html_result_card(
+        HtmlResultCardIds::SessionArtifact(0),
+        &preview.title,
+        &preview.raw_source,
+        Some(&preview.html_preview),
+        show_raw,
+        expanded,
+        palette,
+        HtmlResultCardActions {
+            on_show_preview: Box::new(|_, _| {}),
+            on_show_raw: Box::new(|_, _| {}),
+            on_toggle_expand: Box::new(|_, _| {}),
+        },
+    );
+    let body: AnyElement = if expanded {
+        render_html_result_expanded_overlay(
+            HtmlResultCardIds::SessionArtifact(0),
+            html_card,
+            palette,
+            None,
+            Box::new(|_, _| {}),
+        )
+        .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(render_inline_report_group(0, entries, palette, true, None))
+            .child(html_card)
+            .into_any_element()
+    };
+    let mut root: AnyElement = div()
+        .w(px(width))
+        .on_children_prepainted(move |kids, _, _| {
+            *capture_clone.borrow_mut() = kids.first().copied();
+        })
+        .child(body)
+        .into_any_element();
+    let avail = if expanded {
+        size(
+            AvailableSpace::Definite(px(width)),
+            AvailableSpace::Definite(px(900.0)),
+        )
+    } else {
+        size(
+            AvailableSpace::Definite(px(width)),
+            AvailableSpace::MinContent,
+        )
+    };
+    root.prepaint_as_root(point(px(0.0), px(0.0)), avail, win, cx);
+    let bounds = captured.borrow().expect("coexisting html bounds");
+    let bw = f32::from(bounds.size.width);
+    let bh = f32::from(bounds.size.height);
+    assert!(bw > 0.0 && bh > 0.0, "empty html card bounds at {width}px");
+    assert!(
+        bw <= width + 0.5,
+        "html card overflows {width}px viewport: {bw}px"
+    );
+}
+
+fn init_git_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("mkdir repo");
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test User"][..],
+    ] {
+        let st = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .expect("git init");
+        assert!(st.success(), "git {:?} failed", args);
+    }
+    std::fs::write(dir.join("README.md"), "# html result journey\n").expect("write README");
+    let st = Command::new("git")
+        .current_dir(dir)
+        .args(["add", "."])
+        .status()
+        .expect("git add");
+    assert!(st.success());
+    let st = Command::new("git")
+        .current_dir(dir)
+        .args(["commit", "-m", "init"])
+        .status()
+        .expect("git commit");
+    assert!(st.success());
+}
+
+fn create_project_http(url: &str, token: &str, id: &str, name: &str, path: &Path) -> String {
+    let host_port = url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    let body = serde_json::json!({
+        "id": id,
+        "name": name,
+        "path": path,
+    })
+    .to_string();
+    let req = format!(
+        "POST /api/projects HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(host_port).expect("connect project api");
+    stream.write_all(req.as_bytes()).expect("write request");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read response");
+    let (head, resp_body) = raw.split_once("\r\n\r\n").expect("http split");
+    assert!(
+        head.contains("201"),
+        "create project failed: {head} {resp_body}"
+    );
+    let parsed: Value = serde_json::from_str(resp_body).expect("project json");
+    parsed["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string()
+}
+
+fn run_html_result_coexistence_check(
+    rt: &tokio::runtime::Runtime,
+) -> (RealServer, ArtifactHtmlPreviewResponse) {
+    let server = start_server_with_turn_results(true);
+    let repo_dir = server.root.join("repo-html");
+    init_git_repo(&repo_dir);
+    let project_id = create_project_http(
+        &server.url,
+        &server.token,
+        "proj-html-journey",
+        "HtmlJourney",
+        &repo_dir,
+    );
+
+    let (sid, html_artifact, preview) = rt.block_on(async {
+        let config = DeskConfig::new(&server.url, &server.token).expect("config");
+        let client = DeskClient::new(config).expect("client");
+        let req = StartSessionRequest {
+            project_id: Some(project_id),
+            provider: Some("claude".to_string()),
+            model: None,
+            effort: None,
+            service_tier: None,
+            account_id: None,
+            autonomy: None,
+            purpose: None,
+            title: Some("HTML Result Coexistence".to_string()),
+            text: Some("generate html result".to_string()),
+            attachments: Vec::new(),
+            create_worktree: None,
+            work_key: None,
+            issue: None,
+        };
+        let started = client
+            .start_session(&req)
+            .await
+            .expect("start html session");
+        let sid = match started {
+            StartSessionOutcome::Started { session_id, .. }
+            | StartSessionOutcome::Queued { session_id, .. }
+            | StartSessionOutcome::Joined { session_id } => session_id,
+            other => panic!("unexpected start_session outcome: {other:?}"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let html_artifact = loop {
+            let list = client
+                .list_session_artifacts(&sid)
+                .await
+                .unwrap_or_default();
+            if let Some(found) = list
+                .into_iter()
+                .find(|a| is_attributed_html_turn_artifact(a, &sid, None))
+            {
+                break found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "server never registered attributed HTML turn result"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        };
+        let item_id = html_artifact.item_id.clone().expect("item_id");
+        let preview = client
+            .get_artifact_html_preview(&html_artifact.id, &sid, &item_id)
+            .await
+            .expect("get_artifact_html_preview");
+        assert_eq!(preview.html_preview.schema, "afdesk.html-preview/1");
+        assert!(preview.html_preview.supported);
+        assert!(preview.html_preview.stripped_count >= 1);
+        assert!(preview.raw_source.contains("<script>"));
+        (sid, html_artifact, preview)
+    });
+
+    let item_id = html_artifact.item_id.clone().expect("item_id");
+    let thread_id = html_artifact.thread_id.clone().expect("thread_id");
+    let items = vec![ThreadItemView {
+        id: item_id.clone(),
+        badge: String::new(),
+        role_kind: ThreadRoleKind::Assistant,
+        body: "REPORT_BASE_READY".to_owned(),
+        meta: None,
+        error_summary: None,
+        file_evidence: None,
+        genui_blocks: None,
+    }];
+    let thread_ids = HashMap::from([(item_id.clone(), thread_id)]);
+
+    let mut state = SessionHtmlPreviewState::default();
+    let _ = state.wipe();
+    let initial_epoch = state.epoch();
+    assert!(!state.wipe_if_session_changed(Some(&sid)));
+    assert!(!state.wipe_if_connection_scope_changed(Some("host-a")));
+    assert_eq!(state.epoch(), initial_epoch);
+
+    let (reqs_b, _) = state.apply_artifact_list(
+        "host-a",
+        &sid,
+        initial_epoch,
+        2,
+        Ok(vec![html_artifact]),
+        &items,
+        &thread_ids,
+    );
+    assert_eq!(reqs_b.len(), 1);
+    let (stale_reqs, _) = state.apply_artifact_list(
+        "host-a",
+        &sid,
+        initial_epoch,
+        1,
+        Ok(Vec::new()),
+        &items,
+        &thread_ids,
+    );
+    assert!(stale_reqs.is_empty());
+    let (stale_err_reqs, _) = state.apply_artifact_list(
+        "host-a",
+        &sid,
+        initial_epoch,
+        1,
+        Err(Some(500)),
+        &items,
+        &thread_ids,
+    );
+    assert!(stale_err_reqs.is_empty());
+
+    assert!(
+        !state
+            .apply_preview_result(&reqs_b[0], Ok(preview.clone()))
+            .is_empty()
+    );
+    assert!(state.set_show_raw(&preview.artifact_id, true));
+    assert!(state.set_expanded(&preview.artifact_id, true));
+    assert_eq!(
+        expanded_overlay_key_action("enter", false, false),
+        ExpandedOverlayKeyAction::Block
+    );
+    assert_eq!(
+        expanded_overlay_key_action("backspace", false, false),
+        ExpandedOverlayKeyAction::Block
+    );
+    assert_eq!(
+        expanded_overlay_key_action("escape", false, false),
+        ExpandedOverlayKeyAction::Close
+    );
+    assert!(state.dismiss_expanded_on_escape());
+    assert!(state.card(&preview.artifact_id).unwrap().show_raw);
+
+    assert!(state.set_expanded(&preview.artifact_id, true));
+    assert!(
+        !state
+            .apply_preview_result(&reqs_b[0], Err(Some(401)))
+            .is_empty()
+    );
+    assert!(state.card(&preview.artifact_id).is_none());
+    assert!(
+        state
+            .apply_preview_result(&reqs_b[0], Ok(preview.clone()))
+            .is_empty()
+    );
+
+    let e2 = state.epoch();
+    let (reqs_s2, _) =
+        state.apply_artifact_list("host-a", &sid, e2, 1, Ok(vec![]), &items, &thread_ids);
+    assert!(reqs_s2.is_empty());
+    (server, preview)
 }
 
 pub fn run() {
@@ -456,17 +807,24 @@ pub fn run() {
         "missing unknown role fallback item-rep-009b"
     );
 
+    let (html_server, html_preview) = run_html_result_coexistence_check(&rt);
     let groups = Arc::new(report_groups);
+    let html_preview_arc = Arc::new(html_preview);
     let server_slot: Arc<Mutex<Option<RealServer>>> = Arc::new(Mutex::new(Some(server)));
+    let html_server_slot: Arc<Mutex<Option<RealServer>>> = Arc::new(Mutex::new(Some(html_server)));
     let groups_for_app = Arc::clone(&groups);
+    let html_for_app = Arc::clone(&html_preview_arc);
     let server_for_app = Arc::clone(&server_slot);
+    let html_server_for_app = Arc::clone(&html_server_slot);
     Application::new().run(move |cx: &mut App| {
         let bounds = Bounds::new(
             point(px(-20000.0), px(-20000.0)),
             size(px(1200.0), px(900.0)),
         );
         let groups_inner = Arc::clone(&groups_for_app);
+        let html_inner = Arc::clone(&html_for_app);
         let server_inner = Arc::clone(&server_for_app);
+        let html_server_inner = Arc::clone(&html_server_for_app);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -478,7 +836,9 @@ pub fn run() {
                 cx.new(|_cx| ProbeRoot {
                     done: Rc::new(RefCell::new(false)),
                     groups: groups_inner,
+                    html_preview: html_inner,
                     server: server_inner,
+                    html_server: html_server_inner,
                 })
             },
         )

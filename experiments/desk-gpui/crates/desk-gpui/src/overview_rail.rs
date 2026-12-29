@@ -978,7 +978,7 @@ impl DeskApp {
     ) {
         let Some(client) = self.backend.current_desk_client() else {
             self.thread_pane.update(cx, |pane, cx| {
-                pane.session_html.wipe();
+                pane.wipe_session_html();
                 cx.notify();
             });
             return;
@@ -1019,6 +1019,8 @@ impl DeskApp {
                 );
                 if app.backend.connection_generation() == conn_gen
                     && app.active_session_id.as_deref() == Some(session_id.as_str())
+                    && app.overview_session_data.session_id.as_deref() == Some(session_id.as_str())
+                    && app.overview_session_data.request_seq == request_seq
                     && let Some(scope) = conn_scope.as_deref()
                     && app.backend.draft_connection_scope(conn_gen).as_deref() == Some(scope)
                 {
@@ -1027,6 +1029,7 @@ impl DeskApp {
                             scope,
                             &session_id,
                             html_epoch,
+                            request_seq,
                             artifacts_for_html,
                         );
                         cx.notify();

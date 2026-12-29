@@ -1100,6 +1100,7 @@ impl BotsPane {
                             HtmlResultCardIds::BotPages,
                             html_card,
                             p,
+                            None,
                             Box::new(move |_, cx| {
                                 let _ = escape_entity.update(cx, |this, cx| {
                                     if let Some(viewer) = this.page_viewer.as_mut()

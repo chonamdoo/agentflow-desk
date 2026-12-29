@@ -348,16 +348,21 @@ pub(crate) fn render_html_result_expanded_overlay(
     ids: HtmlResultCardIds,
     card: Stateful<Div>,
     p: &ThemePalette,
+    focus_handle: Option<gpui::FocusHandle>,
     on_escape: HtmlCardActionHandler,
 ) -> Stateful<Div> {
-    div()
+    let mut overlay = div()
         .id(ids.overlay_id())
         .size_full()
         .flex()
         .flex_col()
         .bg(rgb(p.bg))
         .p(px(space::S4U))
-        .occlude()
+        .occlude();
+    if let Some(handle) = focus_handle {
+        overlay = overlay.track_focus(&handle);
+    }
+    overlay
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
             if event.keystroke.key == "escape" {
                 cx.stop_propagation();
@@ -518,6 +523,27 @@ pub(crate) fn render_html_preview_node(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpandedOverlayKeyAction {
+    Close,
+    Block,
+    Pass,
+}
+
+pub(crate) fn expanded_overlay_key_action(
+    key: &str,
+    platform: bool,
+    control: bool,
+) -> ExpandedOverlayKeyAction {
+    if key == "escape" {
+        return ExpandedOverlayKeyAction::Close;
+    }
+    if matches!(key, "enter" | "return" | "backspace" | "delete") || (!platform && !control) {
+        return ExpandedOverlayKeyAction::Block;
+    }
+    ExpandedOverlayKeyAction::Pass
+}
+
 pub(crate) fn session_html_error_message(status: Option<u16>) -> &'static str {
     match status {
         Some(413) => "파일이 커서 미리 볼 수 없어요. 결과 탭에서 원문을 받으세요.",
@@ -574,6 +600,7 @@ pub(crate) struct SessionHtmlPreviewState {
     epoch: u64,
     next_request_seq: u64,
     next_slot_id: usize,
+    last_artifact_list_seq: Option<u64>,
     scope: Option<SessionHtmlScope>,
     raw_artifacts: Vec<SessionArtifactRecord>,
     artifacts_by_item: HashMap<String, Vec<String>>,
@@ -585,6 +612,10 @@ pub(crate) struct SessionHtmlPreviewState {
 impl SessionHtmlPreviewState {
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    pub(crate) fn has_expanded(&self) -> bool {
+        self.expanded_card().is_some()
     }
 
     #[cfg(test)]
@@ -609,19 +640,32 @@ impl SessionHtmlPreviewState {
         matches!(card.load_state, SessionHtmlLoadState::Ready(_)).then_some((id, card))
     }
 
-    pub(crate) fn wipe(&mut self) {
+    pub(crate) fn wipe(&mut self) -> Vec<String> {
+        let changed_items: Vec<String> = self.artifacts_by_item.keys().cloned().collect();
         self.epoch = self.epoch.wrapping_add(1);
+        self.last_artifact_list_seq = None;
         self.scope = None;
         self.raw_artifacts.clear();
         self.artifacts_by_item.clear();
         self.cards.clear();
         self.slot_ids.clear();
         self.expanded_artifact_id = None;
+        changed_items
     }
 
     pub(crate) fn wipe_if_connection_scope_changed(&mut self, next: Option<&str>) -> bool {
-        let current = self.scope.as_ref().map(|s| s.connection_scope.as_str());
-        if current == next {
+        let Some(next_scope) = next else {
+            let had_state = self.scope.is_some()
+                || !self.raw_artifacts.is_empty()
+                || !self.cards.is_empty()
+                || self.expanded_artifact_id.is_some();
+            self.wipe();
+            return had_state;
+        };
+        let Some(current) = &self.scope else {
+            return false;
+        };
+        if current.connection_scope == next_scope {
             return false;
         }
         self.wipe();
@@ -629,8 +673,18 @@ impl SessionHtmlPreviewState {
     }
 
     pub(crate) fn wipe_if_session_changed(&mut self, next: Option<&str>) -> bool {
-        let current = self.scope.as_ref().map(|s| s.session_id.as_str());
-        if current == next {
+        let Some(next_session) = next else {
+            let had_state = self.scope.is_some()
+                || !self.raw_artifacts.is_empty()
+                || !self.cards.is_empty()
+                || self.expanded_artifact_id.is_some();
+            self.wipe();
+            return had_state;
+        };
+        let Some(current) = &self.scope else {
+            return false;
+        };
+        if current.session_id == next_session {
             return false;
         }
         self.wipe();
@@ -642,12 +696,19 @@ impl SessionHtmlPreviewState {
         connection_scope: &str,
         session_id: &str,
         expected_epoch: u64,
+        list_seq: u64,
         result: Result<Vec<SessionArtifactRecord>, Option<u16>>,
         items: &[ThreadItemView],
         item_thread_ids: &HashMap<String, String>,
-    ) -> Vec<SessionHtmlPreviewRequest> {
+    ) -> (Vec<SessionHtmlPreviewRequest>, Vec<String>) {
         if self.epoch != expected_epoch {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
+        }
+        if self
+            .last_artifact_list_seq
+            .is_some_and(|prev| list_seq <= prev)
+        {
+            return (Vec::new(), Vec::new());
         }
         let target_scope = SessionHtmlScope {
             connection_scope: connection_scope.to_owned(),
@@ -656,12 +717,13 @@ impl SessionHtmlPreviewState {
         if let Some(current) = &self.scope
             && current != &target_scope
         {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let Ok(artifacts) = result else {
-            self.wipe();
-            return Vec::new();
+            let changed_items = self.wipe();
+            return (Vec::new(), changed_items);
         };
+        self.last_artifact_list_seq = Some(list_seq);
         self.scope = Some(target_scope);
         self.raw_artifacts = artifacts;
         self.reconcile(items, item_thread_ids)
@@ -671,13 +733,15 @@ impl SessionHtmlPreviewState {
         &mut self,
         items: &[ThreadItemView],
         item_thread_ids: &HashMap<String, String>,
-    ) -> Vec<SessionHtmlPreviewRequest> {
+    ) -> (Vec<SessionHtmlPreviewRequest>, Vec<String>) {
         let Some(scope) = self.scope.clone() else {
+            let changed_items: Vec<String> = self.artifacts_by_item.keys().cloned().collect();
             self.artifacts_by_item.clear();
             self.cards.clear();
             self.expanded_artifact_id = None;
-            return Vec::new();
+            return (Vec::new(), changed_items);
         };
+        let prev_by_item = self.artifacts_by_item.clone();
         let assistant_ids: HashSet<&str> = items
             .iter()
             .filter(|item| item.role_kind == ThreadRoleKind::Assistant)
@@ -687,6 +751,7 @@ impl SessionHtmlPreviewState {
         let mut next_by_item: HashMap<String, Vec<String>> = HashMap::new();
         let mut kept_ids: HashSet<String> = HashSet::new();
         let mut requests = Vec::new();
+        let mut changed_items: HashSet<String> = HashSet::new();
         let raw_artifacts = std::mem::take(&mut self.raw_artifacts);
 
         for artifact in &raw_artifacts {
@@ -724,6 +789,10 @@ impl SessionHtmlPreviewState {
             if unchanged {
                 continue;
             }
+            if let Some(prev) = self.cards.get(&artifact.id) {
+                changed_items.insert(prev.item_id.clone());
+            }
+            changed_items.insert(item_id.to_owned());
             if self.expanded_artifact_id.as_deref() == Some(artifact.id.as_str()) {
                 self.expanded_artifact_id = None;
             }
@@ -757,6 +826,11 @@ impl SessionHtmlPreviewState {
         }
 
         self.raw_artifacts = raw_artifacts;
+        for (id, card) in &self.cards {
+            if !kept_ids.contains(id) {
+                changed_items.insert(card.item_id.clone());
+            }
+        }
         self.cards.retain(|id, _| kept_ids.contains(id));
         if self
             .expanded_artifact_id
@@ -765,17 +839,27 @@ impl SessionHtmlPreviewState {
         {
             self.expanded_artifact_id = None;
         }
+        for (item_id, prev_ids) in &prev_by_item {
+            if next_by_item.get(item_id) != Some(prev_ids) {
+                changed_items.insert(item_id.clone());
+            }
+        }
+        for (item_id, next_ids) in &next_by_item {
+            if prev_by_item.get(item_id) != Some(next_ids) {
+                changed_items.insert(item_id.clone());
+            }
+        }
         self.artifacts_by_item = next_by_item;
-        requests
+        (requests, changed_items.into_iter().collect())
     }
 
     pub(crate) fn apply_preview_result(
         &mut self,
         request: &SessionHtmlPreviewRequest,
         result: Result<ArtifactHtmlPreviewResponse, Option<u16>>,
-    ) -> bool {
+    ) -> Vec<String> {
         if self.epoch != request.epoch || self.scope.as_ref() != Some(&request.scope) {
-            return false;
+            return Vec::new();
         }
         let matches_card = self.cards.get(&request.artifact_id).is_some_and(|card| {
             card.request_seq == request.request_seq
@@ -785,7 +869,7 @@ impl SessionHtmlPreviewState {
                 && card.size_bytes == request.size_bytes
         });
         if !matches_card {
-            return false;
+            return Vec::new();
         }
         match result {
             Ok(response) => {
@@ -801,18 +885,15 @@ impl SessionHtmlPreviewState {
                     if self.expanded_artifact_id.as_deref() == Some(request.artifact_id.as_str()) {
                         self.expanded_artifact_id = None;
                     }
-                    return true;
+                    return vec![request.item_id.clone()];
                 }
                 if let Some(card) = self.cards.get_mut(&request.artifact_id) {
                     card.title = response.title.clone();
                     card.load_state = SessionHtmlLoadState::Ready(response);
                 }
-                true
+                vec![request.item_id.clone()]
             }
-            Err(Some(401)) => {
-                self.wipe();
-                true
-            }
+            Err(Some(401)) => self.wipe(),
             Err(status) => {
                 if let Some(card) = self.cards.get_mut(&request.artifact_id) {
                     card.load_state = SessionHtmlLoadState::Failed { status };
@@ -820,7 +901,7 @@ impl SessionHtmlPreviewState {
                 if self.expanded_artifact_id.as_deref() == Some(request.artifact_id.as_str()) {
                     self.expanded_artifact_id = None;
                 }
-                true
+                vec![request.item_id.clone()]
             }
         }
     }
@@ -1074,9 +1155,11 @@ mod tests {
         thread_ids.insert("a1".to_owned(), "t1".to_owned());
 
         let mut state = SessionHtmlPreviewState::default();
-        let reqs = state.apply_artifact_list("host-a", "s1", 0, Ok(artifacts), &items, &thread_ids);
+        let (reqs, changed_items) =
+            state.apply_artifact_list("host-a", "s1", 0, 1, Ok(artifacts), &items, &thread_ids);
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].artifact_id, valid_id);
+        assert_eq!(changed_items, vec!["a1".to_owned()]);
         assert_eq!(
             state.card_ids_for_item("a1"),
             std::slice::from_ref(&valid_id)
@@ -1092,10 +1175,11 @@ mod tests {
         thread_ids.insert("a1".to_owned(), "t1".to_owned());
 
         let mut state = SessionHtmlPreviewState::default();
-        let reqs = state.apply_artifact_list(
+        let (reqs, _) = state.apply_artifact_list(
             "host-a",
             "s1",
             0,
+            1,
             Ok(vec![make_artifact(
                 &aid,
                 "s1",
@@ -1109,15 +1193,19 @@ mod tests {
         );
         assert_eq!(reqs.len(), 1);
         let req = reqs[0].clone();
-        assert!(state.apply_preview_result(
-            &req,
-            Ok(make_preview(
-                &aid,
-                "s1",
-                "a1",
-                "<script>blocked()</script><h1>요약</h1>"
-            ))
-        ));
+        assert!(
+            !state
+                .apply_preview_result(
+                    &req,
+                    Ok(make_preview(
+                        &aid,
+                        "s1",
+                        "a1",
+                        "<script>blocked()</script><h1>요약</h1>"
+                    ))
+                )
+                .is_empty()
+        );
         assert!(state.set_show_raw(&aid, true));
         assert!(state.set_expanded(&aid, true));
         assert_eq!(state.expanded_artifact_id(), Some(aid.as_str()));
@@ -1129,7 +1217,7 @@ mod tests {
         assert!(state.set_expanded(&aid, true));
         let mut mismatched = make_preview(&aid, "s1", "a1", "bad\0source");
         mismatched.item_id = "other-item".to_owned();
-        assert!(state.apply_preview_result(&req, Ok(mismatched)));
+        assert!(!state.apply_preview_result(&req, Ok(mismatched)).is_empty());
         assert_eq!(state.expanded_artifact_id(), None);
         assert!(matches!(
             state.card(&aid).unwrap().load_state,
@@ -1137,13 +1225,23 @@ mod tests {
         ));
 
         let retry_req = state.retry_card(&aid).unwrap();
-        assert!(!state.apply_preview_result(&req, Ok(make_preview(&aid, "s1", "a1", "stale"))));
         assert!(
-            state.apply_preview_result(&retry_req, Ok(make_preview(&aid, "s1", "a1", "fresh")))
+            state
+                .apply_preview_result(&req, Ok(make_preview(&aid, "s1", "a1", "stale")))
+                .is_empty()
+        );
+        assert!(
+            !state
+                .apply_preview_result(&retry_req, Ok(make_preview(&aid, "s1", "a1", "fresh")))
+                .is_empty()
         );
         assert!(state.set_expanded(&aid, true));
 
-        assert!(state.apply_preview_result(&retry_req, Err(Some(413))));
+        assert!(
+            !state
+                .apply_preview_result(&retry_req, Err(Some(413)))
+                .is_empty()
+        );
         assert_eq!(state.expanded_artifact_id(), None);
         assert!(matches!(
             state.card(&aid).unwrap().load_state,
@@ -1155,19 +1253,28 @@ mod tests {
         );
 
         let retry_401 = state.retry_card(&aid).unwrap();
-        assert!(state.apply_preview_result(&retry_401, Err(Some(401))));
+        assert!(
+            !state
+                .apply_preview_result(&retry_401, Err(Some(401)))
+                .is_empty()
+        );
         assert!(state.card(&aid).is_none());
         assert!(state.expanded_artifact_id().is_none());
-        assert!(!state.apply_preview_result(
-            &retry_401,
-            Ok(make_preview(&aid, "s1", "a1", "late-after-revoke"))
-        ));
+        assert!(
+            state
+                .apply_preview_result(
+                    &retry_401,
+                    Ok(make_preview(&aid, "s1", "a1", "late-after-revoke"))
+                )
+                .is_empty()
+        );
 
         let e2 = state.epoch();
-        let reqs_s2 = state.apply_artifact_list(
+        let (reqs_s2, _) = state.apply_artifact_list(
             "host-a",
             "s2",
             e2,
+            1,
             Ok(vec![make_artifact(
                 &aid,
                 "s2",
@@ -1181,23 +1288,183 @@ mod tests {
         );
         assert_eq!(reqs_s2.len(), 1);
         assert!(
-            state
+            !state
                 .apply_preview_result(&reqs_s2[0], Ok(make_preview(&aid, "s2", "a1", "host-a-s2")))
+                .is_empty()
         );
         assert!(state.set_expanded(&aid, true));
         assert!(state.wipe_if_connection_scope_changed(Some("host-b")));
         assert!(state.card(&aid).is_none());
         assert!(state.expanded_artifact_id().is_none());
-        assert!(!state.apply_preview_result(
-            &reqs_s2[0],
-            Ok(make_preview(&aid, "s2", "a1", "late-after-host-switch"))
-        ));
+        assert!(
+            state
+                .apply_preview_result(
+                    &reqs_s2[0],
+                    Ok(make_preview(&aid, "s2", "a1", "late-after-host-switch"))
+                )
+                .is_empty()
+        );
 
         let e3 = state.epoch();
-        let reqs_err =
-            state.apply_artifact_list("host-b", "s2", e3, Err(None), &items, &HashMap::new());
+        let (reqs_err, _) =
+            state.apply_artifact_list("host-b", "s2", e3, 1, Err(None), &items, &HashMap::new());
         assert!(reqs_err.is_empty());
         assert!(state.card(&aid).is_none());
+    }
+
+    #[test]
+    fn initial_scope_assignment_preserves_epoch_for_thread_first_list_second() {
+        let aid = html_artifact_id('a');
+        let items = vec![make_item("a1", ThreadRoleKind::Assistant, "done")];
+        let thread_ids = HashMap::from([("a1".to_owned(), "t1".to_owned())]);
+
+        let mut state = SessionHtmlPreviewState::default();
+        let _ = state.wipe();
+        let captured_epoch = state.epoch();
+
+        assert!(!state.wipe_if_session_changed(Some("s1")));
+        assert!(!state.wipe_if_connection_scope_changed(Some("host-a")));
+        assert_eq!(state.epoch(), captured_epoch);
+
+        let (reqs, changed_items) = state.apply_artifact_list(
+            "host-a",
+            "s1",
+            captured_epoch,
+            1,
+            Ok(vec![make_artifact(
+                &aid,
+                "s1",
+                "t1",
+                "a1",
+                "text/html",
+                &sha('1'),
+            )]),
+            &items,
+            &thread_ids,
+        );
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(changed_items, vec!["a1".to_owned()]);
+        assert_eq!(reqs[0].artifact_id, aid);
+        assert!(state.wipe_if_session_changed(Some("s2")));
+        assert_ne!(state.epoch(), captured_epoch);
+        let epoch_before_none = state.epoch();
+        assert!(!state.wipe_if_connection_scope_changed(None));
+        assert_ne!(state.epoch(), epoch_before_none);
+    }
+
+    #[test]
+    fn stale_artifact_list_response_is_ignored_after_newer_response() {
+        let aid_b = html_artifact_id('b');
+        let aid_revoked = html_artifact_id('r');
+        let items = vec![make_item("a1", ThreadRoleKind::Assistant, "done")];
+        let thread_ids = HashMap::from([("a1".to_owned(), "t1".to_owned())]);
+
+        let mut state = SessionHtmlPreviewState::default();
+        let epoch = state.epoch();
+        let (reqs_b, _) = state.apply_artifact_list(
+            "host-a",
+            "s1",
+            epoch,
+            2,
+            Ok(vec![make_artifact(
+                &aid_b,
+                "s1",
+                "t1",
+                "a1",
+                "text/html",
+                &sha('2'),
+            )]),
+            &items,
+            &thread_ids,
+        );
+        assert_eq!(reqs_b.len(), 1);
+        assert!(
+            !state
+                .apply_preview_result(&reqs_b[0], Ok(make_preview(&aid_b, "s1", "a1", "latest-b")))
+                .is_empty()
+        );
+
+        let (reqs_empty, changed_empty) = state.apply_artifact_list(
+            "host-a",
+            "s1",
+            epoch,
+            1,
+            Ok(Vec::new()),
+            &items,
+            &thread_ids,
+        );
+        assert!(reqs_empty.is_empty());
+        assert!(changed_empty.is_empty());
+        assert_eq!(state.card_ids_for_item("a1"), std::slice::from_ref(&aid_b));
+
+        let (reqs_revoked, changed_revoked) = state.apply_artifact_list(
+            "host-a",
+            "s1",
+            epoch,
+            1,
+            Ok(vec![make_artifact(
+                &aid_revoked,
+                "s1",
+                "t1",
+                "a1",
+                "text/html",
+                &sha('9'),
+            )]),
+            &items,
+            &thread_ids,
+        );
+        assert!(reqs_revoked.is_empty());
+        assert!(changed_revoked.is_empty());
+        assert!(state.card(&aid_revoked).is_none());
+
+        let (reqs_err, changed_err) = state.apply_artifact_list(
+            "host-a",
+            "s1",
+            epoch,
+            1,
+            Err(Some(500)),
+            &items,
+            &thread_ids,
+        );
+        assert!(reqs_err.is_empty());
+        assert!(changed_err.is_empty());
+        assert!(state.card(&aid_b).is_some());
+    }
+
+    #[test]
+    fn expanded_overlay_key_action_blocks_send_and_edit_keys_until_escape() {
+        assert_eq!(
+            expanded_overlay_key_action("escape", false, false),
+            ExpandedOverlayKeyAction::Close
+        );
+        assert_eq!(
+            expanded_overlay_key_action("enter", false, false),
+            ExpandedOverlayKeyAction::Block
+        );
+        assert_eq!(
+            expanded_overlay_key_action("enter", true, false),
+            ExpandedOverlayKeyAction::Block
+        );
+        assert_eq!(
+            expanded_overlay_key_action("return", false, true),
+            ExpandedOverlayKeyAction::Block
+        );
+        assert_eq!(
+            expanded_overlay_key_action("backspace", false, false),
+            ExpandedOverlayKeyAction::Block
+        );
+        assert_eq!(
+            expanded_overlay_key_action("delete", false, false),
+            ExpandedOverlayKeyAction::Block
+        );
+        assert_eq!(
+            expanded_overlay_key_action("a", false, false),
+            ExpandedOverlayKeyAction::Block
+        );
+        assert_eq!(
+            expanded_overlay_key_action("q", true, false),
+            ExpandedOverlayKeyAction::Pass
+        );
     }
 
     #[test]
@@ -1226,6 +1493,7 @@ mod tests {
                             HtmlResultCardIds::SessionArtifact(0),
                             card,
                             palette,
+                            None,
                             Box::new(|_, _| {}),
                         );
                     }
@@ -1257,10 +1525,11 @@ mod tests {
         let thread_ids = HashMap::from([("a1".to_owned(), "t1".to_owned())]);
 
         let mut state = SessionHtmlPreviewState::default();
-        let reqs = state.apply_artifact_list(
+        let (reqs, _) = state.apply_artifact_list(
             "host-a",
             "s1",
             0,
+            1,
             Ok(vec![make_artifact(
                 &aid,
                 "s1",
@@ -1273,7 +1542,11 @@ mod tests {
             &thread_ids,
         );
         assert_eq!(reqs.len(), 1);
-        assert!(state.apply_preview_result(&reqs[0], Ok(make_preview(&aid, "s1", "a1", "v1"))));
+        assert!(
+            !state
+                .apply_preview_result(&reqs[0], Ok(make_preview(&aid, "s1", "a1", "v1")))
+                .is_empty()
+        );
         assert!(state.set_expanded(&aid, true));
         assert!(
             !crate::inline_report_view::extract_inline_report_entries_from_core(
@@ -1282,10 +1555,11 @@ mod tests {
             .is_empty()
         );
 
-        let changed_reqs = state.apply_artifact_list(
+        let (changed_reqs, changed_items) = state.apply_artifact_list(
             "host-a",
             "s1",
             state.epoch(),
+            2,
             Ok(vec![make_artifact(
                 &aid,
                 "s1",
@@ -1298,21 +1572,24 @@ mod tests {
             &thread_ids,
         );
         assert_eq!(changed_reqs.len(), 1);
+        assert_eq!(changed_items, vec!["a1".to_owned()]);
         assert_eq!(state.expanded_artifact_id(), None);
         assert!(matches!(
             state.card(&aid).unwrap().load_state,
             SessionHtmlLoadState::Loading
         ));
 
-        let removed_reqs = state.apply_artifact_list(
+        let (removed_reqs, removed_items) = state.apply_artifact_list(
             "host-a",
             "s1",
             state.epoch(),
+            3,
             Ok(Vec::new()),
             &items,
             &thread_ids,
         );
         assert!(removed_reqs.is_empty());
+        assert_eq!(removed_items, vec!["a1".to_owned()]);
         assert!(state.card(&aid).is_none());
         assert!(state.card_ids_for_item("a1").is_empty());
     }

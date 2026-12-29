@@ -2660,6 +2660,7 @@ pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub question_dock_focus_handle: FocusHandle,
     pub question_dock_input_focus_handle: FocusHandle,
+    pub session_html_expanded_focus: FocusHandle,
     pub question_dock_composer: ComposerBuffer,
     question_dock_input_focused: bool,
     question_dock_focus_bound: bool,
@@ -2981,6 +2982,7 @@ impl ThreadPane {
         let focus_handle = cx.focus_handle().tab_stop(true);
         let question_dock_focus_handle = cx.focus_handle().tab_stop(true);
         let question_dock_input_focus_handle = cx.focus_handle().tab_stop(true);
+        let session_html_expanded_focus = cx.focus_handle().tab_stop(true);
         let secret_requests = {
             let return_focus = focus_handle.clone();
             cx.new(|cx| SecretRequestCard::new(return_focus, cx))
@@ -3022,6 +3024,7 @@ impl ThreadPane {
             focus_handle,
             question_dock_focus_handle,
             question_dock_input_focus_handle,
+            session_html_expanded_focus,
             question_dock_composer: ComposerBuffer::new(),
             question_dock_input_focused: false,
             question_dock_focus_bound: false,
@@ -5613,7 +5616,7 @@ impl ThreadPane {
         self.inbox_notice = None;
         self.cancel_queue_edit();
         self.clear_queue_state();
-        self.session_html.wipe();
+        self.wipe_session_html();
     }
 
     pub fn approval_cards(&self) -> Vec<ToolApprovalCard> {
@@ -5903,7 +5906,7 @@ impl ThreadPane {
         self.items.clear();
         self.followup_state.clear();
         self.collapsed_inline_reports.clear();
-        self.session_html.wipe();
+        self.wipe_session_html();
         self.list_state.reset(0);
         self.login_again.clear_sessions();
         self.reset_working_tracking();
@@ -8096,7 +8099,7 @@ impl ThreadPane {
         self.displayed_session_id = None;
         self.items.clear();
         self.collapsed_inline_reports.clear();
-        self.session_html.wipe();
+        self.wipe_session_html();
         self.pending_approvals.clear();
         self.folded_approvals.clear();
         self.work_items.clear();
@@ -9077,7 +9080,7 @@ impl ThreadPane {
             self.clear_queue_state();
             self.expanded_file_records.clear();
             self.collapsed_inline_reports.clear();
-            self.session_html.wipe();
+            self.wipe_session_html();
             self.work_items.clear();
             self.work_items_session_id = None;
             self.reset_work_items_session_ui_state();
@@ -9498,9 +9501,10 @@ impl ThreadPane {
 
     pub fn set_item_thread_ids(&mut self, map: HashMap<String, String>) {
         self.item_thread_ids = map;
-        let reqs = self
+        let (reqs, changed_items) = self
             .session_html
             .reconcile(&self.items, &self.item_thread_ids);
+        self.invalidate_session_html_rows(&changed_items);
         self.dispatch_session_html_requests(reqs);
     }
 
@@ -9509,16 +9513,19 @@ impl ThreadPane {
         connection_scope: &str,
         session_id: &str,
         expected_epoch: u64,
+        list_seq: u64,
         result: Result<Vec<desk_protocol::SessionArtifactRecord>, Option<u16>>,
     ) {
-        let reqs = self.session_html.apply_artifact_list(
+        let (reqs, changed_items) = self.session_html.apply_artifact_list(
             connection_scope,
             session_id,
             expected_epoch,
+            list_seq,
             result,
             &self.items,
             &self.item_thread_ids,
         );
+        self.invalidate_session_html_rows(&changed_items);
         self.dispatch_session_html_requests(reqs);
     }
 
@@ -9527,14 +9534,64 @@ impl ThreadPane {
         request: &crate::session_html_view::SessionHtmlPreviewRequest,
         result: Result<desk_protocol::ArtifactHtmlPreviewResponse, Option<u16>>,
     ) -> bool {
-        self.session_html.apply_preview_result(request, result)
+        let changed_items = self.session_html.apply_preview_result(request, result);
+        if changed_items.is_empty() {
+            return false;
+        }
+        self.invalidate_session_html_rows(&changed_items);
+        true
+    }
+
+    pub(crate) fn wipe_session_html(&mut self) {
+        let changed = self.session_html.wipe();
+        self.invalidate_session_html_rows(&changed);
     }
 
     pub(crate) fn reconcile_session_html(&mut self) {
-        let reqs = self
+        let (reqs, changed_items) = self
             .session_html
             .reconcile(&self.items, &self.item_thread_ids);
+        self.invalidate_session_html_rows(&changed_items);
         self.dispatch_session_html_requests(reqs);
+    }
+
+    fn invalidate_session_html_rows(&mut self, item_ids: &[String]) {
+        if item_ids.is_empty() {
+            return;
+        }
+        for item_id in item_ids {
+            let Some(orig_ix) = self.items.iter().position(|it| &it.id == item_id) else {
+                continue;
+            };
+            if self.is_search_filtering() {
+                if let Some(search_ix) = self
+                    .search_match_indices
+                    .iter()
+                    .position(|&ix| ix == orig_ix)
+                    && let Some(search_state) = &self.search_list_state
+                {
+                    let anchor = search_state.logical_scroll_top();
+                    search_state.splice(search_ix..search_ix + 1, 1);
+                    if anchor.item_ix == search_ix {
+                        search_state.scroll_to(anchor);
+                    }
+                }
+            }
+            let visible_ix = visible_thread_item_count_for(
+                &self.items[..orig_ix],
+                self.completion_checks_available,
+            );
+            let scroll_top = self.list_state.logical_scroll_top();
+            self.list_state.splice(visible_ix..visible_ix + 1, 1);
+            if scroll_top.item_ix == visible_ix {
+                self.list_state.scroll_to(scroll_top);
+            } else if scroll_top.item_ix > visible_ix {
+                self.list_state.scroll_to(gpui::ListOffset {
+                    item_ix: visible_ix,
+                    offset_in_item: px(0.0),
+                });
+            }
+        }
     }
 
     fn dispatch_session_html_requests(
@@ -9585,6 +9642,8 @@ impl ThreadPane {
                         Box::new(move |_: &mut Window, cx: &mut App| {
                             target.update(cx, |pane, cx| {
                                 if let Some(req) = pane.session_html.retry_card(&aid) {
+                                    let item_id = req.item_id.clone();
+                                    pane.invalidate_session_html_rows(&[item_id]);
                                     pane.dispatch_session_html_requests(vec![req]);
                                     cx.notify();
                                 }
@@ -9619,6 +9678,13 @@ impl ThreadPane {
                             on_show_preview: Box::new(move |_, cx| {
                                 t_preview.update(cx, |pane, cx| {
                                     if pane.session_html.set_show_raw(&aid_preview, false) {
+                                        if let Some(item_id) = pane
+                                            .session_html
+                                            .card(&aid_preview)
+                                            .map(|c| c.item_id.clone())
+                                        {
+                                            pane.invalidate_session_html_rows(&[item_id]);
+                                        }
                                         cx.notify();
                                     }
                                 });
@@ -9626,6 +9692,13 @@ impl ThreadPane {
                             on_show_raw: Box::new(move |_, cx| {
                                 t_raw.update(cx, |pane, cx| {
                                     if pane.session_html.set_show_raw(&aid_raw, true) {
+                                        if let Some(item_id) = pane
+                                            .session_html
+                                            .card(&aid_raw)
+                                            .map(|c| c.item_id.clone())
+                                        {
+                                            pane.invalidate_session_html_rows(&[item_id]);
+                                        }
                                         cx.notify();
                                     }
                                 });
@@ -9633,7 +9706,7 @@ impl ThreadPane {
                             on_toggle_expand: Box::new(move |window, cx| {
                                 t_expand.update(cx, |pane, cx| {
                                     if pane.session_html.set_expanded(&aid_expand, true) {
-                                        pane.focus_handle.focus(window);
+                                        pane.session_html_expanded_focus.focus(window);
                                         cx.notify();
                                     }
                                 });
@@ -9678,6 +9751,13 @@ impl ThreadPane {
                 on_show_preview: Box::new(move |_, cx| {
                     let _ = e_preview.update(cx, |pane, cx| {
                         if pane.session_html.set_show_raw(&aid_preview, false) {
+                            if let Some(item_id) = pane
+                                .session_html
+                                .card(&aid_preview)
+                                .map(|c| c.item_id.clone())
+                            {
+                                pane.invalidate_session_html_rows(&[item_id]);
+                            }
                             cx.notify();
                         }
                     });
@@ -9685,6 +9765,11 @@ impl ThreadPane {
                 on_show_raw: Box::new(move |_, cx| {
                     let _ = e_raw.update(cx, |pane, cx| {
                         if pane.session_html.set_show_raw(&aid_raw, true) {
+                            if let Some(item_id) =
+                                pane.session_html.card(&aid_raw).map(|c| c.item_id.clone())
+                            {
+                                pane.invalidate_session_html_rows(&[item_id]);
+                            }
                             cx.notify();
                         }
                     });
@@ -9704,6 +9789,7 @@ impl ThreadPane {
                 ids,
                 card_el,
                 palette,
+                Some(self.session_html_expanded_focus.clone()),
                 Box::new(move |window, cx| {
                     let _ = e_escape.update(cx, |pane, cx| {
                         if pane.session_html.dismiss_expanded_on_escape() {
@@ -10813,11 +10899,26 @@ impl ThreadPane {
             cx.stop_propagation();
             return;
         }
-        if event.keystroke.key == "escape" && self.session_html.dismiss_expanded_on_escape() {
-            self.focus_handle.focus(window);
-            cx.stop_propagation();
-            cx.notify();
-            return;
+        if self.session_html.has_expanded() {
+            match crate::session_html_view::expanded_overlay_key_action(
+                event.keystroke.key.as_str(),
+                event.keystroke.modifiers.platform,
+                event.keystroke.modifiers.control,
+            ) {
+                crate::session_html_view::ExpandedOverlayKeyAction::Close => {
+                    if self.session_html.dismiss_expanded_on_escape() {
+                        self.focus_handle.focus(window);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                crate::session_html_view::ExpandedOverlayKeyAction::Block => {
+                    cx.stop_propagation();
+                    return;
+                }
+                crate::session_html_view::ExpandedOverlayKeyAction::Pass => {}
+            }
         }
         if event.keystroke.key == "escape"
             && self.composer_tools_open
@@ -11825,6 +11926,9 @@ impl EntityInputHandler for ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session_html.has_expanded() {
+            return;
+        }
         if self.in_work_item_form() {
             if self.can_mutate_work_items() && !self.work_item_create_in_flight {
                 self.active_composer_mut()
@@ -11879,6 +11983,9 @@ impl EntityInputHandler for ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session_html.has_expanded() {
+            return;
+        }
         if self.in_work_item_form() {
             if self.can_mutate_work_items() && !self.work_item_create_in_flight {
                 self.active_composer_mut().replace_and_mark_text_in_range(
@@ -16368,6 +16475,8 @@ impl Render for ThreadPane {
 
         if let Some(overlay) = self.render_session_html_expanded_overlay(palette, cx) {
             out = out.child(div().absolute().inset_0().child(overlay));
+        } else if self.session_html_expanded_focus.is_focused(window) {
+            self.focus_handle.focus(window);
         }
 
         out

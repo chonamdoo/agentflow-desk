@@ -9073,6 +9073,10 @@ impl DeskApp {
         self.backend.clear_in_flight_file_viewer_galleries();
         self.media_lightbox.wipe_on_revocation();
         self.pending_media_lightbox_focus = false;
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.wipe_session_html();
+            cx.notify();
+        });
         self.diff_pane.update(cx, |pane, cx| {
             pane.file_viewer_state.wipe_on_revocation();
             pane.clear_loaded_file_cache();
@@ -12442,13 +12446,12 @@ impl DeskApp {
                 });
                 self.thread_pane.update(cx, |pane, cx| {
                     pane.reset_work_items_for_server_change();
-                    pane.session_html.wipe();
+                    pane.wipe_session_html();
                     cx.notify();
                 });
                 self.sync_thread_work_items_writable(cx);
                 if let Some(active_sid) = self.active_session_id.clone() {
                     self.backend.load_session_work_items(active_sid.clone());
-                    self.refresh_overview_session_data(&active_sid, cx);
                     if !self.is_session_in_general_project(&active_sid) {
                         self.refresh_active_workspace_inspector(&active_sid, cx);
                     }
@@ -12573,6 +12576,9 @@ impl DeskApp {
                 }
                 self.backend.refresh_resolved_inbox();
                 self.clear_approvals_and_queue_on_disconnect(cx);
+                if let Some(active_sid) = self.active_session_id.clone() {
+                    self.refresh_overview_session_data(&active_sid, cx);
+                }
                 self.reset_live_surface_for_transition(self.active_session_id.clone(), cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
@@ -14727,6 +14733,9 @@ impl DeskApp {
                 }
                 self.backend.refresh_resolved_inbox();
                 self.clear_approvals_and_queue_on_disconnect(cx);
+                if let Some(active_sid) = self.active_session_id.clone() {
+                    self.refresh_overview_session_data(&active_sid, cx);
+                }
                 self.reset_live_surface_for_transition(self.active_session_id.clone(), cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
@@ -15053,7 +15062,7 @@ impl DeskApp {
             BackendMsg::LoadSessionHtmlPreview(request) => {
                 let Some(client) = self.backend.current_desk_client() else {
                     self.thread_pane.update(cx, |pane, cx| {
-                        pane.session_html.wipe();
+                        pane.wipe_session_html();
                         cx.notify();
                     });
                     return;
@@ -15375,7 +15384,14 @@ impl DeskApp {
                         {
                             self.opened_home_session = None;
                         }
+                        let err_lower = err.to_ascii_lowercase();
+                        let should_wipe_html = Self::is_room_auth_revoked_error(&err)
+                            || crate::banners::has_http_status_token(&err_lower, "401")
+                            || crate::banners::has_http_status_token(&err_lower, "404");
                         self.thread_pane.update(cx, |pane, cx| {
+                            if should_wipe_html {
+                                pane.wipe_session_html();
+                            }
                             pane.loading = false;
                             pane.awaiting_turn_confirmation = false;
                             pane.sync_working_timer(cx);
@@ -24458,6 +24474,7 @@ impl DeskApp {
         if lock_profile {
             self.turn_bookmarks.set_active_profile_id(None);
             self.thread_pane.update(cx, |pane, cx| {
+                pane.wipe_session_html();
                 pane.close_turn_rail(cx);
                 pane.sync_turn_rail(cx);
             });
@@ -25504,15 +25521,21 @@ impl DeskApp {
                     pane.clear_turn_rail_state(cx);
                 });
             }
-        } else if self.sync_turn_bookmark_profile(None) {
+        } else {
+            let changed = self.sync_turn_bookmark_profile(None);
             self.thread_pane.update(cx, |pane, cx| {
-                pane.session_html.wipe();
-                pane.close_turn_rail(cx);
-                pane.sync_turn_rail(cx);
+                pane.wipe_session_html();
+                if changed {
+                    pane.close_turn_rail(cx);
+                    pane.sync_turn_rail(cx);
+                }
+                cx.notify();
             });
-            self.bots_pane.update(cx, |pane, cx| {
-                pane.clear_turn_rail_state(cx);
-            });
+            if changed {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.clear_turn_rail_state(cx);
+                });
+            }
         }
     }
 
@@ -25586,15 +25609,21 @@ impl DeskApp {
                     cx.notify();
                 }
             });
-        } else if self.sync_turn_bookmark_profile(None) {
+        } else {
+            let changed = self.sync_turn_bookmark_profile(None);
             self.thread_pane.update(cx, |pane, cx| {
-                pane.session_html.wipe();
-                pane.close_turn_rail(cx);
-                pane.sync_turn_rail(cx);
+                pane.wipe_session_html();
+                if changed {
+                    pane.close_turn_rail(cx);
+                    pane.sync_turn_rail(cx);
+                }
+                cx.notify();
             });
-            self.bots_pane.update(cx, |pane, cx| {
-                pane.clear_turn_rail_state(cx);
-            });
+            if changed {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.clear_turn_rail_state(cx);
+                });
+            }
         }
     }
 
