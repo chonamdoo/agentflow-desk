@@ -508,6 +508,7 @@ pub fn classify_cli_failure(
     });
     let explicit_model_tag = tag_has("model_restricted") || tag_has("model_not_allowed");
     let model_restricted = !account_inactive_tag
+        && !tag_has("unsupported_model")
         && (explicit_model_tag
             || contains_any_ci(
                 &combined,
@@ -521,7 +522,11 @@ pub fn classify_cli_failure(
                     "model access denied",
                     "model not available on your plan",
                     "model not available on your subscription",
-                    "model is not supported",
+                    "model is not supported on your plan",
+                    "model is not supported on this plan",
+                    "model is not supported on your subscription",
+                    "model is not supported on this subscription",
+                    "model is not supported for your account",
                     "not entitled to model",
                     "unsupported for your plan",
                 ],
@@ -1567,6 +1572,11 @@ mod tests {
 
         for (status, tags, msg) in [
             (
+                Some(402),
+                vec!["subscription_expired".to_string()],
+                "Your organization does not have access to this service because your subscription expired.",
+            ),
+            (
                 None,
                 vec!["subscription_expired".to_string()],
                 "organization does not have access to this workspace",
@@ -1618,6 +1628,14 @@ mod tests {
                 vec!["model_restricted".to_string()],
                 "billing payment required",
             ),
+            (Some(402), vec![], "model is not supported on your plan"),
+            (Some(402), vec![], "model is not supported on this plan"),
+            (
+                Some(402),
+                vec![],
+                "model is not supported on your subscription",
+            ),
+            (Some(402), vec![], "model is not supported for your account"),
         ] {
             let classified = classify_cli_failure(status, &tags, Some(msg), None, false)
                 .expect("model-specific restriction classified");
@@ -1626,6 +1644,25 @@ mod tests {
                 classified.failure_class,
                 AccountFailureClass::ModelRestricted,
                 "{msg}"
+            );
+        }
+
+        for (status, tags, msg) in [
+            (
+                Some(400),
+                vec!["unsupported_model".to_string()],
+                "model is not supported",
+            ),
+            (
+                Some(400),
+                vec!["unsupported_model".to_string()],
+                "model is not supported on your plan",
+            ),
+            (Some(400), vec![], "model is not supported"),
+        ] {
+            assert!(
+                classify_cli_failure(status, &tags, Some(msg), None, false).is_none(),
+                "unsupported_model must not be classified as model_restricted: {msg}"
             );
         }
 

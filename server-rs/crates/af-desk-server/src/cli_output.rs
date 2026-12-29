@@ -1254,4 +1254,31 @@ mod tests {
             "subscription_suspended"
         ));
     }
+
+    #[test]
+    fn http_400_unsupported_model_is_not_shadowed_by_model_restricted() {
+        let tagged = super::classify_cli_turn_error(
+            "codex",
+            r#"{"type":"error","error":{"status":400,"code":"unsupported_model","message":"The requested model is not supported"}}"#,
+            "",
+            Some(1),
+        );
+        assert_eq!(tagged.code, "unsupported_model");
+
+        let tagged_plan_phrase = super::classify_cli_turn_error(
+            "codex",
+            r#"{"type":"error","error":{"status":400,"code":"unsupported_model","message":"The requested model is not supported on your plan"}}"#,
+            "",
+            Some(1),
+        );
+        assert_eq!(tagged_plan_phrase.code, "unsupported_model");
+
+        let plain_stderr = super::classify_cli_turn_error(
+            "codex",
+            "",
+            "The requested model is not supported",
+            Some(1),
+        );
+        assert_eq!(plain_stderr.code, "unsupported_model");
+    }
 }
