@@ -637,4 +637,86 @@ describe("ModelPicker provider connect shortcuts", () => {
     fireEvent.click(within(picker).getByRole("option", { name: /Show 1 hidden model/ }));
     expect(within(picker).getByText("Custom Model X")).toBeTruthy();
   });
+
+  it("switches provider cleanly instead of pairing another provider account after rail tab switch", async () => {
+    const base = createMockClient();
+    const now = "2026-12-29T00:00:00.000Z";
+    const mkAccount = (id: string, providerKind: string, label: string, priority: number) => ({
+      account: {
+        id,
+        providerKind,
+        label,
+        defaultDisplayNumber: priority,
+        displayAlias: label,
+        authGeneration: 1,
+        authMode: "subscription_cli" as const,
+        profileIsolation: "isolated_dir" as const,
+        profileDir: null,
+        vaultSecretRef: null,
+        endpointUrl: null,
+        enabled: true,
+        priority,
+        defaultModel: null,
+        defaultEffort: null,
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: null,
+      },
+      status: {
+        accountId: id,
+        authState: "ready" as const,
+        verificationState: "verified" as const,
+        isolationStatus: "isolated_verified" as const,
+        identitySource: "official_cli" as const,
+        identitySubject: id,
+        identityOrg: null,
+        authGeneration: 1,
+        failureClass: null,
+        recheckBackoff: null,
+        usage: null,
+        accountEmail: null,
+        loginExpiresAt: null,
+        quotaSnapshot: {
+          windows: [],
+          worstRemainingPercent: 80,
+          status: "ok" as const,
+          resetsAt: null,
+        },
+        cooldownUntil: null,
+        lastCheckedAt: now,
+        hostCompatibility: "local_and_cloud" as const,
+        errorMessage: null,
+      },
+    });
+    const accounts = [
+      mkAccount("claude-1", "claude", "Claude One", 1),
+      mkAccount("codex-1", "codex", "Codex One", 1),
+      mkAccount("codex-2", "codex", "Codex Two", 2),
+    ];
+    const { trigger, onPick } = await setup(
+      {
+        initial: { provider: "claude", model: "sonnet", effort: null, accountId: "claude-1" },
+        accounts,
+      },
+      base,
+    );
+    const picker = await openPicker(trigger);
+    expect(trigger.textContent).toContain("Claude One");
+    fireEvent.click(within(picker).getByRole("button", { name: /^Codex/ }));
+
+    const accountSelect = within(picker).getByLabelText(
+      "프로바이더 계정 선택",
+    ) as HTMLSelectElement;
+    expect(accountSelect.value).toBe("");
+    expect(within(accountSelect).queryByText("Claude One")).toBeNull();
+    expect(trigger.textContent).toContain("Claude One");
+
+    fireEvent.change(accountSelect, { target: { value: "codex-2" } });
+    expect(onPick).toHaveBeenCalledWith({
+      provider: "codex",
+      accountId: "codex-2",
+      model: null,
+      effort: null,
+    });
+  });
 });

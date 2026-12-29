@@ -692,7 +692,28 @@ function ConnectedModelPicker({
       normalizeAccountFailoverProvider(entry.account.providerKind) ===
         normalizedActiveAccountProvider,
   );
-  const accountId = sessionAccount ? value?.accountId : shown?.accountId;
+  const accountMatchesActiveProvider =
+    shown !== null &&
+    normalizedActiveAccountProvider !== null &&
+    normalizeAccountFailoverProvider(shown.provider) === normalizedActiveAccountProvider;
+  const triggerAccountId = sessionAccount ? value?.accountId : shown?.accountId;
+  const normalizedShownProvider = shown?.provider
+    ? normalizeAccountFailoverProvider(shown.provider)
+    : null;
+  const triggerProviderAccounts = (effectiveAccounts ?? []).filter(
+    (entry) =>
+      entry.account.enabled &&
+      entry.account.archivedAt === null &&
+      !isBillingInactive(entry) &&
+      normalizedShownProvider !== null &&
+      normalizeAccountFailoverProvider(entry.account.providerKind) === normalizedShownProvider,
+  );
+  const triggerAccount = effectiveAccounts?.find((entry) => entry.account.id === triggerAccountId);
+  const accountId = sessionAccount
+    ? value?.accountId
+    : accountMatchesActiveProvider
+      ? shown.accountId
+      : null;
   const selectedAccount = effectiveAccounts?.find((entry) => entry.account.id === accountId);
   const triggerReady =
     !provider ||
@@ -715,9 +736,9 @@ function ConnectedModelPicker({
       accountLabel={
         accountLabelOverride !== undefined
           ? accountLabelOverride
-          : selectedAccount
-            ? effectiveAccountDisplayName(selectedAccount, providerAccounts)
-            : accountId
+          : triggerAccount
+            ? effectiveAccountDisplayName(triggerAccount, triggerProviderAccounts)
+            : triggerAccountId
               ? "계정 확인 필요"
               : null
       }
@@ -887,11 +908,13 @@ function ConnectedModelPicker({
                     if (nextAccountId) sessionAccount.select(nextAccountId);
                     return;
                   }
-                  if (shown) {
+                  if (accountMatchesActiveProvider) {
                     commit({ ...shown, accountId: nextAccountId });
-                  } else if (tab?.kind === "provider") {
+                  } else if (shown && blockedChoice(shown.provider)) {
+                    return;
+                  } else if (activeAccountProvider) {
                     commit({
-                      provider: tab.id,
+                      provider: activeAccountProvider,
                       accountId: nextAccountId,
                       model: null,
                       effort: null,

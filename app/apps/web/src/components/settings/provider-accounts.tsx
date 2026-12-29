@@ -509,11 +509,14 @@ export function ProviderAccountsSettings({
     retry: false,
   });
   const providerContracts = contractsQuery.data?.contracts;
-  const contractsStatus = contractsQuery.isError
-    ? "error"
-    : contractsQuery.isPending
-      ? "loading"
-      : "ready";
+  const contractsStatus =
+    contractsQuery.data !== undefined
+      ? "ready"
+      : contractsQuery.isError
+        ? "error"
+        : contractsQuery.isPending
+          ? "loading"
+          : "ready";
   const snapshotProjects = useOptionalSnapshotData((s) => s.projects, [] as Project[]);
   const runnerProviders = useOptionalSnapshotData(
     (s) => s.runner.providers,

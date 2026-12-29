@@ -1013,6 +1013,82 @@ describe("Multi-account & session settings UI (#1989)", () => {
     await waitFor(() => expect(getProviderContracts).toHaveBeenCalledTimes(2));
   });
 
+  it("keeps AddAccountDialog submittable with cached contracts when a refetch fails", async () => {
+    const base = createMockClient();
+    const getProviderContracts = vi
+      .fn()
+      .mockResolvedValueOnce({
+        knownProviderIds: ["alpha"],
+        defaultSkillTransport: "host" as const,
+        contracts: [],
+      })
+      .mockRejectedValueOnce(new Error("temporary network error"));
+    const client = {
+      ...base,
+      diagnostics: {
+        ...base.diagnostics,
+        getProviderContracts,
+      },
+      providerAccounts: {
+        ...base.providerAccounts,
+        list: async () => ({
+          accounts: [makeAccount("alpha-1", "alpha", 1)],
+          hostKind: "local_mac" as const,
+          isBOff: false,
+          loginSessionSupported: true,
+          accountCapabilitiesByProvider: {},
+        }),
+      },
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const baseSnapshot = await base.getSnapshot();
+    queryClient.setQueryData(["snapshot"], {
+      ...baseSnapshot,
+      providers: [
+        {
+          id: "alpha",
+          displayName: "Alpha CLI",
+          enabled: true,
+          capabilities: {
+            officialLogin: true,
+            identityVerification: true,
+            isolatedMultiProfile: true,
+            individualLogout: true,
+            concurrentMultiAccount: true,
+          },
+        },
+      ],
+      capabilities: {
+        schema: 1,
+        items: { "providers.multi_account_login": { state: "available" } },
+      },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <ProviderAccountsSettings />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(getProviderContracts).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: ["diagnostics", "provider-contracts", "catalog", 1],
+      });
+    });
+    expect(await screen.findByTestId("provider-contracts-error")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("add-account-provider-alpha"));
+    const dialog = await screen.findByTestId("add-account-dialog");
+    expect(within(dialog).queryByTestId("add-account-contracts-error")).toBeNull();
+    expect(
+      (within(dialog).getByRole("button", { name: "추가" }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+
   it.each(["ko", "en"] as const)(
     "%s recovers host auth cleanly on UnauthorizedScreen without showing CLI login or auto-resending",
     async (language) => {
