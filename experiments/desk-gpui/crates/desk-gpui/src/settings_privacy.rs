@@ -272,9 +272,12 @@ impl SettingsPane {
                     false,
                     palette,
                     |this, _, cx| {
-                        this.privacy_state.diagnostics_preview_open =
-                            !this.privacy_state.diagnostics_preview_open;
+                        let next_open = !this.privacy_state.diagnostics_preview_open;
+                        this.privacy_state.diagnostics_preview_open = next_open;
                         this.privacy_state.copy_feedback = None;
+                        if next_open {
+                            (this.callbacks.on_refresh_computer_status)();
+                        }
                         cx.notify();
                     },
                     cx,
@@ -413,8 +416,11 @@ impl SettingsPane {
                 false,
                 palette,
                 |this, _, cx| {
-                    this.privacy_state.permissions_expanded =
-                        !this.privacy_state.permissions_expanded;
+                    let next_open = !this.privacy_state.permissions_expanded;
+                    this.privacy_state.permissions_expanded = next_open;
+                    if next_open {
+                        (this.callbacks.on_refresh_computer_status)();
+                    }
                     cx.notify();
                 },
                 cx,

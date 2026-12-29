@@ -7333,6 +7333,11 @@ impl DeskApp {
                 {
                     app.run_periodic_usage_poll(cx);
                 }
+                if app.settings_open
+                    && app.settings_page == SettingsPage::Native(SettingsTab::General)
+                {
+                    app.backend.refresh_computer_status();
+                }
                 cx.notify();
             } else {
                 let card = app.thread_pane.read(cx).secret_requests.clone();
