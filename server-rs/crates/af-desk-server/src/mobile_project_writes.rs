@@ -111,6 +111,16 @@ pub const MOBILE_WRITE_ROUTE_POLICIES: &[MobileWriteRoutePolicy] = &[
         MobileWriteScopePolicy::DeniedForMobile,
     ),
     write_policy(
+        "/api/external-bots",
+        "/api/external-bots",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/external-bots/**",
+        "/api/external-bots/pairing-codes",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
         "/api/bots/import/**",
         "/api/bots/import/sample/preview",
         MobileWriteScopePolicy::DeniedForMobile,

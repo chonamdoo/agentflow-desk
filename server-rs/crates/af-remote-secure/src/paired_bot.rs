@@ -361,6 +361,83 @@ impl PairedBotRecord {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedBotRecordSnapshot {
+    pub bot_id: String,
+    pub display_name: String,
+    pub role: String,
+    pub avatar: Option<String>,
+    pub color: Option<String>,
+    pub removed: bool,
+    pub revoked_at_ms: Option<u64>,
+    pub availability: PairedBotAvailability,
+    pub pairing_epoch: u64,
+    pub write_mode: PairedBotWriteMode,
+    pub tool_policy: PairedBotToolPolicy,
+    pub allowed_room_ids: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredPairingCodeSnapshot {
+    pub code_hash: [u8; REMOTE_SHA256_LEN],
+    pub grant_type: PairedBotGrantType,
+    pub target_bot_id: Option<String>,
+    pub code_challenge_s256: Option<String>,
+    pub allowed_room_ids: Vec<String>,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub attempts: u32,
+    pub consumed: bool,
+}
+
+impl fmt::Debug for StoredPairingCodeSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredPairingCodeSnapshot")
+            .field("code_hash", &"[REDACTED]")
+            .field("grant_type", &self.grant_type)
+            .field("target_bot_id", &self.target_bot_id)
+            .field("issued_at_ms", &self.issued_at_ms)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("attempts", &self.attempts)
+            .field("consumed", &self.consumed)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredTokenSnapshot {
+    pub token_hash: [u8; REMOTE_SHA256_LEN],
+    pub bot_id: String,
+    pub pairing_epoch: u64,
+    pub token_family_id: String,
+    pub expires_at_ms: u64,
+    pub consumed: bool,
+    pub revoked: bool,
+}
+
+impl fmt::Debug for StoredTokenSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredTokenSnapshot")
+            .field("token_hash", &"[REDACTED]")
+            .field("bot_id", &self.bot_id)
+            .field("pairing_epoch", &self.pairing_epoch)
+            .field("token_family_id", &self.token_family_id)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("consumed", &self.consumed)
+            .field("revoked", &self.revoked)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PairedBotRegistrySnapshot {
+    pub high_water_now_ms: u64,
+    pub codes: Vec<StoredPairingCodeSnapshot>,
+    pub bots: Vec<PairedBotRecordSnapshot>,
+    pub access_tokens: Vec<StoredTokenSnapshot>,
+    pub refresh_tokens: Vec<StoredTokenSnapshot>,
+}
+
 pub struct PairedBotRegistry {
     config: PairedBotConfig,
     high_water_now_ms: u64,
@@ -415,6 +492,269 @@ impl PairedBotRegistry {
 
     pub fn is_enabled(&self) -> bool {
         self.config.enabled
+    }
+
+    pub fn config(&self) -> &PairedBotConfig {
+        &self.config
+    }
+
+    pub fn check_public_text(
+        &self,
+        field: &str,
+        active_access_token: Option<&str>,
+    ) -> Result<(), PairedBotError> {
+        self.check_public_text_safety(field, active_access_token)
+    }
+
+    pub fn contains_loopback(text: &str) -> bool {
+        contains_loopback_address(text)
+    }
+
+    pub fn contains_secret_prefix(text: &str) -> bool {
+        text.contains(PAIRING_CODE_PREFIX)
+            || text.contains(ACCESS_TOKEN_PREFIX)
+            || text.contains(REFRESH_TOKEN_PREFIX)
+    }
+
+    pub fn prune_expired(&mut self, now_ms: u64) {
+        let effective_now = self.advance_clock(now_ms);
+        self.prune_expired_codes(effective_now);
+        self.prune_tokens(effective_now);
+    }
+
+    pub fn code_hash_for(code: &str) -> [u8; REMOTE_SHA256_LEN] {
+        *hash_with_domain(PAIRING_CODE_HASH_DOMAIN, code.as_bytes())
+    }
+
+    pub fn access_token_hash_for(access_token: &str) -> [u8; REMOTE_SHA256_LEN] {
+        *hash_with_domain(ACCESS_TOKEN_HASH_DOMAIN, access_token.as_bytes())
+    }
+
+    pub fn is_access_token_hash_active(
+        &self,
+        bot_id: &str,
+        pairing_epoch: u64,
+        token_hash: &[u8; REMOTE_SHA256_LEN],
+        now_ms: u64,
+    ) -> bool {
+        let effective_now = now_ms.max(self.high_water_now_ms);
+        let Some(token_idx) = find_access_token_index(&self.access_tokens, token_hash) else {
+            return false;
+        };
+        let token = &self.access_tokens[token_idx];
+        if token.bot_id != bot_id
+            || token.pairing_epoch != pairing_epoch
+            || token.revoked
+            || effective_now >= token.expires_at_ms
+        {
+            return false;
+        }
+        self.bots.get(bot_id).is_some_and(|bot| {
+            !bot.removed
+                && bot.availability != PairedBotAvailability::Revoked
+                && bot.pairing_epoch == pairing_epoch
+        })
+    }
+
+    pub fn sanitize_public_error_message(
+        &self,
+        message: &str,
+        active_access_token: Option<&str>,
+    ) -> String {
+        if self
+            .check_public_text_safety(message, active_access_token)
+            .is_err()
+        {
+            "redacted sensitive paired bot error".to_owned()
+        } else {
+            message.to_owned()
+        }
+    }
+
+    pub fn export_snapshot(&self) -> PairedBotRegistrySnapshot {
+        let codes = self
+            .codes
+            .iter()
+            .map(|c| StoredPairingCodeSnapshot {
+                code_hash: *c.code_hash,
+                grant_type: c.grant_type,
+                target_bot_id: c.target_bot_id.clone(),
+                code_challenge_s256: c.code_challenge_s256.clone(),
+                allowed_room_ids: c.allowed_room_ids.clone(),
+                issued_at_ms: c.issued_at_ms,
+                expires_at_ms: c.expires_at_ms,
+                attempts: c.attempts,
+                consumed: c.consumed,
+            })
+            .collect();
+        let bots = self
+            .bots
+            .values()
+            .map(|b| PairedBotRecordSnapshot {
+                bot_id: b.bot_id.clone(),
+                display_name: b.display_name.clone(),
+                role: b.role.clone(),
+                avatar: b.avatar.clone(),
+                color: b.color.clone(),
+                removed: b.removed,
+                revoked_at_ms: b.revoked_at_ms,
+                availability: b.availability.clone(),
+                pairing_epoch: b.pairing_epoch,
+                write_mode: b.write_mode,
+                tool_policy: b.tool_policy,
+                allowed_room_ids: b.allowed_room_ids.clone(),
+            })
+            .collect();
+        let access_tokens = self
+            .access_tokens
+            .iter()
+            .map(|t| StoredTokenSnapshot {
+                token_hash: *t.token_hash,
+                bot_id: t.bot_id.clone(),
+                pairing_epoch: t.pairing_epoch,
+                token_family_id: t.token_family_id.clone(),
+                expires_at_ms: t.expires_at_ms,
+                consumed: false,
+                revoked: t.revoked,
+            })
+            .collect();
+        let refresh_tokens = self
+            .refresh_tokens
+            .iter()
+            .map(|t| StoredTokenSnapshot {
+                token_hash: *t.token_hash,
+                bot_id: t.bot_id.clone(),
+                pairing_epoch: t.pairing_epoch,
+                token_family_id: t.token_family_id.clone(),
+                expires_at_ms: t.expires_at_ms,
+                consumed: t.consumed,
+                revoked: t.revoked,
+            })
+            .collect();
+        PairedBotRegistrySnapshot {
+            high_water_now_ms: self.high_water_now_ms,
+            codes,
+            bots,
+            access_tokens,
+            refresh_tokens,
+        }
+    }
+
+    pub fn restore_snapshot(
+        config: PairedBotConfig,
+        snapshot: PairedBotRegistrySnapshot,
+    ) -> Result<Self, PairedBotError> {
+        config.validate()?;
+        let mut codes = Vec::with_capacity(snapshot.codes.len());
+        for c in snapshot.codes {
+            if !matches!(
+                c.grant_type,
+                PairedBotGrantType::Pairing | PairedBotGrantType::AuthorizationCode
+            ) {
+                return Err(PairedBotError::InternalState);
+            }
+            validate_allowed_room_ids(&c.allowed_room_ids)?;
+            if let Some(ref bot_id) = c.target_bot_id {
+                validate_paired_bot_id(bot_id)?;
+            }
+            if let Some(ref challenge) = c.code_challenge_s256 {
+                validate_pkce_challenge_s256(challenge)?;
+            }
+            codes.push(StoredPairingCode {
+                code_hash: Zeroizing::new(c.code_hash),
+                grant_type: c.grant_type,
+                target_bot_id: c.target_bot_id,
+                code_challenge_s256: c.code_challenge_s256,
+                allowed_room_ids: c.allowed_room_ids,
+                issued_at_ms: c.issued_at_ms,
+                expires_at_ms: c.expires_at_ms,
+                attempts: c.attempts,
+                consumed: c.consumed,
+            });
+        }
+        let mut bots = BTreeMap::new();
+        for b in snapshot.bots {
+            validate_paired_bot_id(&b.bot_id)?;
+            validate_allowed_room_ids(&b.allowed_room_ids)?;
+            b.availability.validate()?;
+            if b.pairing_epoch == 0 {
+                return Err(PairedBotError::Validation(
+                    PairedBotValidationError::InvalidPairingEpoch,
+                ));
+            }
+            let removed = b.removed || b.availability == PairedBotAvailability::Revoked;
+            let availability = if removed {
+                PairedBotAvailability::Revoked
+            } else {
+                b.availability
+            };
+            bots.insert(
+                b.bot_id.clone(),
+                PairedBotRecord {
+                    bot_id: b.bot_id,
+                    display_name: b.display_name,
+                    role: b.role,
+                    avatar: b.avatar,
+                    color: b.color,
+                    removed,
+                    revoked_at_ms: b.revoked_at_ms,
+                    availability,
+                    pairing_epoch: b.pairing_epoch,
+                    write_mode: PairedBotWriteMode::ReadOnly,
+                    tool_policy: PairedBotToolPolicy::NoTools,
+                    allowed_room_ids: b.allowed_room_ids,
+                },
+            );
+        }
+        if snapshot.access_tokens.len() > MAX_STORED_TOKENS
+            || snapshot.refresh_tokens.len() > MAX_STORED_TOKENS
+        {
+            return Err(PairedBotError::CacheFull);
+        }
+        let mut access_tokens = Vec::with_capacity(snapshot.access_tokens.len());
+        for t in snapshot.access_tokens {
+            validate_paired_bot_id(&t.bot_id)?;
+            if t.pairing_epoch == 0 {
+                return Err(PairedBotError::Validation(
+                    PairedBotValidationError::InvalidPairingEpoch,
+                ));
+            }
+            access_tokens.push(StoredAccessToken {
+                token_hash: Zeroizing::new(t.token_hash),
+                bot_id: t.bot_id,
+                pairing_epoch: t.pairing_epoch,
+                token_family_id: t.token_family_id,
+                expires_at_ms: t.expires_at_ms,
+                revoked: t.revoked,
+            });
+        }
+        let mut refresh_tokens = Vec::with_capacity(snapshot.refresh_tokens.len());
+        for t in snapshot.refresh_tokens {
+            validate_paired_bot_id(&t.bot_id)?;
+            if t.pairing_epoch == 0 {
+                return Err(PairedBotError::Validation(
+                    PairedBotValidationError::InvalidPairingEpoch,
+                ));
+            }
+            refresh_tokens.push(StoredRefreshToken {
+                token_hash: Zeroizing::new(t.token_hash),
+                bot_id: t.bot_id,
+                pairing_epoch: t.pairing_epoch,
+                token_family_id: t.token_family_id,
+                expires_at_ms: t.expires_at_ms,
+                consumed: t.consumed,
+                revoked: t.revoked,
+            });
+        }
+        Ok(Self {
+            config,
+            high_water_now_ms: snapshot.high_water_now_ms,
+            codes,
+            unknown_code_attempts: Vec::new(),
+            bots,
+            access_tokens,
+            refresh_tokens,
+        })
     }
 
     pub fn issue_pairing_code(
@@ -819,6 +1159,15 @@ impl PairedBotRegistry {
         bot_id: &str,
     ) -> Result<PairedBotRosterEntry, PairedBotError> {
         let revoked_at_ms = self.high_water_now_ms;
+        self.revoke_paired_bot_at(bot_id, revoked_at_ms)
+    }
+
+    pub fn revoke_paired_bot_at(
+        &mut self,
+        bot_id: &str,
+        now_ms: u64,
+    ) -> Result<PairedBotRosterEntry, PairedBotError> {
+        let revoked_at_ms = self.advance_clock(now_ms);
         let entry = {
             let bot = self
                 .bots
@@ -987,16 +1336,15 @@ impl PairedBotRegistry {
         Ok(())
     }
 
-    pub fn dispatch_turn<T: PairedBotTransport, F: FnMut() -> u64>(
+    pub fn preflight_turn_dispatch(
         &mut self,
-        transport: &mut T,
         access_token: &str,
         request: &PairedBotTurnRequest,
-        mut now_ms_fn: F,
-    ) -> Result<PairedBotTurnResponse, PairedBotError> {
+        now_ms: u64,
+    ) -> Result<(), PairedBotError> {
         self.require_enabled()?;
         request.validate()?;
-        let effective_now = self.advance_clock(now_ms_fn());
+        let effective_now = self.advance_clock(now_ms);
         self.verify_active_access_token(&request.bot_id, access_token, effective_now)?;
         let bot = self
             .bots
@@ -1014,6 +1362,18 @@ impl PairedBotRegistry {
         if !bot.allowed_room_ids.iter().any(|r| r == &request.room_id) {
             return Err(PairedBotError::RoomNotAllowed);
         }
+        Ok(())
+    }
+
+    pub fn dispatch_turn<T: PairedBotTransport, F: FnMut() -> u64>(
+        &mut self,
+        transport: &mut T,
+        access_token: &str,
+        request: &PairedBotTurnRequest,
+        mut now_ms_fn: F,
+    ) -> Result<PairedBotTurnResponse, PairedBotError> {
+        self.require_enabled()?;
+        self.preflight_turn_dispatch(access_token, request, now_ms_fn())?;
         let response = transport.send_turn(request)?;
         let receive_now = now_ms_fn();
         self.validate_turn_response(request, access_token, &response, receive_now)?;

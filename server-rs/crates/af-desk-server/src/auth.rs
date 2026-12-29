@@ -1330,6 +1330,7 @@ pub fn is_cds_denied_path_with_flags(
         || matches_path_prefix(path, "/api/fs")
         || matches_path_prefix(path, "/api/skills/sync/trust-key")
         || matches_path_prefix(path, "/api/bots/backups")
+        || matches_path_prefix(path, "/api/external-bots")
         || matches_path_prefix(path, "/api/studios/backup")
         || matches_path_prefix(path, "/api/lsp")
         || matches_path_prefix(path, "/api/diagnostics/harness")

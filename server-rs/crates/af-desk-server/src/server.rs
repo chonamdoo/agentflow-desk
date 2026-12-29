@@ -820,6 +820,9 @@ impl ServerState {
             work_board_epoch,
             auth_checks: Arc::clone(&auth_checks),
             usage_cache: Arc::clone(&usage_cache),
+            external_paired_bots: Arc::new(
+                crate::external_paired_bot::ExternalPairedBotRuntime::from_env(),
+            ),
             ..Batch3State::assemble(Arc::new(session))
         });
         if let Some(host) = &report_mcp_host {
@@ -1717,6 +1720,18 @@ impl RunningServer {
         &self.state.batch3_state
     }
 
+    pub fn external_paired_bots(
+        &self,
+    ) -> &Arc<crate::external_paired_bot::ExternalPairedBotRuntime> {
+        self.state.batch3_state.external_paired_bots()
+    }
+
+    pub fn paired_bot_turn_bridge(&self) -> crate::external_paired_bot::PairedBotTurnBridge<'_> {
+        self.state
+            .batch3_state
+            .paired_bot_turn_bridge(self.state.db.as_deref())
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_secret_request_deps(
         &self,
@@ -2016,6 +2031,17 @@ impl RunningServer {
             .batch3_state
             .human_checks_enabled
             .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_external_paired_bots_config(
+        &self,
+        config: crate::external_paired_bot::PairedBotConfig,
+    ) -> Result<(), crate::external_paired_bot::PairedBotError> {
+        self.state
+            .batch3_state
+            .external_paired_bots
+            .set_config(config)
     }
 
     #[cfg(any(test, feature = "test-support"))]

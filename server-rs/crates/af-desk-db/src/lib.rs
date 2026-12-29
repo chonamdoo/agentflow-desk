@@ -32,6 +32,7 @@ pub mod derived_sessions;
 pub mod direct_api_binding;
 pub mod direct_api_ledger;
 pub mod doctor_probe;
+pub mod external_paired_bots;
 pub mod factory;
 pub mod factory_duration;
 pub mod held_queue;
@@ -230,6 +231,12 @@ pub use direct_api_ledger::{
 pub use doctor_probe::{
     DbProbeReport, DoctorMetadataSnapshot, DoctorObservedTableCounts, DoctorStorageStats,
     DoctorTableCounts, probe_readonly,
+};
+pub use external_paired_bots::{
+    EXTERNAL_PAIRED_BOT_DEFAULT_PROVIDER_ID, EXTERNAL_PAIRED_BOT_STATUS_ACTIVE,
+    EXTERNAL_PAIRED_BOT_STATUS_REVOKED, EXTERNAL_PAIRED_BOT_TOKEN_ACCESS,
+    EXTERNAL_PAIRED_BOT_TOKEN_REFRESH, ExternalPairedBotCodeRow, ExternalPairedBotRow,
+    ExternalPairedBotSnapshot, ExternalPairedBotTokenRow,
 };
 pub use factory::{
     FACTORY_AUTONOMY_MODES, is_factory_autonomy_mode, normalize_factory_autonomy_mode,

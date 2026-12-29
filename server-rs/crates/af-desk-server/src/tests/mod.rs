@@ -1,6 +1,7 @@
 mod af_factory;
 mod bot_backups_onboarding;
 mod core;
+mod external_paired_bot;
 mod incidents;
 mod personal_access;
 mod providers;

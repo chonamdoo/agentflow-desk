@@ -362,6 +362,7 @@ dependencies = [
  "af-policy",
  "af-protocol",
  "af-redact",
+ "af-remote-secure",
  "af-review-gate",
  "af-skill-bundle",
  "af-skills-mcp",
