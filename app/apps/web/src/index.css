@@ -3645,16 +3645,12 @@
     border: 0;
     border-radius: var(--r-composer);
     background: var(--composer-bg);
+    outline: var(--border-hairline) solid var(--line);
+    outline-offset: calc(-1 * var(--border-hairline));
   }
 
   .message-box[data-dragging="true"] {
     background: var(--sel);
-  }
-
-  .message-box:has(.message-body:focus),
-  .message-box:has(.message-body:focus-visible) {
-    outline: var(--border-focus) solid var(--fg3);
-    outline-offset: calc(-1 * var(--border-focus));
   }
 
   .composer-banner {
@@ -5373,7 +5369,7 @@
   @media (max-width: 599.98px) and (max-height: 670px) {
     [data-e810-shell="true"]:not([data-keyboard-open="true"]) .nara-qsq {
       .nara-qsi {
-        flex-shrink: 1;
+        flex-shrink: 0;
         padding-block: var(--s1u);
       }
 
@@ -5790,6 +5786,15 @@
       min-height: 0;
       overflow-y: auto;
       overscroll-behavior: contain;
+
+      .nara-qsi {
+        margin-top: 0;
+        padding-block: var(--s1_5u);
+      }
+
+      .nara-qsi-field {
+        max-height: min(120px, 24dvh);
+      }
     }
 
     .nara-qsq:has(.nara-qsi) .nara-qsi-bar {
@@ -5813,6 +5818,8 @@
       max-height: min(296px, calc(100dvh - 56px));
     }
 
+    [data-e810-shell="true"]:has([data-mode="docked"]) [data-part="host-resources-bar"],
+    [data-e810-shell="true"]:has([data-mode="docked"]) .mobile-bottom-nav,
     [data-e810-shell="true"]:has(
         [data-part="ask"][data-state="waiting"]:not([data-collapsed="true"])
       )
