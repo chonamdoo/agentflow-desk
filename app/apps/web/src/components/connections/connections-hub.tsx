@@ -336,7 +336,12 @@ export function ConnectionsHub({
       capabilitiesQuery.refetch(),
       ...(activeTab === "mcp" ? [catalogQuery.refetch(), installsQuery.refetch()] : []),
       ...(activeTab === "external-bots" && useLiveExternalBots
-        ? [externalBotsQuery.refetch()]
+        ? [
+            externalBotsQuery.refetch(),
+            ...(!serverDisconnected && !roomAuthRequired
+              ? [externalRoomNamesQuery.refetch()]
+              : []),
+          ]
         : []),
       refreshChannels(cancelPending),
     ]);
@@ -837,7 +842,8 @@ export function ConnectionsHub({
                 unifiedQuery.isFetching ||
                 messengerQuery.isFetching ||
                 (activeTab === "mcp" && (catalogQuery.isFetching || installsQuery.isFetching)) ||
-                (activeTab === "external-bots" && externalBotsQuery.isFetching)) &&
+                (activeTab === "external-bots" &&
+                  (externalBotsQuery.isFetching || externalRoomNamesQuery.isFetching))) &&
                 "animate-spin",
             )}
             aria-hidden="true"
@@ -2064,7 +2070,12 @@ export function ConnectionsHub({
             useLiveExternalBots
               ? async (input) => {
                   const paired = await pairExternalBot(input);
-                  await externalBotsQuery.refetch();
+                  await Promise.all([
+                    externalBotsQuery.refetch(),
+                    ...(!serverDisconnected && !roomAuthRequired
+                      ? [externalRoomNamesQuery.refetch()]
+                      : []),
+                  ]);
                   return paired;
                 }
               : undefined

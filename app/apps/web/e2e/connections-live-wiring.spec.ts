@@ -128,10 +128,28 @@ test("external bot open room navigates to accessible room, blocks missing and ar
     );
     expect(archiveRes.ok()).toBe(true);
 
+    const sameRoom1Res = await page.request.post(`${server.url}/api/bots/rooms`, {
+      headers,
+      data: { roomId: "room-same-1", name: "디자인 회의", autoRun: false },
+    });
+    expect(sameRoom1Res.status()).toBeLessThan(300);
+    const sameRoom2Res = await page.request.post(`${server.url}/api/bots/rooms`, {
+      headers,
+      data: { roomId: "room-same-2", name: "디자인 회의", autoRun: false },
+    });
+    expect(sameRoom2Res.status()).toBeLessThan(300);
+
     const mintRes = await page.request.post(`${server.url}/api/external-bots/pairing-codes`, {
       headers,
       data: {
-        allowedRoomIds: ["room-ext-missing", "room-ext-archived", "room-ext-open", "room-ext-open"],
+        allowedRoomIds: [
+          "room-ext-missing",
+          "room-ext-archived",
+          "room-same-1",
+          "room-same-2",
+          "room-ext-open",
+          "room-ext-open",
+        ],
       },
     });
     expect(mintRes.status()).toBe(201);
@@ -170,6 +188,24 @@ test("external bot open room navigates to accessible room, blocks missing and ar
     const openOption = page.getByTestId("external-bot-room-option-room-ext-open");
     await expect(openOption).toHaveCount(1);
     await expect(openOption).toContainText("외부 봇 열린 대화");
+
+    const sameOption1 = page.getByTestId("external-bot-room-option-room-same-1");
+    const sameOption2 = page.getByTestId("external-bot-room-option-room-same-2");
+    await expect(sameOption1).toContainText("디자인 회의");
+    await expect(sameOption1).toContainText("room-same-1");
+    await expect(sameOption1).toHaveAttribute("aria-label", /room-same-1/);
+    await expect(sameOption2).toContainText("디자인 회의");
+    await expect(sameOption2).toContainText("room-same-2");
+    await expect(sameOption2).toHaveAttribute("aria-label", /room-same-2/);
+
+    const renameRes = await page.request.patch(`${server.url}/api/bots/rooms/room-same-2`, {
+      headers,
+      data: { name: "새 이름 대화" },
+    });
+    expect(renameRes.ok()).toBe(true);
+    await page.getByTestId("connections-refresh-btn").click();
+    await expect(sameOption2).toContainText("새 이름 대화");
+    await expect(sameOption1).not.toContainText("room-same-1");
 
     await page.getByTestId("external-bot-room-option-room-ext-missing").click();
     await page.getByTestId("external-bot-open-room-btn").click();

@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkExternalBotRoomAccess,
   ConnectionsApiError,
+  externalBotRoomNamesQuery,
   issueExternalBotPairingCode,
   pairExternalBot,
 } from "@/components/connections/connections-api";
@@ -1930,7 +1931,7 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input.toString();
-        if (url.includes("/api/bots/rooms/")) {
+        if (url.includes("/api/bots/rooms")) {
           if (statusCode === 0) throw new TypeError("Failed to fetch");
           return jsonResponse(payload, statusCode);
         }
@@ -1958,6 +1959,17 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
     statusCode = 401;
     payload = { error: { code: "sign_in_required" } };
     expect((await checkExternalBotRoomAccess("room-auth")).kind).toBe("unauthorized");
+    expect(useConnectionStore.getState().auth).toBe("unauthorized");
+
+    const namesQueryFn = externalBotRoomNamesQuery.queryFn!;
+    await expect(namesQueryFn({} as never)).rejects.toMatchObject({ status: 401 });
+    act(() => {
+      useConnectionStore.setState({ auth: "ok", disconnected: false });
+    });
+    statusCode = 500;
+    await expect(namesQueryFn({} as never)).rejects.toMatchObject({ status: 500 });
+    statusCode = 401;
+    await expect(namesQueryFn({} as never)).rejects.toMatchObject({ status: 401 });
     expect(useConnectionStore.getState().auth).toBe("unauthorized");
 
     act(() => {
@@ -2022,15 +2034,25 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
       true,
     );
     expect((screen.getByTestId("external-bot-disconnect-btn") as HTMLButtonElement).disabled).toBe(
-      true,
+      false,
     );
 
+    fireEvent.click(screen.getByTestId("external-bot-disconnect-btn"));
+    expect(pendingSignal?.aborted).toBe(true);
+    await act(async () => {
+      resolvePending?.({ kind: "accessible", roomId: "room-a" });
+    });
+    expect(onOpenRoom).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "취소" }));
+
+    fireEvent.click(screen.getByTestId("external-bot-open-room-btn"));
     view.rerender(
       <ExternalBotsTab
         search=""
-        pairedBots={[botB]}
+        pairedBots={[botA, botB]}
         loadState="ok"
         capabilities={caps}
+        serverDisconnected
         onDisconnectBot={vi.fn()}
         onCheckRoomAccess={onCheckRoomAccess}
         onOpenRoom={onOpenRoom}
@@ -2041,25 +2063,100 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
       resolvePending?.({ kind: "accessible", roomId: "room-a" });
     });
     expect(onOpenRoom).not.toHaveBeenCalled();
+    expect(screen.getByTestId("external-bot-open-room-reason").textContent).toContain(
+      "서버 연결이 끊겨",
+    );
 
     view.rerender(
       <ExternalBotsTab
         search=""
-        pairedBots={[botB]}
+        pairedBots={[botA, botB]}
         loadState="ok"
         capabilities={caps}
-        serverDisconnected
         onDisconnectBot={vi.fn()}
         onCheckRoomAccess={onCheckRoomAccess}
         onOpenRoom={onOpenRoom}
       />,
     );
     expect((screen.getByTestId("external-bot-open-room-btn") as HTMLButtonElement).disabled).toBe(
-      true,
+      false,
     );
-    expect(screen.getByTestId("external-bot-open-room-reason").textContent).toContain(
-      "서버 연결이 끊겨",
+    expect(screen.getByTestId("external-bot-open-room-btn").textContent).toBe("대화 열기");
+    expect((screen.getByTestId("external-bot-disconnect-btn") as HTMLButtonElement).disabled).toBe(
+      false,
     );
+
+    const onCheckUnauthorized = vi.fn(async () => ({
+      kind: "unauthorized" as const,
+      message: "다시 로그인한 뒤 대화를 열 수 있어요.",
+    }));
+    view.rerender(
+      <ExternalBotsTab
+        search=""
+        pairedBots={[botA, botB]}
+        loadState="ok"
+        capabilities={caps}
+        onDisconnectBot={vi.fn()}
+        onCheckRoomAccess={onCheckUnauthorized}
+        onOpenRoom={onOpenRoom}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("external-bot-open-room-btn"));
+    expect((await screen.findByTestId("external-bot-open-room-error")).textContent).toContain(
+      "다시 로그인",
+    );
+    view.rerender(
+      <ExternalBotsTab
+        search=""
+        pairedBots={[botA, botB]}
+        loadState="ok"
+        capabilities={caps}
+        roomAuthRequired
+        onDisconnectBot={vi.fn()}
+        onCheckRoomAccess={onCheckUnauthorized}
+        onOpenRoom={onOpenRoom}
+      />,
+    );
+    view.rerender(
+      <ExternalBotsTab
+        search=""
+        pairedBots={[botA, botB]}
+        loadState="ok"
+        capabilities={caps}
+        onDisconnectBot={vi.fn()}
+        onCheckRoomAccess={onCheckUnauthorized}
+        onOpenRoom={onOpenRoom}
+      />,
+    );
+    expect(screen.queryByTestId("external-bot-open-room-error")).toBeNull();
+    expect((screen.getByTestId("external-bot-open-room-btn") as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+
+    const botDupNames = {
+      ...botA,
+      rooms: [
+        { roomId: "room-same-1", name: "디자인 회의", kind: "group" as const, active: true },
+        { roomId: "room-same-2", name: "디자인 회의", kind: "group" as const, active: true },
+      ],
+    };
+    view.rerender(
+      <ExternalBotsTab
+        search=""
+        pairedBots={[botDupNames]}
+        loadState="ok"
+        capabilities={caps}
+        onDisconnectBot={vi.fn()}
+        onCheckRoomAccess={onCheckRoomAccess}
+        onOpenRoom={onOpenRoom}
+      />,
+    );
+    const sameBtn1 = screen.getByTestId("external-bot-room-option-room-same-1");
+    const sameBtn2 = screen.getByTestId("external-bot-room-option-room-same-2");
+    expect(sameBtn1.textContent).toContain("room-same-1");
+    expect(sameBtn1.getAttribute("aria-label")).toContain("room-same-1");
+    expect(sameBtn2.textContent).toContain("room-same-2");
+    expect(sameBtn2.getAttribute("aria-label")).toContain("room-same-2");
 
     view.rerender(
       <ExternalBotsTab

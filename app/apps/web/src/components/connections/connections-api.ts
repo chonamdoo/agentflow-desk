@@ -266,36 +266,27 @@ async function fetchExternalBotRoomNames(
 ): Promise<ReadonlyMap<string, string>> {
   const names = new Map<string, string>();
   if (useConnectionStore.getState().auth === "unauthorized") {
-    return names;
+    throw new ConnectionsApiError(401, "unauthorized", "Sign in required");
   }
-  let res: Response;
-  try {
-    res = await fetch(`${serverOrigin}/api/bots/rooms`, {
-      credentials: "include",
-      cache: "no-store",
-      ...(signal ? { signal } : {}),
-    });
-  } catch (err) {
-    if ((err instanceof DOMException || err instanceof Error) && err.name === "AbortError") {
-      throw err;
-    }
-    return names;
-  }
+  const res = await fetch(`${serverOrigin}/api/bots/rooms`, {
+    credentials: "include",
+    cache: "no-store",
+    ...(signal ? { signal } : {}),
+  });
   if (res.status === 401) {
     useConnectionStore.getState().setAuth("unauthorized");
-    return names;
+    throw new ConnectionsApiError(401, "unauthorized", "Sign in required");
   }
   if (!res.ok) {
-    return names;
+    throw new ConnectionsApiError(
+      res.status,
+      `http_${res.status}`,
+      `Room list request failed (${res.status})`,
+    );
   }
-  let raw: unknown;
-  try {
-    raw = await readJsonOrThrow(res);
-  } catch {
-    return names;
-  }
+  const raw = await readJsonOrThrow(res);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return names;
+    throw new ConnectionsApiError(res.status, "invalid_response", "Invalid rooms payload");
   }
   const rooms = (raw as { rooms?: unknown }).rooms;
   if (!Array.isArray(rooms)) {
