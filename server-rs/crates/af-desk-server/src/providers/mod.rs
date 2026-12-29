@@ -1757,9 +1757,17 @@ pub fn validate_account_descriptor_invariants(
         if !desc.setup.login_command.is_empty() || !desc.setup.login_args.is_empty() {
             return Err("login_not_required_must_have_empty_login_command");
         }
+        if desc.setup.local_login_interaction.is_some()
+            || desc.setup.remote_login_interaction.is_some()
+        {
+            return Err("login_not_required_must_not_define_interaction");
+        }
         if caps.official_login {
             return Err("login_not_required_cannot_enable_official_login");
         }
+    }
+    if caps.official_login && desc.setup.local_login_interaction.is_none() {
+        return Err("official_login_requires_local_interaction");
     }
     if caps.supports_multi_account() {
         if desc.setup.login_verification == LoginVerification::NotRequired {
@@ -4271,7 +4279,9 @@ pub(crate) mod tests {
                     },
                     login_command: "next-cli login",
                     login_args: &["login"],
-                    local_login_interaction: None,
+                    local_login_interaction: Some(
+                        af_protocol::provider_login::ProviderLoginInteraction::HostBrowser,
+                    ),
                     remote_login_args: &[],
                     remote_login_interaction: None,
                     login_verification: LoginVerification::DeferredToSession,
@@ -4398,6 +4408,16 @@ pub(crate) mod tests {
                 }
             ),
             Err("concurrent_multi_account_requires_multi_account_caps")
+        );
+        assert_eq!(
+            validate_account_descriptor_invariants(
+                &<FourthDisabledAdapter as ProviderAdapter>::DESCRIPTOR,
+                ProviderAccountCapabilities {
+                    official_login: true,
+                    ..ProviderAccountCapabilities::DEFAULT_DISABLED
+                }
+            ),
+            Err("official_login_requires_local_interaction")
         );
     }
 
