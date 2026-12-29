@@ -1665,10 +1665,7 @@ async fn snapshot_and_preflight_match_policy_for_all_execution_slots() {
     use std::collections::BTreeSet;
 
     use af_desk_db::KNOWN_PROVIDER_IDS;
-    use af_desk_server::capability::ProbeCtx;
-    use af_desk_server::providers::{
-        SupportedProvider, lock_state_for_probe, read_only_supported_for_lock,
-    };
+    use af_desk_server::providers::{ReadOnlySupport, SupportedProvider};
     use af_policy::{
         AccountCandidate, AllowlistEntry, AutonomyInput, AutonomyLevel, ElevationGrant,
         ModelResolutionInput, PolicyDecision, PolicyInput, PolicyModelTarget, StopInput,
@@ -1782,9 +1779,6 @@ async fn snapshot_and_preflight_match_policy_for_all_execution_slots() {
         let seq = fx.db().head_seq().expect("read sequence");
         let settings_path = fx.root.join("data/settings.json");
         let settings_before = fs::read(&settings_path).expect("read settings");
-        let settings_value: Value =
-            serde_json::from_slice(&settings_before).expect("parse settings");
-        let probe = ProbeCtx::default().with_settings(&settings_value);
         for supported in providers {
             let provider = supported.id();
             let slots_obj = matrix[provider].as_object().expect("provider slots");
@@ -1793,10 +1787,12 @@ async fn snapshot_and_preflight_match_policy_for_all_execution_slots() {
                 actual_surfaces, expected_surface_set,
                 "executionMatrix slots mismatch for {provider}"
             );
-            let read_only_supported = read_only_supported_for_lock(lock_state_for_probe(
-                supported.descriptor().capabilities.read_only,
-                &probe,
-            ));
+            let read_only_supported = match supported.descriptor().capabilities.read_only {
+                ReadOnlySupport::Native => true,
+                ReadOnlySupport::Locked(spec) => {
+                    snapshot["capabilities"]["items"][spec.capability.id()]["state"] == "available"
+                }
+            };
             for (surface, requested) in expected_surfaces {
                 let model_input = ModelResolutionInput {
                     provider: provider.into(),

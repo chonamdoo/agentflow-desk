@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::KNOWN_PROVIDER_IDS;
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::providers::SupportedProvider;
-use af_desk_server::server::spawn_server;
+use af_desk_server::providers::{ModelRefreshPolicy, SupportedProvider};
+use af_desk_server::server::spawn_server_isolated;
 use af_desk_server::setup_status::SetupProbeEnv;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -46,11 +46,20 @@ fn write_fake_bin(dir: &Path, name: &str, script: &str) {
 }
 
 fn disable_live_discovery_in_settings(data_dir: &Path) {
+    let disabled: Vec<&str> = KNOWN_PROVIDER_IDS
+        .iter()
+        .copied()
+        .filter(|id| {
+            SupportedProvider::from_id(id).ok().is_none_or(|provider| {
+                provider.descriptor().models.refresh == ModelRefreshPolicy::BackgroundStale
+            })
+        })
+        .collect();
     fs::write(
         data_dir.join("settings.json"),
         serde_json::to_string(&json!({
             "providers": {
-                "disabled": ["claude", "codex", "cursor", "gemini"]
+                "disabled": disabled
             }
         }))
         .expect("serialize settings"),
@@ -234,12 +243,16 @@ async fn setup_status_login_complete_and_realtime_settings_updated_end_to_end() 
     );
     write_fake_bin(&bin_dir, "node", "#!/bin/sh\necho 'v24.1.0'\n");
 
-    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
-        .await
-        .expect("spawn server");
+    let srv = spawn_server_isolated(
+        test_config(data_dir.clone(), lock_dir),
+        home_dir.clone(),
+        bin_dir.clone(),
+    )
+    .await
+    .expect("spawn server");
     srv.set_test_setup_probe_env(
         Some(
-            SetupProbeEnv::for_isolated_path(bin_dir, home_dir, Duration::from_secs(2))
+            SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir, Duration::from_secs(2))
                 .with_class_b_off(true),
         ),
         Some(Duration::from_secs(60)),
@@ -408,8 +421,18 @@ async fn setup_status_login_complete_and_realtime_settings_updated_end_to_end() 
         custom_completed_at
     );
 
+    let grok_spawned_marker = root.join("grok-spawned");
+    write_fake_bin(
+        &bin_dir,
+        "grok",
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n",
+            grok_spawned_marker.display()
+        ),
+    );
     let (st, snap) = http_req(port, Method::GET, "/api/snapshot", None).await;
     assert_eq!(st, StatusCode::OK);
+    assert!(!grok_spawned_marker.exists());
     assert_eq!(snap["settings"]["setupCompleted"], json!(true));
     assert_eq!(snap["settings"]["setup"]["completed"], json!(true));
     assert_eq!(
@@ -444,6 +467,7 @@ async fn setup_status_login_complete_and_realtime_settings_updated_end_to_end() 
     assert_eq!(settings_after_reset["setup"]["completedAt"], Value::Null);
 
     srv.shutdown().await;
+    assert!(!grok_spawned_marker.exists());
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -460,9 +484,13 @@ async fn setup_status_reports_not_ready_when_no_provider_is_installed_and_ready_
     fs::create_dir_all(&home_dir).expect("home");
     disable_live_discovery_in_settings(&data_dir);
 
-    let srv = spawn_server(test_config(data_dir, lock_dir), None)
-        .await
-        .expect("spawn server");
+    let srv = spawn_server_isolated(
+        test_config(data_dir, lock_dir),
+        home_dir.clone(),
+        bin_dir.clone(),
+    )
+    .await
+    .expect("spawn server");
     srv.set_test_setup_probe_env(
         Some(
             SetupProbeEnv::for_isolated_path(
@@ -567,9 +595,13 @@ async fn setup_status_reports_broken_installs_without_running_cli_and_omits_brok
     std::os::unix::fs::symlink(&agy_partner, &agy).expect("agy loop");
     std::os::unix::fs::symlink(&agy, &agy_partner).expect("agy loop back");
 
-    let srv = spawn_server(test_config(data_dir, lock_dir), None)
-        .await
-        .expect("spawn server");
+    let srv = spawn_server_isolated(
+        test_config(data_dir, lock_dir),
+        home_dir.clone(),
+        bin_dir.clone(),
+    )
+    .await
+    .expect("spawn server");
     srv.set_test_setup_probe_env(
         Some(
             SetupProbeEnv::for_isolated_path(
@@ -1296,7 +1328,7 @@ async fn setup_recovery_binds_opt_in_refusal_and_retry_to_the_installation() {
         fs::create_dir_all(dir).unwrap();
     }
     disable_live_discovery_in_settings(&data);
-    let server = spawn_server(test_config(data.clone(), lock), None)
+    let server = spawn_server_isolated(test_config(data.clone(), lock), home.clone(), bin.clone())
         .await
         .unwrap();
     server.set_test_setup_probe_env(
