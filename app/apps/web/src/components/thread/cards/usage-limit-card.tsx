@@ -21,6 +21,7 @@ import { useClient } from "@/lib/api";
 import {
   accountQuotaSummary,
   effectiveAccountDisplayName,
+  normalizeAccountFailoverProvider,
   useProviderAccountsList,
 } from "@/lib/api/provider-accounts-api";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
@@ -50,19 +51,38 @@ function switchTargets(
   session: Session,
   limitedId: string,
 ) {
-  return accounts.filter(
-    ({ account, status }) =>
-      account.providerKind === session.provider &&
-      account.authMode === "subscription_cli" &&
-      account.enabled &&
-      account.archivedAt === null &&
-      account.id !== limitedId &&
-      account.id !== session.accountId &&
-      !isBillingInactive({ status }) &&
-      status.verificationState === "verified" &&
-      (status.identitySource ?? "none") !== "none" &&
-      !accountQuotaSummary({ account, status }).isLimited,
-  );
+  const sessionProvider = normalizeAccountFailoverProvider(session.provider);
+  return accounts.filter(({ account, status }) => {
+    if (normalizeAccountFailoverProvider(account.providerKind) !== sessionProvider) return false;
+    if (
+      account.authMode !== "subscription_cli" ||
+      !account.enabled ||
+      account.archivedAt !== null
+    ) {
+      return false;
+    }
+    if (account.id === limitedId || account.id === session.accountId) return false;
+    if (isBillingInactive({ status })) return false;
+    if (status.verificationState !== "verified" || (status.identitySource ?? "none") === "none") {
+      return false;
+    }
+    if (
+      status.authState === "needs_login" ||
+      status.authState === "not_connected" ||
+      status.authState === "error" ||
+      status.authState === "missing_key"
+    ) {
+      return false;
+    }
+    if (status.isolationStatus === "unsupported") return false;
+    if (
+      account.profileIsolation === "isolated_dir" &&
+      status.isolationStatus !== "isolated_verified"
+    ) {
+      return false;
+    }
+    return !accountQuotaSummary({ account, status }).isLimited;
+  });
 }
 
 export function UsageLimitCard({

@@ -3617,6 +3617,12 @@ pub async fn handle(
                 && db.get_provider_account(default_acc_id).ok().is_some_and(|a| {
                     a.get("enabled").and_then(Value::as_bool) == Some(true)
                         && a.get("archivedAt").is_none_or(Value::is_null)
+                        && a.get("providerKind")
+                            .and_then(Value::as_str)
+                            .is_some_and(|k| {
+                                af_desk_db::normalize_provider_id(&k.trim().to_ascii_lowercase())
+                                    == norm_prov
+                            })
                 })
                 && let Some(obj) = resolved.as_object_mut()
             {

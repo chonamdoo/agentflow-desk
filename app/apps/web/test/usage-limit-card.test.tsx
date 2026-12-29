@@ -15,6 +15,7 @@ import { providerAccountsKey } from "@/lib/api/provider-accounts-api";
 import { sessionRecordKey, snapshotKey } from "@/lib/queries";
 import { emptyTranscript } from "@/lib/transcript/reducer";
 import { limitResetLabel } from "@/lib/usage-limit";
+import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLocaleStore } from "@/stores/locale";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -505,5 +506,87 @@ describe("usage limit card", () => {
       `Nara를 켜 두면 ${limitResetLabel(scheduledAt, "ko")}에 저절로 이어서 해요.`,
     );
     expect(screen.queryByRole("button", { name: "다시 시도하기" })).toBeNull();
+  });
+
+  it("excludes unsupported isolation, unverified isolated dirs, and non-ready auth states while preserving original draft", async () => {
+    const okIsolated = {
+      account: {
+        id: "a-iso-ok",
+        label: "검증됨",
+        providerKind: "codex",
+        authMode: "subscription_cli",
+        profileIsolation: "isolated_dir",
+        enabled: true,
+        archivedAt: null,
+        priority: 0,
+      },
+      status: {
+        authState: "ready",
+        verificationState: "verified",
+        isolationStatus: "isolated_verified",
+        identitySource: "cli_status",
+        quotaSnapshot: {
+          status: "ok",
+          resetsAt: null,
+          worstRemainingPercent: 55,
+          limitingWindowId: "5h",
+          limitingRemainingPercent: 55,
+          limitingResetsAt: inHours(2),
+        },
+      },
+    } as unknown as ProviderAccountWithStatus;
+    const badIso = {
+      account: {
+        ...okIsolated.account,
+        id: "a-iso-bad",
+        label: "격리 미확인",
+      },
+      status: { ...okIsolated.status, isolationStatus: "unverified" },
+    } as unknown as ProviderAccountWithStatus;
+    const unsupportedIso = {
+      account: {
+        ...okIsolated.account,
+        id: "a-iso-unsupported",
+        label: "지원 안 함",
+      },
+      status: { ...okIsolated.status, isolationStatus: "unsupported" },
+    } as unknown as ProviderAccountWithStatus;
+    const staleNeedsLogin = {
+      account: {
+        ...okIsolated.account,
+        id: "a-stale-auth",
+        label: "만료됨",
+      },
+      status: { ...okIsolated.status, authState: "needs_login" },
+    } as unknown as ProviderAccountWithStatus;
+
+    live.provider = "codex";
+    live.accountId = "a-codex-limited";
+    live.multiAccount = true;
+    live.accounts = [
+      {
+        account: { ...okIsolated.account, id: "a-codex-limited", label: "한도 참" },
+        status: { ...okIsolated.status, quotaSnapshot: limited() },
+      } as unknown as ProviderAccountWithStatus,
+      okIsolated,
+      badIso,
+      unsupportedIso,
+      staleNeedsLogin,
+    ];
+
+    useComposerStore.getState().setText("s1", "보존할 초안");
+    const created = { id: "s2", accountId: "a-iso-ok" };
+    live.switchAccount.mockResolvedValue(created);
+    show();
+
+    const choices = screen.getByRole("group", { name: "새 대화에 쓸 계정" });
+    expect([...choices.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
+      "Codex · 검증됨5시간 55% 남음",
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "새 대화 시작하기" }));
+    await waitFor(() => expect(live.navigate).toHaveBeenCalled());
+    expect(getDraft(useComposerStore.getState(), "s1").text).toBe("보존할 초안");
+    expect(getDraft(useComposerStore.getState(), "s2").text).toBe("");
+    useComposerStore.getState().setText("s1", "");
   });
 });

@@ -988,6 +988,7 @@ export const enSettings = {
   "providers.login.copyCmd": "Copy command",
   "providers.login.copied": "Command copied.",
   "providers.login.close": "Close",
+  "providers.login.rename": "Name account",
   "providers.login.envVars": "Isolated env vars:",
   "providers.login.envRemove": "Unset env vars:",
   "providers.login.profileDir": "Profile path: {path}",

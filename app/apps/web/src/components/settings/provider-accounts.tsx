@@ -2057,6 +2057,10 @@ export function ProviderAccountsSettings({
         onClose={closeLogin}
         onProbe={(id) => void handleProbe(id)}
         onVerified={refresh}
+        onRename={(id) => {
+          const target = accounts.find((entry) => entry.account.id === id);
+          if (target) openRenameDialog(target);
+        }}
         formatError={formatProviderAccountMutationError}
       />
     </div>

@@ -972,6 +972,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "providers.login.copyCmd": "명령 복사",
   "providers.login.copied": "명령을 복사했어요.",
   "providers.login.close": "닫기",
+  "providers.login.rename": "이름 지정",
   "providers.login.envVars": "격리 환경 변수:",
   "providers.login.envRemove": "제거할 환경 변수:",
   "providers.login.profileDir": "프로필 경로: {path}",
