@@ -677,7 +677,8 @@ try {
       }
       for (const [platform, device, sA, sB, needLastFull] of [
         ["phone", "web", [320, 568], [320, 300], true],
-        ["phone", "web", [344, 640], [344, 330], false],
+        ["phone", "web", [344, 640], [344, 330], true],
+        ["phone", "web", [344, 882], [320, 320], true],
         ["web", null, [280, 480], [280, 280], true],
       ]) {
         const url = new URL("Nara-설정-비교.html", catalog);
@@ -705,6 +706,61 @@ try {
         if (needLastFull) {
           const last = await measureBox(frame, "last");
           assert.equal(last.vis, last.h, `${platform} ${sA.join("x")}->${sB.join("x")} ${theme} last ${last.vis}/${last.h}`);
+        }
+      }
+      {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "web", layout: "b", size: "960x720", theme }).toString();
+        await index.goto(url.href);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").last().click();
+        await frame.locator(".compose textarea").fill("초안1\n초안2");
+        await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
+        await frame.locator(".replyWrite textarea").evaluate(el => el.setSelectionRange(3, 5));
+        await waitFrames(frame);
+        for (const [nextSize, expectShell, expectLast, expectTa] of [["280x280", "phone", 48, 44], ["960x720", "desk", 46, 84]]) {
+          await index.locator("#size").selectOption(nextSize);
+          await waitFrames(frame);
+          const st = await frame.locator("body").evaluate(b => {
+            const d = b.ownerDocument;
+            const rw = d.querySelector(".replyWrite textarea");
+            const ch = d.querySelector(".compose textarea,.phonewrite textarea");
+            const last = [...d.querySelectorAll(".replyScroll [role=checkbox]")].at(-1);
+            return {
+              shell: d.querySelector(".phone") ? "phone" : "desk",
+              checked: last.getAttribute("aria-checked"),
+              replyVal: rw.value,
+              chatVal: ch.value,
+              active: d.activeElement === rw,
+              sel: [rw.selectionStart, rw.selectionEnd],
+            };
+          });
+          assert.deepEqual(st, { shell: expectShell, checked: "true", replyVal: "줄1\n줄2\n줄3", chatVal: "초안1\n초안2", active: true, sel: [3, 5] }, `web remount reply ${nextSize} ${theme}`);
+          const lb = await measureBox(frame, "last");
+          const tb = await measureBox(frame, ".replyWrite textarea");
+          assert.ok(lb.vis >= expectLast, `web remount reply ${nextSize} ${theme} last ${lb.vis}/${lb.h}`);
+          assert.ok(tb.vis >= expectTa, `web remount reply ${nextSize} ${theme} ta ${tb.vis}/${tb.h}`);
+        }
+        await frame.locator(".compose textarea").focus();
+        await frame.locator(".compose textarea").evaluate(el => el.setSelectionRange(2, 4));
+        await waitFrames(frame);
+        for (const [nextSize, expectShell] of [["280x280", "phone"], ["960x720", "desk"]]) {
+          await index.locator("#size").selectOption(nextSize);
+          await waitFrames(frame);
+          const st = await frame.locator("body").evaluate(b => {
+            const d = b.ownerDocument;
+            const ch = d.querySelector(".compose textarea,.phonewrite textarea");
+            return {
+              shell: d.querySelector(".phone") ? "phone" : "desk",
+              chatVal: ch.value,
+              active: d.activeElement === ch,
+              sel: [ch.selectionStart, ch.selectionEnd],
+            };
+          });
+          assert.deepEqual(st, { shell: expectShell, chatVal: "초안1\n초안2", active: true, sel: [2, 4] }, `web remount chat ${nextSize} ${theme}`);
         }
       }
       {
