@@ -2928,24 +2928,42 @@ public struct HtmlResultCardView: View {
     private let title: String
     private let rawSource: String
     private let htmlPreview: BotHtmlResultPreview?
-    @State private var showRaw = false
-    @State private var expanded = false
+    private let externalShowRaw: Binding<Bool>?
+    private let externalExpanded: Binding<Bool>?
+    @State private var internalShowRaw = false
+    @State private var internalExpanded = false
 
     public init(
         title: String,
         rawSource: String,
-        htmlPreview: BotHtmlResultPreview?
+        htmlPreview: BotHtmlResultPreview?,
+        showRaw: Binding<Bool>? = nil,
+        expanded: Binding<Bool>? = nil
     ) {
         self.title = title
         self.rawSource = rawSource
         self.htmlPreview = htmlPreview
+        self.externalShowRaw = showRaw
+        self.externalExpanded = expanded
+    }
+
+    private var showRawBinding: Binding<Bool> {
+        externalShowRaw ?? $internalShowRaw
+    }
+
+    private var expandedBinding: Binding<Bool> {
+        externalExpanded ?? $internalExpanded
+    }
+
+    private var showRaw: Bool {
+        showRawBinding.wrappedValue
     }
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         cardBody(isExpanded: false, palette: palette)
             #if os(iOS)
-            .fullScreenCover(isPresented: $expanded) {
+            .fullScreenCover(isPresented: expandedBinding) {
                 NavigationStack {
                     ScrollView {
                         cardBody(isExpanded: true, palette: palette)
@@ -2956,14 +2974,14 @@ public struct HtmlResultCardView: View {
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("닫기") { expanded = false }
+                            Button("닫기") { expandedBinding.wrappedValue = false }
                                 .accessibilityIdentifier("html-result-expanded-close")
                         }
                     }
                 }
             }
             #else
-            .sheet(isPresented: $expanded) {
+            .sheet(isPresented: expandedBinding) {
                 NavigationStack {
                     ScrollView {
                         cardBody(isExpanded: true, palette: palette)
@@ -2973,7 +2991,7 @@ public struct HtmlResultCardView: View {
                     .navigationTitle(title.isEmpty ? "HTML 결과" : title)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("닫기") { expanded = false }
+                            Button("닫기") { expandedBinding.wrappedValue = false }
                                 .accessibilityIdentifier("html-result-expanded-close")
                         }
                     }
@@ -2998,7 +3016,7 @@ public struct HtmlResultCardView: View {
                     .foregroundStyle(palette.fg)
                     .lineLimit(1)
                 Spacer(minLength: AgentFlowSpace.u1)
-                Button("미리 보기") { showRaw = false }
+                Button("미리 보기") { showRawBinding.wrappedValue = false }
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(!showRaw ? palette.fg : palette.fg3)
                     .padding(.horizontal, AgentFlowSpace.u2)
@@ -3007,7 +3025,7 @@ public struct HtmlResultCardView: View {
                     .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
                     .frame(minWidth: 44, minHeight: 44)
                     .accessibilityIdentifier(isExpanded ? "html-result-expanded-preview" : "html-result-mode-preview")
-                Button("원문") { showRaw = true }
+                Button("원문") { showRawBinding.wrappedValue = true }
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(showRaw ? palette.fg : palette.fg3)
                     .padding(.horizontal, AgentFlowSpace.u2)
@@ -3018,7 +3036,7 @@ public struct HtmlResultCardView: View {
                     .accessibilityIdentifier(isExpanded ? "html-result-expanded-raw" : "html-result-mode-raw")
                 if !isExpanded {
                     Button {
-                        expanded = true
+                        expandedBinding.wrappedValue = true
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                             .foregroundStyle(palette.fg3)

@@ -299,6 +299,7 @@ public struct ProjectSessionView: View {
     @State private var showStopConfirm = false
     @State private var liveSurfaceModel = LiveSurfaceMirrorViewModel()
     @State private var secretRequests = SecretRequestModel()
+    @State private var htmlArtifactsModel = SessionHtmlArtifactsModel()
     @State private var isKeyboardVisible = false
     @State private var pinErrorMessage: String?
     #if canImport(UIKit)
@@ -545,6 +546,32 @@ public struct ProjectSessionView: View {
         )
     }
 
+    private func htmlArtifactsScope(state: ProjectSessionState, disconnected: Bool) -> SessionHtmlArtifactScope {
+        let profile = connectionStore?.state.activeProfile
+        let effectiveHostId = hostId ?? profile?.id
+        let liveKey = Self.liveAuthContextKey(
+            propAuthContextKey: workItemsAuthContextKey,
+            connectionState: connectionStore?.state
+        )
+        let isAuthorized = connectionStore.map {
+            $0.state.activeProfile != nil && !$0.state.requiresRepair
+        } ?? (sessionScope != nil && !workItemsIsExpired)
+        let isClosed = state.sessionId == sessionId && (state.accessState.isUnavailable || state.isDeleted)
+        return SessionHtmlArtifactScope(
+            sessionId: sessionId,
+            hostId: effectiveHostId,
+            origin: profile?.baseURL.absoluteString,
+            hostEnvironmentId: profile?.environmentId,
+            authContextKey: liveKey,
+            pairedGeneration: connectionStore?.state.pairedGeneration ?? 0,
+            scope: profile?.scope ?? sessionScope,
+            isAuthorized: isAuthorized,
+            isOffline: disconnected,
+            isAccessUnavailable: isClosed,
+            isExpired: workItemsIsExpired
+        )
+    }
+
     private func isDisconnected(state: ProjectSessionState) -> Bool {
         let connectionOffline = connectionStore.map {
             $0.state.activeProfile == nil
@@ -567,6 +594,12 @@ public struct ProjectSessionView: View {
                 isEnabled: (store.state.session ?? cachedSession)?.isArchived != true,
                 into: $conflictSnapshot
             )
+            .modifier(SessionHtmlArtifactsLifecycle(
+                model: htmlArtifactsModel,
+                scope: htmlArtifactsScope(state: store.state, disconnected: isDisconnected(state: store.state)),
+                refreshToken: workItemsRefreshToken,
+                workspace: connectionStore?.state.workspace
+            ))
         }
     }
 
@@ -1492,7 +1525,9 @@ public struct ProjectSessionView: View {
                 onRestoreUnsent: allowRestoreUnsent ? { restoreText in
                     let nextDraft = SessionUnsentDraftPolicy.appendUnsentText(restoreText, to: store.state.composerText)
                     store.send(.updateComposer(nextDraft))
-                } : nil
+                } : nil,
+                htmlScope: htmlArtifactsScope(state: state, disconnected: disconnected),
+                activeTurnId: state.activeTurnId
             )
             .modifier(SearchHitAnchor(messageId: message.id, focus: focus))
             .id(message.id)
@@ -2496,7 +2531,9 @@ public struct ProjectSessionView: View {
         onRestoreUnsent: ((String) -> Void)? = nil,
         matchedQueuedMessage: QueuedSessionMessage? = nil,
         isQueuedHeld: Bool = false,
-        canActOnQueued: Bool = false
+        canActOnQueued: Bool = false,
+        htmlScope: SessionHtmlArtifactScope? = nil,
+        activeTurnId: String? = nil
     ) -> some View {
         if message.role == .user {
             let isQueued = message.turnState == .queued
@@ -2606,6 +2643,27 @@ public struct ProjectSessionView: View {
                             coreBlockView(core, messageId: message.id, canChoose: canChoose)
                                 .padding(.vertical, AgentFlowLayout.decisionCardGap - AgentFlowSpace.u1_5)
                         }
+                    }
+                }
+                if !isDisconnected,
+                   let htmlScope,
+                   htmlScope.canLoad,
+                   let workspace = connectionStore?.state.workspace {
+                    let htmlArtifacts = SessionHtmlArtifactPolicy.attributedArtifacts(
+                        for: message,
+                        in: htmlArtifactsModel.groupedByItem,
+                        sessionId: sessionId,
+                        activeTurnId: activeTurnId
+                    )
+                    if !htmlArtifacts.isEmpty {
+                        SessionHtmlArtifactCardsView(
+                            artifacts: htmlArtifacts,
+                            sessionId: sessionId,
+                            itemId: message.id,
+                            scope: htmlScope,
+                            model: htmlArtifactsModel,
+                            workspace: workspace
+                        )
                     }
                 }
                 let currentSession = store.state.session ?? cachedSession
