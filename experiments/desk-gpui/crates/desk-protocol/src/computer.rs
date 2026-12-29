@@ -504,6 +504,9 @@ mod tests {
             "helperPath": "/Applications/AgentFlow.app/Contents/Helpers/AgentFlowComputerUse.app",
             "accessibilityGranted": true,
             "screenRecordingGranted": false,
+            "permissionsVerified": true,
+            "accessibilityState": "granted",
+            "screenRecordingState": "denied",
             "sessionLocked": true,
             "activeSessions": [{
                 "botId": "bot-1",
@@ -520,6 +523,18 @@ mod tests {
         assert!(status.helper_available);
         assert!(status.accessibility_granted);
         assert!(!status.screen_recording_granted);
+        assert_eq!(status.permissions_verified, Some(true));
+        assert_eq!(status.accessibility_state, PermissionProbeState::Granted);
+        assert_eq!(status.screen_recording_state, PermissionProbeState::Denied);
+        assert!(status.effective_permissions_verified());
+        assert_eq!(
+            status.effective_accessibility_state(),
+            PermissionProbeState::Granted
+        );
+        assert_eq!(
+            status.effective_screen_recording_state(),
+            PermissionProbeState::Denied
+        );
         assert!(status.session_locked);
         assert_eq!(status.active_sessions.len(), 1);
         assert!(status.active_sessions[0].is_active());
@@ -917,7 +932,7 @@ mod tests {
             PermissionProbeState::Unverifiable
         );
 
-        let legacy_granted: ComputerStatusDto = serde_json::from_value(serde_json::json!({
+        let legacy_granted_json = serde_json::json!({
             "platform": "macos",
             "helperAvailable": true,
             "accessibilityGranted": true,
@@ -925,9 +940,19 @@ mod tests {
             "sessionLocked": false,
             "activeSessions": [],
             "estopActive": false
-        }))
-        .unwrap();
+        });
+        let legacy_granted: ComputerStatusDto =
+            serde_json::from_value(legacy_granted_json.clone()).unwrap();
         assert_eq!(legacy_granted.permissions_verified, None);
+        assert_eq!(
+            legacy_granted.accessibility_state,
+            PermissionProbeState::Unverifiable
+        );
+        assert_eq!(
+            legacy_granted.screen_recording_state,
+            PermissionProbeState::Unverifiable
+        );
+        assert!(!legacy_granted.effective_permissions_verified());
         assert_eq!(
             legacy_granted.effective_accessibility_state(),
             PermissionProbeState::Granted
@@ -936,6 +961,41 @@ mod tests {
             legacy_granted.effective_screen_recording_state(),
             PermissionProbeState::Unverifiable
         );
+        let mut expected_legacy_wire = legacy_granted_json;
+        expected_legacy_wire["helperPath"] = serde_json::Value::Null;
+        expected_legacy_wire["accessibilityState"] = serde_json::json!("unverifiable");
+        expected_legacy_wire["screenRecordingState"] = serde_json::json!("unverifiable");
+        assert_eq!(
+            serde_json::to_value(&legacy_granted).unwrap(),
+            expected_legacy_wire
+        );
+
+        let unverified_json = serde_json::json!({
+            "platform": "macos",
+            "helperAvailable": true,
+            "helperPath": null,
+            "accessibilityGranted": false,
+            "screenRecordingGranted": false,
+            "permissionsVerified": false,
+            "accessibilityState": "unverifiable",
+            "screenRecordingState": "unverifiable",
+            "sessionLocked": false,
+            "activeSessions": [],
+            "estopActive": false
+        });
+        let unverified: ComputerStatusDto =
+            serde_json::from_value(unverified_json.clone()).unwrap();
+        assert_eq!(unverified.permissions_verified, Some(false));
+        assert!(!unverified.effective_permissions_verified());
+        assert_eq!(
+            unverified.effective_accessibility_state(),
+            PermissionProbeState::Unverifiable
+        );
+        assert_eq!(
+            unverified.effective_screen_recording_state(),
+            PermissionProbeState::Unverifiable
+        );
+        assert_eq!(serde_json::to_value(&unverified).unwrap(), unverified_json);
 
         let verified: ComputerStatusDto = serde_json::from_value(serde_json::json!({
             "platform": "macos",
