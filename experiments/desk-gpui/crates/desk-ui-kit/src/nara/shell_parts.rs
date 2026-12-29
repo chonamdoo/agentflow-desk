@@ -1,3 +1,5 @@
+use std::net::Ipv6Addr;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use gpui::{
@@ -915,7 +917,7 @@ fn is_valid_http_url(url: &str) -> bool {
         let Some((host, tail)) = after_open.split_once(']') else {
             return false;
         };
-        if host.is_empty() {
+        if Ipv6Addr::from_str(host).is_err() {
             return false;
         }
         if tail.is_empty() {
@@ -1207,6 +1209,41 @@ mod tests {
         assert_eq!(
             running_server_open_url(&sample_server(3000, "http://[::1]:3000/ok")),
             Some("http://[::1]:3000/ok".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(3000, "http://[::1]:3000")),
+            Some("http://[::1]:3000".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8080, "http://[2001:db8::1]:8080")),
+            Some("http://[2001:db8::1]:8080".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(3000, "http://[invalid]:3000")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(3000, "http://[127.0.0.1]:3000")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(3000, "http://[::1%25en0]:3000")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(3000, "http://[fe80::1%en0]:3000")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&RunningServerItem {
+                host: "invalid:host".to_string(),
+                port: 3000,
+                url: String::new(),
+                label: "web".to_string(),
+                source: ServerSourceKind::Project,
+                project_id: Some("p1".to_string()),
+            }),
+            None
         );
         assert_eq!(
             running_server_open_url(&sample_server(8080, "http://")),

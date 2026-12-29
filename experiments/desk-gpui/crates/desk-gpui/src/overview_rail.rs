@@ -569,6 +569,45 @@ fn holds_conversation(mode: CenterMode) -> bool {
     )
 }
 
+pub(super) fn is_workflow_chat_mode(center_mode: CenterMode, project_tab: ProjectTab) -> bool {
+    center_mode == CenterMode::Home
+        || (center_mode == CenterMode::Project && project_tab == ProjectTab::Chat)
+}
+
+pub(super) fn should_open_overview(
+    center_mode: CenterMode,
+    project_tab: ProjectTab,
+    target_switcher_menu: bool,
+    right_drawer_open: bool,
+    overview_override: Option<(CenterMode, bool)>,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> bool {
+    if target_switcher_menu {
+        return true;
+    }
+    if right_drawer_open {
+        return false;
+    }
+    match overview_override {
+        Some((mode, open))
+            if mode == center_mode
+                || (holds_conversation(mode) && holds_conversation(center_mode)) =>
+        {
+            open
+        }
+        _ => {
+            viewport_width >= nara_layout::NARA_WIDE_MIN_WIDTH_PX
+                && viewport_height >= nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
+                && match center_mode {
+                    CenterMode::Home | CenterMode::Bots => true,
+                    CenterMode::Project => project_tab == ProjectTab::Chat,
+                    _ => false,
+                }
+        }
+    }
+}
+
 impl DeskApp {
     pub(super) fn active_right_panel(&self) -> ActiveRightPanel {
         let conversation = holds_conversation(self.center_mode);
@@ -579,34 +618,35 @@ impl DeskApp {
         )
     }
 
+    pub(super) fn is_workflow_drawer_visible(&self) -> bool {
+        let is_chat = self.is_workflow_chat();
+        let selected_matches = match &self.workflow_drawer {
+            WorkflowDrawer::Open(pin, _) => {
+                self.selected_workflow().is_some_and(|p| p.matches(pin))
+            }
+            _ => false,
+        };
+        self.workflow_drawer.is_open_for_chat(
+            is_chat,
+            self.active_session_id.as_deref(),
+            selected_matches,
+        )
+    }
+
     fn right_drawer_open(&self) -> bool {
-        self.active_right_panel() != ActiveRightPanel::None || self.workflow_drawer.is_open()
+        self.active_right_panel() != ActiveRightPanel::None || self.is_workflow_drawer_visible()
     }
 
     pub(super) fn overview_open(&self, viewport_width: f32, viewport_height: f32) -> bool {
-        if self.show_target_switcher_menu {
-            return true;
-        }
-        if self.right_drawer_open() {
-            return false;
-        }
-        match self.overview_override {
-            Some((mode, open))
-                if mode == self.center_mode
-                    || (holds_conversation(mode) && holds_conversation(self.center_mode)) =>
-            {
-                open
-            }
-            _ => {
-                viewport_width >= nara_layout::NARA_WIDE_MIN_WIDTH_PX
-                    && viewport_height >= nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
-                    && match self.center_mode {
-                        CenterMode::Home | CenterMode::Bots => true,
-                        CenterMode::Project => self.project_tab == ProjectTab::Chat,
-                        _ => false,
-                    }
-            }
-        }
+        should_open_overview(
+            self.center_mode,
+            self.project_tab,
+            self.show_target_switcher_menu,
+            self.right_drawer_open(),
+            self.overview_override,
+            viewport_width,
+            viewport_height,
+        )
     }
 
     pub(super) fn toggle_overview(
@@ -1783,5 +1823,113 @@ mod tests {
             running_server_copied_notice("http://127.0.0.1:3000", NaraDisplayLang::En),
             "Copied server URL: http://127.0.0.1:3000"
         );
+    }
+
+    #[test]
+    fn session_drawers_do_not_hide_bots_overview_or_stay_open_outside_chat() {
+        let wide_w = nara_layout::NARA_WIDE_MIN_WIDTH_PX;
+        let wide_h = nara_layout::NARA_COMPACT_MIN_HEIGHT_PX;
+        let drawers = [
+            WorkflowDrawer::SessionFlow("s1".to_string()),
+            WorkflowDrawer::SessionArtifacts("s1".to_string()),
+        ];
+        for drawer in &drawers {
+            let chat_visible = drawer.is_open_for_chat(
+                is_workflow_chat_mode(CenterMode::Home, ProjectTab::Chat),
+                Some("s1"),
+                false,
+            );
+            assert!(chat_visible);
+            assert!(!should_open_overview(
+                CenterMode::Home,
+                ProjectTab::Chat,
+                false,
+                chat_visible,
+                None,
+                wide_w,
+                wide_h,
+            ));
+
+            let project_chat_visible = drawer.is_open_for_chat(
+                is_workflow_chat_mode(CenterMode::Project, ProjectTab::Chat),
+                Some("s1"),
+                false,
+            );
+            assert!(project_chat_visible);
+            assert!(!should_open_overview(
+                CenterMode::Project,
+                ProjectTab::Chat,
+                false,
+                project_chat_visible,
+                None,
+                wide_w,
+                wide_h,
+            ));
+
+            for (mode, tab) in [
+                (CenterMode::Settings, ProjectTab::Chat),
+                (CenterMode::Connections, ProjectTab::Chat),
+                (CenterMode::Bots, ProjectTab::Chat),
+                (CenterMode::Confirm, ProjectTab::Chat),
+                (CenterMode::Schedule, ProjectTab::Chat),
+                (CenterMode::Project, ProjectTab::TasksPr),
+            ] {
+                let is_chat = is_workflow_chat_mode(mode, tab);
+                assert!(!is_chat);
+                assert!(!drawer.is_session_flow_open_for(is_chat, Some("s1")));
+                assert!(!drawer.is_session_artifacts_open_for(is_chat, Some("s1")));
+                assert!(!drawer.is_open_for_chat(is_chat, Some("s1"), false));
+            }
+
+            let bots_drawer_visible = drawer.is_open_for_chat(
+                is_workflow_chat_mode(CenterMode::Bots, ProjectTab::Chat),
+                Some("s1"),
+                false,
+            );
+            assert!(should_open_overview(
+                CenterMode::Bots,
+                ProjectTab::Chat,
+                false,
+                bots_drawer_visible,
+                None,
+                wide_w,
+                wide_h,
+            ));
+        }
+    }
+
+    #[test]
+    fn clearing_or_switching_session_closes_session_drawers_for_overview() {
+        let wide_w = nara_layout::NARA_WIDE_MIN_WIDTH_PX;
+        let wide_h = nara_layout::NARA_COMPACT_MIN_HEIGHT_PX;
+        for mut drawer in [
+            WorkflowDrawer::SessionFlow("s1".to_string()),
+            WorkflowDrawer::SessionArtifacts("s1".to_string()),
+        ] {
+            assert!(!should_open_overview(
+                CenterMode::Home,
+                ProjectTab::Chat,
+                false,
+                drawer.is_open_for_chat(true, Some("s1"), false),
+                None,
+                wide_w,
+                wide_h,
+            ));
+            drawer.reset_for_session_transition();
+            assert!(!drawer.is_open());
+            for active in [None, Some("s2"), Some("s1")] {
+                let drawer_visible = drawer.is_open_for_chat(true, active, false);
+                assert!(!drawer_visible);
+                assert!(should_open_overview(
+                    CenterMode::Home,
+                    ProjectTab::Chat,
+                    false,
+                    drawer_visible,
+                    None,
+                    wide_w,
+                    wide_h,
+                ));
+            }
+        }
     }
 }

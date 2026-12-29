@@ -7452,6 +7452,7 @@ impl DeskApp {
         };
         self.last_workspace_mode = self.center_mode;
         self.project_tab = ProjectTab::Chat;
+        self.workflow_drawer.reset_for_session_transition();
         self.diff_manual_override = None;
         self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
@@ -9181,6 +9182,7 @@ impl DeskApp {
         self.clear_thread_questions();
         self.diff_file_count = 0;
         self.overview_session_data.reset_for_session(None);
+        self.workflow_drawer.reset_for_session_transition();
         self.diff_manual_override = None;
         self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
@@ -10510,6 +10512,7 @@ impl DeskApp {
         self.file_content_gen.fetch_add(1, Ordering::Relaxed);
         self.diff_file_count = 0;
         self.overview_session_data.reset_for_session(None);
+        self.workflow_drawer.reset_for_session_transition();
         self.diff_manual_override = None;
         self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
@@ -13784,6 +13787,7 @@ impl DeskApp {
                     self.backend
                         .list_af_compositions(generation, project_id.clone());
                 }
+                self.workflow_drawer.reset_for_session_transition();
                 self.diff_manual_override = None;
                 self.clear_saved_fold_panels();
                 self.nara_fold.on_thread_switch();
@@ -16682,9 +16686,11 @@ impl DeskApp {
                             total_del,
                             stats_measured,
                         );
-                        let allow_auto_open = self.bench_enabled
-                            || self.right_panel.diff_open
-                            || self.diff_manual_override.is_some();
+                        let allow_auto_open = should_allow_diff_auto_open(
+                            self.bench_enabled,
+                            self.right_panel.diff_open,
+                            self.diff_manual_override,
+                        );
                         if allow_auto_open {
                             self.set_diff_drawer_open(
                                 should_show_diff_after_load(
@@ -16815,10 +16821,11 @@ impl DeskApp {
                 } else {
                     self.overview_session_data.clear_diff_stats();
                 }
-                if self.bench_enabled
-                    || self.right_panel.diff_open
-                    || self.diff_manual_override.is_some()
-                {
+                if should_allow_diff_auto_open(
+                    self.bench_enabled,
+                    self.right_panel.diff_open,
+                    self.diff_manual_override,
+                ) {
                     self.set_diff_drawer_open(
                         should_show_diff_after_load(
                             self.bench_enabled,
@@ -24210,7 +24217,7 @@ impl DeskApp {
             ActiveRightPanel::LiveSurface => return Some(FoldableRightPanel::LiveSurface),
             ActiveRightPanel::None => {}
         }
-        if self.workflow_drawer.is_open() {
+        if self.is_workflow_drawer_visible() {
             return Some(FoldableRightPanel::Workflow);
         }
         if self.overview_open(viewport_width, viewport_height) {
@@ -24238,12 +24245,14 @@ impl DeskApp {
         if self.right_panel.diff_open {
             self.right_panel.set_diff_open(false);
         }
+        clear_diff_manual_override_on_fold(&mut self.diff_manual_override);
         if self.workflow_drawer.is_open() {
+            let was_visible = self.is_workflow_drawer_visible();
             let prev = std::mem::replace(
                 &mut self.workflow_drawer,
                 workflow_progress::WorkflowDrawer::Closed,
             );
-            if preserve_for_restore {
+            if preserve_for_restore && was_visible {
                 self.saved_fold_workflow_drawer = Some(prev);
             }
         }
@@ -29223,8 +29232,7 @@ impl DeskApp {
     }
 
     fn is_workflow_chat(&self) -> bool {
-        self.center_mode == CenterMode::Home
-            || (self.center_mode == CenterMode::Project && self.project_tab == ProjectTab::Chat)
+        overview_rail::is_workflow_chat_mode(self.center_mode, self.project_tab)
     }
 
     fn selected_workflow(&self) -> Option<workflow_progress::WorkflowProgress<'_>> {
@@ -29383,6 +29391,7 @@ impl DeskApp {
         });
 
         use workflow_progress::WorkflowDrawer;
+        let is_workflow_chat = self.is_workflow_chat();
         let progress = self.selected_workflow();
         let detail = match (&self.workflow_drawer, &progress) {
             (WorkflowDrawer::Open(pin, factory), Some(p))
@@ -29392,18 +29401,14 @@ impl DeskApp {
             }
             _ => None,
         };
-        let session_flow_detail_open = matches!(
-            &self.workflow_drawer,
-            WorkflowDrawer::SessionFlow(sid)
-                if self.active_session_id.as_deref() == Some(sid.as_str())
-                    && active_right_panel == ActiveRightPanel::None
-        );
-        let session_artifacts_detail_open = matches!(
-            &self.workflow_drawer,
-            WorkflowDrawer::SessionArtifacts(sid)
-                if self.active_session_id.as_deref() == Some(sid.as_str())
-                    && active_right_panel == ActiveRightPanel::None
-        );
+        let session_flow_detail_open = active_right_panel == ActiveRightPanel::None
+            && self
+                .workflow_drawer
+                .is_session_flow_open_for(is_workflow_chat, self.active_session_id.as_deref());
+        let session_artifacts_detail_open = active_right_panel == ActiveRightPanel::None
+            && self
+                .workflow_drawer
+                .is_session_artifacts_open_for(is_workflow_chat, self.active_session_id.as_deref());
         let live_surface_visible = is_chat_workspace
             && detail.is_none()
             && !session_flow_detail_open
@@ -30830,6 +30835,20 @@ fn has_new_settled_turn_item(
     })
 }
 
+fn should_allow_diff_auto_open(
+    bench_enabled: bool,
+    diff_open: bool,
+    manual_override: Option<bool>,
+) -> bool {
+    bench_enabled || diff_open || manual_override.is_some()
+}
+
+fn clear_diff_manual_override_on_fold(manual_override: &mut Option<bool>) {
+    if *manual_override == Some(true) {
+        *manual_override = None;
+    }
+}
+
 fn should_show_diff_after_load(
     bench_enabled: bool,
     manual_override: Option<bool>,
@@ -31643,7 +31662,7 @@ impl Render for DeskApp {
                     }
                     if tier != ui_components::nara::NaraDesktopTier::Wide
                         && (this.active_right_panel() != ActiveRightPanel::None
-                            || this.workflow_drawer.is_open())
+                            || this.is_workflow_drawer_visible())
                     {
                         this.close_right_drawers(cx);
                         this.nara_fold.set_right_overlay_open(false);
@@ -34242,6 +34261,37 @@ mod tests {
         assert!(should_show_diff_after_load(false, None, 3));
         assert!(should_show_diff_after_load(false, Some(true), 0));
         assert!(!should_show_diff_after_load(false, Some(false), 5));
+    }
+
+    #[test]
+    fn diff_stats_auto_collapse_clears_manual_override_so_background_load_stays_closed() {
+        let mut diff_open = true;
+        let mut manual_override = Some(true);
+        assert!(should_allow_diff_auto_open(
+            false,
+            diff_open,
+            manual_override
+        ));
+        diff_open = false;
+        clear_diff_manual_override_on_fold(&mut manual_override);
+        assert_eq!(manual_override, None);
+
+        let allow_auto_open = should_allow_diff_auto_open(false, diff_open, manual_override);
+        assert!(!allow_auto_open);
+        if allow_auto_open {
+            diff_open = should_show_diff_after_load(false, manual_override, 5);
+        }
+        assert!(!diff_open);
+
+        diff_open = true;
+        manual_override = Some(true);
+        let reopen_allowed = should_allow_diff_auto_open(false, diff_open, manual_override);
+        assert!(reopen_allowed);
+        assert!(should_show_diff_after_load(false, manual_override, 0));
+
+        let mut explicit_closed = Some(false);
+        clear_diff_manual_override_on_fold(&mut explicit_closed);
+        assert_eq!(explicit_closed, Some(false));
     }
 
     #[test]
