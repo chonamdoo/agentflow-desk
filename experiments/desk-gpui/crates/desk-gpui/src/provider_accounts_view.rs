@@ -744,6 +744,8 @@ pub enum ProviderSettingsAction {
         root: String,
     },
     ReloadProviderCliUpdate(String),
+    RequestProviderCliUpdateConfirm(String),
+    CancelProviderCliUpdateConfirm,
     RequestProviderCliAutoUpdateConsent(String),
     CancelProviderCliAutoUpdateConsent,
     SetProviderCliAutoUpdate {
@@ -791,6 +793,7 @@ pub struct ProviderAccountsViewState {
     pub cli_update_available: bool,
     pub cli_auto_update_available: bool,
     pub cli_auto_update_settings: BTreeMap<String, bool>,
+    pub cli_update_pending_confirm: Option<String>,
     pub cli_auto_update_pending_consent: Option<String>,
     pub cli_auto_update_saving: HashSet<String>,
     pub cli_update_triggering: HashSet<String>,
@@ -836,6 +839,7 @@ impl Default for ProviderAccountsViewState {
             cli_update_available: false,
             cli_auto_update_available: false,
             cli_auto_update_settings: BTreeMap::new(),
+            cli_update_pending_confirm: None,
             cli_auto_update_pending_consent: None,
             cli_auto_update_saving: HashSet::new(),
             cli_update_triggering: HashSet::new(),
@@ -964,6 +968,7 @@ impl ProviderAccountsViewState {
             self.cli_update_fetched_generation = Some(generation);
             self.cli_update_fetched_providers.clear();
             self.cli_auto_update_saving.clear();
+            self.cli_update_pending_confirm = None;
             self.cli_auto_update_pending_consent = None;
             self.cli_update_triggering.clear();
         }
@@ -972,6 +977,7 @@ impl ProviderAccountsViewState {
             let norm = self.registry.normalize_or_raw(&provider.id);
             if !norm.is_empty()
                 && (self.registry.is_empty() || self.registry.resolve(&norm).is_some())
+                && self.provider_supports_cli_lookup(&norm)
                 && self.cli_update_fetched_providers.insert(norm.clone())
             {
                 pending.push(norm);
@@ -980,12 +986,29 @@ impl ProviderAccountsViewState {
         pending
     }
 
+    pub fn provider_supports_cli_lookup(&self, provider_id: &str) -> bool {
+        let canonical = self.registry.normalize_or_raw(provider_id);
+        self.account_capabilities_by_provider
+            .get(&canonical)
+            .is_none_or(|caps| caps.latest_version_check)
+    }
+
+    pub fn provider_supports_cli_auto_update(&self, provider_id: &str) -> bool {
+        let canonical = self.registry.normalize_or_raw(provider_id);
+        self.account_capabilities_by_provider
+            .get(&canonical)
+            .is_some_and(|caps| caps.opt_in_auto_update)
+    }
+
     pub fn apply_cli_update_loaded(
         &mut self,
         provider_id: String,
         result: Result<ProviderCliUpdateStatus, String>,
         clear_error: bool,
     ) {
+        if self.cli_update_pending_confirm.as_deref() == Some(provider_id.as_str()) {
+            self.cli_update_pending_confirm = None;
+        }
         self.cli_update_triggering.remove(&provider_id);
         match result {
             Ok(status) => {
@@ -3336,6 +3359,7 @@ fn render_provider_accounts_settings_observed_internal(
         }
         let inline_update = cli_status.filter(|status| {
             !state.show_accounts()
+                && state.provider_supports_cli_lookup(&item.id)
                 && status.state == ProviderCliUpdateState::Idle
                 && status.last_update.is_none()
                 && !status.af_reinstall_needed
@@ -3346,30 +3370,81 @@ fn render_provider_accounts_settings_observed_internal(
         if let Some(status) = inline_update {
             let cb = on_action.clone();
             let pid = item.id.clone();
-            row = row.child(
-                crate::ui_components::render_secondary_button(
-                    ("provider-cli-update-btn", idx),
-                    lang.text("CLI 업데이트", "CLI update"),
-                    palette,
-                )
-                .tab_index(0)
-                .focus(|style| style.border_color(palette.active_border()))
-                .tooltip(crate::ui_components::build_room_hint_tooltip(
-                    lang_format!(
-                        lang,
-                        "현재 {} · 최신 {}",
-                        "Current {} · Latest {}",
-                        status.current_version.as_deref().unwrap_or_default(),
-                        status.latest_version.as_deref().unwrap_or_default()
-                    ),
-                    palette,
-                ))
-                .on_click(move |_, _, _| {
-                    cb(ProviderSettingsAction::TriggerProviderCliUpdate(
-                        pid.clone(),
+            let confirm_pending = state.cli_update_pending_confirm.as_deref() == Some(&item.id);
+            if confirm_pending {
+                let cb_cancel = on_action.clone();
+                let cb_confirm = on_action.clone();
+                let pid_confirm = item.id.clone();
+                let exec_note = status
+                    .executable_path
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|p| format!(" · {p}"))
+                    .unwrap_or_default();
+                row = row
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(px(type_scale::XS3))
+                            .text_color(rgb(palette.text_secondary))
+                            .child(lang_format!(
+                                lang,
+                                "{} → {} · 같은 CLI의 모든 계정에 영향{}",
+                                "{} → {} · affects all accounts using this CLI{}",
+                                status.current_version.as_deref().unwrap_or("?"),
+                                status.latest_version.as_deref().unwrap_or("?"),
+                                exec_note
+                            )),
+                    )
+                    .child(
+                        crate::ui_components::render_secondary_button(
+                            ("provider-cli-inline-cancel", idx),
+                            lang.text("취소", "Cancel"),
+                            palette,
+                        )
+                        .on_click(move |_, _, _| {
+                            cb_cancel(ProviderSettingsAction::CancelProviderCliUpdateConfirm);
+                        }),
+                    )
+                    .child(
+                        crate::ui_components::render_secondary_button(
+                            ("provider-cli-inline-confirm", idx),
+                            lang.text("업데이트 실행", "Run update"),
+                            palette,
+                        )
+                        .on_click(move |_, _, _| {
+                            cb_confirm(ProviderSettingsAction::TriggerProviderCliUpdate(
+                                pid_confirm.clone(),
+                            ));
+                        }),
+                    );
+            } else {
+                row = row.child(
+                    crate::ui_components::render_secondary_button(
+                        ("provider-cli-update-btn", idx),
+                        lang.text("CLI 업데이트", "CLI update"),
+                        palette,
+                    )
+                    .tab_index(0)
+                    .focus(|style| style.border_color(palette.active_border()))
+                    .tooltip(crate::ui_components::build_room_hint_tooltip(
+                        lang_format!(
+                            lang,
+                            "현재 {} · 최신 {} · 클릭 시 영향 확인",
+                            "Current {} · Latest {} · confirm impact next",
+                            status.current_version.as_deref().unwrap_or_default(),
+                            status.latest_version.as_deref().unwrap_or_default()
+                        ),
+                        palette,
                     ))
-                }),
-            );
+                    .on_click(move |_, _, _| {
+                        cb(ProviderSettingsAction::RequestProviderCliUpdateConfirm(
+                            pid.clone(),
+                        ))
+                    }),
+                );
+            }
         }
         if item.can_toggle {
             let cb = on_action.clone();
@@ -5744,11 +5819,15 @@ exit 1
             auto_update: None,
             post_update_check: None,
         };
+        state.cli_update_pending_confirm = Some("codex".to_string());
         state.apply_cli_update_loaded("claude".to_string(), Ok(status.clone()), false);
+        assert_eq!(state.cli_update_pending_confirm.as_deref(), Some("codex"));
         assert!(state.cli_update_errors.contains_key("claude"));
         assert_eq!(state.cli_updates.get("claude"), Some(&status));
 
+        state.cli_update_pending_confirm = Some("claude".to_string());
         state.apply_cli_update_loaded("claude".to_string(), Ok(status), true);
+        assert!(state.cli_update_pending_confirm.is_none());
         assert!(!state.cli_update_errors.contains_key("claude"));
     }
 

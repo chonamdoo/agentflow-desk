@@ -345,6 +345,7 @@ export function Sidebar({
         <Settings className="size-4" data-testid="sidebar-settings-link" />
       </span>
       <span className="min-w-0 flex-1 truncate">{t("footer.settings")}</span>
+      <SidebarUpdateNotice />
     </NavRow>
   );
 
@@ -890,7 +891,6 @@ export function Sidebar({
                   </section>
                 );
               })()}
-            {isDrawer && <SidebarUpdateNotice />}
           </div>
         </ScrollArea>
       </div>
@@ -903,59 +903,55 @@ export function Sidebar({
           {settingsRow}
         </div>
       ) : (
-        <>
-          <SidebarUpdateNotice />
-
-          <div
-            data-testid="sidebar-pinned-footer"
-            className="mt-1 flex shrink-0 flex-col gap-0.5 border-t border-[var(--line)] pt-2"
-          >
-            <Popover open={toolsOpen} onOpenChange={setToolsOpen}>
-              <PopoverTrigger asChild>
-                <button
-                  type="button"
-                  data-sidebar-row=""
-                  data-testid="sidebar-tools-btn"
-                  className={cn(rowBase, "min-h-9 gap-3 px-2 py-1 text-[var(--fg2)]")}
-                >
-                  <span className="grid size-5 shrink-0 place-items-center">
-                    <LayoutGrid className="size-4" aria-hidden="true" />
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-left">{t("nav.tools")}</span>
-                </button>
-              </PopoverTrigger>
-              <PopoverContent
-                side="right"
-                align="end"
-                sideOffset={8}
-                className="w-60 gap-1 rounded-[var(--r-xl)] border-0 bg-[var(--s1)] p-2 shadow-[var(--lift-2)]"
+        <div
+          data-testid="sidebar-pinned-footer"
+          className="mt-1 flex shrink-0 flex-col gap-0.5 border-t border-[var(--line)] pt-2"
+        >
+          <Popover open={toolsOpen} onOpenChange={setToolsOpen}>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                data-sidebar-row=""
+                data-testid="sidebar-tools-btn"
+                className={cn(rowBase, "min-h-9 gap-3 px-2 py-1 text-[var(--fg2)]")}
               >
-                <WorkToolLinks onNavigate={() => setToolsOpen(false)} />
-                <div className="my-1 border-t border-[var(--line)] pt-1 flex items-center justify-between px-1">
-                  <div className="flex items-center gap-1">
-                    <SidebarHistory />
-                    <SidebarFooter desktop />
-                  </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      setToolsOpen(false);
-                      toggleSidebar();
-                    }}
-                  >
-                    {t("nav.collapseSidebar")}
-                  </Button>
+                <span className="grid size-5 shrink-0 place-items-center">
+                  <LayoutGrid className="size-4" aria-hidden="true" />
+                </span>
+                <span className="min-w-0 flex-1 truncate text-left">{t("nav.tools")}</span>
+              </button>
+            </PopoverTrigger>
+            <PopoverContent
+              side="right"
+              align="end"
+              sideOffset={8}
+              className="w-60 gap-1 rounded-[var(--r-xl)] border-0 bg-[var(--s1)] p-2 shadow-[var(--lift-2)]"
+            >
+              <WorkToolLinks onNavigate={() => setToolsOpen(false)} />
+              <div className="my-1 border-t border-[var(--line)] pt-1 flex items-center justify-between px-1">
+                <div className="flex items-center gap-1">
+                  <SidebarHistory />
+                  <SidebarFooter desktop />
                 </div>
-              </PopoverContent>
-            </Popover>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setToolsOpen(false);
+                    toggleSidebar();
+                  }}
+                >
+                  {t("nav.collapseSidebar")}
+                </Button>
+              </div>
+            </PopoverContent>
+          </Popover>
 
-            {usageButton}
+          {usageButton}
 
-            {settingsRow}
-          </div>
-        </>
+          {settingsRow}
+        </div>
       )}
       {pauseDialog}
       {botCtxMenu && (

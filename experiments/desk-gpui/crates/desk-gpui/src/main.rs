@@ -20476,18 +20476,34 @@ impl DeskApp {
                 clear_error,
                 ..
             } => {
+                let is_still_updating = matches!(
+                    &result,
+                    Ok(status) if status.state == desk_protocol::ProviderCliUpdateState::Updating
+                );
                 self.provider_accounts_state.apply_cli_update_loaded(
                     provider_id,
                     result,
                     clear_error,
                 );
+                if !is_still_updating {
+                    self.settings_pane.update(cx, |pane, cx| {
+                        pane.request_settled_updates_recheck(cx);
+                    });
+                }
                 cx.notify();
             }
             BackendMsg::ProviderCliAutoUpdateSaving { provider_id, .. } => {
+                if self
+                    .provider_accounts_state
+                    .cli_auto_update_pending_consent
+                    .as_deref()
+                    == Some(provider_id.as_str())
+                {
+                    self.provider_accounts_state.cli_auto_update_pending_consent = None;
+                }
                 self.provider_accounts_state
                     .cli_auto_update_saving
                     .insert(provider_id);
-                self.provider_accounts_state.cli_auto_update_pending_consent = None;
                 cx.notify();
             }
             BackendMsg::ProviderCliAutoUpdateSaved {
@@ -20498,7 +20514,14 @@ impl DeskApp {
                 self.provider_accounts_state
                     .cli_auto_update_saving
                     .remove(&provider_id);
-                self.provider_accounts_state.cli_auto_update_pending_consent = None;
+                if self
+                    .provider_accounts_state
+                    .cli_auto_update_pending_consent
+                    .as_deref()
+                    == Some(provider_id.as_str())
+                {
+                    self.provider_accounts_state.cli_auto_update_pending_consent = None;
+                }
                 match result {
                     Ok(outcome) => {
                         self.provider_accounts_state
@@ -20542,6 +20565,14 @@ impl DeskApp {
                             .insert(provider_id, format!("저장 실패: {err}"));
                     }
                 }
+                cx.notify();
+            }
+            BackendMsg::RequestProviderCliUpdateConfirm(provider_id) => {
+                self.provider_accounts_state.cli_update_pending_confirm = Some(provider_id);
+                cx.notify();
+            }
+            BackendMsg::CancelProviderCliUpdateConfirm => {
+                self.provider_accounts_state.cli_update_pending_confirm = None;
                 cx.notify();
             }
             BackendMsg::RequestProviderCliAutoUpdateConsent(provider_id) => {
@@ -29653,7 +29684,14 @@ impl DeskApp {
                         ProviderSettingsAction::DismissLoginCommand => {
                             backend.dismiss_account_login_command(view_generation);
                         }
+                        ProviderSettingsAction::RequestProviderCliUpdateConfirm(id) => {
+                            let _ = ui_tx.try_send(BackendMsg::RequestProviderCliUpdateConfirm(id));
+                        }
+                        ProviderSettingsAction::CancelProviderCliUpdateConfirm => {
+                            let _ = ui_tx.try_send(BackendMsg::CancelProviderCliUpdateConfirm);
+                        }
                         ProviderSettingsAction::TriggerProviderCliUpdate(id) => {
+                            let _ = ui_tx.try_send(BackendMsg::CancelProviderCliUpdateConfirm);
                             backend.trigger_provider_cli_update(view_generation, id);
                         }
                         ProviderSettingsAction::ReinstallAfRoot { provider_id, root } => {

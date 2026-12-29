@@ -44,6 +44,8 @@ public struct MobileCliUpdateSummaryItemDTO: Decodable, Sendable {
 }
 
 public struct UpdatesCliUpdateSummaryEnvelopeDTO: Decodable, Sendable {
+    public let enabled: Bool?
+    public let mode: String?
     public let cliUpdateSummary: [MobileCliUpdateSummaryItemDTO]?
 }
 
@@ -90,6 +92,28 @@ extension WorkspaceClient {
         } catch {
             let message = (error as? DomainError)?.userFacingMessageKo ?? "CLI 업데이트 요약을 불러오지 못했습니다."
             return .failed(message)
+        }
+    }
+
+    package func hasConfirmedCliUpdateForNotice() async -> Bool {
+        do {
+            let context = try await profiles.boundRequestContext(for: host, requireWrite: false)
+            return try await profiles.executeIsolated(context: context) { bound in
+                let envelope: UpdatesCliUpdateSummaryEnvelopeDTO = try await api.get(
+                    baseURL: bound.profile.baseURL,
+                    path: "/api/updates",
+                    bearerToken: bound.token
+                )
+                if envelope.enabled == false || envelope.mode?.lowercased() == "off" {
+                    return false
+                }
+                return envelope.cliUpdateSummary?.contains {
+                    $0.displayState == "update_available" &&
+                        !($0.latestVersion?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                } ?? false
+            }
+        } catch {
+            return false
         }
     }
 }

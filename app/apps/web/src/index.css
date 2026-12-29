@@ -3648,6 +3648,12 @@
     background: var(--sel);
   }
 
+  .message-box:has(.message-body:focus),
+  .message-box:has(.message-body:focus-visible) {
+    outline: var(--border-focus) solid var(--fg3);
+    outline-offset: calc(-1 * var(--border-focus));
+  }
+
   .composer-banner {
     overflow: hidden;
     border-radius: var(--r-composer) var(--r-composer) 0 0;

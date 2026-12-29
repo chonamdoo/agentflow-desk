@@ -230,3 +230,7 @@ export {
   type MediaLightboxProps,
 } from "@/components/ui/media-lightbox";
 export { TurnJumpRail } from "@/components/ui/turn-jump-rail";
+export {
+  UpdateNoticeDot,
+  type UpdateNoticeDotProps,
+} from "@/components/ui/update-notice-dot";

@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { useRef, useState } from "react";
+import { useIsCoarsePointer } from "@/components/nara/nara-question-dock";
 import { Badge, Button } from "@/components/ui/design-system";
 import {
   Dialog,
@@ -25,8 +26,13 @@ import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
 import { normalizeAccountFailoverProvider } from "@/lib/api/provider-accounts-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useLiveConnectionLost } from "@/lib/live-connection";
 import { snapshotKey, useOptionalSnapshotData } from "@/lib/queries";
+import { updatesKey } from "@/lib/updates";
 import { cn } from "@/lib/utils";
+import { useViewport } from "@/lib/viewport";
+import { useBrowserOnline, useUpdateNoticeStore } from "@/lib/web-update-policy";
+import { useConnectionStore } from "@/stores/connection";
 import {
   AUTO_UPDATE_CONSENT_RETRY_NOTE,
   AUTO_UPDATE_CONSENT_SUMMARY,
@@ -52,9 +58,14 @@ export function providerCliUpdateKey(providerId: string) {
 
 export function useProviderCliUpdate(providerId: string, enabled: boolean) {
   const client = useClient();
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: providerCliUpdateKey(providerId),
-    queryFn: () => client.getProviderCliUpdate(providerId),
+    queryFn: async () => {
+      const next = await client.getProviderCliUpdate(providerId);
+      void queryClient.invalidateQueries({ queryKey: updatesKey });
+      return next;
+    },
     enabled,
     staleTime: (query) => (query.state.data?.state === "updating" ? 0 : 60_000),
     refetchInterval: (query) => (query.state.data?.state === "updating" ? 700 : false),
@@ -69,6 +80,7 @@ function useTriggerProviderCliUpdate(providerId: string) {
     mutationFn: () => client.triggerProviderCliUpdate(providerId),
     onSuccess: (next) => {
       queryClient.setQueryData<ProviderCliUpdateStatus>(providerCliUpdateKey(providerId), next);
+      void queryClient.invalidateQueries({ queryKey: updatesKey });
     },
   });
 }
@@ -150,6 +162,12 @@ function useReinstallAfRoot() {
   });
 }
 
+export function useCliUpdateSummaryOnly() {
+  const { phone } = useViewport();
+  const touch = useIsCoarsePointer();
+  return phone || touch;
+}
+
 export function ProviderCliUpdateRow({
   providerId,
   providerLabel,
@@ -162,24 +180,38 @@ export function ProviderCliUpdateRow({
   showHeaderTitle?: boolean;
 }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
-  const descriptorOptInAutoUpdate = useOptionalSnapshotData(
-    (s) =>
-      s.providers?.find(
-        (p) =>
-          normalizeAccountFailoverProvider(p.id) === normalizeAccountFailoverProvider(providerId),
-      )?.capabilities?.optInAutoUpdate,
-    undefined,
-  );
+  const descriptorCaps = useOptionalSnapshotData((s) => {
+    const target = normalizeAccountFailoverProvider(providerId);
+    const fromRegistered = s.providers?.find(
+      (p) => normalizeAccountFailoverProvider(p.id) === target,
+    )?.capabilities;
+    if (fromRegistered) return fromRegistered;
+    return (
+      s.runner.providers.find((p) => normalizeAccountFailoverProvider(p.id) === target)
+        ?.capabilities ?? null
+    );
+  }, null);
   const savedAutoSetting = useOptionalSnapshotData(
     (s) => s.settings?.providers?.cliAutoUpdate?.[providerId]?.enabled ?? false,
     false,
   );
+  const online = useBrowserOnline();
+  const connectionLost = useLiveConnectionLost();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const hostKey = useConnectionStore((s) => s.hostInstanceId ?? "local");
+  const hostAvailable = online && !connectionLost;
+  const activeHostKey = useUpdateNoticeStore((s) => s.activeHostKey);
+  const deferredByItem = useUpdateNoticeStore((s) => s.deferredByItem);
+  const deferItem = useUpdateNoticeStore((s) => s.deferItem);
+  const clearItemDeferral = useUpdateNoticeStore((s) => s.clearItemDeferral);
+  const serverLookupSupported = descriptorCaps?.latestVersionCheck !== false;
+  const serverAutoUpdateSupported = descriptorCaps?.optInAutoUpdate === true;
   const cliUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_update");
   const globalAutoUpdateAvailable = isCapabilityAvailable(
     capabilities,
     "providers.cli_auto_update",
   );
-  const autoUpdateAvailable = globalAutoUpdateAvailable && descriptorOptInAutoUpdate !== false;
+  const autoUpdateAvailable = globalAutoUpdateAvailable && serverAutoUpdateSupported;
   const enabled = cliUpdateAvailable && installed;
 
   const { data, refetch, isFetching, error: loadError } = useProviderCliUpdate(providerId, enabled);
@@ -188,16 +220,39 @@ export function ProviderCliUpdateRow({
   const reinstallMutation = useReinstallAfRoot();
   const [reinstallingRoot, setReinstallingRoot] = useState<string | null>(null);
   const [consentOpen, setConsentOpen] = useState(false);
+  const [confirmInstallOpen, setConfirmInstallOpen] = useState(false);
   const [recheckingDomain, setRecheckingDomain] = useState<string | null>(null);
   const triggerLockRef = useRef(false);
   const toggleLockRef = useRef(false);
 
+  const summaryOnly = useCliUpdateSummaryOnly();
+  const isSameHost = activeHostKey === null || activeHostKey === hostKey;
+  if (
+    (confirmInstallOpen || consentOpen) &&
+    (summaryOnly ||
+      !hostAvailable ||
+      !isSameHost ||
+      viewOnly ||
+      !enabled ||
+      data?.installed === false)
+  ) {
+    setConfirmInstallOpen(false);
+    setConsentOpen(false);
+  }
+
   if (!enabled || data?.installed === false) return null;
 
+  const itemKey = `${hostKey}|cli:${providerId.trim().toLowerCase()}`;
   const isUpdating = data?.state === "updating" || triggerMutation.isPending;
   const lastUpdate = data?.lastUpdate ?? null;
   const checkStatus = resolveCheckStatus(data);
   const isUnsupportedMethod = checkStatus === "unsupported_install_method";
+  const latestVersion = data?.latestVersion?.trim() || null;
+  const isDeferredForVersion =
+    isSameHost &&
+    checkStatus === "update_available" &&
+    latestVersion !== null &&
+    deferredByItem[itemKey] === latestVersion;
   const autoUpdate = data?.autoUpdate ?? null;
   const autoEnabled = autoUpdate ? autoUpdate.enabled : savedAutoSetting;
   const deferText = deferReasonLabel(autoUpdate?.deferReason);
@@ -223,7 +278,29 @@ export function ProviderCliUpdateRow({
         : "skip";
 
   const handleManualUpdate = () => {
-    if (isUpdating || isUnsupportedMethod || triggerLockRef.current) return;
+    if (
+      !hostAvailable ||
+      viewOnly ||
+      !serverLookupSupported ||
+      isUpdating ||
+      isUnsupportedMethod ||
+      triggerLockRef.current
+    )
+      return;
+    setConfirmInstallOpen(true);
+  };
+
+  const handleConfirmManualUpdate = () => {
+    if (
+      !hostAvailable ||
+      viewOnly ||
+      !serverLookupSupported ||
+      isUpdating ||
+      isUnsupportedMethod ||
+      triggerLockRef.current
+    )
+      return;
+    setConfirmInstallOpen(false);
     triggerLockRef.current = true;
     triggerMutation.mutate(undefined, {
       onSettled: () => {
@@ -232,8 +309,17 @@ export function ProviderCliUpdateRow({
     });
   };
 
+  const handleToggleDefer = () => {
+    if (!latestVersion) return;
+    if (isDeferredForVersion) {
+      clearItemDeferral(itemKey);
+    } else {
+      deferItem(itemKey, latestVersion);
+    }
+  };
+
   const handleAutoToggleChange = (nextChecked: boolean) => {
-    if (autoUpdateMutation.isPending || toggleLockRef.current) return;
+    if (!hostAvailable || viewOnly || autoUpdateMutation.isPending || toggleLockRef.current) return;
     if (nextChecked) {
       if (isUnsupportedMethod) return;
       setConsentOpen(true);
@@ -248,7 +334,14 @@ export function ProviderCliUpdateRow({
   };
 
   const handleConfirmAutoEnable = () => {
-    if (autoUpdateMutation.isPending || toggleLockRef.current) return;
+    if (
+      !hostAvailable ||
+      viewOnly ||
+      isUnsupportedMethod ||
+      autoUpdateMutation.isPending ||
+      toggleLockRef.current
+    )
+      return;
     setConsentOpen(false);
     toggleLockRef.current = true;
     autoUpdateMutation.mutate(true, {
@@ -259,6 +352,7 @@ export function ProviderCliUpdateRow({
   };
 
   const handleReinstall = (root: string) => {
+    if (!hostAvailable || viewOnly || reinstallMutation.isPending) return;
     setReinstallingRoot(root);
     reinstallMutation.mutate(root, {
       onSettled: () => setReinstallingRoot((prev) => (prev === root ? null : prev)),
@@ -274,6 +368,75 @@ export function ProviderCliUpdateRow({
   };
 
   const displayName = providerLabel ?? providerId;
+  const summary = (
+    <div className="t-2xs flex flex-wrap items-center gap-[var(--s2u)] text-foreground">
+      <span className="font-medium">{showHeaderTitle ? `${displayName} CLI` : "CLI 업데이트"}</span>
+      {data?.currentVersion ? (
+        <span
+          className="font-mono text-muted-foreground"
+          data-testid={`provider-cli-current-version-${providerId}`}
+        >
+          {data.currentVersion}
+        </span>
+      ) : null}
+      {data ? (
+        !serverLookupSupported ? (
+          <span className="ink3" data-testid={`provider-cli-lookup-unsupported-${providerId}`}>
+            최신 버전 조회 미지원
+          </span>
+        ) : checkStatus === "unavailable" ? (
+          <span className="ink3" data-testid={`provider-cli-latest-unknown-${providerId}`}>
+            {checkStatusLabel(checkStatus, data.latestVersion)}
+          </span>
+        ) : (
+          <Badge
+            tone={checkStatusTone(checkStatus)}
+            data-testid={`provider-cli-check-status-${providerId}`}
+          >
+            {checkStatusLabel(checkStatus, data.latestVersion)}
+          </Badge>
+        )
+      ) : null}
+      {isUpdating ? (
+        <Badge tone="idle" data-testid={`provider-cli-updating-badge-${providerId}`}>
+          업데이트 중…
+        </Badge>
+      ) : lastUpdate ? (
+        <Badge
+          tone={outcomeTone(lastUpdate.outcome)}
+          data-testid={`provider-cli-outcome-badge-${providerId}`}
+        >
+          {outcomeLabel(lastUpdate.outcome)}
+        </Badge>
+      ) : null}
+    </div>
+  );
+
+  if (summaryOnly) {
+    return (
+      <div
+        className="min-w-0 space-y-[var(--s1_5u)] py-[var(--s3u)]"
+        data-check={`${providerId}-cli-update`}
+        data-testid={`provider-cli-update-row-${providerId}`}
+      >
+        {!hostAvailable || !isSameHost || loadError || !data ? (
+          <span className="t-2xs text-muted-foreground">
+            {displayName} CLI ·{" "}
+            {hostAvailable && isSameHost && !loadError ? "확인 중…" : "연결 후 다시 확인하세요"}
+          </span>
+        ) : (
+          <>
+            {summary}
+            {autoUpdateAvailable && (
+              <span className="t-2xs text-muted-foreground">
+                자동 업데이트 {autoEnabled ? "켜짐" : "꺼짐"}
+              </span>
+            )}
+          </>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -297,45 +460,7 @@ export function ProviderCliUpdateRow({
         )}
       </span>
       <div className="min-w-0 flex-1 space-y-[var(--s1_5u)]">
-        <div className="t-2xs flex flex-wrap items-center gap-[var(--s2u)] text-foreground">
-          <span className="font-medium">
-            {showHeaderTitle ? `${displayName} CLI` : "CLI 업데이트"}
-          </span>
-          {data?.currentVersion ? (
-            <span
-              className="font-mono text-muted-foreground"
-              data-testid={`provider-cli-current-version-${providerId}`}
-            >
-              {data.currentVersion}
-            </span>
-          ) : null}
-          {data ? (
-            checkStatus === "unavailable" ? (
-              <span className="ink3" data-testid={`provider-cli-latest-unknown-${providerId}`}>
-                {checkStatusLabel(checkStatus, data.latestVersion)}
-              </span>
-            ) : (
-              <Badge
-                tone={checkStatusTone(checkStatus)}
-                data-testid={`provider-cli-check-status-${providerId}`}
-              >
-                {checkStatusLabel(checkStatus, data.latestVersion)}
-              </Badge>
-            )
-          ) : null}
-          {isUpdating ? (
-            <Badge tone="idle" data-testid={`provider-cli-updating-badge-${providerId}`}>
-              업데이트 중…
-            </Badge>
-          ) : lastUpdate ? (
-            <Badge
-              tone={outcomeTone(lastUpdate.outcome)}
-              data-testid={`provider-cli-outcome-badge-${providerId}`}
-            >
-              {outcomeLabel(lastUpdate.outcome)}
-            </Badge>
-          ) : null}
-        </div>
+        {summary}
 
         {methodText || checkedAtText || data?.executablePath ? (
           <div
@@ -457,13 +582,20 @@ export function ProviderCliUpdateRow({
               aria-label={`${displayName} 자동 업데이트`}
               data-testid={`provider-cli-auto-toggle-${providerId}`}
               checked={autoEnabled}
-              disabled={autoUpdateMutation.isPending || (isUnsupportedMethod && !autoEnabled)}
+              disabled={
+                !hostAvailable ||
+                viewOnly ||
+                autoUpdateMutation.isPending ||
+                (isUnsupportedMethod && !autoEnabled)
+              }
               onCheckedChange={handleAutoToggleChange}
             />
           </div>
-        ) : globalAutoUpdateAvailable && descriptorOptInAutoUpdate === false ? (
+        ) : globalAutoUpdateAvailable && !serverAutoUpdateSupported ? (
           <div className="t-3xs ink3" data-testid={`provider-cli-auto-unsupported-${providerId}`}>
-            이 제공자는 자동 업데이트를 지원하지 않아 수동 업데이트만 사용할 수 있습니다.
+            {serverLookupSupported
+              ? "이 제공자는 자동 업데이트를 지원하지 않아 수동 업데이트만 사용할 수 있습니다."
+              : "이 제공자는 최신 버전 조회와 자동 업데이트를 지원하지 않습니다."}
           </div>
         ) : null}
 
@@ -570,7 +702,7 @@ export function ProviderCliUpdateRow({
                       <Button
                         size="xs"
                         variant="outline"
-                        disabled={reinstallMutation.isPending}
+                        disabled={!hostAvailable || viewOnly || reinstallMutation.isPending}
                         data-testid={`provider-cli-reinstall-btn-${providerId}-${idx}`}
                         onClick={() => handleReinstall(root)}
                       >
@@ -598,18 +730,28 @@ export function ProviderCliUpdateRow({
         <Button
           size="xs"
           variant="ghost"
-          disabled={isFetching || isUpdating}
+          disabled={!hostAvailable || !serverLookupSupported || isFetching || isUpdating}
           aria-label={`${displayName} 상태 새로고침`}
           data-testid={`provider-cli-refresh-btn-${providerId}`}
           onClick={() => void refetch()}
         >
           <RefreshCw className={cn("size-3.5", isFetching && "animate-spin")} aria-hidden="true" />
         </Button>
+        {checkStatus === "update_available" && latestVersion ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            data-testid={`provider-cli-later-btn-${providerId}`}
+            onClick={handleToggleDefer}
+          >
+            {isDeferredForVersion ? "알림 다시 켜기" : "나중에"}
+          </Button>
+        ) : null}
         {!isUnsupportedMethod ? (
           <Button
             size="xs"
             variant="outline"
-            disabled={isUpdating}
+            disabled={!hostAvailable || viewOnly || !serverLookupSupported || isUpdating}
             data-testid={`provider-cli-update-btn-${providerId}`}
             onClick={handleManualUpdate}
           >
@@ -622,6 +764,45 @@ export function ProviderCliUpdateRow({
           </Button>
         ) : null}
       </div>
+
+      <Dialog open={confirmInstallOpen} onOpenChange={setConfirmInstallOpen}>
+        <DialogContent data-testid={`provider-cli-confirm-install-dialog-${providerId}`}>
+          <DialogHeader>
+            <DialogTitle>{displayName} CLI 업데이트 확인</DialogTitle>
+            <DialogDescription>
+              {latestVersion
+                ? `현재 버전에서 ${latestVersion} 버전으로 업데이트를 진행합니다.`
+                : "공식 설치 경로를 통해 수동 업데이트를 진행합니다."}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-[var(--s2u)] text-[length:var(--t-ui)] text-muted-foreground">
+            <p>같은 CLI 실행 파일을 쓰는 모든 계정에 동시에 영향을 미칩니다.</p>
+            {data?.executablePath ? (
+              <code className="block max-w-full overflow-x-auto whitespace-nowrap font-mono text-[length:var(--t-3xs)] scroll-thin">
+                {data.executablePath}
+              </code>
+            ) : null}
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              data-testid={`provider-cli-confirm-install-cancel-${providerId}`}
+              onClick={() => setConfirmInstallOpen(false)}
+            >
+              취소
+            </Button>
+            <Button
+              type="button"
+              disabled={!hostAvailable || viewOnly || !serverLookupSupported || isUpdating}
+              data-testid={`provider-cli-confirm-install-confirm-${providerId}`}
+              onClick={handleConfirmManualUpdate}
+            >
+              업데이트 실행
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={consentOpen} onOpenChange={setConsentOpen}>
         <DialogContent data-testid={`provider-cli-auto-consent-dialog-${providerId}`}>
@@ -644,6 +825,9 @@ export function ProviderCliUpdateRow({
             </Button>
             <Button
               type="button"
+              disabled={
+                !hostAvailable || viewOnly || isUnsupportedMethod || autoUpdateMutation.isPending
+              }
               data-testid={`provider-cli-auto-consent-confirm-${providerId}`}
               onClick={handleConfirmAutoEnable}
             >

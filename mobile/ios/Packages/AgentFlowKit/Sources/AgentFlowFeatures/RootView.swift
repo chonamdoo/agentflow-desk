@@ -241,6 +241,7 @@ public struct RootView: View {
     @State private var sidebarSearching = false
     @State private var sidebarChoosingFor: SidebarProjectAction?
     @State private var sidebarPinErrorMessage: String?
+    @State private var hostCliUpdateAvailable = false
     @State private var overviewModel = OverviewPanelModel()
     @State private var overviewHostSwitcherPresented = false
     @State private var pendingOpenPairingFromHostSwitcher = false
@@ -366,7 +367,53 @@ public struct RootView: View {
         }
     }
 
+    private var isHostUnreachable: Bool {
+        let state = stores.connection.state
+        return state.activeProfile != nil
+            && !state.requiresRepair
+            && state.health == nil
+            && !state.isCheckingHealth
+            && state.errorMessage != nil
+    }
+
+    private var isHostReachableOnline: Bool {
+        stores.networkReachability.isOnline
+            && !stores.connection.state.requiresRepair
+            && !isHostUnreachable
+    }
+
     @MainActor
+    private func runAccountFailoverStream() async {
+        guard stores.shouldPoll, stores.connection.state.activeProfile != nil else { return }
+        for await event in stores.roomRealtimeClient.streamAccountFailoverEvents() {
+            stores.accountFailover.send(.receivedRealtime(event))
+        }
+    }
+
+    private var hostCliUpdateTaskId: String {
+        "\(stores.connection.state.activeProfile?.id ?? "")|\(stores.networkReachability.isOnline)|\(stores.connection.state.requiresRepair)|\(isHostUnreachable)|\(stores.appUpdates.state.alertsEnabled)|\(scenePhase == .active)"
+    }
+
+    @MainActor
+    private func refreshHostCliUpdateAvailability() async {
+        hostCliUpdateAvailable = false
+        guard stores.appUpdates.state.alertsEnabled,
+              isHostReachableOnline,
+              let requestedHostId = stores.connection.state.activeProfile?.id,
+              let workspace = stores.connection.state.workspace else {
+            return
+        }
+        let hasUpdate = await workspace.hasConfirmedCliUpdateForNotice()
+        guard !Task.isCancelled,
+              stores.appUpdates.state.alertsEnabled,
+              isHostReachableOnline,
+              stores.connection.state.activeProfile?.id == requestedHostId else {
+            hostCliUpdateAvailable = false
+            return
+        }
+        hostCliUpdateAvailable = hasUpdate
+    }
+
     private func handleInboxLoadingChanged(wasLoading: Bool, isLoading: Bool) {
         if wasLoading, !isLoading, inboxNeedsReload, stores.connection.state.activeProfile != nil {
             inboxNeedsReload = false
@@ -873,10 +920,7 @@ public struct RootView: View {
             stores.cancelApprovalDecisionsIfBlocked()
         }
         .task(id: hostResourcesStreamKey) {
-            guard stores.shouldPoll, stores.connection.state.activeProfile != nil else { return }
-            for await event in stores.roomRealtimeClient.streamAccountFailoverEvents() {
-                stores.accountFailover.send(.receivedRealtime(event))
-            }
+            await runAccountFailoverStream()
         }
         .task(id: "inbox-rt-\(stores.connection.state.activeProfile?.id ?? "")") {
             await runInboxStream()
@@ -897,6 +941,15 @@ public struct RootView: View {
             let offline = !isOnline || stores.connection.state.requiresRepair || stores.connection.state.activeProfile == nil
             stores.hostResources.send(.setOffline(offline))
         }
+        .task(id: hostCliUpdateTaskId) {
+            await refreshHostCliUpdateAvailability()
+        }
+        .modifier(
+            UpdateNoticeEnvironmentModifier(
+                hostCliUpdateAvailable: hostCliUpdateAvailable && stores.appUpdates.state.alertsEnabled && isHostReachableOnline,
+                isHostReachableOnline: isHostReachableOnline
+            )
+        )
         .onChange(of: stores.connection.state.requiresRepair) { _, requiresRepair in
             if requiresRepair {
                 stores.hostResources.send(.setOffline(true))
@@ -1108,6 +1161,8 @@ public struct RootView: View {
                     onPair: { router.isPairingPresented = true },
                     bots: stores.bots.state.bots,
                     confirmationsCount: stores.board.state.titleCount,
+                    isOnline: isHostReachableOnline,
+                    hasHostCliUpdate: hostCliUpdateAvailable,
                     onOpenBot: { bot in
                         stores.bots.send(.selectBot(bot.id))
                         router.selectedTab = .bots
@@ -1163,6 +1218,8 @@ public struct RootView: View {
                         onPair: { router.isPairingPresented = true },
                         bots: stores.bots.state.bots,
                         confirmationsCount: stores.board.state.titleCount,
+                        isOnline: isHostReachableOnline,
+                        hasHostCliUpdate: hostCliUpdateAvailable,
                         onOpenBot: { bot in
                             stores.bots.send(.selectBot(bot.id))
                             router.selectedTab = .bots
@@ -1255,7 +1312,10 @@ public struct RootView: View {
             pinErrorMessage: sidebarPinErrorMessage,
             onDismissPinError: { sidebarPinErrorMessage = nil },
             installedVersion: stores.appUpdates.state.installed.version,
-            availableUpdateVersion: stores.appUpdates.state.availableSnapshot?.latestVersion,
+            availableUpdateVersion: isHostReachableOnline && !(presentation == .rail && router.isViewingSettingsOrUpdates) && stores.appUpdates.state.showsHomeNotice
+                ? stores.appUpdates.state.availableSnapshot?.latestVersion
+                : nil,
+            hasUpdateNotice: isHostReachableOnline && !(presentation == .rail && router.isViewingSettingsOrUpdates) && stores.appUpdates.state.alertsEnabled && (stores.appUpdates.state.showsHomeNotice || hostCliUpdateAvailable),
             onOpenAppUpdates: {
                 layoutState.setLeftDrawerOpen(false)
                 router.push(.appUpdates)
@@ -2052,7 +2112,10 @@ public struct RootView: View {
             SettingsHub(
                 settings: settings,
                 router: router,
-                initialPage: route.initialPreference
+                initialPage: route.initialPreference,
+                appUpdates: stores.appUpdates,
+                isOnline: isHostReachableOnline,
+                hasHostCliUpdate: hostCliUpdateAvailable
             )
         case .personalDevice:
             SettingsPersonalDeviceGate(
@@ -2063,6 +2126,7 @@ public struct RootView: View {
             AppUpdateView(
                 store: stores.appUpdates,
                 isOnline: stores.networkReachability.isOnline,
+                connection: stores.connection,
                 onDismissAfterDefer: router.dismissal(for: route)
             )
         case .designReference(let reference):

@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { useLiveConnectionLost } from "@/lib/live-connection";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { clearDismissedUpdate, updatesKey, useUpdates } from "@/lib/updates";
 import { cn } from "@/lib/utils";
@@ -27,6 +28,7 @@ import {
   useBrowserOnline,
   useUpdateNoticeStore,
 } from "@/lib/web-update-policy";
+import { useConnectionStore } from "@/stores/connection";
 import { WebRefreshGuideDialog } from "./web-refresh-guide-dialog";
 
 export function WebUpdateCard({
@@ -44,11 +46,23 @@ export function WebUpdateCard({
   const snapshotServerVersion = useOptionalSnapshotData((s) => s.serverVersion, null);
   const settingsMode = useOptionalSnapshotData((s) => s.settings.updates.mode, "notify");
   const online = useBrowserOnline();
+  const connectionLost = useLiveConnectionLost();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const hostKey = useConnectionStore((s) => s.hostInstanceId ?? "local");
+  const hostOnline = online && !connectionLost;
+  const deferredByItem = useUpdateNoticeStore((s) => s.deferredByItem);
+  const activeHostKey = useUpdateNoticeStore((s) => s.activeHostKey);
   const deferredVersion = useUpdateNoticeStore((s) => s.deferredVersion);
   const lastSuccess = useUpdateNoticeStore((s) => s.lastSuccess);
   const checkFailure = useUpdateNoticeStore((s) => s.checkFailure);
   const deferVersion = useUpdateNoticeStore((s) => s.deferVersion);
   const clearDeferral = useUpdateNoticeStore((s) => s.clearDeferral);
+  const isSameHost = activeHostKey === null || activeHostKey === hostKey;
+  const effectiveDeferred = isSameHost
+    ? (deferredByItem[`${hostKey}|app`] ?? deferredByItem.app ?? deferredVersion)
+    : null;
+  const effectiveLastSuccess = isSameHost ? lastSuccess : null;
+  const effectiveCheckFailure = isSameHost ? checkFailure : null;
   const recordSuccess = useUpdateNoticeStore((s) => s.recordSuccess);
   const recordFailure = useUpdateNoticeStore((s) => s.recordFailure);
   const clearFailure = useUpdateNoticeStore((s) => s.clearFailure);
@@ -73,12 +87,12 @@ export function WebUpdateCard({
     webBundleVersion,
     snapshotServerVersion,
     status,
-    lastSuccess,
+    lastSuccess: effectiveLastSuccess,
     checkError: queryErrorMessage,
-    checkFailure,
+    checkFailure: effectiveCheckFailure,
     isChecking: isChecking || isQueryFetching,
-    online,
-    deferredVersion,
+    online: hostOnline,
+    deferredVersion: effectiveDeferred,
     noticesEnabled: settingsMode !== "off",
   });
 
@@ -98,9 +112,10 @@ export function WebUpdateCard({
   };
 
   const handleCheckUpdates = async () => {
-    if (isQueryFetching) return;
+    if (!hostOnline || viewOnly || isDisabled || isQueryFetching) return;
     const token = coordinatorRef.current.start();
     if (token === null) return;
+    const requestHostKey = hostKey;
     setIsChecking(true);
     clearFailure();
     focusStatusBody();
@@ -108,6 +123,10 @@ export function WebUpdateCard({
       await queryClient.cancelQueries({ queryKey: updatesKey });
       const next: UpdateStatus = await client.getUpdates({ refresh: true });
       if (!coordinatorRef.current.finish(token)) return;
+      if ((useConnectionStore.getState().hostInstanceId ?? "local") !== requestHostKey) {
+        setIsChecking(false);
+        return;
+      }
       queryClient.setQueryData(updatesKey, next);
       if (!next.error && next.latest !== null && isStrictSemver(next.latest)) {
         recordSuccess({
@@ -119,6 +138,10 @@ export function WebUpdateCard({
       setIsChecking(false);
     } catch (error) {
       if (!coordinatorRef.current.finish(token)) return;
+      if ((useConnectionStore.getState().hostInstanceId ?? "local") !== requestHostKey) {
+        setIsChecking(false);
+        return;
+      }
       recordFailure(
         error instanceof Error ? error.message : String(error),
         status?.checkedAt ?? null,
@@ -145,7 +168,7 @@ export function WebUpdateCard({
     evaluation.phase !== "checking" &&
     evaluation.phase !== "offline" &&
     !queryErrorMessage &&
-    !checkFailure;
+    !effectiveCheckFailure;
   const phase = notConfigured ? "not-configured" : evaluation.phase;
   const isAvailable = phase === "available";
   const isCurrent = phase === "current";
@@ -393,7 +416,7 @@ export function WebUpdateCard({
               variant="action"
               size="lg"
               data-testid="web-update-check-btn"
-              disabled={isDisabled}
+              disabled={!hostOnline || isDisabled || viewOnly}
               onClick={() => void handleCheckUpdates()}
               className="min-h-[var(--sz-control-lg)] gap-[var(--s2_5u)] rounded-[var(--r-lg)] px-[var(--s4u)] text-[length:var(--t-body)] font-semibold"
             >
@@ -428,6 +451,10 @@ export function WebUpdateCard({
 export function WebUpdateSection() {
   const { settings, updateAsync, isPending: savingSettings } = useSettings();
   const queryClient = useQueryClient();
+  const online = useBrowserOnline();
+  const connectionLost = useLiveConnectionLost();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const hostOnline = online && !connectionLost;
   const { t } = useI18n();
   const noticesOn = settings.updates.mode !== "off";
 
@@ -456,7 +483,7 @@ export function WebUpdateSection() {
           aria-label={t("settings.updates.noticeToggleLabel")}
           data-testid="web-update-notice-toggle"
           checked={noticesOn}
-          disabled={savingSettings}
+          disabled={savingSettings || viewOnly || !hostOnline}
           onCheckedChange={handleNoticeToggle}
         />
       </div>

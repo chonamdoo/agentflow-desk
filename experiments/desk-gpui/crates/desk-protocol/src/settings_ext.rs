@@ -1377,6 +1377,8 @@ pub struct UpdateStatusResponse {
     pub warning: Option<String>,
     #[serde(default)]
     pub check_configured: Option<bool>,
+    #[serde(default)]
+    pub cli_update_summary: Vec<af_protocol::provider_cli_update::ProviderCliUpdateSummaryItem>,
 }
 
 impl UpdateStatusResponse {

@@ -468,7 +468,7 @@ export const enSettings = {
   "settings.updates.deferredCopy": "The update notice is hidden during this session.",
   "settings.updates.noticeToggleLabel": "New version notice",
   "settings.updates.noticeToggleHelp":
-    "Shows a notice above Settings when a new version is available.",
+    "Shows a single dot next to Settings when a new version is confirmed.",
   "settings.updates.guideTitle": "Web update",
   "settings.updates.guideChannel": "Web browser · {version}",
   "settings.updates.guideStep1": "Save any in-progress edits and check running tasks.",

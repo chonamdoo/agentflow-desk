@@ -410,6 +410,57 @@
           ]
         }
       }
+    },
+    {
+      "id": "update_notice_dot",
+      "label": "Update Notice Dot",
+      "forbidden_suffixes": [
+        "UpdateNoticeDot",
+        "update_notice_dot"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/ui/update-notice-dot.tsx",
+          "symbol": "UpdateNoticeDot",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/ui/update-notice-dot.tsx"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/app_updates.rs",
+          "symbol": "render_update_notice_dot",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/app_updates.rs"
+          ]
+        },
+        "ios": {
+          "canonical_path": "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/NaraUpdateNoticeDot.swift",
+          "symbol": "NaraUpdateNoticeDot",
+          "search_roots": [
+            "mobile/ios/Packages/AgentFlowKit/Sources"
+          ],
+          "exclude_prefixes": [
+            "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem"
+          ]
+        },
+        "android": {
+          "canonical_path": "mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/components/nara/NaraUpdateNoticeDot.kt",
+          "symbol": "NaraUpdateNoticeDot",
+          "search_roots": [
+            "mobile/android/app/src/main",
+            "mobile/android/core"
+          ],
+          "exclude_prefixes": [
+            "mobile/android/core/designsystem"
+          ]
+        }
+      }
     }
   ]
 }

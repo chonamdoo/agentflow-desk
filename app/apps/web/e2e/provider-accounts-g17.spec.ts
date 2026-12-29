@@ -211,8 +211,8 @@ test("G-17 & #1989 multi-account UI: real af-desk-server isolated profiles, alia
     await page.getByTestId("provider-tab-cli-updates").click();
     await expect(page.getByTestId("provider-cli-updates-tab")).toBeVisible();
     await page.goto(`${baseUrl}/settings/network`);
-    await page.getByTestId("updates-to-cli-updates-link").click();
-    await expect(page).toHaveURL(/\/settings\/providers\?tab=cli-updates/);
+    await expect(page.getByTestId("provider-cli-updates-panel")).toBeVisible();
+    await page.goto(`${baseUrl}/settings/providers?tab=cli-updates`);
     await expect(page.getByTestId("provider-cli-updates-tab")).toBeVisible();
     await page.getByTestId("provider-tab-accounts").click();
 

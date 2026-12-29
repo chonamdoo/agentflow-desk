@@ -621,14 +621,25 @@ pub fn render_provider_cli_update_row(
         || state.cli_update_triggering.contains(provider_id);
     let check_status = resolve_check_status(status);
     let is_unsupported = check_status == ProviderCliUpdateCheckStatus::UnsupportedInstallMethod;
-    let (check_label, check_tone) =
-        check_status_label_and_tone(check_status, status.latest_version.as_deref(), lang);
+    let lookup_supported = state.provider_supports_cli_lookup(provider_id);
+    let auto_update_supported =
+        state.cli_auto_update_available && state.provider_supports_cli_auto_update(provider_id);
+    let (check_label, check_tone) = if !lookup_supported {
+        (
+            lang.text("최신 버전 조회 미지원", "Latest version lookup unsupported")
+                .to_string(),
+            StatusTone::Idle,
+        )
+    } else {
+        check_status_label_and_tone(check_status, status.latest_version.as_deref(), lang)
+    };
     let auto_update = status.auto_update.as_ref();
     let auto_enabled = auto_update
         .map(|a| a.enabled)
         .or_else(|| state.cli_auto_update_settings.get(provider_id).copied())
         .unwrap_or(false);
     let auto_saving = state.cli_auto_update_saving.contains(provider_id);
+    let install_confirm_pending = state.cli_update_pending_confirm.as_deref() == Some(provider_id);
     let consent_pending = state.cli_auto_update_pending_consent.as_deref() == Some(provider_id);
     let error_text = state.cli_update_errors.get(provider_id).map(String::as_str);
     let reinstalling_root = state.cli_reinstalling_root.as_deref();
@@ -696,10 +707,11 @@ pub fn render_provider_cli_update_row(
         title_group = title_group.child(status_pill(palette, "●", label, tone));
     }
 
-    let mut actions = render_wrap_row_tight().child({
+    let mut actions = render_wrap_row_tight();
+    if lookup_supported {
         let cb = on_action.clone();
         let pid = provider_id.to_string();
-        cli_small_btn(
+        actions = actions.child(cli_small_btn(
             palette,
             ("provider-cli-refresh-btn", idx),
             lang.text("상태 새로고침", "Refresh status"),
@@ -708,10 +720,10 @@ pub fn render_provider_cli_update_row(
                     cb(ProviderSettingsAction::ReloadProviderCliUpdate(pid.clone()));
                 }
             },
-        )
-    });
+        ));
+    }
 
-    if !is_updating && !is_unsupported {
+    if lookup_supported && !is_updating && !is_unsupported {
         let cb = on_action.clone();
         let pid = provider_id.to_string();
         actions = actions.child(cli_small_btn(
@@ -719,7 +731,7 @@ pub fn render_provider_cli_update_row(
             ("provider-cli-update-btn", idx),
             lang.text("CLI 업데이트", "Update CLI"),
             move || {
-                cb(ProviderSettingsAction::TriggerProviderCliUpdate(
+                cb(ProviderSettingsAction::RequestProviderCliUpdateConfirm(
                     pid.clone(),
                 ))
             },
@@ -742,6 +754,97 @@ pub fn render_provider_cli_update_row(
         .flex_col()
         .gap(px(space::S2U))
         .child(header);
+
+    if install_confirm_pending && lookup_supported && !is_updating && !is_unsupported {
+        let (confirm_bg, confirm_fg) = primary_action_style(palette, true);
+        let cb_cancel = on_action.clone();
+        let cb_confirm = on_action.clone();
+        let pid = provider_id.to_string();
+        let version_line = lang_format!(
+            lang,
+            "현재 {} → 대상 {}",
+            "Current {} → Target {}",
+            status.current_version.as_deref().unwrap_or("?"),
+            status.latest_version.as_deref().unwrap_or("?")
+        );
+        let mut confirm_box = div()
+            .w_full()
+            .p(px(space::S2_5U))
+            .rounded(px(radius::SM))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .flex()
+            .flex_col()
+            .gap(px(space::S1_5U))
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text_primary))
+                    .child(lang_format!(
+                        lang,
+                        "{} CLI 업데이트 확인",
+                        "Confirm {} CLI update",
+                        provider_label.unwrap_or(provider_id)
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.text_secondary))
+                    .child(version_line),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.text_secondary))
+                    .child(lang.text(
+                        "같은 CLI 실행 파일을 쓰는 모든 계정에 동시에 영향을 미칩니다.",
+                        "This affects every account using the same CLI executable.",
+                    )),
+            );
+        if let Some(exec_path) = status.executable_path.as_deref().filter(|s| !s.is_empty()) {
+            confirm_box = confirm_box.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child(exec_path.to_string()),
+            );
+        }
+        confirm_box = confirm_box.child(
+            render_wrap_row_tight()
+                .child(cli_small_btn(
+                    palette,
+                    ("provider-cli-install-cancel", idx),
+                    lang.text("취소", "Cancel"),
+                    move || {
+                        cb_cancel(ProviderSettingsAction::CancelProviderCliUpdateConfirm);
+                    },
+                ))
+                .child(
+                    div()
+                        .id(("provider-cli-install-confirm", idx))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(confirm_bg)
+                        .text_size(px(type_scale::XS3))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(confirm_fg)
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| {
+                            cb_confirm(ProviderSettingsAction::TriggerProviderCliUpdate(
+                                pid.clone(),
+                            ));
+                        })
+                        .child(lang.text("업데이트 실행", "Run update")),
+                ),
+        );
+        container = container.child(confirm_box);
+    }
 
     let mut meta_parts: Vec<String> = Vec::new();
     if let Some(method) = install_method_label(status.install_method.as_deref(), lang) {
@@ -878,7 +981,7 @@ pub fn render_provider_cli_update_row(
         );
     }
 
-    if state.cli_auto_update_available {
+    if auto_update_supported {
         let subtitle = if is_unsupported {
             if auto_enabled {
                 lang.text("지원하지 않는 설치 방식입니다. 동의를 철회(끄기)할 수 있습니다.", "This install method isn't supported. You can withdraw your consent (turn off).")

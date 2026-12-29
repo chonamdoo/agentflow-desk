@@ -20,7 +20,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SidebarTasks, SOURCES;
     "long-text", LongText, long_text, || sv(&["Nara", LONG_SIDEBAR_ERROR]), None;
     "capability-hidden", Typical, capability_hidden, || sv(&["run-rev-1", "!id:af-run-reviewers", "!id:af-run-review-independence", "!text:단일 리뷰"]), None;
     "reviewers-enabled", Typical, reviewers_enabled, || sv(&["run-rev-1", "id:af-run-reviewers", "id:af-run-review-independence", "단일 리뷰"]), None;
-    "update-notice", Typical, update_notice, || sv(&["Nara", "id:sidebar-update-notice", "새 버전 1.1.0"]), None;
+    "update-notice", Typical, update_notice, || sv(&["Nara", "id:sidebar-update-notice"]), None;
 );
 
 fn noop_callbacks() -> SidebarCallbacks {
