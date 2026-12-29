@@ -11163,11 +11163,12 @@ pub fn spawn_session_turn_with_provenance(
             Path::new(&preferred_cwd),
             completion_check_start_fp.as_ref(),
         );
-        let cli = match ProviderCli::resolve(
+        let cli = match ProviderCli::resolve_for_project(
             &state.env,
             provider,
             &data_dir,
             Path::new(&preferred_cwd),
+            session.project_id.as_deref(),
         ) {
             Ok(cli) => {
                 cli.with_project_ci_env(&db, session.project_id.as_deref())
@@ -12220,10 +12221,22 @@ pub fn spawn_session_turn_with_provenance(
                 has_one_shot_quotes || turn_material.is_some(),
             )
         });
+        let runtime_launch_override = crate::providers::runtime_settings::resolve_runtime_launch(
+            &data_dir,
+            &crate::agy_account::resolve_user_home_dir(&data_dir),
+            provider,
+            session.project_id.as_deref(),
+        );
         let launched_transport = match launch_session_turn(
             first_launch_prompt.as_deref().unwrap_or(&effective_prompt),
         ) {
-            Ok(transport) => transport.with_trace(&trace),
+            Ok(transport) => {
+                let traced = transport.with_trace(&trace);
+                match runtime_launch_override.as_ref() {
+                    Some(rt) => traced.with_runtime_launch(rt),
+                    None => traced,
+                }
+            }
             Err(err) => {
                 if let Some(active_mcp) = session_work_items_mcp {
                     active_mcp.close().await;

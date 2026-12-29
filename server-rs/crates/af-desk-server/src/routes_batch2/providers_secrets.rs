@@ -300,6 +300,7 @@ fn is_direct_api_account(account: &Value) -> bool {
 }
 
 pub mod direct_api;
+pub mod runtime_settings;
 
 pub async fn handle(
     method: &Method,
@@ -389,6 +390,67 @@ pub async fn handle(
                     validate_create_provider_account_profile_input(ctx.data_dir, &body)
                 {
                     return Some(profile_dir_error_response(err, ctx));
+                }
+                if body.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir") {
+                    let candidate_raw = body
+                        .get("profileDir")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| {
+                            let id = body
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("pending-account");
+                            crate::providers::runtime_settings::default_profile_dir_for_account(id)
+                        });
+                    let provider_kind = body
+                        .get("providerKind")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let accounts_raw = match run_db(ctx.db, |db| db.list_provider_accounts()).await
+                    {
+                        Ok(list) => list,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    };
+                    let existing =
+                        crate::providers::runtime_settings::snapshot_accounts_from_values(
+                            &accounts_raw,
+                        );
+                    let rt_file = crate::providers::runtime_settings::load_runtime_settings_file(
+                        ctx.data_dir,
+                    );
+                    let mut extra_cfg = BTreeMap::new();
+                    for (pid, cfg) in &rt_file.global {
+                        if let Some(ref dir) = cfg.config_dir {
+                            extra_cfg.insert(pid.clone(), dir.clone());
+                        }
+                    }
+                    for (project_id, proj_map) in &rt_file.projects {
+                        for (pid, cfg) in proj_map {
+                            if let Some(ref dir) = cfg.config_dir {
+                                extra_cfg.insert(format!("{project_id}:{pid}"), dir.clone());
+                            }
+                        }
+                    }
+                    let issues = crate::providers::runtime_settings::validate_profile_dir_conflicts(
+                        ctx.data_dir,
+                        &resolve_user_home_dir(ctx.data_dir),
+                        body.get("id").and_then(Value::as_str),
+                        &provider_kind,
+                        &candidate_raw,
+                        &existing,
+                        &extra_cfg,
+                    );
+                    if let Some(first) = issues.first() {
+                        return Some(json_error_opts(
+                            StatusCode::CONFLICT,
+                            &first.code,
+                            &first.message,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
                 }
                 let res = run_db(ctx.db, move |db| db.create_provider_account(&body)).await;
                 Some(match res {
@@ -1022,29 +1084,113 @@ pub async fn handle(
                     if is_direct_api_account(&existing) {
                         return Some(direct_api::patch(ctx, serial, id, existing, body).await);
                     }
-                    if detect_current_host_kind() == "cloud_vm"
-                        && let Some(raw_val) = body.get("profileDir")
-                        && !raw_val.is_null()
-                    {
-                        let Some(raw_dir) = raw_val.as_str() else {
-                            return Some(profile_dir_error_response(
-                                ProfileDirError::Invalid("profileDir must be a string".to_string()),
-                                ctx,
+                    if let Some(raw_val) = body.get("profileDir") {
+                        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+                            return Some(json_error_opts(
+                                StatusCode::FORBIDDEN,
+                                "owner_required",
+                                "Only the Nara owner can modify account profile directories.",
+                                ctx.csp_host,
+                                ctx.skip_csp,
                             ));
-                        };
-                        match resolve_isolated_profile_components(ctx.data_dir, raw_dir) {
-                            Ok((_, rel_components))
-                                if rel_components.len() >= 2 && rel_components[0] == "profiles" => {
-                            }
-                            Ok(_) => {
+                        }
+                        if !raw_val.is_null() {
+                            let Some(raw_dir) = raw_val.as_str() else {
                                 return Some(profile_dir_error_response(
                                     ProfileDirError::Invalid(
-                                        "On cloud_vm hosts, profileDir must be strictly beneath data_dir/profiles/".to_string(),
+                                        "profileDir must be a string".to_string(),
                                     ),
                                     ctx,
                                 ));
+                            };
+                            if !raw_dir.trim().is_empty() {
+                                let (_, rel_components) = match resolve_isolated_profile_components(
+                                    ctx.data_dir,
+                                    raw_dir,
+                                ) {
+                                    Ok(pair) => pair,
+                                    Err(err) => return Some(profile_dir_error_response(err, ctx)),
+                                };
+                                if detect_current_host_kind() == "cloud_vm"
+                                    && (rel_components.len() < 2 || rel_components[0] != "profiles")
+                                {
+                                    return Some(profile_dir_error_response(
+                                        ProfileDirError::Invalid(
+                                            "On cloud_vm hosts, profileDir must be strictly beneath data_dir/profiles/".to_string(),
+                                        ),
+                                        ctx,
+                                    ));
+                                }
+                                let provider_kind = existing
+                                    .get("providerKind")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                if SupportedProvider::from_id(provider_kind)
+                                    .is_ok_and(SupportedProvider::requires_exact_profile_dir)
+                                    && (rel_components.len() != 2
+                                        || rel_components[0] != "profiles"
+                                        || id != rel_components[1].to_string_lossy().as_ref())
+                                {
+                                    return Some(profile_dir_error_response(
+                                        ProfileDirError::Invalid(
+                                            "Expected profiles/<account-id>".to_string(),
+                                        ),
+                                        ctx,
+                                    ));
+                                }
+                                if let Err(err) = verify_existing_profile_components(
+                                    ctx.data_dir,
+                                    &rel_components,
+                                ) {
+                                    return Some(profile_dir_error_response(err, ctx));
+                                }
+                                let accounts_raw =
+                                    match run_db(ctx.db, |db| db.list_provider_accounts()).await {
+                                        Ok(list) => list,
+                                        Err(err) => return Some(db_error_response(err, &b1)),
+                                    };
+                                let existing_accounts =
+                                    crate::providers::runtime_settings::snapshot_accounts_from_values(
+                                        &accounts_raw,
+                                    );
+                                let rt_file =
+                                    crate::providers::runtime_settings::load_runtime_settings_file(
+                                        ctx.data_dir,
+                                    );
+                                let mut extra_cfg = BTreeMap::new();
+                                for (pid, cfg) in &rt_file.global {
+                                    if let Some(ref dir) = cfg.config_dir {
+                                        extra_cfg.insert(pid.clone(), dir.clone());
+                                    }
+                                }
+                                for (project_id, proj_map) in &rt_file.projects {
+                                    for (pid, cfg) in proj_map {
+                                        if let Some(ref dir) = cfg.config_dir {
+                                            extra_cfg
+                                                .insert(format!("{project_id}:{pid}"), dir.clone());
+                                        }
+                                    }
+                                }
+                                let issues =
+                                    crate::providers::runtime_settings::validate_profile_dir_conflicts(
+                                        ctx.data_dir,
+                                        &resolve_user_home_dir(ctx.data_dir),
+                                        Some(&id),
+                                        provider_kind,
+                                        raw_dir,
+                                        &existing_accounts,
+                                        &extra_cfg,
+                                    );
+                                if let Some(first) = issues.first() {
+                                    return Some(json_error_opts(
+                                        StatusCode::CONFLICT,
+                                        &first.code,
+                                        &first.message,
+                                        ctx.csp_host,
+                                        ctx.skip_csp,
+                                    ));
+                                }
                             }
-                            Err(err) => return Some(profile_dir_error_response(err, ctx)),
                         }
                     }
                     let api_key = match take_patch_api_key(&mut body) {
@@ -2275,6 +2421,9 @@ pub async fn handle(
         let mut parts = rest.splitn(2, '/');
         let raw_id = parts.next().unwrap_or_default().to_string();
         let subpath = parts.next();
+        if raw_id == "runtime-settings" {
+            return Some(runtime_settings::handle(method, subpath, ctx).await);
+        }
         if subpath == Some("update") && matches!(*method, Method::GET | Method::POST) {
             let Ok(provider) = SupportedProvider::from_id(&raw_id) else {
                 return Some(json_error_opts(

@@ -1662,6 +1662,67 @@ impl DeskDb {
                         params![v.as_str(), now, aid],
                     )?;
                 }
+                if let Some(raw_dir_val) = patch_clone.get("profileDir") {
+                    let isolation = existing
+                        .get("profileIsolation")
+                        .and_then(Value::as_str)
+                        .unwrap_or("host_default");
+                    if isolation != "isolated_dir" {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_profile_dir",
+                            message: "profileDir can only be updated on isolated_dir accounts."
+                                .to_string(),
+                        });
+                    }
+                    let next_dir = match raw_dir_val {
+                        Value::Null => format!("profiles/{aid}"),
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                format!("profiles/{aid}")
+                            } else {
+                                trimmed.to_string()
+                            }
+                        }
+                        _ => {
+                            return Err(DbError::InvalidInput {
+                                code: "invalid_profile_dir",
+                                message: "profileDir must be a string or null".to_string(),
+                            });
+                        }
+                    };
+                    let cand_parts = normalize_profile_dir_key(self.data_dir(), &next_dir);
+                    if !cand_parts.is_empty() {
+                        let mut stmt = tx.prepare(
+                            "SELECT profile_dir FROM provider_accounts
+                             WHERE archived_at IS NULL
+                               AND id != ?1
+                               AND profile_isolation = 'isolated_dir'
+                               AND profile_dir IS NOT NULL",
+                        )?;
+                        let existing_dirs = stmt.query_map([&aid], |r| r.get::<_, String>(0))?;
+                        for row in existing_dirs {
+                            let other_raw = row?;
+                            let other_parts = normalize_profile_dir_key(self.data_dir(), &other_raw);
+                            if !other_parts.is_empty()
+                                && (cand_parts == other_parts
+                                    || cand_parts.starts_with(&other_parts)
+                                    || other_parts.starts_with(&cand_parts))
+                            {
+                                return Err(DbError::Conflict {
+                                    code: "profile_dir_conflict",
+                                    message:
+                                        "Profile directory is already assigned to another account."
+                                            .to_string(),
+                                });
+                            }
+                        }
+                    }
+                    tx.execute(
+                        "UPDATE provider_accounts SET profile_dir = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![next_dir, now, aid],
+                    )?;
+                }
                 let _ = append_providers_updated_on_conn(
                     tx,
                     &ProvidersUpdatedDbEvent {

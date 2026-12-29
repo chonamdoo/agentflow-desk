@@ -98,6 +98,7 @@ import {
   type LoginStartOutcome,
   ProviderLoginDialog,
 } from "./provider-login-dialog";
+import { ProviderRuntimeSettings } from "./provider-runtime-settings";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
 export { formatIsolatedLoginCommand };
@@ -108,7 +109,7 @@ const BILLING_COPY: Record<BillingInactiveState, MessageKey> = {
   continues: "settings.autoRotate.billingContinues",
 };
 
-export type ProviderSettingsTab = "accounts" | "cli-updates";
+export type ProviderSettingsTab = "accounts" | "cli-updates" | "runtime";
 
 function verificationStatusLabel(item: ProviderAccountWithStatus): string {
   const vs = item.status.verificationState;
@@ -1002,9 +1003,24 @@ export function ProviderAccountsSettings({
         >
           CLI 업데이트
         </Button>
+        <Button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "runtime"}
+          variant={activeTab === "runtime" ? "default" : "ghost"}
+          size="sm"
+          data-testid="provider-tab-runtime"
+          onClick={() => setActiveTab("runtime")}
+        >
+          실행 설정
+        </Button>
       </div>
 
-      {activeTab === "cli-updates" ? (
+      {activeTab === "runtime" ? (
+        <div data-testid="provider-runtime-tab">
+          <ProviderRuntimeSettings />
+        </div>
+      ) : activeTab === "cli-updates" ? (
         <div data-testid="provider-cli-updates-tab">
           {cliUpdatesSlot ?? (
             <SettingsSection
