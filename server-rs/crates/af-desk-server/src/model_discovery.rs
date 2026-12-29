@@ -3664,13 +3664,16 @@ mod tests {
         let data_dir = root.join("data");
         let home_dir = root.join("home");
         let empty_bin = root.join("empty-bin");
-        let decoy_home = root.join("decoy-home");
-        let decoy_bin = decoy_home.join(".local/bin");
+        let decoy_bin = home_dir.join(".local/bin");
         let decoy_hit = root.join("decoy.hit");
         fs::create_dir_all(&data_dir).expect("data");
         fs::create_dir_all(&home_dir).expect("home");
         fs::create_dir_all(&empty_bin).expect("empty bin");
         fs::create_dir_all(&decoy_bin).expect("decoy bin");
+        assert!(
+            std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+            "parent test process must have non-secret CARGO_MANIFEST_DIR for env_clear check"
+        );
         for bin in ["claude", "codex", "agy", "grok"] {
             write_exec(
                 &decoy_bin.join(bin),
@@ -3749,7 +3752,7 @@ mod tests {
         write_exec(
             &populated_bin.join("codex"),
             &format!(
-                "#!/bin/sh\nif [ -n \"${{AFDESK_TEST_DISCOVERY_BIN_CODEX:-}}\" ] || [ -n \"${{AGY_HOME:-}}\" ]; then echo leaked > '{}'; exit 99; fi\nif [ \"$PATH\" != '{}' ]; then echo \"badpath=$PATH\" > '{}'; exit 98; fi\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"userAgent\":\"mock\"}}}}' ;;\n    *\"\\\"method\\\":\\\"account/read\\\"\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{{\"account\":{{\"type\":\"chatgpt\",\"planType\":\"plus\"}}}}}}' ;;\n    *\"\\\"method\\\":\\\"account/rateLimits/read\\\"\"*) echo '{{\"id\":43,\"result\":{{\"ordinaryUsageAllowed\":true,\"rateLimits\":{{\"limitId\":\"codex\",\"primary\":{{\"usedPercent\":12,\"windowDurationMins\":300,\"resetsAt\":4102444800}}}}}}}}'; break ;;\n    *\"\\\"id\\\":2\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"data\":[{{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"isDefault\":true}}],\"nextCursor\":null}}}}' ; break ;;\n  esac\ndone\n",
+                "#!/bin/sh\nif [ -n \"${{CARGO_MANIFEST_DIR:-}}\" ] || [ -n \"${{AFDESK_TEST_DISCOVERY_BIN_CODEX:-}}\" ] || [ -n \"${{AGY_HOME:-}}\" ]; then echo leaked > '{}'; exit 99; fi\nif [ \"$PATH\" != '{}' ]; then echo \"badpath=$PATH\" > '{}'; exit 98; fi\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"userAgent\":\"mock\"}}}}' ;;\n    *\"\\\"method\\\":\\\"account/read\\\"\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{{\"account\":{{\"type\":\"chatgpt\",\"planType\":\"plus\"}}}}}}' ;;\n    *\"\\\"method\\\":\\\"account/rateLimits/read\\\"\"*) echo '{{\"id\":43,\"result\":{{\"ordinaryUsageAllowed\":true,\"rateLimits\":{{\"limitId\":\"codex\",\"primary\":{{\"usedPercent\":12,\"windowDurationMins\":300,\"resetsAt\":4102444800}}}}}}}}'; break ;;\n    *\"\\\"id\\\":2\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"data\":[{{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"isDefault\":true}}],\"nextCursor\":null}}}}' ; break ;;\n  esac\ndone\n",
                 env_leak_marker.display(),
                 populated_bin.display(),
                 env_leak_marker.display()
