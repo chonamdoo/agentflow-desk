@@ -254,7 +254,17 @@ async fn remote_work_disabled_by_default_fails_closed() {
     for (method, path, payload) in [
         ("GET", "/api/remote-work/status", None),
         ("GET", "/api/remote-work/plans", None),
+        ("POST", "/api/remote-work/plans", Some(json!({}))),
+        ("POST", "/api/remote-work/cloud-plans", Some(json!({}))),
+        (
+            "POST",
+            "/api/remote-work/plans/plan-disabled/revoke",
+            Some(json!({})),
+        ),
         ("GET", "/api/remote-work/leases", None),
+        ("POST", "/api/remote-work/leases", Some(json!({}))),
+        ("POST", "/api/remote-work/cloud-leases", Some(json!({}))),
+        ("GET", "/api/remote-work/leases/lease-disabled", None),
         (
             "POST",
             "/api/remote-work/leases/lease-disabled/stop",
@@ -274,6 +284,29 @@ async fn remote_work_disabled_by_default_fails_closed() {
         );
         assert_eq!(
             body["error"]["reason"], "disabled",
+            "{method} {path}: {body}"
+        );
+    }
+
+    for (method, path, payload) in [
+        ("GET", "/api/remote-work/nonexistent", None),
+        ("DELETE", "/api/remote-work/status", None),
+        ("POST", "/api/remote-work/status", Some(json!({}))),
+        ("GET", "/api/remote-work/cloud-plans", None),
+        ("GET", "/api/remote-work/cloud-leases", None),
+        ("POST", "/api/remote-work/plans//revoke", Some(json!({}))),
+        ("POST", "/api/remote-work/leases/a/b/stop", Some(json!({}))),
+        ("GET", "/api/remote-work/leases/", None),
+        ("GET", "/api/remote-work/leases/lease-1/extra", None),
+    ] {
+        let (status, body) = owner_http(port, method, path, payload.as_ref()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");
+        assert_eq!(
+            body["error"]["code"], "not_found",
+            "{method} {path}: {body}"
+        );
+        assert_eq!(
+            body["error"]["message"], "Not found",
             "{method} {path}: {body}"
         );
     }
