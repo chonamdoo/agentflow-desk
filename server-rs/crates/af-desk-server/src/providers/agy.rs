@@ -368,6 +368,12 @@ impl ProviderAdapter for AgyAdapter {
             env_agy_home.as_deref(),
             Some(input.account),
         );
+        let assessment = assess_agy_account_profile(
+            input.data_dir,
+            &input.env.home,
+            env_agy_home.as_deref(),
+            Some(input.account),
+        );
         let agy_path = PathBuf::from(&resolved.agy_home);
         let isolated = resolved
             .env
@@ -381,22 +387,22 @@ impl ProviderAdapter for AgyAdapter {
         } else {
             crate::agy_account::is_agy_dir_initialized(&agy_path, crate::agy_account::AgyDir::Host)
         };
+        let isolation_status = Some(assessment.isolation_status.as_str().to_string());
+        let identity_source = Some(assessment.identity_source.as_str().to_string());
         let snapshot = if !initialized {
             crate::provider_secrets_store::AccountProbeSnapshot {
                 auth_state: "needs_login".to_string(),
                 last_checked_at: af_desk_db::write::now_iso(),
                 error_message: Some(if isolated {
-                    "이 계정의 격리 로그인 명령을 복사해 다시 로그인해 주세요".to_string()
+                    "격리 프로필 다중 로그인 검증이 완료되지 않았습니다 (이 컴퓨터에서 연결 확인)"
+                        .to_string()
                 } else {
                     "Antigravity 로그인이 필요합니다".to_string()
                 }),
                 quota_status: Some("manual_only".to_string()),
                 verification_state: Some("needs_login".to_string()),
-                isolation_status: Some(if isolated {
-                    "isolated_verified".to_string()
-                } else {
-                    "host_shared".to_string()
-                }),
+                isolation_status,
+                identity_source,
                 failure_class: Some("cli_auth_expired".to_string()),
                 ..crate::provider_secrets_store::AccountProbeSnapshot::default()
             }
@@ -404,15 +410,16 @@ impl ProviderAdapter for AgyAdapter {
             crate::provider_secrets_store::AccountProbeSnapshot {
                 auth_state: "unknown".to_string(),
                 last_checked_at: af_desk_db::write::now_iso(),
-                error_message: Some("세션 시작 시 인증 확인 (자동 사용량 조회 미지원)".to_string()),
-                quota_status: Some("manual_only".to_string()),
-                verification_state: Some("unverified".to_string()),
-                isolation_status: Some(if isolated {
-                    "isolated_verified".to_string()
+                error_message: Some(if isolated {
+                    "격리 프로필 신원 확인 및 계정별 사용량 조회가 아직 검증되지 않았습니다"
+                        .to_string()
                 } else {
-                    "host_shared".to_string()
+                    "세션 시작 시 인증 확인 (자동 사용량 조회 미지원)".to_string()
                 }),
-                identity_source: Some("none".to_string()),
+                quota_status: Some("manual_only".to_string()),
+                verification_state: Some(assessment.verification_state.as_str().to_string()),
+                isolation_status,
+                identity_source,
                 ..crate::provider_secrets_store::AccountProbeSnapshot::default()
             }
         };
@@ -467,6 +474,12 @@ impl ProviderAdapter for AgyAdapter {
         )
     }
 
+    fn clear_account_state(&self, _data_dir: &Path, account_id: &str) {
+        GLOBAL_AGY_QUOTA_CACHE
+            .provenance()
+            .bump_generation(account_id);
+    }
+
     fn build_login_command_payload(
         &self,
         account_id: &str,
@@ -478,10 +491,10 @@ impl ProviderAdapter for AgyAdapter {
         let mut argv = Vec::with_capacity(1 + desc.setup.login_args.len());
         argv.push(desc.binary_name);
         argv.extend_from_slice(desc.setup.login_args);
-        let env_key = desc.account_env.profile_dir.env_var_name();
         if let Some(pdir) = validated_profile_dir {
             let dir = pdir.display().to_string();
             let env = crate::agy_account::isolated_profile_env(pdir);
+            let env_keys: Vec<&str> = env.keys().map(String::as_str).collect();
             let args = crate::agy_account::isolated_acp_args(pdir)?;
             argv.extend(args.iter().map(String::as_str));
             let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
@@ -503,7 +516,7 @@ impl ProviderAdapter for AgyAdapter {
                 "accountId": account_id,
                 "command": command,
                 "argv": argv,
-                "envKeys": [env_key],
+                "envKeys": env_keys,
                 "env": env,
                 "cwd": dir,
                 "profileDir": dir,
@@ -517,11 +530,12 @@ impl ProviderAdapter for AgyAdapter {
             env_agy_home.as_deref(),
             None,
         );
+        let env_keys: Vec<&str> = resolved.env.keys().map(String::as_str).collect();
         Some(json!({
             "accountId": account_id,
             "command": login_command,
             "argv": argv,
-            "envKeys": [env_key],
+            "envKeys": env_keys,
             "env": resolved.env,
             "cwd": resolved.agy_home,
             "profileDir": resolved.agy_home,
@@ -2564,5 +2578,203 @@ done\n"
                 "{failing:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn agy_route_probe_never_claims_isolated_verified_and_uses_assessment_truth() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("af-agy-probe-truth-{nanos}"));
+        let data_dir = root.join("data");
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        let fake_agy = bin_dir.join("agy");
+        fs::write(&fake_agy, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = super::SetupProbeEnv::for_isolated_path(
+            bin_dir,
+            home_dir.clone(),
+            Duration::from_secs(2),
+        );
+        let iso_acc = serde_json::json!({
+            "id": "agy-iso-a",
+            "providerKind": "agy",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/agy-iso-a",
+            "enabled": true,
+        });
+        let uninit = super::SupportedProvider::Agy
+            .probe_subscription_account_for_route(&crate::providers::RouteSubscriptionProbeInput {
+                account: &iso_acc,
+                data_dir: &data_dir,
+                env: &env,
+                profile_dir: None,
+                previous_snapshot: None,
+                quota_status: None,
+                refresh_token: false,
+            })
+            .await
+            .expect("agy route probe outcome")
+            .snapshot;
+        assert_eq!(uninit.auth_state, "needs_login");
+        assert_eq!(uninit.verification_state.as_deref(), Some("needs_login"));
+        assert_eq!(uninit.isolation_status.as_deref(), Some("unsupported"));
+        assert_eq!(uninit.identity_source.as_deref(), Some("none"));
+        assert_eq!(uninit.quota_status.as_deref(), Some("manual_only"));
+
+        let profile = data_dir.join("profiles/agy-iso-a");
+        let state = crate::agy_account::isolated_acp_home(&profile)
+            .unwrap()
+            .join(crate::agy_account::REVIEW_APP_DATA_DIR);
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("installation_id"), "fixture-id").unwrap();
+        let missing_profile = super::SupportedProvider::Agy
+            .probe_subscription_account_for_route(&crate::providers::RouteSubscriptionProbeInput {
+                account: &iso_acc,
+                data_dir: &data_dir,
+                env: &env,
+                profile_dir: Some(&profile),
+                previous_snapshot: None,
+                quota_status: None,
+                refresh_token: false,
+            })
+            .await
+            .expect("agy route probe outcome")
+            .snapshot;
+        assert_eq!(missing_profile.auth_state, "needs_login");
+        assert_eq!(
+            missing_profile.isolation_status.as_deref(),
+            Some("unsupported")
+        );
+        fs::create_dir_all(&profile).unwrap();
+        let init = super::SupportedProvider::Agy
+            .probe_subscription_account_for_route(&crate::providers::RouteSubscriptionProbeInput {
+                account: &iso_acc,
+                data_dir: &data_dir,
+                env: &env,
+                profile_dir: Some(&profile),
+                previous_snapshot: None,
+                quota_status: None,
+                refresh_token: false,
+            })
+            .await
+            .expect("agy route probe outcome")
+            .snapshot;
+        assert_eq!(init.auth_state, "unknown");
+        assert_eq!(init.verification_state.as_deref(), Some("unsupported"));
+        assert_eq!(init.isolation_status.as_deref(), Some("unsupported"));
+        assert_eq!(init.identity_source.as_deref(), Some("none"));
+        assert_eq!(init.quota_status.as_deref(), Some("manual_only"));
+
+        let host_acc = serde_json::json!({
+            "id": "default:agy",
+            "providerKind": "agy",
+            "source": af_protocol::providers::AccountSource::HostLogin.as_str(),
+            "authMode": "subscription_cli",
+            "profileIsolation": "host_default",
+            "enabled": true,
+        });
+        let host_dir = home_dir.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&host_dir).unwrap();
+        fs::write(host_dir.join("settings.json"), "{}").unwrap();
+        let host_snap = super::SupportedProvider::Agy
+            .probe_subscription_account_for_route(&crate::providers::RouteSubscriptionProbeInput {
+                account: &host_acc,
+                data_dir: &data_dir,
+                env: &env,
+                profile_dir: None,
+                previous_snapshot: None,
+                quota_status: None,
+                refresh_token: false,
+            })
+            .await
+            .expect("agy host probe outcome")
+            .snapshot;
+        assert_eq!(host_snap.auth_state, "unknown");
+        assert_eq!(host_snap.verification_state.as_deref(), Some("unverified"));
+        assert_eq!(host_snap.isolation_status.as_deref(), Some("host_shared"));
+        assert_eq!(host_snap.identity_source.as_deref(), Some("none"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agy_login_payload_env_keys_match_env_and_clear_account_state_isolates_accounts() {
+        use crate::providers::ProviderAdapter;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("af-agy-login-clear-{nanos}"));
+        let data_dir = root.join("data");
+        let profile = data_dir.join("profiles/agy-iso-1");
+        fs::create_dir_all(&profile).unwrap();
+
+        let payload = super::AgyAdapter
+            .build_login_command_payload("agy-iso-1", &data_dir, Some(&profile))
+            .expect("isolated agy login payload");
+        assert_eq!(
+            payload["envKeys"],
+            serde_json::json!([
+                crate::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV,
+                "AGY_HOME",
+                "HOME",
+            ])
+        );
+        let args = payload["argv"].as_array().expect("argv array");
+        assert!(args.iter().any(|v| v == "--gemini-dir"));
+        assert!(args.iter().any(|v| v == "--app-data-dir"));
+
+        let cache = super::process_agy_auth_records();
+        let id_a = format!("agy-clear-a-{nanos}");
+        let id_b = format!("agy-clear-b-{nanos}");
+        let before_a = cache.current_generation(&id_a);
+        let before_b = cache.current_generation(&id_b);
+        cache.acp_sessions().record_connected(
+            &format!("sess-a-{nanos}"),
+            crate::agy_account::AgyAcpConnectionBinding {
+                account_id: id_a.clone(),
+                auth_generation: before_a,
+                profile_fingerprint: "fp-a".to_string(),
+                identity: None,
+            },
+            Some("resume-a".to_string()),
+        );
+        cache.acp_sessions().record_connected(
+            &format!("sess-b-{nanos}"),
+            crate::agy_account::AgyAcpConnectionBinding {
+                account_id: id_b.clone(),
+                auth_generation: before_b,
+                profile_fingerprint: "fp-b".to_string(),
+                identity: None,
+            },
+            Some("resume-b".to_string()),
+        );
+
+        super::AgyAdapter.clear_account_state(&data_dir, &id_a);
+        assert_eq!(cache.current_generation(&id_a), before_a + 1);
+        assert_eq!(cache.current_generation(&id_b), before_b);
+        assert!(
+            cache
+                .acp_sessions()
+                .is_session_invalidated(&format!("sess-a-{nanos}"), &id_a)
+        );
+        assert!(
+            !cache
+                .acp_sessions()
+                .is_session_invalidated(&format!("sess-b-{nanos}"), &id_b)
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

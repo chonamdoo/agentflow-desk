@@ -4322,7 +4322,8 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
             )
             .as_str()
         });
-    let isolation_status = stored
+    let account_caps = crate::providers::account_capabilities_for_provider_id(provider_kind);
+    let raw_isolation_status = stored
         .and_then(|s| s.isolation_status.as_deref())
         .unwrap_or_else(|| {
             if account.get("profileIsolation").and_then(Value::as_str) == Some("host_default") {
@@ -4331,6 +4332,15 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
                 "unverified"
             }
         });
+    let isolation_status = if account.get("profileIsolation").and_then(Value::as_str)
+        == Some("isolated_dir")
+        && !account_caps.isolated_multi_profile
+        && raw_isolation_status == "isolated_verified"
+    {
+        "unsupported"
+    } else {
+        raw_isolation_status
+    };
     let identity_source = stored
         .and_then(|s| s.identity_source.as_deref())
         .unwrap_or("none");
@@ -4429,9 +4439,7 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
     json!({
         "id": account_id,
         "account": account,
-        "accountCapabilities": crate::providers::account_capabilities_for_provider_id(
-            provider_kind,
-        ),
+        "accountCapabilities": account_caps,
         "status": {
             "accountId": account_id,
             "authState": auth_state,
@@ -9616,5 +9624,55 @@ exit 1
 
         let _ = db.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrap_provider_account_clamps_stale_isolated_verified_when_descriptor_disables_multi_profile()
+    {
+        let mut probes_map = std::collections::BTreeMap::new();
+        probes_map.insert(
+            "agy-stale".to_string(),
+            super::AccountProbeSnapshot {
+                auth_state: "unknown".to_string(),
+                verification_state: Some("unverified".to_string()),
+                isolation_status: Some("isolated_verified".to_string()),
+                identity_source: Some("none".to_string()),
+                quota_status: Some("manual_only".to_string()),
+                ..super::AccountProbeSnapshot::default()
+            },
+        );
+        let status_ctx = super::AccountStatusContext {
+            secrets_map: std::collections::BTreeMap::new(),
+            direct_ready: std::collections::HashSet::new(),
+            probes_map,
+            windows_by_account: std::collections::HashMap::new(),
+            window_meta: std::collections::HashMap::new(),
+            account_generations: std::collections::HashMap::new(),
+            usage_snapshots: std::collections::HashMap::new(),
+        };
+        let account = json!({
+            "id": "agy-stale",
+            "providerKind": "agy",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/agy-stale",
+            "enabled": true,
+            "archivedAt": serde_json::Value::Null,
+        });
+        let wrapped = super::wrap_provider_account_with_status(account, &status_ctx);
+        assert_eq!(wrapped["status"]["isolationStatus"], "unsupported");
+        assert_eq!(
+            wrapped["accountCapabilities"]["isolatedMultiProfile"],
+            false
+        );
+        assert_eq!(wrapped["accountCapabilities"]["individualLogout"], false);
+        assert_eq!(
+            wrapped["accountCapabilities"]["concurrentMultiAccount"],
+            false
+        );
+        assert_eq!(
+            wrapped["accountCapabilities"]["perAccountUsageSource"],
+            false
+        );
     }
 }
