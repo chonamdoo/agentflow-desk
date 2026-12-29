@@ -4,7 +4,14 @@ import { startE2eServer } from "./support/server";
 
 type ApiFn = <T>(path: string, data?: unknown, method?: string) => Promise<T>;
 
-async function seedDrawer(api: ApiFn, repoPath: string) {
+interface SeededDrawer {
+  botNames: string[];
+  roomTitle: string;
+  projectId: string;
+  sessionIds: string[];
+}
+
+async function seedDrawer(api: ApiFn, repoPath: string): Promise<SeededDrawer> {
   const model = { provider: "claude", model: discoveredModel };
   await api(
     "/settings",
@@ -17,25 +24,27 @@ async function seedDrawer(api: ApiFn, repoPath: string) {
   await api("/setup/complete", {});
 
   const botIds: string[] = [];
+  const botNames: string[] = [];
   for (let i = 1; i <= 3; i += 1) {
+    const displayName = `아주긴한글이름의테스트봇${i}`;
     const { bot } = await api<{ bot: { botId: string } }>("/bots", {
-      displayName: `아주긴한글이름의테스트봇${i}`,
+      displayName,
       slug: `drawer-bot-${i}`,
       role: "assistant",
       autonomyLevel: 0,
     });
     botIds.push(bot.botId);
+    botNames.push(displayName);
   }
-  await api("/bots/rooms", {
-    title: "긴한글이름공동작업그룹방테스트",
-    memberBotIds: botIds,
-  });
+  const roomTitle = "긴한글이름공동작업그룹방테스트";
+  await api("/bots/rooms", { title: roomTitle, memberBotIds: botIds });
 
   const { project } = await api<{ project: { id: string } }>("/projects", {
     source: { type: "local", path: repoPath },
   });
+  const sessionIds: string[] = [];
   for (let i = 1; i <= 14; i += 1) {
-    await api("/sessions", {
+    const started = await api<{ sessionId: string }>("/sessions", {
       projectId: project.id,
       ...model,
       role: "agent",
@@ -44,12 +53,45 @@ async function seedDrawer(api: ApiFn, repoPath: string) {
       purpose: `모바일 서랍 긴 목록 검증 대화 ${String(i).padStart(2, "0")}`,
       input: { text: `seed ${i}` },
     });
+    sessionIds.push(started.sessionId);
   }
+  return { botNames, roomTitle, projectId: project.id, sessionIds };
 }
 
-async function setVisualViewport(page: Page, height: number | null, offsetTop = 0) {
+async function waitSeededDrawer(drawer: Locator, seeded: SeededDrawer) {
+  const bots = drawer.getByTestId("sidebar-bots-section");
+  for (const name of seeded.botNames) {
+    await expect(bots.getByText(name, { exact: true })).toBeVisible();
+  }
+  await expect(
+    drawer.getByTestId("sidebar-rooms-section").getByText(seeded.roomTitle, { exact: true }),
+  ).toBeVisible();
+
+  const expectedIds = [...seeded.sessionIds].sort();
+  const taskLinks = drawer
+    .getByTestId(`sidebar-project-tasks-${seeded.projectId}`)
+    .locator('a[data-testid^="sidebar-project-task-"]');
+  await expect
+    .poll(async () =>
+      (
+        await taskLinks.evaluateAll((els) =>
+          els.map((el) =>
+            (el.getAttribute("data-testid") ?? "").replace("sidebar-project-task-", ""),
+          ),
+        )
+      ).sort(),
+    )
+    .toEqual(expectedIds);
+}
+
+async function setVisualViewport(
+  page: Page,
+  height: number | null,
+  offsetTop = 0,
+  eventName: "resize" | "scroll" = "resize",
+) {
   await page.evaluate(
-    ({ h, top }) => {
+    ({ h, top, ev }) => {
       const win = window as unknown as {
         __fakeVv: EventTarget & { height: number; offsetTop: number };
         __kbSim: boolean;
@@ -57,14 +99,40 @@ async function setVisualViewport(page: Page, height: number | null, offsetTop = 
       win.__kbSim = h !== null;
       win.__fakeVv.height = h ?? window.innerHeight;
       win.__fakeVv.offsetTop = h !== null ? top : 0;
-      win.__fakeVv.dispatchEvent(new Event("resize"));
+      win.__fakeVv.dispatchEvent(new Event(ev));
     },
-    { h: height, top: offsetTop },
+    { h: height, top: offsetTop, ev: eventName },
   );
 }
 
-async function measureDrawer(page: Page) {
-  return page.evaluate(() => {
+async function requireBox(locator: Locator, label: string) {
+  const box = await locator.boundingBox();
+  if (!box) throw new Error(`${label} box missing`);
+  return box;
+}
+
+async function dispatchWheelAndWaitFrames(page: Page, x: number, y: number, deltaY: number) {
+  await page.evaluate((expectedDelta) => {
+    const win = window as unknown as { __wheelSettled?: Promise<number> };
+    win.__wheelSettled = new Promise<number>((resolve) => {
+      const onWheel = (event: WheelEvent) => {
+        if (event.deltaY !== expectedDelta) return;
+        window.removeEventListener("wheel", onWheel, true);
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(event.deltaY)));
+      };
+      window.addEventListener("wheel", onWheel, { capture: true, passive: true });
+    });
+  }, deltaY);
+  await page.mouse.move(x, y);
+  await page.mouse.wheel(0, deltaY);
+  const receivedDelta = await page.evaluate(
+    () => (window as unknown as { __wheelSettled: Promise<number> }).__wheelSettled,
+  );
+  expect(receivedDelta).toBe(deltaY);
+}
+
+async function measureDrawer(page: Page, projectId: string) {
+  return page.evaluate((pid) => {
     const drawer = document.querySelector<HTMLElement>('[data-testid="mobile-nav"]');
     const aside = drawer?.querySelector<HTMLElement>('[data-testid="app-sidebar"]');
     const header = drawer?.querySelector<HTMLElement>('[data-testid="sidebar-pinned-header"]');
@@ -84,6 +152,8 @@ async function measureDrawer(page: Page) {
       return {
         top: round(b.top),
         bottom: round(b.bottom),
+        left: round(b.left),
+        right: round(b.right),
         width: round(b.width),
         height: round(b.height),
       };
@@ -114,14 +184,17 @@ async function measureDrawer(page: Page) {
       .map((el) => el.getAttribute("data-testid") ?? el.tagName);
 
     const firstRow = vp.querySelector<HTMLElement>('[data-testid="sidebar-tree-root"] a');
-    const lastRow =
-      Array.from(vp.querySelectorAll<HTMLElement>("[data-sidebar-row]")).at(-1) ?? null;
-    const drawerCs = getComputedStyle(drawer);
+    const sessionLinks = Array.from(
+      vp.querySelectorAll<HTMLAnchorElement>(
+        `[data-testid="sidebar-project-tasks-${pid}"] a[data-testid^="sidebar-project-task-"]`,
+      ),
+    );
+    const lastSession = sessionLinks.at(-1) ?? null;
     const asideCs = getComputedStyle(aside);
     const vpCs = getComputedStyle(vp);
 
     return {
-      drawerCss: { top: drawerCs.top, height: drawerCs.height, maxHeight: drawerCs.maxHeight },
+      innerWidth: window.innerWidth,
       asidePadBottom: parseFloat(asideCs.paddingBottom),
       asidePadTop: parseFloat(asideCs.paddingTop),
       drawer: box(drawer),
@@ -138,28 +211,31 @@ async function measureDrawer(page: Page) {
       },
       nestedScroll,
       firstVisible: insideVp(firstRow),
-      lastVisible: insideVp(lastRow),
-      lastHit: hit(lastRow),
+      firstHit: hit(firstRow),
+      lastSessionTestId: lastSession?.getAttribute("data-testid") ?? null,
+      lastVisible: insideVp(lastSession),
+      lastHit: hit(lastSession),
     };
-  });
+  }, projectId);
 }
 
-async function requireBox(locator: Locator, label: string) {
-  const box = await locator.boundingBox();
-  if (!box) throw new Error(`${label} box missing`);
-  return box;
-}
-
-async function expectPinnedScroll(page: Page, label: string, minPadBottom: number) {
-  const vp = page.getByTestId("mobile-nav").locator('[data-slot="scroll-area-viewport"]');
+async function expectPinnedScroll(
+  page: Page,
+  seeded: SeededDrawer,
+  label: string,
+  minPadBottom: number,
+) {
+  const drawer = page.getByTestId("mobile-nav");
+  await waitSeededDrawer(drawer, seeded);
+  const vp = drawer.locator('[data-slot="scroll-area-viewport"]');
   await vp.evaluate((el) => {
     el.scrollTop = 0;
   });
-  const top = await measureDrawer(page);
+  const top = await measureDrawer(page, seeded.projectId);
   await vp.evaluate((el) => {
     el.scrollTop = el.scrollHeight;
   });
-  const bot = await measureDrawer(page);
+  const bot = await measureDrawer(page, seeded.projectId);
 
   for (const [phase, m] of [
     ["top", top],
@@ -174,6 +250,26 @@ async function expectPinnedScroll(page: Page, label: string, minPadBottom: numbe
     });
     expect(m.vpScroll.h, `${label} ${phase} list must overflow`).toBeGreaterThan(m.vpScroll.ch);
     expect(m.nestedScroll, `${label} ${phase} nested scroll`).toEqual([]);
+    expect(m.drawer.left, `${label} ${phase} drawer left`).toBeGreaterThanOrEqual(-0.5);
+    expect(m.drawer.right, `${label} ${phase} drawer right`).toBeLessThanOrEqual(
+      m.innerWidth + 0.5,
+    );
+    expect(m.header.left, `${label} ${phase} header left`).toBeGreaterThanOrEqual(
+      m.drawer.left - 0.5,
+    );
+    expect(m.header.right, `${label} ${phase} header right`).toBeLessThanOrEqual(
+      m.drawer.right + 0.5,
+    );
+    expect(m.footer.left, `${label} ${phase} footer left`).toBeGreaterThanOrEqual(
+      m.drawer.left - 0.5,
+    );
+    expect(m.footer.right, `${label} ${phase} footer right`).toBeLessThanOrEqual(
+      m.drawer.right + 0.5,
+    );
+    expect(m.header.top, `${label} ${phase} header top`).toBeGreaterThanOrEqual(m.drawer.top - 0.5);
+    expect(m.footer.bottom, `${label} ${phase} footer bottom`).toBeLessThanOrEqual(
+      m.drawer.bottom + 0.5,
+    );
     expect(m.close.hit, `${label} ${phase} close hit`).toBe(true);
     expect(m.close.width, `${label} ${phase} close width`).toBeGreaterThanOrEqual(44);
     expect(m.close.height, `${label} ${phase} close height`).toBeGreaterThanOrEqual(44);
@@ -183,18 +279,19 @@ async function expectPinnedScroll(page: Page, label: string, minPadBottom: numbe
     expect(m.asidePadBottom, `${label} ${phase} bottom margin`).toBeGreaterThanOrEqual(
       minPadBottom,
     );
-    expect(m.header.top, `${label} ${phase} header top`).toBeGreaterThanOrEqual(m.drawer.top - 0.5);
-    expect(m.footer.bottom, `${label} ${phase} footer bottom`).toBeLessThanOrEqual(
-      m.drawer.bottom + 0.5,
-    );
   }
 
   expect(top.header, `${label} header fixed`).toEqual(bot.header);
   expect(top.footer, `${label} footer fixed`).toEqual(bot.footer);
   expect(top.firstVisible, `${label} first item reachable`).toBe(true);
-  expect(bot.lastVisible, `${label} last item reachable`).toBe(true);
-  expect(bot.lastHit, `${label} last item hit`).toBe(true);
-  return top;
+  expect(top.firstHit, `${label} first item hit`).toBe(true);
+  expect(bot.lastSessionTestId, `${label} bottom item is seeded session`).toBeTruthy();
+  expect(
+    seeded.sessionIds.map((id) => `sidebar-project-task-${id}`),
+    `${label} bottom session belongs to seed`,
+  ).toContain(bot.lastSessionTestId);
+  expect(bot.lastVisible, `${label} last session reachable`).toBe(true);
+  expect(bot.lastHit, `${label} last session hit`).toBe(true);
 }
 
 test("mobile drawer keeps header/settings pinned with one scroll area, locks background scroll, and fits landscape keyboard (#4313)", async ({
@@ -247,11 +344,23 @@ test("mobile drawer keeps header/settings pinned with one scroll area, locks bac
 
   try {
     await page.goto(server.launchUrl);
-    await seedDrawer(api, server.repo);
+    const seeded = await seedDrawer(api, server.repo);
     await page.goto(`${server.url}/inbox`);
     await expect(page.getByTestId("mobile-nav-button")).toBeVisible();
 
     const drawer = page.getByTestId("mobile-nav");
+    const openDrawer = async () => {
+      await page.getByTestId("mobile-nav-button").tap();
+      await expect(drawer).toBeVisible();
+      await drawer.evaluate(async (el) => {
+        await Promise.all(
+          el
+            .getAnimations()
+            .filter((a) => a.playState === "running")
+            .map((a) => a.finished.catch(() => undefined)),
+        );
+      });
+    };
     const closeDrawer = async () => {
       await drawer.getByTestId("mobile-nav-close").tap();
       await expect(drawer).toHaveCount(0);
@@ -262,11 +371,10 @@ test("mobile drawer keeps header/settings pinned with one scroll area, locks bac
       ["280x653-folded", 280, 653],
     ] as const) {
       await page.setViewportSize({ width, height });
-      await page.getByTestId("mobile-nav-button").tap();
-      await expect(drawer).toBeVisible();
+      await openDrawer();
       await drawer.getByTestId("sidebar-tools-btn").tap();
       await expect(drawer.getByTestId("sidebar-tools-panel")).toBeVisible();
-      await expectPinnedScroll(page, label, 12);
+      await expectPinnedScroll(page, seeded, label, 12);
       await closeDrawer();
     }
 
@@ -283,8 +391,8 @@ test("mobile drawer keeps header/settings pinned with one scroll area, locks bac
     });
     expect(bgScrollable, "background inbox must be scrollable").toBe(true);
 
-    await page.getByTestId("mobile-nav-button").tap();
-    await expect(drawer).toBeVisible();
+    await openDrawer();
+    await waitSeededDrawer(drawer, seeded);
 
     const vp = drawer.locator('[data-slot="scroll-area-viewport"]');
     await vp.evaluate((el) => {
@@ -294,61 +402,75 @@ test("mobile drawer keeps header/settings pinned with one scroll area, locks bac
     const headerBox = await requireBox(drawer.getByTestId("sidebar-pinned-header"), "header");
     const overlayBox = await requireBox(page.locator('[data-slot="sheet-overlay"]'), "overlay");
 
-    await page.mouse.move(vpBox.x + vpBox.width / 2, vpBox.y + vpBox.height / 2);
-    await page.mouse.wheel(0, 400);
+    await dispatchWheelAndWaitFrames(
+      page,
+      vpBox.x + vpBox.width / 2,
+      vpBox.y + vpBox.height / 2,
+      400,
+    );
     await expect.poll(() => vp.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
 
     await vp.evaluate((el) => {
       el.scrollTop = el.scrollHeight;
     });
-    await page.mouse.wheel(0, 800);
-    await page.mouse.move(headerBox.x + headerBox.width / 2, headerBox.y + headerBox.height / 2);
-    await page.mouse.wheel(0, 500);
-    await page.mouse.move(
+    await dispatchWheelAndWaitFrames(
+      page,
+      vpBox.x + vpBox.width / 2,
+      vpBox.y + vpBox.height / 2,
+      800,
+    );
+    await dispatchWheelAndWaitFrames(
+      page,
+      headerBox.x + headerBox.width / 2,
+      headerBox.y + headerBox.height / 2,
+      500,
+    );
+    await dispatchWheelAndWaitFrames(
+      page,
       overlayBox.x + overlayBox.width - 5,
       overlayBox.y + overlayBox.height / 2,
+      500,
     );
-    await page.mouse.wheel(0, 500);
 
-    await expect
-      .poll(() =>
-        page.evaluate(() => ({
-          locked: document.body.getAttribute("data-scroll-locked"),
-          bodyOverflow: getComputedStyle(document.body).overflow,
-          docTop: document.documentElement.scrollTop,
-          bgTop:
-            document.querySelector<HTMLElement>('[data-testid="inbox-scroll"]')?.scrollTop ?? -1,
-        })),
-      )
-      .toEqual({ locked: "1", bodyOverflow: "hidden", docTop: 0, bgTop: 0 });
+    const bgWhileOpen = await page.evaluate(() => ({
+      locked: document.body.getAttribute("data-scroll-locked"),
+      bodyOverflow: getComputedStyle(document.body).overflow,
+      docTop: document.documentElement.scrollTop,
+      bgTop: document.querySelector<HTMLElement>('[data-testid="inbox-scroll"]')?.scrollTop ?? -1,
+    }));
+    expect(bgWhileOpen).toEqual({ locked: "1", bodyOverflow: "hidden", docTop: 0, bgTop: 0 });
 
     await closeDrawer();
     const inboxBox = await requireBox(inboxScroll, "inbox scroll");
-    await page.mouse.move(inboxBox.x + inboxBox.width / 2, inboxBox.y + inboxBox.height / 2);
-    await page.mouse.wheel(0, 400);
-    await expect.poll(() => inboxScroll.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+    await dispatchWheelAndWaitFrames(
+      page,
+      inboxBox.x + inboxBox.width / 2,
+      inboxBox.y + inboxBox.height / 2,
+      400,
+    );
+    expect(await inboxScroll.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
     await inboxScroll.evaluate((el) => {
       el.scrollTop = 0;
       el.querySelector("[data-probe-spacer]")?.remove();
     });
 
     await page.setViewportSize({ width: 844, height: 390 });
-    await page.getByTestId("mobile-nav-button").tap();
-    await expect(drawer).toBeVisible();
-    for (const [label, kbHeight, offsetTop] of [
-      ["landscape-kb-200-top0", 200, 0],
-      ["landscape-kb-200-top16", 200, 16],
-    ] as const) {
-      await setVisualViewport(page, kbHeight, offsetTop);
-      await expect(drawer).toHaveAttribute("data-keyboard-open", "true");
-      const measured = await expectPinnedScroll(page, label, 8);
-      expect(measured.drawerCss, `${label} css`).toEqual({
-        top: `${offsetTop}px`,
-        height: `${kbHeight}px`,
-        maxHeight: `${kbHeight}px`,
-      });
-    }
-    await setVisualViewport(page, null);
+    await openDrawer();
+
+    await setVisualViewport(page, 200, 0, "resize");
+    await expect(drawer).toHaveAttribute("data-keyboard-open", "true");
+    await expect(drawer).toHaveCSS("height", "200px");
+    await expect(drawer).toHaveCSS("max-height", "200px");
+    await expect(drawer).toHaveCSS("top", "0px");
+    await expectPinnedScroll(page, seeded, "landscape-kb-200-top0", 8);
+
+    await setVisualViewport(page, 200, 16, "scroll");
+    await expect(drawer).toHaveCSS("height", "200px");
+    await expect(drawer).toHaveCSS("max-height", "200px");
+    await expect(drawer).toHaveCSS("top", "16px");
+    await expectPinnedScroll(page, seeded, "landscape-kb-200-top16", 8);
+
+    await setVisualViewport(page, null, 0, "resize");
     await expect(drawer).not.toHaveAttribute("data-keyboard-open", "true");
     await closeDrawer();
   } finally {
