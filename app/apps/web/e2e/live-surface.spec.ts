@@ -250,7 +250,7 @@ test("live-surface REST, WS binary frame and control/input roundtrip, and mobile
 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/sessions/${sessionId}`);
-    await expect(page.getByText("Describe the task.")).toBeVisible();
+    await expect(page.getByText(/할 일을 적어 주세요\.|Describe the task\./)).toBeVisible();
     await page.waitForTimeout(400);
 
     const captureDir = process.env.AF_CAPTURE_LIVE_SURFACE_DIR?.trim();

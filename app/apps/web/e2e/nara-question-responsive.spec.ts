@@ -287,7 +287,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
         };
       });
     expect(desktopSendMetrics).toEqual({
-      borderTopWidth: 0,
+      borderTopWidth: 1,
       offsetWidth: 44,
       offsetHeight: 44,
       svgW: 21,
@@ -363,6 +363,13 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       "phone",
     );
     await expect(page.getByTestId("question-dock-keycap-0")).toHaveCount(0);
+    await page.evaluate(() => document.documentElement.classList.remove("dark"));
+    const answerBox = page.getByTestId("question-dock-composer");
+    await expect(answerBox).not.toHaveCSS("box-shadow", "none");
+    await answerBox.click({ position: { x: 5, y: 20 } });
+    await expect(input).toBeFocused();
+    await input.blur();
+    await page.evaluate(() => document.documentElement.classList.add("dark"));
     const mobileOptBox = await page.getByTestId("question-dock-option-0").boundingBox();
     expect(mobileOptBox).not.toBeNull();
     expect(mobileOptBox!.height).toBeGreaterThanOrEqual(44);
@@ -503,6 +510,8 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     expect(landscapeOverflow).toBeLessThanOrEqual(0);
 
     await page.setViewportSize({ width: 844, height: 390 });
+    await expect(page.getByTestId("question-dock-body")).toHaveCSS("mask-image", "none");
+    await expect(page.getByTestId("question-dock-option-2")).toBeInViewport({ ratio: 1 });
     const wideLandBox = await page.getByTestId("question-dock-composer").boundingBox();
     const wideLandSubmitBox = await page.getByTestId("question-dock-submit").boundingBox();
     expect(wideLandBox).not.toBeNull();
@@ -523,12 +532,15 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await page.getByTestId("question-dock-option-0").click();
     await page.getByTestId("question-dock-option-1").click();
     const followUp = page.getByTestId("question-dual-composer").locator("[data-composer-editor]");
-    const extraText = "두 선택지는 어떻게 다른가요?";
+    const extraText = "우선순위가 궁금합니다.";
     const longAnswer = "알림을 요청합니다.\n".repeat(14).trim();
     await followUp.fill(extraText);
     await input.fill(longAnswer);
     await input.blur();
     for (const [width, height] of [
+      [400, 380],
+      [500, 400],
+      [320, 568],
       [344, 882],
       [884, 852],
       [512, 768],
@@ -552,9 +564,46 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
         await page.evaluate(() => document.documentElement.scrollWidth - innerWidth),
       ).toBeLessThanOrEqual(0);
     }
-    await followUp.fill("");
+    const dual = page.getByTestId("question-dual-composer");
+    const plus = dual.locator("button.message-attach");
+    for (const [width, height] of [
+      [400, 380],
+      [280, 280],
+      [260, 300],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await expect(page.getByTestId("question-dock-submit")).toBeInViewport({ ratio: 1 });
+      await expect(dual.locator("[data-composer-submit]")).toBeInViewport({ ratio: 1 });
+      await plus.click();
+      await expect(page.getByRole("menu").last()).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("menu")).toHaveCount(0);
+      const field = await followUp.boundingBox();
+      const button = await plus.boundingBox();
+      if (!field || !button) throw new Error("Missing composer editor or attachment button");
+      expect(field.width).toBeGreaterThanOrEqual(160);
+      expect(button.x).toBeLessThanOrEqual(field.x);
+      await page.getByTestId("question-dock-prev").click();
+      await page.getByTestId("question-dock-submit").click();
+      await expect(input).toHaveValue(longAnswer);
+      await expectComposerValue(followUp, extraText);
+      await expect(page.getByTestId("question-dock-option-0")).toBeInViewport({ ratio: 1 });
+      const card = await dock.boundingBox();
+      const composer = await dual.locator(".message-box").boundingBox();
+      if (!card || !composer) throw new Error("Missing question card or composer");
+      expect(composer.y - (card.y + card.height)).toBeGreaterThanOrEqual(8);
+      await input.scrollIntoViewIfNeeded();
+      await expect(input).toBeInViewport({ ratio: 1 });
+      await expect(page.getByTestId("question-dock-prev")).toBeInViewport({ ratio: 1 });
+      await page.getByTestId("question-dock-toggle").click();
+      await expect(input).toBeHidden();
+      await expect(page.getByTestId("question-dock-submit")).toBeHidden();
+      await expect(plus).toBeInViewport({ ratio: 1 });
+      await expectComposerValue(followUp, extraText);
+      await page.getByTestId("question-dock-toggle").click();
+      await expect(input).toHaveValue(longAnswer);
+    }
     await input.fill("");
-    await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByTestId("question-dock-submit").click();
     await expect(page.getByTestId("question-dock-header")).toHaveText("질문 3 / 3");
     await expect(page.getByTestId("question-dock-submit")).toHaveText("답변 보내기");
@@ -563,6 +612,8 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
 
     await expect(page.getByText("ACK_EXPRESS_MULTI_SUBMITTED")).toBeVisible({ timeout: 30_000 });
     await expect(page.getByTestId("session-inline-decision")).toHaveCount(0);
+    await expectComposerValue(page.locator("[data-composer-editor]").first(), extraText);
+    expect(postedTexts).toHaveLength(1);
     expect(postedTexts[0]).toBe(
       "앱 화면 맞추기\n어느 앱부터 맞출까요?: 웹\n어느 화면을 넣을까요?: 대화, 확인\n결과는 언제 알려 드릴까요?: 모두 끝난 뒤 한 번에",
     );
@@ -1081,7 +1132,14 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
             );
           return {
             found: true,
-            top: Math.round(hr.top * 10) / 10,
+            top:
+              Math.round(
+                (hr.top -
+                  (document
+                    .querySelector('[data-part="host-resources-bar"]')
+                    ?.getBoundingClientRect().bottom ?? 0)) *
+                  10,
+              ) / 10,
             height: Math.round(hr.height * 10) / 10,
             docOverflow:
               document.documentElement.scrollWidth - document.documentElement.clientWidth,

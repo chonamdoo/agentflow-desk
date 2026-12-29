@@ -408,14 +408,14 @@ form .voice-composer {
   .message-box:not(:has(.message-responsive[data-expanded="true"])) {
   --composer-control: var(--voice-hit);
 }
-[data-e810-shell="true"]:is([data-responsive-tier="phone"], [data-phone-landscape="true"])
+body:has([data-e810-shell="true"]:is([data-responsive-tier="phone"], [data-phone-landscape="true"]))
   .voice-composer {
   --voice-icon: var(--sz-icon-md);
 }
-[data-e810-shell="true"]:is([data-responsive-tier="phone"], [data-phone-landscape="true"])
+body:has([data-e810-shell="true"]:is([data-responsive-tier="phone"], [data-phone-landscape="true"]))
   .voice-composer
   .message-tools
-  button[data-composer-submit] {
+  button:is([data-composer-submit], [data-composer-stop]) {
   width: var(--s8u);
   min-width: var(--s8u);
   height: var(--s8u);
