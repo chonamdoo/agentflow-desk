@@ -116,6 +116,10 @@ const AUTH_REVOKED_ERROR_CODES = new Set([
   "permission_revoked",
   "mobile_readonly",
 ]);
+
+export function isAuthRevokedLiveSurfaceCode(code: string | null | undefined): boolean {
+  return typeof code === "string" && AUTH_REVOKED_ERROR_CODES.has(code);
+}
 const BLOCKED_DISPLAY_REASON_CODES = new Set([
   "sensitive_screen",
   "sensitive_screen_redacted",
@@ -323,14 +327,20 @@ export class LiveSurfaceConnection {
     }
   }
 
+  private clearPendingInputState() {
+    this.pendingClaimRequestId = null;
+    this.pendingTextInputId = null;
+  }
+
   private scheduleReconnect() {
     this.clearReconnectTimer();
     if (this.disposed || !this.activeOpenArgs) return;
-    this.pendingClaimRequestId = null;
+    this.clearPendingInputState();
     if (this.reconnectAttempts >= this.deps.maxReconnectAttempts) {
       this.discardFrame({
         connected: false,
         holdsLocalControlLease: false,
+        lastTextAck: null,
         state: "error",
         lastErrorCode: "reconnect_exhausted",
         lastErrorMessage: "다시 연결 시도가 만료되었습니다",
@@ -346,6 +356,7 @@ export class LiveSurfaceConnection {
     this.discardFrame({
       connected: false,
       holdsLocalControlLease: false,
+      lastTextAck: null,
       state: "reconnecting",
     });
     this.reconnectTimer = setTimeout(() => {
@@ -408,10 +419,15 @@ export class LiveSurfaceConnection {
       if (isTerminal) {
         this.clearReconnectTimer();
         this.activeOpenArgs = null;
+        this.clearPendingInputState();
         this.discardFrame({
           state: "ended",
           connected: false,
           holdsLocalControlLease: false,
+          canControl: false,
+          controlOwner: "none",
+          controlOwnerLabel: null,
+          lastTextAck: null,
           reasonCode: code,
           lastErrorCode: code,
           lastErrorMessage: message,
@@ -419,10 +435,12 @@ export class LiveSurfaceConnection {
         this.callbacks.onTerminalSurface?.(surfaceId, status);
         return;
       }
+      this.clearPendingInputState();
       this.discardFrame({
         state: "error",
         connected: false,
         holdsLocalControlLease: false,
+        lastTextAck: null,
         ...(isBlockedDisplayReason(code) ? { reasonCode: code } : {}),
         lastErrorCode: code,
         lastErrorMessage: message,
@@ -467,9 +485,11 @@ export class LiveSurfaceConnection {
 
     socket.onerror = () => {
       if (this.socket !== socket || seq !== this.connectSeq) return;
+      this.clearPendingInputState();
       this.discardFrame({
         connected: false,
         holdsLocalControlLease: false,
+        lastTextAck: null,
         lastErrorCode: "socket_error",
       });
     };
@@ -477,9 +497,13 @@ export class LiveSurfaceConnection {
     socket.onclose = () => {
       if (this.socket !== socket || seq !== this.connectSeq) return;
       this.socket = null;
-      this.pendingClaimRequestId = null;
+      this.clearPendingInputState();
       if (this.disposed || this.snapshot.state === "ended" || this.snapshot.state === "error") {
-        this.discardFrame({ connected: false, holdsLocalControlLease: false });
+        this.discardFrame({
+          connected: false,
+          holdsLocalControlLease: false,
+          lastTextAck: null,
+        });
         return;
       }
       this.scheduleReconnect();
@@ -524,6 +548,7 @@ export class LiveSurfaceConnection {
         break;
       case "state": {
         const nextReason = ev.reasonCode ?? ev.pauseReason ?? null;
+        const authRevoked = isAuthRevokedLiveSurfaceCode(nextReason);
         const patch: Partial<LiveSurfaceSnapshot> = {
           state: ev.state,
           generation: ev.generation,
@@ -531,13 +556,44 @@ export class LiveSurfaceConnection {
           reasonCode: nextReason,
           message: ev.message ? sanitizeLiveSurfaceErrorMessage(ev.message) : null,
         };
-        if (isBlockedDisplayReason(nextReason) || ev.state === "ended") {
-          if (ev.state === "ended") {
-            this.pausedByThisViewer = false;
-          }
+        if (authRevoked) {
+          this.clearReconnectTimer();
+          this.activeOpenArgs = null;
+          this.pausedByThisViewer = false;
+          this.clearPendingInputState();
           this.discardFrame({
             ...patch,
-            ...(ev.state === "ended" ? { holdsLocalControlLease: false, connected: false } : {}),
+            state: "ended",
+            connected: false,
+            holdsLocalControlLease: false,
+            canControl: false,
+            controlOwner: "none",
+            controlOwnerLabel: null,
+            lastTextAck: null,
+          });
+          if (this.snapshot.surfaceId) {
+            this.callbacks.onTerminalSurface?.(this.snapshot.surfaceId, 403);
+          }
+          this.closeSocketOnly();
+        } else if (ev.state === "ended") {
+          this.clearReconnectTimer();
+          this.activeOpenArgs = null;
+          this.pausedByThisViewer = false;
+          this.clearPendingInputState();
+          this.discardFrame({
+            ...patch,
+            holdsLocalControlLease: false,
+            connected: false,
+            canControl: false,
+            controlOwner: "none",
+            controlOwnerLabel: null,
+            lastTextAck: null,
+          });
+        } else if (isBlockedDisplayReason(nextReason)) {
+          this.clearPendingInputState();
+          this.discardFrame({
+            ...patch,
+            lastTextAck: null,
           });
         } else {
           this.emit(patch);
@@ -564,12 +620,16 @@ export class LiveSurfaceConnection {
           ev.controlOwner === "user" &&
           (this.pendingClaimRequestId !== null || keepExistingLease);
         this.pendingClaimRequestId = null;
+        if (!grantedToLocal) {
+          this.pendingTextInputId = null;
+        }
         this.emit({
           controlEpoch: ev.controlEpoch,
           controlOwner: ev.controlOwner,
           controlOwnerLabel: ev.controlOwnerLabel ?? null,
           canControl: ev.canControl,
           holdsLocalControlLease: grantedToLocal,
+          ...(!ev.canControl ? { lastTextAck: null } : {}),
         });
         break;
       }
@@ -609,7 +669,7 @@ export class LiveSurfaceConnection {
       }
       case "error": {
         const sanitizedMessage = sanitizeLiveSurfaceErrorMessage(ev.message);
-        const authRevoked = AUTH_REVOKED_ERROR_CODES.has(ev.code);
+        const authRevoked = isAuthRevokedLiveSurfaceCode(ev.code);
         const matchesPendingText =
           this.pendingTextInputId !== null && ev.inputId === this.pendingTextInputId;
         if (matchesPendingText) {
@@ -630,11 +690,15 @@ export class LiveSurfaceConnection {
           this.clearReconnectTimer();
           this.activeOpenArgs = null;
           this.pausedByThisViewer = false;
+          this.clearPendingInputState();
           this.discardFrame({
             state: "ended",
             connected: false,
             holdsLocalControlLease: false,
             canControl: false,
+            controlOwner: "none",
+            controlOwnerLabel: null,
+            lastTextAck: null,
             reasonCode: ev.code,
             lastErrorCode: ev.code,
             lastErrorMessage: sanitizedMessage,
@@ -649,11 +713,14 @@ export class LiveSurfaceConnection {
         const blockedReason = isBlockedDisplayReason(ev.code);
         const lostControlLease =
           ev.code === "stale_control_epoch" || ev.code === "control_not_held";
+        if (blockedReason || lostControlLease) {
+          this.pendingTextInputId = null;
+        }
         const errorPatch: Partial<LiveSurfaceSnapshot> = {
           lastErrorCode: ev.code,
           lastErrorMessage: sanitizedMessage,
           holdsLocalControlLease: lostControlLease ? false : this.snapshot.holdsLocalControlLease,
-          ...(blockedReason ? { reasonCode: ev.code } : {}),
+          ...(blockedReason ? { reasonCode: ev.code, lastTextAck: null } : {}),
           ...(typeof ev.controlEpoch === "number" ? { controlEpoch: ev.controlEpoch } : {}),
           ...textAckPatch,
         };
@@ -668,11 +735,15 @@ export class LiveSurfaceConnection {
         this.clearReconnectTimer();
         this.activeOpenArgs = null;
         this.pausedByThisViewer = false;
-        this.pendingClaimRequestId = null;
+        this.clearPendingInputState();
         this.discardFrame({
           state: "ended",
           connected: false,
           holdsLocalControlLease: false,
+          canControl: false,
+          controlOwner: "none",
+          controlOwnerLabel: null,
+          lastTextAck: null,
           generation: ev.generation,
           reasonCode: ev.reasonCode ?? null,
           message: ev.message ? sanitizeLiveSurfaceErrorMessage(ev.message) : null,
@@ -701,7 +772,15 @@ export class LiveSurfaceConnection {
   }
 
   private handleBinaryFrame(bytes: Uint8Array) {
-    if (isBlockedDisplayReason(this.snapshot.reasonCode)) {
+    if (
+      this.disposed ||
+      !this.snapshot.connected ||
+      this.snapshot.state === "ended" ||
+      this.snapshot.state === "error" ||
+      this.snapshot.state === "reconnecting" ||
+      isBlockedDisplayReason(this.snapshot.reasonCode) ||
+      isAuthRevokedLiveSurfaceCode(this.snapshot.reasonCode)
+    ) {
       this.droppedSinceLast += 1;
       return;
     }
@@ -943,6 +1022,7 @@ export class LiveSurfaceConnection {
     this.emit({
       connected: false,
       holdsLocalControlLease: false,
+      lastTextAck: null,
       frameUrl: null,
       frameHeader: null,
     });

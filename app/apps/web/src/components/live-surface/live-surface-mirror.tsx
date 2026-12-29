@@ -39,7 +39,11 @@ import { ResizeHandle } from "@/components/shell/resize-handle";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { deleteLiveSurface, listLiveSurfaces, liveSurfacesQueryKey } from "@/lib/live-surface-api";
-import { LiveSurfaceConnection, type LiveSurfaceSnapshot } from "@/lib/live-surface-ws";
+import {
+  isAuthRevokedLiveSurfaceCode,
+  LiveSurfaceConnection,
+  type LiveSurfaceSnapshot,
+} from "@/lib/live-surface-ws";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
@@ -62,6 +66,48 @@ function platformCapabilityForKind(kind: LiveSurfaceSummary["kind"]) {
   if (kind === "ios") return "live.ios" as const;
   if (kind === "chrome") return "live.chrome" as const;
   return null;
+}
+
+function resolveLiveSurfaceControlState(
+  activeSurface: LiveSurfaceSummary,
+  snapshot: LiveSurfaceSnapshot,
+  readOnly: boolean,
+) {
+  const effectiveKind = snapshot.kind !== "unknown" ? snapshot.kind : activeSurface.kind;
+  const effectiveState = snapshot.surfaceId ? snapshot.state : activeSurface.state;
+  const effectiveActions = snapshot.surfaceId ? snapshot.actions : activeSurface.actions;
+  const effectiveReasonCode = snapshot.surfaceId ? snapshot.reasonCode : activeSurface.reasonCode;
+  const authRevoked = isAuthRevokedLiveSurfaceCode(effectiveReasonCode);
+  const effectiveCanControl =
+    !readOnly &&
+    !authRevoked &&
+    (snapshot.surfaceId ? snapshot.canControl : activeSurface.canControl);
+  const effectiveOwner = snapshot.surfaceId ? snapshot.controlOwner : activeSurface.controlOwner;
+  const sensitiveRedacted =
+    effectiveReasonCode === "sensitive_screen" ||
+    effectiveReasonCode === "sensitive_screen_redacted";
+  const deviceLocked = effectiveReasonCode === "device_locked";
+  const disconnected =
+    effectiveState === "reconnecting" || effectiveState === "ended" || effectiveState === "error";
+  const isUserControlling =
+    effectiveCanControl && effectiveOwner === "user" && snapshot.holdsLocalControlLease;
+  const hardInputReset =
+    disconnected || sensitiveRedacted || deviceLocked || authRevoked || !effectiveCanControl;
+  const inputBlocked = hardInputReset || !isUserControlling;
+  return {
+    effectiveKind,
+    effectiveState,
+    effectiveActions,
+    effectiveCanControl,
+    effectiveOwner,
+    sensitiveRedacted,
+    deviceLocked,
+    authRevoked,
+    disconnected,
+    isUserControlling,
+    hardInputReset,
+    inputBlocked,
+  };
 }
 
 export function mapClientPointToImage(
@@ -278,33 +324,33 @@ export function LiveSurfaceMirrorPanel({
   const currentSurfaceIdRef = useRef(activeSurface.surfaceId);
   currentSurfaceIdRef.current = activeSurface.surfaceId;
 
-  const effectiveKind = snapshot.kind !== "unknown" ? snapshot.kind : activeSurface.kind;
-  const effectiveState = snapshot.surfaceId ? snapshot.state : activeSurface.state;
-  const effectiveActions = snapshot.surfaceId ? snapshot.actions : activeSurface.actions;
-  const effectiveCanControl =
-    !readOnly && (snapshot.surfaceId ? snapshot.canControl : activeSurface.canControl);
-  const effectiveOwner = snapshot.surfaceId ? snapshot.controlOwner : activeSurface.controlOwner;
-  const effectiveReasonCode = snapshot.surfaceId ? snapshot.reasonCode : activeSurface.reasonCode;
-  const sensitiveRedacted =
-    effectiveReasonCode === "sensitive_screen" ||
-    effectiveReasonCode === "sensitive_screen_redacted";
-  const deviceLocked = effectiveReasonCode === "device_locked";
-  const disconnected =
-    effectiveState === "reconnecting" || effectiveState === "ended" || effectiveState === "error";
-  const isUserControlling =
-    effectiveCanControl && effectiveOwner === "user" && snapshot.holdsLocalControlLease;
-  const inputBlocked = disconnected || sensitiveRedacted || deviceLocked || !isUserControlling;
+  const {
+    effectiveKind,
+    effectiveState,
+    effectiveActions,
+    effectiveCanControl,
+    effectiveOwner,
+    sensitiveRedacted,
+    deviceLocked,
+    authRevoked,
+    disconnected,
+    isUserControlling,
+    hardInputReset,
+    inputBlocked,
+  } = resolveLiveSurfaceControlState(activeSurface, snapshot, readOnly);
 
   const [prevSurfaceId, setPrevSurfaceId] = useState(activeSurface.surfaceId);
   const [prevDisconnected, setPrevDisconnected] = useState(disconnected);
   const [prevSensitiveRedacted, setPrevSensitiveRedacted] = useState(sensitiveRedacted);
   const [prevDeviceLocked, setPrevDeviceLocked] = useState(deviceLocked);
+  const [prevHardInputReset, setPrevHardInputReset] = useState(hardInputReset);
   const [prevInputBlocked, setPrevInputBlocked] = useState(inputBlocked);
   if (
     prevSurfaceId !== activeSurface.surfaceId ||
     prevDisconnected !== disconnected ||
     prevSensitiveRedacted !== sensitiveRedacted ||
     prevDeviceLocked !== deviceLocked ||
+    prevHardInputReset !== hardInputReset ||
     prevInputBlocked !== inputBlocked
   ) {
     const surfaceChanged = prevSurfaceId !== activeSurface.surfaceId;
@@ -312,11 +358,13 @@ export function LiveSurfaceMirrorPanel({
       surfaceChanged ||
       prevDisconnected !== disconnected ||
       prevSensitiveRedacted !== sensitiveRedacted ||
-      prevDeviceLocked !== deviceLocked;
+      prevDeviceLocked !== deviceLocked ||
+      (prevHardInputReset !== hardInputReset && hardInputReset);
     setPrevSurfaceId(activeSurface.surfaceId);
     setPrevDisconnected(disconnected);
     setPrevSensitiveRedacted(sensitiveRedacted);
     setPrevDeviceLocked(deviceLocked);
+    setPrevHardInputReset(hardInputReset);
     setPrevInputBlocked(inputBlocked);
     dragStartRef.current = null;
     if (hardBlocked || inputBlocked) {
@@ -328,6 +376,7 @@ export function LiveSurfaceMirrorPanel({
     }
     if (hardBlocked) {
       setTextBarOpenState(false);
+      setTextValueState("");
       setMenuMode("none");
       setPowerOffConfirmOpen(false);
       setPoweringOff(false);
@@ -335,7 +384,6 @@ export function LiveSurfaceMirrorPanel({
     }
     if (surfaceChanged) {
       setPreviousSurfaceId(prevSurfaceId);
-      setTextValueState("");
       setRotatedSurfaceIdState(null);
     }
   } else if (
@@ -430,6 +478,7 @@ export function LiveSurfaceMirrorPanel({
     setMenuMode("none");
     setMenuOpenedFrom("more");
     setTextBarOpen(false);
+    setTextValue("");
     setPendingTextInputId(null);
     setTextNotice(null);
     setComposing(false);
@@ -765,7 +814,7 @@ export function LiveSurfaceMirrorPanel({
                 <p className="font-medium text-[var(--fg)]">민감한 화면이 가려졌습니다</p>
                 <p>인증·결제 화면이 표시되는 동안 실시간 미러링이 일시 정지됩니다.</p>
               </div>
-            ) : !disconnected && !deviceLocked && snapshot.frameUrl ? (
+            ) : !disconnected && !deviceLocked && !authRevoked && snapshot.frameUrl ? (
               <img
                 ref={imgRef}
                 src={snapshot.frameUrl}
@@ -1395,6 +1444,34 @@ function LiveSurfaceActivePanel({
   const [rotatedSurfaceId, setRotatedSurfaceId] = useState<string | null>(null);
   const [textBarOpen, setTextBarOpen] = useState(false);
   const [textValue, setTextValue] = useState("");
+  const [pendingTextInputId, setPendingTextInputId] = useState<string | null>(null);
+  const { hardInputReset, inputBlocked } = resolveLiveSurfaceControlState(
+    activeSurface,
+    snapshot,
+    viewOnly,
+  );
+  const [prevHardInputReset, setPrevHardInputReset] = useState(hardInputReset);
+  const [prevInputBlocked, setPrevInputBlocked] = useState(inputBlocked);
+  if (prevHardInputReset !== hardInputReset || prevInputBlocked !== inputBlocked) {
+    setPrevHardInputReset(hardInputReset);
+    setPrevInputBlocked(inputBlocked);
+    if (hardInputReset) {
+      setTextBarOpen(false);
+      setTextValue("");
+      setPendingTextInputId(null);
+    } else if (inputBlocked) {
+      setPendingTextInputId(null);
+    }
+  } else if (
+    pendingTextInputId !== null &&
+    snapshot.lastTextAck &&
+    snapshot.lastTextAck.inputId === pendingTextInputId
+  ) {
+    setPendingTextInputId(null);
+    if (snapshot.lastTextAck.accepted) {
+      setTextValue("");
+    }
+  }
 
   const captureFrame = (frameUrl: string) => {
     const ext = snapshot.frameHeader?.codec === "png" ? "png" : "jpg";
@@ -1438,7 +1515,13 @@ function LiveSurfaceActivePanel({
       onKey={(key) => {
         connection.sendKey(key);
       }}
-      onSendText={(text, composing) => connection.sendText(text, composing)}
+      onSendText={(text, composing) => {
+        const inputId = connection.sendText(text, composing);
+        if (inputId) {
+          setPendingTextInputId(inputId);
+        }
+        return inputId;
+      }}
       onReconnect={onReconnect}
       onPowerOff={onPowerOff}
       onCapture={captureFrame}
@@ -1537,6 +1620,10 @@ export function LiveSurfaceSessionBody({
   const openSurface = (surfaceId: string) => {
     pendingPowerOffRef.current = null;
     const prev = activeSessionRef.current;
+    if (prev && prev.surfaceId === surfaceId && !prev.connection.isDisposed()) {
+      onRefreshSurfaces();
+      return;
+    }
     if (prev) {
       prev.connection.close();
     }
