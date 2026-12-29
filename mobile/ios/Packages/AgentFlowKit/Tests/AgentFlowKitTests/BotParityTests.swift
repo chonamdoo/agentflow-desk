@@ -557,7 +557,7 @@ final class BotParityTests: XCTestCase {
             }
             if url.path == "/api/bots/bot-1/routines/bot-1:rt-new" && request.httpMethod == "PATCH" {
                 let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
-                XCTAssertEqual(body["paused"] as? Bool, true)
+                XCTAssertNil(body["paused"])
                 XCTAssertEqual(body["title"] as? String, "업스트림 기능 비교 수정")
                 XCTAssertEqual(body["timezone"] as? String, "UTC")
                 let json = """
@@ -630,7 +630,7 @@ final class BotParityTests: XCTestCase {
                 cron: parsed.cron,
                 timezone: "UTC",
                 deepDrill: true,
-                paused: created.isPaused
+                paused: nil
             )
         )
         XCTAssertTrue(updated.isPaused)

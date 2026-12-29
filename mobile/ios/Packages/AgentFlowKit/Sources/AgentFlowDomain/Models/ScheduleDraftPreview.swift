@@ -6,7 +6,18 @@ public enum SchedulePreviewError: Error, Equatable, Sendable {
     case invalidDayOfMonth(Int)
     case invalidDaysOfWeek
     case invalidCron(String)
+    case nonRecurringMode(String)
+    case unsupportedPreviewMode(String)
     case noUpcomingRuns
+
+    public var isInformational: Bool {
+        switch self {
+        case .nonRecurringMode, .unsupportedPreviewMode:
+            return true
+        default:
+            return false
+        }
+    }
 
     public var messageKo: String {
         switch self {
@@ -20,6 +31,20 @@ public enum SchedulePreviewError: Error, Equatable, Sendable {
             return "매주 실행할 요일을 1개 이상 선택해 주세요."
         case .invalidCron(let reason):
             return reason
+        case .nonRecurringMode(let mode):
+            switch mode {
+            case "first_chat":
+                return "첫 대화 때 시작되는 일정입니다."
+            case "off":
+                return "자동 반복이 꺼져 있는 일정입니다."
+            default:
+                return "자동 반복이 설정되지 않은 일정입니다."
+            }
+        case .unsupportedPreviewMode(let mode):
+            if mode == "interval" {
+                return "주기(interval) 방식 일정은 앱에서 다음 3회 미리보기를 계산하지 않으며 기존 설정을 유지합니다."
+            }
+            return "이 반복 방식(\(mode))은 앱에서 다음 3회 미리보기를 계산하지 않으며 기존 설정을 유지합니다."
         case .noUpcomingRuns:
             return "설정한 조건으로 앞으로의 실행 시각을 계산할 수 없어요."
         }
@@ -27,6 +52,14 @@ public enum SchedulePreviewError: Error, Equatable, Sendable {
 }
 
 public struct ScheduleDraftInput: Sendable, Equatable {
+    public static let editableScheduleModes: [String] = [
+        "daily",
+        "weekdays",
+        "weekly",
+        "monthly",
+        "custom",
+    ]
+
     public var title: String
     public var botId: String
     public var promptMd: String
@@ -62,6 +95,26 @@ public struct ScheduleDraftInput: Sendable, Equatable {
         self.deepDrill = deepDrill
     }
 
+    public static func normalizedMode(_ raw: String?, cron: String?) -> String {
+        let trimmedMode = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if !trimmedMode.isEmpty {
+            return trimmedMode
+        }
+        let trimmedCron = cron?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedCron.isEmpty {
+            return "custom"
+        }
+        return "daily"
+    }
+
+    public static func isEditableScheduleMode(_ mode: String) -> Bool {
+        editableScheduleModes.contains(mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    public var isEditableMode: Bool {
+        Self.isEditableScheduleMode(scheduleMode)
+    }
+
     public static func from(
         draft: ParsedScheduleDraft,
         botId: String,
@@ -74,13 +127,20 @@ public struct ScheduleDraftInput: Sendable, Equatable {
             fallback: fallbackTimezone
         )
         let resolvedDom = draft.dayOfMonth.map { max(1, min(31, $0)) } ?? 1
+        let resolvedMode = normalizedMode(draft.scheduleMode, cron: draft.cron)
+        let resolvedDays: Set<Int>
+        if resolvedMode == "weekly" && validDays.isEmpty {
+            resolvedDays = [1, 2, 3, 4, 5]
+        } else {
+            resolvedDays = validDays.isEmpty ? [1] : validDays
+        }
         return ScheduleDraftInput(
             title: draft.title,
             botId: botId,
             promptMd: draft.promptMd,
-            scheduleMode: draft.scheduleMode,
+            scheduleMode: resolvedMode,
             timeOfDay: draft.timeOfDay ?? "22:00",
-            daysOfWeek: validDays.isEmpty ? [1] : validDays,
+            daysOfWeek: resolvedDays,
             dayOfMonth: resolvedDom,
             cron: draft.cron ?? "",
             timezone: resolvedTz,
@@ -98,18 +158,67 @@ public struct ScheduleDraftInput: Sendable, Equatable {
             fallback: fallbackTimezone
         )
         let resolvedDom = routine.dayOfMonth.map { max(1, min(31, $0)) } ?? 1
+        let cleanCron = routine.cron?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var resolvedMode = normalizedMode(routine.scheduleMode, cron: routine.cron)
+        let resolvedDays: Set<Int>
+        if resolvedMode == "weekly" && validDays.isEmpty {
+            if !cleanCron.isEmpty {
+                resolvedMode = "custom"
+                resolvedDays = [1]
+            } else {
+                resolvedDays = [1, 2, 3, 4, 5]
+            }
+        } else {
+            resolvedDays = validDays.isEmpty ? [1] : validDays
+        }
+        let defaultTime = resolvedMode == "custom" ? "" : "22:00"
         return ScheduleDraftInput(
             title: routine.title ?? "",
             botId: routine.botId,
             promptMd: routine.promptMd ?? "",
-            scheduleMode: routine.scheduleMode ?? "daily",
-            timeOfDay: routine.timeOfDay ?? "22:00",
-            daysOfWeek: validDays.isEmpty ? [1] : validDays,
+            scheduleMode: resolvedMode,
+            timeOfDay: routine.timeOfDay ?? defaultTime,
+            daysOfWeek: resolvedDays,
             dayOfMonth: resolvedDom,
-            cron: routine.cron ?? "",
+            cron: cleanCron,
             timezone: resolvedTz,
             deepDrill: routine.deepDrill
         )
+    }
+
+    public func mergingNaturalLanguageDraft(
+        _ parsed: ParsedScheduleDraft,
+        fallbackTimezone: String,
+        preserveExistingContent: Bool,
+        preserveDeepDrill: Bool
+    ) -> (draft: ScheduleDraftInput, preservedContent: Bool) {
+        let mapped = Self.from(
+            draft: parsed,
+            botId: botId,
+            fallbackTimezone: fallbackTimezone
+        )
+        let hasExistingTitle = !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasExistingPrompt = !promptMd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let nextTitle = hasExistingTitle ? title : mapped.title
+        let nextPrompt = hasExistingPrompt ? promptMd : mapped.promptMd
+        let keepDeepDrill = preserveExistingContent || preserveDeepDrill || hasExistingTitle || hasExistingPrompt
+        let nextDeepDrill = keepDeepDrill ? deepDrill : mapped.deepDrill
+        let hasParsedTz = !(parsed.timezone?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let nextTz = hasParsedTz ? mapped.timezone : timezone
+        let merged = ScheduleDraftInput(
+            title: nextTitle,
+            botId: botId,
+            promptMd: nextPrompt,
+            scheduleMode: isEditableMode ? mapped.scheduleMode : scheduleMode,
+            timeOfDay: isEditableMode ? mapped.timeOfDay : timeOfDay,
+            daysOfWeek: isEditableMode ? mapped.daysOfWeek : daysOfWeek,
+            dayOfMonth: isEditableMode ? mapped.dayOfMonth : dayOfMonth,
+            cron: isEditableMode ? mapped.cron : cron,
+            timezone: isEditableMode ? nextTz : timezone,
+            deepDrill: nextDeepDrill
+        )
+        let preserved = hasExistingTitle || hasExistingPrompt || (keepDeepDrill && deepDrill != mapped.deepDrill)
+        return (merged, preserved)
     }
 
     public func effectiveDaysOfWeek() -> [Int]? {
@@ -143,7 +252,7 @@ public struct ScheduleDraftInput: Sendable, Equatable {
         }
     }
 
-    public func makeWriteSpec(paused: Bool) -> RoutineWriteSpec {
+    public func makeWriteSpec(paused: Bool?) -> RoutineWriteSpec {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPrompt = promptMd.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanTime = timeOfDay.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -157,6 +266,24 @@ public struct ScheduleDraftInput: Sendable, Equatable {
             dayOfMonth: effectiveDayOfMonth(),
             cron: effectiveCron(),
             timezone: cleanTz.isEmpty ? "Asia/Seoul" : cleanTz,
+            deepDrill: deepDrill,
+            paused: paused
+        )
+    }
+
+    public func makePreservingWriteSpec(for routine: BotRoutineSummary, paused: Bool?) -> RoutineWriteSpec {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPrompt = promptMd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTz = SchedulePreviewCalculator.normalizedTimezone(routine.timezone, fallback: timezone)
+        return RoutineWriteSpec(
+            title: cleanTitle.isEmpty ? String(cleanPrompt.prefix(48)) : cleanTitle,
+            promptMd: cleanPrompt.isEmpty ? cleanTitle : cleanPrompt,
+            scheduleMode: ScheduleDraftInput.normalizedMode(routine.scheduleMode, cron: routine.cron),
+            timeOfDay: routine.timeOfDay,
+            daysOfWeek: routine.daysOfWeek.isEmpty ? nil : routine.daysOfWeek,
+            dayOfMonth: routine.dayOfMonth,
+            cron: routine.cron,
+            timezone: resolvedTz,
             deepDrill: deepDrill,
             paused: paused
         )
@@ -254,7 +381,14 @@ public enum SchedulePreviewCalculator {
         dayOfMonth: Int?,
         customCron: String
     ) -> Result<String, SchedulePreviewError> {
-        if mode == "custom" {
+        let cleanMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanMode == "off" || cleanMode == "first_chat" {
+            return .failure(.nonRecurringMode(cleanMode))
+        }
+        if !ScheduleDraftInput.isEditableScheduleMode(cleanMode) {
+            return .failure(.unsupportedPreviewMode(cleanMode))
+        }
+        if cleanMode == "custom" {
             let trimmed = customCron.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 return .failure(.invalidCron("cron 식을 입력해 주세요."))
@@ -264,20 +398,20 @@ public enum SchedulePreviewCalculator {
         guard parseTimeOfDay(timeOfDay) != nil else {
             return .failure(.invalidTimeOfDay(timeOfDay))
         }
-        if mode == "weekly" {
+        if cleanMode == "weekly" {
             let valid = (daysOfWeek ?? []).filter { (0...6).contains($0) }
             guard !valid.isEmpty else {
                 return .failure(.invalidDaysOfWeek)
             }
         }
-        if mode == "monthly" {
+        if cleanMode == "monthly" {
             let dom = dayOfMonth ?? 1
             guard (1...31).contains(dom) else {
                 return .failure(.invalidDayOfMonth(dom))
             }
         }
         guard let expr = buildPresetCron(
-            mode: mode,
+            mode: cleanMode,
             timeOfDay: timeOfDay,
             daysOfWeek: daysOfWeek,
             dayOfMonth: dayOfMonth
@@ -293,26 +427,62 @@ public enum SchedulePreviewCalculator {
         from: Date = Date(),
         count: Int = 3
     ) -> Result<[Date], SchedulePreviewError> {
-        let draft = ScheduleDraftInput.from(routine: routine, fallbackTimezone: fallbackTimezone)
-        if let rawCron = routine.cron?.trimmingCharacters(in: .whitespacesAndNewlines), !rawCron.isEmpty {
+        let mode = ScheduleDraftInput.normalizedMode(routine.scheduleMode, cron: routine.cron)
+        if mode == "off" || mode == "first_chat" {
+            return .failure(.nonRecurringMode(mode))
+        }
+        if mode == "interval" || !ScheduleDraftInput.isEditableScheduleMode(mode) {
+            return .failure(.unsupportedPreviewMode(mode))
+        }
+        let resolvedTz = normalizedTimezone(routine.timezone, fallback: fallbackTimezone)
+        let cleanCron = routine.cron?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if mode == "custom" {
             return nextRuns(
                 mode: "custom",
-                timeOfDay: draft.timeOfDay,
-                daysOfWeek: draft.effectiveDaysOfWeek(),
-                dayOfMonth: draft.effectiveDayOfMonth(),
-                customCron: rawCron,
-                timezone: draft.timezone,
+                timeOfDay: "",
+                daysOfWeek: nil,
+                dayOfMonth: nil,
+                customCron: cleanCron,
+                timezone: resolvedTz,
                 from: from,
                 count: count
             )
         }
+        if mode == "weekly" {
+            let validDays = routine.daysOfWeek.filter { (0...6).contains($0) }
+            if validDays.isEmpty {
+                if !cleanCron.isEmpty {
+                    return nextRuns(
+                        mode: "custom",
+                        timeOfDay: "",
+                        daysOfWeek: nil,
+                        dayOfMonth: nil,
+                        customCron: cleanCron,
+                        timezone: resolvedTz,
+                        from: from,
+                        count: count
+                    )
+                }
+                return nextRuns(
+                    mode: "weekly",
+                    timeOfDay: routine.timeOfDay ?? "09:00",
+                    daysOfWeek: [1, 2, 3, 4, 5],
+                    dayOfMonth: nil,
+                    customCron: "",
+                    timezone: resolvedTz,
+                    from: from,
+                    count: count
+                )
+            }
+        }
+        let draft = ScheduleDraftInput.from(routine: routine, fallbackTimezone: resolvedTz)
         return nextRuns(
-            mode: draft.scheduleMode,
+            mode: mode,
             timeOfDay: draft.timeOfDay,
             daysOfWeek: draft.effectiveDaysOfWeek(),
             dayOfMonth: draft.effectiveDayOfMonth(),
             customCron: draft.cron,
-            timezone: draft.timezone,
+            timezone: resolvedTz,
             from: from,
             count: count
         )
@@ -328,13 +498,20 @@ public enum SchedulePreviewCalculator {
         from: Date = Date(),
         count: Int = 3
     ) -> Result<[Date], SchedulePreviewError> {
+        let cleanMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanMode == "off" || cleanMode == "first_chat" {
+            return .failure(.nonRecurringMode(cleanMode))
+        }
+        if !ScheduleDraftInput.isEditableScheduleMode(cleanMode) {
+            return .failure(.unsupportedPreviewMode(cleanMode))
+        }
         let cleanTz = timezone.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTz.isEmpty, let tz = TimeZone(identifier: cleanTz) else {
             return .failure(.invalidTimezone(timezone))
         }
         guard count > 0 else { return .success([]) }
         let exprResult = resolveCron(
-            mode: mode,
+            mode: cleanMode,
             timeOfDay: timeOfDay,
             daysOfWeek: daysOfWeek,
             dayOfMonth: dayOfMonth,
@@ -452,16 +629,24 @@ public enum SchedulePreviewCalculator {
         let dowIsWildcard: Bool
     }
 
+    private enum FieldKind {
+        case minute
+        case hour
+        case dayOfMonth
+        case month
+        case dayOfWeek
+    }
+
     private static func parseCron(_ raw: String) -> Result<ParsedCron, SchedulePreviewError> {
         let parts = raw.split(whereSeparator: \.isWhitespace).map(String.init)
         guard parts.count == 5 else {
             return .failure(.invalidCron("cron 식은 5개 항목(분 시 일 월 요일)으로 입력해 주세요."))
         }
-        guard let minutes = parseField(parts[0], range: 0...59, isDayOfWeek: false),
-              let hours = parseField(parts[1], range: 0...23, isDayOfWeek: false),
-              let daysOfMonth = parseField(parts[2], range: 1...31, isDayOfWeek: false),
-              let months = parseField(parts[3], range: 1...12, isDayOfWeek: false),
-              let daysOfWeek = parseField(parts[4], range: 0...7, isDayOfWeek: true) else {
+        guard let minutes = parseField(parts[0], range: 0...59, kind: .minute),
+              let hours = parseField(parts[1], range: 0...23, kind: .hour),
+              let daysOfMonth = parseField(parts[2], range: 1...31, kind: .dayOfMonth),
+              let months = parseField(parts[3], range: 1...12, kind: .month),
+              let daysOfWeek = parseField(parts[4], range: 0...7, kind: .dayOfWeek) else {
             return .failure(.invalidCron("cron 식 형식을 확인해 주세요."))
         }
         return .success(
@@ -477,38 +662,78 @@ public enum SchedulePreviewCalculator {
         )
     }
 
+    private static func parseToken(_ raw: String, kind: FieldKind) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let upper = trimmed.uppercased()
+        switch kind {
+        case .month:
+            switch upper {
+            case "JAN": return 1
+            case "FEB": return 2
+            case "MAR": return 3
+            case "APR": return 4
+            case "MAY": return 5
+            case "JUN": return 6
+            case "JUL": return 7
+            case "AUG": return 8
+            case "SEP": return 9
+            case "OCT": return 10
+            case "NOV": return 11
+            case "DEC": return 12
+            default: return Int(trimmed)
+            }
+        case .dayOfWeek:
+            switch upper {
+            case "SUN", "SUNDAY", "일": return 0
+            case "MON", "MONDAY", "월": return 1
+            case "TUE", "TUESDAY", "화": return 2
+            case "WED", "WEDNESDAY", "수": return 3
+            case "THU", "THURSDAY", "목": return 4
+            case "FRI", "FRIDAY", "금": return 5
+            case "SAT", "SATURDAY", "토": return 6
+            default: return Int(trimmed)
+            }
+        default:
+            return Int(trimmed)
+        }
+    }
+
     private static func parseField(
         _ raw: String,
         range: ClosedRange<Int>,
-        isDayOfWeek: Bool
+        kind: FieldKind
     ) -> Set<Int>? {
+        let isDayOfWeek = kind == .dayOfWeek
         var values: Set<Int> = []
         let items = raw.split(separator: ",", omittingEmptySubsequences: false)
         guard !items.isEmpty else { return nil }
         for itemSub in items {
-            let item = String(itemSub)
+            let item = String(itemSub).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !item.isEmpty else { return nil }
             let stepParts = item.split(separator: "/", omittingEmptySubsequences: false)
             guard stepParts.count == 1 || stepParts.count == 2 else { return nil }
             let step: Int
             if stepParts.count == 2 {
-                guard let parsedStep = Int(stepParts[1]), parsedStep >= 1 else { return nil }
+                guard let parsedStep = Int(stepParts[1].trimmingCharacters(in: .whitespacesAndNewlines)),
+                      parsedStep >= 1 else {
+                    return nil
+                }
                 step = parsedStep
             } else {
                 step = 1
             }
 
-            let base = String(stepParts[0])
+            let base = String(stepParts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
             let lower: Int
             let upper: Int
             if base == "*" {
                 lower = range.lowerBound
-                upper = range.upperBound
+                upper = isDayOfWeek ? 6 : range.upperBound
             } else if base.contains("-") {
                 let bounds = base.split(separator: "-", omittingEmptySubsequences: false)
                 guard bounds.count == 2,
-                      let start = Int(bounds[0]),
-                      let end = Int(bounds[1]),
+                      let start = parseToken(String(bounds[0]), kind: kind),
+                      let end = parseToken(String(bounds[1]), kind: kind),
                       range.contains(start),
                       range.contains(end),
                       start <= end else {
@@ -517,10 +742,14 @@ public enum SchedulePreviewCalculator {
                 lower = start
                 upper = end
             } else {
-                guard let single = Int(base), range.contains(single) else { return nil }
+                guard let single = parseToken(base, kind: kind), range.contains(single) else { return nil }
                 if stepParts.count == 2 {
                     lower = single
-                    upper = range.upperBound
+                    if isDayOfWeek {
+                        upper = single == 7 ? 7 : 6
+                    } else {
+                        upper = range.upperBound
+                    }
                 } else {
                     lower = single
                     upper = single

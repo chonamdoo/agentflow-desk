@@ -45,6 +45,7 @@ public struct SchedulesView: View {
 
     @State private var showsTimeBasis = false
     @State private var snapshot = ScheduleCalendarSnapshot()
+    @State private var hasLoadedSnapshot = false
     @State private var isLoading = false
     @State private var loadGeneration: UInt64 = 0
     @State private var errorMessage: String?
@@ -80,14 +81,34 @@ public struct SchedulesView: View {
     }
 
     private var tzOffsetMinutes: Int {
-        SchedulePreviewCalculator.tzOffsetMinutes(for: defaultTimezone)
+        TimeZone.current.secondsFromGMT() / 60
     }
 
-    private var defaultTimezone: String {
+    private var deviceTimezone: String {
         SchedulePreviewCalculator.normalizedTimezone(
-            snapshot.timezone,
-            fallback: TimeZone.current.identifier
+            TimeZone.current.identifier,
+            fallback: "Asia/Seoul"
         )
+    }
+
+    private var editFallbackTimezone: String {
+        hasLoadedSnapshot
+            ? SchedulePreviewCalculator.normalizedTimezone(snapshot.timezone, fallback: deviceTimezone)
+            : deviceTimezone
+    }
+
+    private var manageDisabledReason: String? {
+        if canManage { return nil }
+        if sessionScope == .readonly {
+            return "보기 전용으로 연결된 기기에서는 일정을 만들거나 수정할 수 없어요."
+        }
+        if estopActive {
+            return "전체 봇 멈춤이 켜져 있어 일정을 만들거나 수정할 수 없어요."
+        }
+        if let hostMode, hostMode == .quarantine || hostMode == .adopting {
+            return "호스트 상태 때문에 일정을 만들거나 수정할 수 없어요. 호스트가 정상 상태로 돌아오면 다시 시도할 수 있습니다."
+        }
+        return "현재 권한으로는 일정을 만들거나 수정할 수 없어요."
     }
 
     private var effectiveQuickBotId: String {
@@ -229,7 +250,9 @@ public struct SchedulesView: View {
             guard newPhase == .active, oldPhase != .active else { return }
             Task { await reload() }
         }
-        .sheet(isPresented: $showCreateSheet) {
+        .sheet(isPresented: $showCreateSheet, onDismiss: {
+            createInitialDraft = nil
+        }) {
             RoutineEditorSheetView(
                 titleLabel: "새 일정",
                 bots: bots,
@@ -237,10 +260,12 @@ public struct SchedulesView: View {
                 lockBot: false,
                 initialRoutine: nil,
                 initialDraft: createInitialDraft,
-                defaultTimezone: defaultTimezone,
-                onParseNaturalLanguage: canManage ? { text, offset in
+                defaultTimezone: deviceTimezone,
+                canManage: canManage,
+                disabledReason: manageDisabledReason,
+                onParseNaturalLanguage: { text, offset in
                     try await botRepo.parseNaturalLanguageSchedule(text: text, tzOffsetMinutes: offset)
-                } : nil,
+                },
                 onCancel: {
                     showCreateSheet = false
                 },
@@ -280,13 +305,14 @@ public struct SchedulesView: View {
             )
             ScheduleDetailSheetView(
                 routine: current,
-                fallbackTimezone: defaultTimezone,
+                fallbackTimezone: editFallbackTimezone,
                 bots: bots,
                 sessionScope: sessionScope,
                 estopActive: estopActive,
                 hostMode: hostMode,
                 canToggle: canToggle,
                 canManage: canManage,
+                manageDisabledReason: manageDisabledReason,
                 canRunNow: canRunNow,
                 isBusy: busyRoutineIds.contains(current.routineId),
                 onTogglePaused: { target in
@@ -303,7 +329,7 @@ public struct SchedulesView: View {
                         cron: spec.cron,
                         timezone: spec.timezone,
                         deepDrill: spec.deepDrill,
-                        paused: target.isPaused
+                        paused: nil
                     )
                     _ = try await botRepo.updateBotRoutine(
                         botId: target.botId,
@@ -321,9 +347,9 @@ public struct SchedulesView: View {
                     try await deleteRoutine(target)
                     selectedDetail = nil
                 },
-                onParseNaturalLanguage: canManage ? { text, offset in
+                onParseNaturalLanguage: { text, offset in
                     try await botRepo.parseNaturalLanguageSchedule(text: text, tzOffsetMinutes: offset)
-                } : nil,
+                },
                 onOpenBot: { bot in
                     selectedDetail = nil
                     onOpenBot(bot)
@@ -379,9 +405,17 @@ public struct SchedulesView: View {
             Text("입력한 문장으로 새 일정 초안만 채웁니다. 바로 등록되지 않으며, 저장 후에도 일시정지 상태입니다.")
                 .font(AgentFlowFont.xxxs)
                 .foregroundStyle(palette.fg3)
+            if let manageDisabledReason {
+                NaraNote(
+                    message: "초안을 채우거나 저장할 수 없어요",
+                    reason: manageDisabledReason,
+                    tone: .neutral
+                )
+            }
             TextField("예: 매일 밤 10시 딥드릴로 업스트림 기능 비교 분석", text: $quickInput, axis: .vertical)
                 .lineLimit(2...4)
                 .textFieldStyle(.roundedBorder)
+                .environment(\.isEnabled, canManage)
                 .onChange(of: quickInput) { _, next in
                     quickParseError = nil
                     let clean = next.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -405,6 +439,7 @@ public struct SchedulesView: View {
                             .padding(.horizontal, AgentFlowSpace.u3)
                             .padding(.vertical, AgentFlowSpace.u1_5)
                             .background(Capsule().fill(selected ? palette.fg : palette.s2))
+                            .environment(\.isEnabled, canManage)
                     }
                 }
             }
@@ -516,6 +551,7 @@ public struct SchedulesView: View {
             )
             guard !Task.isCancelled, loadGeneration == generation, requested.loadKey == calendarWindow.loadKey else { return }
             snapshot = loaded
+            hasLoadedSnapshot = true
             errorMessage = nil
         } catch {
             guard !Task.isCancelled, loadGeneration == generation, requested.loadKey == calendarWindow.loadKey else { return }
@@ -535,7 +571,7 @@ public struct SchedulesView: View {
             createInitialDraft = ScheduleDraftInput.from(
                 draft: parsed,
                 botId: targetBot,
-                fallbackTimezone: defaultTimezone,
+                fallbackTimezone: deviceTimezone,
                 deepDrillOverride: overrideDeep
             )
             quickParseError = nil
@@ -658,7 +694,11 @@ private struct ScheduleNextRunsPreviewView: View {
                     }
                 }
             case .failure(let error):
-                NaraNote(message: "미리보기를 계산할 수 없어요", reason: error.messageKo, tone: .failed)
+                NaraNote(
+                    message: error.isInformational ? "반복 안내" : "미리보기를 계산할 수 없어요",
+                    reason: error.messageKo,
+                    tone: error.isInformational ? .neutral : .failed
+                )
             }
         }
         .accessibilityElement(children: .contain)
@@ -676,6 +716,7 @@ public struct ScheduleDetailSheetView: View {
     let hostMode: HostMode?
     let canToggle: Bool
     let canManage: Bool
+    let manageDisabledReason: String?
     let canRunNow: Bool
     let isBusy: Bool
     let onTogglePaused: (BotRoutineSummary) async throws -> String
@@ -697,6 +738,7 @@ public struct ScheduleDetailSheetView: View {
         let resolvedTz = SchedulePreviewCalculator.normalizedTimezone(routine.timezone, fallback: fallbackTimezone)
         let previewResult = SchedulePreviewCalculator.nextRuns(for: routine, fallbackTimezone: resolvedTz)
         let matchedBot = bots.first(where: { $0.id == routine.botId })
+        let displayBotName = !routine.botName.isEmpty ? routine.botName : (matchedBot?.displayName ?? "")
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -718,8 +760,8 @@ public struct ScheduleDetailSheetView: View {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                         HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
                             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                                if !routine.botName.isEmpty {
-                                    Text(routine.botName)
+                                if !displayBotName.isEmpty {
+                                    Text(displayBotName)
                                         .font(AgentFlowFont.xxs)
                                         .foregroundStyle(palette.fg3)
                                 }
@@ -803,6 +845,7 @@ public struct ScheduleDetailSheetView: View {
                             Button(isBusy ? "처리 중…" : (routine.isPaused ? "일정 켜기" : "일시정지")) {
                                 Task {
                                     detailError = nil
+                                    detailNotice = nil
                                     do {
                                         detailNotice = try await onTogglePaused(routine)
                                     } catch {
@@ -869,12 +912,15 @@ public struct ScheduleDetailSheetView: View {
                     initialRoutine: target,
                     initialDraft: nil,
                     defaultTimezone: resolvedTz,
+                    canManage: canManage,
+                    disabledReason: manageDisabledReason,
                     onParseNaturalLanguage: onParseNaturalLanguage,
                     onCancel: { editingRoutine = nil },
                     onSave: { _, spec in
+                        detailError = nil
+                        detailNotice = nil
                         try await onUpdate(target, spec)
                         editingRoutine = nil
-                        detailError = nil
                         detailNotice = "일정을 수정했습니다"
                     }
                 )
@@ -884,6 +930,7 @@ public struct ScheduleDetailSheetView: View {
                 Button("삭제") {
                     Task {
                         detailError = nil
+                        detailNotice = nil
                         do {
                             try await onDelete(routine)
                         } catch {
@@ -899,6 +946,7 @@ public struct ScheduleDetailSheetView: View {
                 Button("지금 실행") {
                     Task {
                         detailError = nil
+                        detailNotice = nil
                         do {
                             detailNotice = try await onRunNow(routine)
                         } catch {
@@ -938,6 +986,8 @@ public struct RoutineEditorSheetView: View {
     private let lockBot: Bool
     private let initialRoutine: BotRoutineSummary?
     private let defaultTimezone: String
+    private let canManage: Bool
+    private let disabledReason: String?
     private let onParseNaturalLanguage: ((String, Int) async throws -> ParsedScheduleDraft)?
     private let onCancel: () -> Void
     private let onSave: (String, RoutineWriteSpec) async throws -> Void
@@ -951,6 +1001,7 @@ public struct RoutineEditorSheetView: View {
     @State private var cron: String
     @State private var timezone: String
     @State private var deepDrill: Bool
+    @State private var userToggledDeepDrill = false
     @State private var promptMd: String
     @State private var nlInput = ""
     @State private var isParsingNL = false
@@ -984,7 +1035,9 @@ public struct RoutineEditorSheetView: View {
         lockBot: Bool,
         initialRoutine: BotRoutineSummary?,
         initialDraft: ScheduleDraftInput? = nil,
-        defaultTimezone: String = "Asia/Seoul",
+        defaultTimezone: String = TimeZone.current.identifier,
+        canManage: Bool = true,
+        disabledReason: String? = nil,
         onParseNaturalLanguage: ((String, Int) async throws -> ParsedScheduleDraft)? = nil,
         onCancel: @escaping () -> Void,
         onSave: @escaping (String, RoutineWriteSpec) async throws -> Void
@@ -994,6 +1047,8 @@ public struct RoutineEditorSheetView: View {
         self.lockBot = lockBot
         self.initialRoutine = initialRoutine
         self.defaultTimezone = defaultTimezone
+        self.canManage = canManage
+        self.disabledReason = disabledReason
         self.onParseNaturalLanguage = onParseNaturalLanguage
         self.onCancel = onCancel
         self.onSave = onSave
@@ -1048,8 +1103,15 @@ public struct RoutineEditorSheetView: View {
         )
     }
 
+    private var isPreservingUnsupportedMode: Bool {
+        initialRoutine != nil && !ScheduleDraftInput.isEditableScheduleMode(scheduleMode)
+    }
+
     private var previewResult: Result<[Date], SchedulePreviewError> {
-        SchedulePreviewCalculator.nextRuns(
+        if isPreservingUnsupportedMode, let initialRoutine {
+            return SchedulePreviewCalculator.nextRuns(for: initialRoutine, fallbackTimezone: timezone)
+        }
+        return SchedulePreviewCalculator.nextRuns(
             mode: scheduleMode,
             timeOfDay: timeOfDay,
             daysOfWeek: currentDraft.effectiveDaysOfWeek(),
@@ -1060,29 +1122,37 @@ public struct RoutineEditorSheetView: View {
     }
 
     private var canSaveDraft: Bool {
+        guard canManage, !isSaving, !selectedBotId.isEmpty else { return false }
         let hasText = !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !promptMd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let previewOk: Bool
-        if case .success = previewResult {
-            previewOk = true
-        } else {
-            previewOk = false
+        guard hasText else { return false }
+        if isPreservingUnsupportedMode {
+            return true
         }
-        return !isSaving && !selectedBotId.isEmpty && hasText && previewOk
+        if case .success = previewResult {
+            return true
+        }
+        return false
     }
 
     public var body: some View {
         NavigationStack {
             Form {
+                if let disabledReason {
+                    Section {
+                        NaraNote(message: "지금은 저장할 수 없어요", reason: disabledReason, tone: .neutral)
+                    }
+                }
                 if let saveError {
                     Section {
                         NaraNote(message: "저장하지 못했어요", reason: saveError, tone: .failed)
                     }
                 }
-                if let onParseNaturalLanguage {
+                if let onParseNaturalLanguage, !isPreservingUnsupportedMode {
                     Section {
                         TextField("예: 평일 오전 9시 PR 요약", text: $nlInput, axis: .vertical)
                             .lineLimit(1...3)
+                            .environment(\.isEnabled, canManage)
                             .accessibilityIdentifier("schedule-editor-nl-input")
                         if let nlError {
                             NaraNote(message: "초안을 채우지 못했어요", reason: nlError, tone: .failed)
@@ -1094,12 +1164,12 @@ public struct RoutineEditorSheetView: View {
                             Task { await applyNaturalLanguageDraft(using: onParseNaturalLanguage) }
                         }
                         .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
-                        .environment(\.isEnabled, !isParsingNL && !nlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .environment(\.isEnabled, canManage && !isParsingNL && !nlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .accessibilityIdentifier("schedule-editor-nl-fill")
                     } header: {
                         Text("말로 채우기 (초안만)")
                     } footer: {
-                        Text("입력한 문장으로 아래 칸만 채웁니다. 자동 저장되거나 바로 실행되지 않습니다.")
+                        Text("입력한 문장으로 아래 칸만 채웁니다. 이미 작성한 제목·지침·딥 드릴 설정은 보존합니다.")
                     }
                 }
                 if !lockBot, !bots.isEmpty {
@@ -1114,44 +1184,58 @@ public struct RoutineEditorSheetView: View {
                 Section("반복 시각 · 시간대") {
                     TextField("제목", text: $title)
                         .accessibilityIdentifier("schedule-editor-title")
-                    Picker("반복 주기", selection: $scheduleMode) {
-                        ForEach(modes, id: \.0) { item in
-                            Text(item.1).tag(item.0)
+                    if isPreservingUnsupportedMode {
+                        NaraNote(
+                            message: "기존 반복 방식 유지 · \(scheduleMode)",
+                            reason: "이 반복 방식은 앱에서 바꾸지 않습니다. 제목과 작업 지침만 수정할 수 있어요.",
+                            tone: .neutral
+                        )
+                    } else {
+                        Picker("반복 주기", selection: $scheduleMode) {
+                            ForEach(modes, id: \.0) { item in
+                                Text(item.1).tag(item.0)
+                            }
                         }
-                    }
-                    if scheduleMode == "weekly" {
-                        AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
-                            ForEach(weekdayChoices, id: \.0) { day in
-                                let active = selectedWeekdays.contains(day.0)
-                                FilterChip(title: day.1, isSelected: active) {
-                                    if active {
-                                        if selectedWeekdays.count > 1 {
-                                            selectedWeekdays.remove(day.0)
+                        if scheduleMode == "weekly" {
+                            AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
+                                ForEach(weekdayChoices, id: \.0) { day in
+                                    let active = selectedWeekdays.contains(day.0)
+                                    FilterChip(title: day.1, isSelected: active) {
+                                        if active {
+                                            if selectedWeekdays.count > 1 {
+                                                selectedWeekdays.remove(day.0)
+                                            }
+                                        } else {
+                                            selectedWeekdays.insert(day.0)
                                         }
-                                    } else {
-                                        selectedWeekdays.insert(day.0)
                                     }
                                 }
                             }
                         }
-                    }
-                    if scheduleMode == "monthly" {
-                        Stepper("매월 \(dayOfMonth)일", value: $dayOfMonth, in: 1...31)
-                    }
-                    if scheduleMode == "custom" {
-                        TextField("Cron 식 (예: 0 22 * * *)", text: $cron)
-                            .accessibilityIdentifier("schedule-editor-cron")
-                    } else {
-                        TextField("실행 시각 (HH:MM)", text: $timeOfDay)
-                            .accessibilityIdentifier("schedule-editor-time")
-                    }
-                    Picker("시간대", selection: $timezone) {
-                        ForEach(selectableTimezones, id: \.self) { zone in
-                            Text(zone).tag(zone)
+                        if scheduleMode == "monthly" {
+                            Stepper("매월 \(dayOfMonth)일", value: $dayOfMonth, in: 1...31)
                         }
+                        if scheduleMode == "custom" {
+                            TextField("Cron 식 (예: 0 22 * * *)", text: $cron)
+                                .accessibilityIdentifier("schedule-editor-cron")
+                        } else {
+                            TextField("실행 시각 (HH:MM)", text: $timeOfDay)
+                                .accessibilityIdentifier("schedule-editor-time")
+                        }
+                        Picker("시간대", selection: $timezone) {
+                            ForEach(selectableTimezones, id: \.self) { zone in
+                                Text(zone).tag(zone)
+                            }
+                        }
+                        .accessibilityIdentifier("schedule-editor-timezone")
                     }
-                    .accessibilityIdentifier("schedule-editor-timezone")
-                    Toggle("딥 드릴 (2단계 심화 분석)", isOn: $deepDrill)
+                    Toggle("딥 드릴 (2단계 심화 분석)", isOn: Binding(
+                        get: { deepDrill },
+                        set: { next in
+                            deepDrill = next
+                            userToggledDeepDrill = true
+                        }
+                    ))
                 }
                 Section("다음 3회 미리보기") {
                     ScheduleNextRunsPreviewView(
@@ -1200,8 +1284,13 @@ public struct RoutineEditorSheetView: View {
                         guard canSaveDraft else { return }
                         isSaving = true
                         saveError = nil
-                        let resolvedPaused = initialRoutine?.isPaused ?? true
-                        let spec = currentDraft.makeWriteSpec(paused: resolvedPaused)
+                        let resolvedPaused: Bool? = initialRoutine == nil ? true : nil
+                        let spec: RoutineWriteSpec
+                        if isPreservingUnsupportedMode, let initialRoutine {
+                            spec = currentDraft.makePreservingWriteSpec(for: initialRoutine, paused: resolvedPaused)
+                        } else {
+                            spec = currentDraft.makeWriteSpec(paused: resolvedPaused)
+                        }
                         Task {
                             defer { isSaving = false }
                             do {
@@ -1230,21 +1319,24 @@ public struct RoutineEditorSheetView: View {
         do {
             let offset = SchedulePreviewCalculator.tzOffsetMinutes(for: timezone)
             let parsed = try await parse(trimmed, offset)
-            let mapped = ScheduleDraftInput.from(
-                draft: parsed,
-                botId: selectedBotId,
-                fallbackTimezone: timezone
+            let (merged, preservedContent) = currentDraft.mergingNaturalLanguageDraft(
+                parsed,
+                fallbackTimezone: timezone,
+                preserveExistingContent: initialRoutine != nil,
+                preserveDeepDrill: userToggledDeepDrill
             )
-            title = mapped.title
-            promptMd = mapped.promptMd
-            scheduleMode = mapped.scheduleMode
-            selectedWeekdays = mapped.daysOfWeek
-            dayOfMonth = mapped.dayOfMonth
-            timeOfDay = mapped.timeOfDay
-            cron = mapped.cron
-            timezone = mapped.timezone
-            deepDrill = mapped.deepDrill
-            nlNotice = "초안을 채웠습니다. 내용을 확인한 뒤 저장하세요."
+            title = merged.title
+            promptMd = merged.promptMd
+            scheduleMode = merged.scheduleMode
+            selectedWeekdays = merged.daysOfWeek
+            dayOfMonth = merged.dayOfMonth
+            timeOfDay = merged.timeOfDay
+            cron = merged.cron
+            timezone = merged.timezone
+            deepDrill = merged.deepDrill
+            nlNotice = preservedContent
+                ? "일정 칸만 채웠습니다. 기존 제목·지침·딥 드릴 설정은 유지했습니다."
+                : "초안을 채웠습니다. 내용을 확인한 뒤 저장하세요."
         } catch {
             nlError = UserFacingCopy.errorMessageKo(error)
         }

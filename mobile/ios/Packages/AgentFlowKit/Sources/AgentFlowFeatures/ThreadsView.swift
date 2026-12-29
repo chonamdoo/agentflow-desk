@@ -1689,9 +1689,12 @@ public struct BotLiveRunView: View {
         .onChange(of: canCompose) { _, enabled in
             if !enabled { composerFocused = false }
         }
+        .onChange(of: botSummary == nil) { _, isNil in
+            if isNil { showsBotSettings = false }
+        }
         .sheet(isPresented: $showsBotSettings) {
             if let botSummary {
-                botSettingsSheet(botSummary, palette: palette)
+                botSettingsSheet(botSummary, state: state, palette: palette)
             }
         }
         .sheet(item: $workspaceSheetPresentation) { presentation in
@@ -2312,8 +2315,17 @@ public struct BotLiveRunView: View {
     }
 
     @ViewBuilder
-    private func botSettingsSheet(_ botSummary: BotSummary, palette: AgentFlowPalette) -> some View {
+    private func botSettingsSheet(
+        _ botSummary: BotSummary,
+        state: AgUiSessionState,
+        palette: AgentFlowPalette
+    ) -> some View {
         let isPaused = botSummary.state == .paused
+        let header = Self.headerState(
+            isPaused: isPaused,
+            hasInterrupt: state.activeInterrupt != nil,
+            isRunning: state.isRunning
+        )
         let canManageSchedules = MobileBotActionGate.canManageBotRoutines(
             scope: sessionScope,
             estopActive: estopActive,
@@ -2326,7 +2338,7 @@ public struct BotLiveRunView: View {
                         NaraBotFace(
                             seed: NaraBotFaceMapper.canonicalSeed(slug: botSummary.slug, id: botSummary.id),
                             preset: botSummary.avatarPreset,
-                            state: isPaused ? .paused : botSummary.state,
+                            state: header.character,
                             size: AgentFlowComponentSize.avatarMd,
                             groundColor: palette.s1
                         )
@@ -2339,10 +2351,7 @@ public struct BotLiveRunView: View {
                                 .foregroundStyle(palette.fg3)
                         }
                         Spacer(minLength: 0)
-                        if let badge = Self.headerBadge(
-                            for: Self.headerState(isPaused: isPaused, hasInterrupt: false, isRunning: false).card,
-                            isKnownBot: true
-                        ) {
+                        if let badge = Self.headerBadge(for: header.card, isKnownBot: true) {
                             CardStateBadge(state: badge)
                         }
                     }
@@ -2350,6 +2359,13 @@ public struct BotLiveRunView: View {
                     .agentFlowCard()
 
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        if sessionScope != .standard {
+                            NaraNote(
+                                message: "조회 전용 권한",
+                                reason: "보기 전용으로 연결된 기기에서는 이 봇을 멈추거나 삭제할 수 없어요.",
+                                tone: .neutral
+                            )
+                        }
                         Text("이 봇의 새 요청만 제어합니다. 이미 시작한 실행과 다른 봇·일정은 그대로 유지됩니다.")
                             .font(AgentFlowFont.xxxs)
                             .foregroundStyle(palette.fg3)
@@ -2358,8 +2374,8 @@ public struct BotLiveRunView: View {
                     .padding(AgentFlowSpace.u3)
                     .agentFlowCard()
 
-                    if canManageSchedules, let onOpenSchedules {
-                        Button("예약 일정 관리") {
+                    if let onOpenSchedules {
+                        Button(canManageSchedules ? "예약 일정 관리" : "예약 일정 보기") {
                             showsBotSettings = false
                             onOpenSchedules()
                         }

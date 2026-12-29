@@ -261,7 +261,7 @@ final class ScheduleCalendarWindowTests: XCTestCase {
         XCTAssertEqual(createSpec.cron, "30 8 15 * *")
         XCTAssertEqual(createSpec.timezone, "America/New_York")
         XCTAssertTrue(createSpec.deepDrill)
-        XCTAssertTrue(createSpec.paused)
+        XCTAssertEqual(createSpec.paused, true)
 
         let existingPaused = BotRoutineSummary(
             routineId: "rt-1",
@@ -277,9 +277,245 @@ final class ScheduleCalendarWindowTests: XCTestCase {
             deepDrill: false
         )
         let editDraft = ScheduleDraftInput.from(routine: existingPaused, fallbackTimezone: "Asia/Seoul")
-        let editSpec = editDraft.makeWriteSpec(paused: existingPaused.isPaused)
+        let editSpec = editDraft.makeWriteSpec(paused: nil)
         XCTAssertEqual(editSpec.timezone, "UTC")
-        XCTAssertTrue(editSpec.paused)
+        XCTAssertNil(editSpec.paused)
+    }
+
+    func testScheduleCronPreservesNilModeHandlesNamedTokensAndFixesWeekdayStep() throws {
+        let cronOnlyRoutine = BotRoutineSummary(
+            routineId: "rt-cron",
+            botId: "bot-1",
+            title: "기존 cron",
+            promptMd: "실행",
+            state: "enabled",
+            watchDisabled: false,
+            cron: "30 9 * * 1,3,5",
+            timeOfDay: nil,
+            timezone: "Asia/Seoul",
+            scheduleMode: nil
+        )
+        let cronDraft = ScheduleDraftInput.from(routine: cronOnlyRoutine, fallbackTimezone: "UTC")
+        XCTAssertEqual(cronDraft.scheduleMode, "custom")
+        XCTAssertEqual(cronDraft.cron, "30 9 * * 1,3,5")
+
+        let anchor = date(2026, 12, 28, 0, 0)
+        let stepMonWedFri = try SchedulePreviewCalculator.nextRuns(
+            mode: "custom",
+            timeOfDay: "",
+            daysOfWeek: nil,
+            dayOfMonth: nil,
+            customCron: "0 9 * * 1/2",
+            timezone: "Asia/Seoul",
+            from: anchor,
+            count: 4
+        ).get()
+        XCTAssertEqual(
+            stepMonWedFri.map { SchedulePreviewCalculator.formatRun($0, timezone: "Asia/Seoul") },
+            [
+                "2026-12-28 (월) 09:00 Asia/Seoul",
+                "2026-12-30 (수) 09:00 Asia/Seoul",
+                "2027-01-01 (금) 09:00 Asia/Seoul",
+                "2027-01-04 (월) 09:00 Asia/Seoul",
+            ]
+        )
+
+        let stepWedFri = try SchedulePreviewCalculator.nextRuns(
+            mode: "custom",
+            timeOfDay: "",
+            daysOfWeek: nil,
+            dayOfMonth: nil,
+            customCron: "0 9 * * 3/2",
+            timezone: "Asia/Seoul",
+            from: anchor,
+            count: 3
+        ).get()
+        XCTAssertEqual(
+            stepWedFri.map { SchedulePreviewCalculator.formatRun($0, timezone: "Asia/Seoul") },
+            [
+                "2026-12-30 (수) 09:00 Asia/Seoul",
+                "2027-01-01 (금) 09:00 Asia/Seoul",
+                "2027-01-06 (수) 09:00 Asia/Seoul",
+            ]
+        )
+
+        let namedCron = try SchedulePreviewCalculator.nextRuns(
+            mode: "custom",
+            timeOfDay: "",
+            daysOfWeek: nil,
+            dayOfMonth: nil,
+            customCron: "15 8 * JAN MON-FRI",
+            timezone: "Asia/Seoul",
+            from: anchor,
+            count: 2
+        ).get()
+        XCTAssertEqual(
+            namedCron.map { SchedulePreviewCalculator.formatRun($0, timezone: "Asia/Seoul") },
+            [
+                "2027-01-01 (금) 08:15 Asia/Seoul",
+                "2027-01-04 (월) 08:15 Asia/Seoul",
+            ]
+        )
+
+        let explicitRangeWithSeven = try SchedulePreviewCalculator.nextRuns(
+            mode: "custom",
+            timeOfDay: "",
+            daysOfWeek: nil,
+            dayOfMonth: nil,
+            customCron: "0 9 * * 5-7",
+            timezone: "Asia/Seoul",
+            from: date(2027, 1, 1, 0, 0),
+            count: 3
+        ).get()
+        XCTAssertEqual(
+            explicitRangeWithSeven.map { SchedulePreviewCalculator.formatRun($0, timezone: "Asia/Seoul") },
+            [
+                "2027-01-01 (금) 09:00 Asia/Seoul",
+                "2027-01-02 (토) 09:00 Asia/Seoul",
+                "2027-01-03 (일) 09:00 Asia/Seoul",
+            ]
+        )
+    }
+
+    func testModeFirstPreviewAndWeeklyWithoutDaysFallback() throws {
+        let intervalRoutine = BotRoutineSummary(
+            routineId: "rt-int",
+            botId: "bot-1",
+            title: "주기 실행",
+            promptMd: "주기 점검",
+            state: "paused",
+            watchDisabled: true,
+            cron: "0 9 * * *",
+            timezone: "Asia/Seoul",
+            scheduleMode: "interval"
+        )
+        XCTAssertEqual(
+            SchedulePreviewCalculator.nextRuns(for: intervalRoutine, from: date(2026, 12, 31, 0, 0)),
+            .failure(.unsupportedPreviewMode("interval"))
+        )
+
+        let offRoutine = BotRoutineSummary(
+            routineId: "rt-off",
+            botId: "bot-1",
+            title: "꺼진 반복",
+            promptMd: "대기",
+            state: "paused",
+            watchDisabled: true,
+            cron: "0 9 * * *",
+            timezone: "Asia/Seoul",
+            scheduleMode: "off"
+        )
+        XCTAssertEqual(
+            SchedulePreviewCalculator.nextRuns(for: offRoutine, from: date(2026, 12, 31, 0, 0)),
+            .failure(.nonRecurringMode("off"))
+        )
+
+        let firstChatRoutine = BotRoutineSummary(
+            routineId: "rt-first",
+            botId: "bot-1",
+            title: "첫 대화",
+            promptMd: "안내",
+            state: "paused",
+            watchDisabled: true,
+            cron: "0 9 * * *",
+            timezone: "Asia/Seoul",
+            scheduleMode: "first_chat"
+        )
+        XCTAssertEqual(
+            SchedulePreviewCalculator.nextRuns(for: firstChatRoutine, from: date(2026, 12, 31, 0, 0)),
+            .failure(.nonRecurringMode("first_chat"))
+        )
+
+        let weeklyEmptyDaysNoCron = BotRoutineSummary(
+            routineId: "rt-wk",
+            botId: "bot-1",
+            title: "주간",
+            promptMd: "주간 요약",
+            state: "paused",
+            watchDisabled: true,
+            cron: nil,
+            timeOfDay: "09:00",
+            timezone: "Asia/Seoul",
+            scheduleMode: "weekly",
+            daysOfWeek: []
+        )
+        let weeklyFallback = try SchedulePreviewCalculator.nextRuns(
+            for: weeklyEmptyDaysNoCron,
+            from: date(2027, 1, 2, 0, 0),
+            count: 2
+        ).get()
+        XCTAssertEqual(
+            weeklyFallback.map { SchedulePreviewCalculator.formatRun($0, timezone: "Asia/Seoul") },
+            [
+                "2027-01-04 (월) 09:00 Asia/Seoul",
+                "2027-01-05 (화) 09:00 Asia/Seoul",
+            ]
+        )
+
+        let weeklyEmptyDaysWithCron = BotRoutineSummary(
+            routineId: "rt-wk-cron",
+            botId: "bot-1",
+            title: "주간 cron",
+            promptMd: "주간 요약",
+            state: "paused",
+            watchDisabled: true,
+            cron: "0 10 * * 3",
+            timeOfDay: "09:00",
+            timezone: "Asia/Seoul",
+            scheduleMode: "weekly",
+            daysOfWeek: []
+        )
+        let weeklyCronDraft = ScheduleDraftInput.from(routine: weeklyEmptyDaysWithCron, fallbackTimezone: "Asia/Seoul")
+        XCTAssertEqual(weeklyCronDraft.scheduleMode, "custom")
+        XCTAssertEqual(weeklyCronDraft.cron, "0 10 * * 3")
+        let weeklyCronRuns = try SchedulePreviewCalculator.nextRuns(
+            for: weeklyEmptyDaysWithCron,
+            from: date(2027, 1, 1, 0, 0),
+            count: 2
+        ).get()
+        XCTAssertEqual(
+            weeklyCronRuns.map { SchedulePreviewCalculator.formatRun($0, timezone: "Asia/Seoul") },
+            [
+                "2027-01-06 (수) 10:00 Asia/Seoul",
+                "2027-01-13 (수) 10:00 Asia/Seoul",
+            ]
+        )
+    }
+
+    func testNaturalLanguageMergePreservesExistingContentAndDeepDrill() {
+        let existing = ScheduleDraftInput(
+            title: "기존 제목",
+            botId: "bot-1",
+            promptMd: "사용자가 작성한 긴 작업 지침",
+            scheduleMode: "daily",
+            timeOfDay: "22:00",
+            timezone: "Asia/Seoul",
+            deepDrill: true
+        )
+        let parsed = ParsedScheduleDraft(
+            title: "덮어쓰면 안 되는 제목",
+            promptMd: "평일 오전 9시",
+            scheduleMode: "weekdays",
+            timeOfDay: "09:00",
+            daysOfWeek: [1, 2, 3, 4, 5],
+            cron: "0 9 * * 1-5",
+            timezone: "America/New_York",
+            deepDrill: false,
+            scheduleSummary: "평일 09:00"
+        )
+        let (merged, preserved) = existing.mergingNaturalLanguageDraft(
+            parsed,
+            fallbackTimezone: "Asia/Seoul",
+            preserveExistingContent: false,
+            preserveDeepDrill: false
+        )
+        XCTAssertTrue(preserved)
+        XCTAssertEqual(merged.title, "기존 제목")
+        XCTAssertEqual(merged.promptMd, "사용자가 작성한 긴 작업 지침")
+        XCTAssertTrue(merged.deepDrill)
+        XCTAssertEqual(merged.scheduleMode, "weekdays")
+        XCTAssertEqual(merged.timeOfDay, "09:00")
+        XCTAssertEqual(merged.timezone, "America/New_York")
     }
 
     func testScheduleEmptyActionCopyReflectsDraftAndPausedCreation() {
