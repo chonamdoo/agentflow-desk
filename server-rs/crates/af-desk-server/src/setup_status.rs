@@ -1587,7 +1587,10 @@ mod tests {
         assert!(first.ready);
         assert!(!first.setup_completed);
         let ids: Vec<&str> = first.checks.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, vec!["claude", "codex", "agy", "gh", "git", "node"]);
+        assert_eq!(
+            ids,
+            vec!["claude", "codex", "agy", "grok", "gh", "git", "node"]
+        );
 
         let claude = first
             .checks
@@ -1618,6 +1621,11 @@ mod tests {
         assert_eq!(agy.state, "missing");
         assert!(!agy.sdk_required);
         assert!(!agy.installed);
+
+        let grok = first.checks.iter().find(|c| c.id == "grok").expect("grok");
+        assert_eq!(grok.state, "missing");
+        assert!(!grok.sdk_required);
+        assert!(!grok.installed);
 
         let gh = first.checks.iter().find(|c| c.id == "gh").expect("gh");
         assert_eq!(gh.state, "ok");

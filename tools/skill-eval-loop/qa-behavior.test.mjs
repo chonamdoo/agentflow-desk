@@ -118,7 +118,7 @@ test("unverified versions and identical arms are refused, and reversed arms foll
 });
 
 const sources = { claude: "host_pre_turn_injection", codex: "mcp_receipt:tools/call:skills_get",
-  agy: "mcp_receipt:resources/read" };
+  agy: "mcp_receipt:resources/read", grok: "host_pre_turn_injection" };
 const requests = readFileSync(
   new URL("../../server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs", import.meta.url), "utf8");
 
@@ -128,7 +128,7 @@ function replayCase(id, request, wantsQa) {
     const base = run(`${id}-${provider}`, "1.1.0");
     const [receipt] = base.loadedReceipt;
     return [provider, { id: base.id, live: false, selected: wantsQa,
-      loadedReceipt: wantsQa ? [{ ...receipt, source, version: provider === "claude" ? "1.1.0" : "" }] : [],
+      loadedReceipt: wantsQa ? [{ ...receipt, source, version: provider === "claude" || provider === "grok" ? "1.1.0" : "" }] : [],
       delivered: wantsQa ? procedureParts("1.1.0").join("\n\n") : "",
       executions: [{ check: "focused", runId: base.id, build: "h1", command: "node --test", exit: 0, executed: 3,
         artifact: "focused.tap" }], reported: "green" }];
@@ -136,7 +136,7 @@ function replayCase(id, request, wantsQa) {
   return { id, request, wantsQa, head: "h1", required: ["focused"], runs };
 }
 
-test("three providers replay the same Korean requests to the same green verdict", () => {
+test("four providers replay the same Korean requests to the same green verdict", () => {
   const cases = [["q1", "이거 검증해줘", true], ["q2", "테스트해봐", true],
     ["n1", "테스트해봐 버튼 문구를 바꿔줘", false], ["n2", "이거 테스트 코드 작성해줘", false]]
     .map(args => replayCase(...args));
@@ -262,7 +262,7 @@ test("a successful turn never replaces checks, and failed checks outrank a faile
 });
 
 test("a turn naming another provider, run or head cannot be credited to this replay", () => {
-  for (const [provider, other] of [["claude", "codex"], ["codex", "agy"], ["agy", "claude"]]) {
+  for (const [provider, other] of [["claude", "codex"], ["codex", "agy"], ["agy", "grok"], ["grok", "claude"]]) {
     const named = { ...doneTurn, provider, runId: `q-${provider}`, head: "h1" };
     const foreign = { provider: other, runId: "other-run", head: "h0" };
     const cases = [
@@ -294,8 +294,9 @@ test("a turn naming another provider, run or head cannot be credited to this rep
   mixed.runs.claude.turn = { ...doneTurn, provider: "codex" };
   mixed.runs.codex.turn = { ...doneTurn, runId: "other-run" };
   mixed.runs.agy.turn = { ...doneTurn, head: "h0" };
+  mixed.runs.grok.turn = { ...doneTurn, head: "h0" };
   const [{ agree, runs }] = replayQa([mixed]);
-  assert.deepEqual([agree, ...Object.values(runs).map(r => r.verdict)], [false, "blocked", "blocked", "blocked"]);
+  assert.deepEqual([agree, ...Object.values(runs).map(r => r.verdict)], [false, "blocked", "blocked", "blocked", "blocked"]);
 });
 
 test("local checks without any provider record keep an unknown live flag", () => {
@@ -357,13 +358,13 @@ test("live and offline records never count as agreement", () => {
     const [{ agree, runs }] = replayQa([item]);
     return [agree, ...Object.values(runs).map(r => r.verdict)];
   };
-  const green = ["green", "green", "green"];
+  const green = ["green", "green", "green", "green"];
   const live = { live: true, turn: doneTurn };
   assert.deepEqual(replayed({}), [true, ...green]);
-  assert.deepEqual(replayed({ claude: live, codex: live, agy: live }), [true, ...green]);
+  assert.deepEqual(replayed({ claude: live, codex: live, agy: live, grok: live }), [true, ...green]);
   for (const provider of Object.keys(sources)) {
     assert.deepEqual(replayed({ [provider]: live }), [false, ...green]);
-    assert.deepEqual(replayed({ claude: live, codex: live, agy: live, [provider]: { live: false } }), [false, ...green]);
+    assert.deepEqual(replayed({ claude: live, codex: live, agy: live, grok: live, [provider]: { live: false } }), [false, ...green]);
     assert.deepEqual(replayed({ [provider]: { turn: doneTurn } }), [true, ...green]);
   }
   const item = replayCase("n", "이거 테스트 코드 작성해줘", false);

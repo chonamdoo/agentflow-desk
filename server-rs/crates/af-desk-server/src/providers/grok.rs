@@ -6,10 +6,11 @@ use af_protocol::pm_delegation::OrchestrationCapability;
 use af_protocol::policy::ConfigWriteRoot;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
 use serde_json::{Value, json};
-use tokio::process::Command;
 
 use crate::cli_turn_types::{CliRateLimitWindow, ToolProfile, TurnPermissionPolicy};
-use crate::model_discovery::{DISCOVERY_TIMEOUT, apply_child_discovery_env};
+use crate::model_discovery::{
+    DISCOVERY_TIMEOUT, apply_child_discovery_env, resolve_discovery_binary,
+};
 use crate::providers::drivers::{frame_prompt, is_safe_effort_token};
 use crate::providers::login_dirs::{LoginDenyRun, LoginDirGuard, LoginDirRule};
 use crate::providers::{
@@ -23,32 +24,45 @@ use crate::providers::{
     TurnTransport, VisualDecisionSupport,
 };
 use crate::setup_status::{
-    SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms, locate_provider_binary,
+    SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms, fix_cmd, locate_provider_binary,
     run_cli_command,
 };
 
 pub struct GrokAdapter;
 
 const REGISTRATION: &ProviderRegistration = ProviderId::Grok.registration();
-const WRITE_DISALLOWED_TOOLS: &str = "Write,Edit,Bash";
-const ALL_DISALLOWED_TOOLS: &str = "Read,Write,Edit,Bash,Glob,Grep";
+const NO_TOOLS_ALLOWLIST: &str = "";
+const READ_ONLY_ALLOWLIST: &str = "read_file,grep,list_dir";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrokPermissionPlan {
     pub permission_mode: &'static str,
     pub sandbox_enabled: bool,
-    pub disallowed_tools: Option<&'static str>,
+    pub allowed_tools: Option<&'static str>,
+    pub disable_web_search: bool,
+    pub no_subagents: bool,
 }
 
 pub(crate) fn deny_login_dirs(args: &mut Vec<String>, run: &LoginDenyRun<'_>) -> bool {
     let insert_at = args
         .iter()
-        .position(|arg| arg == "-p")
+        .rposition(|arg| arg == "-p")
         .unwrap_or(args.len());
     let mut deny_args = Vec::new();
-    for root in run.dirs.roots() {
+    for dir in run.dirs.closed() {
+        let raw = dir.display().to_string();
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        for tool in ["Read", "Glob", "Grep", "ListDir", "Edit", "Write"] {
+            deny_args.push("--deny".to_string());
+            deny_args.push(format!("{tool}({trimmed}/**)"));
+            deny_args.push("--deny".to_string());
+            deny_args.push(format!("{tool}({trimmed})"));
+        }
         deny_args.push("--deny".to_string());
-        deny_args.push(root.display().to_string());
+        deny_args.push(format!("Bash(*{trimmed}*)"));
     }
     if deny_args.is_empty() {
         return false;
@@ -75,7 +89,7 @@ impl ProviderAdapter for GrokAdapter {
             label: "Grok Build",
             subtitle: "xAI Grok CLI",
             install: InstallHint {
-                command: "grok update",
+                command: "curl -fsSL https://x.ai/cli/install.sh | bash",
                 docs_url: None,
             },
             login_command: "grok login",
@@ -109,11 +123,11 @@ impl ProviderAdapter for GrokAdapter {
         cli_sync: None,
         config_root: Some(ConfigRootSpec {
             dir: ".grok",
-            blocked_files: &["auth.json", "credentials.json", "config.json"],
+            blocked_files: &["auth.json", "credentials.json", "mcp_credentials.json"],
             write_root: ConfigWriteRoot::Home,
         }),
         login_store: None,
-        login_dir_rule: LoginDirRule::Argv(deny_login_dirs),
+        login_dir_rule: LoginDirRule::ArgvWithWrapper(deny_login_dirs),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::Custom("GROK_HOME"),
             isolated_extra_env: &[],
@@ -214,35 +228,51 @@ impl PermissionMapping for GrokAdapter {
     type Plan = GrokPermissionPlan;
 
     fn permission_plan(&self, permission: ResolvedPermission) -> Self::Plan {
-        let disallowed_tools = match permission.profile() {
-            ToolProfile::NoTools => Some(ALL_DISALLOWED_TOOLS),
-            ToolProfile::ReadOnlyExplorer => Some(WRITE_DISALLOWED_TOOLS),
-            ToolProfile::WriteWorker => None,
+        let allowed_tools = if permission.profile() == ToolProfile::NoTools {
+            Some(NO_TOOLS_ALLOWLIST)
+        } else if permission.profile() == ToolProfile::ReadOnlyExplorer
+            || matches!(
+                permission.policy(),
+                TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject
+            )
+        {
+            Some(READ_ONLY_ALLOWLIST)
+        } else {
+            None
         };
+        let restricts_tools = allowed_tools.is_some();
         let rejects = permission.rejects_interactive_prompts();
-        let (permission_mode, disallowed_tools) = match permission.policy() {
-            TurnPermissionPolicy::ReadOnly => (
-                if rejects { "dontAsk" } else { "plan" },
-                Some(disallowed_tools.unwrap_or(WRITE_DISALLOWED_TOOLS)),
-            ),
-            TurnPermissionPolicy::UnattendedReject => (
-                "dontAsk",
-                Some(disallowed_tools.unwrap_or(WRITE_DISALLOWED_TOOLS)),
-            ),
-            TurnPermissionPolicy::Supervised => (
-                if rejects { "dontAsk" } else { "default" },
-                disallowed_tools,
-            ),
-            TurnPermissionPolicy::WorkspaceAutoEdit | TurnPermissionPolicy::BotWorkspaceWrite => (
-                if rejects { "dontAsk" } else { "acceptEdits" },
-                disallowed_tools,
-            ),
-            TurnPermissionPolicy::FullBypass => ("bypassPermissions", disallowed_tools),
+        let permission_mode = match permission.policy() {
+            TurnPermissionPolicy::ReadOnly => {
+                if rejects {
+                    "dontAsk"
+                } else {
+                    "plan"
+                }
+            }
+            TurnPermissionPolicy::UnattendedReject => "dontAsk",
+            TurnPermissionPolicy::Supervised => {
+                if rejects {
+                    "dontAsk"
+                } else {
+                    "default"
+                }
+            }
+            TurnPermissionPolicy::WorkspaceAutoEdit | TurnPermissionPolicy::BotWorkspaceWrite => {
+                if rejects {
+                    "dontAsk"
+                } else {
+                    "acceptEdits"
+                }
+            }
+            TurnPermissionPolicy::FullBypass => "bypassPermissions",
         };
         GrokPermissionPlan {
             permission_mode,
             sandbox_enabled: true,
-            disallowed_tools,
+            allowed_tools,
+            disable_web_search: restricts_tools,
+            no_subagents: restricts_tools,
         }
     }
 }
@@ -264,13 +294,19 @@ impl TurnLauncher for GrokAdapter {
         if plan.sandbox_enabled {
             args.extend(["--sandbox".to_string(), "enabled".to_string()]);
         }
-        if let Some(tools) = plan.disallowed_tools {
-            args.extend(["--disallowed-tools".to_string(), tools.to_string()]);
+        if let Some(tools) = plan.allowed_tools {
+            args.extend(["--tools".to_string(), tools.to_string()]);
+        }
+        if plan.disable_web_search {
+            args.push("--disable-web-search".to_string());
+        }
+        if plan.no_subagents {
+            args.push("--no-subagents".to_string());
         }
         if let Some(model) = request
             .model
             .map(str::trim)
-            .filter(|m| !m.is_empty() && *m != "default")
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
         {
             args.extend(["--model".to_string(), model.to_string()]);
         }
@@ -287,7 +323,12 @@ impl TurnLauncher for GrokAdapter {
         if let Some(instructions) = request.instructions.as_deref() {
             args.extend(["--system-prompt".to_string(), instructions.to_string()]);
         }
-        let prompt = frame_prompt(request.prompt, None, request.handoff_context);
+        let handoff_context = request
+            .handoff_context
+            .map(str::trim)
+            .filter(|context| !context.is_empty())
+            .filter(|_| clean_resume.is_none());
+        let prompt = frame_prompt(request.prompt, None, handoff_context);
         args.push("-p".to_string());
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
@@ -313,25 +354,29 @@ pub fn parse_grok_whoami_status(
     code: Option<i32>,
     stdout: &str,
     stderr: &str,
-) -> (&'static str, String) {
-    let trimmed_out = stdout.trim();
-    let lower_out = trimmed_out.to_ascii_lowercase();
+) -> (&'static str, Option<bool>, String) {
+    let lower_out = stdout.trim().to_ascii_lowercase();
     let lower_err = stderr.trim().to_ascii_lowercase();
-    if code == Some(0) && lower_out.contains("logged in") {
-        return ("ok", trimmed_out.to_string());
-    }
     let combined = format!("{lower_out}\n{lower_err}");
     if combined.contains("not logged in")
         || combined.contains("login required")
         || combined.contains("grok login")
         || combined.contains("unauthenticated")
     {
-        return ("needs_login", "Grok Build 로그인이 필요합니다".to_string());
+        return (
+            "missing",
+            Some(false),
+            "Grok Build 로그인이 필요합니다".to_string(),
+        );
     }
-    if code == Some(0) && !trimmed_out.is_empty() {
-        return ("unknown", trimmed_out.to_string());
+    if code == Some(0) && lower_out.contains("logged in") {
+        return ("ok", Some(true), "로그인됨".to_string());
     }
-    ("unknown", "로그인 상태를 확인할 수 없습니다".to_string())
+    (
+        "warning",
+        None,
+        "Grok Build 로그인 상태를 확인할 수 없습니다".to_string(),
+    )
 }
 
 pub fn parse_grok_models_output(stdout: &str) -> Vec<Value> {
@@ -433,14 +478,32 @@ impl SetupProbe for GrokAdapter {
         };
         check.installed = true;
         check.executable_path = Some(bin.display().to_string());
+        let login = fix_cmd("login", desc.setup.login_command, None);
         let run = run_cli_command(&bin, &["whoami"], env).await;
         if run.timed_out {
-            check.state = "unknown".to_string();
-            check.message = "로그인 상태 확인 시간 초과".to_string();
+            check.state = "warning".to_string();
+            check.logged_in = None;
+            check.message = format!(
+                "{} 로그인 상태 확인 시간이 초과되었습니다",
+                desc.setup.label
+            );
+            check.fix = Some(login);
         } else {
-            let (state, message) = parse_grok_whoami_status(run.code, &run.stdout, &run.stderr);
+            let (state, logged_in, message) =
+                parse_grok_whoami_status(run.code, &run.stdout, &run.stderr);
             check.state = state.to_string();
+            check.logged_in = logged_in;
             check.message = message;
+            if state != "ok" {
+                check.fix = Some(login);
+            }
+            if state == "warning" {
+                let raw = format!("{}\n{}", run.stdout.trim(), run.stderr.trim());
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    check.detail = Some(af_redact::redact_sensitive_text(trimmed));
+                }
+            }
         }
         check.duration_ms = elapsed_ms(started);
         check
@@ -449,7 +512,7 @@ impl SetupProbe for GrokAdapter {
 
 impl ModelDiscoverer for GrokAdapter {
     async fn discover(&self, ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
-        let mut cmd = Command::new(ctx.bin_path);
+        let mut cmd = crate::git_env::command_tokio_without_git_env(ctx.bin_path);
         cmd.arg("models")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -464,9 +527,15 @@ impl ModelDiscoverer for GrokAdapter {
         let output = tokio::time::timeout(DISCOVERY_TIMEOUT, cmd.output())
             .await
             .map_err(|_| "Grok model discovery timed out".to_string())?
-            .map_err(|err| format!("Failed to run grok models: {err}"))?;
+            .map_err(|err| {
+                format!(
+                    "Failed to run grok models: {}",
+                    af_redact::redact_sensitive_text(&err.to_string())
+                )
+            })?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stderr =
+                af_redact::redact_sensitive_text(String::from_utf8_lossy(&output.stderr).trim());
             return Err(if stderr.is_empty() {
                 "grok models failed".to_string()
             } else {
@@ -490,12 +559,12 @@ impl QuotaProbe for GrokAdapter {
         env_path: Option<&str>,
         _account: Option<&Value>,
     ) -> Option<Vec<CliRateLimitWindow>> {
+        let bin = resolve_discovery_binary(SupportedProvider::Grok, Some(home), env_path)?;
         let mut env = SetupProbeEnv::for_production(data_dir);
         env.home = home.to_path_buf();
         if let Some(path) = env_path {
             env.path = path.to_string();
         }
-        let bin = crate::setup_status::find_executable(Self::DESCRIPTOR.binary_name, &env)?;
         let run = run_cli_command(&bin, &["usage"], &env).await;
         if run.timed_out || run.code != Some(0) {
             return None;
@@ -552,21 +621,32 @@ mod tests {
                 TurnPermissionPolicy::ReadOnly,
                 false,
                 "plan",
-                Some(WRITE_DISALLOWED_TOOLS),
+                Some(READ_ONLY_ALLOWLIST),
+                true,
             ),
             (
                 ToolProfile::ReadOnlyExplorer,
                 TurnPermissionPolicy::ReadOnly,
                 false,
                 "plan",
-                Some(WRITE_DISALLOWED_TOOLS),
+                Some(READ_ONLY_ALLOWLIST),
+                true,
+            ),
+            (
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+                true,
+                "dontAsk",
+                Some(READ_ONLY_ALLOWLIST),
+                true,
             ),
             (
                 ToolProfile::WriteWorker,
                 TurnPermissionPolicy::UnattendedReject,
                 true,
                 "dontAsk",
-                Some(ALL_DISALLOWED_TOOLS),
+                Some(NO_TOOLS_ALLOWLIST),
+                true,
             ),
             (
                 ToolProfile::WriteWorker,
@@ -574,6 +654,7 @@ mod tests {
                 false,
                 "default",
                 None,
+                false,
             ),
             (
                 ToolProfile::WriteWorker,
@@ -581,6 +662,7 @@ mod tests {
                 true,
                 "dontAsk",
                 None,
+                false,
             ),
             (
                 ToolProfile::WriteWorker,
@@ -588,6 +670,7 @@ mod tests {
                 false,
                 "acceptEdits",
                 None,
+                false,
             ),
             (
                 ToolProfile::WriteWorker,
@@ -595,6 +678,7 @@ mod tests {
                 true,
                 "dontAsk",
                 None,
+                false,
             ),
             (
                 ToolProfile::WriteWorker,
@@ -602,37 +686,53 @@ mod tests {
                 false,
                 "bypassPermissions",
                 None,
+                false,
             ),
             (
                 ToolProfile::NoTools,
                 TurnPermissionPolicy::ReadOnly,
                 false,
                 "plan",
-                Some(ALL_DISALLOWED_TOOLS),
+                Some(NO_TOOLS_ALLOWLIST),
+                true,
+            ),
+            (
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::FullBypass,
+                false,
+                "dontAsk",
+                Some(NO_TOOLS_ALLOWLIST),
+                true,
             ),
         ];
-        for (profile, policy, unattended, mode, disallowed) in cases {
+        for (profile, policy, unattended, mode, allowed_tools, restricts) in cases {
             let plan = adapter
                 .permission_plan(ResolvedPermission::from_parts(profile, policy, unattended));
             assert_eq!(plan.permission_mode, mode);
             assert!(plan.sandbox_enabled);
             assert_eq!(
-                plan.disallowed_tools, disallowed,
+                plan.allowed_tools, allowed_tools,
                 "{profile:?} {policy:?} unattended={unattended}"
             );
+            assert_eq!(plan.disable_web_search, restricts);
+            assert_eq!(plan.no_subagents, restricts);
         }
     }
 
     #[test]
     fn grok_launcher_builds_expected_argv_and_denies_login_dirs() {
-        let instructions = TurnInstructions::for_test(Some("system rules"));
+        let instructions = TurnInstructions::for_test(Some("-p"));
         let env = AccountRuntimeEnv::default();
         let perm = ResolvedPermission::from_parts(
             ToolProfile::WriteWorker,
             TurnPermissionPolicy::Supervised,
             true,
         );
-        let transport = GrokAdapter.launch(&make_req(&instructions, &env, perm));
+        let mut req = make_req(&instructions, &env, perm);
+        req.model = Some("DEFAULT");
+        req.resume_token = Some("sid-resume");
+        req.handoff_context = Some("stale handoff");
+        let transport = GrokAdapter.launch(&req);
         let spec = transport.spawn_spec();
         assert_eq!(spec.input.as_deref(), Some("hello"));
         assert!(
@@ -647,7 +747,7 @@ mod tests {
                 .any(|w| w == ["--permission-mode", "dontAsk"])
         );
         assert!(spec.args.windows(2).any(|w| w == ["--sandbox", "enabled"]));
-        assert!(spec.args.windows(2).any(|w| w == ["--model", "grok-4.7"]));
+        assert!(!spec.args.iter().any(|a| a == "--model"));
         assert!(
             spec.args
                 .windows(2)
@@ -656,12 +756,37 @@ mod tests {
         assert!(
             spec.args
                 .windows(2)
-                .any(|w| w == ["--system-prompt", "system rules"])
+                .any(|w| w == ["--resume", "sid-resume"])
         );
-        assert!(spec.args.iter().any(|a| a == "-p"));
+        assert!(spec.args.windows(2).any(|w| w == ["--system-prompt", "-p"]));
+        assert_eq!(spec.args.last().map(String::as_str), Some("-p"));
+
+        let ro_transport = GrokAdapter.launch(&make_req(
+            &instructions,
+            &env,
+            ResolvedPermission::from_parts(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+                true,
+            ),
+        ));
+        let ro_spec = ro_transport.spawn_spec();
+        assert!(
+            ro_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--tools", READ_ONLY_ALLOWLIST])
+        );
+        assert!(ro_spec.args.iter().any(|a| a == "--disable-web-search"));
+        assert!(ro_spec.args.iter().any(|a| a == "--no-subagents"));
 
         let data_dir = std::env::temp_dir().join(format!("af-grok-deny-{}", uuid::Uuid::new_v4()));
-        let dirs = crate::providers::login_dirs::LoginDirs::for_data_dir(&data_dir);
+        let own_dir = data_dir.join("profiles/acc-a");
+        let other_dir = data_dir.join("profiles/acc-b");
+        fs::create_dir_all(&own_dir).expect("mkdir own");
+        fs::create_dir_all(&other_dir).expect("mkdir other");
+        let dirs =
+            crate::providers::login_dirs::LoginDirs::for_data_dir(&data_dir).with_own(&own_dir);
         let mut args = spec.args.clone();
         let run = LoginDenyRun {
             dirs: &dirs,
@@ -672,24 +797,46 @@ mod tests {
             cwd: Path::new("/tmp"),
         };
         assert!(deny_login_dirs(&mut args, &run));
-        for root in dirs.roots() {
-            assert!(
-                args.windows(2)
-                    .any(|w| w == ["--deny", &root.display().to_string()])
-            );
-        }
+        let sys_idx = args
+            .iter()
+            .position(|a| a == "--system-prompt")
+            .expect("system prompt flag");
+        assert_eq!(args.get(sys_idx + 1).map(String::as_str), Some("-p"));
+        assert_eq!(args.last().map(String::as_str), Some("-p"));
+        let canonical_own = fs::canonicalize(&own_dir)
+            .unwrap_or_else(|_| own_dir.clone())
+            .display()
+            .to_string();
+        assert!(
+            !args
+                .windows(2)
+                .any(|w| w[0] == "--deny" && w[1].contains(&canonical_own))
+        );
+        let canonical_other = fs::canonicalize(&other_dir)
+            .unwrap_or_else(|_| other_dir.clone())
+            .display()
+            .to_string();
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--deny", &format!("Read({canonical_other}/**)")])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--deny", &format!("Bash(*{canonical_other}*)")])
+        );
+        let _ = fs::remove_dir_all(&data_dir);
     }
 
     #[test]
     fn grok_parsers_handle_whoami_models_usage_and_stream_json() {
-        assert_eq!(
-            parse_grok_whoami_status(Some(0), "Logged in as dev@example.com\n", "").0,
-            "ok"
-        );
-        assert_eq!(
-            parse_grok_whoami_status(Some(1), "", "Not logged in").0,
-            "needs_login"
-        );
+        let ok = parse_grok_whoami_status(Some(0), "Logged in as dev@example.com\n", "");
+        assert_eq!((ok.0, ok.1, ok.2.as_str()), ("ok", Some(true), "로그인됨"));
+        let neg_zero = parse_grok_whoami_status(Some(0), "Not logged in\n", "");
+        assert_eq!((neg_zero.0, neg_zero.1), ("missing", Some(false)));
+        let neg_one = parse_grok_whoami_status(Some(1), "", "Not logged in");
+        assert_eq!((neg_one.0, neg_one.1), ("missing", Some(false)));
+        let unknown = parse_grok_whoami_status(Some(2), "", "boom token=sk-secret1234567890");
+        assert_eq!((unknown.0, unknown.1), ("warning", None));
         let models = parse_grok_models_output("* grok-4.7 (default)\n- grok-4.6\n");
         assert_eq!(models.len(), 2);
         assert_eq!(models[0]["id"], "grok-4.7");
@@ -759,6 +906,8 @@ mod tests {
         let check = GrokAdapter.probe(&env).await;
         assert!(check.installed);
         assert_eq!(check.state, "ok");
+        assert_eq!(check.logged_in, Some(true));
+        assert_eq!(check.message, "로그인됨");
 
         let child_env = crate::model_discovery::ChildDiscoveryEnv {
             path: dir.display().to_string(),

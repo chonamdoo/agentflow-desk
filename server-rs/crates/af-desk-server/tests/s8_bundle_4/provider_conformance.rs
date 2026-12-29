@@ -1443,6 +1443,7 @@ async fn cancel_and_terminal_paths_release_active_turn_slot() {
                 && matches!(
                     provider.descriptor().login_dir_rule,
                     af_desk_server::providers::login_dirs::LoginDirRule::NoFileTools
+                        | af_desk_server::providers::login_dirs::LoginDirRule::ArgvWithWrapper(_)
                 ) {
                 "cli_exit_nonzero"
             } else {

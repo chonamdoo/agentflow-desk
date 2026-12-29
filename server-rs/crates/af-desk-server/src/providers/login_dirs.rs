@@ -23,6 +23,7 @@ pub type DenyArgs = fn(&mut Vec<String>, &LoginDenyRun<'_>) -> bool;
 #[derive(Debug, Clone, Copy)]
 pub enum LoginDirRule {
     Argv(DenyArgs),
+    ArgvWithWrapper(DenyArgs),
     AcpSettings,
     NoFileTools,
 }
@@ -31,6 +32,10 @@ impl LoginDirRule {
     pub fn closes(self, args: &mut Vec<String>, run: &LoginDenyRun<'_>) -> bool {
         match self {
             Self::Argv(deny) => deny(args, run),
+            Self::ArgvWithWrapper(deny) => {
+                deny(args, run);
+                false
+            }
             Self::AcpSettings => true,
             Self::NoFileTools => false,
         }
@@ -720,7 +725,7 @@ done
         run: &LoginDenyRun<'_>,
     ) -> bool {
         match rule {
-            LoginDirRule::NoFileTools => true,
+            LoginDirRule::NoFileTools | LoginDirRule::ArgvWithWrapper(_) => true,
             LoginDirRule::AcpSettings => is_acp,
             LoginDirRule::Argv(_) => {
                 let mut args = args.to_vec();
@@ -783,7 +788,10 @@ done
                         };
                         let is_acp = matches!(turn, TurnTransport::AcpSession { .. });
                         assert!(closes_by_itself(rule, is_acp, &spec.args, &run), "{label}");
-                        if !matches!(rule, LoginDirRule::NoFileTools) {
+                        if !matches!(
+                            rule,
+                            LoginDirRule::NoFileTools | LoginDirRule::ArgvWithWrapper(_)
+                        ) {
                             assert_eq!(stage.spawned(spec).0, stage.cli.binary, "{label}");
                         }
                         for (unconnected, is_acp) in [
@@ -910,7 +918,7 @@ done
             let closed_by_the_system_only = cfg!(target_os = "macos")
                 && matches!(
                     provider.descriptor().login_dir_rule,
-                    LoginDirRule::NoFileTools
+                    LoginDirRule::NoFileTools | LoginDirRule::ArgvWithWrapper(_)
                 );
             for (policy, isolation) in [
                 (TurnPermissionPolicy::Supervised, IsolationScope::Session),
@@ -942,7 +950,19 @@ done
                         .await
                         .expect("run daily");
                     let error = String::from_utf8_lossy(&output.stderr);
-                    assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{label}");
+                    let expected_stdout = if matches!(
+                        provider.descriptor().login_dir_rule,
+                        LoginDirRule::ArgvWithWrapper(_)
+                    ) {
+                        "fake\n"
+                    } else {
+                        ""
+                    };
+                    assert_eq!(
+                        String::from_utf8_lossy(&output.stdout),
+                        expected_stdout,
+                        "{label}"
+                    );
                     assert!(
                         error.contains("Operation not permitted"),
                         "{label}: {error}"
