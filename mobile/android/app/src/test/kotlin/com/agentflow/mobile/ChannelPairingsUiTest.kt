@@ -15,6 +15,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -156,7 +157,11 @@ class ChannelPairingsUiTest {
         }
         compose.waitForIdle()
 
-        compose.onNodeWithText("페어링").performClick()
+        compose.onNodeWithTag("connections-tab-channels").performClick()
+        compose.waitForIdle()
+        compose.onNode(hasScrollToIndexAction())
+            .performScrollToNode(hasTestTag("connections-open-pairings"))
+        compose.onNodeWithTag("connections-open-pairings").performClick()
         compose.waitForIdle()
 
         assertEquals(0, qrClicks)
@@ -366,10 +371,16 @@ class ChannelPairingsUiTest {
         }
         compose.waitForIdle()
 
-        compose.onNodeWithText("이 기기 QR 연결").performScrollTo().assertExists().performClick()
+        compose.onNodeWithTag("connections-tab-channels").performClick()
+        compose.waitForIdle()
+        compose.onNode(hasScrollToIndexAction())
+            .performScrollToNode(hasTestTag("connections-open-device-qr"))
+        compose.onNodeWithTag("connections-open-device-qr").assertExists().performClick()
         assertEquals(1, qrClicks)
 
-        compose.onNodeWithText("채널 페어링").performScrollTo().assertExists().performClick()
+        compose.onNode(hasScrollToIndexAction())
+            .performScrollToNode(hasTestTag("connections-open-pairings"))
+        compose.onNodeWithTag("connections-open-pairings").assertExists().performClick()
         compose.waitForIdle()
         assertEquals(1, qrClicks)
         compose.onNodeWithTag("channel-pairings-empty").assertExists()
@@ -557,7 +568,7 @@ class ChannelPairingsUiTest {
         compose.waitForIdle()
         compose.onNodeWithTag("channel-pairings-loading").assertExists()
 
-        compose.onNodeWithText("탐색").performClick()
+        compose.onNodeWithContentDescription("뒤로").performClick()
         compose.waitForIdle()
 
         compose.runOnIdle {
@@ -580,7 +591,7 @@ class ChannelPairingsUiTest {
 
         compose.onNodeWithText("Matrix").assertDoesNotExist()
         compose.onNodeWithTag("channel-pairing-pending-0").assertDoesNotExist()
-        compose.onNodeWithText("연결 탐색").assertExists()
+        compose.onNodeWithTag("connections-tabs").assertExists()
         assertEquals(0, fake.editCalls)
     }
 }

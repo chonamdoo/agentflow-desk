@@ -1,29 +1,26 @@
 package com.agentflow.mobile.ui.screens
 
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.runtime.saveable.listSaver
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.semantics
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
-import java.text.DateFormat
-import java.time.Instant
-import java.util.Date
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -33,20 +30,36 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import com.agentflow.mobile.core.designsystem.icons.DsIcons
-import com.agentflow.mobile.core.designsystem.components.ChoiceStrip
-import com.agentflow.mobile.core.designsystem.components.DsCard
-import com.agentflow.mobile.core.designsystem.components.NoticeBox
-import com.agentflow.mobile.core.designsystem.components.NoticeTone
-import com.agentflow.mobile.core.designsystem.components.ScreenTitle
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
-import com.agentflow.mobile.core.designsystem.components.SettingsActionRow
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
+import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
+import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
+import com.agentflow.mobile.core.designsystem.components.nara.NaraPillSegmentedTabs
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.ExternalConnectorKind
@@ -56,11 +69,20 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.ChannelTicket
 import com.agentflow.mobile.domain.repository.InstalledTool
+import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import java.text.DateFormat
+import java.time.Instant
+import java.util.Date
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-internal enum class ServiceGroup(val title: String) { ALL("전체"), MCP("MCP 도구"), MAIL("메일 · 메신저"), SOCIAL("소셜") }
+internal enum class ServiceGroup(val title: String) {
+    ALL("전체"),
+    MCP("MCP 도구"),
+    MAIL("메일 · 메신저"),
+    SOCIAL("소셜"),
+}
 
 internal data class ServiceEntry(
     val title: String,
@@ -70,20 +92,45 @@ internal data class ServiceEntry(
     val account: ConnectorHealthSummary? = null,
     val kind: ExternalConnectorKind? = null,
 ) {
-    val key = account?.let { "account:" + it.id } ?: install?.let { "install:" + it.id } ?: tool?.let { "tool:" + it.id } ?: "kind:" + kind?.name
-    val attention = install?.tested == false || account?.state in listOf(ExternalConnectorState.ERROR, ExternalConnectorState.RECONNECTING, ExternalConnectorState.PAUSED)
-    val active = (install?.enabled == true && install.tested == true) || account?.state == ExternalConnectorState.CONNECTED
+    val key = account?.let { "account:" + it.id }
+        ?: install?.let { "install:" + it.id }
+        ?: tool?.let { "tool:" + it.id }
+        ?: "kind:" + kind?.name
+
+    val resolvedKind: ExternalConnectorKind? = account?.kind ?: kind
+    val capability: ChannelCapability? = resolvedKind?.let(::channelCapabilityFor)
+    val authExpired: Boolean = isChannelAuthExpired(account)
+    val preservedSettingsNote: String? = channelPreservedSettingsNote(account)
+    val botScopeLabel: String? = install?.let { mcpBotScopeLabel(it.botCount) }
+    val canApproveSend: Boolean = canApproveOutgoingSend(this)
+
+    val attention = install?.tested == false ||
+        authExpired ||
+        account?.state in listOf(
+            ExternalConnectorState.ERROR,
+            ExternalConnectorState.RECONNECTING,
+            ExternalConnectorState.PAUSED,
+        )
+
+    val active = (install?.enabled == true && install.tested == true) ||
+        (account?.state == ExternalConnectorState.CONNECTED && !authExpired)
+
     val status = when {
-        account != null -> account.state.labelKo
+        account != null -> channelStatusLabel(account)
         install == null -> if (tool == null) "미연결" else "미설치"
         !install.enabled -> "사용 중지"
         install.tested == false -> "검사 실패"
         install.tested == true -> "설치됨 · 검사 통과"
         else -> "설치됨 · 검사 전"
     }
-    val detail = tool?.summary ?: account?.transportLabelKo ?: when (group) {
-        ServiceGroup.SOCIAL -> "게시 전 소유자 승인"
-        ServiceGroup.MAIL -> "발송 전 소유자 승인"
+
+    val detail = when {
+        capability != null -> capability.summaryKo
+        install != null -> listOfNotNull(
+            botScopeLabel,
+            tool?.let { if (it.risk == "read_only") "읽기 전용" else "변경 전 확인" },
+        ).joinToString(" · ")
+        tool != null -> tool.summary
         else -> "설치한 도구"
     }
 }
@@ -122,12 +169,15 @@ internal data class DirectoryFilter(
     fun apply(all: List<ServiceEntry>): List<ServiceEntry> {
         val matches = all.filter { entry ->
             (group == ServiceGroup.ALL || group == entry.group) &&
-                listOfNotNull(entry.title, entry.tool?.publisher, entry.tool?.id, entry.account?.accountLabel).any { it.contains(query.trim(), true) } &&
+                listOfNotNull(entry.title, entry.tool?.publisher, entry.tool?.id, entry.account?.accountLabel)
+                    .any { it.contains(query.trim(), true) } &&
                 when (state) {
                     "등록됨" -> entry.install != null || entry.account != null
-                    "사용 중" -> entry.active
+                    "사용 중", "연결됨" -> entry.active
                     "조치 필요" -> entry.attention
-                    "미연결" -> entry.install == null && (entry.account == null || entry.account.state == ExternalConnectorState.DISCONNECTED)
+                    "다시 로그인 필요" -> entry.authExpired
+                    "미연결", "미설치" -> entry.install == null &&
+                        (entry.account == null || entry.account.state == ExternalConnectorState.DISCONNECTED)
                     "설치됨" -> entry.install != null
                     else -> true
                 } && when (source) {
@@ -138,25 +188,40 @@ internal data class DirectoryFilter(
         }
         return when (order) {
             "이름순" -> matches.sortedBy { it.title.lowercase() }
-            "상태순" -> matches.sortedBy { when {
-                it.attention -> 0
-                it.active -> 1
-                it.install != null -> 2
-                else -> 3
-            } }
+            "상태순" -> matches.sortedBy {
+                when {
+                    it.attention -> 0
+                    it.active -> 1
+                    it.install != null -> 2
+                    else -> 3
+                }
+            }
             else -> matches.sortedByDescending { it.active }
         }
     }
 }
 
 @Composable
-internal fun <T> ChoiceMenu(values: List<T>, title: String, label: (T) -> String, category: String = "선택", modifier: Modifier = Modifier, field: Boolean = false, select: (T) -> Unit) {
+internal fun <T> ChoiceMenu(
+    values: List<T>,
+    title: String,
+    label: (T) -> String,
+    category: String = "선택",
+    modifier: Modifier = Modifier,
+    field: Boolean = false,
+    select: (T) -> Unit,
+) {
     var open by remember { mutableStateOf(false) }
     Column {
-        TextButton({ open = true }, modifier.semantics {
-            contentDescription = "$category, $title"
-            role = Role.DropdownList
-        }) {
+        TextButton(
+            onClick = { open = true },
+            modifier = modifier
+                .heightIn(min = NaraTouchMetrics.touchTarget)
+                .semantics {
+                    contentDescription = "$category, $title"
+                    role = Role.DropdownList
+                },
+        ) {
             Text(
                 if (field) title else "$title ▾",
                 (if (field) Modifier.weight(1f) else Modifier).clearAndSetSemantics { },
@@ -180,11 +245,180 @@ private val filterSaver = listSaver<DirectoryFilter, String>(
     restore = { DirectoryFilter(it[0], ServiceGroup.valueOf(it[1]), it[2], it[3], it[4]) },
 )
 
-@Composable
-private fun ConnectionLabel(value: String) {
-    Text(value, color = AgentFlowTokens.colors.fg2, style = MaterialTheme.typography.bodyMedium)
+private fun initialConnectionTab(initialTab: String): ConnectionTab = when (initialTab) {
+    "채널", "페어링", "승인 티켓", "외부 수신" -> ConnectionTab.CHANNELS
+    "외부 봇" -> ConnectionTab.EXTERNAL_BOTS
+    else -> ConnectionTab.TOOLS
 }
 
+private fun initialSubView(initialTab: String): String? = when (initialTab) {
+    "페어링", "승인 티켓", "외부 수신" -> initialTab
+    else -> null
+}
+
+@Composable
+private fun ConnectionLabel(value: String, modifier: Modifier = Modifier) {
+    Text(value, modifier = modifier, color = AgentFlowTokens.colors.fg3, style = MaterialTheme.typography.bodyMedium)
+}
+
+@Composable
+private fun DesktopOnlyConnectionsNotice(modifier: Modifier = Modifier) {
+    NaraNote(
+        title = ConnectionsCopy.DESKTOP_ONLY_NOTICE,
+        reason = ConnectionsCopy.DESKTOP_ONLY_ACTION_HINT,
+        icon = DsIcons.Lock,
+        modifier = modifier.testTag("connections-desktop-only-notice"),
+    )
+}
+
+@Composable
+private fun MonochromeFilterChip(
+    label: String,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.pill)
+    Box(
+        modifier = modifier
+            .heightIn(min = NaraTouchMetrics.touchTarget)
+            .clip(shape)
+            .background(if (isSelected) tokens.s3 else tokens.s1, shape)
+            .border(AgentFlowBorder.hairline, if (isSelected) tokens.line2 else tokens.line, shape)
+            .clickable(role = Role.Tab, onClick = onClick)
+            .semantics { selected = isSelected }
+            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge.copy(
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+            ),
+            color = if (isSelected) tokens.fg else tokens.fg3,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun ConnectionRowCard(
+    title: String,
+    subtitle: String,
+    statusText: String? = null,
+    secondaryNote: String? = null,
+    actionLabel: String? = null,
+    onActionClick: (() -> Unit)? = null,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(tokens.s1, shape)
+            .border(AgentFlowBorder.hairline, tokens.line, shape)
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(role = Role.Button, onClick = onClick)
+                } else {
+                    Modifier
+                },
+            )
+            .heightIn(min = NaraTouchMetrics.rowWithSubtitleMinHeight)
+            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                    color = tokens.fg,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg3,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (!statusText.isNullOrBlank()) {
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.fg2,
+                    maxLines = 1,
+                )
+            }
+        }
+        if (!secondaryNote.isNullOrBlank()) {
+            Text(
+                text = secondaryNote,
+                style = MaterialTheme.typography.labelMedium,
+                color = tokens.fg3,
+                maxLines = 2,
+            )
+        }
+        if (actionLabel != null && onActionClick != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                TextButton(
+                    onClick = onActionClick,
+                    modifier = Modifier.heightIn(min = NaraTouchMetrics.touchTarget),
+                ) {
+                    Text(
+                        text = actionLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = tokens.fg2,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionHeader(
+    title: String,
+    onBack: () -> Unit,
+    onRefresh: (() -> Unit)? = null,
+    onCloseSettings: (() -> Unit)? = null,
+) {
+    val actions = buildList {
+        if (onRefresh != null) {
+            add(NaraHeadAction(contentDescription = "새로 고침", icon = DsIcons.Retry, onClick = onRefresh))
+        }
+        if (onCloseSettings != null) {
+            add(NaraHeadAction(contentDescription = "설정 닫기", icon = DsIcons.Close, onClick = onCloseSettings))
+        }
+    }
+    Column(modifier = Modifier.fillMaxWidth().background(AgentFlowTokens.colors.bg)) {
+        NaraHead(
+            title = title,
+            onBack = onBack,
+            actions = actions,
+        )
+        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = AgentFlowTokens.colors.line)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ConnectionBrowser(
     host: HostProfile,
@@ -196,12 +430,18 @@ internal fun ConnectionBrowser(
     close: () -> Unit,
     modifier: Modifier,
     onCloseSettings: (() -> Unit)? = null,
-    initialTab: String = "목록",
+    initialTab: String = ConnectionTab.TOOLS.label,
+    externalBots: List<ExternalBotEntry> = emptyList(),
+    onOpenApprovals: (() -> Unit)? = null,
+    onRevokeExternalBot: ((String) -> Unit)? = null,
 ) {
-    var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab) }
+    var activeTab by rememberSaveable(initialTab) { mutableStateOf(initialConnectionTab(initialTab)) }
+    var subView by rememberSaveable(initialTab) { mutableStateOf(initialSubView(initialTab)) }
     var filter by rememberSaveable(host.id, stateSaver = filterSaver) { mutableStateOf(DirectoryFilter()) }
     var selected by rememberSaveable(host.id) { mutableStateOf<String?>(null) }
     var manual by rememberSaveable(host.id) { mutableStateOf(false) }
+    var revokeTarget by remember(host.id) { mutableStateOf<ExternalBotEntry?>(null) }
+    var revokeNotice by remember(host.id) { mutableStateOf<String?>(null) }
     var refresh by remember(host, workspace) { mutableStateOf(0) }
     var pairingsRefresh by remember(host, workspace) { mutableStateOf(0) }
     var tools by remember(host, workspace, refresh) { mutableStateOf<Result<List<CatalogTool>>?>(null) }
@@ -213,17 +453,18 @@ internal fun ConnectionBrowser(
     }
     val latestHost by rememberUpdatedState(host)
     val latestWorkspace by rememberUpdatedState(workspace)
-    val latestTab by rememberUpdatedState(tab)
+    val latestSubView by rememberUpdatedState(subView)
+
     LaunchedEffect(host, workspace, refresh) {
         launch { accounts = workspace.connectors(host) }
         launch { tools = workspace.catalog(host) }
         launch { installs = workspace.installs(host) }
     }
-    LaunchedEffect(host, workspace, refresh, tab) {
-        if (tab == "승인 티켓") tickets = workspace.tickets(host)
+    LaunchedEffect(host, workspace, refresh, subView) {
+        if (subView == "승인 티켓") tickets = workspace.tickets(host)
     }
-    LaunchedEffect(host, workspace, tab, refresh, pairingsRefresh) {
-        if (tab != "페어링") {
+    LaunchedEffect(host, workspace, subView, refresh, pairingsRefresh) {
+        if (subView != "페어링") {
             pairingsState = ChannelPairingsLoadState.Loading
             return@LaunchedEffect
         }
@@ -232,7 +473,7 @@ internal fun ConnectionBrowser(
         if (!isActive ||
             latestHost != host ||
             latestWorkspace !== workspace ||
-            latestTab != "페어링"
+            latestSubView != "페어링"
         ) {
             return@LaunchedEffect
         }
@@ -241,6 +482,7 @@ internal fun ConnectionBrowser(
             onFailure = { ChannelPairingsLoadState.Error(classifyChannelPairingError(it)) },
         )
     }
+
     val entries = remember(accounts, tools, installs) {
         serviceEntries(tools?.getOrNull().orEmpty(), installs?.getOrNull(), accounts?.getOrNull())
     }
@@ -248,187 +490,601 @@ internal fun ConnectionBrowser(
     LaunchedEffect(entries, selected, tools, accounts, installs) {
         if (detail == null && tools != null && accounts != null && installs != null) selected = null
     }
+
     if (detail != null) {
-        ConnectionDetail(detail, projects, bots, { selected = null }, modifier, onCloseSettings)
+        ConnectionDetail(
+            entry = detail,
+            projects = projects,
+            bots = bots,
+            close = { selected = null },
+            modifier = modifier,
+            onCloseSettings = onCloseSettings,
+            onOpenApprovals = onOpenApprovals,
+        )
         return
     }
+
     if (manual) {
         BackHandler { manual = false }
-        SettingsLayerList(onCloseSettings, modifier, { manual = false }, backLabel = if (tab == "목록") "연결 · 채널" else "연결 탐색") {
-            item { ScreenTitle("MCP 직접 추가") }
-            item { NoticeBox("데스크톱에서 추가하세요", "연결 · 채널에서 MCP 추가를 선택하세요. 이름, 실행 명령 또는 서버 주소를 입력한 뒤 권한과 사용할 봇을 확인하세요.") }
-            item { SecondaryActionButton("설치 목록 새로 고침", { manual = false; tab = "탐색"; filter = DirectoryFilter(group = ServiceGroup.MCP); refresh++ }) }
-        }
-        return
-    }
-    if (tab == "목록") {
-        fun explore(newFilter: DirectoryFilter) {
-            filter = newFilter
-            tab = "탐색"
-        }
-        SettingsLayerList(onCloseSettings, modifier, close) {
-            item {
-                Column(Modifier.padding(horizontal = AgentFlowSpacing.s1u)) {
-                    ScreenTitle(
-                        "MCP · 소셜 연결",
-                        modifier = Modifier.padding(top = AgentFlowSpacing.s2_5u),
-                        subtitle = "설치한 도구, 채널과 연결 권한",
+        Column(modifier.fillMaxSize().background(AgentFlowTokens.colors.bg)) {
+            ConnectionHeader(
+                title = "MCP 직접 추가",
+                onBack = { manual = false },
+                onCloseSettings = onCloseSettings,
+            )
+            ScreenList(Modifier.weight(1f), AgentFlowSpacing.s3u) {
+                item { DesktopOnlyConnectionsNotice() }
+                item {
+                    ConnectionRowCard(
+                        title = "직접 추가 절차",
+                        subtitle = "Mac의 연결 화면에서 실행 명령 또는 서버 주소를 입력한 뒤 권한과 사용할 봇을 확인하세요.",
                     )
-                    SettingsActionRow("사용 중인 연결", "설치한 MCP 도구와 연결한 계정", "관리", { explore(managementFilter) })
-                    SettingsActionRow("MCP 도구", "서버 설치와 봇별 권한", "도구 찾기", { explore(DirectoryFilter(group = ServiceGroup.MCP)) })
-                    SettingsActionRow("메일 · 메신저", "수신과 답장 승인", "채널 찾기", { explore(DirectoryFilter(group = ServiceGroup.MAIL)) })
-                    SettingsActionRow("소셜", "게시할 계정과 승인 범위", "계정 찾기", { explore(DirectoryFilter(group = ServiceGroup.SOCIAL)) })
-                    SettingsActionRow("직접 추가", "주소로 MCP 서버 등록", "MCP 추가", { manual = true }, icon = DsIcons.Plus)
-                    SettingsActionRow("조치 필요", "연결 오류와 만료된 계정", "다시 연결", { explore(DirectoryFilter(state = "조치 필요")) })
-                    SettingsActionRow("채널 페어링", "승인 대기와 연결된 외부 채널 상태 확인", "상태 보기", { tab = "페어링" })
-                    SettingsActionRow("이 기기 QR 연결", "QR 코드로 이 기기를 Mac에 연결", "QR 연결", pair, icon = DsIcons.QrGrid)
+                }
+                item {
+                    SecondaryActionButton(
+                        label = "설치 목록 새로 고침",
+                        onClick = {
+                            manual = false
+                            activeTab = ConnectionTab.TOOLS
+                            filter = DirectoryFilter(group = ServiceGroup.MCP)
+                            refresh++
+                        },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = NaraTouchMetrics.touchTarget),
+                    )
                 }
             }
         }
         return
     }
-    BackHandler { tab = "목록" }
-    key(host, tab) {
-        var example by remember { mutableStateOf(false) }
-        var draft by remember { mutableStateOf(InboundDraft()) }
-        SettingsLayerList(
-            onCloseSettings,
-            modifier,
-            onBack = { tab = "목록" },
-            backLabel = "연결 · 채널",
-            action = {
-                TextButton({ refresh++ }, Modifier.heightIn(min = AgentFlowComponentSize.controlMd)) {
-                    ConnectionLabel("새로 고침")
-                }
-            },
-            spacing = AgentFlowSpacing.s2u,
-        ) {
-            item {
-                ChoiceStrip(listOf("탐색", "페어링", "승인 티켓", "외부 수신", "기기 상태"), tab, { it }, {
-                    when (it) {
-                        "기기 상태" -> devices()
-                        else -> tab = it
-                    }
-                }, navigation = true)
-            }
-            if (tab == "페어링") {
-                channelPairingsItems(
-                    state = pairingsState,
-                    onRetry = { pairingsRefresh++ },
-                    onOpenDeviceQr = pair,
+
+    if (subView != null) {
+        val currentSubView = requireNotNull(subView)
+        BackHandler {
+            subView = null
+            activeTab = ConnectionTab.CHANNELS
+        }
+        key(host, currentSubView) {
+            var example by remember { mutableStateOf(false) }
+            var draft by remember { mutableStateOf(InboundDraft()) }
+            Column(modifier.fillMaxSize().background(AgentFlowTokens.colors.bg)) {
+                ConnectionHeader(
+                    title = currentSubView,
+                    onBack = {
+                        subView = null
+                        activeTab = ConnectionTab.CHANNELS
+                    },
+                    onRefresh = { refresh++ },
+                    onCloseSettings = onCloseSettings,
                 )
-            } else if (tab == "승인 티켓") {
-                item { TicketPreview(example) { example = !example } }
-                item { SectionLabel("서버 티켓 · 발급과 폐기는 데스크톱에서만") }
-                when {
-                    tickets == null -> item { ConnectionLabel("불러오는 중") }
-                    tickets?.isFailure == true -> item { ConnectionLabel(connectionFailure(tickets?.exceptionOrNull())) }
-                    tickets?.getOrNull().isNullOrEmpty() -> item { ConnectionLabel("표시할 티켓이 없습니다.") }
-                    else -> items(tickets?.getOrNull().orEmpty()) { ticket ->
-                        SettingsRow(ticket.provider, subtitle = if (ticket.used) "사용 완료" else "만료 시각 · " + runCatching { DateFormat.getDateTimeInstance().format(Date.from(Instant.parse(ticket.expiresAt))) }.getOrDefault(ticket.expiresAt))
+                ScreenList(Modifier.weight(1f), AgentFlowSpacing.s2u) {
+                    when (currentSubView) {
+                        "페어링" -> {
+                            channelPairingsItems(
+                                state = pairingsState,
+                                onRetry = { pairingsRefresh++ },
+                                onOpenDeviceQr = pair,
+                            )
+                        }
+                        "승인 티켓" -> {
+                            item { DesktopOnlyConnectionsNotice() }
+                            item { TicketPreview(example) { example = !example } }
+                            item { SectionLabel("서버 티켓 · 발급과 폐기는 Mac에서") }
+                            when {
+                                tickets == null -> item { ConnectionLabel("불러오는 중") }
+                                tickets?.isFailure == true -> item { ConnectionLabel(connectionFailure(tickets?.exceptionOrNull())) }
+                                tickets?.getOrNull().isNullOrEmpty() -> item { ConnectionLabel("표시할 티켓이 없습니다.") }
+                                else -> items(tickets?.getOrNull().orEmpty()) { ticket ->
+                                    SettingsRow(
+                                        ticket.provider,
+                                        subtitle = if (ticket.used) "사용 완료" else "만료 시각 · " + runCatching {
+                                            DateFormat.getDateTimeInstance().format(Date.from(Instant.parse(ticket.expiresAt)))
+                                        }.getOrDefault(ticket.expiresAt),
+                                    )
+                                }
+                            }
+                        }
+                        else -> {
+                            item { DesktopOnlyConnectionsNotice() }
+                            item {
+                                InboundPreview(accounts, draft, { draft = it }) {
+                                    subView = null
+                                    activeTab = ConnectionTab.CHANNELS
+                                    filter = DirectoryFilter(query = draft.channel.labelKo)
+                                }
+                            }
+                            item { SectionLabel("최근 수신 기록") }
+                            val received = accounts?.getOrNull()
+                                ?.filter { it.lastInboundAtEpochMs != null }
+                                ?.sortedByDescending { it.lastInboundAtEpochMs }
+                            if (received.isNullOrEmpty()) item {
+                                ConnectionLabel(
+                                    when {
+                                        accounts == null -> "불러오는 중"
+                                        accounts?.isFailure == true -> connectionFailure(accounts?.exceptionOrNull())
+                                        else -> "수신한 이벤트가 없습니다."
+                                    },
+                                )
+                            }
+                            items(received.orEmpty()) { record ->
+                                SettingsRow(
+                                    record.label,
+                                    subtitle = DateFormat.getDateTimeInstance().format(Date(requireNotNull(record.lastInboundAtEpochMs))),
+                                )
+                            }
+                        }
                     }
-                }
-            } else if (tab == "외부 수신") {
-                item {
-                    InboundPreview(accounts, draft, { draft = it }) {
-                        filter = DirectoryFilter(query = draft.channel.labelKo, group = ServiceGroup.MAIL)
-                        tab = "탐색"
-                    }
-                }
-                item { SectionLabel("최근 수신 기록") }
-                val received = accounts?.getOrNull()?.filter { it.lastInboundAtEpochMs != null }?.sortedByDescending { it.lastInboundAtEpochMs }
-                if (received.isNullOrEmpty()) item {
-                    ConnectionLabel(when {
-                        accounts == null -> "불러오는 중"
-                        accounts?.isFailure == true -> connectionFailure(accounts?.exceptionOrNull())
-                        else -> "수신한 이벤트가 없습니다."
-                    })
-                }
-                items(received.orEmpty()) { record ->
-                    SettingsRow(record.label, subtitle = DateFormat.getDateTimeInstance().format(Date(requireNotNull(record.lastInboundAtEpochMs))))
-                }
-            } else {
-                val results = filter.apply(entries)
-                val sources = listOf("연결" to accounts, "MCP 목록" to tools, "설치 상태" to installs)
-                item { ScreenTitle("연결 탐색") }
-                item {
-                    Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                        SecondaryActionButton("연결 관리", { filter = managementFilter }, Modifier.weight(1f))
-                        SecondaryActionButton("＋ MCP 추가", { manual = true }, Modifier.weight(1f))
-                    }
-                }
-                item { SearchInput("이름이나 제공사 찾기", filter.query, { filter = filter.copy(query = it) }) }
-                item { ChoiceStrip(ServiceGroup.entries, filter.group, { it.title }, { filter = filter.copy(group = it) }) }
-                item {
-                    FlowRow {
-                        ChoiceMenu(listOf("추천순", "이름순", "상태순"), filter.order, { it }, "정렬") { filter = filter.copy(order = it) }
-                        ChoiceMenu(listOf("모든 상태", "등록됨", "사용 중", "설치됨", "조치 필요", "미연결"), filter.state, { it }, "상태") { filter = filter.copy(state = it) }
-                        ChoiceMenu(listOf("모든 출처", "카탈로그", "직접 추가"), filter.source, { it }, "출처") { filter = filter.copy(source = it) }
-                    }
-                }
-                sources.forEach { (name, result) ->
-                    if (result?.isFailure == true) item { NoticeBox(name, connectionFailure(result.exceptionOrNull()), tone = NoticeTone.DANGER) }
-                }
-                item { SectionLabel(filter.group.title + " 연결 · " + results.size) }
-                if (sources.any { it.second == null }) item { ConnectionLabel("불러오는 중") }
-                else if (results.isEmpty() && sources.all { it.second?.isSuccess == true }) item {
-                    ConnectionLabel("일치하는 연결이 없습니다")
-                    TextButton({ filter = DirectoryFilter() }) { ConnectionLabel("검색과 필터 지우기") }
-                }
-                items(results) { entry ->
-                    DsCard { SettingsRow(entry.title, subtitle = entry.group.title + " · " + entry.status + "\n" + entry.detail, onClick = { selected = entry.key }) }
                 }
             }
         }
+        return
+    }
+
+    Column(modifier.fillMaxSize().background(AgentFlowTokens.colors.bg).testTag("connections-screen")) {
+        ConnectionHeader(
+            title = ConnectionsCopy.SCREEN_TITLE,
+            onBack = close,
+            onRefresh = { refresh++ },
+            onCloseSettings = onCloseSettings,
+        )
+        ScreenList(Modifier.weight(1f), AgentFlowSpacing.s3u) {
+            item(key = "connections-segmented-tabs") {
+                NaraPillSegmentedTabs(
+                    options = ConnectionTab.entries.map { it to it.label },
+                    selectedOption = activeTab,
+                    onSelect = { nextTab ->
+                        activeTab = nextTab
+                        filter = filter.copy(query = "", state = "모든 상태")
+                    },
+                    itemMinHeight = NaraTouchMetrics.touchTarget,
+                    outerPadding = AgentFlowSpacing.s1u,
+                    modifier = Modifier.fillMaxWidth().testTag("connections-tabs"),
+                    optionTag = { tab, _ -> tab.testTag },
+                )
+            }
+            if (hasDesktopOnlyNotice(activeTab)) {
+                item(key = "connections-desktop-only") {
+                    DesktopOnlyConnectionsNotice()
+                }
+            }
+            when (activeTab) {
+                ConnectionTab.TOOLS -> {
+                    val toolEntries = filter.copy(group = ServiceGroup.MCP, order = "상태순").apply(entries)
+                    val installedEntries = toolEntries.filter { it.install != null }
+                    val catalogEntries = toolEntries.filter { it.install == null && it.tool != null }
+                    item(key = "tools-search") {
+                        SearchInput(
+                            label = "도구 이름이나 제공사 찾기",
+                            query = filter.query,
+                            onChange = { filter = filter.copy(query = it) },
+                            modifier = Modifier.heightIn(min = NaraTouchMetrics.touchTarget),
+                        )
+                    }
+                    item(key = "tools-filters") {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                        ) {
+                            listOf("모든 상태" to "전체", "설치됨" to "설치됨", "조치 필요" to "조치 필요", "미설치" to "미설치")
+                                .forEach { (value, label) ->
+                                    MonochromeFilterChip(
+                                        label = label,
+                                        isSelected = filter.state == value,
+                                        onClick = { filter = filter.copy(state = value) },
+                                    )
+                                }
+                        }
+                    }
+                    if (tools?.isFailure == true) {
+                        item(key = "tools-error") {
+                            NaraNote(
+                                title = "도구 목록을 불러오지 못했어요",
+                                reason = connectionFailure(tools?.exceptionOrNull()),
+                                actionLabel = "다시 시도",
+                                onAction = { refresh++ },
+                            )
+                        }
+                    }
+                    if (installs?.isFailure == true) {
+                        item(key = "installs-error") {
+                            NaraNote(
+                                title = "설치 상태를 불러오지 못했어요",
+                                reason = connectionFailure(installs?.exceptionOrNull()),
+                                actionLabel = "다시 시도",
+                                onAction = { refresh++ },
+                            )
+                        }
+                    }
+                    if (tools == null || installs == null) {
+                        item(key = "tools-loading") { ConnectionLabel("도구 목록을 불러오는 중입니다.") }
+                    } else if (toolEntries.isEmpty() && tools?.isSuccess == true && installs?.isSuccess == true) {
+                        item(key = "tools-empty") {
+                            ConnectionRowCard(
+                                title = "일치하는 도구가 없어요",
+                                subtitle = "검색어나 상태 필터를 바꾸거나 Mac에서 도구를 추가하세요.",
+                                actionLabel = if (filter.query.isNotEmpty() || filter.state != "모든 상태") "필터 지우기" else null,
+                                onActionClick = if (filter.query.isNotEmpty() || filter.state != "모든 상태") {
+                                    { filter = DirectoryFilter() }
+                                } else null,
+                            )
+                        }
+                    } else {
+                        if (installedEntries.isNotEmpty()) {
+                            item(key = "tools-installed-label") { SectionLabel("설치된 도구 · ${installedEntries.size}") }
+                            items(installedEntries, key = { it.key }) { entry ->
+                                ConnectionRowCard(
+                                    title = entry.title,
+                                    subtitle = entry.detail,
+                                    statusText = entry.status,
+                                    onClick = { selected = entry.key },
+                                    modifier = Modifier.testTag("connections-entry-${entry.key}"),
+                                )
+                            }
+                        }
+                        if (catalogEntries.isNotEmpty()) {
+                            item(key = "tools-catalog-label") { SectionLabel("추가 가능한 도구 · ${catalogEntries.size}") }
+                            items(catalogEntries, key = { it.key }) { entry ->
+                                ConnectionRowCard(
+                                    title = entry.title,
+                                    subtitle = entry.detail,
+                                    statusText = entry.status,
+                                    onClick = { selected = entry.key },
+                                    modifier = Modifier.testTag("connections-entry-${entry.key}"),
+                                )
+                            }
+                        }
+                    }
+                    item(key = "tools-manual-add") {
+                        ConnectionRowCard(
+                            title = "MCP 직접 추가",
+                            subtitle = "새 도구 설치는 Mac에서 진행할 수 있어요.",
+                            statusText = "Mac 전용",
+                            onClick = { manual = true },
+                        )
+                    }
+                }
+                ConnectionTab.CHANNELS -> {
+                    val channelEntries = filter.copy(group = ServiceGroup.ALL, order = "상태순")
+                        .apply(entries.filter { it.group == ServiceGroup.MAIL || it.group == ServiceGroup.SOCIAL })
+                    item(key = "channels-search") {
+                        SearchInput(
+                            label = "채널이나 계정 찾기",
+                            query = filter.query,
+                            onChange = { filter = filter.copy(query = it) },
+                            modifier = Modifier.heightIn(min = NaraTouchMetrics.touchTarget),
+                        )
+                    }
+                    item(key = "channels-filters") {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                        ) {
+                            listOf(
+                                "모든 상태" to "전체",
+                                "연결됨" to "연결됨",
+                                "다시 로그인 필요" to "다시 로그인 필요",
+                                "미연결" to "미연결",
+                            ).forEach { (value, label) ->
+                                MonochromeFilterChip(
+                                    label = label,
+                                    isSelected = filter.state == value,
+                                    onClick = { filter = filter.copy(state = value) },
+                                )
+                            }
+                        }
+                    }
+                    if (accounts?.isFailure == true) {
+                        item(key = "channels-error") {
+                            NaraNote(
+                                title = "채널 상태를 불러오지 못했어요",
+                                reason = connectionFailure(accounts?.exceptionOrNull()),
+                                actionLabel = "다시 시도",
+                                onAction = { refresh++ },
+                            )
+                        }
+                    }
+                    if (accounts == null) {
+                        item(key = "channels-loading") { ConnectionLabel("채널 상태를 불러오는 중입니다.") }
+                    } else if (channelEntries.isEmpty() && accounts?.isSuccess == true) {
+                        item(key = "channels-empty") {
+                            ConnectionRowCard(
+                                title = "일치하는 채널이 없어요",
+                                subtitle = "검색어나 상태 필터를 조정해 주세요.",
+                                actionLabel = if (filter.query.isNotEmpty() || filter.state != "모든 상태") "필터 지우기" else null,
+                                onActionClick = if (filter.query.isNotEmpty() || filter.state != "모든 상태") {
+                                    { filter = DirectoryFilter() }
+                                } else null,
+                            )
+                        }
+                    } else {
+                        item(key = "channels-list-label") { SectionLabel("채널 · ${channelEntries.size}") }
+                        items(channelEntries, key = { it.key }) { entry ->
+                            ConnectionRowCard(
+                                title = entry.title,
+                                subtitle = entry.detail,
+                                statusText = entry.status,
+                                secondaryNote = entry.preservedSettingsNote,
+                                actionLabel = if (entry.canApproveSend && onOpenApprovals != null) {
+                                    ConnectionsCopy.SEND_APPROVAL_ACTION
+                                } else null,
+                                onActionClick = if (entry.canApproveSend) onOpenApprovals else null,
+                                onClick = { selected = entry.key },
+                                modifier = Modifier.testTag("connections-entry-${entry.key}"),
+                            )
+                        }
+                    }
+                    item(key = "channels-tools-label") { SectionLabel("채널 도구") }
+                    item(key = "channels-tool-pairings") {
+                        ConnectionRowCard(
+                            title = "채널 페어링",
+                            subtitle = "승인 대기와 연결된 외부 채널 상태 확인",
+                            statusText = "상태 보기",
+                            onClick = { subView = "페어링" },
+                            modifier = Modifier.testTag("connections-open-pairings"),
+                        )
+                    }
+                    item(key = "channels-tool-tickets") {
+                        ConnectionRowCard(
+                            title = "승인 티켓",
+                            subtitle = "발급 미리보기와 서버 티켓 확인",
+                            statusText = "확인",
+                            onClick = { subView = "승인 티켓" },
+                            modifier = Modifier.testTag("connections-open-tickets"),
+                        )
+                    }
+                    item(key = "channels-tool-inbound") {
+                        ConnectionRowCard(
+                            title = "외부 수신",
+                            subtitle = "웹훅 주소와 최근 수신 기록 확인",
+                            statusText = "확인",
+                            onClick = { subView = "외부 수신" },
+                            modifier = Modifier.testTag("connections-open-inbound"),
+                        )
+                    }
+                    item(key = "channels-tool-qr") {
+                        ConnectionRowCard(
+                            title = "이 기기 QR 연결",
+                            subtitle = "QR 코드로 이 기기를 Mac에 연결",
+                            statusText = "QR 연결",
+                            onClick = pair,
+                            modifier = Modifier.testTag("connections-open-device-qr"),
+                        )
+                    }
+                    item(key = "channels-tool-devices") {
+                        ConnectionRowCard(
+                            title = "기기 상태",
+                            subtitle = "연결된 기기와 지문 인증 관리",
+                            statusText = "보기",
+                            onClick = devices,
+                            modifier = Modifier.testTag("connections-open-devices"),
+                        )
+                    }
+                }
+                ConnectionTab.EXTERNAL_BOTS -> {
+                    item(key = "external-bots-policy") {
+                        ConnectionRowCard(
+                            title = ConnectionsCopy.EXTERNAL_BOT_CAPABILITY,
+                            subtitle = ConnectionsCopy.EXTERNAL_BOT_POLICY_BODY,
+                            modifier = Modifier.testTag("connections-external-bot-policy"),
+                        )
+                    }
+                    if (!revokeNotice.isNullOrBlank()) {
+                        item(key = "external-bots-revoke-notice") {
+                            NaraNote(
+                                title = revokeNotice.orEmpty(),
+                                icon = DsIcons.Info,
+                                modifier = Modifier.testTag("connections-external-bot-notice"),
+                            )
+                        }
+                    }
+                    if (externalBots.isEmpty()) {
+                        item(key = "external-bots-empty") {
+                            ConnectionRowCard(
+                                title = ConnectionsCopy.EXTERNAL_BOT_EMPTY_TITLE,
+                                subtitle = ConnectionsCopy.EXTERNAL_BOT_EMPTY_BODY,
+                                modifier = Modifier.testTag("connections-external-bot-empty"),
+                            )
+                        }
+                    } else {
+                        item(key = "external-bots-list-label") { SectionLabel("외부 봇 · ${externalBots.size}") }
+                        items(externalBots, key = { it.id }) { bot ->
+                            ConnectionRowCard(
+                                title = bot.name,
+                                subtitle = "${bot.permissionLabel} · ${bot.roomSummaryLabel}",
+                                statusText = bot.statusLabel,
+                                actionLabel = ConnectionsCopy.REVOKE_ACTION,
+                                onActionClick = { revokeTarget = bot },
+                                modifier = Modifier.testTag("connections-external-bot-${bot.id}"),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    revokeTarget?.let { target ->
+        NaraAlert(
+            spec = NaraAlertSpec(
+                title = ConnectionsCopy.REVOKE_CONFIRM_TITLE,
+                body = if (onRevokeExternalBot != null) {
+                    "${target.name}: ${ConnectionsCopy.REVOKE_CONFIRM_BODY}"
+                } else {
+                    "${target.name}: ${ConnectionsCopy.REVOKE_DESKTOP_ONLY_BODY}"
+                },
+                confirmLabel = if (onRevokeExternalBot != null) ConnectionsCopy.REVOKE_ACTION else "확인",
+                cancelLabel = "취소",
+                onConfirm = {
+                    if (onRevokeExternalBot != null) {
+                        onRevokeExternalBot(target.id)
+                        revokeNotice = "${target.name} 연결 해제를 요청했어요."
+                    } else {
+                        revokeNotice = ConnectionsCopy.REVOKE_DESKTOP_ONLY_BODY
+                    }
+                    revokeTarget = null
+                },
+                onDismiss = { revokeTarget = null },
+            ),
+            onConfirm = {
+                if (onRevokeExternalBot != null) {
+                    onRevokeExternalBot(target.id)
+                    revokeNotice = "${target.name} 연결 해제를 요청했어요."
+                } else {
+                    revokeNotice = ConnectionsCopy.REVOKE_DESKTOP_ONLY_BODY
+                }
+                revokeTarget = null
+            },
+            onDismiss = { revokeTarget = null },
+        )
     }
 }
 
 @Composable
-private fun ConnectionDetail(entry: ServiceEntry, projects: List<RegisteredProject>, bots: List<BotSummary>, close: () -> Unit, modifier: Modifier, onCloseSettings: (() -> Unit)?) {
+private fun ConnectionDetail(
+    entry: ServiceEntry,
+    projects: List<RegisteredProject>,
+    bots: List<BotSummary>,
+    close: () -> Unit,
+    modifier: Modifier,
+    onCloseSettings: (() -> Unit)?,
+    onOpenApprovals: (() -> Unit)?,
+) {
     var project by remember { mutableStateOf<String?>(null) }
     var bot by remember { mutableStateOf<String?>(null) }
-    var step by remember { mutableStateOf<String?>(null) }
+    var showRevokeConfirm by remember { mutableStateOf(false) }
+    var actionNote by remember { mutableStateOf<String?>(null) }
     val projectName = projects.firstOrNull { it.projectId == project }?.name ?: "대화"
     val botName = bots.firstOrNull { it.botId == bot }?.displayName ?: "연결 안 함"
-    fun back() { if (step != null) step = null else close() }
-    BackHandler { back() }
-    key(step) {
-        SettingsLayerList(onCloseSettings, modifier, ::back, backLabel = if (step == null) "연결 탐색" else entry.title) {
-            item { ScreenTitle(step ?: entry.title, subtitle = entry.group.title + " · " + entry.status) }
-            entry.account?.let { account -> item { ConnectorHealthCard(account) } }
-            entry.tool?.let { tool -> item {
-                DsCard {
-                    ConnectionLabel(tool.publisher + " · " + tool.transport)
-                    ConnectionLabel(tool.summary)
-                    ConnectionLabel(if (tool.risk == "read_only") "읽기 전용" else "변경 전 권한 확인")
-                }
-            } }
-            entry.install?.let { install -> item { ConnectionLabel("연결한 봇 · " + install.botCount) } }
-            if (step == null) {
-                if (entry.install == null && entry.account == null) {
-                    item {
-                        SectionLabel("사용할 프로젝트")
-                        ChoiceMenu(listOf(null) + projects, projectName, { it?.name ?: "대화" }) { project = it?.projectId }
-                        SectionLabel("사용할 봇")
-                        ChoiceMenu(listOf(null) + bots, botName, { it?.displayName ?: "연결 안 함" }) { bot = it?.botId }
-                        ConnectionLabel("선택은 이 화면에서만 미리 봅니다.")
-                    }
-                    item { SecondaryActionButton(if (entry.tool != null) "설치 권한 확인" else "로그인 안내", { step = if (entry.tool != null) "MCP 설치" else "연결 확인" }) }
-                } else {
-                    item { SettingsRow("다시 연결", onClick = { step = "다시 연결" }) }
-                    item { SettingsRow("연결 해제", onClick = { step = "연결 해제" }) }
-                }
-            } else {
-                if (entry.install == null && entry.account == null) item { ConnectionLabel("프로젝트 · " + projectName + "\n봇 · " + botName) }
+    BackHandler { close() }
+
+    Column(modifier.fillMaxSize().background(AgentFlowTokens.colors.bg)) {
+        ConnectionHeader(
+            title = entry.title,
+            onBack = close,
+            onCloseSettings = onCloseSettings,
+        )
+        ScreenList(Modifier.weight(1f), AgentFlowSpacing.s3u) {
+            item {
+                ConnectionRowCard(
+                    title = entry.status,
+                    subtitle = entry.detail,
+                    secondaryNote = entry.preservedSettingsNote,
+                    modifier = Modifier.testTag("connections-detail-summary"),
+                )
+            }
+            entry.tool?.let { tool ->
                 item {
-                    NoticeBox("연결 추가·수정은 데스크톱에서만", when (step) {
-                        "연결 해제" -> "연결 관리에서 대상과 연결된 봇을 확인하고 해제하세요. 이 기기에서는 해제되지 않습니다."
-                        "다시 연결" -> "데스크톱에서 대상 계정의 인증을 확인한 뒤 다시 연결하세요."
-                        "MCP 설치" -> "실행 명령, 대상과 권한을 데스크톱에서 검토하고 승인하세요. 설치 후 검사를 통과했는지 확인하세요."
-                        else -> "데스크톱에서 계정을 선택하고 로그인하세요. " + if (entry.group == ServiceGroup.SOCIAL) "게시 전 소유자 승인이 필요합니다." else "발송 전 소유자 승인이 필요합니다."
-                    })
+                    ConnectionRowCard(
+                        title = "${tool.publisher} · ${tool.transport}",
+                        subtitle = tool.summary,
+                        statusText = if (tool.risk == "read_only") "읽기 전용" else "변경 전 확인",
+                    )
                 }
             }
+            entry.install?.let { install ->
+                item {
+                    ConnectionRowCard(
+                        title = "적용 범위",
+                        subtitle = mcpBotScopeLabel(install.botCount),
+                        modifier = Modifier.testTag("connections-detail-mcp-scope"),
+                    )
+                }
+            }
+            entry.account?.let { account ->
+                item {
+                    ConnectionRowCard(
+                        title = account.transportLabelKo,
+                        subtitle = listOfNotNull(
+                            account.accountLabel,
+                            if (account.boundBotCount > 0) "연결된 봇 ${account.boundBotCount}개" else null,
+                        ).joinToString(" · ").ifBlank { "계정 상태 확인됨" },
+                    )
+                }
+            }
+            when {
+                entry.canApproveSend -> {
+                    item {
+                        if (onOpenApprovals != null) {
+                            SecondaryActionButton(
+                                label = ConnectionsCopy.SEND_APPROVAL_ACTION,
+                                onClick = onOpenApprovals,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = NaraTouchMetrics.touchTarget)
+                                    .testTag("connections-detail-send-approval"),
+                            )
+                        } else {
+                            ConnectionRowCard(
+                                title = ConnectionsCopy.SEND_APPROVAL_ACTION,
+                                subtitle = ConnectionsCopy.SEND_APPROVAL_HINT,
+                                modifier = Modifier.testTag("connections-detail-send-approval"),
+                            )
+                        }
+                    }
+                }
+                entry.resolvedKind == ExternalConnectorKind.IMAP_SMTP -> {
+                    item {
+                        ConnectionRowCard(
+                            title = ConnectionsCopy.IMAP_CAPABILITY,
+                            subtitle = ConnectionsCopy.READ_ONLY_CHANNEL_HINT,
+                        )
+                    }
+                }
+                entry.resolvedKind == ExternalConnectorKind.THREADS -> {
+                    item {
+                        ConnectionRowCard(
+                            title = ConnectionsCopy.THREADS_CAPABILITY,
+                            subtitle = ConnectionsCopy.DRAFT_ONLY_CHANNEL_HINT,
+                        )
+                    }
+                }
+            }
+            if (entry.install == null && entry.account == null) {
+                item {
+                    SectionLabel("사용할 프로젝트 미리 보기")
+                    ChoiceMenu(listOf(null) + projects, projectName, { it?.name ?: "대화" }) { project = it?.projectId }
+                    SectionLabel("사용할 봇 미리 보기")
+                    ChoiceMenu(listOf(null) + bots, botName, { it?.displayName ?: "연결 안 함" }) { bot = it?.botId }
+                    ConnectionLabel("선택은 이 화면에서만 미리 봅니다.")
+                }
+            } else {
+                item {
+                    SecondaryActionButton(
+                        label = ConnectionsCopy.REVOKE_ACTION,
+                        onClick = { showRevokeConfirm = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = NaraTouchMetrics.touchTarget)
+                            .testTag("connections-detail-revoke"),
+                    )
+                }
+            }
+            if (!actionNote.isNullOrBlank()) {
+                item {
+                    NaraNote(title = actionNote.orEmpty(), icon = DsIcons.Info)
+                }
+            }
+            item { DesktopOnlyConnectionsNotice() }
         }
+    }
+
+    if (showRevokeConfirm) {
+        NaraAlert(
+            spec = NaraAlertSpec(
+                title = ConnectionsCopy.REVOKE_CONFIRM_TITLE,
+                body = "${entry.title}: ${ConnectionsCopy.REVOKE_DESKTOP_ONLY_BODY}",
+                confirmLabel = "확인",
+                cancelLabel = "취소",
+                onConfirm = {
+                    actionNote = ConnectionsCopy.REVOKE_DESKTOP_ONLY_BODY
+                    showRevokeConfirm = false
+                },
+                onDismiss = { showRevokeConfirm = false },
+            ),
+            onConfirm = {
+                actionNote = ConnectionsCopy.REVOKE_DESKTOP_ONLY_BODY
+                showRevokeConfirm = false
+            },
+            onDismiss = { showRevokeConfirm = false },
+        )
     }
 }

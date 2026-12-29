@@ -14,6 +14,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
@@ -557,17 +558,21 @@ class UpdatesSettingsViewModelAndUiTest {
         }
         fun click(text: String) = composeRule.onNodeWithText(text).performScrollTo().performClick()
         fun enter(label: String, text: String) = composeRule.onNodeWithContentDescription(label).performScrollTo().performTextInput(text)
-        click("채널 찾기")
-        composeRule.onNodeWithText("연결 탐색").assertIsDisplayed()
-        click("전체")
-        click("승인 티켓")
+        composeRule.onNodeWithTag("connections-tab-channels").performClick()
+        composeRule.onNodeWithTag("connections-tabs").assertIsDisplayed()
+        composeRule.onNode(hasScrollToIndexAction())
+            .performScrollToNode(hasTestTag("connections-open-tickets"))
+        composeRule.onNodeWithTag("connections-open-tickets").performClick()
         click("발급 미리보기")
         val example = composeRule.onNodeWithText("예시 티켓 · 사용 전 · 실제 코드는 발급하지 않았습니다.")
         example.assertIsDisplayed()
         composeRule.onNodeWithText("표시할 티켓이 없습니다.").assertIsDisplayed()
         click("예시 티켓 폐기")
         example.assertDoesNotExist()
-        click("외부 수신")
+        composeRule.onNodeWithContentDescription("뒤로").performClick()
+        composeRule.onNode(hasScrollToIndexAction())
+            .performScrollToNode(hasTestTag("connections-open-inbound"))
+        composeRule.onNodeWithTag("connections-open-inbound").performClick()
         val preview = composeRule.onNodeWithText("수신 미리보기")
         preview.assertIsNotEnabled()
         enter("발신자 ID", "operator")
@@ -583,7 +588,7 @@ class UpdatesSettingsViewModelAndUiTest {
         composeRule.runOnIdle { host.value = hostProfile(id = "host-2") }
         composeRule.onNodeWithText("private-sender").assertDoesNotExist()
         click("연결 찾기")
-        composeRule.onNodeWithText("연결 탐색").assertIsDisplayed()
+        composeRule.onNodeWithTag("connections-tabs").assertIsDisplayed()
         assertEquals(0, repository.edits)
     }
 
