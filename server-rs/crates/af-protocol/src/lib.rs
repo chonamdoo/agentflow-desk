@@ -175,13 +175,18 @@ pub use policy::{
     normalize_provider_key, provider_decision, resolve_model, stop_decision, stop_sweep,
 };
 pub use project_improvement::{
-    CiSample, ComputeSample, CoverageRetention, HistorySource, IMPROVEMENT_CHECK_CI,
-    IMPROVEMENT_CHECK_COMPUTE, IMPROVEMENT_CHECK_HISTORY, IMPROVEMENT_CHECK_TESTS,
-    IMPROVEMENT_CHECK_TOOLS, IMPROVEMENT_COMMIT_REQUIRED_CHECKS, IMPROVEMENT_IMPLEMENTED_CHECKS,
-    IMPROVEMENT_INPUT_SCHEMA, IMPROVEMENT_LOCAL_CHECKS, IMPROVEMENT_REPORT_SCHEMA,
-    ImprovementFinding, ImprovementGap, ImprovementInput, ImprovementMeasurementRecord,
-    ImprovementReport, ImprovementSample, ImprovementValidationError, Observation, SourceCoverage,
-    Span, TestsSample, ToolsSample, is_full_commit_hex, is_sha256_hex,
+    CiSample, ComputeSample, CoverageRetention, CreateImprovementReportRequest,
+    CreateImprovementReportResponse, GetImprovementReportResponse, HistorySource,
+    HostRefutationOutcome, IMPROVEMENT_CHECK_CI, IMPROVEMENT_CHECK_COMPUTE,
+    IMPROVEMENT_CHECK_HISTORY, IMPROVEMENT_CHECK_TESTS, IMPROVEMENT_CHECK_TOOLS,
+    IMPROVEMENT_COMMIT_REQUIRED_CHECKS, IMPROVEMENT_IMPLEMENTED_CHECKS, IMPROVEMENT_INPUT_SCHEMA,
+    IMPROVEMENT_LOCAL_CHECKS, IMPROVEMENT_REPORT_SCHEMA, ImprovementCandidateRisk,
+    ImprovementCandidateSummary, ImprovementFinding, ImprovementGap, ImprovementInput,
+    ImprovementMeasurementRecord, ImprovementMessageReportRef, ImprovementReport,
+    ImprovementReportSource, ImprovementReportStatus, ImprovementSample,
+    ImprovementValidationError, Observation, RefutationVerdict, RefuteImprovementCandidateRequest,
+    RefuteImprovementCandidateResponse, SourceCoverage, Span, TestsSample, ToolsSample,
+    is_full_commit_hex, is_sha256_hex,
 };
 pub use provider_cli_update::{
     ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus,

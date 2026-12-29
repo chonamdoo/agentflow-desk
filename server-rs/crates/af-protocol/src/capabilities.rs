@@ -105,6 +105,8 @@ define_capability_ids!(
     ProvidersOpenaiResponses => "providers.openai_responses",
     ProvidersGoogleGenerateContent => "providers.google_generate_content",
     BotsMemoryRestoreReview => "bots.memory_restore_review",
+    BotsProjectImprovement => "bots.project_improvement",
+    BotsProjectImprovementHandoff => "bots.project_improvement_handoff",
     PersonalConnectorRead => "personal_assist.connector_read",
     PersonalWebRead => "personal_assist.web_read",
     PersonalWebHandoff => "personal_assist.web_handoff",

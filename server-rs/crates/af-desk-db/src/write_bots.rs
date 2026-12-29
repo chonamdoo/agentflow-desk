@@ -12,6 +12,12 @@ pub use af_desk_db_bots::document_drafts::{
     check_project_mode_allows_doc_draft_rel_path, document_draft_idempotency_key,
     document_draft_payload_sha256, document_draft_sealed_sha256,
 };
+pub use af_desk_db_bots::project_improvement::{
+    ApplyHostRefutationDbInput, CreateImprovementCandidateDbInput, CreateImprovementReportDbInput,
+    CreateImprovementReportDbOutcome, FailImprovementRefutationDbInput, ImprovementCandidateRecord,
+    ImprovementReportRecord, ImprovementSourceMessageRow, MAX_IMPROVEMENT_CANDIDATES_PER_REPORT,
+    REFUTATION_LEASE_TIMEOUT_MS, StartRefutationDbInput, StartRefutationDbOutcome,
+};
 pub use af_desk_db_bots::write_bots::*;
 
 use crate::bot_answer_source::{BindingWriteMode, BotAnswerChange};
@@ -1133,5 +1139,100 @@ impl DeskDb {
     ) -> Result<Value, DbError> {
         self.bots()
             .persist_host_controlled_chat_turn_with_hook(input, on_accept)
+    }
+
+    pub fn create_improvement_report(
+        &self,
+        input: CreateImprovementReportDbInput<'_>,
+    ) -> Result<CreateImprovementReportDbOutcome, DbError> {
+        self.bots().create_improvement_report(input)
+    }
+
+    pub fn get_improvement_report(
+        &self,
+        project_id: &str,
+        report_id: &str,
+    ) -> Result<ImprovementReportRecord, DbError> {
+        self.bots().get_improvement_report(project_id, report_id)
+    }
+
+    pub fn get_improvement_source_message(
+        &self,
+        bot_id: &str,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<Option<ImprovementSourceMessageRow>, DbError> {
+        self.bots()
+            .get_improvement_source_message(bot_id, conversation_id, message_id)
+    }
+
+    pub fn list_verified_tool_call_ids_for_project_conv(
+        &self,
+        bot_id: &str,
+        conversation_id: &str,
+        project_id: &str,
+    ) -> Result<HashSet<String>, DbError> {
+        self.bots().list_verified_tool_call_ids_for_project_conv(
+            bot_id,
+            conversation_id,
+            project_id,
+        )
+    }
+
+    pub fn has_verified_project_evidence_ref_for_check(
+        &self,
+        project_id: &str,
+        bot_id: &str,
+        conversation_id: &str,
+        check_key: &str,
+        evidence_ref: &str,
+        commit_sha: Option<&str>,
+    ) -> Result<bool, DbError> {
+        self.bots().has_verified_project_evidence_ref_for_check(
+            project_id,
+            bot_id,
+            conversation_id,
+            check_key,
+            evidence_ref,
+            commit_sha,
+        )
+    }
+
+    pub fn verify_improvement_measurement_evidence(
+        &self,
+        project_id: &str,
+        bot_id: &str,
+        conversation_id: &str,
+        record: &af_protocol::project_improvement::ImprovementMeasurementRecord,
+        commit_sha: Option<&str>,
+    ) -> Result<bool, DbError> {
+        self.bots().verify_improvement_measurement_evidence(
+            project_id,
+            bot_id,
+            conversation_id,
+            record,
+            commit_sha,
+        )
+    }
+
+    pub fn start_improvement_refutation(
+        &self,
+        input: StartRefutationDbInput<'_>,
+    ) -> Result<StartRefutationDbOutcome, DbError> {
+        self.bots().start_improvement_refutation(input)
+    }
+
+    pub fn apply_host_refutation_result(
+        &self,
+        input: ApplyHostRefutationDbInput<'_>,
+    ) -> Result<ImprovementCandidateRecord, DbError> {
+        self.bots().apply_host_refutation_result(input)
+    }
+
+    pub fn fail_improvement_refutation(
+        &self,
+        input: FailImprovementRefutationDbInput<'_>,
+    ) -> Result<bool, DbError> {
+        self.bots().fail_improvement_refutation(input)
     }
 }

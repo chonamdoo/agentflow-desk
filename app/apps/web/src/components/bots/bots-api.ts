@@ -25,7 +25,21 @@ import type {
   RoomReplyTarget,
   ScenarioPackV1,
 } from "@codeden/contracts/bots";
-import type { BotEffectiveWriteScope } from "@/generated/contracts";
+import type {
+  BotEffectiveWriteScope,
+  CreateImprovementReportRequest,
+  CreateImprovementReportResponse,
+  GetImprovementReportResponse,
+  ImprovementCandidateRisk,
+  ImprovementCandidateSummary,
+  ImprovementMessageReportRef,
+  ImprovementReport,
+  ImprovementReportSource,
+  ImprovementReportStatus,
+  RefutationVerdict,
+  RefuteImprovementCandidateRequest,
+  RefuteImprovementCandidateResponse,
+} from "@/generated/contracts";
 import { serverOrigin } from "@/lib/api";
 import { parseRoomOwnerCardsBoundary, RoomOwnerCardWireSchema } from "@/lib/decision-queries";
 import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
@@ -193,6 +207,7 @@ export interface BotApiSummaryRow {
   readonly state: string;
   readonly execHostId?: string;
   readonly originTemplateId?: string | null;
+  readonly projectId?: string | null;
   readonly avatarSeed?: string | null;
   readonly subagentConfigStatus?: BotSubagentConfigStatus;
 }
@@ -546,6 +561,7 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     avatarSeed: row.avatarSeed,
     role: row.role,
     originTemplateId: row.originTemplateId ?? null,
+    projectId: row.projectId ?? null,
     isPrimary: row.kind === "primary",
     roomEligible: row.roomEligible,
     status: mapBotStateToStatus(row.state),
@@ -2598,6 +2614,118 @@ export async function commitRoomCard(
       card: cardRecord,
       room,
     };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export type {
+  CreateImprovementReportRequest,
+  CreateImprovementReportResponse,
+  GetImprovementReportResponse,
+  ImprovementCandidateRisk,
+  ImprovementCandidateSummary,
+  ImprovementMessageReportRef,
+  ImprovementReport,
+  ImprovementReportSource,
+  ImprovementReportStatus,
+  RefutationVerdict,
+  RefuteImprovementCandidateRequest,
+  RefuteImprovementCandidateResponse,
+};
+
+export type ImprovementReportApiResult<T> =
+  | { readonly ok: true; readonly data: T }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+      readonly statusCode?: number;
+    };
+
+export async function createImprovementReport(
+  projectId: string,
+  payload: CreateImprovementReportRequest,
+): Promise<ImprovementReportApiResult<CreateImprovementReportResponse>> {
+  try {
+    const res = await fetch(
+      `${serverOrigin}/api/projects/${encodeURIComponent(projectId)}/self-improvement/reports`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    );
+    const body = (await res.json().catch(() => null)) as
+      | (CreateImprovementReportResponse & { error?: { code?: string; message?: string } })
+      | null;
+    if (!res.ok || !body || typeof body.reportId !== "string") {
+      return {
+        ok: false,
+        statusCode: res.status,
+        code: body?.error?.code,
+        error: body?.error?.message ?? `HTTP ${res.status}`,
+      };
+    }
+    return { ok: true, data: body };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function getImprovementReport(
+  projectId: string,
+  reportId: string,
+  signal?: AbortSignal,
+): Promise<ImprovementReportApiResult<GetImprovementReportResponse>> {
+  try {
+    const res = await fetch(
+      `${serverOrigin}/api/projects/${encodeURIComponent(projectId)}/self-improvement/reports/${encodeURIComponent(reportId)}`,
+      { method: "GET", signal },
+    );
+    const body = (await res.json().catch(() => null)) as
+      | (GetImprovementReportResponse & { error?: { code?: string; message?: string } })
+      | null;
+    if (!res.ok || !body || typeof body.reportId !== "string") {
+      return {
+        ok: false,
+        statusCode: res.status,
+        code: body?.error?.code,
+        error: body?.error?.message ?? `HTTP ${res.status}`,
+      };
+    }
+    return { ok: true, data: body };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function refuteImprovementCandidate(
+  projectId: string,
+  reportId: string,
+  payload: RefuteImprovementCandidateRequest,
+): Promise<ImprovementReportApiResult<RefuteImprovementCandidateResponse>> {
+  try {
+    const res = await fetch(
+      `${serverOrigin}/api/projects/${encodeURIComponent(projectId)}/self-improvement/reports/${encodeURIComponent(reportId)}/refute`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    );
+    const body = (await res.json().catch(() => null)) as
+      | (RefuteImprovementCandidateResponse & { error?: { code?: string; message?: string } })
+      | null;
+    if (!res.ok || !body || typeof body.reviewTurnId !== "string") {
+      return {
+        ok: false,
+        statusCode: res.status,
+        code: body?.error?.code,
+        error: body?.error?.message ?? `HTTP ${res.status}`,
+      };
+    }
+    return { ok: true, data: body };
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }

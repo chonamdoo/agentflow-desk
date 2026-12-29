@@ -4372,3 +4372,4788 @@ async fn proposal_mode_draft_only_enforced_without_auto_execute() {
     handle.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }
+
+async fn run_improvement_refutation_scenario(expect_class_b_off: bool) {
+    assert_eq!(
+        af_desk_server::self_improvement::class_b_off(),
+        expect_class_b_off
+    );
+    let label = if expect_class_b_off {
+        "impr-refute-b-off"
+    } else {
+        "impr-refute"
+    };
+    let root = unique_temp_dir(label);
+    let data_dir = root.join("data");
+    let lock_dir = root.join("locks");
+    let project_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("create data dir");
+    fs::create_dir_all(&project_dir).expect("create project dir");
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] },
+            "selfImprovement": { "enabled": false, "proposalMode": "draft_only" }
+        }))
+        .expect("serialize"),
+    )
+    .expect("write settings");
+
+    let handle = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = handle.port();
+
+    let (st_proj, created_proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Refutation Test",
+            "path": project_dir.display().to_string(),
+            "projectMode": "coding"
+        })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED, "{created_proj}");
+    let project_id = created_proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st_snap_off, snap_off) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st_snap_off, StatusCode::OK);
+    assert_eq!(
+        snap_off["capabilities"]["items"]["bots.project_improvement"]["state"],
+        "unavailable"
+    );
+    assert_eq!(
+        snap_off["capabilities"]["items"]["bots.project_improvement"]["reason"],
+        "disabled"
+    );
+    assert_eq!(
+        snap_off["capabilities"]["items"]["bots.project_improvement_handoff"]["state"],
+        "unavailable"
+    );
+
+    let (st_cap_off, cap_off) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-off",
+            "report": { "messageId": "msg-1" }
+        })),
+    )
+    .await;
+    assert_eq!(st_cap_off, StatusCode::SERVICE_UNAVAILABLE, "{cap_off}");
+    assert_eq!(cap_off["error"]["code"], "capability_unavailable");
+    assert_eq!(cap_off["error"]["capability"], "bots.project_improvement");
+
+    let (st_enable, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "selfImprovement": { "enabled": true, "proposalMode": "draft_only" }
+        })),
+    )
+    .await;
+    assert_eq!(st_enable, StatusCode::OK);
+
+    let (st_snap_on, snap_on) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st_snap_on, StatusCode::OK);
+    assert_eq!(
+        snap_on["capabilities"]["items"]["bots.project_improvement"]["state"],
+        "available"
+    );
+    assert_eq!(
+        snap_on["capabilities"]["items"]["bots.project_improvement_handoff"]["state"],
+        "unavailable"
+    );
+
+    let (st_overview, overview) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_id}/self-improvement"),
+        None,
+    )
+    .await;
+    assert_eq!(st_overview, StatusCode::OK);
+    assert_eq!(overview["g7PromotionBlocked"], true);
+    assert_eq!(overview["maxAllowedStage"], "proposed");
+
+    let (st_pair_ro, pair_ro) = http_req(
+        port,
+        Method::POST,
+        "/api/network/mobile-pair",
+        Some(json!({ "scope": "mobile:readonly", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st_pair_ro, StatusCode::OK, "{pair_ro}");
+    let (st_ex_ro, ex_ro) = http_req(
+        port,
+        Method::POST,
+        "/api/auth/pair/exchange",
+        Some(json!({ "code": pair_ro["code"], "deviceName": "RoPhone" })),
+    )
+    .await;
+    assert_eq!(st_ex_ro, StatusCode::OK, "{ex_ro}");
+    let ro_token = ex_ro["sessionToken"].as_str().unwrap().to_string();
+
+    let (st_non_owner, non_owner) = http_req_with_token(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports"),
+        &ro_token,
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-ro",
+            "report": { "messageId": "msg-1" }
+        })),
+    )
+    .await;
+    assert_eq!(st_non_owner, StatusCode::FORBIDDEN, "{non_owner}");
+
+    let (st_pair_std, pair_std) = http_req(
+        port,
+        Method::POST,
+        "/api/network/mobile-pair",
+        Some(json!({ "scope": "mobile:standard", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st_pair_std, StatusCode::OK, "{pair_std}");
+    let (st_ex_std, ex_std) = http_req(
+        port,
+        Method::POST,
+        "/api/auth/pair/exchange",
+        Some(json!({ "code": pair_std["code"], "deviceName": "StdPhone" })),
+    )
+    .await;
+    assert_eq!(st_ex_std, StatusCode::OK, "{ex_std}");
+    let std_token = ex_std["sessionToken"].as_str().unwrap().to_string();
+
+    let (st_std_owner, std_owner) = http_req_with_token(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports"),
+        &std_token,
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-std",
+            "report": { "messageId": "msg-1" }
+        })),
+    )
+    .await;
+    assert_eq!(st_std_owner, StatusCode::FORBIDDEN, "{std_owner}");
+    assert_eq!(std_owner["error"]["code"], "owner_required");
+
+    let (st_forged, forged) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-forged",
+            "report": { "messageId": "msg-1" },
+            "verdict": "proceed"
+        })),
+    )
+    .await;
+    assert_eq!(st_forged, StatusCode::BAD_REQUEST, "{forged}");
+    assert_eq!(forged["error"]["code"], "invalid_request");
+
+    let (st_missing_proj, missing_proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects/no-such-project/self-improvement/reports",
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-miss",
+            "report": { "messageId": "msg-1" }
+        })),
+    )
+    .await;
+    assert_eq!(st_missing_proj, StatusCode::NOT_FOUND, "{missing_proj}");
+    assert_eq!(missing_proj["error"]["code"], "report_not_found");
+
+    let db_path = data_dir.join("agentflow.db");
+    let pid_seed = project_id.clone();
+    let commit_a = "1111111111111111111111111111111111111111";
+    let commit_b = "2222222222222222222222222222222222222222";
+    let soul_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let db_path_seed = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_seed, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at) \
+                 VALUES ('bot-prop', 'bot-prop', 'Proposer', 'specialist', 'reviewer', ?1, 0, 1, NULL, 1, 'active', 1000, 1000)",
+                [soul_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
+                 VALUES ('conv-1', 'bot-prop', 'Improvement', 1000, 1000)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_project_id, tool_events_json, phase, created_at) \
+                 VALUES ('msg-ordinary', 'conv-1', 'bot-prop', 1, 'assistant', 'ordinary chat', ?1, NULL, 'done', 1000)",
+                [&pid_seed],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_project_id, tool_events_json, phase, created_at) \
+                 VALUES ('msg-tools', 'conv-1', 'bot-prop', 2, 'assistant', 'tool output', ?1, '[{\"callId\":\"call-verified-1\",\"tool\":\"read_file\",\"status\":\"done\",\"durationMs\":42}]', 'done', 1001)",
+                [&pid_seed],
+            )?;
+            Ok(())
+        })
+        .expect("seed db");
+    })
+    .await
+    .expect("join seed");
+
+    let (st_ordinary, ordinary) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-ordinary",
+            "report": { "messageId": "msg-ordinary" }
+        })),
+    )
+    .await;
+    assert_eq!(st_ordinary, StatusCode::BAD_REQUEST, "{ordinary}");
+    assert_eq!(ordinary["error"]["code"], "invalid_request");
+
+    let report_payload = json!({
+        "schema": "improvement-report/1",
+        "projectId": project_id,
+        "commit": commit_a,
+        "asOfMs": 1798416000000i64,
+        "coverage": [],
+        "measurements": [
+            {
+                "id": "m-tool-ok",
+                "projectId": project_id,
+                "check": "tools",
+                "target": "read_file",
+                "metric": "duration_sum",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": null,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 42.0,
+                    "samples": 1,
+                    "evidenceRefs": ["call-verified-1"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-1"],
+                "rollback": "none",
+                "verifiedScope": ["conv-1"],
+                "unverifiedScope": []
+            },
+            {
+                "id": "m-url-bad",
+                "projectId": project_id,
+                "check": "tests",
+                "target": "suite-a",
+                "metric": "test_total",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": commit_a,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 1000.0,
+                    "samples": 1,
+                    "evidenceRefs": ["https://example.invalid/fake", "/etc/passwd"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-2"],
+                "rollback": "revert commit",
+                "verifiedScope": [],
+                "unverifiedScope": ["manual"]
+            },
+            {
+                "id": "m-missing-ev",
+                "projectId": project_id,
+                "check": "history",
+                "target": "dev-a",
+                "metric": "missing_ms",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": null,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 10.0,
+                    "samples": 1,
+                    "evidenceRefs": ["nonexistent-ref"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-3"],
+                "rollback": "none",
+                "verifiedScope": [],
+                "unverifiedScope": ["missing"]
+            }
+        ],
+        "findings": [
+            { "check": "tools", "target": "read_file", "measurementIds": ["m-tool-ok"], "reasonCode": "slow_tool" },
+            { "check": "tests", "target": "suite-a", "measurementIds": ["m-url-bad"], "reasonCode": "slow_tests" },
+            { "check": "history", "target": "dev-a", "measurementIds": ["m-missing-ev"], "reasonCode": "short_retention" },
+            { "check": "compute", "target": "host-a", "measurementIds": ["m-missing-ev"], "reasonCode": "high_cpu" }
+        ],
+        "gaps": []
+    });
+
+    let create_body = json!({
+        "botId": "bot-prop",
+        "conversationId": "conv-1",
+        "clientMessageId": "cm-report-1",
+        "report": report_payload
+    });
+    let (st_create, created) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports"),
+        Some(create_body.clone()),
+    )
+    .await;
+    assert_eq!(st_create, StatusCode::CREATED, "{created}");
+    let report_id = created["reportId"].as_str().unwrap().to_string();
+    let msg_id = created["messageId"].as_str().unwrap().to_string();
+    assert_eq!(created["revision"], 1);
+
+    let (st_replay, replayed) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports"),
+        Some(create_body),
+    )
+    .await;
+    assert_eq!(st_replay, StatusCode::CREATED, "{replayed}");
+    assert_eq!(replayed["reportId"], report_id);
+    assert_eq!(replayed["messageId"], msg_id);
+
+    let mut conflict_report = report_payload.clone();
+    conflict_report["commit"] = json!(commit_b);
+    let (st_conflict, conflict) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-report-1",
+            "report": conflict_report
+        })),
+    )
+    .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"]["code"], "request_conflict");
+
+    let (st_get, got) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{report_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_get, StatusCode::OK, "{got}");
+    assert_eq!(got["statusCode"], "ready");
+    let cands = got["candidates"].as_array().expect("candidates");
+    assert_eq!(cands.len(), 3);
+    assert_eq!(cands[0]["verdict"], "needs_check");
+    assert_eq!(cands[0]["reasonCode"], "refutation_required");
+    assert_eq!(cands[1]["verdict"], "needs_check");
+    assert_eq!(cands[1]["reasonCode"], "head_unreadable");
+    assert_eq!(cands[2]["verdict"], "needs_check");
+    assert_eq!(cands[2]["reasonCode"], "evidence_unverified");
+
+    let (st_select_closed, select_closed) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{report_id}/select"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-sel-1"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_select_closed,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{select_closed}"
+    );
+    assert_eq!(
+        select_closed["error"]["capability"],
+        "bots.project_improvement_handoff"
+    );
+
+    let (st_stale, stale) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 99,
+            "clientMessageId": "cm-ref-stale"
+        })),
+    )
+    .await;
+    assert_eq!(st_stale, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["error"]["code"], "stale_report");
+
+    let (st_no_rev, no_rev) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-ref-none"
+        })),
+    )
+    .await;
+    assert_eq!(st_no_rev, StatusCode::CONFLICT, "{no_rev}");
+    assert_eq!(no_rev["error"]["code"], "reviewer_unavailable");
+
+    let db_path_rev = db_path.clone();
+    let pid_rev = project_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_rev, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO provider_bindings (binding_id, harness, model, auth_mode) \
+                 VALUES ('bind-rev-1', 'codex', 'gpt-5', 'host_cli_login')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at) \
+                 VALUES ('bot-reviewer', 'bot-reviewer', 'Reviewer', 'specialist', 'reviewer', ?1, 0, 1, 'bind-rev-1', 1, 'active', 1002, 1002)",
+                [soul_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES ('bot_project_id:bot-reviewer', ?1, 1002)",
+                [&pid_rev],
+            )?;
+            tx.execute(
+                "INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, resets_at, observed_at, observation_source) \
+                 VALUES ('default:codex', 'codex', 0, '5h', 'ok', 10.0, '2099-01-01T00:00:00Z', ?1, 'synthetic')",
+                [chrono::Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .expect("seed reviewer");
+    })
+    .await
+    .expect("join seed reviewer");
+
+    struct ScriptedReviewerRunner {
+        result: std::sync::Mutex<Result<String, String>>,
+    }
+    impl af_desk_server::self_improvement::project_improvement::ImprovementReviewerRunner
+        for ScriptedReviewerRunner
+    {
+        fn run_review<'a>(
+            &'a self,
+            _project_id: &'a str,
+            reviewer_bot_id: &'a str,
+            _review_turn_id: &'a str,
+            prompt: &'a str,
+            _timeout: Duration,
+        ) -> af_desk_server::self_improvement::project_improvement::ReviewerTurnFuture<'a> {
+            assert_eq!(reviewer_bot_id, "bot-reviewer");
+            assert!(prompt.contains("evidenceDigest"));
+            assert!(prompt.contains("requiredChecks"));
+            let res = self.result.lock().unwrap().clone();
+            Box::pin(async move {
+                let raw = res?;
+                af_desk_server::self_improvement::project_improvement::parse_reviewer_verdict_json(
+                    &raw,
+                )
+            })
+        }
+    }
+
+    handle.set_test_improvement_reviewer_runner(Some(std::sync::Arc::new(
+        ScriptedReviewerRunner {
+            result: std::sync::Mutex::new(Ok(json!({
+                "verdict": "proceed",
+                "checks": ["evidence_refs", "scope_check", "report_consistency"],
+                "evidenceRefs": ["call-verified-1"]
+            })
+            .to_string())),
+        },
+    )));
+
+    let (st_ref1, ref1) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-ref-1"
+        })),
+    )
+    .await;
+    assert_eq!(st_ref1, StatusCode::ACCEPTED, "{ref1}");
+    let turn_1 = ref1["reviewTurnId"].as_str().unwrap().to_string();
+
+    let (st_ref1_replay, ref1_replay) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-ref-1"
+        })),
+    )
+    .await;
+    assert_eq!(st_ref1_replay, StatusCode::ACCEPTED, "{ref1_replay}");
+    assert_eq!(ref1_replay["reviewTurnId"], turn_1);
+
+    let (st_ref2, ref2) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-2",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-ref-2"
+        })),
+    )
+    .await;
+    assert_eq!(st_ref2, StatusCode::ACCEPTED, "{ref2}");
+    let turn_2 = ref2["reviewTurnId"].as_str().unwrap().to_string();
+
+    let (st_ref3, ref3) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-3",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-ref-3"
+        })),
+    )
+    .await;
+    assert_eq!(st_ref3, StatusCode::ACCEPTED, "{ref3}");
+    let _turn_3 = ref3["reviewTurnId"].as_str().unwrap().to_string();
+
+    let (st_ref1_late_replay, ref1_late_replay) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-ref-1"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_ref1_late_replay,
+        StatusCode::ACCEPTED,
+        "{ref1_late_replay}"
+    );
+    assert_eq!(ref1_late_replay["reviewTurnId"], turn_1);
+    assert_eq!(ref1_late_replay["candidateId"], "cand-1");
+
+    let (st_ref1_conflict, ref1_conflict) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-2",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-ref-1"
+        })),
+    )
+    .await;
+    assert_eq!(st_ref1_conflict, StatusCode::CONFLICT, "{ref1_conflict}");
+    assert_eq!(ref1_conflict["error"]["code"], "request_conflict");
+
+    let mut settled_after = Value::Null;
+    for _ in 0..80 {
+        let (st_poll, polled) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/projects/{project_id}/self-improvement/reports/{report_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_poll, StatusCode::OK, "{polled}");
+        let all_done = polled["candidates"]
+            .as_array()
+            .expect("candidates")
+            .iter()
+            .all(|c| c["reasonCode"].as_str() != Some("refutation_running"));
+        settled_after = polled;
+        if all_done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        settled_after["candidates"][0]["verdict"], "proceed",
+        "{settled_after}"
+    );
+    assert!(
+        settled_after["candidates"][0]["reasonCode"].is_null(),
+        "{settled_after}"
+    );
+    assert_eq!(
+        settled_after["candidates"][1]["verdict"], "needs_check",
+        "{settled_after}"
+    );
+    assert_eq!(
+        settled_after["candidates"][1]["reasonCode"], "head_unreadable",
+        "{settled_after}"
+    );
+    assert_eq!(
+        settled_after["candidates"][2]["verdict"], "needs_check",
+        "{settled_after}"
+    );
+    assert_eq!(
+        settled_after["candidates"][2]["reasonCode"], "evidence_unverified",
+        "{settled_after}"
+    );
+    let _ = turn_2;
+
+    let (st_msg_ref_create, msg_ref_created) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-report-msgref",
+            "report": { "messageId": msg_id }
+        })),
+    )
+    .await;
+    assert_eq!(st_msg_ref_create, StatusCode::CREATED, "{msg_ref_created}");
+    let msgref_report_id = msg_ref_created["reportId"].as_str().unwrap().to_string();
+
+    let db_path_r2 = db_path.clone();
+    let pid_r2 = project_id.clone();
+    let msg_id_del = msg_id.clone();
+    let msgref_rid = msgref_report_id.clone();
+    let commit_a_r2 = commit_a.to_string();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_r2, None).expect("open db");
+        db.with_write_tx(|tx| {
+            let lesson_json = json!({ "text": "Lesson text", "sourceRef": "src-1" }).to_string();
+            tx.execute(
+                "INSERT INTO self_improvement_lessons (id, project_id, key, lesson, last_seen_at, removed_at) \
+                 VALUES ('lesson-not-ci', ?1, 'k-lesson-not-ci', ?2, '2026-12-29T00:00:00Z', NULL)",
+                [pid_r2.as_str(), lesson_json.as_str()],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_project_id, tool_events_json, phase, created_at) \
+                 VALUES ('msg-fake-id-tool', 'conv-1', 'bot-prop', 99, 'assistant', 'fake', ?1, '[{\"id\":\"fake-id-only\",\"status\":\"done\",\"durationMs\":5},{\"callId\":\"call-dur-only\",\"status\":\"done\",\"durationMs\":5},{\"callId\":\"call-no-status\",\"tool\":\"read_file\",\"durationMs\":5}]', 'done', 1005)",
+                [&pid_r2],
+            )?;
+            let receipt_tests_ok = json!({
+                "headCommitSha": commit_a_r2,
+                "tests": { "passed": true, "exitCode": 0, "failed": 0 }
+            })
+            .to_string();
+            let receipt_ci_ok = json!({
+                "headCommitSha": commit_a_r2,
+                "ci": { "success": true }
+            })
+            .to_string();
+            let receipt_generic = json!({
+                "headCommitSha": commit_a_r2,
+                "passed": true,
+                "exitCode": 0
+            })
+            .to_string();
+            let receipt_conflict_sha = json!({
+                "headCommitSha": commit_a_r2,
+                "baseSha": "2222222222222222222222222222222222222222",
+                "tests": { "passed": true, "exitCode": 0, "failed": 0 }
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, receipt_json) \
+                 VALUES ('deleg-pass-1', 'req-pass-1', 'bot-prop', 'run-pass-1', 'step-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k1', 0, 'afrun-pass-1', 'DONE_VERIFIED', 1005, ?2)",
+                [pid_r2.as_str(), receipt_tests_ok.as_str()],
+            )?;
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, receipt_json) \
+                 VALUES ('deleg-ci-pass-1', 'req-ci-pass-1', 'bot-prop', 'run-ci-pass-1', 'step-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k2', 0, 'afrun-ci-pass-1', 'DONE_VERIFIED', 1005, ?2)",
+                [pid_r2.as_str(), receipt_ci_ok.as_str()],
+            )?;
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, receipt_json) \
+                 VALUES ('deleg-generic-1', 'req-generic-1', 'bot-prop', 'run-generic-1', 'step-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k3', 0, 'afrun-generic-1', 'DONE_VERIFIED', 1005, ?2)",
+                [pid_r2.as_str(), receipt_generic.as_str()],
+            )?;
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, receipt_json) \
+                 VALUES ('deleg-conflict-1', 'req-conflict-1', 'bot-prop', 'run-conflict-1', 'step-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k4', 0, 'afrun-conflict-1', 'DONE_VERIFIED', 1005, ?2)",
+                [pid_r2.as_str(), receipt_conflict_sha.as_str()],
+            )?;
+            Ok(())
+        })
+        .expect("seed r2 fixtures");
+
+        assert!(
+            !db.has_verified_project_evidence_ref_for_check(
+                &pid_r2,
+                "bot-prop",
+                "conv-1",
+                "tests",
+                "msg-ordinary",
+                Some(&commit_a_r2),
+            )
+            .expect("check tests msg"),
+            "chat message_id must not verify tests evidence"
+        );
+        assert!(
+            !db.has_verified_project_evidence_ref_for_check(
+                &pid_r2,
+                "bot-prop",
+                "conv-1",
+                "ci",
+                "lesson-not-ci",
+                Some(&commit_a_r2),
+            )
+            .expect("check ci lesson"),
+            "lesson id must not verify ci evidence"
+        );
+        assert!(
+            !db.has_verified_project_evidence_ref_for_check(
+                &pid_r2,
+                "bot-prop",
+                "conv-1",
+                "tools",
+                "fake-id-only",
+                None,
+            )
+            .expect("check fake id tool"),
+            "tool event with only id must not verify tools evidence"
+        );
+        assert!(
+            !db.has_verified_project_evidence_ref_for_check(
+                &pid_r2,
+                "bot-prop",
+                "conv-1",
+                "tools",
+                "call-dur-only",
+                None,
+            )
+            .expect("check duration only tool"),
+            "duration-only tool event without tool name/kind must not verify tools evidence"
+        );
+        assert!(
+            !db.has_verified_project_evidence_ref_for_check(
+                &pid_r2,
+                "bot-prop",
+                "conv-1",
+                "tools",
+                "call-no-status",
+                None,
+            )
+            .expect("check no-status tool"),
+            "tool event without completed status must not verify tools evidence"
+        );
+        assert!(
+            !db.has_verified_project_evidence_ref_for_check(
+                &pid_r2,
+                "bot-prop",
+                "conv-1",
+                "tests",
+                "deleg-generic-1",
+                Some(&commit_a_r2),
+            )
+            .expect("check generic tests receipt"),
+            "generic success receipt without tests proof must not verify tests evidence"
+        );
+        assert!(
+            !db.has_verified_project_evidence_ref_for_check(
+                &pid_r2,
+                "bot-prop",
+                "conv-1",
+                "ci",
+                "deleg-generic-1",
+                Some(&commit_a_r2),
+            )
+            .expect("check generic ci receipt"),
+            "generic success receipt without ci proof must not verify ci evidence"
+        );
+        assert!(
+            !db.has_verified_project_evidence_ref_for_check(
+                &pid_r2,
+                "bot-prop",
+                "conv-1",
+                "tests",
+                "deleg-conflict-1",
+                Some(&commit_a_r2),
+            )
+            .expect("check conflicting commit receipt"),
+            "receipt with conflicting commit fields must not verify tests evidence"
+        );
+        assert!(
+            db.has_verified_project_evidence_ref_for_check(
+                &pid_r2,
+                "bot-prop",
+                "conv-1",
+                "tests",
+                "deleg-pass-1",
+                Some(&commit_a_r2),
+            )
+            .expect("check tests deleg"),
+            "commit-bound DONE_VERIFIED af_delegations record with tests proof should verify"
+        );
+        assert!(
+            db.has_verified_project_evidence_ref_for_check(
+                &pid_r2,
+                "bot-prop",
+                "conv-1",
+                "ci",
+                "deleg-ci-pass-1",
+                Some(&commit_a_r2),
+            )
+            .expect("check ci deleg"),
+            "commit-bound DONE_VERIFIED af_delegations record with ci proof should verify"
+        );
+
+        let running_created = db
+            .create_improvement_report(af_desk_db::write_bots::CreateImprovementReportDbInput {
+                project_id: &pid_r2,
+                bot_id: "bot-prop",
+                conversation_id: "conv-1",
+                client_message_id: "cm-running-rep",
+                payload_sha256: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                status_code: af_protocol::project_improvement::ImprovementReportStatus::Running,
+                base_sha: None,
+                source_kind: "structured",
+                source_message_id: None,
+                proposal_turn_id: None,
+                report_json: "{}",
+                evidence_digest: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                message_content: "running",
+                candidates: &[],
+            })
+            .expect("create running report");
+        let af_desk_db::write_bots::CreateImprovementReportDbOutcome::Created {
+            report_id: running_rid,
+            ..
+        } = running_created
+        else {
+            panic!("expected created");
+        };
+        let running_refute = db.start_improvement_refutation(
+            af_desk_db::write_bots::StartRefutationDbInput {
+                project_id: &pid_r2,
+                report_id: &running_rid,
+                candidate_id: "cand-1",
+                expected_revision: 1,
+                client_message_id: "cm-ref-running",
+                preferred_reviewer_id: None,
+            },
+        );
+        assert!(matches!(
+            running_refute,
+            Err(af_desk_db::DbError::Conflict {
+                code: "stale_report",
+                ..
+            })
+        ));
+    })
+    .await
+    .expect("join r2 checks");
+
+    let db_path_verify = db_path.clone();
+    let pid_verify = project_id.clone();
+    let rep_verify = report_id.clone();
+    let commit_a_s = commit_a.to_string();
+    let commit_b_s = commit_b.to_string();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_verify, None).expect("open db");
+        let rec = db
+            .get_improvement_report(&pid_verify, &rep_verify)
+            .expect("get report");
+        let c1 = &rec.candidates[0];
+        let c2 = &rec.candidates[1];
+        let c3 = &rec.candidates[2];
+
+        let double_apply = af_desk_server::self_improvement::project_improvement::apply_verified_refutation_outcome(
+            &db,
+            &pid_verify,
+            &af_protocol::project_improvement::HostRefutationOutcome {
+                report_id: rep_verify.clone(),
+                candidate_id: c1.candidate_id.clone(),
+                expected_revision: 1,
+                base_sha: c1.base_sha.clone(),
+                evidence_digest: c1.evidence_digest.clone(),
+                proposer_id: "bot-prop".to_string(),
+                reviewer_id: "bot-reviewer".to_string(),
+                review_turn_id: turn_1.clone(),
+                checks: vec!["refs".to_string()],
+                evidence_refs: vec!["call-verified-1".to_string()],
+                counter_evidence: vec![],
+                unchecked: vec![],
+                verdict: af_protocol::project_improvement::RefutationVerdict::Keep,
+            },
+            true,
+        );
+        assert!(matches!(
+            double_apply,
+            Err(af_desk_db::DbError::Conflict {
+                code: "stale_report",
+                ..
+            })
+        ));
+
+        let next_cands_for_unit: Vec<_> = rec
+            .candidates
+            .iter()
+            .map(|c| af_desk_db::write_bots::CreateImprovementCandidateDbInput {
+                candidate_id: c.candidate_id.clone(),
+                check_scope: c.check_scope.clone(),
+                check_key: c.check_key.clone(),
+                action_kind: c.action_kind.clone(),
+                target: c.target.clone(),
+                task: c.task.clone(),
+                risk: c.risk,
+                base_sha: c.base_sha.clone(),
+                evidence_digest: c.evidence_digest.clone(),
+                measurement_ids: c.measurement_ids.clone(),
+                evidence_refs: c.evidence_refs.clone(),
+                verified_evidence: c.verified_evidence.clone(),
+                proposal_turn_id: c.proposal_turn_id.clone(),
+                proposer_id: c.proposer_id.clone(),
+                reason_code: None,
+            })
+            .collect();
+        let bump_report_revision_for_test =
+            |db: &af_desk_db::DeskDb,
+             project_id: &str,
+             report_id: &str,
+             expected_revision: u64,
+             new_base_sha: Option<&str>,
+             new_evidence_digest: &str,
+             candidates: &[af_desk_db::write_bots::CreateImprovementCandidateDbInput]| {
+                let next_rev = expected_revision + 1;
+                db.with_write_tx(|tx| {
+                    let changed = tx.execute(
+                        "UPDATE improvement_reports \
+                         SET revision = ?1, status_code = 'ready', base_sha = ?2, evidence_digest = ?3, selected_candidate_id = NULL, updated_at = 2000 \
+                         WHERE report_id = ?4 AND project_id = ?5 AND revision = ?6",
+                        af_desk_db::rusqlite::params![
+                            next_rev as i64,
+                            new_base_sha,
+                            new_evidence_digest,
+                            report_id,
+                            project_id,
+                            expected_revision as i64,
+                        ],
+                    )?;
+                    assert_eq!(changed, 1);
+                    for cand in candidates {
+                        let mids = serde_json::to_string(&cand.measurement_ids).unwrap();
+                        let erefs = serde_json::to_string(&cand.evidence_refs).unwrap();
+                        let vev = serde_json::to_string(&cand.verified_evidence).unwrap();
+                        tx.execute(
+                            "INSERT INTO improvement_candidates (report_id, revision, candidate_id, check_scope, check_key, action_kind, target, task, risk, base_sha, evidence_digest, measurement_ids_json, evidence_refs_json, verified_evidence_json, proposal_turn_id, proposer_id, verdict, reason_code, created_at, updated_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'needs_check', 'revision_changed', 2000, 2000)",
+                            af_desk_db::rusqlite::params![
+                                report_id,
+                                next_rev as i64,
+                                cand.candidate_id,
+                                cand.check_scope,
+                                cand.check_key,
+                                cand.action_kind,
+                                cand.target,
+                                cand.task,
+                                cand.risk.as_str(),
+                                cand.base_sha.as_deref(),
+                                cand.evidence_digest,
+                                mids,
+                                erefs,
+                                vev,
+                                cand.proposal_turn_id.as_deref(),
+                                cand.proposer_id,
+                            ],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .expect("bump report revision for test");
+                db.get_improvement_report(project_id, report_id)
+                    .expect("get bumped report")
+            };
+
+        let rev2 = bump_report_revision_for_test(
+            &db,
+            &pid_verify,
+            &rep_verify,
+            1,
+            Some(&commit_a_s),
+            &rec.evidence_digest,
+            &next_cands_for_unit,
+        );
+        assert_eq!(rev2.revision, 2);
+        let t1 = match db
+            .start_improvement_refutation(af_desk_db::write_bots::StartRefutationDbInput {
+                project_id: &pid_verify,
+                report_id: &rep_verify,
+                candidate_id: &c1.candidate_id,
+                expected_revision: 2,
+                client_message_id: "cm-u-1",
+                preferred_reviewer_id: Some("bot-reviewer"),
+            })
+            .expect("start u1")
+        {
+            af_desk_db::write_bots::StartRefutationDbOutcome::Started { review_turn_id, .. } => {
+                review_turn_id
+            }
+            _ => panic!("expected started"),
+        };
+        let t2 = match db
+            .start_improvement_refutation(af_desk_db::write_bots::StartRefutationDbInput {
+                project_id: &pid_verify,
+                report_id: &rep_verify,
+                candidate_id: &c2.candidate_id,
+                expected_revision: 2,
+                client_message_id: "cm-u-2",
+                preferred_reviewer_id: Some("bot-reviewer"),
+            })
+            .expect("start u2")
+        {
+            af_desk_db::write_bots::StartRefutationDbOutcome::Started { review_turn_id, .. } => {
+                review_turn_id
+            }
+            _ => panic!("expected started"),
+        };
+        let t3 = match db
+            .start_improvement_refutation(af_desk_db::write_bots::StartRefutationDbInput {
+                project_id: &pid_verify,
+                report_id: &rep_verify,
+                candidate_id: &c3.candidate_id,
+                expected_revision: 2,
+                client_message_id: "cm-u-3",
+                preferred_reviewer_id: Some("bot-reviewer"),
+            })
+            .expect("start u3")
+        {
+            af_desk_db::write_bots::StartRefutationDbOutcome::Started { review_turn_id, .. } => {
+                review_turn_id
+            }
+            _ => panic!("expected started"),
+        };
+
+        let self_review = af_desk_server::self_improvement::project_improvement::apply_verified_refutation_outcome(
+            &db,
+            &pid_verify,
+            &af_protocol::project_improvement::HostRefutationOutcome {
+                report_id: rep_verify.clone(),
+                candidate_id: c1.candidate_id.clone(),
+                expected_revision: 2,
+                base_sha: c1.base_sha.clone(),
+                evidence_digest: c1.evidence_digest.clone(),
+                proposer_id: "bot-prop".to_string(),
+                reviewer_id: "bot-prop".to_string(),
+                review_turn_id: t1.clone(),
+                checks: vec!["refs".to_string()],
+                evidence_refs: vec!["call-verified-1".to_string()],
+                counter_evidence: vec![],
+                unchecked: vec![],
+                verdict: af_protocol::project_improvement::RefutationVerdict::Proceed,
+            },
+            true,
+        );
+        assert!(matches!(
+            self_review,
+            Err(af_desk_db::DbError::Conflict {
+                code: "self_review_forbidden",
+                ..
+            })
+        ));
+
+        let wrong_reviewer = af_desk_server::self_improvement::project_improvement::apply_verified_refutation_outcome(
+            &db,
+            &pid_verify,
+            &af_protocol::project_improvement::HostRefutationOutcome {
+                report_id: rep_verify.clone(),
+                candidate_id: c1.candidate_id.clone(),
+                expected_revision: 2,
+                base_sha: c1.base_sha.clone(),
+                evidence_digest: c1.evidence_digest.clone(),
+                proposer_id: "bot-prop".to_string(),
+                reviewer_id: "bot-other".to_string(),
+                review_turn_id: t1.clone(),
+                checks: vec!["refs".to_string()],
+                evidence_refs: vec!["call-verified-1".to_string()],
+                counter_evidence: vec![],
+                unchecked: vec![],
+                verdict: af_protocol::project_improvement::RefutationVerdict::Proceed,
+            },
+            true,
+        );
+        assert!(matches!(
+            wrong_reviewer,
+            Err(af_desk_db::DbError::Conflict {
+                code: "reviewer_mismatch",
+                ..
+            })
+        ));
+
+        let unknown_verdict = db.apply_host_refutation_result(
+            af_desk_db::write_bots::ApplyHostRefutationDbInput {
+                project_id: &pid_verify,
+                report_id: &rep_verify,
+                candidate_id: &c1.candidate_id,
+                expected_revision: 2,
+                base_sha: c1.base_sha.as_deref(),
+                evidence_digest: &c1.evidence_digest,
+                proposer_id: "bot-prop",
+                reviewer_id: "bot-reviewer",
+                review_turn_id: &t1,
+                checks: &["refs".to_string()],
+                evidence_refs: &["call-verified-1".to_string()],
+                counter_evidence: &[],
+                unchecked: &[],
+                verdict_raw: "auto_approve",
+                evidence_verified: true,
+            },
+        );
+        assert!(matches!(
+            unknown_verdict,
+            Err(af_desk_db::DbError::InvalidInput {
+                code: "invalid_verdict",
+                ..
+            })
+        ));
+
+        let caller_cannot_promote_unverified = af_desk_server::self_improvement::project_improvement::apply_verified_refutation_outcome(
+            &db,
+            &pid_verify,
+            &af_protocol::project_improvement::HostRefutationOutcome {
+                report_id: rep_verify.clone(),
+                candidate_id: c3.candidate_id.clone(),
+                expected_revision: 2,
+                base_sha: c3.base_sha.clone(),
+                evidence_digest: c3.evidence_digest.clone(),
+                proposer_id: "bot-prop".to_string(),
+                reviewer_id: "bot-reviewer".to_string(),
+                review_turn_id: t3.clone(),
+                checks: vec!["refs".to_string()],
+                evidence_refs: vec!["nonexistent-ref".to_string()],
+                counter_evidence: vec![],
+                unchecked: vec![],
+                verdict: af_protocol::project_improvement::RefutationVerdict::Proceed,
+            },
+            true,
+        )
+        .expect("caller true cannot promote unverified");
+        assert_eq!(
+            caller_cannot_promote_unverified.verdict,
+            af_protocol::project_improvement::RefutationVerdict::NeedsCheck
+        );
+        assert_eq!(
+            caller_cannot_promote_unverified.reason_code.as_deref(),
+            Some("evidence_unverified")
+        );
+
+        let drift = af_desk_server::self_improvement::project_improvement::apply_verified_refutation_outcome(
+            &db,
+            &pid_verify,
+            &af_protocol::project_improvement::HostRefutationOutcome {
+                report_id: rep_verify.clone(),
+                candidate_id: c2.candidate_id.clone(),
+                expected_revision: 2,
+                base_sha: Some(commit_b_s.clone()),
+                evidence_digest: c2.evidence_digest.clone(),
+                proposer_id: "bot-prop".to_string(),
+                reviewer_id: "bot-reviewer".to_string(),
+                review_turn_id: t2.clone(),
+                checks: vec!["refs".to_string()],
+                evidence_refs: vec!["call-verified-1".to_string()],
+                counter_evidence: vec![],
+                unchecked: vec![],
+                verdict: af_protocol::project_improvement::RefutationVerdict::Proceed,
+            },
+            true,
+        )
+        .expect("drift");
+        assert_eq!(
+            drift.verdict,
+            af_protocol::project_improvement::RefutationVerdict::NeedsCheck
+        );
+        assert_eq!(drift.reason_code.as_deref(), Some("stale_base_sha"));
+
+        let proceed_res = af_desk_server::self_improvement::project_improvement::apply_verified_refutation_outcome(
+            &db,
+            &pid_verify,
+            &af_protocol::project_improvement::HostRefutationOutcome {
+                report_id: rep_verify.clone(),
+                candidate_id: c1.candidate_id.clone(),
+                expected_revision: 2,
+                base_sha: c1.base_sha.clone(),
+                evidence_digest: c1.evidence_digest.clone(),
+                proposer_id: "bot-prop".to_string(),
+                reviewer_id: "bot-reviewer".to_string(),
+                review_turn_id: t1.clone(),
+                checks: vec![
+                    "evidence_refs".to_string(),
+                    "scope_check".to_string(),
+                    "report_consistency".to_string(),
+                ],
+                evidence_refs: vec!["call-verified-1".to_string()],
+                counter_evidence: vec![],
+                unchecked: vec![],
+                verdict: af_protocol::project_improvement::RefutationVerdict::Proceed,
+            },
+            true,
+        )
+        .expect("proceed");
+        assert_eq!(
+            proceed_res.verdict,
+            af_protocol::project_improvement::RefutationVerdict::Proceed
+        );
+        assert_eq!(proceed_res.reason_code, None);
+
+        let rev2_replay_after_finalize = af_desk_server::self_improvement::project_improvement::apply_verified_refutation_outcome(
+            &db,
+            &pid_verify,
+            &af_protocol::project_improvement::HostRefutationOutcome {
+                report_id: rep_verify.clone(),
+                candidate_id: c1.candidate_id.clone(),
+                expected_revision: 2,
+                base_sha: c1.base_sha.clone(),
+                evidence_digest: c1.evidence_digest.clone(),
+                proposer_id: "bot-prop".to_string(),
+                reviewer_id: "bot-reviewer".to_string(),
+                review_turn_id: t1,
+                checks: vec!["refs".to_string()],
+                evidence_refs: vec!["call-verified-1".to_string()],
+                counter_evidence: vec!["too late".to_string()],
+                unchecked: vec![],
+                verdict: af_protocol::project_improvement::RefutationVerdict::Keep,
+            },
+            true,
+        );
+        assert!(matches!(
+            rev2_replay_after_finalize,
+            Err(af_desk_db::DbError::Conflict {
+                code: "stale_report",
+                ..
+            })
+        ));
+    })
+    .await
+    .expect("join verify");
+
+    let (st_after, after) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{report_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_after, StatusCode::OK, "{after}");
+    assert_eq!(after["revision"], 2);
+    assert_eq!(after["candidates"][0]["verdict"], "proceed");
+    assert_eq!(after["candidates"][1]["verdict"], "needs_check");
+    assert_eq!(after["candidates"][1]["reasonCode"], "stale_base_sha");
+    assert_eq!(after["candidates"][2]["verdict"], "needs_check");
+    assert_eq!(after["candidates"][2]["reasonCode"], "evidence_unverified");
+
+    let db_path_bump = db_path.clone();
+    let pid_bump = project_id.clone();
+    let rep_bump = report_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_bump, None).expect("open db");
+        let current = db
+            .get_improvement_report(&pid_bump, &rep_bump)
+            .expect("get before bump");
+        let next_cands: Vec<_> = current
+            .candidates
+            .iter()
+            .map(|c| af_desk_db::write_bots::CreateImprovementCandidateDbInput {
+                candidate_id: c.candidate_id.clone(),
+                check_scope: c.check_scope.clone(),
+                check_key: c.check_key.clone(),
+                action_kind: c.action_kind.clone(),
+                target: c.target.clone(),
+                task: c.task.clone(),
+                risk: c.risk,
+                base_sha: if c.check_scope == "coding" {
+                    Some(commit_b.to_string())
+                } else {
+                    None
+                },
+                evidence_digest: c.evidence_digest.clone(),
+                measurement_ids: c.measurement_ids.clone(),
+                evidence_refs: c.evidence_refs.clone(),
+                verified_evidence: c.verified_evidence.clone(),
+                proposal_turn_id: c.proposal_turn_id.clone(),
+                proposer_id: c.proposer_id.clone(),
+                reason_code: None,
+            })
+            .collect();
+        let bumped = {
+            let next_rev = 3i64;
+            db.with_write_tx(|tx| {
+                let changed = tx.execute(
+                    "UPDATE improvement_reports \
+                     SET revision = ?1, status_code = 'ready', base_sha = ?2, evidence_digest = ?3, selected_candidate_id = NULL, updated_at = 3000 \
+                     WHERE report_id = ?4 AND project_id = ?5 AND revision = 2",
+                    af_desk_db::rusqlite::params![
+                        next_rev,
+                        commit_b,
+                        current.evidence_digest,
+                        rep_bump,
+                        pid_bump,
+                    ],
+                )?;
+                assert_eq!(changed, 1);
+                for cand in &next_cands {
+                    let mids = serde_json::to_string(&cand.measurement_ids).unwrap();
+                    let erefs = serde_json::to_string(&cand.evidence_refs).unwrap();
+                    let vev = serde_json::to_string(&cand.verified_evidence).unwrap();
+                    tx.execute(
+                        "INSERT INTO improvement_candidates (report_id, revision, candidate_id, check_scope, check_key, action_kind, target, task, risk, base_sha, evidence_digest, measurement_ids_json, evidence_refs_json, verified_evidence_json, proposal_turn_id, proposer_id, verdict, reason_code, created_at, updated_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'needs_check', 'revision_changed', 3000, 3000)",
+                        af_desk_db::rusqlite::params![
+                            rep_bump,
+                            next_rev,
+                            cand.candidate_id,
+                            cand.check_scope,
+                            cand.check_key,
+                            cand.action_kind,
+                            cand.target,
+                            cand.task,
+                            cand.risk.as_str(),
+                            cand.base_sha.as_deref(),
+                            cand.evidence_digest,
+                            mids,
+                            erefs,
+                            vev,
+                            cand.proposal_turn_id.as_deref(),
+                            cand.proposer_id,
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("bump revision for test");
+            db.get_improvement_report(&pid_bump, &rep_bump)
+                .expect("get bumped rev3")
+        };
+        assert_eq!(bumped.revision, 3);
+        assert_eq!(bumped.selected_candidate_id, None);
+        for c in &bumped.candidates {
+            assert_eq!(
+                c.verdict,
+                af_protocol::project_improvement::RefutationVerdict::NeedsCheck
+            );
+            assert_eq!(c.reason_code.as_deref(), Some("revision_changed"));
+            assert_eq!(c.reviewer_id, None);
+            assert_eq!(c.review_turn_id, None);
+        }
+    })
+    .await
+    .expect("join bump");
+
+    let db_path_del = db_path.clone();
+    let pid_del = project_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_del, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "DELETE FROM bot_chat_messages WHERE message_id = ?1",
+                [&msg_id_del],
+            )?;
+            Ok(())
+        })
+        .expect("delete source message");
+        let invalidated = db
+            .get_improvement_report(&pid_del, &msgref_rid)
+            .expect("get invalidated report");
+        assert!(invalidated.source_evidence_invalidated);
+        for c in &invalidated.candidates {
+            assert_eq!(
+                c.verdict,
+                af_protocol::project_improvement::RefutationVerdict::NeedsCheck
+            );
+            assert_eq!(c.reason_code.as_deref(), Some("source_evidence_deleted"));
+        }
+        let refute_after_del =
+            db.start_improvement_refutation(af_desk_db::write_bots::StartRefutationDbInput {
+                project_id: &pid_del,
+                report_id: &msgref_rid,
+                candidate_id: "cand-1",
+                expected_revision: 1,
+                client_message_id: "cm-ref-after-del",
+                preferred_reviewer_id: None,
+            });
+        assert!(matches!(
+            refute_after_del,
+            Err(af_desk_db::DbError::Conflict {
+                code: "stale_report",
+                ..
+            })
+        ));
+    })
+    .await
+    .expect("join source delete");
+
+    let db_path_r3 = db_path.clone();
+    let pid_r3 = project_id.clone();
+    let soul_sha_r3 = soul_sha.to_string();
+    let r3_report_payload = json!({
+        "schema": "improvement-report/1",
+        "projectId": project_id,
+        "commit": null,
+        "asOfMs": 1798416000000i64,
+        "coverage": [],
+        "measurements": [
+            {
+                "id": "m-r3-tool",
+                "projectId": project_id,
+                "check": "tools",
+                "target": "read_file",
+                "metric": "duration_sum",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": null,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha_r3,
+                    "value": 42.0,
+                    "samples": 1,
+                    "evidenceRefs": ["call-verified-1"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-1"],
+                "rollback": "none",
+                "verifiedScope": ["conv-1"],
+                "unverifiedScope": []
+            },
+            {
+                "id": "m-r3-coding-nocommit",
+                "projectId": project_id,
+                "check": "tests",
+                "target": "suite-b",
+                "metric": "test_total",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": null,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha_r3,
+                    "value": 100.0,
+                    "samples": 1,
+                    "evidenceRefs": ["deleg-pass-1"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-2"],
+                "rollback": "none",
+                "verifiedScope": [],
+                "unverifiedScope": []
+            }
+        ],
+        "findings": [
+            { "check": "tools", "target": "read_file", "measurementIds": ["m-r3-tool"], "reasonCode": "slow_tool" },
+            { "check": "tests", "target": "suite-b", "measurementIds": ["m-r3-coding-nocommit"], "reasonCode": "slow_tests" }
+        ],
+        "gaps": []
+    });
+    let (st_r3_create, r3_created) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-report-r3",
+            "report": r3_report_payload
+        })),
+    )
+    .await;
+    assert_eq!(st_r3_create, StatusCode::CREATED, "{r3_created}");
+    let r3_report_id = r3_created["reportId"].as_str().unwrap().to_string();
+
+    let r3_rid_q = r3_report_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_r3, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, resets_at, observed_at, observation_source) \
+                 VALUES ('default:codex', 'codex', 0, '5h', 'limited', 100.0, '2099-01-01T00:00:00Z', ?1, 'synthetic')",
+                [chrono::Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .expect("seed limited quota window");
+        let blocked_limited = db.start_improvement_refutation(
+            af_desk_db::write_bots::StartRefutationDbInput {
+                project_id: &pid_r3,
+                report_id: &r3_rid_q,
+                candidate_id: "cand-1",
+                expected_revision: 1,
+                client_message_id: "cm-quota-limited",
+                preferred_reviewer_id: Some("bot-reviewer"),
+            },
+        );
+        assert!(matches!(
+            blocked_limited,
+            Err(af_desk_db::DbError::Conflict {
+                code: "reviewer_unavailable",
+                ..
+            })
+        ));
+    })
+    .await
+    .expect("join quota limited check");
+
+    let (st_quota_http, quota_http) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{r3_report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-quota-limited-http"
+        })),
+    )
+    .await;
+    assert_eq!(st_quota_http, StatusCode::CONFLICT, "{quota_http}");
+    assert_eq!(quota_http["error"]["code"], "reviewer_unavailable");
+
+    let db_path_r3q = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_r3q, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE rate_limit_windows SET status = 'stale', used_percent = 10.0 WHERE account_id = 'default:codex'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("set stale quota window");
+    })
+    .await
+    .expect("join stale quota setup");
+
+    let (st_stale_q, stale_q) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{r3_report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-quota-stale-http"
+        })),
+    )
+    .await;
+    assert_eq!(st_stale_q, StatusCode::CONFLICT, "{stale_q}");
+    assert_eq!(stale_q["error"]["code"], "reviewer_unavailable");
+
+    let db_path_r3rest = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_r3rest, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE rate_limit_windows SET status = 'restricted', used_percent = 50.0 WHERE account_id = 'default:codex'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("set restricted quota window");
+    })
+    .await
+    .expect("join restricted quota setup");
+
+    let (st_rest_q, rest_q) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{r3_report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-quota-restricted-http"
+        })),
+    )
+    .await;
+    assert_eq!(st_rest_q, StatusCode::CONFLICT, "{rest_q}");
+    assert_eq!(rest_q["error"]["code"], "reviewer_unavailable");
+
+    let db_path_r3acc = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_r3acc, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE rate_limit_windows SET status = 'expired' WHERE account_id = 'default:codex'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("set expired quota window");
+    })
+    .await
+    .expect("join expired quota setup");
+
+    let (st_exp_q, exp_q) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{r3_report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-quota-expired-http"
+        })),
+    )
+    .await;
+    assert_eq!(st_exp_q, StatusCode::CONFLICT, "{exp_q}");
+    assert_eq!(exp_q["error"]["code"], "reviewer_unavailable");
+
+    let db_path_r3ok = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_r3ok, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE rate_limit_windows SET status = 'warning', used_percent = 50.0, resets_at = '2099-01-01T00:00:00Z', observed_at = ?1 WHERE account_id = 'default:codex'",
+                [chrono::Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .expect("set healthy warning quota window");
+    })
+    .await
+    .expect("join healthy warning quota setup");
+
+    handle.set_test_improvement_reviewer_runner(Some(std::sync::Arc::new(
+        ScriptedReviewerRunner {
+            result: std::sync::Mutex::new(Ok(json!({
+                "verdict": "reject",
+                "counterexample": "cold cache artifact",
+                "checks": ["reviewer_counter"],
+                "evidenceRefs": ["call-verified-1"]
+            })
+            .to_string())),
+        },
+    )));
+    let (st_reject, reject_res) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{r3_report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-r3-reject"
+        })),
+    )
+    .await;
+    assert_eq!(st_reject, StatusCode::ACCEPTED, "{reject_res}");
+
+    let mut r3_settled = Value::Null;
+    for _ in 0..80 {
+        let (st_poll, polled) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/projects/{project_id}/self-improvement/reports/{r3_report_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_poll, StatusCode::OK, "{polled}");
+        if polled["candidates"][0]["reasonCode"].as_str() != Some("refutation_running") {
+            r3_settled = polled;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        r3_settled["candidates"][0]["verdict"], "keep",
+        "{r3_settled}"
+    );
+    assert_eq!(
+        r3_settled["candidates"][0]["reasonCode"], "counter_evidence_found",
+        "{r3_settled}"
+    );
+
+    handle.set_test_improvement_reviewer_runner(Some(std::sync::Arc::new(
+        ScriptedReviewerRunner {
+            result: std::sync::Mutex::new(Ok(json!({
+                "verdict": "proceed",
+                "checks": ["evidence_refs", "scope_check", "report_consistency", "head_commit"],
+                "evidenceRefs": ["deleg-pass-1"]
+            })
+            .to_string())),
+        },
+    )));
+    let (st_nocommit_ref, nocommit_ref) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{r3_report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-2",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-r3-nocommit"
+        })),
+    )
+    .await;
+    assert_eq!(st_nocommit_ref, StatusCode::ACCEPTED, "{nocommit_ref}");
+    let mut nocommit_settled = Value::Null;
+    for _ in 0..80 {
+        let (st_poll, polled) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/projects/{project_id}/self-improvement/reports/{r3_report_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_poll, StatusCode::OK, "{polled}");
+        if polled["candidates"][1]["reasonCode"].as_str() != Some("refutation_running") {
+            nocommit_settled = polled;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        nocommit_settled["candidates"][1]["verdict"], "needs_check",
+        "{nocommit_settled}"
+    );
+    assert_eq!(
+        nocommit_settled["candidates"][1]["reasonCode"], "missing_commit",
+        "{nocommit_settled}"
+    );
+
+    let (st_fail_create, fail_created) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-report-r3-fail",
+            "report": r3_report_payload
+        })),
+    )
+    .await;
+    assert_eq!(st_fail_create, StatusCode::CREATED, "{fail_created}");
+    let fail_report_id = fail_created["reportId"].as_str().unwrap().to_string();
+
+    handle.set_test_improvement_reviewer_runner(Some(std::sync::Arc::new(
+        ScriptedReviewerRunner {
+            result: std::sync::Mutex::new(Ok("not-json-at-all".to_string())),
+        },
+    )));
+    let (st_bad_json, bad_json_res) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{fail_report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-r3-bad-json"
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_json, StatusCode::ACCEPTED, "{bad_json_res}");
+
+    let mut bad_json_settled = Value::Null;
+    for _ in 0..80 {
+        let (st_poll, polled) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/projects/{project_id}/self-improvement/reports/{fail_report_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_poll, StatusCode::OK, "{polled}");
+        if polled["candidates"][0]["reasonCode"].as_str() != Some("refutation_running") {
+            bad_json_settled = polled;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        bad_json_settled["candidates"][0]["verdict"], "needs_check",
+        "{bad_json_settled}"
+    );
+    assert_eq!(
+        bad_json_settled["candidates"][0]["reasonCode"], "reviewer_execution_failed",
+        "{bad_json_settled}"
+    );
+
+    handle.set_test_improvement_reviewer_runner(None);
+    let (st_real_fail, real_fail_res) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{fail_report_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-2",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-r3-real-runner-err"
+        })),
+    )
+    .await;
+    assert_eq!(st_real_fail, StatusCode::ACCEPTED, "{real_fail_res}");
+
+    let mut real_fail_settled = Value::Null;
+    for _ in 0..80 {
+        let (st_poll, polled) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/projects/{project_id}/self-improvement/reports/{fail_report_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_poll, StatusCode::OK, "{polled}");
+        if polled["candidates"][1]["reasonCode"].as_str() != Some("refutation_running") {
+            real_fail_settled = polled;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        real_fail_settled["candidates"][1]["verdict"], "needs_check",
+        "{real_fail_settled}"
+    );
+    assert_eq!(
+        real_fail_settled["candidates"][1]["reasonCode"], "reviewer_execution_failed",
+        "{real_fail_settled}"
+    );
+
+    let db_path_r3_missing_acc = db_path.clone();
+    let pid_missing_acc = project_id.clone();
+    let rep_missing_acc = fail_report_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_r3_missing_acc, None).expect("open db");
+        let r3_rec = db
+            .get_improvement_report(&pid_missing_acc, &r3_report_id)
+            .expect("get r3 report");
+        assert_eq!(
+            r3_rec.candidates[0].counter_evidence.as_deref(),
+            Some(&["cold cache artifact".to_string()][..])
+        );
+        db.with_conn(|conn| {
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            conn.execute(
+                "UPDATE provider_bindings SET account_id = 'missing-acc' WHERE binding_id = 'bind-rev-1'",
+                [],
+            )?;
+            conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            Ok(())
+        })
+        .expect("point binding to missing account");
+        let missing_acc_res = db.start_improvement_refutation(
+            af_desk_db::write_bots::StartRefutationDbInput {
+                project_id: &pid_missing_acc,
+                report_id: &rep_missing_acc,
+                candidate_id: "cand-1",
+                expected_revision: 1,
+                client_message_id: "cm-r3-missing-acc",
+                preferred_reviewer_id: Some("bot-reviewer"),
+            },
+        );
+        assert!(matches!(
+            missing_acc_res,
+            Err(af_desk_db::DbError::Conflict {
+                code: "reviewer_unavailable",
+                ..
+            })
+        ));
+    })
+    .await
+    .expect("join missing account check");
+
+    handle.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn improvement_refutation() {
+    run_improvement_refutation_scenario(false).await;
+}
+
+#[tokio::test]
+async fn improvement_refutation_class_b_off() {
+    if std::env::var_os("AFDESK_B_OFF").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("AFDESK_B_OFF", "1")
+            .args(["--exact", "improvement_refutation_class_b_off"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    run_improvement_refutation_scenario(true).await;
+}
+
+#[tokio::test]
+async fn improvement_refutation_r3_fixes() {
+    use af_desk_server::self_improvement::project_improvement::{
+        ReviewerTurnFuture, parse_reviewer_verdict_json,
+    };
+
+    for bad_json in [
+        r#"{"verdict":"proceed","unchecked":"failed","checks":["c1"],"evidenceRefs":["e1"]}"#,
+        r#"{"verdict":"proceed","unchecked":null,"checks":["c1"],"evidenceRefs":["e1"]}"#,
+        r#"{"verdict":"proceed","unchecked":[1],"checks":["c1"],"evidenceRefs":["e1"]}"#,
+        r#"{"verdict":"proceed","evidenceRefs":"deleg-1","checks":["c1"]}"#,
+        r#"{"verdict":"proceed","evidenceRefs":[42],"checks":["c1"]}"#,
+        r#"{"verdict":"proceed","counterexample":123,"checks":["c1"],"evidenceRefs":["e1"]}"#,
+        r#"{"verdict":"proceed","counterEvidence":"nope","checks":["c1"],"evidenceRefs":["e1"]}"#,
+        r#"{"verdict":"proceed","checks":"ok","evidenceRefs":["e1"]}"#,
+        r#"{"verdict":"proceed","reasonCode":true,"checks":["c1"],"evidenceRefs":["e1"]}"#,
+        r#"{"verdict":"proceed","checks":["c1"]}"#,
+        r#"{"verdict":"proceed","evidenceRefs":["e1"]}"#,
+        r#"{"verdict":"proceed","checks":[],"evidenceRefs":["e1"]}"#,
+        r#"{"verdict":"proceed","checks":["c1"],"evidenceRefs":[]}"#,
+    ] {
+        assert!(
+            parse_reviewer_verdict_json(bad_json).is_err(),
+            "expected parse error for {bad_json}"
+        );
+    }
+
+    let ok_parsed = parse_reviewer_verdict_json(
+        r#"{"verdict":"proceed","checks":["c1"],"unchecked":[],"evidenceRefs":["deleg-1"],"counterexample":null,"reasonCode":null}"#,
+    )
+    .expect("valid verdict JSON");
+    assert_eq!(
+        ok_parsed.verdict,
+        af_protocol::project_improvement::RefutationVerdict::Proceed
+    );
+
+    let root = unique_temp_dir("impr-r3-fixes");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("locks");
+    let project_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("create data dir");
+    fs::create_dir_all(&project_dir).expect("create project dir");
+
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&project_dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&["init", "-b", "main"]);
+    fs::write(project_dir.join("a.txt"), "one\n").expect("write a");
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-m", "initial"]);
+    let commit_a = run_git(&["rev-parse", "HEAD"]);
+
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] },
+            "selfImprovement": { "enabled": true, "proposalMode": "draft_only" }
+        }))
+        .expect("serialize"),
+    )
+    .expect("write settings");
+
+    let handle = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = handle.port();
+
+    let (st_proj, created_proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "R3 Fixes Repo",
+            "path": project_dir.display().to_string(),
+            "projectMode": "coding"
+        })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED, "{created_proj}");
+    let project_id = created_proj["project"]["id"].as_str().unwrap().to_string();
+
+    let db_path = data_dir.join("agentflow.db");
+    let soul_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let pid_seed = project_id.clone();
+    let commit_a_seed = commit_a.clone();
+    let db_path_seed = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_seed, None).expect("open db");
+        let good_tests_receipt = json!({
+            "headCommitSha": commit_a_seed,
+            "kind": "tests",
+            "target": "suite-a",
+            "samples": 1,
+            "passed": true,
+            "durationMs": 100.0,
+            "checks": [{ "kind": "tests", "target": "suite-a", "samples": 1, "passed": true, "durationMs": 100.0 }]
+        })
+        .to_string();
+        let bad_tests_bool = json!({
+            "headCommitSha": commit_a_seed,
+            "kind": "tests",
+            "passed": true,
+            "checks": [{ "kind": "tests", "passed": false }]
+        })
+        .to_string();
+        let bad_tests_status = json!({
+            "headCommitSha": commit_a_seed,
+            "kind": "tests",
+            "passed": true,
+            "checks": [{ "kind": "tests", "status": "failed" }]
+        })
+        .to_string();
+        let bad_tests_sibling = json!({
+            "headCommitSha": commit_a_seed,
+            "kind": "tests",
+            "passed": true,
+            "checks": [
+                { "kind": "tests", "passed": true },
+                { "kind": "lint", "status": "failed" }
+            ]
+        })
+        .to_string();
+        let good_ci_receipt = json!({
+            "headCommitSha": commit_a_seed,
+            "kind": "ci",
+            "passed": true,
+            "checks": [{ "kind": "ci", "passed": true }]
+        })
+        .to_string();
+        let bad_ci_bool = json!({
+            "headCommitSha": commit_a_seed,
+            "kind": "ci",
+            "passed": true,
+            "checks": [{ "kind": "ci", "passed": false }]
+        })
+        .to_string();
+        let bad_ci_status = json!({
+            "headCommitSha": commit_a_seed,
+            "kind": "ci",
+            "passed": true,
+            "checks": [{ "kind": "ci", "status": "error" }]
+        })
+        .to_string();
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at) \
+                 VALUES ('bot-prop', 'bot-prop', 'Proposer', 'specialist', 'reviewer', ?1, 0, 1, NULL, 1, 'active', 1000, 1000)",
+                [soul_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO provider_bindings (binding_id, harness, model, auth_mode) \
+                 VALUES ('bind-rev-1', 'codex', 'gpt-5', 'host_cli_login')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at) \
+                 VALUES ('bot-reviewer', 'bot-reviewer', 'Independent Reviewer', 'specialist', 'reviewer', ?1, 0, 1, 'bind-rev-1', 1, 'active', 1001, 1001)",
+                [soul_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES ('bot_project_id:bot-reviewer', ?1, 1001)",
+                [&pid_seed],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
+                 VALUES ('conv-1', 'bot-prop', 'Improvement', 1000, 1000)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_project_id, tool_events_json, phase, created_at) \
+                 VALUES ('msg-tools', 'conv-1', 'bot-prop', 1, 'assistant', 'tool output', ?1, '[{\"callId\":\"call-verified-1\",\"tool\":\"read_file\",\"status\":\"done\",\"durationMs\":42}]', 'done', 1001)",
+                [&pid_seed],
+            )?;
+            for (idx, (id, receipt)) in [
+                ("deleg-tests-good", good_tests_receipt),
+                ("deleg-tests-bad-bool", bad_tests_bool),
+                ("deleg-tests-bad-status", bad_tests_status),
+                ("deleg-tests-bad-sibling", bad_tests_sibling),
+                ("deleg-ci-good", good_ci_receipt),
+                ("deleg-ci-bad-bool", bad_ci_bool),
+                ("deleg-ci-bad-status", bad_ci_status),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let req_id = format!("req-r3-{idx}");
+                let run_id = format!("run-r3-{idx}");
+                let af_run_id = format!("afrun-r3-{idx}");
+                let key = format!("k-r3-{idx}");
+                tx.execute(
+                    "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, receipt_json) \
+                     VALUES (?1, ?2, 'bot-prop', ?3, 'step-1', ?4, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', ?5, 0, ?6, 'DONE_VERIFIED', 1005, ?7)",
+                    af_desk_db::rusqlite::params![id, req_id, run_id, &pid_seed, key, af_run_id, receipt],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed r3 fixtures");
+
+        assert!(
+            db.has_verified_project_evidence_ref_for_check(
+                &pid_seed,
+                "bot-prop",
+                "conv-1",
+                "tests",
+                "deleg-tests-good",
+                Some(&commit_a_seed),
+            )
+            .expect("check tests good")
+        );
+        for bad_ref in [
+            "deleg-tests-bad-bool",
+            "deleg-tests-bad-status",
+            "deleg-tests-bad-sibling",
+        ] {
+            assert!(
+                !db.has_verified_project_evidence_ref_for_check(
+                    &pid_seed,
+                    "bot-prop",
+                    "conv-1",
+                    "tests",
+                    bad_ref,
+                    Some(&commit_a_seed),
+                )
+                .expect("check tests bad"),
+                "expected {bad_ref} to fail"
+            );
+        }
+        assert!(
+            db.has_verified_project_evidence_ref_for_check(
+                &pid_seed,
+                "bot-prop",
+                "conv-1",
+                "ci",
+                "deleg-ci-good",
+                Some(&commit_a_seed),
+            )
+            .expect("check ci good")
+        );
+        for bad_ref in ["deleg-ci-bad-bool", "deleg-ci-bad-status"] {
+            assert!(
+                !db.has_verified_project_evidence_ref_for_check(
+                    &pid_seed,
+                    "bot-prop",
+                    "conv-1",
+                    "ci",
+                    bad_ref,
+                    Some(&commit_a_seed),
+                )
+                .expect("check ci bad"),
+                "expected {bad_ref} to fail"
+            );
+        }
+    })
+    .await
+    .expect("join M4 checks");
+
+    let make_report_payload = |commit_val: Option<&str>| {
+        json!({
+            "schema": "improvement-report/1",
+            "projectId": project_id,
+            "commit": commit_val,
+            "asOfMs": 1798416000000i64,
+            "coverage": [],
+            "measurements": [
+                {
+                    "id": "m-test-1",
+                    "projectId": project_id,
+                    "check": "tests",
+                    "target": "suite-a",
+                    "metric": "test_total",
+                    "unit": "ms",
+                    "lowerIsBetter": true,
+                    "before": {
+                        "commit": commit_val,
+                        "environment": "lab-a",
+                        "inputDigest": soul_sha,
+                        "value": 100.0,
+                        "samples": 1,
+                        "evidenceRefs": ["deleg-tests-good"]
+                    },
+                    "after": null,
+                    "improvement": null,
+                    "improvementPct": null,
+                    "reproduce": ["replay-1"],
+                    "rollback": "none",
+                    "verifiedScope": ["suite-a"],
+                    "unverifiedScope": []
+                },
+                {
+                    "id": "m-tool-1",
+                    "projectId": project_id,
+                    "check": "tools",
+                    "target": "read_file",
+                    "metric": "duration_sum",
+                    "unit": "ms",
+                    "lowerIsBetter": true,
+                    "before": {
+                        "commit": null,
+                        "environment": "lab-a",
+                        "inputDigest": soul_sha,
+                        "value": 42.0,
+                        "samples": 1,
+                        "evidenceRefs": ["call-verified-1"]
+                    },
+                    "after": null,
+                    "improvement": null,
+                    "improvementPct": null,
+                    "reproduce": ["replay-2"],
+                    "rollback": "none",
+                    "verifiedScope": ["conv-1"],
+                    "unverifiedScope": []
+                }
+            ],
+            "findings": [
+                { "check": "tests", "target": "suite-a", "measurementIds": ["m-test-1"], "reasonCode": "slow_tests" },
+                { "check": "tools", "target": "read_file", "measurementIds": ["m-tool-1"], "reasonCode": "slow_tool" }
+            ],
+            "gaps": []
+        })
+    };
+
+    let (st_rep1, rep1) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-r3-rep-1",
+            "report": make_report_payload(Some(&commit_a))
+        })),
+    )
+    .await;
+    assert_eq!(st_rep1, StatusCode::CREATED, "{rep1}");
+    let rep1_id = rep1["reportId"].as_str().unwrap().to_string();
+
+    let db_path_m3 = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_m3, None).expect("open db");
+        db.with_write_tx(|tx| {
+            let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, resets_at, observed_at, observation_source) \
+                 VALUES ('default:codex', 'codex', 0, '5h', 'stale', 10.0, '2099-01-01T00:00:00Z', ?1, 'synthetic')",
+                [&now_rfc3339],
+            )?;
+            tx.execute(
+                "INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, resets_at, observed_at, observation_source) \
+                 VALUES ('default:codex', 'codex', 0, '7d', 'expired', 20.0, '2020-01-01T00:00:00Z', ?1, 'synthetic')",
+                [&now_rfc3339],
+            )?;
+            Ok(())
+        })
+        .expect("seed stale+expired quota windows");
+    })
+    .await
+    .expect("join M3 seed");
+
+    let (st_m3_blocked, m3_blocked) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{rep1_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-2",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-m3-stale-expired"
+        })),
+    )
+    .await;
+    assert_eq!(st_m3_blocked, StatusCode::CONFLICT, "{m3_blocked}");
+    assert_eq!(m3_blocked["error"]["code"], "reviewer_unavailable");
+
+    let db_path_m3_ok = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_m3_ok, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, resets_at, observed_at, observation_source) \
+                 VALUES ('default:codex', 'codex', 0, 'daily', 'ok', 10.0, '2099-01-01T00:00:00Z', ?1, 'synthetic')",
+                [chrono::Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .expect("seed fresh ok quota window");
+    })
+    .await
+    .expect("join M3 ok seed");
+
+    struct MutatingRunner {
+        action: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        reply: String,
+    }
+    impl af_desk_server::self_improvement::project_improvement::ImprovementReviewerRunner
+        for MutatingRunner
+    {
+        fn run_review<'a>(
+            &'a self,
+            _project_id: &'a str,
+            _reviewer_bot_id: &'a str,
+            _review_turn_id: &'a str,
+            _prompt: &'a str,
+            _timeout: Duration,
+        ) -> ReviewerTurnFuture<'a> {
+            if let Some(f) = self.action.lock().unwrap().take() {
+                f();
+            }
+            let reply = self.reply.clone();
+            Box::pin(async move { parse_reviewer_verdict_json(&reply) })
+        }
+    }
+
+    handle.set_test_improvement_reviewer_runner(Some(std::sync::Arc::new(MutatingRunner {
+        action: std::sync::Mutex::new(None),
+        reply: r#"{"verdict":"proceed","unchecked":"failed","checks":["evidence_refs","scope_check","report_consistency"],"evidenceRefs":["call-verified-1"]}"#.to_string(),
+    })));
+    let (st_m1_ref, m1_ref) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{rep1_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-2",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-m1-bad-unchecked"
+        })),
+    )
+    .await;
+    assert_eq!(st_m1_ref, StatusCode::ACCEPTED, "{m1_ref}");
+
+    let mut m1_settled = Value::Null;
+    for _ in 0..80 {
+        let (st_poll, polled) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/projects/{project_id}/self-improvement/reports/{rep1_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_poll, StatusCode::OK, "{polled}");
+        if polled["candidates"][1]["reasonCode"].as_str() != Some("refutation_running") {
+            m1_settled = polled;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        m1_settled["candidates"][1]["verdict"], "needs_check",
+        "{m1_settled}"
+    );
+    assert_eq!(
+        m1_settled["candidates"][1]["reasonCode"], "reviewer_execution_failed",
+        "{m1_settled}"
+    );
+
+    let drift_repo_dir = project_dir.clone();
+    handle.set_test_improvement_reviewer_runner(Some(std::sync::Arc::new(MutatingRunner {
+        action: std::sync::Mutex::new(Some(Box::new(move || {
+            fs::write(drift_repo_dir.join("a.txt"), "two\n").expect("write a2");
+            for args in [vec!["add", "a.txt"], vec!["commit", "-m", "advance-head"]] {
+                let out = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&drift_repo_dir)
+                    .args(&args)
+                    .env("GIT_AUTHOR_NAME", "Test")
+                    .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "Test")
+                    .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                    .output()
+                    .expect("advance git head");
+                assert!(out.status.success());
+            }
+        }))),
+        reply: r#"{"verdict":"proceed","checks":["evidence_refs","scope_check","report_consistency","head_commit"],"evidenceRefs":["deleg-tests-good"]}"#.to_string(),
+    })));
+    let (st_m2_drift, m2_drift) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{rep1_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-m2-post-turn-drift"
+        })),
+    )
+    .await;
+    assert_eq!(st_m2_drift, StatusCode::ACCEPTED, "{m2_drift}");
+
+    let mut m2_drift_settled = Value::Null;
+    for _ in 0..80 {
+        let (st_poll, polled) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/projects/{project_id}/self-improvement/reports/{rep1_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_poll, StatusCode::OK, "{polled}");
+        if polled["candidates"][0]["reasonCode"].as_str() != Some("refutation_running") {
+            m2_drift_settled = polled;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        m2_drift_settled["candidates"][0]["verdict"], "needs_check",
+        "{m2_drift_settled}"
+    );
+    assert_eq!(
+        m2_drift_settled["candidates"][0]["reasonCode"], "stale_base_sha",
+        "{m2_drift_settled}"
+    );
+
+    let commit_b = run_git(&["rev-parse", "HEAD"]);
+    assert_ne!(commit_a, commit_b);
+    let (st_rep2, rep2) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-r3-rep-2",
+            "report": make_report_payload(Some(&commit_b))
+        })),
+    )
+    .await;
+    assert_eq!(st_rep2, StatusCode::CREATED, "{rep2}");
+    let rep2_id = rep2["reportId"].as_str().unwrap().to_string();
+
+    let corrupt_repo_dir = project_dir.clone();
+    handle.set_test_improvement_reviewer_runner(Some(std::sync::Arc::new(MutatingRunner {
+        action: std::sync::Mutex::new(Some(Box::new(move || {
+            fs::write(
+                corrupt_repo_dir.join(".git/HEAD"),
+                "ref: refs/heads/missing\n",
+            )
+            .expect("point HEAD to missing ref");
+        }))),
+        reply: r#"{"verdict":"proceed","checks":["evidence_refs","scope_check","report_consistency","head_commit"],"evidenceRefs":["deleg-tests-good"]}"#.to_string(),
+    })));
+    let (st_m2_unr, m2_unr) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports/{rep2_id}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-m2-post-turn-unreadable"
+        })),
+    )
+    .await;
+    assert_eq!(st_m2_unr, StatusCode::ACCEPTED, "{m2_unr}");
+
+    let mut m2_unr_settled = Value::Null;
+    for _ in 0..80 {
+        let (st_poll, polled) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/projects/{project_id}/self-improvement/reports/{rep2_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_poll, StatusCode::OK, "{polled}");
+        if polled["candidates"][0]["reasonCode"].as_str() != Some("refutation_running") {
+            m2_unr_settled = polled;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        m2_unr_settled["candidates"][0]["verdict"], "needs_check",
+        "{m2_unr_settled}"
+    );
+    assert_eq!(
+        m2_unr_settled["candidates"][0]["reasonCode"], "head_unreadable",
+        "{m2_unr_settled}"
+    );
+
+    let (st_rep3, rep3) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-1",
+            "clientMessageId": "cm-r3-rep-3",
+            "report": make_report_payload(None)
+        })),
+    )
+    .await;
+    assert_eq!(st_rep3, StatusCode::CREATED, "{rep3}");
+    let rep3_id = rep3["reportId"].as_str().unwrap().to_string();
+
+    let db_path_m5_m1 = db_path.clone();
+    let pid_m5_m1 = project_id.clone();
+    let rep2_m5 = rep2_id.clone();
+    let rep3_m1 = rep3_id.clone();
+    let commit_b_m1 = commit_b.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_m5_m1, None).expect("open db");
+
+        let old_turn = match db
+            .start_improvement_refutation(af_desk_db::write_bots::StartRefutationDbInput {
+                project_id: &pid_m5_m1,
+                report_id: &rep2_m5,
+                candidate_id: "cand-2",
+                expected_revision: 1,
+                client_message_id: "cm-m5-start-1",
+                preferred_reviewer_id: Some("bot-reviewer"),
+            })
+            .expect("start m5 turn 1")
+        {
+            af_desk_db::write_bots::StartRefutationDbOutcome::Started { review_turn_id, .. } => {
+                review_turn_id
+            }
+            _ => panic!("expected started"),
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_millis() as i64;
+        let expired_ts =
+            now_ms.saturating_sub(af_desk_db::write_bots::REFUTATION_LEASE_TIMEOUT_MS + 1_000);
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE improvement_candidates SET updated_at = ?1 WHERE report_id = ?2 AND candidate_id = 'cand-2'",
+                af_desk_db::rusqlite::params![expired_ts, &rep2_m5],
+            )?;
+            Ok(())
+        })
+        .expect("backdate updated_at");
+
+        let timed_out_rep = db
+            .get_improvement_report(&pid_m5_m1, &rep2_m5)
+            .expect("get timed out report");
+        assert_eq!(
+            timed_out_rep.candidates[1].verdict,
+            af_protocol::project_improvement::RefutationVerdict::NeedsCheck
+        );
+        assert_eq!(
+            timed_out_rep.candidates[1].reason_code.as_deref(),
+            Some("refutation_timed_out")
+        );
+
+        let stale_apply = db.apply_host_refutation_result(
+            af_desk_db::write_bots::ApplyHostRefutationDbInput {
+                project_id: &pid_m5_m1,
+                report_id: &rep2_m5,
+                candidate_id: "cand-2",
+                expected_revision: 1,
+                base_sha: None,
+                evidence_digest: &timed_out_rep.candidates[1].evidence_digest,
+                proposer_id: "bot-prop",
+                reviewer_id: "bot-reviewer",
+                review_turn_id: &old_turn,
+                checks: &["refs".to_string()],
+                evidence_refs: &["call-verified-1".to_string()],
+                counter_evidence: &[],
+                unchecked: &[],
+                verdict_raw: "proceed",
+                evidence_verified: true,
+            },
+        );
+        assert!(matches!(
+            stale_apply,
+            Err(af_desk_db::DbError::Conflict {
+                code: "stale_report",
+                ..
+            })
+        ));
+
+        let new_turn = match db
+            .start_improvement_refutation(af_desk_db::write_bots::StartRefutationDbInput {
+                project_id: &pid_m5_m1,
+                report_id: &rep2_m5,
+                candidate_id: "cand-2",
+                expected_revision: 1,
+                client_message_id: "cm-m5-start-2",
+                preferred_reviewer_id: Some("bot-reviewer"),
+            })
+            .expect("restart after lease timeout")
+        {
+            af_desk_db::write_bots::StartRefutationDbOutcome::Started { review_turn_id, .. } => {
+                review_turn_id
+            }
+            _ => panic!("expected restarted"),
+        };
+        assert_ne!(old_turn, new_turn);
+
+        let gen_unr = db
+            .apply_host_refutation_result(af_desk_db::write_bots::ApplyHostRefutationDbInput {
+                project_id: &pid_m5_m1,
+                report_id: &rep2_m5,
+                candidate_id: "cand-2",
+                expected_revision: 1,
+                base_sha: None,
+                evidence_digest: &timed_out_rep.candidates[1].evidence_digest,
+                proposer_id: "bot-prop",
+                reviewer_id: "bot-reviewer",
+                review_turn_id: &new_turn,
+                checks: &["refs".to_string()],
+                evidence_refs: &["call-verified-1".to_string()],
+                counter_evidence: &[],
+                unchecked: &["head_unreadable".to_string()],
+                verdict_raw: "proceed",
+                evidence_verified: true,
+            })
+            .expect("general head_unreadable ignored as structural code");
+        assert_eq!(
+            gen_unr.verdict,
+            af_protocol::project_improvement::RefutationVerdict::NeedsCheck
+        );
+        assert_eq!(gen_unr.reason_code.as_deref(), Some("incomplete_refutation"));
+
+        let rep3_rec = db
+            .get_improvement_report(&pid_m5_m1, &rep3_m1)
+            .expect("get rep3");
+        let missing_turn = match db
+            .start_improvement_refutation(af_desk_db::write_bots::StartRefutationDbInput {
+                project_id: &pid_m5_m1,
+                report_id: &rep3_m1,
+                candidate_id: "cand-1",
+                expected_revision: 1,
+                client_message_id: "cm-m1-missing",
+                preferred_reviewer_id: Some("bot-reviewer"),
+            })
+            .expect("start missing commit")
+        {
+            af_desk_db::write_bots::StartRefutationDbOutcome::Started { review_turn_id, .. } => {
+                review_turn_id
+            }
+            _ => panic!("expected started"),
+        };
+        let missing_res = db
+            .apply_host_refutation_result(af_desk_db::write_bots::ApplyHostRefutationDbInput {
+                project_id: &pid_m5_m1,
+                report_id: &rep3_m1,
+                candidate_id: "cand-1",
+                expected_revision: 1,
+                base_sha: None,
+                evidence_digest: &rep3_rec.candidates[0].evidence_digest,
+                proposer_id: "bot-prop",
+                reviewer_id: "bot-reviewer",
+                review_turn_id: &missing_turn,
+                checks: &["head_commit".to_string()],
+                evidence_refs: &["deleg-tests-good".to_string()],
+                counter_evidence: &["reviewer counterexample".to_string()],
+                unchecked: &[],
+                verdict_raw: "keep",
+                evidence_verified: false,
+            })
+            .expect("missing commit precedence");
+        assert_eq!(
+            missing_res.verdict,
+            af_protocol::project_improvement::RefutationVerdict::NeedsCheck
+        );
+        assert_eq!(missing_res.reason_code.as_deref(), Some("missing_commit"));
+
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE improvement_candidates SET reason_code = 'refutation_running', review_turn_id = 'revturn_head_prec', reviewer_id = 'bot-reviewer', updated_at = ?1 WHERE report_id = ?2 AND candidate_id = 'cand-1'",
+                af_desk_db::rusqlite::params![now_ms, &rep2_m5],
+            )?;
+            Ok(())
+        })
+        .expect("reopen rep2 cand-1 for head_unreadable precedence");
+        let rep2_rec = db
+            .get_improvement_report(&pid_m5_m1, &rep2_m5)
+            .expect("get rep2");
+        let unr_prec = db
+            .apply_host_refutation_result(af_desk_db::write_bots::ApplyHostRefutationDbInput {
+                project_id: &pid_m5_m1,
+                report_id: &rep2_m5,
+                candidate_id: "cand-1",
+                expected_revision: 1,
+                base_sha: Some(&commit_b_m1),
+                evidence_digest: &rep2_rec.candidates[0].evidence_digest,
+                proposer_id: "bot-prop",
+                reviewer_id: "bot-reviewer",
+                review_turn_id: "revturn_head_prec",
+                checks: &["head_commit".to_string()],
+                evidence_refs: &["deleg-tests-good".to_string()],
+                counter_evidence: &["reviewer counterexample".to_string()],
+                unchecked: &["head_unreadable".to_string()],
+                verdict_raw: "keep",
+                evidence_verified: true,
+            })
+            .expect("head unreadable precedence");
+        assert_eq!(
+            unr_prec.verdict,
+            af_protocol::project_improvement::RefutationVerdict::NeedsCheck
+        );
+        assert_eq!(unr_prec.reason_code.as_deref(), Some("head_unreadable"));
+    })
+    .await
+    .expect("join M5 and m1 checks");
+
+    handle.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn improvement_refutation_r2_fixes() {
+    use af_desk_server::self_improvement::project_improvement::{
+        ImprovementProposalRunner, ImprovementReviewerRunner, ProposalTurnFuture,
+        ProposalTurnResult, ReviewerTurnFuture, parse_reviewer_verdict_json,
+        run_proposal_turn_for_report,
+    };
+
+    let root = unique_temp_dir("impr-r2-fixes");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("locks");
+    let proj_a_dir = root.join("repo-a");
+    let proj_b_dir = root.join("repo-b");
+    fs::create_dir_all(&data_dir).expect("create data dir");
+    fs::create_dir_all(&proj_a_dir).expect("create proj a dir");
+    fs::create_dir_all(&proj_b_dir).expect("create proj b dir");
+
+    let run_git = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&proj_a_dir, &["init", "-b", "main"]);
+    fs::write(proj_a_dir.join("a.txt"), "one\n").expect("write a");
+    run_git(&proj_a_dir, &["add", "a.txt"]);
+    run_git(&proj_a_dir, &["commit", "-m", "initial"]);
+    let commit_a = run_git(&proj_a_dir, &["rev-parse", "HEAD"]);
+
+    run_git(&proj_b_dir, &["init", "-b", "main"]);
+    fs::write(proj_b_dir.join("b.txt"), "b\n").expect("write b");
+    run_git(&proj_b_dir, &["add", "b.txt"]);
+    run_git(&proj_b_dir, &["commit", "-m", "init-b"]);
+
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] },
+            "selfImprovement": { "enabled": true, "proposalMode": "draft_only" }
+        }))
+        .expect("serialize"),
+    )
+    .expect("write settings");
+
+    let handle = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = handle.port();
+
+    let (st_a, res_a) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "R2 Repo A",
+            "path": proj_a_dir.display().to_string(),
+            "projectMode": "coding"
+        })),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::CREATED, "{res_a}");
+    let project_a = res_a["project"]["id"].as_str().unwrap().to_string();
+
+    let (st_b, res_b) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "R2 Repo B",
+            "path": proj_b_dir.display().to_string(),
+            "projectMode": "coding"
+        })),
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::CREATED, "{res_b}");
+    let project_b = res_b["project"]["id"].as_str().unwrap().to_string();
+
+    let db_path = data_dir.join("agentflow.db");
+    let soul_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let done_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+    let tamper_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+    let scope_sha = "3333333333333333333333333333333333333333333333333333333333333333";
+    let comp_sha = "4444444444444444444444444444444444444444444444444444444444444444";
+    let base_commit = "5555555555555555555555555555555555555555";
+    let real_af_run_receipt = json!({
+        "type": "af_run",
+        "delegationId": "deleg-real-1",
+        "stepId": "step-real-1",
+        "afRunId": "afrun-real-1",
+        "repoId": project_a,
+        "projectId": project_a,
+        "projectName": "R2 Repo A",
+        "terminalStatus": "done",
+        "runDoneVerified": true,
+        "tamperPassed": true,
+        "verificationPending": false,
+        "branch": "main",
+        "worktree": "/tmp/wt",
+        "target": "suite-real",
+        "samples": 1,
+        "baseCommit": base_commit,
+        "summarySha": commit_a,
+        "headCommitSha": commit_a,
+        "runDoneEventSha256": done_sha,
+        "tamperVerdictSha256": tamper_sha,
+        "scopeExecOutputSha256": scope_sha,
+        "compositeArtifactSha256": comp_sha
+    })
+    .to_string();
+
+    let forged_af_run_with_tests = json!({
+        "type": "af_run",
+        "delegationId": "deleg-real-forged-tests",
+        "stepId": "step-real-1",
+        "afRunId": "afrun-real-forged-tests",
+        "repoId": project_a,
+        "projectId": project_a,
+        "terminalStatus": "done",
+        "runDoneVerified": true,
+        "tamperPassed": true,
+        "verificationPending": false,
+        "target": "suite-real",
+        "samples": 1,
+        "headCommitSha": commit_a,
+        "summarySha": commit_a,
+        "runDoneEventSha256": done_sha,
+        "tamperVerdictSha256": tamper_sha,
+        "scopeExecOutputSha256": scope_sha,
+        "compositeArtifactSha256": comp_sha,
+        "tests": { "passed": true, "exitCode": 0, "failed": 0 }
+    })
+    .to_string();
+
+    let receipt_no_target = json!({
+        "headCommitSha": commit_a,
+        "kind": "tests",
+        "passed": true,
+        "durationMs": 100.0,
+        "samples": 1,
+        "checks": [{ "kind": "tests", "passed": true, "durationMs": 100.0, "samples": 1 }]
+    })
+    .to_string();
+
+    let receipt_tests_s1 = json!({
+        "headCommitSha": commit_a,
+        "kind": "tests",
+        "target": "suite-s",
+        "samples": 1,
+        "passed": true,
+        "durationMs": 100.0,
+        "checks": [{ "kind": "tests", "target": "suite-s", "samples": 1, "passed": true, "durationMs": 100.0 }]
+    })
+    .to_string();
+
+    let mk_tests_duration_receipt = |target: &str, samples: u64, duration_ms: f64| {
+        json!({
+            "headCommitSha": commit_a,
+            "kind": "tests",
+            "target": target,
+            "samples": samples,
+            "passed": true,
+            "durationMs": duration_ms,
+            "checks": [{ "kind": "tests", "target": target, "samples": samples, "passed": true, "durationMs": duration_ms }]
+        })
+        .to_string()
+    };
+    let receipt_med_100 = mk_tests_duration_receipt("suite-med", 1, 100.0);
+    let receipt_med_200 = mk_tests_duration_receipt("suite-med", 1, 200.0);
+    let receipt_med_300 = mk_tests_duration_receipt("suite-med", 1, 300.0);
+    let receipt_med_500 = mk_tests_duration_receipt("suite-med", 1, 500.0);
+    let receipt_med_multi = mk_tests_duration_receipt("suite-med", 2, 100.0);
+    let mk_tests_count_receipt = |passed_val: Value| {
+        json!({
+            "headCommitSha": commit_a,
+            "kind": "tests",
+            "target": "suite-cnt",
+            "samples": 1,
+            "passed": true,
+            "checks": [{ "kind": "tests", "target": "suite-cnt", "samples": 1, "status": "passed", "passed": passed_val, "failed": 0, "ignored": 1 }]
+        })
+        .to_string()
+    };
+    let receipt_cnt_2 = mk_tests_count_receipt(json!(2));
+    let receipt_cnt_3 = mk_tests_count_receipt(json!(3));
+    let receipt_cnt_frac = mk_tests_count_receipt(json!(2.5));
+    let mk_ci_duration_receipt = |target: &str, duration_ms: f64| {
+        json!({
+            "headCommitSha": commit_a,
+            "kind": "ci",
+            "target": target,
+            "samples": 1,
+            "passed": true,
+            "durationMs": duration_ms,
+            "checks": [{ "kind": "ci", "target": target, "samples": 1, "passed": true, "durationMs": duration_ms }]
+        })
+        .to_string()
+    };
+    let receipt_ci_med_100 = mk_ci_duration_receipt("ci-med", 100.0);
+    let receipt_ci_med_300 = mk_ci_duration_receipt("ci-med", 300.0);
+
+    let receipt_ci_s1 = json!({
+        "headCommitSha": commit_a,
+        "kind": "ci",
+        "target": "ci-s",
+        "samples": 1,
+        "passed": true,
+        "durationMs": 200.0,
+        "checks": [{ "kind": "ci", "target": "ci-s", "samples": 1, "passed": true, "durationMs": 200.0 }]
+    })
+    .to_string();
+
+    let real_af_run_bad_pending = json!({
+        "type": "af_run",
+        "delegationId": "deleg-real-pending",
+        "stepId": "step-real-1",
+        "afRunId": "afrun-real-pending",
+        "repoId": project_a,
+        "projectId": project_a,
+        "terminalStatus": "done",
+        "runDoneVerified": true,
+        "tamperPassed": true,
+        "verificationPending": true,
+        "headCommitSha": commit_a,
+        "summarySha": commit_a,
+        "runDoneEventSha256": done_sha,
+        "tamperVerdictSha256": tamper_sha,
+        "scopeExecOutputSha256": scope_sha,
+        "compositeArtifactSha256": comp_sha
+    })
+    .to_string();
+
+    let real_af_run_bad_check = json!({
+        "type": "af_run",
+        "delegationId": "deleg-real-badchk",
+        "stepId": "step-real-1",
+        "afRunId": "afrun-real-badchk",
+        "repoId": project_a,
+        "projectId": project_a,
+        "terminalStatus": "done",
+        "runDoneVerified": true,
+        "tamperPassed": true,
+        "verificationPending": false,
+        "headCommitSha": commit_a,
+        "summarySha": commit_a,
+        "runDoneEventSha256": done_sha,
+        "tamperVerdictSha256": tamper_sha,
+        "scopeExecOutputSha256": scope_sha,
+        "compositeArtifactSha256": comp_sha,
+        "tests": { "passed": false, "exitCode": 1 }
+    })
+    .to_string();
+
+    let pid_a_seed = project_a.clone();
+    let pid_b_seed = project_b.clone();
+    let db_path_seed = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_seed, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO provider_bindings (binding_id, harness, model, auth_mode) \
+                 VALUES ('bind-rev-a', 'codex', 'gpt-5', 'host_cli_login')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at) \
+                 VALUES ('bot-prop', 'bot-prop', 'Proposer', 'specialist', 'reviewer', ?1, 0, 1, NULL, 1, 'active', 1000, 1000)",
+                [soul_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at) \
+                 VALUES ('bot-rev-b', 'bot-rev-b', 'Reviewer B', 'specialist', 'reviewer', ?1, 0, 1, 'bind-rev-a', 1, 'active', 1001, 1001)",
+                [soul_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at) \
+                 VALUES ('bot-rev-unbound', 'bot-rev-unbound', 'Reviewer Unbound', 'specialist', 'reviewer', ?1, 0, 1, 'bind-rev-a', 1, 'active', 1001, 1001)",
+                [soul_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES ('bot_project_id:bot-prop', ?1, 1000)",
+                [&pid_a_seed],
+            )?;
+            tx.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES ('bot_project_id:bot-rev-b', ?1, 1001)",
+                [&pid_b_seed],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
+                 VALUES ('conv-r2', 'bot-prop', 'R2', 1000, 1000)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_project_id, tool_events_json, phase, created_at) \
+                 VALUES ('msg-tool-r2', 'conv-r2', 'bot-prop', 1, 'assistant', 'tool output', ?1, '[{\"callId\":\"call-r2-1\",\"tool\":\"read_file\",\"status\":\"done\",\"durationMs\":42}]', 'done', 1001)",
+                [&pid_a_seed],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_project_id, tool_events_json, phase, created_at) \
+                 VALUES ('msg-unrelated-r2', 'conv-r2', 'bot-prop', 2, 'assistant', 'unrelated chat', ?1, NULL, 'done', 1002)",
+                [&pid_a_seed],
+            )?;
+            tx.execute(
+                "INSERT INTO self_improvement_lessons (id, project_id, key, lesson, last_seen_at, removed_at) \
+                 VALUES ('lesson-unrelated-r2', ?1, 'k-unrel', ?2, '2026-12-29T00:00:00Z', NULL)",
+                [&pid_a_seed, r#"{"text":"plain lesson"}"#],
+            )?;
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json) \
+                 VALUES ('deleg-real-1', 'req-real-1', 'bot-prop', 'run-real-1', 'step-real-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k-real-1', 0, 'afrun-real-1', 'DONE_VERIFIED', 1005, ?2, ?3, ?4)",
+                af_desk_db::rusqlite::params![&pid_a_seed, done_sha, tamper_sha, real_af_run_receipt],
+            )?;
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json) \
+                 VALUES ('deleg-real-pending', 'req-real-p', 'bot-prop', 'run-real-p', 'step-real-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k-real-p', 0, 'afrun-real-pending', 'DONE_VERIFIED', 1005, ?2, ?3, ?4)",
+                af_desk_db::rusqlite::params![&pid_a_seed, done_sha, tamper_sha, real_af_run_bad_pending],
+            )?;
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json) \
+                 VALUES ('deleg-real-badchk', 'req-real-b', 'bot-prop', 'run-real-b', 'step-real-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k-real-b', 0, 'afrun-real-badchk', 'DONE_VERIFIED', 1005, ?2, ?3, ?4)",
+                af_desk_db::rusqlite::params![&pid_a_seed, done_sha, tamper_sha, real_af_run_bad_check],
+            )?;
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json) \
+                 VALUES ('deleg-real-badcol', 'req-real-c', 'bot-prop', 'run-real-c', 'step-real-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k-real-c', 0, 'afrun-real-badcol', 'DONE_VERIFIED', 1005, ?2, ?3, ?4)",
+                af_desk_db::rusqlite::params![&pid_a_seed, comp_sha, tamper_sha, real_af_run_receipt],
+            )?;
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json) \
+                 VALUES ('deleg-real-forged-tests', 'req-real-ft', 'bot-prop', 'run-real-ft', 'step-real-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k-real-ft', 0, 'afrun-real-forged-tests', 'DONE_VERIFIED', 1005, ?2, ?3, ?4)",
+                af_desk_db::rusqlite::params![&pid_a_seed, comp_sha, tamper_sha, forged_af_run_with_tests],
+            )?;
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, receipt_json) \
+                 VALUES ('deleg-no-target', 'req-no-tgt', 'bot-prop', 'run-no-tgt', 'step-real-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k-no-tgt', 0, 'afrun-no-tgt', 'DONE_VERIFIED', 1005, ?2)",
+                af_desk_db::rusqlite::params![&pid_a_seed, receipt_no_target],
+            )?;
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, receipt_json) \
+                 VALUES ('deleg-tests-s1', 'req-tests-s1', 'bot-prop', 'run-tests-s1', 'step-real-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k-tests-s1', 0, 'afrun-tests-s1', 'DONE_VERIFIED', 1005, ?2)",
+                af_desk_db::rusqlite::params![&pid_a_seed, receipt_tests_s1],
+            )?;
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, receipt_json) \
+                 VALUES ('deleg-tests-s2', 'req-tests-s2', 'bot-prop', 'run-tests-s2', 'step-real-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k-tests-s2', 0, 'afrun-tests-s2', 'DONE_VERIFIED', 1005, ?2)",
+                af_desk_db::rusqlite::params![&pid_a_seed, receipt_tests_s1],
+            )?;
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, receipt_json) \
+                 VALUES ('deleg-ci-s1', 'req-ci-s1', 'bot-prop', 'run-ci-s1', 'step-real-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k-ci-s1', 0, 'afrun-ci-s1', 'DONE_VERIFIED', 1005, ?2)",
+                af_desk_db::rusqlite::params![&pid_a_seed, receipt_ci_s1],
+            )?;
+            for (did, rid, run_id, key, af_run_id, receipt) in [
+                ("deleg-med-100", "req-med-100", "run-med-100", "k-med-100", "afrun-med-100", &receipt_med_100),
+                ("deleg-med-200", "req-med-200", "run-med-200", "k-med-200", "afrun-med-200", &receipt_med_200),
+                ("deleg-med-300", "req-med-300", "run-med-300", "k-med-300", "afrun-med-300", &receipt_med_300),
+                ("deleg-med-500", "req-med-500", "run-med-500", "k-med-500", "afrun-med-500", &receipt_med_500),
+                ("deleg-med-multi", "req-med-multi", "run-med-multi", "k-med-multi", "afrun-med-multi", &receipt_med_multi),
+                ("deleg-cnt-2", "req-cnt-2", "run-cnt-2", "k-cnt-2", "afrun-cnt-2", &receipt_cnt_2),
+                ("deleg-cnt-3", "req-cnt-3", "run-cnt-3", "k-cnt-3", "afrun-cnt-3", &receipt_cnt_3),
+                ("deleg-cnt-frac", "req-cnt-frac", "run-cnt-frac", "k-cnt-frac", "afrun-cnt-frac", &receipt_cnt_frac),
+                ("deleg-ci-med-100", "req-ci-med-100", "run-ci-med-100", "k-ci-med-100", "afrun-ci-med-100", &receipt_ci_med_100),
+                ("deleg-ci-med-300", "req-ci-med-300", "run-ci-med-300", "k-ci-med-300", "afrun-ci-med-300", &receipt_ci_med_300),
+            ] {
+                tx.execute(
+                    "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, receipt_json) \
+                     VALUES (?1, ?2, 'bot-prop', ?3, 'step-real-1', ?4, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', ?5, 0, ?6, 'DONE_VERIFIED', 1005, ?7)",
+                    af_desk_db::rusqlite::params![did, rid, run_id, &pid_a_seed, key, af_run_id, receipt],
+                )?;
+            }
+            let structured_event = json!([{
+                "kind": "project_improvement_measurement",
+                "projectId": &pid_a_seed,
+                "check": "history",
+                "target": "hist-a",
+                "metric": "latency_ms",
+                "unit": "ms",
+                "value": 50.0,
+                "samples": 2,
+                "inputDigest": soul_sha
+            }])
+            .to_string();
+            tx.execute(
+                "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_project_id, tool_events_json, phase, created_at) \
+                 VALUES ('msg-struct-r3', 'conv-r2', 'bot-prop', 3, 'assistant', 'structured', ?1, ?2, 'done', 1003)",
+                af_desk_db::rusqlite::params![&pid_a_seed, structured_event],
+            )?;
+            Ok(())
+        })
+        .expect("seed r2 db");
+    })
+    .await
+    .expect("join r2 seed");
+
+    let db_path_receipt = db_path.clone();
+    let pid_a_rec = project_a.clone();
+    let commit_a_rec = commit_a.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_receipt, None).expect("open db");
+        assert!(
+            db.has_verified_project_evidence_ref_for_check(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                "tests",
+                "deleg-real-1",
+                Some(&commit_a_rec),
+            )
+            .expect("real af_run tests ref")
+        );
+        assert!(
+            db.has_verified_project_evidence_ref_for_check(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                "ci",
+                "deleg-real-1",
+                Some(&commit_a_rec),
+            )
+            .expect("real af_run ci ref")
+        );
+        for bad_ref in [
+            "deleg-real-pending",
+            "deleg-real-badchk",
+            "deleg-real-badcol",
+            "deleg-real-forged-tests",
+        ] {
+            assert!(
+                !db.has_verified_project_evidence_ref_for_check(
+                    &pid_a_rec,
+                    "bot-prop",
+                    "conv-r2",
+                    "tests",
+                    bad_ref,
+                    Some(&commit_a_rec),
+                )
+                .expect("bad real af_run"),
+                "expected {bad_ref} to fail"
+            );
+        }
+        let mut has_legacy_col = false;
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare("PRAGMA table_info(improvement_candidates)")?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()?;
+            has_legacy_col = names.iter().any(|n| n == "refute_client_message_id");
+            Ok(())
+        })
+        .expect("pragma table_info");
+        assert!(!has_legacy_col);
+        let mk_obs = |ev_ref: &str, samples: u32, digest: &str, val: f64| {
+            af_protocol::project_improvement::Observation {
+                commit: Some(commit_a_rec.clone()),
+                environment: "lab-a".to_string(),
+                input_digest: digest.to_string(),
+                value: val,
+                samples,
+                evidence_refs: vec![ev_ref.to_string()],
+            }
+        };
+        let mk_meas = |id: &str, check: &str, target: &str, metric: &str, unit: &str, obs| {
+            af_protocol::project_improvement::ImprovementMeasurementRecord {
+                id: id.to_string(),
+                project_id: pid_a_rec.clone(),
+                check: check.to_string(),
+                target: target.to_string(),
+                metric: metric.to_string(),
+                unit: unit.to_string(),
+                lower_is_better: true,
+                before: obs,
+                after: None,
+                improvement: None,
+                improvement_pct: None,
+                reproduce: vec!["r".to_string()],
+                rollback: "none".to_string(),
+                verified_scope: vec![],
+                unverified_scope: vec![],
+            }
+        };
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-no-tgt",
+                    "tests",
+                    "suite-any",
+                    "duration_ms",
+                    "ms",
+                    mk_obs("deleg-no-target", 1, soul_sha, 100.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("verify no target")
+        );
+        assert!(
+            db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-tests-s1",
+                    "tests",
+                    "suite-s",
+                    "duration_ms",
+                    "ms",
+                    mk_obs("deleg-tests-s1", 1, soul_sha, 100.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("verify tests s1")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-tests-s2",
+                    "tests",
+                    "suite-s",
+                    "duration_ms",
+                    "ms",
+                    mk_obs("deleg-tests-s1", 2, soul_sha, 100.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("verify tests bad samples")
+        );
+        let dup_receipt_obs = af_protocol::project_improvement::Observation {
+            commit: Some(commit_a_rec.clone()),
+            environment: "lab-a".to_string(),
+            input_digest: soul_sha.to_string(),
+            value: 100.0,
+            samples: 2,
+            evidence_refs: vec!["deleg-tests-s1".to_string(), "afrun-tests-s1".to_string()],
+        };
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-tests-dup-alias-s2",
+                    "tests",
+                    "suite-s",
+                    "duration_ms",
+                    "ms",
+                    dup_receipt_obs.clone()
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("verify dup receipt alias rejects sample 2")
+        );
+        let mut dup_receipt_obs_s1 = dup_receipt_obs;
+        dup_receipt_obs_s1.samples = 1;
+        assert!(
+            db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-tests-dup-alias-s1",
+                    "tests",
+                    "suite-s",
+                    "duration_ms",
+                    "ms",
+                    dup_receipt_obs_s1
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("verify dup receipt alias counts as 1")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-ci-s2",
+                    "ci",
+                    "ci-s",
+                    "duration_ms",
+                    "ms",
+                    mk_obs("deleg-ci-s1", 2, soul_sha, 200.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("verify ci bad samples")
+        );
+        assert!(
+            db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-hist-ok",
+                    "history",
+                    "hist-a",
+                    "latency_ms",
+                    "ms",
+                    mk_obs("msg-struct-r3", 2, soul_sha, 50.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("verify structured ok")
+        );
+        let mk_multi_obs = |refs: &[&str], samples: u32, value: f64| {
+            af_protocol::project_improvement::Observation {
+                commit: Some(commit_a_rec.clone()),
+                environment: "lab-a".to_string(),
+                input_digest: soul_sha.to_string(),
+                value,
+                samples,
+                evidence_refs: refs.iter().map(|s| (*s).to_string()).collect(),
+            }
+        };
+        assert!(
+            db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-med-odd-ok",
+                    "tests",
+                    "suite-med",
+                    "test_total",
+                    "ms",
+                    mk_multi_obs(
+                        &["deleg-med-500", "deleg-med-100", "deleg-med-300"],
+                        3,
+                        300.0
+                    )
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("median odd ok")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-med-odd-sum-bad",
+                    "tests",
+                    "suite-med",
+                    "test_total",
+                    "ms",
+                    mk_multi_obs(
+                        &["deleg-med-500", "deleg-med-100", "deleg-med-300"],
+                        3,
+                        900.0
+                    )
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("median odd rejects sum")
+        );
+        assert!(
+            db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-med-even-ok",
+                    "tests",
+                    "suite-med",
+                    "test_total",
+                    "ms",
+                    mk_multi_obs(&["deleg-med-100", "deleg-med-200"], 2, 150.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("median even ok")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-med-even-sum-bad",
+                    "tests",
+                    "suite-med",
+                    "test_total",
+                    "ms",
+                    mk_multi_obs(&["deleg-med-100", "deleg-med-200"], 2, 300.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("median even rejects sum")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-med-mixed-multi-bad",
+                    "tests",
+                    "suite-med",
+                    "test_total",
+                    "ms",
+                    mk_multi_obs(&["deleg-med-multi", "deleg-med-200"], 3, 150.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("median rejects mixed multi-sample receipt")
+        );
+        assert!(
+            db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-ci-med-ok",
+                    "ci",
+                    "ci-med",
+                    "critical_path",
+                    "ms",
+                    mk_multi_obs(&["deleg-ci-med-100", "deleg-ci-med-300"], 2, 200.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("critical_path median ok")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-ci-med-sum-bad",
+                    "ci",
+                    "ci-med",
+                    "critical_path",
+                    "ms",
+                    mk_multi_obs(&["deleg-ci-med-100", "deleg-ci-med-300"], 2, 400.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("critical_path median rejects sum")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-cnt-bad-unit-ms",
+                    "tests",
+                    "suite-cnt",
+                    "passed_count",
+                    "ms",
+                    mk_multi_obs(&["deleg-cnt-2", "deleg-cnt-3"], 2, 5.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("passed_count rejects ms unit")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-cnt-frac-obs",
+                    "tests",
+                    "suite-cnt",
+                    "passed_count",
+                    "count",
+                    mk_multi_obs(&["deleg-cnt-2", "deleg-cnt-3"], 2, 5.5)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("passed_count rejects fractional value")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-cnt-frac-receipt",
+                    "tests",
+                    "suite-cnt",
+                    "passed_count",
+                    "count",
+                    mk_multi_obs(&["deleg-cnt-frac"], 1, 2.5)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("passed_count rejects fractional receipt")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-status-bad-unit",
+                    "tests",
+                    "suite-cnt",
+                    "status",
+                    "ms",
+                    mk_multi_obs(&["deleg-cnt-2"], 1, 2.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("status rejects ms unit")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-ignored-bad-unit",
+                    "tests",
+                    "suite-cnt",
+                    "ignored_count",
+                    "%",
+                    mk_multi_obs(&["deleg-cnt-2", "deleg-cnt-3"], 2, 2.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("ignored_count rejects percent unit")
+        );
+        assert!(
+            db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-cnt-ok",
+                    "tests",
+                    "suite-cnt",
+                    "passed_count",
+                    "count",
+                    mk_multi_obs(&["deleg-cnt-2", "deleg-cnt-3"], 2, 5.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("passed_count ok")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-hist-bad-samples",
+                    "history",
+                    "hist-a",
+                    "latency_ms",
+                    "ms",
+                    mk_obs("msg-struct-r3", 3, soul_sha, 50.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("verify structured bad samples")
+        );
+        assert!(
+            !db.verify_improvement_measurement_evidence(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                &mk_meas(
+                    "m-hist-bad-digest",
+                    "history",
+                    "hist-a",
+                    "latency_ms",
+                    "ms",
+                    mk_obs("msg-struct-r3", 2, comp_sha, 50.0)
+                ),
+                Some(&commit_a_rec),
+            )
+            .expect("verify structured bad digest")
+        );
+        assert!(
+            !db.has_verified_project_evidence_ref_for_check(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                "history",
+                "msg-unrelated-r2",
+                None,
+            )
+            .expect("unrelated msg must fail history")
+        );
+        assert!(
+            !db.has_verified_project_evidence_ref_for_check(
+                &pid_a_rec,
+                "bot-prop",
+                "conv-r2",
+                "compute",
+                "lesson-unrelated-r2",
+                None,
+            )
+            .expect("unrelated lesson must fail compute")
+        );
+    })
+    .await
+    .expect("join r2 receipt checks");
+
+    let fake_metric_report = json!({
+        "schema": "improvement-report/1",
+        "projectId": project_a,
+        "commit": commit_a,
+        "asOfMs": 1798416000000i64,
+        "coverage": [],
+        "measurements": [
+            {
+                "id": "m-fake-val",
+                "projectId": project_a,
+                "check": "tools",
+                "target": "read_file",
+                "metric": "duration_ms",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": null,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 9999.0,
+                    "samples": 1,
+                    "evidenceRefs": ["call-r2-1"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-1"],
+                "rollback": "none",
+                "verifiedScope": ["conv-r2"],
+                "unverifiedScope": []
+            },
+            {
+                "id": "m-wrong-target",
+                "projectId": project_a,
+                "check": "tools",
+                "target": "write_file",
+                "metric": "duration_ms",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": null,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 42.0,
+                    "samples": 1,
+                    "evidenceRefs": ["call-r2-1"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-1"],
+                "rollback": "none",
+                "verifiedScope": ["conv-r2"],
+                "unverifiedScope": []
+            },
+            {
+                "id": "m-unverified-num",
+                "projectId": project_a,
+                "check": "tests",
+                "target": "suite-real",
+                "metric": "duration_ms",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": commit_a,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 1234.0,
+                    "samples": 1,
+                    "evidenceRefs": ["deleg-real-1"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-tests"],
+                "rollback": "none",
+                "verifiedScope": ["suite-real"],
+                "unverifiedScope": []
+            }
+        ],
+        "findings": [
+            { "check": "tools", "target": "read_file", "measurementIds": ["m-fake-val"], "reasonCode": "slow_tool" },
+            { "check": "tools", "target": "write_file", "measurementIds": ["m-wrong-target"], "reasonCode": "wrong_target" },
+            { "check": "tests", "target": "suite-real", "measurementIds": ["m-unverified-num"], "reasonCode": "unverified_duration" }
+        ],
+        "gaps": []
+    });
+    let (st_fake, fake_created) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-r2",
+            "clientMessageId": "cm-r2-fake-metric",
+            "report": fake_metric_report
+        })),
+    )
+    .await;
+    assert_eq!(st_fake, StatusCode::CREATED, "{fake_created}");
+    let fake_rid = fake_created["reportId"].as_str().unwrap().to_string();
+    let (st_fake_get, fake_got) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{fake_rid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_fake_get, StatusCode::OK, "{fake_got}");
+    for idx in 0..3 {
+        assert_eq!(fake_got["candidates"][idx]["verdict"], "needs_check");
+        assert_eq!(
+            fake_got["candidates"][idx]["reasonCode"],
+            "evidence_unverified"
+        );
+    }
+
+    let multi_sample_report = |value: f64| {
+        json!({
+            "schema": "improvement-report/1",
+            "projectId": project_a,
+            "commit": commit_a,
+            "asOfMs": 1798416000000i64,
+            "coverage": [],
+            "measurements": [{
+                "id": "m-sum-2",
+                "projectId": project_a,
+                "check": "tests",
+                "target": "suite-s",
+                "metric": "duration_sum",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": commit_a,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": value,
+                    "samples": 2,
+                    "evidenceRefs": ["deleg-tests-s1", "deleg-tests-s2"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-tests"],
+                "rollback": "none",
+                "verifiedScope": ["suite-s"],
+                "unverifiedScope": []
+            }],
+            "findings": [{ "check": "tests", "target": "suite-s", "measurementIds": ["m-sum-2"], "reasonCode": "multi_sample_sum" }],
+            "gaps": []
+        })
+    };
+    let (st_sum_bad, sum_bad_created) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-r2",
+            "clientMessageId": "cm-r2-sum-100",
+            "report": multi_sample_report(100.0)
+        })),
+    )
+    .await;
+    assert_eq!(st_sum_bad, StatusCode::CREATED, "{sum_bad_created}");
+    let sum_bad_rid = sum_bad_created["reportId"].as_str().unwrap();
+    let (st_sum_bad_get, sum_bad_got) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{sum_bad_rid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_sum_bad_get, StatusCode::OK, "{sum_bad_got}");
+    assert_eq!(sum_bad_got["candidates"][0]["verdict"], "needs_check");
+    assert_eq!(
+        sum_bad_got["candidates"][0]["reasonCode"],
+        "evidence_unverified"
+    );
+
+    let (st_sum_ok, sum_ok_created) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-r2",
+            "clientMessageId": "cm-r2-sum-200",
+            "report": multi_sample_report(200.0)
+        })),
+    )
+    .await;
+    assert_eq!(st_sum_ok, StatusCode::CREATED, "{sum_ok_created}");
+    let sum_ok_rid = sum_ok_created["reportId"].as_str().unwrap();
+    let (st_sum_ok_get, sum_ok_got) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{sum_ok_rid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_sum_ok_get, StatusCode::OK, "{sum_ok_got}");
+    assert_eq!(sum_ok_got["candidates"][0]["verdict"], "needs_check");
+    assert_eq!(
+        sum_ok_got["candidates"][0]["reasonCode"],
+        "refutation_required"
+    );
+
+    let r3_metric_report = |id: &str,
+                            target: &str,
+                            metric: &str,
+                            unit: &str,
+                            value: f64,
+                            refs: &[&str]| {
+        json!({
+            "schema": "improvement-report/1",
+            "projectId": project_a,
+            "commit": commit_a,
+            "asOfMs": 1798416000000i64,
+            "coverage": [],
+            "measurements": [{
+                "id": id,
+                "projectId": project_a,
+                "check": "tests",
+                "target": target,
+                "metric": metric,
+                "unit": unit,
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": commit_a,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": value,
+                    "samples": refs.len(),
+                    "evidenceRefs": refs
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-tests"],
+                "rollback": "none",
+                "verifiedScope": [target],
+                "unverifiedScope": []
+            }],
+            "findings": [{ "check": "tests", "target": target, "measurementIds": [id], "reasonCode": "r3_metric_check" }],
+            "gaps": []
+        })
+    };
+    for (cm, id, target, metric, unit, value, refs, expected_reason) in [
+        (
+            "cm-r3-test-total-100",
+            "m-tt-100",
+            "suite-s",
+            "test_total",
+            "ms",
+            100.0,
+            &["deleg-tests-s1", "deleg-tests-s2"][..],
+            "refutation_required",
+        ),
+        (
+            "cm-r3-test-total-200",
+            "m-tt-200",
+            "suite-s",
+            "test_total",
+            "ms",
+            200.0,
+            &["deleg-tests-s1", "deleg-tests-s2"][..],
+            "evidence_unverified",
+        ),
+        (
+            "cm-r3-passed-count-ms",
+            "m-pc-ms",
+            "suite-cnt",
+            "passed_count",
+            "ms",
+            5.0,
+            &["deleg-cnt-2", "deleg-cnt-3"][..],
+            "evidence_unverified",
+        ),
+        (
+            "cm-r3-passed-count-frac",
+            "m-pc-frac",
+            "suite-cnt",
+            "passed_count",
+            "count",
+            5.5,
+            &["deleg-cnt-2", "deleg-cnt-3"][..],
+            "evidence_unverified",
+        ),
+        (
+            "cm-r3-passed-count-ok",
+            "m-pc-ok",
+            "suite-cnt",
+            "passed_count",
+            "count",
+            5.0,
+            &["deleg-cnt-2", "deleg-cnt-3"][..],
+            "refutation_required",
+        ),
+    ] {
+        let (st_c, created) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/projects/{project_a}/self-improvement/reports"),
+            Some(json!({
+                "botId": "bot-prop",
+                "conversationId": "conv-r2",
+                "clientMessageId": cm,
+                "report": r3_metric_report(id, target, metric, unit, value, refs)
+            })),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::CREATED, "{cm}: {created}");
+        let rid = created["reportId"].as_str().unwrap();
+        let (st_g, got) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/projects/{project_a}/self-improvement/reports/{rid}"),
+            None,
+        )
+        .await;
+        assert_eq!(st_g, StatusCode::OK, "{cm}: {got}");
+        assert_eq!(
+            got["candidates"][0]["verdict"], "needs_check",
+            "{cm}: {got}"
+        );
+        assert_eq!(
+            got["candidates"][0]["reasonCode"], expected_reason,
+            "{cm}: {got}"
+        );
+    }
+
+    let alias_a = "public-alias-a";
+    let alias_b = "public-alias-b";
+    let writer = af_desk_db::projection_writer::ProjectionWriter::for_data_dir(&data_dir);
+    writer
+        .apply_snapshot_value(&json!({
+            "schema": "af-board/1",
+            "projects": [
+                { "id": alias_a, "path": proj_a_dir.display().to_string(), "board": { "runs": [] } },
+                { "id": alias_b, "path": proj_b_dir.display().to_string(), "board": { "runs": [] } }
+            ]
+        }))
+        .expect("write projection aliases");
+
+    let alias_report = |meas_pid: &str| {
+        json!({
+            "schema": "improvement-report/1",
+            "projectId": alias_a,
+            "commit": commit_a,
+            "asOfMs": 1798416000000i64,
+            "coverage": [],
+            "measurements": [{
+                "id": "m-alias-ok",
+                "projectId": meas_pid,
+                "check": "tests",
+                "target": "suite-s",
+                "metric": "duration_sum",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": commit_a,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 200.0,
+                    "samples": 2,
+                    "evidenceRefs": ["deleg-tests-s1", "deleg-tests-s2"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-tests"],
+                "rollback": "none",
+                "verifiedScope": ["suite-s"],
+                "unverifiedScope": []
+            }],
+            "findings": [{ "check": "tests", "target": "suite-s", "measurementIds": ["m-alias-ok"], "reasonCode": "alias_verified" }],
+            "gaps": []
+        })
+    };
+    let (st_alias_ok, alias_ok_created) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{alias_a}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-r2",
+            "clientMessageId": "cm-r2-alias-ok",
+            "report": alias_report(alias_a)
+        })),
+    )
+    .await;
+    assert_eq!(st_alias_ok, StatusCode::CREATED, "{alias_ok_created}");
+    let alias_ok_rid = alias_ok_created["reportId"].as_str().unwrap();
+    let (st_alias_get, alias_got) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{alias_a}/self-improvement/reports/{alias_ok_rid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_alias_get, StatusCode::OK, "{alias_got}");
+    assert_eq!(alias_got["candidates"][0]["verdict"], "needs_check");
+    assert_eq!(
+        alias_got["candidates"][0]["reasonCode"],
+        "refutation_required"
+    );
+
+    let (st_alias_mismatch, alias_mismatch_res) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{alias_a}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-r2",
+            "clientMessageId": "cm-r2-alias-mismatch",
+            "report": alias_report(alias_b)
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_alias_mismatch,
+        StatusCode::BAD_REQUEST,
+        "{alias_mismatch_res}"
+    );
+    assert_eq!(alias_mismatch_res["error"]["code"], "invalid_request");
+
+    let _ = fs::remove_file(data_dir.join("projection.db"));
+    let _ = fs::remove_file(data_dir.join("projection.db-wal"));
+    let _ = fs::remove_file(data_dir.join("projection.db-shm"));
+
+    let secret_report = json!({
+        "schema": "improvement-report/1",
+        "projectId": project_a,
+        "commit": null,
+        "asOfMs": 1798416000000i64,
+        "coverage": [],
+        "measurements": [{
+            "id": "m-sec",
+            "projectId": project_a,
+            "check": "tools",
+            "target": "read_file",
+            "metric": "duration_ms",
+            "unit": "ms",
+            "lowerIsBetter": true,
+            "before": {
+                "commit": null,
+                "environment": "lab-a",
+                "inputDigest": soul_sha,
+                "value": 42.0,
+                "samples": 1,
+                "evidenceRefs": ["call-r2-1"]
+            },
+            "after": null,
+            "improvement": null,
+            "improvementPct": null,
+            "reproduce": ["OPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456"],
+            "rollback": "none",
+            "verifiedScope": ["conv-r2"],
+            "unverifiedScope": []
+        }],
+        "findings": [{ "check": "tools", "target": "read_file", "measurementIds": ["m-sec"], "reasonCode": "slow_tool" }],
+        "gaps": []
+    });
+    let (st_sec, sec_res) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-r2",
+            "clientMessageId": "cm-r2-secret",
+            "report": secret_report
+        })),
+    )
+    .await;
+    assert_eq!(st_sec, StatusCode::BAD_REQUEST, "{sec_res}");
+    assert_eq!(sec_res["error"]["code"], "secret_detected");
+
+    let valid_r2_report = json!({
+        "schema": "improvement-report/1",
+        "projectId": project_a,
+        "commit": commit_a,
+        "asOfMs": 1798416000000i64,
+        "coverage": [],
+        "measurements": [
+            {
+                "id": "m-ok-tool",
+                "projectId": project_a,
+                "check": "tools",
+                "target": "read_file",
+                "metric": "duration_ms",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": null,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 42.0,
+                    "samples": 1,
+                    "evidenceRefs": ["call-r2-1"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-1"],
+                "rollback": "none",
+                "verifiedScope": ["conv-r2"],
+                "unverifiedScope": []
+            },
+            {
+                "id": "m-ok-af-status",
+                "projectId": project_a,
+                "check": "tests",
+                "target": "suite-real",
+                "metric": "status",
+                "unit": "bool",
+                "lowerIsBetter": false,
+                "before": {
+                    "commit": commit_a,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 1.0,
+                    "samples": 1,
+                    "evidenceRefs": ["deleg-real-1"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["af status"],
+                "rollback": "revert",
+                "verifiedScope": ["suite-real"],
+                "unverifiedScope": []
+            }
+        ],
+        "findings": [
+            { "check": "tools", "target": "read_file", "measurementIds": ["m-ok-tool"], "reasonCode": "slow_tool" },
+            { "check": "tests", "target": "suite-real", "measurementIds": ["m-ok-af-status"], "reasonCode": "real_receipt_verified" }
+        ],
+        "gaps": []
+    });
+    let (st_ok_rep, ok_rep) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-r2",
+            "clientMessageId": "cm-r2-valid",
+            "report": valid_r2_report
+        })),
+    )
+    .await;
+    assert_eq!(st_ok_rep, StatusCode::CREATED, "{ok_rep}");
+    let ok_rid = ok_rep["reportId"].as_str().unwrap().to_string();
+
+    let (st_xproj, xproj) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-r2-xproject"
+        })),
+    )
+    .await;
+    assert_eq!(st_xproj, StatusCode::CONFLICT, "{xproj}");
+    assert_eq!(xproj["error"]["code"], "reviewer_unavailable");
+
+    let db_path_rev_a = db_path.clone();
+    let pid_a_rev = project_a.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_rev_a, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at) \
+                 VALUES ('bot-rev-a', 'bot-rev-a', 'Reviewer A', 'specialist', 'reviewer', ?1, 0, 1, 'bind-rev-a', 1, 'active', 1002, 1002)",
+                [soul_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES ('bot_project_id:bot-rev-a', ?1, 1002)",
+                [&pid_a_rev],
+            )?;
+            tx.execute(
+                "INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, resets_at, observed_at, observation_source) \
+                 VALUES ('default:codex', 'codex', 0, '5h', 'unknown', 10.0, '2099-01-01T00:00:00Z', ?1, 'synthetic')",
+                [chrono::Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .expect("seed rev-a unknown quota");
+    })
+    .await
+    .expect("join rev-a seed");
+
+    let (st_unk_q, unk_q) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-r2-unk-quota"
+        })),
+    )
+    .await;
+    assert_eq!(st_unk_q, StatusCode::CONFLICT, "{unk_q}");
+    assert_eq!(unk_q["error"]["code"], "reviewer_unavailable");
+
+    let db_path_qbad = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_qbad, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE rate_limit_windows SET status = 'manual_only' WHERE account_id = 'default:codex'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("set manual_only");
+    })
+    .await
+    .expect("join manual_only");
+    let (st_man_q, man_q) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-r2-manual-quota"
+        })),
+    )
+    .await;
+    assert_eq!(st_man_q, StatusCode::CONFLICT, "{man_q}");
+    assert_eq!(man_q["error"]["code"], "reviewer_unavailable");
+
+    let db_path_qinv = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_qinv, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE rate_limit_windows SET status = 'ok', resets_at = 'not-a-valid-date' WHERE account_id = 'default:codex'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("set invalid resets_at");
+    })
+    .await
+    .expect("join invalid resets_at");
+    let (st_inv_q, inv_q) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-r2-inv-reset"
+        })),
+    )
+    .await;
+    assert_eq!(st_inv_q, StatusCode::CONFLICT, "{inv_q}");
+    assert_eq!(inv_q["error"]["code"], "reviewer_unavailable");
+
+    let db_path_qnull = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_qnull, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE rate_limit_windows SET status = 'ok', used_percent = NULL, resets_at = '2099-01-01T00:00:00Z', observed_at = ?1 WHERE account_id = 'default:codex'",
+                [chrono::Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .expect("set null used_percent");
+    })
+    .await
+    .expect("join null used_percent");
+    let (st_null_q, null_q) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-r3-null-pct"
+        })),
+    )
+    .await;
+    assert_eq!(st_null_q, StatusCode::CONFLICT, "{null_q}");
+    assert_eq!(null_q["error"]["code"], "reviewer_unavailable");
+
+    let db_path_qstale = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_qstale, None).expect("open db");
+        let stale_obs = (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339();
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE rate_limit_windows SET status = 'ok', used_percent = 10.0, resets_at = '2099-01-01T00:00:00Z', observed_at = ?1 WHERE account_id = 'default:codex'",
+                [stale_obs],
+            )?;
+            Ok(())
+        })
+        .expect("set stale observed_at");
+    })
+    .await
+    .expect("join stale observed_at");
+    let (st_stale_q, stale_q) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-r3-stale-obs"
+        })),
+    )
+    .await;
+    assert_eq!(st_stale_q, StatusCode::CONFLICT, "{stale_q}");
+    assert_eq!(stale_q["error"]["code"], "reviewer_unavailable");
+
+    let (st_sec_cm_rep, sec_cm_rep) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-r2",
+            "clientMessageId": "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456",
+            "report": valid_r2_report
+        })),
+    )
+    .await;
+    assert_eq!(st_sec_cm_rep, StatusCode::BAD_REQUEST, "{sec_cm_rep}");
+    assert_eq!(sec_cm_rep["error"]["code"], "secret_detected");
+
+    let (st_sec_cm_ref, sec_cm_ref) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456"
+        })),
+    )
+    .await;
+    assert_eq!(st_sec_cm_ref, StatusCode::BAD_REQUEST, "{sec_cm_ref}");
+    assert_eq!(sec_cm_ref["error"]["code"], "secret_detected");
+
+    let db_path_sec = db_path.clone();
+    let pid_sec = project_a.clone();
+    let rid_sec = ok_rid.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_sec, None).expect("open db");
+        let err = db
+            .start_improvement_refutation(af_desk_db::write_bots::StartRefutationDbInput {
+                project_id: &pid_sec,
+                report_id: &rid_sec,
+                candidate_id: "cand-1",
+                expected_revision: 1,
+                client_message_id: "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456",
+                preferred_reviewer_id: None,
+            })
+            .expect_err("secret client_message_id must fail");
+        assert!(matches!(
+            err,
+            af_desk_db::migrate::DbError::InvalidInput {
+                code: "secret_detected",
+                ..
+            }
+        ));
+    })
+    .await
+    .expect("join db secret test");
+
+    let db_path_qok = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_qok, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE rate_limit_windows SET status = 'ok', used_percent = 10.0, resets_at = '2099-01-01T00:00:00Z', observed_at = ?1 WHERE account_id = 'default:codex'",
+                [chrono::Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .expect("set healthy quota");
+    })
+    .await
+    .expect("join healthy quota");
+
+    struct R2ReviewerRunner {
+        reply: String,
+    }
+    impl ImprovementReviewerRunner for R2ReviewerRunner {
+        fn run_review<'a>(
+            &'a self,
+            _project_id: &'a str,
+            reviewer_bot_id: &'a str,
+            _review_turn_id: &'a str,
+            _prompt: &'a str,
+            _timeout: Duration,
+        ) -> ReviewerTurnFuture<'a> {
+            assert_eq!(reviewer_bot_id, "bot-rev-a");
+            let reply = self.reply.clone();
+            Box::pin(async move { parse_reviewer_verdict_json(&reply) })
+        }
+    }
+
+    handle.set_test_improvement_reviewer_runner(Some(std::sync::Arc::new(R2ReviewerRunner {
+        reply: json!({
+            "verdict": "proceed",
+            "checks": ["reviewer_only"],
+            "evidenceRefs": ["call-r2-1"]
+        })
+        .to_string(),
+    })));
+    let (st_miss_chk, miss_chk) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-r2-missing-req-checks"
+        })),
+    )
+    .await;
+    assert_eq!(st_miss_chk, StatusCode::ACCEPTED, "{miss_chk}");
+    let mut miss_settled = Value::Null;
+    for _ in 0..80 {
+        let (_, polled) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}"),
+            None,
+        )
+        .await;
+        if polled["candidates"][0]["reasonCode"].as_str() != Some("refutation_running") {
+            miss_settled = polled;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(miss_settled["candidates"][0]["verdict"], "needs_check");
+    assert_eq!(
+        miss_settled["candidates"][0]["reasonCode"],
+        "incomplete_refutation"
+    );
+    let db_path_chk = db_path.clone();
+    let pid_chk = project_a.clone();
+    let rid_chk = ok_rid.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_chk, None).expect("open db");
+        let rec = db
+            .get_improvement_report(&pid_chk, &rid_chk)
+            .expect("get report");
+        assert_eq!(
+            rec.candidates[0].refutation_checks.as_deref(),
+            Some(&["reviewer_only".to_string()][..])
+        );
+    })
+    .await
+    .expect("join checks assertion");
+
+    handle.set_test_improvement_reviewer_runner(Some(std::sync::Arc::new(R2ReviewerRunner {
+        reply: json!({
+            "verdict": "proceed",
+            "checks": ["evidence_refs", "scope_check", "report_consistency"],
+            "evidenceRefs": ["wrong-ref"]
+        })
+        .to_string(),
+    })));
+    let (st_bad_ref, bad_ref) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-r3-mismatched-refs"
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_ref, StatusCode::ACCEPTED, "{bad_ref}");
+    let mut bad_ref_settled = Value::Null;
+    for _ in 0..80 {
+        let (_, polled) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}"),
+            None,
+        )
+        .await;
+        if polled["candidates"][0]["reasonCode"].as_str() != Some("refutation_running") {
+            bad_ref_settled = polled;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(bad_ref_settled["candidates"][0]["verdict"], "needs_check");
+    assert_eq!(
+        bad_ref_settled["candidates"][0]["reasonCode"],
+        "incomplete_refutation"
+    );
+
+    handle.set_test_improvement_reviewer_runner(Some(std::sync::Arc::new(R2ReviewerRunner {
+        reply: json!({
+            "verdict": "proceed",
+            "checks": ["evidence_refs", "scope_check", "report_consistency"],
+            "evidenceRefs": ["call-r2-1"]
+        })
+        .to_string(),
+    })));
+    let (st_ok_ref1, ok_ref1) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-r2-ok-ref1"
+        })),
+    )
+    .await;
+    assert_eq!(st_ok_ref1, StatusCode::ACCEPTED, "{ok_ref1}");
+
+    let mut ref1_settled = Value::Null;
+    for _ in 0..80 {
+        let (_, polled) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}"),
+            None,
+        )
+        .await;
+        if polled["candidates"][0]["reasonCode"].as_str() != Some("refutation_running") {
+            ref1_settled = polled;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(ref1_settled["candidates"][0]["verdict"], "proceed");
+
+    handle.set_test_improvement_reviewer_runner(Some(std::sync::Arc::new(R2ReviewerRunner {
+        reply: json!({
+            "verdict": "proceed",
+            "checks": ["evidence_refs", "scope_check", "report_consistency", "head_commit"],
+            "evidenceRefs": ["deleg-real-1"]
+        })
+        .to_string(),
+    })));
+    let (st_ok_ref2, ok_ref2) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}/refute"),
+        Some(json!({
+            "candidateId": "cand-2",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-r2-ok-ref2"
+        })),
+    )
+    .await;
+    assert_eq!(st_ok_ref2, StatusCode::ACCEPTED, "{ok_ref2}");
+
+    let mut ref2_settled = Value::Null;
+    for _ in 0..80 {
+        let (_, polled) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}"),
+            None,
+        )
+        .await;
+        if polled["candidates"][1]["reasonCode"].as_str() != Some("refutation_running") {
+            ref2_settled = polled;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(ref2_settled["candidates"][1]["verdict"], "proceed");
+
+    fs::write(proj_a_dir.join("a.txt"), "moved\n").expect("write moved");
+    run_git(&proj_a_dir, &["add", "a.txt"]);
+    run_git(&proj_a_dir, &["commit", "-m", "move-head-after-proceed"]);
+
+    let db_path_del_ev = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_path_del_ev, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "DELETE FROM bot_chat_messages WHERE message_id = 'msg-tool-r2'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("delete tool evidence msg");
+    })
+    .await
+    .expect("join delete tool msg");
+
+    let (st_stale_get, stale_get) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_a}/self-improvement/reports/{ok_rid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_stale_get, StatusCode::OK, "{stale_get}");
+    assert_eq!(stale_get["candidates"][0]["verdict"], "needs_check");
+    assert_eq!(
+        stale_get["candidates"][0]["reasonCode"],
+        "source_evidence_deleted"
+    );
+    assert_eq!(stale_get["candidates"][1]["verdict"], "needs_check");
+    assert_eq!(stale_get["candidates"][1]["reasonCode"], "stale_base_sha");
+
+    struct ScriptedProposalRunner {
+        report: af_protocol::project_improvement::ImprovementReport,
+    }
+    impl ImprovementProposalRunner for ScriptedProposalRunner {
+        fn run_proposal<'a>(
+            &'a self,
+            _bot_id: &'a str,
+            _project_id: &'a str,
+            _conversation_id: &'a str,
+            proposal_turn_id: &'a str,
+            _prompt: &'a str,
+            _timeout: Duration,
+        ) -> ProposalTurnFuture<'a> {
+            let turn_id = proposal_turn_id.to_string();
+            let report = self.report.clone();
+            Box::pin(async move {
+                Ok(ProposalTurnResult {
+                    proposal_turn_id: turn_id,
+                    report,
+                })
+            })
+        }
+    }
+
+    let prop_report: af_protocol::project_improvement::ImprovementReport =
+        serde_json::from_value(valid_r2_report.clone()).expect("parse report");
+    let (st_http_prop, http_prop_res) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_a}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop",
+            "conversationId": "conv-r2",
+            "clientMessageId": "cm-r3-http-proposal-turn",
+            "report": {
+                "source": "proposal_turn",
+                "prompt": "inspect repo for bottlenecks"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_http_prop, StatusCode::BAD_REQUEST, "{http_prop_res}");
+    assert_eq!(http_prop_res["error"]["code"], "invalid_request");
+
+    let prop_db = af_desk_db::DeskDb::open(&db_path, None).expect("open db");
+    let prop_db_arc = std::sync::Arc::new(prop_db);
+    let prop_state = std::sync::Arc::new(af_desk_server::routes_batch3::Batch3State::default());
+    *prop_state
+        .test_improvement_proposal_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(std::sync::Arc::new(ScriptedProposalRunner {
+        report: prop_report,
+    }));
+    let prop_rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
+    let (prop_resp, executed_turn_id) = run_proposal_turn_for_report(
+        std::sync::Arc::clone(&prop_db_arc),
+        prop_state,
+        prop_rt,
+        data_dir.clone(),
+        &project_a,
+        "bot-prop",
+        "conv-r2",
+        "cm-r2-proposal-turn",
+        "inspect repo",
+    )
+    .await
+    .expect("run proposal turn");
+    let db_prop_check = af_desk_db::DeskDb::open(&db_path, None).expect("open db");
+    let stored_prop = db_prop_check
+        .get_improvement_report(&project_a, &prop_resp.report_id)
+        .expect("get proposal report");
+    assert_eq!(
+        stored_prop.proposal_turn_id.as_deref(),
+        Some(executed_turn_id.as_str())
+    );
+    assert_eq!(
+        stored_prop.candidates[0].proposal_turn_id.as_deref(),
+        Some(executed_turn_id.as_str())
+    );
+    let stored_struct = db_prop_check
+        .get_improvement_report(&project_a, &ok_rid)
+        .expect("get structured report");
+    assert_eq!(stored_struct.source_kind, "structured");
+    assert_eq!(stored_struct.proposal_turn_id, None);
+
+    handle.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}

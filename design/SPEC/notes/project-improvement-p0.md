@@ -345,7 +345,7 @@ P0-04까지는 대화에 넣은 수치를 참고만 한다. P0-05부터 앱이 �
 |---|---|
 | 공통 형식과 기능 표지 | `server-rs/crates/af-protocol/src/project_improvement.rs`, `server-rs/crates/af-protocol/src/capabilities.rs`, `server-rs/crates/af-desk-server/src/capability/bots.rs` |
 | 서버 | `server-rs/crates/af-desk-server/src/self_improvement/mod.rs`, 신규 `server-rs/crates/af-desk-server/src/self_improvement/project_improvement.rs`, `server-rs/crates/af-desk-server/src/bot_chat_runner.rs`, `server-rs/crates/af-desk-server/src/bot_shared.rs` |
-| 저장 | 신규 `server-rs/crates/af-desk-db/migrations/20261229010000_project_improvement_evidence/migration.sql`, `server-rs/crates/af-desk-db-bots/src/write_bots.rs`, `server-rs/crates/af-desk-db/src/write_bots.rs` |
+| 저장 | 신규 `server-rs/crates/af-desk-db/migrations/20261229020000_project_improvement_evidence/migration.sql`, `server-rs/crates/af-desk-db-bots/src/write_bots.rs`, `server-rs/crates/af-desk-db/src/write_bots.rs` |
 | 웹 계약과 대화 | `server-rs/crates/af-desk-tools/src/ts_contracts.rs`, 생성물 `app/apps/web/src/generated/contracts/bots.ts`, `app/apps/web/src/generated/contracts/capabilities.ts`, `app/apps/web/src/generated/contracts/index.ts`, `app/apps/web/src/components/bots/bots-api.ts`, `app/apps/web/src/components/bots/bot-workspace.tsx`, `app/apps/web/src/lib/i18n/messages/ko-pages.ts`, `app/apps/web/src/lib/i18n/messages/en-pages.ts` |
 | 시험 | `server-rs/crates/af-desk-server/tests/self_improvement_api.rs`, `app/apps/web/e2e/bots-nara-list.spec.ts` |
 

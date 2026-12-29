@@ -995,6 +995,10 @@ pub struct BotChatTurn {
 }
 
 impl BotChatTurn {
+    pub fn direct_cwd(&self) -> Option<&Path> {
+        self.direct_cwd.as_deref()
+    }
+
     fn is_deep_drill(&self) -> bool {
         self.bot["executionMode"] == REWRITE_AND_EXECUTE
     }
