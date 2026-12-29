@@ -1135,6 +1135,21 @@ pub async fn try_handle_batch3_with_headers(
     headers: Option<&http::HeaderMap>,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
+    Box::pin(try_handle_batch3_with_headers_inner(
+        method,
+        decoded_path,
+        headers,
+        ctx,
+    ))
+    .await
+}
+
+async fn try_handle_batch3_with_headers_inner(
+    method: &Method,
+    decoded_path: &str,
+    headers: Option<&http::HeaderMap>,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
     let trimmed = decoded_path.strip_prefix("/api")?;
 
     if personal_management::matches(method, decoded_path) {
