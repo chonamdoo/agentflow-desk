@@ -137,6 +137,40 @@ class UnifiedConnections3TabTest {
         assertTrue(gmailSend.canApproveSend)
         assertTrue(canApproveOutgoingSend(ServiceEntry("Gmail", ServiceGroup.MAIL, account = gmailSendAccount, kind = ExternalConnectorKind.GMAIL)))
 
+        val gmailEmptyScopesAccount = gmailReadOnlyAccount.copy(
+            id = "gmail-empty-scopes",
+            scopes = persistentListOf(),
+        )
+        val gmailEmptyScopesEntry = ServiceEntry("Gmail", ServiceGroup.MAIL, account = gmailEmptyScopesAccount, kind = ExternalConnectorKind.GMAIL)
+        val gmailEmptyScopes = channelCapabilityFor(ExternalConnectorKind.GMAIL, gmailEmptyScopesAccount)
+        assertEquals("읽기 · 검색 전용 · 발송 권한 없음", gmailEmptyScopes.summaryKo)
+        assertEquals("읽기 · 검색 전용 · 발송 권한 없음", gmailEmptyScopesEntry.detail)
+        assertFalse(gmailEmptyScopes.canApproveSend)
+        assertFalse(gmailEmptyScopes.supportsOutboundSend)
+        assertFalse(gmailEmptyScopesEntry.canApproveSend)
+        assertFalse(canApproveOutgoingSend(gmailEmptyScopesEntry))
+
+        val gmailInvalidScopeAccount = gmailReadOnlyAccount.copy(
+            id = "gmail-invalid-scope",
+            scopes = persistentListOf("https://mail.google.com.invalid"),
+        )
+        val gmailInvalidScopeEntry = ServiceEntry("Gmail", ServiceGroup.MAIL, account = gmailInvalidScopeAccount, kind = ExternalConnectorKind.GMAIL)
+        val gmailInvalidScope = channelCapabilityFor(ExternalConnectorKind.GMAIL, gmailInvalidScopeAccount)
+        assertEquals("읽기 · 검색 전용 · 발송 권한 없음", gmailInvalidScope.summaryKo)
+        assertFalse(gmailInvalidScope.canApproveSend)
+        assertFalse(gmailInvalidScope.supportsOutboundSend)
+        assertFalse(canApproveOutgoingSend(gmailInvalidScopeEntry))
+
+        val gmailFullScopeAccount = gmailReadOnlyAccount.copy(
+            id = "gmail-full-scope",
+            scopes = persistentListOf("https://mail.google.com/"),
+        )
+        val gmailFullScope = channelCapabilityFor(ExternalConnectorKind.GMAIL, gmailFullScopeAccount)
+        assertEquals("읽기 · 검색 · 승인 후 답장 발송", gmailFullScope.summaryKo)
+        assertTrue(gmailFullScope.canApproveSend)
+        assertTrue(gmailFullScope.supportsOutboundSend)
+        assertTrue(canApproveOutgoingSend(ServiceEntry("Gmail", ServiceGroup.MAIL, account = gmailFullScopeAccount, kind = ExternalConnectorKind.GMAIL)))
+
         val imap = channelCapabilityFor(ExternalConnectorKind.IMAP_SMTP)
         assertEquals("읽기 전용 · SMTP 발송 미지원", imap.summaryKo)
         assertTrue(imap.canRead)

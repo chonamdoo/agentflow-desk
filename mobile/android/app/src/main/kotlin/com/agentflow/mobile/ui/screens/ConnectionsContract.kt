@@ -56,6 +56,8 @@ internal fun mcpBotScopeLabel(targetBotIds: List<String>): String =
     mcpBotScopeLabel(targetBotIds.size)
 
 private val gmailSendScopes = setOf(
+    "https://mail.google.com/",
+    "https://mail.google.com",
     "https://www.googleapis.com/auth/gmail.send",
     "https://www.googleapis.com/auth/gmail.compose",
     "https://www.googleapis.com/auth/gmail.modify",
@@ -63,10 +65,9 @@ private val gmailSendScopes = setOf(
 )
 
 internal fun gmailHasSendPermission(account: ConnectorHealthSummary?): Boolean {
-    if (account == null || account.scopes.isEmpty()) return true
+    if (account == null) return true
     return account.scopes.any { scope ->
-        val normalized = scope.trim().lowercase(Locale.ROOT)
-        normalized in gmailSendScopes || normalized.startsWith("https://mail.google.com")
+        scope.trim().lowercase(Locale.ROOT) in gmailSendScopes
     }
 }
 
