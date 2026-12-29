@@ -1378,6 +1378,11 @@ public struct ProjectSessionView: View {
             case .busy:
                 return disconnected ? .interrupted(message: nil) : .busy
             case .done:
+                if let anchorId = entry.anchorMessageId,
+                   let latestId = state.messages.last?.id,
+                   latestId != anchorId {
+                    return nil
+                }
                 return isTurnInFlight ? nil : .done
             case .failed(let message):
                 return .failed(message: message)

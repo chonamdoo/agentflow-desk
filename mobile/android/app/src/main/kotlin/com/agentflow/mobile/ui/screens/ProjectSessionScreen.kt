@@ -1010,11 +1010,17 @@ fun ProjectSessionScreen(
                 ),
         )
         }
+        val latestMessageId = state.messages.lastOrNull()?.messageId
+        val isStaleDone = state.compaction.phase == SessionCompactionPhase.DONE &&
+            state.compaction.anchorMessageId != null &&
+            latestMessageId != null &&
+            latestMessageId != state.compaction.anchorMessageId
         val compactionPhase = when (state.compaction.phase) {
             SessionCompactionPhase.IDLE -> NaraCompactionPhase.IDLE
             SessionCompactionPhase.BUSY ->
                 if (effectiveOffline) NaraCompactionPhase.INTERRUPTED else NaraCompactionPhase.BUSY
-            SessionCompactionPhase.DONE -> NaraCompactionPhase.DONE
+            SessionCompactionPhase.DONE ->
+                if (isStaleDone) NaraCompactionPhase.IDLE else NaraCompactionPhase.DONE
             SessionCompactionPhase.FAILED -> NaraCompactionPhase.FAILED
             SessionCompactionPhase.INTERRUPTED -> NaraCompactionPhase.INTERRUPTED
         }

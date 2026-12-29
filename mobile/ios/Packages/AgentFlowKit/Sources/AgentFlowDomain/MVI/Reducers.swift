@@ -3204,10 +3204,16 @@ public enum SessionCompactionPhase: Sendable, Equatable {
 public struct SessionCompactionStatus: Sendable, Equatable {
     public var phase: SessionCompactionPhase
     public var focus: String?
+    public var anchorMessageId: String?
 
-    public init(phase: SessionCompactionPhase, focus: String? = nil) {
+    public init(
+        phase: SessionCompactionPhase,
+        focus: String? = nil,
+        anchorMessageId: String? = nil
+    ) {
         self.phase = phase
         self.focus = focus
+        self.anchorMessageId = anchorMessageId
     }
 }
 
@@ -3887,14 +3893,6 @@ public struct ProjectSessionReducer: MviReducer {
             next.isLoading = false
             next.errorMessage = message
             next.isOffline = UserFacingCopy.isConnectionErrorMessage(message)
-            if next.isOffline,
-               !next.sessionId.isEmpty,
-               case .busy = next.compactionStatusBySessionId[next.sessionId]?.phase {
-                next.compactionStatusBySessionId[next.sessionId] = SessionCompactionStatus(
-                    phase: .interrupted(message: nil),
-                    focus: next.compactionStatusBySessionId[next.sessionId]?.focus
-                )
-            }
             if next.hasPendingResync, !next.sessionId.isEmpty {
                 next.hasPendingResync = false
                 next.loadGeneration += 1
@@ -4590,9 +4588,11 @@ public struct ProjectSessionReducer: MviReducer {
             if case .busy(let pendingToken) = next.compactionStatusBySessionId[compactedSessionId]?.phase,
                pendingToken == sendToken {
                 let focus = next.compactionStatusBySessionId[compactedSessionId]?.focus
+                let anchorMessageId = next.sessionId == compactedSessionId ? next.messages.last?.id : nil
                 next.compactionStatusBySessionId[compactedSessionId] = SessionCompactionStatus(
                     phase: .done,
-                    focus: focus
+                    focus: focus,
+                    anchorMessageId: anchorMessageId
                 )
             }
             guard next.sessionId == compactedSessionId, next.activeSendToken == sendToken else {

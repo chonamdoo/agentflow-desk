@@ -221,6 +221,27 @@ describe("compaction status store and bar", () => {
       ).phase,
     ).toBe("idle");
 
+    expect(
+      resolveEffectiveCompactionStatus(
+        useCompactionStatusStore.getState().bySession["sess-c"],
+        {
+          ...baseTranscript,
+          turns: {
+            "turn-2": {
+              id: "turn-2",
+              threadId: "th-1",
+              status: "running",
+              startedAt: "2026-12-29T00:00:00Z",
+              completedAt: null,
+              error: null,
+              kind: "compact",
+            },
+          },
+        },
+        "th-1",
+      ).phase,
+    ).toBe("busy");
+
     store.recordRefusal("sess-offline", "offline");
     expect(useCompactionStatusStore.getState().bySession["sess-offline"]).toMatchObject({
       phase: "failed",

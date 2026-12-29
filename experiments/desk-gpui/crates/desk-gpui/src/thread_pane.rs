@@ -2609,6 +2609,7 @@ struct CompactionStatusState {
     request_seq: u64,
     phase: CompactionPhase,
     expanded: bool,
+    anchor_item_id: Option<String>,
 }
 
 pub fn resolve_floating_dock_mode(
@@ -4978,6 +4979,7 @@ impl ThreadPane {
                 request_seq,
                 phase: CompactionPhase::Busy,
                 expanded: false,
+                anchor_item_id: None,
             },
         );
         self.error_message = None;
@@ -5008,12 +5010,17 @@ impl ThreadPane {
                 Some(err) => CompactionPhase::Failed(err),
                 None => CompactionPhase::Done,
             };
+            let anchor_item_id = (matches!(phase, CompactionPhase::Done)
+                && self.session_id.as_deref() == Some(session_id))
+            .then(|| self.items.last().map(|it| it.id.clone()))
+            .flatten();
             self.compact_status_sessions.insert(
                 session_id.to_string(),
                 CompactionStatusState {
                     request_seq,
                     phase,
                     expanded: false,
+                    anchor_item_id,
                 },
             );
         }
@@ -5027,6 +5034,13 @@ impl ThreadPane {
     ) -> Option<gpui::AnyElement> {
         let sid = self.session_id.as_deref()?;
         let status = self.compact_status_sessions.get(sid)?;
+        if matches!(status.phase, CompactionPhase::Done)
+            && let (Some(anchor_id), Some(latest_item)) =
+                (status.anchor_item_id.as_deref(), self.items.last())
+            && latest_item.id != anchor_id
+        {
+            return None;
+        }
         let is_ko = matches!(
             self.display_lang,
             crate::ui_components::nara::NaraDisplayLang::Ko
@@ -6445,7 +6459,7 @@ impl ThreadPane {
                     )
                 });
             let target_w = if has_unread {
-                space::S8U + space::S8U
+                space::S8U + space::S8U + space::S4U
             } else {
                 space::S8U
             };
@@ -6462,9 +6476,12 @@ impl ThreadPane {
                     Animation::new(crate::theme::motion::DUR_2)
                         .with_easing(crate::theme::motion::spring_ease_out),
                     move |this, delta| {
-                        this.ml(px(gap_px * delta))
-                            .w(px(target_w * delta))
-                            .opacity(delta)
+                        let base = this.ml(px(gap_px * delta)).opacity(delta);
+                        if has_unread && delta >= 1.0 {
+                            base
+                        } else {
+                            base.w(px(target_w * delta))
+                        }
                     },
                 )
         });

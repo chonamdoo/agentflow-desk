@@ -146,10 +146,11 @@ export function resolveEffectiveCompactionStatus(
     return offline ? { ...entry, phase: "interrupted" } : entry;
   }
 
+  let activeEntry = entry;
   if (entry && entry.phase === "done") {
     const latestTurnId = latestTurnIdOf(transcript, threadId);
     if (latestTurnId && entry.anchorTurnId !== null && latestTurnId !== entry.anchorTurnId) {
-      return IDLE_ENTRY;
+      activeEntry = undefined;
     }
   }
 
@@ -162,40 +163,40 @@ export function resolveEffectiveCompactionStatus(
       if (turn.status === "running") {
         return {
           phase: offline ? "interrupted" : "busy",
-          requestSeq: entry?.requestSeq ?? 0,
+          requestSeq: activeEntry?.requestSeq ?? 0,
           error: null,
-          focus: entry?.focus ?? null,
-          anchorTurnId: entry?.anchorTurnId ?? null,
+          focus: activeEntry?.focus ?? null,
+          anchorTurnId: activeEntry?.anchorTurnId ?? null,
         };
       }
       if (!isLastTurn) break;
-      if (entry && (entry.phase === "failed" || entry.phase === "interrupted")) {
-        return entry;
+      if (activeEntry && (activeEntry.phase === "failed" || activeEntry.phase === "interrupted")) {
+        return activeEntry;
       }
       if (turn.status === "failed") {
         return {
           phase: "failed",
-          requestSeq: entry?.requestSeq ?? 0,
-          error: turn.error?.message ?? entry?.error ?? null,
-          focus: entry?.focus ?? null,
-          anchorTurnId: entry?.anchorTurnId ?? null,
+          requestSeq: activeEntry?.requestSeq ?? 0,
+          error: turn.error?.message ?? activeEntry?.error ?? null,
+          focus: activeEntry?.focus ?? null,
+          anchorTurnId: activeEntry?.anchorTurnId ?? null,
         };
       }
       if (turn.status === "interrupted") {
         return {
           phase: "interrupted",
-          requestSeq: entry?.requestSeq ?? 0,
-          error: turn.error?.message ?? entry?.error ?? null,
-          focus: entry?.focus ?? null,
-          anchorTurnId: entry?.anchorTurnId ?? null,
+          requestSeq: activeEntry?.requestSeq ?? 0,
+          error: turn.error?.message ?? activeEntry?.error ?? null,
+          focus: activeEntry?.focus ?? null,
+          anchorTurnId: activeEntry?.anchorTurnId ?? null,
         };
       }
       if (turn.status === "completed") {
         return {
           phase: "done",
-          requestSeq: entry?.requestSeq ?? 0,
+          requestSeq: activeEntry?.requestSeq ?? 0,
           error: null,
-          focus: entry?.focus ?? null,
+          focus: activeEntry?.focus ?? null,
           anchorTurnId: turn.id,
         };
       }
@@ -203,7 +204,7 @@ export function resolveEffectiveCompactionStatus(
     }
   }
 
-  return entry ?? IDLE_ENTRY;
+  return activeEntry ?? IDLE_ENTRY;
 }
 
 export function isCompactionRetryAllowed({

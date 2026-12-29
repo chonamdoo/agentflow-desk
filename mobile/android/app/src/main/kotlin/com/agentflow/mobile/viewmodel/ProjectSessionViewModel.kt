@@ -207,6 +207,7 @@ data class SessionCompactionUiState(
     val error: String? = null,
     val focus: String? = null,
     val requestSeq: Long = 0L,
+    val anchorMessageId: String? = null,
 )
 
 @Immutable
@@ -2430,11 +2431,15 @@ class ProjectSessionViewModel internal constructor(
             requestCompact(current, sentText, compactFocus, providers)
             return
         }
-        if (current.composerNotice != null || (current.compaction.phase != SessionCompactionPhase.IDLE && current.compaction.phase != SessionCompactionPhase.BUSY)) {
-            compactionBySession.remove(current.sessionId)
+        val clearNotice = current.composerNotice != null
+        val clearCompaction =
+            current.compaction.phase != SessionCompactionPhase.IDLE &&
+                current.compaction.phase != SessionCompactionPhase.BUSY
+        if (clearNotice || clearCompaction) {
+            if (clearCompaction) compactionBySession.remove(current.sessionId)
             mutableState.value = current.copy(
-                composerNotice = null,
-                compaction = SessionCompactionUiState(),
+                composerNotice = if (clearNotice) null else current.composerNotice,
+                compaction = if (clearCompaction) SessionCompactionUiState() else current.compaction,
             )
         }
         val pending = mutableState.value
@@ -2560,8 +2565,18 @@ class ProjectSessionViewModel internal constructor(
             }
             if (currentHostSessionKey(sessionId) != hostSessionKey) return@launch
             if (compactionBySession[sessionId]?.requestSeq != requestSeq) return@launch
+            val latest = mutableState.value
             val nextState = if (result.isSuccess) {
-                busyState.copy(phase = SessionCompactionPhase.DONE, error = null)
+                val anchorId = if (latest.sessionId == sessionId) {
+                    latest.messages.lastOrNull()?.messageId
+                } else {
+                    null
+                }
+                busyState.copy(
+                    phase = SessionCompactionPhase.DONE,
+                    error = null,
+                    anchorMessageId = anchorId,
+                )
             } else {
                 busyState.copy(
                     phase = SessionCompactionPhase.FAILED,
@@ -2569,7 +2584,6 @@ class ProjectSessionViewModel internal constructor(
                 )
             }
             compactionBySession[sessionId] = nextState
-            val latest = mutableState.value
             if (latest.sessionId != sessionId) {
                 if (sentText != null) {
                     val saved = draftsBySessionId[sessionId]
