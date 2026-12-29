@@ -76,6 +76,7 @@ fn same_dir(left: &Path, right: &Path) -> bool {
 pub struct LoginDirs {
     key_stores: Vec<PathBuf>,
     account_roots: Vec<PathBuf>,
+    custom_config_dirs: Vec<PathBuf>,
     own: Vec<PathBuf>,
 }
 
@@ -91,12 +92,23 @@ impl LoginDirs {
                 account_roots.push(root);
             }
         }
+        let home_dir = crate::agy_account::resolve_user_home_dir(data_dir);
+        let mut custom_config_dirs = Vec::new();
+        for cfg_dir in
+            crate::providers::runtime_settings::configured_config_dirs(data_dir, &home_dir)
+        {
+            let root = resolved(&cfg_dir);
+            if !account_roots.contains(&root) && !custom_config_dirs.contains(&root) {
+                custom_config_dirs.push(root);
+            }
+        }
         Self {
             key_stores: std::iter::once(VAULT_DIR)
                 .chain(KEY_FILES)
                 .map(|name| resolved(&data_dir.join(name)))
                 .collect(),
             account_roots,
+            custom_config_dirs,
             own: Vec::new(),
         }
     }
@@ -115,7 +127,11 @@ impl LoginDirs {
         let is_account_dir = dir
             .parent()
             .is_some_and(|parent| self.account_roots.iter().any(|root| same_dir(root, parent)));
-        if is_account_dir && !self.own.contains(&dir) {
+        let is_custom_config_dir = self
+            .custom_config_dirs
+            .iter()
+            .any(|cfg| same_dir(cfg, &dir));
+        if (is_account_dir || is_custom_config_dir) && !self.own.contains(&dir) {
             self.own.push(dir);
         }
         self
@@ -125,6 +141,7 @@ impl LoginDirs {
         self.key_stores
             .iter()
             .chain(&self.account_roots)
+            .chain(&self.custom_config_dirs)
             .map(PathBuf::as_path)
     }
 
@@ -134,6 +151,11 @@ impl LoginDirs {
 
     pub fn closed(&self) -> Vec<PathBuf> {
         let mut closed = self.key_stores.clone();
+        for cfg in &self.custom_config_dirs {
+            if !self.own.iter().any(|own| same_dir(own, cfg)) {
+                closed.push(cfg.clone());
+            }
+        }
         for root in &self.account_roots {
             if !self
                 .own
@@ -276,6 +298,19 @@ impl LoginGuard {
         }
         for root in LoginDirs::for_data_dir(data_dir).roots() {
             let dir = normalize_slash_path(&root.to_string_lossy());
+            if !resolved_dirs.contains(&dir) {
+                resolved_dirs.push(dir);
+            }
+        }
+        let runtime_home = home
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| crate::agy_account::resolve_user_home_dir(data_dir));
+        for cfg_dir in
+            crate::providers::runtime_settings::configured_config_dirs(data_dir, &runtime_home)
+        {
+            let dir = normalize_slash_path(&cfg_dir.to_string_lossy());
             if !resolved_dirs.contains(&dir) {
                 resolved_dirs.push(dir);
             }

@@ -38,9 +38,21 @@ function makeResponse() {
           envVarsSupported: true,
         },
         reservedEnvVars: ["CODEX_HOME", "HOME", "PATH"],
-        global: { command: null, configDir: null, args: [], env: {} },
+        global: {
+          command: null,
+          configDir: null,
+          args: [],
+          env: { GLOBAL_ONLY: "yes" },
+          unsetEnv: [],
+        },
         projectOverride: null,
-        effective: { command: null, configDir: null, args: [], env: {} },
+        effective: {
+          command: null,
+          configDir: null,
+          args: [],
+          env: { GLOBAL_ONLY: "yes" },
+          unsetEnv: [],
+        },
         accounts: [
           {
             id: "acc-work",
@@ -49,6 +61,15 @@ function makeResponse() {
             profileDir: "profiles/acc-work",
             defaultProfileDir: "profiles/acc-work",
             effectiveProfileDir: "profiles/acc-work",
+            exactProfileDirRequired: false,
+          },
+          {
+            id: "acc-host",
+            displayName: "기본",
+            profileIsolation: "host_default",
+            profileDir: null,
+            defaultProfileDir: "profiles/acc-host",
+            effectiveProfileDir: "profiles/acc-host",
             exactProfileDirRequired: false,
           },
         ],
@@ -70,9 +91,9 @@ function makeResponse() {
           envVarsSupported: true,
         },
         reservedEnvVars: ["AGY_HOME", "HOME", "PATH"],
-        global: { command: null, configDir: null, args: [], env: {} },
+        global: { command: null, configDir: null, args: [], env: {}, unsetEnv: [] },
         projectOverride: null,
-        effective: { command: null, configDir: null, args: [], env: {} },
+        effective: { command: null, configDir: null, args: [], env: {}, unsetEnv: [] },
         accounts: [
           {
             id: "acc-agy-1",
@@ -110,7 +131,7 @@ describe("ProviderRuntimeSettings", () => {
     vi.clearAllMocks();
   });
 
-  it("blocks reserved and secret env vars and disables unsupported provider fields", async () => {
+  it("blocks reserved and secret env vars and disables unsupported or non-isolated fields", async () => {
     fetchHandler = (url) => {
       if (url.includes("/runtime-settings/validate")) {
         return new Response(
@@ -136,6 +157,13 @@ describe("ProviderRuntimeSettings", () => {
       false,
     );
     expect((screen.getByTestId("runtime-args-input") as HTMLInputElement).disabled).toBe(false);
+
+    fireEvent.change(screen.getByTestId("runtime-account-select"), {
+      target: { value: "acc-host" },
+    });
+    expect((screen.getByTestId("runtime-account-dir-input") as HTMLInputElement).disabled).toBe(
+      true,
+    );
 
     fireEvent.click(screen.getByTestId("runtime-env-add-btn"));
     fireEvent.change(screen.getByTestId("runtime-env-key-input"), {
@@ -169,8 +197,21 @@ describe("ProviderRuntimeSettings", () => {
     });
   });
 
-  it("shows server conflict issues and prevents saving", async () => {
-    fetchHandler = (url) => {
+  it("shows server conflict issues, prevents saving, and sends host scope on reset", async () => {
+    const deleteUrls: string[] = [];
+    fetchHandler = (url, init) => {
+      if (init?.method === "DELETE") {
+        deleteUrls.push(url);
+        return new Response(
+          JSON.stringify({
+            reset: true,
+            host: { hostKind: "local_mac", hostId: "mac-test-1", supportsLocalPaths: true },
+            project: null,
+            provider: makeResponse().providers[0],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
       if (url.includes("/runtime-settings/validate")) {
         return new Response(
           JSON.stringify({
@@ -207,5 +248,12 @@ describe("ProviderRuntimeSettings", () => {
       );
     });
     expect((screen.getByTestId("runtime-save-btn") as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(screen.getByTestId("runtime-reset-btn"));
+    await waitFor(() => {
+      expect(deleteUrls.length).toBe(1);
+    });
+    expect(deleteUrls[0]).toContain("hostKind=local_mac");
+    expect(deleteUrls[0]).toContain("hostId=mac-test-1");
   });
 });

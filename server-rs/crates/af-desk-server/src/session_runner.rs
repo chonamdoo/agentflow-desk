@@ -12191,12 +12191,25 @@ pub fn spawn_session_turn_with_provenance(
                 model: effective_session_model.as_deref(),
             },
         );
+        let runtime_launch_override = crate::providers::runtime_settings::resolve_runtime_launch(
+            &data_dir,
+            &crate::agy_account::resolve_user_home_dir(&data_dir),
+            provider,
+            session.project_id.as_deref(),
+        );
+        let apply_runtime_launch = |transport: crate::providers::TurnTransport| {
+            let traced = transport.with_trace(&trace);
+            match runtime_launch_override.as_ref() {
+                Some(rt) => traced.with_runtime_launch(rt),
+                None => traced,
+            }
+        };
         let recall_enabled = crate::approved_recall::approved_recall_enabled(&data_dir);
         let memory_free_transport = (recall_enabled && !is_queued_recovery)
             .then(|| {
                 launch_session_turn(&effective_prompt)
                     .ok()
-                    .map(|transport| transport.with_trace(&trace))
+                    .map(&apply_runtime_launch)
             })
             .flatten();
         let recall_plan = crate::approved_recall::RecallLaunchPlan::freeze(
@@ -12221,22 +12234,10 @@ pub fn spawn_session_turn_with_provenance(
                 has_one_shot_quotes || turn_material.is_some(),
             )
         });
-        let runtime_launch_override = crate::providers::runtime_settings::resolve_runtime_launch(
-            &data_dir,
-            &crate::agy_account::resolve_user_home_dir(&data_dir),
-            provider,
-            session.project_id.as_deref(),
-        );
         let launched_transport = match launch_session_turn(
             first_launch_prompt.as_deref().unwrap_or(&effective_prompt),
         ) {
-            Ok(transport) => {
-                let traced = transport.with_trace(&trace);
-                match runtime_launch_override.as_ref() {
-                    Some(rt) => traced.with_runtime_launch(rt),
-                    None => traced,
-                }
-            }
+            Ok(transport) => apply_runtime_launch(transport),
             Err(err) => {
                 if let Some(active_mcp) = session_work_items_mcp {
                     active_mcp.close().await;
@@ -12482,6 +12483,10 @@ pub fn spawn_session_turn_with_provenance(
                                 },
                             )
                             .ok()
+                            .map(|transport| match runtime_launch_override.as_ref() {
+                                Some(rt) => transport.with_runtime_launch(rt),
+                                None => transport,
+                            })
                     },
                 );
                 if let Some(fallback_transport) = maybe_fallback_transport {

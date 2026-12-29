@@ -94,6 +94,11 @@ pub(crate) fn deny_login_dirs(args: &mut Vec<String>, run: &LoginDenyRun<'_>) ->
 }
 
 impl ProviderAdapter for GrokAdapter {
+    const RUNTIME_SAFE_ARGS: &'static [super::runtime_settings::AllowedArgRule] = &[
+        super::runtime_settings::AllowedArgRule::Bool("--verbose"),
+        super::runtime_settings::AllowedArgRule::Bool("--disable-web-search"),
+        super::runtime_settings::AllowedArgRule::Bool("--no-subagents"),
+    ];
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
         af_protocol::session_todos::TodoTrackingCapability {

@@ -337,7 +337,8 @@ impl ProviderCli {
         data_dir: &Path,
         cwd: &Path,
     ) -> Result<Self, CliTurnError> {
-        Self::resolve_for_project(state, provider, data_dir, cwd, None)
+        let desc = provider.descriptor();
+        Self::resolve_named(state, desc.id, desc.binary_name, data_dir, cwd)
     }
 
     pub fn resolve_for_project(

@@ -6,7 +6,6 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { providerAccountsKey } from "@/lib/api/provider-accounts-api";
 import {
@@ -27,6 +26,7 @@ interface DraftState {
   configDir: string;
   argsText: string;
   env: Array<[string, string]>;
+  unsetEnv: string[];
   accountDirs: Record<string, string>;
 }
 
@@ -40,16 +40,19 @@ function hostKindLabel(hostKind: string): string {
 }
 
 function buildDraftFromProvider(entry: RuntimeProviderEntry, isProjectScope: boolean): DraftState {
-  const source = isProjectScope ? (entry.projectOverride ?? entry.effective) : entry.global;
+  const source = isProjectScope ? entry.projectOverride : entry.global;
   const accountDirs: Record<string, string> = {};
   for (const acc of entry.accounts) {
-    accountDirs[acc.id] = acc.profileDir ?? "";
+    if (acc.profileIsolation === "isolated_dir") {
+      accountDirs[acc.id] = acc.profileDir ?? "";
+    }
   }
   return {
-    command: source.command ?? "",
-    configDir: source.configDir ?? "",
-    argsText: (source.args ?? []).join(" "),
-    env: Object.entries(source.env ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+    command: source?.command ?? "",
+    configDir: source?.configDir ?? "",
+    argsText: (source?.args ?? []).join(" "),
+    env: Object.entries(source?.env ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+    unsetEnv: [...(source?.unsetEnv ?? [])].sort((a, b) => a.localeCompare(b)),
     accountDirs,
   };
 }
@@ -63,6 +66,7 @@ function splitArgsTokens(raw: string): string[] {
 function toPayload(
   entry: RuntimeProviderEntry,
   draft: DraftState,
+  baseline: DraftState,
   projectId: string | null,
   hostKind: string,
   hostId: string,
@@ -74,7 +78,12 @@ function toPayload(
   }
   const accountDirs: Record<string, string> = {};
   for (const acc of entry.accounts) {
-    accountDirs[acc.id] = (draft.accountDirs[acc.id] ?? "").trim();
+    if (acc.profileIsolation !== "isolated_dir") continue;
+    const nextDir = (draft.accountDirs[acc.id] ?? "").trim();
+    const prevDir = (baseline.accountDirs[acc.id] ?? "").trim();
+    if (nextDir !== prevDir) {
+      accountDirs[acc.id] = nextDir;
+    }
   }
   return {
     providerId: entry.providerId,
@@ -85,12 +94,12 @@ function toPayload(
     configDir: draft.configDir.trim() || null,
     args: splitArgsTokens(draft.argsText),
     env,
+    unsetEnv: projectId ? draft.unsetEnv : [],
     accountDirs,
   };
 }
 
 export function ProviderRuntimeSettings() {
-  const client = useClient();
   const queryClient = useQueryClient();
   const projects = useOptionalSnapshotData((s) => s.projects, [] as Project[]);
   const activeProjects = useMemo(() => projects.filter((p) => !p.archivedAt), [projects]);
@@ -114,6 +123,7 @@ export function ProviderRuntimeSettings() {
     configDir: "",
     argsText: "",
     env: [],
+    unsetEnv: [],
     accountDirs: {},
   });
   const [baselineKey, setBaselineKey] = useState<string>("");
@@ -122,7 +132,6 @@ export function ProviderRuntimeSettings() {
   const [addingEnv, setAddingEnv] = useState(false);
   const [envKey, setEnvKey] = useState("");
   const [envValue, setEnvValue] = useState("");
-  const [accountSaving, setAccountSaving] = useState(false);
   const validationSeqRef = useRef(0);
   const validationTimerRef = useRef<number | null>(null);
 
@@ -163,6 +172,14 @@ export function ProviderRuntimeSettings() {
     return JSON.stringify(draft) !== JSON.stringify(serverBaseline);
   }, [draft, serverBaseline]);
 
+  const inheritedGlobalEnvEntries = useMemo(() => {
+    if (!activeProvider || projectId === null) return [];
+    const localKeys = new Set(draft.env.map(([k]) => k));
+    return Object.entries(activeProvider.global.env ?? {})
+      .filter(([k]) => !localKeys.has(k))
+      .sort(([a], [b]) => a.localeCompare(b));
+  }, [activeProvider, draft.env, projectId]);
+
   const envKeyTrimmed = envKey.trim();
   const envIsReserved = useMemo(() => {
     if (!envKeyTrimmed || !activeProvider || !data) return false;
@@ -184,8 +201,8 @@ export function ProviderRuntimeSettings() {
       window.clearTimeout(validationTimerRef.current);
       validationTimerRef.current = null;
     }
-    if (!activeProvider || !data) return;
-    if (serverBaseline && JSON.stringify(nextDraft) === JSON.stringify(serverBaseline)) {
+    if (!activeProvider || !data || !serverBaseline) return;
+    if (JSON.stringify(nextDraft) === JSON.stringify(serverBaseline)) {
       setIssues([]);
       return;
     }
@@ -195,6 +212,7 @@ export function ProviderRuntimeSettings() {
       const payload = toPayload(
         activeProvider,
         nextDraft,
+        serverBaseline,
         projectId,
         data.host.hostKind,
         data.host.hostId,
@@ -221,7 +239,10 @@ export function ProviderRuntimeSettings() {
     if (!ENV_KEY_RE.test(envKeyTrimmed) || envIsReserved || envIsSecretLike || envIsDuplicate) {
       return;
     }
-    updateDraft({ env: [...draft.env, [envKeyTrimmed, envValue]] });
+    updateDraft({
+      env: [...draft.env, [envKeyTrimmed, envValue]],
+      unsetEnv: draft.unsetEnv.filter((key) => key !== envKeyTrimmed),
+    });
     setEnvKey("");
     setEnvValue("");
     setAddingEnv(false);
@@ -232,6 +253,7 @@ export function ProviderRuntimeSettings() {
     const payload = toPayload(
       activeProvider,
       draft,
+      serverBaseline,
       projectId,
       data.host.hostKind,
       data.host.hostId,
@@ -241,33 +263,16 @@ export function ProviderRuntimeSettings() {
       setIssues(check.issues);
       if (!check.valid) return;
 
-      const changedAccounts = activeProvider.accounts.filter((acc) => {
-        const nextDir = (draft.accountDirs[acc.id] ?? "").trim();
-        const prevDir = (serverBaseline.accountDirs[acc.id] ?? "").trim();
-        return nextDir !== prevDir;
-      });
-      if (changedAccounts.length > 0) {
-        setAccountSaving(true);
-        try {
-          for (const acc of changedAccounts) {
-            const nextDir = (draft.accountDirs[acc.id] ?? "").trim();
-            await client.providerAccounts.update(acc.id, {
-              profileDir: nextDir.length > 0 ? nextDir : null,
-            });
-          }
-          await queryClient.invalidateQueries({ queryKey: providerAccountsKey });
-        } finally {
-          setAccountSaving(false);
-        }
-      }
-
       const result = await saveMutation.mutateAsync(payload);
       const nextDraft = buildDraftFromProvider(result.provider, projectId !== null);
       setDraft(nextDraft);
       setIssues([]);
       setSavedMessage("저장했습니다.");
       toast.success("실행 설정을 저장했습니다.");
-      await queryClient.invalidateQueries({ queryKey: providerRuntimeSettingsKey(projectId) });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: providerRuntimeSettingsKey(projectId) }),
+        queryClient.invalidateQueries({ queryKey: providerAccountsKey }),
+      ]);
     } catch (err) {
       const message =
         err instanceof ApiRequestError ? err.message : "실행 설정을 저장하지 못했습니다.";
@@ -276,11 +281,13 @@ export function ProviderRuntimeSettings() {
   };
 
   const handleReset = async () => {
-    if (!activeProvider) return;
+    if (!activeProvider || !data) return;
     try {
       const res = await resetMutation.mutateAsync({
         providerId: activeProvider.providerId,
         projectId,
+        hostKind: data.host.hostKind,
+        hostId: data.host.hostId,
       });
       setDraft(buildDraftFromProvider(res.provider, projectId !== null));
       setIssues([]);
@@ -299,7 +306,7 @@ export function ProviderRuntimeSettings() {
   const accountIssues = issues.filter(
     (item) => item.field === "accountDirs" || item.field === "profileDir",
   );
-  const busy = saveMutation.isPending || resetMutation.isPending || accountSaving;
+  const busy = saveMutation.isPending || resetMutation.isPending;
 
   if (isLoading) {
     return (
@@ -320,6 +327,20 @@ export function ProviderRuntimeSettings() {
       </SettingsSection>
     );
   }
+
+  const commandPlaceholder =
+    projectId && activeProvider.global.command
+      ? `전역 상속: ${activeProvider.global.command}`
+      : activeProvider.defaultBinaryName;
+  const configPlaceholder =
+    projectId && activeProvider.global.configDir
+      ? `전역 상속: ${activeProvider.global.configDir}`
+      : (activeProvider.defaultConfigDir ?? "지원 안 함");
+  const argsPlaceholder = !activeProvider.capabilities.argsSupported
+    ? "지원 안 함"
+    : projectId && activeProvider.global.args.length > 0
+      ? `전역 상속: ${activeProvider.global.args.join(" ")}`
+      : "선택 사항";
 
   return (
     <div className="space-y-[var(--s4u)]" data-testid="provider-runtime-settings">
@@ -349,8 +370,8 @@ export function ProviderRuntimeSettings() {
           label="적용 프로젝트"
           help={
             projectId === null
-              ? "모든 프로젝트에 적용되는 기본값입니다."
-              : "선택한 프로젝트에만 덮어씁니다."
+              ? "코딩 대화 전체에 적용되는 기본값입니다."
+              : "선택한 프로젝트의 코딩 대화에만 덮어씁니다. 비운 항목은 전역 값을 따릅니다."
           }
         >
           <select
@@ -375,7 +396,7 @@ export function ProviderRuntimeSettings() {
           label="실행 명령"
           help={
             issuesFor("command")[0]?.message ??
-            `비워 두면 기본 명령(${activeProvider.defaultBinaryName})을 사용합니다.`
+            `비워 두면 ${projectId && activeProvider.global.command ? `전역 값(${activeProvider.global.command})` : `기본 명령(${activeProvider.defaultBinaryName})`}을 사용합니다.`
           }
         >
           <Input
@@ -384,7 +405,7 @@ export function ProviderRuntimeSettings() {
             spellCheck={false}
             autoComplete="off"
             value={draft.command}
-            placeholder={activeProvider.defaultBinaryName}
+            placeholder={commandPlaceholder}
             disabled={!activeProvider.capabilities.commandSupported}
             onChange={(e) => updateDraft({ command: e.target.value })}
             className="w-full max-w-xs font-mono text-xs"
@@ -398,7 +419,7 @@ export function ProviderRuntimeSettings() {
               ? (activeProvider.configDirNote ??
                 "이 프로바이더는 별도 설정 폴더를 지원하지 않습니다.")
               : (issuesFor("configDir")[0]?.message ??
-                `비워 두면 기본 폴더(${activeProvider.defaultConfigDir ?? "~/"})를 사용합니다.`)
+                `비워 두면 ${projectId && activeProvider.global.configDir ? `전역 값(${activeProvider.global.configDir})` : `기본 폴더(${activeProvider.defaultConfigDir ?? "~/"})`}을 사용합니다.`)
           }
         >
           <Input
@@ -407,7 +428,7 @@ export function ProviderRuntimeSettings() {
             spellCheck={false}
             autoComplete="off"
             value={draft.configDir}
-            placeholder={activeProvider.defaultConfigDir ?? "지원 안 함"}
+            placeholder={configPlaceholder}
             disabled={!activeProvider.capabilities.configDirSupported}
             onChange={(e) => updateDraft({ configDir: e.target.value })}
             className="w-full max-w-xs font-mono text-xs"
@@ -420,7 +441,7 @@ export function ProviderRuntimeSettings() {
             !activeProvider.capabilities.argsSupported
               ? (activeProvider.argsNote ?? "이 프로바이더는 추가 실행 인수를 지원하지 않습니다.")
               : (issuesFor("args")[0]?.message ??
-                "공백으로 구분된 일반 인수만 입력합니다. 권한·비밀 값은 차단됩니다.")
+                "허용된 일반 인수만 입력할 수 있습니다. 권한·경로·비밀 값은 차단됩니다.")
           }
         >
           <Input
@@ -429,7 +450,7 @@ export function ProviderRuntimeSettings() {
             spellCheck={false}
             autoComplete="off"
             value={draft.argsText}
-            placeholder={activeProvider.capabilities.argsSupported ? "선택 사항" : "지원 안 함"}
+            placeholder={argsPlaceholder}
             disabled={!activeProvider.capabilities.argsSupported}
             onChange={(e) => updateDraft({ argsText: e.target.value })}
             className="w-full max-w-xs font-mono text-xs"
@@ -452,6 +473,40 @@ export function ProviderRuntimeSettings() {
             변수 추가
           </Button>
         </SettingRow>
+
+        {inheritedGlobalEnvEntries.map(([key, value]) => {
+          const isUnset = draft.unsetEnv.includes(key);
+          return (
+            <SettingRow
+              key={`global-${key}`}
+              label={key}
+              help={isUnset ? "이 프로젝트에서 상속 해제됨" : "전역 설정에서 상속"}
+            >
+              <div className="flex items-center gap-[var(--s2u)]">
+                {!isUnset && (
+                  <code className="rounded border border-[var(--line)] bg-[var(--s1)] px-[var(--s2u)] py-[var(--s1u)] font-mono text-xs text-muted-foreground">
+                    {value}
+                  </code>
+                )}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid={`runtime-env-inherit-toggle-${key}`}
+                  onClick={() =>
+                    updateDraft({
+                      unsetEnv: isUnset
+                        ? draft.unsetEnv.filter((item) => item !== key)
+                        : [...draft.unsetEnv, key].sort((a, b) => a.localeCompare(b)),
+                    })
+                  }
+                >
+                  {isUnset ? "상속 복원" : "상속 해제"}
+                </Button>
+              </div>
+            </SettingRow>
+          );
+        })}
 
         {draft.env.map(([key, value]) => (
           <SettingRow key={key} label={key}>
@@ -600,9 +655,11 @@ export function ProviderRuntimeSettings() {
                 label="계정 폴더"
                 help={
                   accountIssues[0]?.message ??
-                  (activeAccount.exactProfileDirRequired
-                    ? `이 프로바이더의 계정 폴더는 ${activeAccount.defaultProfileDir} 경로로 고정됩니다.`
-                    : `비워 두면 전용 폴더(${activeAccount.defaultProfileDir})를 사용합니다.`)
+                  (activeAccount.profileIsolation !== "isolated_dir"
+                    ? "격리 폴더 계정만 계정 폴더를 바꿀 수 있습니다."
+                    : activeAccount.exactProfileDirRequired
+                      ? `이 프로바이더의 계정 폴더는 ${activeAccount.defaultProfileDir} 경로로 고정됩니다.`
+                      : `비워 두면 전용 폴더(${activeAccount.defaultProfileDir})를 사용합니다.`)
                 }
               >
                 <Input
@@ -610,9 +667,20 @@ export function ProviderRuntimeSettings() {
                   data-testid="runtime-account-dir-input"
                   spellCheck={false}
                   autoComplete="off"
-                  value={draft.accountDirs[activeAccount.id] ?? ""}
-                  placeholder={activeAccount.defaultProfileDir}
-                  disabled={activeAccount.exactProfileDirRequired}
+                  value={
+                    activeAccount.profileIsolation === "isolated_dir"
+                      ? (draft.accountDirs[activeAccount.id] ?? "")
+                      : ""
+                  }
+                  placeholder={
+                    activeAccount.profileIsolation === "isolated_dir"
+                      ? activeAccount.defaultProfileDir
+                      : "지원 안 함"
+                  }
+                  disabled={
+                    activeAccount.profileIsolation !== "isolated_dir" ||
+                    activeAccount.exactProfileDirRequired
+                  }
                   onChange={(e) =>
                     updateDraft({
                       accountDirs: {
@@ -650,6 +718,10 @@ export function ProviderRuntimeSettings() {
             size="sm"
             disabled={busy}
             onClick={() => {
+              if (validationTimerRef.current !== null) {
+                window.clearTimeout(validationTimerRef.current);
+                validationTimerRef.current = null;
+              }
               setDraft(serverBaseline);
               setIssues([]);
               setAddingEnv(false);

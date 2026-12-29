@@ -131,6 +131,12 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub const fn runtime_safe_args(self) -> &'static [runtime_settings::AllowedArgRule] {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::RUNTIME_SAFE_ARGS),+
+                }
+            }
+
             pub const fn multi_account_capabilities(self) -> ProviderAccountCapabilities {
                 self.account_capabilities()
             }
@@ -2195,6 +2201,7 @@ pub trait ProviderAdapter:
     const REQUIRES_EXACT_PROFILE_DIR: bool = false;
     const USES_LEGACY_TOKEN_RESEED: bool = false;
     const MARKS_STALE_ON_PROBE_FAILURE: bool = false;
+    const RUNTIME_SAFE_ARGS: &'static [runtime_settings::AllowedArgRule] = &[];
     const DESCRIPTOR: ProviderDescriptor;
 
     fn format_headless_worker_args(

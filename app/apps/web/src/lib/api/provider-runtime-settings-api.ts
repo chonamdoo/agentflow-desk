@@ -35,6 +35,7 @@ export const ProviderRuntimeConfigSchema = z.object({
   configDir: z.string().nullable().optional(),
   args: z.array(z.string()).default([]),
   env: z.record(z.string(), z.string()).default({}),
+  unsetEnv: z.array(z.string()).default([]),
 });
 export type ProviderRuntimeConfig = z.infer<typeof ProviderRuntimeConfigSchema>;
 
@@ -110,13 +111,21 @@ export type RuntimeResetResponse = z.infer<typeof RuntimeResetResponseSchema>;
 export interface RuntimeSettingsMutationPayload {
   providerId: string;
   projectId: string | null;
-  hostKind?: string;
-  hostId?: string;
+  hostKind: string;
+  hostId: string;
   command: string | null;
   configDir: string | null;
   args: string[];
   env: Record<string, string>;
+  unsetEnv: string[];
   accountDirs: Record<string, string>;
+}
+
+export interface RuntimeSettingsResetInput {
+  providerId: string;
+  projectId: string | null;
+  hostKind: string;
+  hostId: string;
 }
 
 export function createHttpProviderRuntimeSettingsApi(origin: string) {
@@ -136,9 +145,13 @@ export function createHttpProviderRuntimeSettingsApi(origin: string) {
       http.call("PUT", "/providers/runtime-settings", payload, (v) =>
         RuntimeSaveResponseSchema.parse(v),
       ),
-    reset: (providerId: string, projectId: string | null) => {
-      const params = new URLSearchParams({ providerId });
-      if (projectId) params.set("projectId", projectId);
+    reset: (input: RuntimeSettingsResetInput) => {
+      const params = new URLSearchParams({
+        providerId: input.providerId,
+        hostKind: input.hostKind,
+        hostId: input.hostId,
+      });
+      if (input.projectId) params.set("projectId", input.projectId);
       return http.call(
         "DELETE",
         `/providers/runtime-settings?${params.toString()}`,
@@ -177,8 +190,8 @@ export function useSaveProviderRuntimeSettings() {
 export function useResetProviderRuntimeSettings() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ providerId, projectId }: { providerId: string; projectId: string | null }) =>
-      createHttpProviderRuntimeSettingsApi(serverOrigin).reset(providerId, projectId),
+    mutationFn: (input: RuntimeSettingsResetInput) =>
+      createHttpProviderRuntimeSettingsApi(serverOrigin).reset(input),
     onSuccess: async (_data, variables) => {
       await queryClient.invalidateQueries({
         queryKey: providerRuntimeSettingsKey(variables.projectId),

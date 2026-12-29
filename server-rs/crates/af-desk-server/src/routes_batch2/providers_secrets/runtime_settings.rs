@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -10,18 +11,19 @@ use serde_json::{Value, json};
 use crate::agy_account::resolve_user_home_dir;
 use crate::providers::SupportedProvider;
 use crate::providers::runtime_settings::{
-    ProviderRuntimeConfig, RESERVED_ENV_PREFIXES, RuntimeValidationContext, RuntimeValidationIssue,
-    args_note_for_provider, capabilities_for_provider, config_dir_note_for_provider,
-    current_host_id, default_config_dir_display, default_profile_dir_for_account,
-    effective_runtime_config_for, load_runtime_settings_file, normalize_host_kind,
-    other_provider_config_dirs, reserved_env_vars_for_provider, save_runtime_settings_file,
-    snapshot_accounts_from_values, validate_runtime_config,
+    ProviderRuntimeConfig, RESERVED_ENV_PREFIXES, RuntimeSettingsFile, RuntimeValidationContext,
+    RuntimeValidationIssue, account_belongs_to_provider, args_note_for_provider,
+    capabilities_for_provider, config_dir_note_for_provider, current_host_id_in,
+    current_runtime_host_kind, default_config_dir_display, default_profile_dir_for_account,
+    effective_runtime_config_for, load_runtime_settings_file_strict, modify_runtime_settings_file,
+    normalize_host_kind, other_provider_config_dirs, redact_config_for_api,
+    reserved_env_vars_for_provider, snapshot_accounts_from_values, validate_runtime_config,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
-use crate::routes_batch2::{Batch2Context, parse_json_body};
+use crate::routes_batch2::{Batch2Context, Batch2State, parse_json_body};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
-use super::detect_current_host_kind;
+use super::{ensure_isolated_profile_dir, remove_probe_entry};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +44,8 @@ struct RuntimeSettingsMutationBody {
     #[serde(default)]
     env: BTreeMap<String, String>,
     #[serde(default)]
+    unset_env: BTreeSet<String>,
+    #[serde(default)]
     account_dirs: BTreeMap<String, String>,
 }
 
@@ -52,6 +56,7 @@ impl RuntimeSettingsMutationBody {
             config_dir: self.config_dir.clone(),
             args: self.args.clone(),
             env: self.env.clone(),
+            unset_env: self.unset_env.clone(),
         }
         .normalized()
     }
@@ -65,13 +70,22 @@ struct HostInfoDto {
     supports_local_paths: bool,
 }
 
-fn current_host_info() -> HostInfoDto {
-    let host_kind = detect_current_host_kind();
+fn current_host_info(data_dir: &Path) -> HostInfoDto {
+    let host_kind = current_runtime_host_kind();
     HostInfoDto {
         host_kind,
-        host_id: current_host_id(),
+        host_id: current_host_id_in(data_dir),
         supports_local_paths: host_kind != "cloud_vm",
     }
+}
+
+pub(super) fn account_has_running_turn(state: &Batch2State, account_id: &str) -> bool {
+    state.active_account_turns.lock().ok().is_some_and(|guard| {
+        guard
+            .values()
+            .flat_map(|sessions| sessions.values())
+            .any(|aid| aid.as_str() == account_id)
+    })
 }
 
 fn require_owner(ctx: &Batch2Context<'_>) -> Result<(), Response<Full<Bytes>>> {
@@ -87,7 +101,29 @@ fn require_owner(ctx: &Batch2Context<'_>) -> Result<(), Response<Full<Bytes>>> {
     ))
 }
 
-fn validate_target_host_code(
+fn validate_required_host_code(
+    req_host_kind: Option<&str>,
+    req_host_id: Option<&str>,
+    host: &HostInfoDto,
+) -> Result<(), (StatusCode, &'static str, &'static str)> {
+    let Some(raw_kind) = req_host_kind.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "host_scope_required",
+            "hostKind is required for runtime settings mutations.",
+        ));
+    };
+    let Some(raw_id) = req_host_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "host_scope_required",
+            "hostId is required for runtime settings mutations.",
+        ));
+    };
+    validate_optional_host_code(Some(raw_kind), Some(raw_id), host)
+}
+
+fn validate_optional_host_code(
     req_host_kind: Option<&str>,
     req_host_id: Option<&str>,
     host: &HostInfoDto,
@@ -120,13 +156,24 @@ fn validate_target_host_code(
     Ok(())
 }
 
-fn validate_target_host(
+pub(super) fn validate_optional_host_fields(
+    req_host_kind: Option<&str>,
+    req_host_id: Option<&str>,
+    ctx: &Batch2Context<'_>,
+) -> Result<(), Response<Full<Bytes>>> {
+    let host = current_host_info(ctx.data_dir);
+    validate_optional_host_code(req_host_kind, req_host_id, &host).map_err(|(status, code, msg)| {
+        json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp)
+    })
+}
+
+fn validate_required_host(
     req_host_kind: Option<&str>,
     req_host_id: Option<&str>,
     host: &HostInfoDto,
     ctx: &Batch2Context<'_>,
 ) -> Result<(), Response<Full<Bytes>>> {
-    validate_target_host_code(req_host_kind, req_host_id, host).map_err(|(status, code, msg)| {
+    validate_required_host_code(req_host_kind, req_host_id, host).map_err(|(status, code, msg)| {
         json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp)
     })
 }
@@ -152,27 +199,34 @@ async fn resolve_project_scope(
 
 fn build_provider_entry(
     provider: SupportedProvider,
-    file: &crate::providers::runtime_settings::RuntimeSettingsFile,
+    file: &RuntimeSettingsFile,
     project_id: Option<&str>,
     accounts: &[crate::providers::runtime_settings::AccountDirSnapshot],
 ) -> Value {
     let desc = provider.descriptor();
     let caps = capabilities_for_provider(provider);
-    let global = file
+    let global_raw = file
         .global
         .get(provider.id())
         .cloned()
         .unwrap_or_default()
         .normalized();
-    let project_override = project_id
+    let project_raw = project_id
         .and_then(|pid| file.projects.get(pid))
         .and_then(|map| map.get(provider.id()))
         .cloned()
         .map(|cfg| cfg.normalized());
-    let effective = effective_runtime_config_for(file, provider.id(), project_id);
+    let effective_raw = effective_runtime_config_for(file, provider.id(), project_id);
+
+    let global = redact_config_for_api(&global_raw, provider);
+    let project_override = project_raw
+        .as_ref()
+        .map(|cfg| redact_config_for_api(cfg, provider));
+    let effective = redact_config_for_api(&effective_raw, provider);
+
     let provider_accounts: Vec<Value> = accounts
         .iter()
-        .filter(|acc| acc.provider_kind.eq_ignore_ascii_case(provider.id()))
+        .filter(|acc| account_belongs_to_provider(acc, provider))
         .map(|acc| {
             let default_dir = default_profile_dir_for_account(&acc.id);
             let effective_dir = acc
@@ -215,13 +269,24 @@ async fn handle_get(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Err(resp) => return resp,
     };
     let project_id = project.as_ref().map(|(id, _)| id.as_str());
-    let host = current_host_info();
+    let host = current_host_info(ctx.data_dir);
+    let file = match load_runtime_settings_file_strict(ctx.data_dir) {
+        Ok(f) => f,
+        Err(err) => {
+            return json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "read_failed",
+                &err,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    };
     let accounts_raw = match run_db(ctx.db, |db| db.list_provider_accounts()).await {
         Ok(list) => list,
         Err(err) => return db_error_response(err, &b1),
     };
     let accounts = snapshot_accounts_from_values(&accounts_raw);
-    let file = load_runtime_settings_file(ctx.data_dir);
     let providers: Vec<Value> = SupportedProvider::ALL
         .into_iter()
         .map(|provider| build_provider_entry(provider, &file, project_id, &accounts))
@@ -296,8 +361,8 @@ async fn handle_validate(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let host = current_host_info();
-    if let Err(resp) = validate_target_host(
+    let host = current_host_info(ctx.data_dir);
+    if let Err(resp) = validate_required_host(
         body.host_kind.as_deref(),
         body.host_id.as_deref(),
         &host,
@@ -310,12 +375,23 @@ async fn handle_validate(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Err(resp) => return resp,
     };
     let project_id = project.as_ref().map(|(id, _)| id.as_str());
+    let file = match load_runtime_settings_file_strict(ctx.data_dir) {
+        Ok(f) => f,
+        Err(err) => {
+            return json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "read_failed",
+                &err,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    };
     let accounts_raw = match run_db(ctx.db, |db| db.list_provider_accounts()).await {
         Ok(list) => list,
         Err(err) => return db_error_response(err, &b1),
     };
     let accounts = snapshot_accounts_from_values(&accounts_raw);
-    let file = load_runtime_settings_file(ctx.data_dir);
     let other_cfg = other_provider_config_dirs(&file, provider, project_id);
     let home_dir = resolve_user_home_dir(ctx.data_dir);
     let candidate = body.to_config();
@@ -358,8 +434,8 @@ async fn handle_put(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let host = current_host_info();
-    if let Err(resp) = validate_target_host(
+    let host = current_host_info(ctx.data_dir);
+    if let Err(resp) = validate_required_host(
         body.host_kind.as_deref(),
         body.host_id.as_deref(),
         &host,
@@ -377,8 +453,19 @@ async fn handle_put(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Err(err) => return db_error_response(err, &b1),
     };
     let accounts = snapshot_accounts_from_values(&accounts_raw);
-    let mut file = load_runtime_settings_file(ctx.data_dir);
-    let other_cfg = other_provider_config_dirs(&file, provider, project_id);
+    let file_snapshot = match load_runtime_settings_file_strict(ctx.data_dir) {
+        Ok(f) => f,
+        Err(err) => {
+            return json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "read_failed",
+                &err,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    };
+    let other_cfg = other_provider_config_dirs(&file_snapshot, provider, project_id);
     let home_dir = resolve_user_home_dir(ctx.data_dir);
     let candidate = body.to_config();
     let issues = validate_runtime_config(
@@ -410,37 +497,116 @@ async fn handle_put(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         );
     }
 
-    if let Some(pid) = project_id {
-        if candidate.is_empty() {
-            if let Some(map) = file.projects.get_mut(pid) {
-                map.remove(provider.id());
-                if map.is_empty() {
-                    file.projects.remove(pid);
-                }
-            }
+    let mut account_updates: Vec<(String, String)> = Vec::new();
+    let mut rollback_updates: Vec<(String, String)> = Vec::new();
+    for (acc_id, raw_dir) in &body.account_dirs {
+        let Some(acc) = accounts.iter().find(|a| &a.id == acc_id) else {
+            continue;
+        };
+        let trimmed = raw_dir.trim();
+        let next_dir = if trimmed.is_empty() {
+            default_profile_dir_for_account(acc_id)
         } else {
-            file.projects
-                .entry(pid.to_string())
-                .or_default()
-                .insert(provider.id().to_string(), candidate);
+            trimmed.to_string()
+        };
+        let prev_dir = acc
+            .profile_dir
+            .clone()
+            .unwrap_or_else(|| default_profile_dir_for_account(acc_id));
+        if prev_dir == next_dir {
+            continue;
         }
-    } else if candidate.is_empty() {
-        file.global.remove(provider.id());
+        if account_has_running_turn(ctx.state, acc_id) {
+            return json_error_opts(
+                StatusCode::CONFLICT,
+                "turn_running",
+                "Cannot change account profile directory while a turn is running.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+        account_updates.push((acc_id.clone(), next_dir));
+        rollback_updates.push((acc_id.clone(), prev_dir));
+    }
+
+    let changed_accounts = if !account_updates.is_empty() {
+        let updates = account_updates.clone();
+        match run_db(ctx.db, move |db| {
+            db.update_provider_account_profile_dirs_atomic(&updates)
+        })
+        .await
+        {
+            Ok(changed) => changed,
+            Err(err) => return db_error_response(err, &b1),
+        }
     } else {
-        file.global.insert(provider.id().to_string(), candidate);
+        Vec::new()
+    };
+
+    let pid_owned = project_id.map(ToString::to_string);
+    let provider_id_owned = provider.id().to_string();
+    let candidate_for_write = candidate.clone();
+    let write_res =
+        modify_runtime_settings_file(ctx.data_dir, host.host_kind, &host.host_id, |file| {
+            if let Some(pid) = pid_owned.as_deref() {
+                if candidate_for_write.is_empty() {
+                    if let Some(map) = file.projects.get_mut(pid) {
+                        map.remove(&provider_id_owned);
+                        if map.is_empty() {
+                            file.projects.remove(pid);
+                        }
+                    }
+                } else {
+                    file.projects
+                        .entry(pid.to_string())
+                        .or_default()
+                        .insert(provider_id_owned.clone(), candidate_for_write);
+                }
+            } else if candidate_for_write.is_empty() {
+                file.global.remove(&provider_id_owned);
+            } else {
+                file.global.insert(provider_id_owned, candidate_for_write);
+            }
+            Ok((true, file.clone()))
+        });
+
+    let updated_file = match write_res {
+        Ok(file) => file,
+        Err(err) => {
+            if !changed_accounts.is_empty() {
+                let _ = run_db(ctx.db, move |db| {
+                    db.update_provider_account_profile_dirs_atomic(&rollback_updates)
+                })
+                .await;
+            }
+            return json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "write_failed",
+                &err,
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    };
+
+    for (acc_id, pkind, new_gen) in &changed_accounts {
+        remove_probe_entry(ctx.data_dir, acc_id);
+        if let Ok(resolved_provider) = SupportedProvider::from_id(pkind) {
+            resolved_provider.clear_account_state(ctx.data_dir, acc_id);
+            resolved_provider.reset_bound_identity_for_rebind(ctx.data_dir, acc_id, *new_gen);
+        }
+        let lookup = acc_id.clone();
+        if let Ok(acc_val) = run_db(ctx.db, move |db| db.get_provider_account(&lookup)).await {
+            let _ = ensure_isolated_profile_dir(ctx.data_dir, &acc_val);
+        }
     }
 
-    if let Err(err) = save_runtime_settings_file(ctx.data_dir, &mut file, host.host_kind) {
-        return json_error_opts(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "write_failed",
-            &err,
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-
-    let updated_entry = build_provider_entry(provider, &file, project_id, &accounts);
+    let fresh_accounts_raw = match run_db(ctx.db, |db| db.list_provider_accounts()).await {
+        Ok(list) => list,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    let fresh_accounts = snapshot_accounts_from_values(&fresh_accounts_raw);
+    let updated_entry = build_provider_entry(provider, &updated_file, project_id, &fresh_accounts);
     let project_json = project
         .as_ref()
         .map(|(id, name)| json!({ "projectId": id, "name": name }))
@@ -474,39 +640,55 @@ async fn handle_delete(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    let host = current_host_info(ctx.data_dir);
+    if let Err(resp) = validate_required_host(
+        query.get("hostKind").map(String::as_str),
+        query.get("hostId").map(String::as_str),
+        &host,
+        ctx,
+    ) {
+        return resp;
+    }
     let project = match resolve_project_scope(ctx, query.get("projectId").map(String::as_str)).await
     {
         Ok(p) => p,
         Err(resp) => return resp,
     };
     let project_id = project.as_ref().map(|(id, _)| id.as_str());
-    let host = current_host_info();
-    let mut file = load_runtime_settings_file(ctx.data_dir);
-    if let Some(pid) = project_id {
-        if let Some(map) = file.projects.get_mut(pid) {
-            map.remove(provider.id());
-            if map.is_empty() {
-                file.projects.remove(pid);
+    let pid_owned = project_id.map(ToString::to_string);
+    let provider_id_owned = provider.id().to_string();
+    let updated_file =
+        match modify_runtime_settings_file(ctx.data_dir, host.host_kind, &host.host_id, |file| {
+            let mut changed = false;
+            if let Some(pid) = pid_owned.as_deref() {
+                if let Some(map) = file.projects.get_mut(pid) {
+                    changed = map.remove(&provider_id_owned).is_some();
+                    if map.is_empty() {
+                        file.projects.remove(pid);
+                    }
+                }
+            } else {
+                changed = file.global.remove(&provider_id_owned).is_some();
             }
-        }
-    } else {
-        file.global.remove(provider.id());
-    }
-    if let Err(err) = save_runtime_settings_file(ctx.data_dir, &mut file, host.host_kind) {
-        return json_error_opts(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "write_failed",
-            &err,
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
+            Ok((changed, file.clone()))
+        }) {
+            Ok(f) => f,
+            Err(err) => {
+                return json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "write_failed",
+                    &err,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
+        };
     let accounts_raw = match run_db(ctx.db, |db| db.list_provider_accounts()).await {
         Ok(list) => list,
         Err(err) => return db_error_response(err, &b1),
     };
     let accounts = snapshot_accounts_from_values(&accounts_raw);
-    let entry = build_provider_entry(provider, &file, project_id, &accounts);
+    let entry = build_provider_entry(provider, &updated_file, project_id, &accounts);
     let project_json = project
         .as_ref()
         .map(|(id, name)| json!({ "projectId": id, "name": name }))
@@ -549,17 +731,49 @@ pub async fn handle(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use af_desk_db::DeskDb;
+    use http_body_util::BodyExt;
+
     use super::*;
+    use crate::auth::IngressMode;
+    use crate::providers::runtime_settings::{
+        ProviderRuntimeConfig, resolve_runtime_launch, runtime_settings_path,
+        save_runtime_settings_file,
+    };
+    use crate::routes_batch2::providers_secrets;
+
+    async fn body_json(resp: Response<Full<Bytes>>) -> Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
 
     #[test]
-    fn rejects_invalid_and_mismatched_target_hosts() {
+    fn rejects_invalid_missing_and_mismatched_target_hosts() {
         let host = HostInfoDto {
             host_kind: "local_mac",
             host_id: "mac-studio-1".to_string(),
             supports_local_paths: true,
         };
         assert_eq!(
-            validate_target_host_code(Some("unknown_host"), None, &host),
+            validate_required_host_code(None, Some("mac-studio-1"), &host),
+            Err((
+                StatusCode::BAD_REQUEST,
+                "host_scope_required",
+                "hostKind is required for runtime settings mutations.",
+            ))
+        );
+        assert_eq!(
+            validate_required_host_code(Some("local_mac"), None, &host),
+            Err((
+                StatusCode::BAD_REQUEST,
+                "host_scope_required",
+                "hostId is required for runtime settings mutations.",
+            ))
+        );
+        assert_eq!(
+            validate_required_host_code(Some("unknown_host"), Some("mac-studio-1"), &host),
             Err((
                 StatusCode::BAD_REQUEST,
                 "invalid_host_kind",
@@ -567,7 +781,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            validate_target_host_code(Some("cloud_vm"), None, &host),
+            validate_required_host_code(Some("cloud_vm"), Some("mac-studio-1"), &host),
             Err((
                 StatusCode::CONFLICT,
                 "host_mismatch",
@@ -575,7 +789,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            validate_target_host_code(Some("local_mac"), Some("other-mac"), &host),
+            validate_required_host_code(Some("local_mac"), Some("other-mac"), &host),
             Err((
                 StatusCode::CONFLICT,
                 "host_mismatch",
@@ -583,8 +797,264 @@ mod tests {
             ))
         );
         assert_eq!(
-            validate_target_host_code(Some("local_mac"), Some("mac-studio-1"), &host),
+            validate_required_host_code(Some("local_mac"), Some("mac-studio-1"), &host),
             Ok(())
         );
+    }
+
+    #[tokio::test]
+    async fn server_journey_enforces_owner_host_redaction_swap_and_fake_cli_launch() {
+        let tmp = std::env::temp_dir().join(format!("af-rt-journey-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = Arc::new(DeskDb::open_in_memory(None).unwrap());
+        let state = Arc::new(crate::batch2_state::Batch2State::default());
+        let host_state =
+            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let owner = "desktop_owner:local-human";
+        let mobile = "mobile:standard:dev-1";
+        let host = current_host_info(&tmp);
+
+        let make_ctx =
+            |actor: &'static str, raw_query: Option<&'static str>, body: &'static [u8]| {
+                crate::routes_batch2::Batch2Context {
+                    db: &db,
+                    state: &state,
+                    server_state: None,
+                    tailscale_serve: None,
+                    ssh_attach: None,
+                    ingress_mode: &ingress,
+                    attach_session: None,
+                    actor,
+                    origin: None,
+                    peer_ip: None,
+                    bearer_token: None,
+                    tailscale_ingress_host: None,
+                    tailscale_authenticated: false,
+                    data_dir: &tmp,
+                    host_state: &host_state,
+                    model_discovery: None,
+                    install_token: "",
+                    version: "test",
+                    port: 0,
+                    csp_host: None,
+                    skip_csp: true,
+                    raw_query,
+                    content_type: Some("application/json"),
+                    body,
+                }
+            };
+
+        let deny_get = providers_secrets::handle(
+            &Method::GET,
+            "/providers/runtime-settings",
+            &make_ctx(mobile, None, &[]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deny_get.status(), StatusCode::FORBIDDEN);
+
+        let mobile_create_body = Box::leak(
+            serde_json::to_vec(&json!({
+                "providerKind": "codex",
+                "label": "비소유자",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/mobile-custom",
+            }))
+            .unwrap()
+            .into_boxed_slice(),
+        );
+        let deny_create = providers_secrets::handle(
+            &Method::POST,
+            "/provider-accounts",
+            &make_ctx(mobile, None, mobile_create_body),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deny_create.status(), StatusCode::FORBIDDEN);
+
+        let del_missing_query = "providerId=codex";
+        let deny_del = providers_secrets::handle(
+            &Method::DELETE,
+            "/providers/runtime-settings",
+            &make_ctx(owner, Some(del_missing_query), &[]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deny_del.status(), StatusCode::BAD_REQUEST);
+
+        let del_mismatch_query = Box::leak(
+            format!(
+                "providerId=codex&hostKind={}&hostId=wrong-host",
+                host.host_kind
+            )
+            .into_boxed_str(),
+        );
+        let mismatch_del = providers_secrets::handle(
+            &Method::DELETE,
+            "/providers/runtime-settings",
+            &make_ctx(owner, Some(del_mismatch_query), &[]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mismatch_del.status(), StatusCode::CONFLICT);
+
+        let acc_a = db
+            .create_provider_account(&json!({
+                "id": "codex-a",
+                "providerKind": "codex",
+                "label": "계정A",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/codex-a",
+            }))
+            .unwrap();
+        let acc_b = db
+            .create_provider_account(&json!({
+                "id": "codex-b",
+                "providerKind": "codex",
+                "label": "계정B",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/codex-b",
+            }))
+            .unwrap();
+        let gen_a_before = acc_a["authGeneration"].as_i64().unwrap_or(1);
+        let gen_b_before = acc_b["authGeneration"].as_i64().unwrap_or(1);
+
+        let swap_body = Box::leak(
+            serde_json::to_vec(&json!({
+                "providerId": "codex",
+                "hostKind": host.host_kind,
+                "hostId": host.host_id,
+                "accountDirs": {
+                    "codex-a": "profiles/codex-b",
+                    "codex-b": "profiles/codex-a"
+                }
+            }))
+            .unwrap()
+            .into_boxed_slice(),
+        );
+        let swap_resp = providers_secrets::handle(
+            &Method::PUT,
+            "/providers/runtime-settings",
+            &make_ctx(owner, None, swap_body),
+        )
+        .await
+        .unwrap();
+        assert_eq!(swap_resp.status(), StatusCode::OK);
+        let after_a = db.get_provider_account("codex-a").unwrap();
+        let after_b = db.get_provider_account("codex-b").unwrap();
+        assert_eq!(after_a["profileDir"].as_str(), Some("profiles/codex-b"));
+        assert_eq!(after_b["profileDir"].as_str(), Some("profiles/codex-a"));
+        assert!(after_a["authGeneration"].as_i64().unwrap() > gen_a_before);
+        assert!(after_b["authGeneration"].as_i64().unwrap() > gen_b_before);
+
+        let mut dirty_file = RuntimeSettingsFile::default();
+        dirty_file.global.insert(
+            "codex".to_string(),
+            ProviderRuntimeConfig {
+                env: BTreeMap::from([
+                    ("API_KEY".to_string(), "disk-secret-never-leak".to_string()),
+                    ("SAFE_MODE".to_string(), "ok".to_string()),
+                ]),
+                args: vec![
+                    "-c".to_string(),
+                    "sandbox_mode=danger-full-access".to_string(),
+                ],
+                ..ProviderRuntimeConfig::default()
+            },
+        );
+        save_runtime_settings_file(&tmp, &mut dirty_file, host.host_kind).unwrap();
+        let get_resp = providers_secrets::handle(
+            &Method::GET,
+            "/providers/runtime-settings",
+            &make_ctx(owner, None, &[]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_text = serde_json::to_string(&body_json(get_resp).await).unwrap();
+        assert!(!get_text.contains("disk-secret-never-leak"));
+        assert!(!get_text.contains("danger-full-access"));
+        let _ = std::fs::remove_file(runtime_settings_path(&tmp));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fake_cli = tmp.join("fake-codex");
+            let capture = tmp.join("captured.txt");
+            let custom_cfg = tmp.join("codex-custom-home");
+            std::fs::create_dir_all(&custom_cfg).unwrap();
+            let script = format!(
+                "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$CODEX_HOME\" \"$DEMO_FLAG\" \"$*\" > '{}'\n",
+                capture.display()
+            );
+            std::fs::write(&fake_cli, script).unwrap();
+            std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let save_body = Box::leak(
+                serde_json::to_vec(&json!({
+                    "providerId": "codex",
+                    "hostKind": host.host_kind,
+                    "hostId": host.host_id,
+                    "command": fake_cli.display().to_string(),
+                    "configDir": custom_cfg.display().to_string(),
+                    "args": ["--color", "never"],
+                    "env": { "DEMO_FLAG": "active" }
+                }))
+                .unwrap()
+                .into_boxed_slice(),
+            );
+            let save_resp = providers_secrets::handle(
+                &Method::PUT,
+                "/providers/runtime-settings",
+                &make_ctx(owner, None, save_body),
+            )
+            .await
+            .unwrap();
+            assert_eq!(save_resp.status(), StatusCode::OK);
+
+            let exec_state = crate::runtime_state::ExecEnvState::default();
+            let cli = crate::providers::drivers::ProviderCli::resolve_for_project(
+                &exec_state,
+                SupportedProvider::Codex,
+                &tmp,
+                &tmp,
+                None,
+            )
+            .unwrap();
+            assert_eq!(cli.binary, fake_cli);
+            let rt = resolve_runtime_launch(
+                &tmp,
+                &resolve_user_home_dir(&tmp),
+                SupportedProvider::Codex,
+                None,
+            )
+            .unwrap();
+            let transport = crate::providers::TurnTransport::OneShotCli {
+                spawn: crate::providers::ProcessSpec {
+                    args: vec!["--".to_string(), "prompt".to_string()],
+                    input: None,
+                    env: BTreeMap::new(),
+                    env_remove: Vec::new(),
+                    login_guard: crate::providers::login_dirs::LoginDirGuard::Unguarded,
+                    settings_at: None,
+                },
+                dialect: crate::providers::StreamDialect::CodexJsonl,
+                startup_timeout: crate::providers::StartupTimeout::Standard,
+                interactive_control: None,
+            }
+            .with_runtime_launch(&rt);
+            let spawn = transport.spawn_spec();
+            let mut cmd = tokio::process::Command::new(&cli.binary);
+            cmd.args(&spawn.args).envs(&spawn.env).current_dir(&cli.cwd);
+            let status = cmd.status().await.unwrap();
+            assert!(status.success());
+            let captured = std::fs::read_to_string(&capture).unwrap();
+            assert!(captured.contains(&custom_cfg.display().to_string()));
+            assert!(captured.contains("active"));
+            assert!(captured.contains("--color never -- prompt"));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

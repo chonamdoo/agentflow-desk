@@ -109,6 +109,8 @@ const LOCAL_REGISTRATION: &ProviderRegistration = ProviderId::SyntheticLocal.reg
 const WITH_LOGIN: ProviderDescriptor = <SyntheticAdapter as ProviderAdapter>::DESCRIPTOR;
 
 impl ProviderAdapter for SyntheticAdapter {
+    const RUNTIME_SAFE_ARGS: &'static [super::runtime_settings::AllowedArgRule] =
+        &[super::runtime_settings::AllowedArgRule::Bool("--verbose")];
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
         af_protocol::session_todos::TodoTrackingCapability {

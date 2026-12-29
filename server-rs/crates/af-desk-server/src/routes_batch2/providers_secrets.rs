@@ -383,6 +383,17 @@ pub async fn handle(
                         ));
                     }
                 }
+                if body.get("profileDir").is_some_and(|v| !v.is_null())
+                    && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
+                {
+                    return Some(json_error_opts(
+                        StatusCode::FORBIDDEN,
+                        "owner_required",
+                        "Only the Nara owner can specify account profile directories.",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 if let Some(rejection) = reserved_account_id_rejection(&body, ctx) {
                     return Some(rejection);
                 }
@@ -1084,6 +1095,11 @@ pub async fn handle(
                     if is_direct_api_account(&existing) {
                         return Some(direct_api::patch(ctx, serial, id, existing, body).await);
                     }
+                    let mut profile_dir_updated = false;
+                    let prev_profile_dir = existing
+                        .get("profileDir")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
                     if let Some(raw_val) = body.get("profileDir") {
                         if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
                             return Some(json_error_opts(
@@ -1094,104 +1110,131 @@ pub async fn handle(
                                 ctx.skip_csp,
                             ));
                         }
-                        if !raw_val.is_null() {
-                            let Some(raw_dir) = raw_val.as_str() else {
+                        if let Err(resp) = runtime_settings::validate_optional_host_fields(
+                            body.get("hostKind").and_then(Value::as_str),
+                            body.get("hostId").and_then(Value::as_str),
+                            ctx,
+                        ) {
+                            return Some(resp);
+                        }
+                        if runtime_settings::account_has_running_turn(ctx.state, &id) {
+                            return Some(json_error_opts(
+                                StatusCode::CONFLICT,
+                                "turn_running",
+                                "Cannot change account profile directory while a turn is running.",
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                        let candidate_for_conflict = match raw_val {
+                            Value::Null => {
+                                crate::providers::runtime_settings::default_profile_dir_for_account(
+                                    &id,
+                                )
+                            }
+                            Value::String(s) => {
+                                let trimmed = s.trim();
+                                if trimmed.is_empty() {
+                                    crate::providers::runtime_settings::default_profile_dir_for_account(&id)
+                                } else {
+                                    trimmed.to_string()
+                                }
+                            }
+                            _ => {
                                 return Some(profile_dir_error_response(
                                     ProfileDirError::Invalid(
-                                        "profileDir must be a string".to_string(),
+                                        "profileDir must be a string or null".to_string(),
                                     ),
                                     ctx,
                                 ));
+                            }
+                        };
+                        let (_, rel_components) = match resolve_isolated_profile_components(
+                            ctx.data_dir,
+                            &candidate_for_conflict,
+                        ) {
+                            Ok(pair) => pair,
+                            Err(err) => return Some(profile_dir_error_response(err, ctx)),
+                        };
+                        if detect_current_host_kind() == "cloud_vm"
+                            && (rel_components.len() < 2 || rel_components[0] != "profiles")
+                        {
+                            return Some(profile_dir_error_response(
+                                ProfileDirError::Invalid(
+                                    "On cloud_vm hosts, profileDir must be strictly beneath data_dir/profiles/".to_string(),
+                                ),
+                                ctx,
+                            ));
+                        }
+                        let provider_kind = existing
+                            .get("providerKind")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if SupportedProvider::from_id(provider_kind)
+                            .is_ok_and(SupportedProvider::requires_exact_profile_dir)
+                            && (rel_components.len() != 2
+                                || rel_components[0] != "profiles"
+                                || id != rel_components[1].to_string_lossy().as_ref())
+                        {
+                            return Some(profile_dir_error_response(
+                                ProfileDirError::Invalid(
+                                    "Expected profiles/<account-id>".to_string(),
+                                ),
+                                ctx,
+                            ));
+                        }
+                        if let Err(err) =
+                            verify_existing_profile_components(ctx.data_dir, &rel_components)
+                        {
+                            return Some(profile_dir_error_response(err, ctx));
+                        }
+                        let accounts_raw =
+                            match run_db(ctx.db, |db| db.list_provider_accounts()).await {
+                                Ok(list) => list,
+                                Err(err) => return Some(db_error_response(err, &b1)),
                             };
-                            if !raw_dir.trim().is_empty() {
-                                let (_, rel_components) = match resolve_isolated_profile_components(
-                                    ctx.data_dir,
-                                    raw_dir,
-                                ) {
-                                    Ok(pair) => pair,
-                                    Err(err) => return Some(profile_dir_error_response(err, ctx)),
-                                };
-                                if detect_current_host_kind() == "cloud_vm"
-                                    && (rel_components.len() < 2 || rel_components[0] != "profiles")
-                                {
-                                    return Some(profile_dir_error_response(
-                                        ProfileDirError::Invalid(
-                                            "On cloud_vm hosts, profileDir must be strictly beneath data_dir/profiles/".to_string(),
-                                        ),
-                                        ctx,
-                                    ));
-                                }
-                                let provider_kind = existing
-                                    .get("providerKind")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default();
-                                if SupportedProvider::from_id(provider_kind)
-                                    .is_ok_and(SupportedProvider::requires_exact_profile_dir)
-                                    && (rel_components.len() != 2
-                                        || rel_components[0] != "profiles"
-                                        || id != rel_components[1].to_string_lossy().as_ref())
-                                {
-                                    return Some(profile_dir_error_response(
-                                        ProfileDirError::Invalid(
-                                            "Expected profiles/<account-id>".to_string(),
-                                        ),
-                                        ctx,
-                                    ));
-                                }
-                                if let Err(err) = verify_existing_profile_components(
-                                    ctx.data_dir,
-                                    &rel_components,
-                                ) {
-                                    return Some(profile_dir_error_response(err, ctx));
-                                }
-                                let accounts_raw =
-                                    match run_db(ctx.db, |db| db.list_provider_accounts()).await {
-                                        Ok(list) => list,
-                                        Err(err) => return Some(db_error_response(err, &b1)),
-                                    };
-                                let existing_accounts =
-                                    crate::providers::runtime_settings::snapshot_accounts_from_values(
-                                        &accounts_raw,
-                                    );
-                                let rt_file =
-                                    crate::providers::runtime_settings::load_runtime_settings_file(
-                                        ctx.data_dir,
-                                    );
-                                let mut extra_cfg = BTreeMap::new();
-                                for (pid, cfg) in &rt_file.global {
-                                    if let Some(ref dir) = cfg.config_dir {
-                                        extra_cfg.insert(pid.clone(), dir.clone());
-                                    }
-                                }
-                                for (project_id, proj_map) in &rt_file.projects {
-                                    for (pid, cfg) in proj_map {
-                                        if let Some(ref dir) = cfg.config_dir {
-                                            extra_cfg
-                                                .insert(format!("{project_id}:{pid}"), dir.clone());
-                                        }
-                                    }
-                                }
-                                let issues =
-                                    crate::providers::runtime_settings::validate_profile_dir_conflicts(
-                                        ctx.data_dir,
-                                        &resolve_user_home_dir(ctx.data_dir),
-                                        Some(&id),
-                                        provider_kind,
-                                        raw_dir,
-                                        &existing_accounts,
-                                        &extra_cfg,
-                                    );
-                                if let Some(first) = issues.first() {
-                                    return Some(json_error_opts(
-                                        StatusCode::CONFLICT,
-                                        &first.code,
-                                        &first.message,
-                                        ctx.csp_host,
-                                        ctx.skip_csp,
-                                    ));
+                        let existing_accounts =
+                            crate::providers::runtime_settings::snapshot_accounts_from_values(
+                                &accounts_raw,
+                            );
+                        let rt_file =
+                            crate::providers::runtime_settings::load_runtime_settings_file(
+                                ctx.data_dir,
+                            );
+                        let mut extra_cfg = BTreeMap::new();
+                        for (pid, cfg) in &rt_file.global {
+                            if let Some(ref dir) = cfg.config_dir {
+                                extra_cfg.insert(pid.clone(), dir.clone());
+                            }
+                        }
+                        for (project_id, proj_map) in &rt_file.projects {
+                            for (pid, cfg) in proj_map {
+                                if let Some(ref dir) = cfg.config_dir {
+                                    extra_cfg.insert(format!("{project_id}:{pid}"), dir.clone());
                                 }
                             }
                         }
+                        let issues =
+                            crate::providers::runtime_settings::validate_profile_dir_conflicts(
+                                ctx.data_dir,
+                                &resolve_user_home_dir(ctx.data_dir),
+                                Some(&id),
+                                provider_kind,
+                                &candidate_for_conflict,
+                                &existing_accounts,
+                                &extra_cfg,
+                            );
+                        if let Some(first) = issues.first() {
+                            return Some(json_error_opts(
+                                StatusCode::CONFLICT,
+                                &first.code,
+                                &first.message,
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                        profile_dir_updated =
+                            prev_profile_dir.as_deref() != Some(candidate_for_conflict.as_str());
                     }
                     let api_key = match take_patch_api_key(&mut body) {
                         Ok(PatchApiKey::Omitted) => None,
@@ -1211,7 +1254,8 @@ pub async fn handle(
                         .then(|| ctx.data_dir.to_path_buf());
                     let invalidate_probe = api_key.is_some()
                         || body.get("enabled").is_some()
-                        || body.get("endpointUrl").is_some();
+                        || body.get("endpointUrl").is_some()
+                        || profile_dir_updated;
                     if let Some(ref key_value) = api_key
                         && existing.get("authMode").and_then(Value::as_str) == Some("api_key")
                     {
@@ -1278,6 +1322,24 @@ pub async fn handle(
                         Ok(acc) => {
                             if invalidate_probe {
                                 remove_probe_entry(ctx.data_dir, &patch_id);
+                            }
+                            if profile_dir_updated {
+                                let pkind = acc
+                                    .get("providerKind")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let new_gen = acc
+                                    .get("authGeneration")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(1);
+                                if let Ok(provider) = SupportedProvider::from_id(pkind) {
+                                    provider.clear_account_state(ctx.data_dir, &patch_id);
+                                    provider.reset_bound_identity_for_rebind(
+                                        ctx.data_dir,
+                                        &patch_id,
+                                        new_gen,
+                                    );
+                                }
                             }
                             let status_ctx = load_account_status_context(ctx).await;
                             let wrapped = wrap_provider_account_with_status(acc, &status_ctx);
