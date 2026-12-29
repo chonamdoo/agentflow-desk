@@ -11,6 +11,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -34,7 +35,6 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.ProjectMode
-import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.api.WorkspaceApi
 import com.agentflow.mobile.core.network.di.NetworkModule
@@ -42,14 +42,8 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
-import com.agentflow.mobile.domain.repository.ImageEngine
-import com.agentflow.mobile.domain.repository.ProjectQuery
-import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.SessionExpiry
-import com.agentflow.mobile.domain.repository.TranscriptHit
-import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
-import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.CreateRoomSheet
@@ -83,7 +77,7 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
 class NaraProjectsAndBotsServerTest : WiringServerCase() {
     @Test
-    fun realServerSnapshotDrivesFilterCapsulesPriorityGroupLastReadBotsAndRoomSheet() {
+    fun realServerSnapshotDrivesPriorityGroupSearchFiltersLastReadAndRoomSheet() {
         val workDir = File(root, "work")
         val projectId = call(
             "POST",
@@ -95,9 +89,16 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
             "/api/sessions",
             """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${workDir.absolutePath}","projectId":"$projectId","title":"Nara session 3567"}""",
         ).text("sessionId")
+        val controlSessionId = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${workDir.absolutePath}","projectId":"$projectId","title":"Control session 3567"}""",
+        ).text("sessionId")
         val (alphaId, betaId) = seedEditAndReviewBots()
 
-        val device = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val ownerToken = pairedToken(MobileScope.MOBILE_STANDARD)
+        val device = Device(ownerToken, MobileScope.MOBILE_STANDARD.wire)
+        val (ownerHost, ownerRepo) = workspaceFor(ownerToken, MobileScope.MOBILE_STANDARD.wire)
         val createdRoom = runBlocking {
             device.rooms.createRoom(
                 name = "영상 편집 방",
@@ -110,9 +111,12 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         }
         val baseSnapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
         val owningProject = baseSnapshot.projects.firstOrNull { project ->
-            project.projectId == projectId && project.sessions.any { it.sessionId == sessionId }
+            project.projectId == projectId &&
+                project.sessions.any { it.sessionId == sessionId } &&
+                project.sessions.any { it.sessionId == controlSessionId }
         } ?: baseSnapshot.projects.firstOrNull { project ->
-            project.sessions.any { it.sessionId == sessionId }
+            project.sessions.any { it.sessionId == sessionId } &&
+                project.sessions.any { it.sessionId == controlSessionId }
         }
         assertNotNull(owningProject)
         assertTrue(baseSnapshot.bots.any { it.botId == alphaId })
@@ -133,7 +137,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
             ),
         )
 
-        val workspaceVm = WorkspaceViewModel(NoopWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+        val workspaceVm = WorkspaceViewModel(ownerRepo, DevicePrefs(RuntimeEnvironment.getApplication()))
         var selectedProject by mutableStateOf<String?>(null)
         var lastReadEpochMs by mutableLongStateOf(0L)
         var screenMode by mutableStateOf("projects")
@@ -141,13 +145,13 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
             AgentFlowTheme(darkTheme = false) {
                 when (screenMode) {
                     "projects" -> WorkspaceScreen(
-                        host = device.host,
+                        host = ownerHost,
                         snapshot = snapshot,
                         splitProjects = false,
                         selected = selectedProject,
                         onSelectProject = { selectedProject = it },
                         online = true,
-                        scope = device.host.scope,
+                        scope = ownerHost.scope,
                         workspace = workspaceVm,
                         onRefresh = {},
                         onSearch = {},
@@ -161,7 +165,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
                         lastReadEpochMs = lastReadEpochMs,
                     )
                     "search" -> TranscriptSearchScreen(
-                        host = device.host,
+                        host = ownerHost,
                         projects = snapshot.projects,
                         workspace = workspaceVm,
                         onBack = {},
@@ -195,6 +199,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         compose.onNodeWithTag("project-drawer-button").assertIsDisplayed()
         compose.onNodeWithTag("project-group-needs-you").assertIsDisplayed()
         compose.onNodeWithTag("priority-need-$sessionId").assertIsDisplayed()
+        compose.onNodeWithTag("priority-need-$controlSessionId").assertDoesNotExist()
         compose.onNodeWithText("실서버 승인 요청", substring = true).assertIsDisplayed()
         listOf("capsules", "all", "running", "waiting", "unread").forEach { suffix ->
             compose.onNodeWithTag("project-filter-$suffix").assertDoesNotExist()
@@ -206,21 +211,29 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
 
         compose.runOnIdle { screenMode = "search" }
         compose.onNodeWithTag("mobile-search-bar").assertIsDisplayed()
-        selectSearchFilter("답 기다림")
-        compose.onNodeWithTag("mobile-search-filter-dot", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("mobile-search-filter-dot", useUnmergedTree = true).assertDoesNotExist()
         compose.onNodeWithText("Nara session 3567").assertIsDisplayed()
+        compose.onNodeWithText("Control session 3567").assertIsDisplayed()
 
-        selectSearchFilter("안 읽음")
+        selectSearchFilter("답 기다림", expectResetVisible = true)
         compose.onNodeWithTag("mobile-search-filter-dot", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText("Nara session 3567").assertIsDisplayed()
+        compose.onAllNodesWithText("Control session 3567").assertCountEquals(0)
+
+        selectSearchFilter("안 읽음", expectResetVisible = true)
+        compose.onNodeWithTag("mobile-search-filter-dot", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("Nara session 3567").assertIsDisplayed()
+        compose.onAllNodesWithText("Control session 3567").assertCountEquals(0)
 
         compose.runOnIdle { lastReadEpochMs = nowMs + 10_000L }
         compose.onNodeWithText("검색 결과가 없습니다").assertIsDisplayed()
         compose.onAllNodesWithText("Nara session 3567").assertCountEquals(0)
+        compose.onAllNodesWithText("Control session 3567").assertCountEquals(0)
 
-        selectSearchFilter("초기화")
+        selectSearchFilter("초기화", expectResetVisible = false)
         compose.onNodeWithTag("mobile-search-filter-dot", useUnmergedTree = true).assertDoesNotExist()
         compose.onNodeWithText("Nara session 3567").assertIsDisplayed()
+        compose.onNodeWithText("Control session 3567").assertIsDisplayed()
 
         compose.runOnIdle { screenMode = "room" }
         compose.onAllNodesWithText("영상 편집 방").assertCountEquals(1)
@@ -234,10 +247,15 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
     @Test
     fun realServerBotCatalogListsInstalledStatusOnlyWithoutPauseAction() {
         val (alphaId, betaId) = seedEditAndReviewBots()
+        call("PATCH", "/api/bots/$betaId", """{"state":"paused"}""")
         val device = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
         val snapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
-        assertTrue(snapshot.bots.any { it.botId == alphaId })
-        assertTrue(snapshot.bots.any { it.botId == betaId })
+        val alphaBot = snapshot.bots.first { it.botId == alphaId }
+        val betaBot = snapshot.bots.first { it.botId == betaId }
+        assertFalse(alphaBot.isPaused)
+        assertEquals(CardState.IDLE, alphaBot.cardState)
+        assertTrue(betaBot.isPaused)
+        assertEquals(CardState.PAUSED, betaBot.cardState)
         val openedBots = mutableListOf<String>()
 
         compose.setContent {
@@ -260,13 +278,16 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         compose.onNodeWithText("목록에서는 상태만 표시합니다").assertIsDisplayed()
         compose.onNodeWithText("편집 봇").assertIsDisplayed()
         compose.onNodeWithText("검토 봇").assertIsDisplayed()
-        compose.onAllNodesWithText(CardState.IDLE.labelKo).assertCountEquals(2)
+        compose.onAllNodesWithText(CardState.IDLE.labelKo).assertCountEquals(1)
+        compose.onAllNodesWithText(CardState.PAUSED.labelKo).assertCountEquals(1)
         compose.onAllNodesWithText("설정 열기").assertCountEquals(2)
         compose.onNodeWithText("이 봇 멈추기").assertDoesNotExist()
         compose.onNodeWithText("다시 켜기").assertDoesNotExist()
         compose.onNodeWithText("삭제").assertDoesNotExist()
+        compose.onNodeWithText("봇 삭제").assertDoesNotExist()
         compose.onNodeWithText("편집 봇").performClick()
-        compose.runOnIdle { assertEquals(listOf(alphaId), openedBots) }
+        compose.onNodeWithText("검토 봇").performClick()
+        compose.runOnIdle { assertEquals(listOf(alphaId, betaId), openedBots) }
     }
 
     private fun seedEditAndReviewBots(): Pair<String, String> {
@@ -275,12 +296,21 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         return "bot-alpha" to "bot-beta"
     }
 
-    private fun selectSearchFilter(label: String) {
-        compose.onNodeWithTag("mobile-search-filter-button").performClick()
+    private fun selectSearchFilter(label: String, expectResetVisible: Boolean) {
+        compose.onNodeWithTag("mobile-search-filter-button").assertIsDisplayed().performClick()
         compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
         compose.onNode(hasAnyAncestor(hasTestTag("nara-part-sheet")) and hasText(label))
+            .assertIsDisplayed()
             .performSemanticsAction(SemanticsActions.OnClick)
-        compose.onNodeWithContentDescription("닫기")
+        compose.waitForIdle()
+        val resetNode = compose.onNode(hasAnyAncestor(hasTestTag("nara-part-sheet")) and hasText("초기화"))
+        if (expectResetVisible) {
+            resetNode.assertIsDisplayed()
+        } else {
+            resetNode.assertDoesNotExist()
+        }
+        compose.onNode(hasAnyAncestor(hasTestTag("nara-part-sheet")) and hasContentDescription("닫기"))
+            .assertIsDisplayed()
             .performSemanticsAction(SemanticsActions.OnClick)
         compose.waitForIdle()
         compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
@@ -570,23 +600,5 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
             },
         )
         return host to repo
-    }
-
-    private class NoopWorkspace : Workspace {
-        override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> =
-            Result.success(ProjectRecord.Note(""))
-        override suspend fun catalog(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.domain.repository.CatalogTool>())
-        override suspend fun installs(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.domain.repository.InstalledTool>())
-        override suspend fun connectors(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.core.model.ConnectorHealthSummary>())
-        override suspend fun tickets(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.domain.repository.ChannelTicket>())
-        override suspend fun flowRuns(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.core.model.WorkflowRunSummary>())
-        override suspend fun flows(host: HostProfile, bot: String) = Result.success(emptyList<com.agentflow.mobile.domain.repository.BotFlow>())
-        override suspend fun imageEngines(host: HostProfile): Result<List<ImageEngine>> = Result.success(emptyList())
-        override suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?): Result<WorkspacePage<TranscriptHit>> =
-            Result.success(WorkspacePage(emptyList(), null))
-        override suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>> =
-            Result.success(WorkspacePage(emptyList(), null))
-        override suspend fun vision(host: HostProfile, project: String): Result<String> = Result.success("")
-        override suspend fun edit(host: HostProfile, change: WorkspaceEdit): Result<String> = Result.success("ok")
     }
 }
