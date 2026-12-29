@@ -23,6 +23,7 @@ import {
 } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
+import { normalizeAccountFailoverProvider } from "@/lib/api/provider-accounts-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { snapshotKey, useOptionalSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
@@ -161,12 +162,24 @@ export function ProviderCliUpdateRow({
   showHeaderTitle?: boolean;
 }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const descriptorOptInAutoUpdate = useOptionalSnapshotData(
+    (s) =>
+      s.providers?.find(
+        (p) =>
+          normalizeAccountFailoverProvider(p.id) === normalizeAccountFailoverProvider(providerId),
+      )?.capabilities?.optInAutoUpdate,
+    undefined,
+  );
   const savedAutoSetting = useOptionalSnapshotData(
     (s) => s.settings?.providers?.cliAutoUpdate?.[providerId]?.enabled ?? false,
     false,
   );
   const cliUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_update");
-  const autoUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_auto_update");
+  const globalAutoUpdateAvailable = isCapabilityAvailable(
+    capabilities,
+    "providers.cli_auto_update",
+  );
+  const autoUpdateAvailable = globalAutoUpdateAvailable && descriptorOptInAutoUpdate !== false;
   const enabled = cliUpdateAvailable && installed;
 
   const { data, refetch, isFetching, error: loadError } = useProviderCliUpdate(providerId, enabled);
@@ -447,6 +460,10 @@ export function ProviderCliUpdateRow({
               disabled={autoUpdateMutation.isPending || (isUnsupportedMethod && !autoEnabled)}
               onCheckedChange={handleAutoToggleChange}
             />
+          </div>
+        ) : globalAutoUpdateAvailable && descriptorOptInAutoUpdate === false ? (
+          <div className="t-3xs ink3" data-testid={`provider-cli-auto-unsupported-${providerId}`}>
+            이 제공자는 자동 업데이트를 지원하지 않아 수동 업데이트만 사용할 수 있습니다.
           </div>
         ) : null}
 

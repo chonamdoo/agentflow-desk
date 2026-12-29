@@ -19,6 +19,7 @@ import { isBillingInactive } from "@/lib/account-rotation";
 import { useOptionalClient } from "@/lib/api";
 import {
   effectiveAccountDisplayName,
+  normalizeAccountFailoverProvider,
   useProviderAccountsList,
 } from "@/lib/api/provider-accounts-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -677,13 +678,19 @@ function ConnectedModelPicker({
     return () => window.removeEventListener("keydown", onKey);
   }, [listen, disabled]);
 
+  const activeAccountProvider =
+    lockedProvider ?? (tab?.kind === "provider" ? tab.id : shown?.provider);
+  const normalizedActiveAccountProvider = activeAccountProvider
+    ? normalizeAccountFailoverProvider(activeAccountProvider)
+    : null;
   const providerAccounts = (effectiveAccounts ?? []).filter(
     (entry) =>
       entry.account.enabled &&
       entry.account.archivedAt === null &&
       !isBillingInactive(entry) &&
-      entry.account.providerKind ===
-        (lockedProvider ?? (tab?.kind === "provider" ? tab.id : shown?.provider)),
+      normalizedActiveAccountProvider !== null &&
+      normalizeAccountFailoverProvider(entry.account.providerKind) ===
+        normalizedActiveAccountProvider,
   );
   const accountId = sessionAccount ? value?.accountId : shown?.accountId;
   const selectedAccount = effectiveAccounts?.find((entry) => entry.account.id === accountId);

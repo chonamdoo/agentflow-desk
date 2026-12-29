@@ -230,6 +230,9 @@ export function chooseModel(
   const levels = effortLevels(provider, model);
   return {
     provider: provider.id,
+    ...(current.provider === provider.id && current.accountId !== undefined
+      ? { accountId: current.accountId }
+      : {}),
     model: model.id,
     effort: clampEffort(levels, current.effort, model.defaultEffort),
     serviceTier: clampServiceTier(speedTiers(model), current.serviceTier),
