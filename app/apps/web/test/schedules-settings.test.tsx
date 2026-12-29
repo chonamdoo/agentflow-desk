@@ -36,6 +36,8 @@ function setupServer(initialRoutines: ServerRoutine[]) {
     failCalendar: false,
     failCreate: false,
     failToggle: false,
+    failStatus: false,
+    routinesGate: null as null | Promise<Response>,
   };
   const bots = [
     {
@@ -75,6 +77,9 @@ function setupServer(initialRoutines: ServerRoutine[]) {
       return json({ bots });
     }
     if (url.pathname === "/api/bots/status" && method === "GET") {
+      if (state.failStatus) {
+        return json({ error: { code: "forbidden", message: "denied" } }, 403);
+      }
       return json({ estop: false });
     }
     if (url.pathname === "/api/schedules/calendar" && method === "GET") {
@@ -107,6 +112,9 @@ function setupServer(initialRoutines: ServerRoutine[]) {
     }
     const listMatch = /^\/api\/bots\/([^/]+)\/routines$/.exec(url.pathname);
     if (listMatch && method === "GET") {
+      if (state.routinesGate) {
+        return state.routinesGate;
+      }
       const botId = decodeURIComponent(listMatch[1] ?? "");
       return json({
         botId,
@@ -177,7 +185,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   act(() => {
     useLocaleStore.getState().setLanguage("en");
-    useConnectionStore.setState({ viewOnly: false, hostMode: "normal" });
+    useConnectionStore.setState({ viewOnly: false, hostMode: "normal", disconnected: false });
   });
 });
 
@@ -316,6 +324,155 @@ describe("SchedulesSettings (#4288)", () => {
 
     act(() => useConnectionStore.setState({ viewOnly: true }));
     expect(screen.getByTestId("settings-schedules-view-only")).toBeTruthy();
+    expect(
+      (screen.getByTestId("settings-schedules-create-btn") as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("blocks edit until full routine details load, preserves UTC+offset timezone and >59 interval, locks offline writes, and surfaces status errors", async () => {
+    const server = setupServer([
+      {
+        routineId: "rt-rich",
+        botId: "bot-alpha",
+        botName: "알파 봇",
+        title: "심화 간격 점검",
+        promptMd: "기존 지침 유지",
+        scheduleMode: "interval",
+        timeOfDay: "09:00",
+        daysOfWeek: null,
+        cron: null,
+        scheduleSummary: "90분마다",
+        timezone: "UTC+05:30",
+        paused: true,
+        state: "paused",
+        nextRunAtMs: null,
+      },
+    ]);
+    let resolveRoutines = (_res: Response) => {};
+    server.state.failStatus = true;
+    server.state.routinesGate = new Promise<Response>((resolve) => {
+      resolveRoutines = resolve;
+    });
+
+    const onClearSelection = vi.fn();
+    renderWithClient(
+      <SchedulesSettings
+        initialBotId="bot-alpha"
+        initialRoutineId="rt-rich"
+        onClearSelection={onClearSelection}
+      />,
+      undefined,
+      { withRouter: true },
+    );
+
+    await screen.findByTestId("settings-schedules-status-error");
+    expect(
+      ((await screen.findByTestId("settings-schedule-detail-toggle")) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByTestId("settings-schedule-detail-edit") as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    server.state.failStatus = false;
+    fireEvent.click(screen.getByTestId("settings-schedules-status-retry"));
+    await waitFor(() => expect(screen.queryByTestId("settings-schedules-status-error")).toBeNull());
+    expect(
+      (screen.getByTestId("settings-schedule-detail-toggle") as HTMLButtonElement).disabled,
+    ).toBe(false);
+    expect(
+      (screen.getByTestId("settings-schedule-detail-edit") as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    server.state.routinesGate = null;
+    await act(async () => {
+      resolveRoutines(
+        json({
+          botId: "bot-alpha",
+          routines: [
+            {
+              routineId: "rt-rich",
+              botId: "bot-alpha",
+              title: "심화 간격 점검",
+              promptMd: "기존 지침 유지",
+              scheduleMode: "interval",
+              intervalMinutes: 90,
+              timezone: "UTC+05:30",
+              missedPolicy: "catch_up",
+              overlapPolicy: "queue",
+              quietHours: { start: "22:00", end: "07:00", timezone: "Asia/Seoul" },
+              workflowId: "wf-1",
+              paused: true,
+              state: "paused",
+            },
+          ],
+        }),
+      );
+    });
+
+    await waitFor(() =>
+      expect(
+        (screen.getByTestId("settings-schedule-detail-edit") as HTMLButtonElement).disabled,
+      ).toBe(false),
+    );
+    fireEvent.click(screen.getByTestId("settings-schedule-detail-edit"));
+    expect((screen.getByTestId("routine-interval-value") as HTMLInputElement).value).toBe("90");
+    expect(screen.getByTestId("routine-next-runs-preview").textContent).toContain("90분마다");
+
+    fireEvent.change(screen.getByTestId("routine-title-input"), {
+      target: { value: "수정된 점검" },
+    });
+    fireEvent.click(screen.getByTestId("routine-save-btn"));
+    await waitFor(() => {
+      const patch = server.requests.find(
+        (r) => r.method === "PATCH" && r.path === "/api/bots/bot-alpha/routines/rt-rich",
+      );
+      expect(patch?.body).toMatchObject({
+        title: "수정된 점검",
+        intervalMinutes: 90,
+        missedPolicy: "catch_up",
+        overlapPolicy: "queue",
+        quietHours: { start: "22:00", end: "07:00" },
+        workflowId: "wf-1",
+      });
+    });
+
+    act(() => useConnectionStore.setState({ disconnected: true }));
+    expect(screen.getByTestId("settings-schedules-offline")).toBeTruthy();
+    expect(
+      (screen.getByTestId("settings-schedule-detail-toggle") as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByTestId("settings-schedule-detail-edit") as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByTestId("settings-schedule-detail-delete") as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    act(() => useConnectionStore.setState({ disconnected: false }));
+    fireEvent.click(screen.getByTestId("settings-schedule-back-btn"));
+    expect(onClearSelection).toHaveBeenCalledTimes(1);
+  });
+
+  it("explains when no bots exist to register a schedule", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      if (url.pathname === "/api/bots") return json({ bots: [] });
+      if (url.pathname === "/api/bots/status") return json({ estop: false });
+      if (url.pathname === "/api/schedules/calendar") {
+        return json({
+          timezone: "Asia/Seoul",
+          startMs: Date.now() - 86_400_000,
+          endMs: Date.now() + 7 * 86_400_000,
+          routines: [],
+          occurrences: [],
+          upcoming: [],
+        });
+      }
+      return json({});
+    });
+    renderWithClient(<SchedulesSettings />, undefined, { withRouter: true });
+    expect(await screen.findByTestId("settings-schedules-no-bots")).toBeTruthy();
     expect(
       (screen.getByTestId("settings-schedules-create-btn") as HTMLButtonElement).disabled,
     ).toBe(true);

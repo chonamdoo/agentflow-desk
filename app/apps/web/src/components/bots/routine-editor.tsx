@@ -3,9 +3,11 @@ import { QueryClientContext } from "@tanstack/react-query";
 import { type ReactNode, useContext, useMemo, useRef, useState } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { cronError, localTimezone, nextRuns } from "@/lib/cron";
+import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { scheduleCalendarKey } from "@/lib/schedule-calendar";
 import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -96,6 +98,9 @@ const COMMON_TIMEZONES = [
 
 const STRICT_TIME_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
 
+const MAX_INTERVAL_MINUTES = 365 * 24 * 60;
+const MAX_INTERVAL_HOURS = 365 * 24;
+
 function isValidTimezone(tz: string): boolean {
   const trimmed = tz.trim();
   if (!trimmed) return false;
@@ -107,13 +112,32 @@ function isValidTimezone(tz: string): boolean {
   }
 }
 
+export function normalizeRoutineTimezone(
+  raw: string | null | undefined,
+  fallback: string = localTimezone(),
+): string {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed && isValidTimezone(trimmed)) return trimmed;
+  return isValidTimezone(fallback) ? fallback : "UTC";
+}
+
+function nextIntervalRuns(stepMinutes: number, count: number, after: Date = new Date()): Date[] {
+  const stepMs = Math.max(1, Math.trunc(stepMinutes)) * 60_000;
+  const startMs = after.getTime() + 1;
+  const rem = ((startMs % stepMs) + stepMs) % stepMs;
+  const firstMs = rem === 0 ? startMs : startMs + (stepMs - rem);
+  return Array.from({ length: count }, (_, idx) => new Date(firstMs + idx * stepMs));
+}
+
 export function formatRoutineNextRun(
   timestampMs: number | null | undefined,
   timezone?: string | null,
+  lang?: "ko" | "en",
 ): string | null {
   if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) return null;
-  const tz = timezone && isValidTimezone(timezone) ? timezone : localTimezone();
-  return new Intl.DateTimeFormat("ko-KR", {
+  const tz = normalizeRoutineTimezone(timezone);
+  const locale = (lang ?? useLocaleStore.getState().language) === "en" ? "en-US" : "ko-KR";
+  return new Intl.DateTimeFormat(locale, {
     timeZone: tz,
     month: "numeric",
     day: "numeric",
@@ -147,9 +171,12 @@ function computePreviewCron(opts: {
   if (opts.scheduleMode === "custom") return opts.customCron.trim() || null;
   if (opts.scheduleMode === "interval") {
     const val = Math.trunc(opts.intervalValue);
-    const max = opts.intervalUnit === "minutes" ? 59 : 23;
+    const max = opts.intervalUnit === "minutes" ? MAX_INTERVAL_MINUTES : MAX_INTERVAL_HOURS;
     if (!Number.isFinite(val) || val < 1 || val > max) return null;
-    return opts.intervalUnit === "minutes" ? `*/${val} * * * *` : `0 */${val} * * *`;
+    if (opts.intervalUnit === "minutes") {
+      return val <= 59 ? `*/${val} * * * *` : null;
+    }
+    return val <= 23 ? `0 */${val} * * *` : null;
   }
   const parsed = parseStrictTimeOfDay(opts.timeOfDay);
   if (!parsed) return null;
@@ -191,6 +218,9 @@ export function RoutineDraftForm({
 }: RoutineDraftFormProps) {
   const defaultTz = useMemo(() => localTimezone(), []);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const disconnected = useClientDisconnected();
+  const lang = useLocaleStore((s) => s.language);
+  const writeLocked = viewOnly || disconnected;
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const runOnceOnWakeAvailable = isCapabilityAvailable(
     capabilities,
@@ -207,7 +237,9 @@ export function RoutineDraftForm({
       ? (initialRoutine.scheduleMode ?? (initialRoutine.cron ? "custom" : "daily"))
       : "daily",
   );
-  const [timezoneDraft, setTimezoneDraft] = useState(initialRoutine?.timezone ?? defaultTz);
+  const [timezoneDraft, setTimezoneDraft] = useState(() =>
+    normalizeRoutineTimezone(initialRoutine?.timezone, defaultTz),
+  );
   const [timeDraft, setTimeDraft] = useState(initialRoutine?.timeOfDay ?? "09:00");
   const [daysOfWeek, setDaysOfWeek] = useState<string[]>(
     initialRoutine?.daysOfWeek && initialRoutine.daysOfWeek.length > 0
@@ -253,10 +285,27 @@ export function RoutineDraftForm({
   });
 
   const tzValid = isValidTimezone(timezoneDraft);
+  const intervalMinutesTotal =
+    scheduleMode === "interval"
+      ? intervalUnit === "minutes"
+        ? Math.trunc(intervalValue)
+        : Math.trunc(intervalValue) * 60
+      : 0;
+  const intervalMax = intervalUnit === "minutes" ? MAX_INTERVAL_MINUTES : MAX_INTERVAL_HOURS;
+  const intervalValid =
+    scheduleMode === "interval" &&
+    Number.isInteger(intervalValue) &&
+    intervalValue >= 1 &&
+    intervalValue <= intervalMax;
   const nextPreviewRuns = useMemo(() => {
-    if (!previewCron || !tzValid) return [];
+    if (!tzValid) return [];
+    if (scheduleMode === "interval") {
+      if (!intervalValid) return [];
+      return nextIntervalRuns(intervalMinutesTotal, 3);
+    }
+    if (!previewCron) return [];
     return nextRuns(previewCron, timezoneDraft, 3);
-  }, [previewCron, timezoneDraft, tzValid]);
+  }, [intervalMinutesTotal, intervalValid, previewCron, scheduleMode, timezoneDraft, tzValid]);
 
   const tzChoices = useMemo(() => {
     const set = new Set<string>([defaultTz, ...COMMON_TIMEZONES]);
@@ -311,7 +360,7 @@ export function RoutineDraftForm({
       return { error: "매월 일자는 1~31 사이로 입력해 주세요." as const };
     }
     if (scheduleMode === "interval") {
-      const max = intervalUnit === "minutes" ? 59 : 23;
+      const max = intervalUnit === "minutes" ? MAX_INTERVAL_MINUTES : MAX_INTERVAL_HOURS;
       if (!Number.isInteger(intervalValue) || intervalValue < 1 || intervalValue > max) {
         return { error: `반복 간격은 1~${max} 사이 정수로 입력해 주세요.` as const };
       }
@@ -352,6 +401,10 @@ export function RoutineDraftForm({
   };
 
   const handleSubmit = () => {
+    if (disconnected) {
+      setLocalError(offlineActionErrorMessage(lang));
+      return;
+    }
     const result = validateAndBuild();
     if ("error" in result) {
       setLocalError(result.error);
@@ -376,7 +429,7 @@ export function RoutineDraftForm({
         </div>
       ) : null}
       <fieldset
-        disabled={viewOnly || busy}
+        disabled={writeLocked || busy}
         className="mt-1 flex min-w-0 flex-col gap-2 border-t border-[var(--line,var(--border))] pt-2"
       >
         {headerSlot}
@@ -436,7 +489,7 @@ export function RoutineDraftForm({
               <input
                 type="number"
                 min={1}
-                max={intervalUnit === "minutes" ? 59 : 23}
+                max={intervalUnit === "minutes" ? MAX_INTERVAL_MINUTES : MAX_INTERVAL_HOURS}
                 data-testid="routine-interval-value"
                 value={intervalValue}
                 onChange={(e) => setIntervalValue(Math.max(1, Number(e.target.value) || 1))}
@@ -534,22 +587,16 @@ export function RoutineDraftForm({
             className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
           >
             <div className="font-mono text-[length:var(--t-2xs)] text-foreground">
-              Cron: {previewCron ?? "-"}
+              {scheduleMode === "interval" && !previewCron && intervalValid
+                ? `${intervalValue}${intervalUnit === "minutes" ? "분" : "시간"}마다`
+                : `Cron: ${previewCron ?? "-"}`}
             </div>
             <div>
               다음 3회:{" "}
               {nextPreviewRuns.length > 0
                 ? nextPreviewRuns
-                    .map((d) =>
-                      new Intl.DateTimeFormat("ko-KR", {
-                        timeZone: timezoneDraft,
-                        month: "numeric",
-                        day: "numeric",
-                        hour: "2-digit",
-                        minute: "2-digit",
-                        hourCycle: "h23",
-                      }).format(d),
-                    )
+                    .map((d) => formatRoutineNextRun(d.getTime(), timezoneDraft, lang))
+                    .filter(Boolean)
                     .join(" · ")
                 : "표현식을 확인해 주세요"}
             </div>
@@ -659,7 +706,7 @@ export function RoutineDraftForm({
         <button
           type="button"
           data-testid="routine-save-btn"
-          disabled={viewOnly || busy}
+          disabled={writeLocked || busy}
           onClick={handleSubmit}
           className={`${AF_BTN_ACTION} px-2.5 py-1 text-[length:var(--t-2xs)]`}
         >

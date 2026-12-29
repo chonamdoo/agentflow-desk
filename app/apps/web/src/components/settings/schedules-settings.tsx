@@ -15,6 +15,7 @@ import {
 import { fetchBotRoutines, fetchBotsListResult, patchBotRoutine } from "@/components/bots/bots-api";
 import {
   formatRoutineNextRun,
+  normalizeRoutineTimezone,
   RoutineDraftForm,
   type RoutineEditorItem,
 } from "@/components/bots/routine-editor";
@@ -23,17 +24,19 @@ import { Button } from "@/components/ui/button";
 import { EmptyView, RowSkeleton } from "@/components/ui/design-system";
 import { serverOrigin } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
 import {
   fetchScheduleCalendar,
   type ScheduleCalendarRoutine,
   scheduleCalendarKey,
 } from "@/lib/schedule-calendar";
-import { botFetch, VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
+import { botFetch, explainDeviceRefusal, VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
 import { useConnectionStore } from "@/stores/connection";
 
 export interface SchedulesSettingsProps {
   readonly initialBotId?: string;
   readonly initialRoutineId?: string;
+  readonly onClearSelection?: () => void;
 }
 
 const SETTINGS_BOTS_KEY = ["settings", "schedules", "bots"] as const;
@@ -69,7 +72,7 @@ function calendarRoutineToEditorItem(routine: ScheduleCalendarRoutine): RoutineE
     paused: routine.paused,
     ...(routine.promptMd ? { promptMd: routine.promptMd } : {}),
     ...(mode ? { scheduleMode: mode } : {}),
-    timezone: routine.timezone,
+    timezone: normalizeRoutineTimezone(routine.timezone),
     ...(routine.timeOfDay ? { timeOfDay: routine.timeOfDay } : {}),
     ...(Array.isArray(routine.daysOfWeek) ? { daysOfWeek: routine.daysOfWeek } : {}),
     ...(typeof routine.dayOfMonth === "number" ? { dayOfMonth: routine.dayOfMonth } : {}),
@@ -85,24 +88,36 @@ async function fetchBotsForSettings(signal?: AbortSignal) {
 }
 
 async function fetchEstopActive(signal?: AbortSignal): Promise<boolean> {
-  try {
-    const res = await botFetch(`${serverOrigin}/api/bots/status`, {
-      credentials: "include",
-      signal,
-    });
-    if (!res.ok) return false;
-    const payload = (await res.json().catch(() => null)) as { estop?: boolean } | null;
-    return payload?.estop === true;
-  } catch {
-    return false;
+  const res = await botFetch(`${serverOrigin}/api/bots/status`, {
+    credentials: "include",
+    signal,
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as {
+      error?: { code?: string; message?: string } | string;
+    } | null;
+    const errObj = body?.error && typeof body.error === "object" ? body.error : undefined;
+    const errStr = typeof body?.error === "string" && body.error.trim() ? body.error : undefined;
+    const refusal = explainDeviceRefusal(res, errObj?.code, errObj?.message);
+    throw new Error(
+      refusal ?? errObj?.message ?? errStr ?? `봇 상태를 확인하지 못했습니다 (${res.status})`,
+    );
   }
+  const payload = (await res.json().catch(() => null)) as { estop?: boolean } | null;
+  return payload?.estop === true;
 }
 
-export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesSettingsProps) {
+export function SchedulesSettings({
+  initialBotId,
+  initialRoutineId,
+  onClearSelection,
+}: SchedulesSettingsProps) {
   const { lang } = useI18n();
   const isKo = lang === "ko";
   const queryClient = useQueryClient();
   const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const disconnected = useClientDisconnected();
+  const writeLocked = viewOnly || disconnected;
   const bootHold = useConnectionStore((s) => s.hostMode === "boot-hold");
 
   const [creating, setCreating] = useState(false);
@@ -155,6 +170,7 @@ export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesS
   });
 
   const estopActive = statusQuery.data === true;
+  const statusUnavailable = statusQuery.isError;
   const blockedByGuard = estopActive || bootHold;
   const bots = botsQuery.data ?? [];
   const routines = calendarQuery.data?.routines ?? [];
@@ -171,6 +187,11 @@ export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesS
   const freshRoutine = selectedRef
     ? (botRoutinesQuery.data?.find((r) => r.routineId === selectedRef.routineId) ?? null)
     : null;
+  const canEditDetail =
+    !writeLocked &&
+    freshRoutine !== null &&
+    !botRoutinesQuery.isLoading &&
+    !botRoutinesQuery.isError;
   const detailItem: RoutineEditorItem | null = freshRoutine
     ? {
         ...freshRoutine,
@@ -202,6 +223,7 @@ export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesS
     setCreateError(null);
     setEditError(null);
     setDryRunResult(null);
+    onClearSelection?.();
   };
 
   const openCreate = () => {
@@ -285,7 +307,7 @@ export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesS
   const handleSaveDetail = async (
     payload: BotRoutineMutationInput & { readonly title: string },
   ) => {
-    if (!selectedRef) return;
+    if (!selectedRef || !freshRoutine) return;
     setEditError(null);
     await runExclusive("save", async () => {
       try {
@@ -363,6 +385,54 @@ export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesS
           >
             {VIEW_ONLY_CHANGE_REASON}
           </p>
+        ) : null}
+
+        {disconnected ? (
+          <p
+            data-testid="settings-schedules-offline"
+            style={toneSurfaceStyle()}
+            className="rounded-[var(--r-md)] px-3 py-2 text-[length:var(--t-2xs)] text-[var(--needs,var(--status-waiting))]"
+          >
+            {offlineActionErrorMessage(lang)}
+          </p>
+        ) : null}
+
+        {statusUnavailable ? (
+          <div
+            data-part="note"
+            data-tone="failed"
+            role="alert"
+            data-testid="settings-schedules-status-error"
+            className="flex flex-wrap items-center gap-3 rounded-[var(--r-lg)] bg-[var(--card)] p-3 pl-4 shadow-[var(--lift-1)]"
+          >
+            <span className="grid size-5 shrink-0 place-items-center text-[var(--failed)]">
+              <AlertCircle className="size-4" aria-hidden="true" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <b className="block truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)]">
+                {isKo
+                  ? "전체 봇 멈춤 상태를 확인하지 못했습니다."
+                  : "Failed to check global stop status."}
+              </b>
+              {statusQuery.error instanceof Error && statusQuery.error.message ? (
+                <p className="truncate text-[length:var(--t-ui)] text-[var(--fg3)]">
+                  {statusQuery.error.message}
+                </p>
+              ) : null}
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="settings-schedules-status-retry"
+              disabled={statusQuery.isFetching}
+              onClick={() => void statusQuery.refetch()}
+              className="shrink-0 pointer-coarse:min-h-[var(--sz-control-lg)]"
+            >
+              <RefreshCw className="mr-1 size-3.5" aria-hidden="true" />
+              {isKo ? "다시 시도" : "Retry"}
+            </Button>
+          </div>
         ) : null}
 
         {bootHold ? (
@@ -515,11 +585,11 @@ export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesS
                     : "This schedule may have been deleted."
                 }
               />
-            ) : editing ? (
+            ) : editing && freshRoutine ? (
               <RoutineDraftForm
-                key={`settings-edit:${selectedRef.botId}:${detailItem.routineId}`}
+                key={`settings-edit:${selectedRef.botId}:${freshRoutine.routineId}`}
                 mode="edit"
-                initialRoutine={detailItem}
+                initialRoutine={freshRoutine}
                 submitLabel={isKo ? "저장" : "Save"}
                 busy={busyAction === "save"}
                 externalError={editError}
@@ -574,8 +644,11 @@ export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesS
                         ? isKo
                           ? "일시정지 중 · 다음 실행 없음"
                           : "Paused · no next run"
-                        : (formatRoutineNextRun(detailItem.nextRunAtMs, detailItem.timezone) ??
-                          (isKo ? "예정 없음" : "None scheduled"))}
+                        : (formatRoutineNextRun(
+                            detailItem.nextRunAtMs,
+                            detailItem.timezone,
+                            lang,
+                          ) ?? (isKo ? "예정 없음" : "None scheduled"))}
                     </dd>
                   </div>
                   <div>
@@ -605,7 +678,9 @@ export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesS
                     size="sm"
                     data-testid="settings-schedule-detail-toggle"
                     disabled={
-                      viewOnly || busyAction === "toggle" || (blockedByGuard && detailItem.paused)
+                      writeLocked ||
+                      busyAction === "toggle" ||
+                      ((blockedByGuard || statusUnavailable) && detailItem.paused)
                     }
                     onClick={() => void handleToggleDetail()}
                     className="pointer-coarse:min-h-[var(--sz-control-lg)]"
@@ -627,8 +702,9 @@ export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesS
                     variant="outline"
                     size="sm"
                     data-testid="settings-schedule-detail-edit"
-                    disabled={viewOnly || busyAction !== null}
+                    disabled={!canEditDetail || busyAction !== null}
                     onClick={() => {
+                      if (!freshRoutine) return;
                       setEditError(null);
                       setEditing(true);
                     }}
@@ -641,7 +717,9 @@ export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesS
                     variant="outline"
                     size="sm"
                     data-testid="settings-schedule-detail-dry-run"
-                    disabled={viewOnly || busyAction !== null || blockedByGuard}
+                    disabled={
+                      writeLocked || busyAction !== null || blockedByGuard || statusUnavailable
+                    }
                     onClick={() => void handleDryRunDetail()}
                     className="pointer-coarse:min-h-[var(--sz-control-lg)]"
                   >
@@ -658,13 +736,21 @@ export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesS
                     variant="outline"
                     size="sm"
                     data-testid="settings-schedule-detail-delete"
-                    disabled={viewOnly || busyAction !== null}
+                    disabled={writeLocked || busyAction !== null}
                     onClick={() => setConfirmDelete((prev) => !prev)}
                     className="text-[var(--failed,var(--status-failed))] pointer-coarse:min-h-[var(--sz-control-lg)]"
                   >
                     {isKo ? "삭제" : "Delete"}
                   </Button>
                 </div>
+
+                {botRoutinesQuery.isLoading && !freshRoutine ? (
+                  <p className="text-[length:var(--t-2xs)] text-muted-foreground">
+                    {isKo
+                      ? "상세 설정을 불러오는 중입니다. 불러오기가 끝나면 편집할 수 있습니다."
+                      : "Loading full schedule details before editing."}
+                  </p>
+                ) : null}
 
                 {confirmDelete ? (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-[length:var(--t-2xs)]">
@@ -682,7 +768,7 @@ export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesS
                         type="button"
                         size="sm"
                         data-testid="settings-schedule-detail-confirm-delete"
-                        disabled={viewOnly || busyAction === "delete"}
+                        disabled={writeLocked || busyAction === "delete"}
                         onClick={() => void handleDeleteDetail()}
                       >
                         {isKo ? "삭제 확인" : "Confirm delete"}
@@ -717,7 +803,7 @@ export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesS
                   size="sm"
                   data-testid="settings-schedules-create-btn"
                   disabled={
-                    viewOnly || botsQuery.isLoading || botsQuery.isError || bots.length === 0
+                    writeLocked || botsQuery.isLoading || botsQuery.isError || bots.length === 0
                   }
                   onClick={openCreate}
                   className="pointer-coarse:min-h-[var(--sz-control-lg)]"
@@ -749,6 +835,17 @@ export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesS
                 {isKo ? "일정 달력 보기" : "View calendar"}
               </Link>
             </div>
+
+            {!botsQuery.isLoading && !botsQuery.isError && bots.length === 0 ? (
+              <p
+                data-testid="settings-schedules-no-bots"
+                className="text-[length:var(--t-2xs)] text-[var(--fg3)]"
+              >
+                {isKo
+                  ? "담당 봇을 먼저 추가하면 새 일정을 등록할 수 있습니다."
+                  : "Add a bot first to register a new schedule."}
+              </p>
+            ) : null}
 
             {calendarQuery.isError ? (
               <div
@@ -842,7 +939,7 @@ export function SchedulesSettings({ initialBotId, initialRoutineId }: SchedulesS
                 {routines.map((routine) => {
                   const nextRunLabel = routine.paused
                     ? null
-                    : formatRoutineNextRun(routine.nextRunAtMs, routine.timezone);
+                    : formatRoutineNextRun(routine.nextRunAtMs, routine.timezone, lang);
                   return (
                     <li key={`${routine.botId}:${routine.routineId}`}>
                       <button
