@@ -71,8 +71,11 @@ struct HomeTopChrome: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let pillTint = palette.color(for: pillState.tone)
+        let isConnectionStatusPill = pillState.tone == .failed
+            || (pillState.tone == .needs && pillState.action == .openSettings)
         let showsStatusButton = estopActive
-            || (!suppressConnectionStatusButton && (pillState.tone == .needs || pillState.tone == .failed))
+            || (pillState.tone == .needs && pillState.action == .openConfirmations)
+            || (!suppressConnectionStatusButton && isConnectionStatusPill)
         let cleanSubtitle = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         HStack(spacing: AgentFlowSpace.u1) {
             if layoutTier == .phone {
@@ -1029,12 +1032,6 @@ struct HomeQuickAccessSheet: View {
                             .accessibilityIdentifier("home-drawer-approvals")
                         }
                     }
-                    NaraConversationFilterCapsules(
-                        selected: $conversationFilter,
-                        counts: groups.projection.counts,
-                        gridLayout: true
-                    )
-                    .padding(.vertical, AgentFlowSpace.u1)
                     if let pinErrorMessage {
                         NaraNote(
                             message: "고정 상태를 바꾸지 못했어요",

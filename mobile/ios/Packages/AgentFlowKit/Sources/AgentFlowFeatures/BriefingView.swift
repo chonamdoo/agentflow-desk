@@ -628,7 +628,7 @@ public struct BriefingView: View {
                 }
             }
 
-            if let error = orchestratorState.errorMessage {
+            if let error = orchestratorState.errorMessage, !hasShellConnectionBanner {
                 RefusalNoticeBanner(title: orchestratorState.errorTitleKo, detail: error)
             }
 
@@ -782,7 +782,7 @@ public struct BriefingView: View {
                 .id(message.id)
             }
 
-            if let error = orchestratorState.errorMessage {
+            if let error = orchestratorState.errorMessage, !hasShellConnectionBanner {
                 RefusalNoticeBanner(title: orchestratorState.errorTitleKo, detail: error)
             }
         }

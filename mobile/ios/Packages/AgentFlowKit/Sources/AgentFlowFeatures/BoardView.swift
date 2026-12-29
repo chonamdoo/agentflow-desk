@@ -174,7 +174,7 @@ public struct BoardView: View {
                             actionIdentifier: "board-retry-button",
                             onAction: { board.send(.load) }
                         )
-                    } else if state.hasLoaded && filteredAttention.isEmpty && filteredNotFailure.isEmpty {
+                    } else if state.hasLoaded && state.errorMessage == nil && filteredAttention.isEmpty && filteredNotFailure.isEmpty {
                         if hasActiveFilter {
                             NaraNote(
                                 message: "이 분류에 해당하는 항목이 없어요.",

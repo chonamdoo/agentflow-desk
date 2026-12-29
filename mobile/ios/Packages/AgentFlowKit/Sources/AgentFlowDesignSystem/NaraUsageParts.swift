@@ -576,7 +576,7 @@ public struct NaraUsageTabs: View {
                 .accessibilityIdentifier("nara-usage-tab-tokens")
         }
         .padding(compact ? AgentFlowSpace.u0_5 : AgentFlowSpace.u1)
-        .frame(minHeight: compact ? AgentFlowComponentSize.controlMd : 52)
+        .frame(minHeight: compact ? AgentFlowComponentSize.controlMd + AgentFlowSpace.u1 : 52)
         .background(Capsule(style: .continuous).fill(palette.lift))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nara-usage-tabs")
@@ -592,7 +592,7 @@ public struct NaraUsageTabs: View {
                 .foregroundStyle(isSelected ? palette.fg : palette.fg3)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
-                .frame(maxWidth: .infinity, minHeight: compact ? AgentFlowComponentSize.controlMd - AgentFlowSpace.u1 : AgentFlowComponentSize.composerButton)
+                .frame(maxWidth: .infinity, minHeight: compact ? AgentFlowComponentSize.controlMd : AgentFlowComponentSize.composerButton)
                 .background {
                     if isSelected {
                         Capsule(style: .continuous)

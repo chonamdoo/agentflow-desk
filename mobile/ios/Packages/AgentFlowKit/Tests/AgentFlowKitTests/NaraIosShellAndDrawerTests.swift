@@ -126,6 +126,8 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
                 let settings = try XCTUnwrap(screen.frame("home-drawer-settings"), "missing settings at \(size) empty=\(isEmpty)")
 
                 XCTAssertNil(screen.frame("home-drawer-halt"))
+                XCTAssertNil(screen.element("conversation-filter-all") as AnyObject?)
+                XCTAssertNil(screen.element("conversation-filter-waiting") as AnyObject?)
                 XCTAssertGreaterThanOrEqual(header.height, AgentFlowComponentSize.controlMd)
                 XCTAssertGreaterThanOrEqual(settings.height, AgentFlowComponentSize.controlLg)
                 XCTAssertGreaterThan(scroll.height, 0)
@@ -190,6 +192,26 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
         defer { standaloneScreen.close() }
         XCTAssertNotNil(standaloneScreen.frame("home-status-pill"))
 
+        let confirmationsPill = HomeConnectionPillState.resolve(
+            isConnected: true,
+            pendingConfirmations: 3,
+            requiresRepair: false
+        )
+        let confirmationsDuringReconnect = HostedScreen(
+            HomeTopChrome(
+                title: "새 대화",
+                pillState: confirmationsPill,
+                hasAttentionDot: false,
+                estopActive: false,
+                onOpenDrawer: {},
+                onTapPill: {},
+                suppressConnectionStatusButton: true
+            )
+            .frame(width: 390)
+        )
+        defer { confirmationsDuringReconnect.close() }
+        XCTAssertNotNil(confirmationsDuringReconnect.frame("home-status-pill"))
+
         let startScreen = HostedScreen(
             HomeStartSection(
                 items: [],
@@ -216,7 +238,7 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
             reducer: ConnectionReducer()
         ) { _, _ in }
         let board = BoardStore(
-            initialState: BoardState(errorMessage: "연결이 끊겼습니다"),
+            initialState: BoardState(hasLoaded: true, errorMessage: "연결이 끊겼습니다"),
             reducer: BoardReducer()
         ) { _, _ in }
 
@@ -237,6 +259,8 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
         )
         defer { suppressed.close() }
         XCTAssertNil(suppressed.element("board-retry-button"))
+        XCTAssertNil(suppressed.element("board-empty-message"))
+        XCTAssertFalse(suppressed.shows("지금 확인할 항목이 없어요."))
 
         let standalone = HostedScreen(
             BoardView(
@@ -261,6 +285,10 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
     @MainActor
     func testUsageShowsSingleNetworkBannerAndLandscapeHeaderDoesNotOverlap() throws {
         let profile = RemoteHostProfile(id: "h1", label: "집 Mac", baseURL: URL(string: "http://127.0.0.1:4317")!)
+        let unpairedConnection = ConnectionStore(
+            initialState: ConnectionState(profiles: [], activeProfileId: nil, requiresRepair: false),
+            reducer: ConnectionReducer()
+        ) { _, _ in }
         let expiredConnection = ConnectionStore(
             initialState: ConnectionState(profiles: [profile], activeProfileId: profile.id, requiresRepair: true),
             reducer: ConnectionReducer()
@@ -273,16 +301,83 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
             initialState: UsageState(overview: nil, isLoading: false, errorMessage: "네트워크 오류"),
             reducer: UsageReducer()
         ) { _, _ in }
+        let cachedOverview = UsageOverview(
+            rangeFrom: "2026-12-27",
+            rangeTo: "2026-12-28",
+            timezone: "Asia/Seoul",
+            totalCostUsd: 1.0,
+            averagePerDayUsd: 0.5,
+            dailyUsd: [0.5, 0.5],
+            dailyLabels: ["2026-12-27", "2026-12-28"],
+            billedBySubscription: false,
+            limits: [],
+            budgets: [],
+            totalTokens: 500
+        )
+        let cachedUsage = UsageStore(
+            initialState: UsageState(overview: cachedOverview, isLoading: false, errorMessage: nil),
+            reducer: UsageReducer()
+        ) { _, _ in }
 
         #if os(macOS)
+        var pairTapped = false
+        let unpairedScreen = HostedScreen(
+            NaraUsageSheetView(
+                store: failedUsage,
+                connection: unpairedConnection,
+                isOnline: true,
+                onPair: { pairTapped = true },
+                onClose: {}
+            )
+            .frame(width: 390, height: 700)
+        )
+        defer { unpairedScreen.close() }
+        XCTAssertNotNil(unpairedScreen.element("nara-usage-unpaired-note"))
+        XCTAssertNotNil(unpairedScreen.element("nara-usage-pair-button"))
+        XCTAssertNil(unpairedScreen.element("usage-retry-button"))
+        XCTAssertNil(unpairedScreen.element("nara-usage-connection-expired"))
+        XCTAssertFalse(unpairedScreen.shows("사용량을 불러오지 못했어요"))
+        XCTAssertTrue(unpairedScreen.press("nara-usage-pair-button"))
+        XCTAssertTrue(pairTapped)
+
+        var reconnectTapped = false
         let expiredScreen = HostedScreen(
-            NaraUsageSheetView(store: failedUsage, connection: expiredConnection, isOnline: false, onClose: {})
-                .frame(width: 390, height: 700)
+            NaraUsageSheetView(
+                store: cachedUsage,
+                connection: expiredConnection,
+                isOnline: true,
+                onReconnect: { reconnectTapped = true },
+                onClose: {}
+            )
+            .frame(width: 390, height: 700)
         )
         defer { expiredScreen.close() }
         XCTAssertNotNil(expiredScreen.element("nara-usage-connection-expired"))
+        XCTAssertNotNil(expiredScreen.element("nara-usage-reconnect-button"))
         XCTAssertNil(expiredScreen.element("nara-usage-offline-note"))
         XCTAssertNil(expiredScreen.element("usage-retry-button"))
+        XCTAssertFalse(expiredScreen.isEnabled("nara-usage-refresh"))
+        XCTAssertTrue(expiredScreen.press("nara-usage-reconnect-button"))
+        XCTAssertTrue(reconnectTapped)
+
+        let pushedUsageScreen = HostedScreen(
+            NaraUsageContentView(
+                store: cachedUsage,
+                connection: expiredConnection,
+                isOnline: false,
+                selectedTab: .constant(.limits),
+                selectedRange: .constant(.week),
+                selectedHostId: .constant(nil),
+                selectedProvider: .constant(nil),
+                showsEmbeddedTabBar: true,
+                showsConnectionStatus: false
+            )
+            .frame(width: 390, height: 700)
+        )
+        defer { pushedUsageScreen.close() }
+        XCTAssertNil(pushedUsageScreen.element("nara-usage-connection-expired"))
+        XCTAssertNil(pushedUsageScreen.element("nara-usage-offline-note"))
+        XCTAssertFalse(pushedUsageScreen.isEnabled("nara-usage-refresh"))
 
         let offlineScreen = HostedScreen(
             NaraUsageSheetView(store: failedUsage, connection: onlineConnection, isOnline: false, onClose: {})
@@ -303,10 +398,90 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
         let back = try XCTUnwrap(landscapeScreen.frame("nara-usage-back"))
         let tabs = try XCTUnwrap(landscapeScreen.frame("nara-usage-tabs"))
         let filter = try XCTUnwrap(landscapeScreen.frame("nara-usage-filter-toggle"))
+        let limitsTab = try XCTUnwrap(landscapeScreen.frame("nara-usage-tab-limits"))
+        XCTAssertGreaterThanOrEqual(limitsTab.height, AgentFlowComponentSize.controlMd)
         XCTAssertFalse(back.intersects(tabs), "back=\(back) tabs=\(tabs)")
         XCTAssertFalse(tabs.intersects(filter), "tabs=\(tabs) filter=\(filter)")
         XCTAssertEqual(back.midY, tabs.midY, accuracy: 6.0)
         XCTAssertEqual(tabs.midY, filter.midY, accuracy: 6.0)
+        #endif
+    }
+
+    @MainActor
+    func testEvidenceAndBriefingSuppressDuplicateErrorBannerWhenShellBannerActive() throws {
+        #if os(macOS)
+        let profile = RemoteHostProfile(id: "h1", label: "Desk", baseURL: URL(string: "http://127.0.0.1:4317")!)
+        let connection = ConnectionStore(
+            initialState: ConnectionState(profiles: [profile], activeProfileId: profile.id, requiresRepair: true),
+            reducer: ConnectionReducer()
+        ) { _, _ in }
+        let projects = ProjectsStore(
+            initialState: ProjectsState(errorMessage: "서버 연결 실패"),
+            reducer: ProjectsReducer()
+        ) { _, _ in }
+        let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { _, _ in }
+        let orchestrator = OrchestratorStore(
+            initialState: OrchestratorState(
+                sessionId: "s1",
+                messages: [OrchestratorMessage(id: "u1", role: .user, text: "안녕", timestamp: Date())],
+                errorMessage: "서버 연결 실패"
+            ),
+            reducer: OrchestratorReducer()
+        ) { _, _ in }
+
+        let evidenceSuppressed = HostedScreen(
+            EvidenceListView(
+                board: board,
+                selectedProjectId: .constant(nil),
+                projects: projects,
+                connection: connection,
+                hasShellConnectionBanner: true,
+                onOpen: { _ in },
+                onPair: {}
+            )
+            .frame(width: 390, height: 640)
+        )
+        defer { evidenceSuppressed.close() }
+        XCTAssertFalse(evidenceSuppressed.shows("프로젝트를 불러오지 못했습니다"))
+
+        let evidenceStandalone = HostedScreen(
+            EvidenceListView(
+                board: board,
+                selectedProjectId: .constant(nil),
+                projects: projects,
+                connection: connection,
+                hasShellConnectionBanner: false,
+                onOpen: { _ in },
+                onPair: {}
+            )
+            .frame(width: 390, height: 640)
+        )
+        defer { evidenceStandalone.close() }
+        XCTAssertTrue(evidenceStandalone.shows("프로젝트를 불러오지 못했습니다"))
+
+        let briefingSuppressed = HostedScreen(
+            BriefingView(
+                board: board,
+                orchestrator: orchestrator,
+                connection: connection,
+                hasShellConnectionBanner: true
+            )
+            .frame(width: 390, height: 640)
+        )
+        defer { briefingSuppressed.close() }
+        XCTAssertFalse(briefingSuppressed.shows("서버 연결 실패"))
+
+        let briefingStandalone = HostedScreen(
+            BriefingView(
+                board: board,
+                orchestrator: orchestrator,
+                connection: connection,
+                hasShellConnectionBanner: false
+            )
+            .frame(width: 390, height: 640)
+        )
+        defer { briefingStandalone.close() }
+        XCTAssertTrue(briefingStandalone.shows("서버 연결 실패"))
         #endif
     }
 

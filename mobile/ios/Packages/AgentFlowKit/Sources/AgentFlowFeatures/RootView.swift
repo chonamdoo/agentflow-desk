@@ -554,6 +554,7 @@ public struct RootView: View {
             qaPendingCount: stores.qa.state.awaitingApprovalCount,
             estopActive: stores.halt.state.estop.active,
             unreadCount: stores.notifications.state.unreadCount,
+            hasShellConnectionBanner: stores.connection.state.requiresRepair || isHostLinkLineVisible,
             onOpen: open,
             onOpenSession: { session, project in
                 router.recordLastProjectSession(

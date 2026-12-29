@@ -54,7 +54,8 @@ public struct UsageView: View {
                     selectedRange: $selectedRange,
                     selectedHostId: $selectedHostId,
                     selectedProvider: $selectedProvider,
-                    showsEmbeddedTabBar: true
+                    showsEmbeddedTabBar: true,
+                    showsConnectionStatus: false
                 )
                 if let usage = store.state.overview {
                     let isStale = store.state.errorMessage != nil
