@@ -325,7 +325,7 @@ try {
       assert.equal(label.split(" · ")[1], section, label);
       assert.ok(!seen.has(line) && /^\| [^ |:-].*\|$/.test(source[line - 1]), label);
       assert.ok(!/^\|[ :|-]+$/.test(source[line]), label);
-      if ([56, 58, 59, 65, 67, 221, 229, 581, 584, 646, 692, 705, 835, 897, 898, 920, 946, 953, 954].includes(line)) {
+      if ([56, 58, 59, 65, 67, 221, 229, 580, 583, 645, 691, 704, 832, 893, 894, 916, 942, 949, 950].includes(line)) {
         const cell = source[line - 1].split("|").at(-2).trim().replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
         assert.equal(criteria, cell, label);
       }
