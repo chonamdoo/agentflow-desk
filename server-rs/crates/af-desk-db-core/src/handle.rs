@@ -39,15 +39,10 @@ pub struct QaArtifactInput<'a> {
 #[cfg(feature = "test-support")]
 type SelectCounter = Arc<std::sync::atomic::AtomicU64>;
 
-#[cfg(feature = "test-support")]
-type TestConnHook = Arc<dyn Fn(&Connection) -> Result<(), DbError> + Send + Sync>;
-
 struct PooledReadConn {
     conn: Connection,
     #[cfg(feature = "test-support")]
     authorizer_gen: u64,
-    #[cfg(feature = "test-support")]
-    conn_hook_gen: u64,
 }
 
 struct ReadPoolState {
@@ -65,8 +60,6 @@ struct ReadPool {
     available: Condvar,
     #[cfg(feature = "test-support")]
     select_counter: Mutex<(u64, Option<SelectCounter>)>,
-    #[cfg(feature = "test-support")]
-    conn_hooks: Mutex<(u64, Vec<(u64, TestConnHook)>)>,
 }
 
 struct ReadPoolCheckout<'a> {
@@ -222,69 +215,7 @@ impl ReadPool {
             available: Condvar::new(),
             #[cfg(feature = "test-support")]
             select_counter: Mutex::new((0, None)),
-            #[cfg(feature = "test-support")]
-            conn_hooks: Mutex::new((0, Vec::new())),
         }))
-    }
-
-    #[cfg(feature = "test-support")]
-    fn sync_conn_hooks(&self, entry: &mut PooledReadConn) -> Result<(), DbError> {
-        let pending: Vec<(u64, TestConnHook)> = {
-            let guard = self
-                .conn_hooks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard
-                .1
-                .iter()
-                .filter(|(hook_gen, _)| *hook_gen > entry.conn_hook_gen)
-                .map(|(hook_gen, hook)| (*hook_gen, Arc::clone(hook)))
-                .collect()
-        };
-        for (hook_gen, hook) in pending {
-            hook(&entry.conn)?;
-            entry.conn_hook_gen = hook_gen;
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "test-support")]
-    fn add_conn_hook(&self, hook: TestConnHook) -> Result<(), DbError> {
-        let hooks: Vec<(u64, TestConnHook)> = {
-            let mut guard = self
-                .conn_hooks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.0 = guard.0.saturating_add(1);
-            let hook_gen = guard.0;
-            guard.1.push((hook_gen, hook));
-            guard.1.iter().map(|(g, h)| (*g, Arc::clone(h))).collect()
-        };
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        for entry in &mut state.idle {
-            for (hook_gen, hook) in &hooks {
-                if *hook_gen > entry.conn_hook_gen {
-                    hook(&entry.conn)?;
-                    entry.conn_hook_gen = *hook_gen;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "test-support")]
-    fn retire_failed_entry(&self, entry: PooledReadConn) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.opened = state.opened.saturating_sub(1);
-        drop(state);
-        drop(entry);
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.in_flight = state.in_flight.saturating_sub(1);
-        if state.closed && state.in_flight == 0 {
-            self.available.notify_all();
-        } else if !state.closed {
-            self.available.notify_one();
-        }
     }
 
     #[cfg(feature = "test-support")]
@@ -336,11 +267,6 @@ impl ReadPool {
                 let mut entry = entry;
                 #[cfg(feature = "test-support")]
                 self.sync_select_counter(&mut entry);
-                #[cfg(feature = "test-support")]
-                if let Err(err) = self.sync_conn_hooks(&mut entry) {
-                    self.retire_failed_entry(entry);
-                    return Err(err);
-                }
                 return Ok(Some(ReadPoolCheckout {
                     pool: self,
                     entry: Some(entry),
@@ -370,17 +296,11 @@ impl ReadPool {
                         let mut entry = PooledReadConn {
                             conn,
                             authorizer_gen: 0,
-                            conn_hook_gen: 0,
                         };
                         #[cfg(not(feature = "test-support"))]
                         let entry = PooledReadConn { conn };
                         #[cfg(feature = "test-support")]
                         self.sync_select_counter(&mut entry);
-                        #[cfg(feature = "test-support")]
-                        if let Err(err) = self.sync_conn_hooks(&mut entry) {
-                            self.retire_failed_entry(entry);
-                            return Err(err);
-                        }
                         return Ok(Some(ReadPoolCheckout {
                             pool: self,
                             entry: Some(entry),
@@ -536,21 +456,6 @@ impl DbHandle {
         drop(guard);
         if let Some(pool) = &self.read_pool {
             pool.set_select_counter(counter);
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "test-support")]
-    pub fn add_test_conn_hook(
-        &self,
-        hook: impl Fn(&Connection) -> Result<(), DbError> + Send + Sync + 'static,
-    ) -> Result<(), DbError> {
-        let hook: TestConnHook = Arc::new(hook);
-        let guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
-        hook(&guard)?;
-        drop(guard);
-        if let Some(pool) = &self.read_pool {
-            pool.add_conn_hook(hook)?;
         }
         Ok(())
     }
