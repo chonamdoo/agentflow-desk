@@ -1484,9 +1484,9 @@ const composer = async ([device, width, height, light]) => {
     const show = (where, f) => {
       start(f);
       const comp = document.querySelector(".comp"), text = comp.querySelector("textarea"), r = box(comp);
-      const skin = () => { const s = getComputedStyle(comp); return [s.borderTopWidth, s.outlineStyle, s.boxShadow, s.backgroundColor].join(" "); };
+      const skin = () => { const s = getComputedStyle(comp); return [s.borderTopWidth, s.outlineStyle, s.outlineWidth, s.outlineOffset, s.boxShadow, s.backgroundColor].join(" "); };
       const rest = skin(); text.focus();
-      if (rest !== skin() || !rest.startsWith("0px none none") || getComputedStyle(text).outlineStyle !== "none") say(where, `테두리나 초점 선이 있음 ${rest} / ${skin()}`);
+      if (rest !== skin() || !rest.startsWith("0px solid 1px -1px none") || getComputedStyle(text).outlineStyle !== "none") say(where, `공통 입력창 바깥선 불일치 ${rest} / ${skin()}`);
       if (/읽기 전용|제한 적용|보기만|전체 허용/.test(comp.innerText) || comp.querySelector('[data-a="sheet:n_host"], .shd')) say(where, "권한이나 컴퓨터가 입력창에 있음");
       for (const e of comp.querySelectorAll(".bar > button")) { const q = box(e); if (q.width && (q.left < r.left || q.right > r.right || q.bottom > r.bottom)) say(where, `버튼이 밖으로 나감 ${e.className}`); }
       if (comp.scrollWidth > comp.clientWidth) say(where, "옆으로 넘침");
@@ -3377,7 +3377,7 @@ const groups = {
   mirror: async () => `열린 기기 표시, 미러링 바와 메뉴, 전체 화면, 작은 화면, 옆 칸 3종 ${await sum(mirrorViews.flatMap(v => [0, 1].map(l => mirror([...v, l]))))}번 확인, 겹침 0px, 잘림 0px, 무채색 통과`,
   vault: async () => `비밀 값 카드, 계정 자동 전환, 휴대폰 세 화면 ${await sum(vaultViews.flatMap(v => [0, 1].map(l => vault([...v, l]))))}번 확인, 겹침 0px, 잘림 0px, 버튼 차례 통과`,
   remote: async () => { const [n] = await Promise.all([sum(remoteViews.flatMap(v => [0, 1].map(l => remote([...v, l])))), remoteLive()]); return `실행 컴퓨터와 원격 로그인 ${n}번 확인, 휴대폰 로그인 끔과 켬, 겹침 0px, 잘림 0px, 무채색 통과`; },
-  composer: async () => `입력창 ${await sum(composerViews.flatMap(([d, w, h = 0]) => [0, 1].map(l => composer([d, w, h, l]))))}번 확인, 테두리 없음, 넘침 0px, 근거 세 줄 가림 0px`,
+  composer: async () => `입력창 ${await sum(composerViews.flatMap(([d, w, h = 0]) => [0, 1].map(l => composer([d, w, h, l]))))}번 확인, 안쪽 선 1px, 넘침 0px, 근거 세 줄 가림 0px`,
   model: async () => `모델과 옵션 창 ${await sum(modelViews.flatMap(v => [0, 1].map(l => models([...v, l]))))}번 확인, 새 대화와 시작한 대화 같음, 넘침 0px, 방패는 전체 허용만`,
   usage: async () => `사용량 창과 앱 아이콘 ${await sum(usageViews.flatMap(v => [0, 1].map(l => usage([...v, l]))))}번 확인, 한도·비용·토큰, 휴대폰은 AI마다 카드 하나와 알약 탭과 접는 거르기, 속도, 마지막 값 알림, 테두리 없음, 겹침 0px, 넘침 0px, 빨간색은 0% 남음만, 두 테마 같은 아이콘`,
   question: async () => { const [n] = await Promise.all([sum(questionViews.flatMap(([d, w, h, t = 0]) => [0, 1].map(l => question([d, w, h, t, l])))), contract()]); return `질문 카드 ${n}번 확인, 화면 ${questionViews.length}가지와 두 테마, 하나·여러 개 고르기, 접고 펴기, 키보드, 보내는 값, README의 예와 같음, 넘침 0px, 테두리 없음`; },

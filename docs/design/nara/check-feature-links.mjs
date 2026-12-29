@@ -7,6 +7,11 @@ const { chromium } = require("@playwright/test");
 const source = readFileSync(new URL("../../qa/desk-feature-map.md", import.meta.url), "utf8").split("\n");
 const [mode, query] = process.argv.slice(2);
 const themes = ["dark", "light"];
+const tokens = name => JSON.parse(readFileSync(new URL(`../../../design/tokens/${name}.json`, import.meta.url)));
+const line = tokens("colors").tokens.find(token => token.id === "line");
+const parts = tokens("shared-parts").parts.find(part => part.id === "composer");
+const guide = readFileSync(new URL("README.md", import.meta.url), "utf8");
+for (const { symbol } of Object.values(parts.platforms)) assert.ok(guide.includes("`" + symbol + "`"), symbol);
 const browser = await chromium.launch();
 try {
   const context = await browser.newContext({ offline: true, viewport: { width: 1400, height: 890 } });
@@ -102,7 +107,15 @@ try {
         const supported = new Set(await index.locator("#screen option").evaluateAll(options => options.map(o => o.value)));
         assert.deepEqual([...screens].filter(id => !supported.has(id)), [], variant);
         if (screen === "answerLong") {
+          const thread = body.locator(".threadDock").first();
+          const restoreThread = platform === "mac" && await thread.isVisible();
           await index.locator("#size").selectOption("667x200");
+          if (restoreThread) {
+            await thread.waitFor({ state: "hidden" });
+            await index.locator("#size").selectOption("1440x900");
+            await thread.waitFor({ state: "visible" });
+            await index.locator("#size").selectOption("667x200");
+          }
           await body.getByRole("radio").first().click();
           await body.locator(".replyCard > [role=status]").waitFor();
           await body.locator(".replyCard").evaluate(card => {
@@ -114,6 +127,25 @@ try {
           await body.getByRole("checkbox").first().click();
           await body.locator(".replyWrite textarea").fill("직접 쓴 답\n두 번째 줄");
           await body.getByLabel("메시지", { exact: true }).fill("우선순위가 궁금합니다.");
+          await body.getByLabel("메시지", { exact: true }).evaluate((message, color) => {
+            const expected = document.createElement("span");
+            expected.style.color = color;
+            message.after(expected);
+            const edge = getComputedStyle(expected).color;
+            expected.remove();
+            const composer = message.closest(".compose>div,.phonewrite");
+            for (const focused of [true, false]) {
+              if (focused) message.focus();
+              else message.blur();
+              const style = getComputedStyle(composer);
+              if (composer.dataset.part !== "input" || style.boxShadow !== "none" || style.borderStyle !== "none"
+                || style.outlineStyle !== "solid" || style.outlineWidth !== "1px" || style.outlineOffset !== "-1px"
+                || style.outlineColor !== edge
+                || getComputedStyle(message).outlineStyle !== "none") {
+                throw Error("공통 입력창의 1px 선을 확인하세요");
+              }
+            }
+          }, line[theme].web);
         }
         const frames = await index.evaluate(async question => {
           const frame = document.querySelector("iframe");
@@ -302,15 +334,21 @@ try {
           await press("거부");
           await press("다시 시도");
           await press("허용");
+          const meter = flow.locator('[data-part="input"] nara-waveform');
+          await meter.waitFor();
+          assert.ok(await meter.evaluate(wave => wave.offsetWidth > 0 && new Set([...wave.children].map(bar => bar.offsetHeight)).size > 1));
+          assert.match(await flow.getByRole("timer").innerText(), /^\d+:\d{2}$/);
           await press("취소");
           await editor.fill("이전 초안");
           await tool("말하기").click();
           await press("허용");
+          await press("녹음 완료");
           await flow.getByLabel("받아쓴 내용", { exact: true }).fill("취소할 내용");
           await press("취소");
           assert.equal(await editor.inputValue(), "이전 초안");
           await tool("말하기").click();
           await press("허용");
+          await press("녹음 완료");
           const sample = await flow.getByLabel("받아쓴 내용", { exact: true }).inputValue();
           await press("초안에 추가");
           assert.ok(sample.trim());
@@ -319,7 +357,10 @@ try {
         await index.reload();
         await flow.waitFor();
         if (purpose === "inbox") await press("기기 연결 승인");
-        if (purpose === "listen") await press("허용");
+        if (purpose === "listen") {
+          await press("허용");
+          await press("녹음 완료");
+        }
         await flow.evaluate(el => el.ownerDocument.defaultView.dispatchEvent(new Event("nara-drop")));
         await flow.locator("button:disabled").first().waitFor();
         const action = purpose === "attach" ? flow.getByRole("button", { name: /검색 결과.png/ }) :

@@ -116,7 +116,7 @@
 
 ## 입력창
 
-입력창은 테두리가 없는 면 하나입니다. 초점을 받아도 상자는 그대로이고, 글자 커서만 깜빡입니다.
+입력창은 공통 면 위에 1dp 안쪽 선을 하나만 둡니다. 초점을 받아도 선은 그대로이고, 글자 커서만 깜빡입니다. [시안 공통 부품](composer.js)과 [스타일](composer.css)은 생성된 색상·치수·여백 토큰과 공용 버튼을 씁니다. [녹음 중](Nara-설정-비교.html?platform=mac&layout=b&screen=listen&recording=1)에는 예시 파형을 표시합니다. 마이크를 사용하거나 메시지를 보내지 않습니다.
 
 | 자리 | 있는 것 | 두지 않는 것 |
 | --- | --- | --- |
@@ -143,12 +143,12 @@
 
 앱마다 입력창 컴포넌트는 하나만 둡니다. 새 대화, 대화, 봇, 그룹 대화, PM, 사이드 챗이 같은 컴포넌트를 쓰고, 다른 점은 값으로 넘깁니다. 화면마다 상자, 여백, 테두리, 아랫줄을 다시 그리지 않습니다. 모양을 바꿀 때는 그 컴포넌트 하나만 고칩니다.
 
-| 앱 | 하나로 쓸 컴포넌트 |
+| 앱 | [등록된 공통 입력창](../../../design/tokens/shared-parts.json) |
 | --- | --- |
-| Mac | `desk-gpui`의 `render_composer_card`를 키운 공통 입력창 |
-| 웹 | `ComposerBox` |
+| Mac | `composer_chrome` |
+| 웹 | `ComposerFrame` |
 | iPhone | `UnifiedChatComposer` |
-| Android | `UnifiedChatComposer` |
+| Android | `NaraComposerContainer` |
 
 ## 질문 카드
 
