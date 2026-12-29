@@ -4502,15 +4502,159 @@ mod tests {
 
     #[test]
     fn provider_home_env_vars_match_provider_descriptors() {
-        assert_eq!(
-            registered_provider_home_env_vars(),
-            [
-                ("CLAUDE_CONFIG_DIR", true),
-                ("CODEX_HOME", true),
-                ("AGY_HOME", false),
-                ("SYNTHETIC_HOME", false),
-            ]
+        let env_vars = registered_provider_home_env_vars();
+        let actual: std::collections::BTreeMap<&str, bool> = env_vars.iter().copied().collect();
+        assert_eq!(actual.len(), env_vars.len(), "{env_vars:?}");
+        let expected = std::collections::BTreeMap::from([
+            ("AGY_HOME", false),
+            ("CLAUDE_CONFIG_DIR", true),
+            ("CODEX_HOME", true),
+            ("GROK_HOME", true),
+            ("SYNTHETIC_HOME", false),
+        ]);
+        assert_eq!(actual, expected, "{env_vars:?}");
+
+        let temp = tempfile_dir::TempDir::new("grok-home-boundary");
+        let root = std::fs::canonicalize(&temp.path).expect("canonicalize temp root");
+        let home = root.join("home");
+        let data_dir = root.join("data");
+        let grok_root = home.join(".grok");
+        let grok_nested = grok_root.join("profile-a");
+        let grok_root_sibling = home.join(".grok-notes");
+        let ext_grok = root.join("grok-ext");
+        let ext_grok_sibling = root.join("grok-ext-notes");
+        let acc_a = data_dir.join("profiles/grok-a");
+        let acc_a_sibling = data_dir.join("profiles/grok-a-notes");
+        let acc_b = data_dir.join("profiles/grok-b");
+        let claude_a = data_dir.join("profiles/claude-a");
+        let profiles_sibling = data_dir.join("profiles-notes");
+        let vault_dir = data_dir.join("vault");
+        let store_profile = root.join("synthetic-profile");
+        let store_sibling = root.join("synthetic-profile-notes");
+        for dir in [
+            &grok_nested,
+            &grok_root_sibling,
+            &ext_grok,
+            &ext_grok_sibling,
+            &acc_a,
+            &acc_a_sibling,
+            &acc_b,
+            &claude_a,
+            &profiles_sibling,
+            &vault_dir,
+            &store_profile,
+            &store_sibling,
+        ] {
+            std::fs::create_dir_all(dir).expect("create boundary fixture dir");
+        }
+
+        let guard = LoginGuard::for_home_and_env(
+            &data_dir,
+            Some(home.to_str().expect("utf-8 home")),
+            &[
+                (
+                    grok_nested.to_str().expect("utf-8 grok nested"),
+                    actual["GROK_HOME"],
+                ),
+                (
+                    ext_grok.to_str().expect("utf-8 ext grok"),
+                    actual["GROK_HOME"],
+                ),
+                (
+                    store_profile.to_str().expect("utf-8 store profile"),
+                    actual["SYNTHETIC_HOME"],
+                ),
+            ],
         );
+        assert!(
+            guard
+                .login_store_name_over(&grok_root.join("auth.json"))
+                .is_none()
+        );
+        assert!(
+            guard
+                .login_store_name_over(&ext_grok.join("auth.json"))
+                .is_none()
+        );
+        assert!(
+            guard
+                .login_store_name_over(&store_profile.join("token"))
+                .is_some()
+        );
+        assert!(
+            guard
+                .login_store_name_over(&home.join(".agy/token"))
+                .is_some()
+        );
+        assert!(
+            guard
+                .login_store_name_over(&store_sibling.join("token"))
+                .is_none()
+        );
+
+        let protected_dirs = guard.into_dirs();
+        for protected in [
+            grok_root.join("auth.json"),
+            grok_root.join("credentials.json"),
+            grok_root.join("mcp_credentials.json"),
+            grok_root.join("auth-xai-subscription-token.json"),
+            grok_root.join("profile-b/token"),
+            ext_grok.join("auth.json"),
+            store_profile.join("token"),
+            vault_dir.join("secret"),
+        ] {
+            assert!(
+                af_protocol::policy::is_protected_write_target(
+                    protected.to_str().expect("utf-8 path"),
+                    &protected_dirs,
+                ),
+                "{}: {protected_dirs:?}",
+                protected.display()
+            );
+        }
+        for allowed in [
+            grok_root_sibling.join("readme.md"),
+            ext_grok_sibling.join("auth.json"),
+            store_sibling.join("readme.md"),
+            profiles_sibling.join("readme.md"),
+        ] {
+            assert!(
+                !af_protocol::policy::is_protected_write_target(
+                    allowed.to_str().expect("utf-8 path"),
+                    &protected_dirs,
+                ),
+                "{}: {protected_dirs:?}",
+                allowed.display()
+            );
+        }
+
+        let turn_a_env = std::collections::BTreeMap::from([(
+            "GROK_HOME".to_string(),
+            acc_a.to_str().expect("utf-8 acc-a").to_string(),
+        )]);
+        let turn_a_dirs = crate::providers::login_dirs::LoginDirs::for_turn(&data_dir, &turn_a_env);
+        assert_eq!(turn_a_dirs.own(), std::slice::from_ref(&acc_a));
+        assert!(!turn_a_dirs.blocks(&acc_a.join("auth.json")));
+        assert!(turn_a_dirs.blocks(&acc_a_sibling.join("auth.json")));
+        assert!(turn_a_dirs.blocks(&acc_b.join("auth.json")));
+        assert!(turn_a_dirs.blocks(&claude_a.join(".credentials.json")));
+        assert!(turn_a_dirs.blocks(&vault_dir.join("secret")));
+        assert!(!turn_a_dirs.blocks(&profiles_sibling.join("readme.md")));
+        let closed_a = turn_a_dirs.closed();
+        assert!(!closed_a.contains(&acc_a));
+        assert!(closed_a.contains(&acc_a_sibling));
+        assert!(closed_a.contains(&acc_b));
+        assert!(closed_a.contains(&claude_a));
+
+        let turn_b_env = std::collections::BTreeMap::from([(
+            "GROK_HOME".to_string(),
+            acc_b.to_str().expect("utf-8 acc-b").to_string(),
+        )]);
+        let turn_b_dirs = crate::providers::login_dirs::LoginDirs::for_turn(&data_dir, &turn_b_env);
+        assert_eq!(turn_b_dirs.own(), std::slice::from_ref(&acc_b));
+        assert!(!turn_b_dirs.blocks(&acc_b.join("auth.json")));
+        assert!(turn_b_dirs.blocks(&acc_a.join("auth.json")));
+        assert!(turn_b_dirs.blocks(&claude_a.join(".credentials.json")));
     }
 
     #[test]
