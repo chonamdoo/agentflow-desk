@@ -22,6 +22,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::{IngressMode, tokens_equal};
+use crate::capability::{Capability, Reason, unavailable_response_with_message};
 use crate::config::HostMode;
 use crate::encrypted_remote_ingress::{
     ENCRYPTED_REMOTE_DISABLED_CODE, EncryptedRemoteSessionHub, REMOTE_SCOPE_CLOUD_WEB_CHECK,
@@ -244,6 +245,35 @@ fn require_hub(
             StatusCode::SERVICE_UNAVAILABLE,
             ENCRYPTED_REMOTE_DISABLED_CODE,
             "Encrypted remote ingress is disabled.",
+        )));
+    }
+    Ok(Arc::clone(&server.encrypted_remote_hub))
+}
+
+fn require_owner_hub(
+    ctx: &Batch2Context<'_>,
+) -> Result<Arc<std::sync::Mutex<EncryptedRemoteSessionHub>>, Box<Response<Full<Bytes>>>> {
+    let Some(server) = ctx.server_state.as_ref() else {
+        return Err(Box::new(unavailable_response_with_message(
+            Capability::RemoteEncrypted,
+            Reason::Disabled,
+            "Remote work runtime is unavailable.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        )));
+    };
+    let enabled = server
+        .encrypted_remote_hub
+        .lock()
+        .map(|hub| hub.is_enabled())
+        .unwrap_or(false);
+    if !enabled {
+        return Err(Box::new(unavailable_response_with_message(
+            Capability::RemoteEncrypted,
+            Reason::Disabled,
+            "Encrypted remote ingress is disabled.",
+            ctx.csp_host,
+            ctx.skip_csp,
         )));
     }
     Ok(Arc::clone(&server.encrypted_remote_hub))
@@ -599,7 +629,7 @@ async fn handle_owner_remote_work(
     if let Err(resp) = check_host_mode(ctx, method) {
         return Some(*resp);
     }
-    let hub_arc = match require_hub(ctx) {
+    let hub_arc = match require_owner_hub(ctx) {
         Ok(h) => h,
         Err(resp) => return Some(*resp),
     };

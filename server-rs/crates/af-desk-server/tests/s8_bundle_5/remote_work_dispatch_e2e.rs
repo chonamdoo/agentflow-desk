@@ -6,12 +6,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_desk_db::remote_trust::{REMOTE_EVENT_WORK_LEASE_EXPIRED, REMOTE_EVENT_WORK_LEASE_RESULT};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::encrypted_remote_ingress::{
-    ENCRYPTED_REMOTE_DISABLED_CODE, RemoteWorkTestCluster, VerifiedRemoteSession,
+    ENCRYPTED_REMOTE_CAPABILITY_ID, RemoteWorkTestCluster, VerifiedRemoteSession,
 };
 use af_desk_server::server::{
     RunningServer, ServerState, dispatch_encrypted_remote_http_request, spawn_server,
 };
 use af_protocol::RedactedBytes;
+use af_protocol::capabilities::CAPABILITY_UNAVAILABLE_CODE;
 use af_protocol::hybrid_worker::{
     ChunkedEvidenceHeader, CloudWebTaskLease, EvidenceUploadReservation, FixedCloudExecutor,
     FixedMacExecutor, HYBRID_EVIDENCE_MAX_TOTAL_BYTES, HYBRID_EVIDENCE_MIN_FREE_BYTES,
@@ -250,19 +251,32 @@ async fn remote_work_disabled_by_default_fails_closed() {
     let (root, server) = spawn_isolated_server("disabled").await;
     let port = server.state().auth.port;
 
-    let (status, body) = owner_http(port, "GET", "/api/remote-work/status", None).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["error"]["code"], ENCRYPTED_REMOTE_DISABLED_CODE);
-
-    let (status, body) = owner_http(
-        port,
-        "POST",
-        "/api/remote-work/leases/sweep",
-        Some(&json!({})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["error"]["code"], ENCRYPTED_REMOTE_DISABLED_CODE);
+    for (method, path, payload) in [
+        ("GET", "/api/remote-work/status", None),
+        ("GET", "/api/remote-work/plans", None),
+        ("GET", "/api/remote-work/leases", None),
+        (
+            "POST",
+            "/api/remote-work/leases/lease-disabled/stop",
+            Some(json!({})),
+        ),
+        ("POST", "/api/remote-work/leases/sweep", Some(json!({}))),
+    ] {
+        let (status, body) = owner_http(port, method, path, payload.as_ref()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {path}");
+        assert_eq!(
+            body["error"]["code"], CAPABILITY_UNAVAILABLE_CODE,
+            "{method} {path}: {body}"
+        );
+        assert_eq!(
+            body["error"]["capability"], ENCRYPTED_REMOTE_CAPABILITY_ID,
+            "{method} {path}: {body}"
+        );
+        assert_eq!(
+            body["error"]["reason"], "disabled",
+            "{method} {path}: {body}"
+        );
+    }
 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);

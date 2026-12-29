@@ -122,6 +122,7 @@ const EXPECTED_IDS: &[&str] = &[
     "live.ios",
     "live.chrome",
     "live.remote_control",
+    "remote.encrypted",
 ];
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];
