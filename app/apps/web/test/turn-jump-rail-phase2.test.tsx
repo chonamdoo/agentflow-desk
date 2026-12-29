@@ -669,7 +669,7 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
 
     const trigger = screen.getByTestId("turn-rail-mobile-trigger");
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
-    expect(trigger.getAttribute("aria-label")).toBe("Open turn jump list (2 of 3)");
+    expect(trigger.getAttribute("aria-label")).toBe("Jump (2 / 3)");
 
     fireEvent.click(trigger);
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
@@ -747,6 +747,57 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
 
     expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
     expect(screen.queryByTestId("turn-rail-mobile-trigger")).toBeNull();
+  });
+
+  it("stays visible without flicker when parent height is 150px and scroller shrinks by 44px", () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    setViewportMode({ width: 390, coarse: true });
+    const items = makeRoomItems();
+    const box = makeMockBox(390, 106);
+    const parent = document.createElement("div");
+    Object.defineProperty(parent, "clientWidth", { configurable: true, value: 390 });
+    Object.defineProperty(parent, "clientHeight", { configurable: true, value: 150 });
+    vi.spyOn(parent, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 390, 150),
+    );
+    document.body.appendChild(parent);
+    parent.appendChild(box.scroller);
+
+    try {
+      render(
+        <TurnJumpRail
+          conversationKey="room:room-1"
+          items={items}
+          activeId={items[0]?.id ?? null}
+          jumpId={null}
+          scrollElement={box.scroller}
+          contentElement={box.content}
+          onJump={() => {}}
+        />,
+        { container: parent },
+      );
+
+      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
+      const trigger = screen.getByTestId("turn-rail-mobile-trigger");
+      fireEvent.click(trigger);
+      expect(screen.getByTestId("turn-rail-mobile-drawer")).toBeTruthy();
+
+      fireEvent(window, new Event("resize"));
+      act(() => {
+        while (rafCallbacks.length > 0) {
+          rafCallbacks.shift()?.(16);
+        }
+      });
+
+      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
+      expect(screen.getByTestId("turn-rail-mobile-drawer")).toBeTruthy();
+    } finally {
+      parent.remove();
+    }
   });
 });
 

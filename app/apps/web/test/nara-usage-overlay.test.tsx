@@ -3,9 +3,11 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import {
   collectStaleUsageTargets,
+  computeAccountReportGroups,
   computePaceKind,
   computeProviderReportGroups,
   computeRemainingTimePercent,
+  computeSidebarUsageAlert,
   groupUsageLimitProviders,
   isLowRemaining,
   type MultiHostLimitsInput,
@@ -927,5 +929,699 @@ describe("NaraUsageOverlay rendering contract", () => {
     expect(screen.getByTestId("usage-connection-notice")).toBeTruthy();
     expect(screen.queryByTestId("usage-stale-banner")).toBeNull();
     expect((screen.getByTestId("usage-refresh-btn") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("suppresses connection and stale banners when shell already shows connection banner", () => {
+    render(
+      <NaraUsageOverlay
+        open
+        isMobile={false}
+        offline
+        connectionLost
+        hasShellConnectionBanner
+        staleErrorTargets={["집 Mac"]}
+        onRefreshLimits={vi.fn()}
+        onClose={vi.fn()}
+        limitsInputs={[]}
+        hosts={[{ id: "mac", name: "집 Mac" }]}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    expect(screen.queryByTestId("usage-connection-notice")).toBeNull();
+    expect(screen.queryByTestId("usage-stale-banner")).toBeNull();
+    expect((screen.getByTestId("usage-refresh-btn") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("shows clickable retry inside desktop overlay when offline and disables limits retry buttons", () => {
+    const onRetryConnection = vi.fn();
+    render(
+      <NaraUsageOverlay
+        open
+        isMobile={false}
+        offline
+        connectionLost
+        limitsError
+        onRetryConnection={onRetryConnection}
+        onRefreshLimits={vi.fn()}
+        onClose={vi.fn()}
+        limitsInputs={[]}
+        hosts={[{ id: "mac", name: "집 Mac" }]}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    const retryBtn = screen.getByTestId("usage-connection-retry");
+    fireEvent.click(retryBtn);
+    expect(onRetryConnection).toHaveBeenCalledTimes(1);
+    expect((screen.getByTestId("usage-refresh-btn") as HTMLButtonElement).disabled).toBe(true);
+    const errorRetry = screen.getByRole("button", { name: "다시 불러오기" }) as HTMLButtonElement;
+    expect(errorRetry.disabled).toBe(true);
+  });
+
+  it("shows sidebar usage alert only when near-limit or exhausted and separates sub-1% from zero", () => {
+    const healthy: RateLimitsResponse = {
+      windows: [makeWindow({ usedPercent: 30, quotaOrigin: "measured", remainingIsZero: false })],
+      warnPercent: 85,
+      billing: { claude: "subscription" },
+    };
+    expect(computeSidebarUsageAlert(healthy, BASE_NOW)).toBeNull();
+
+    const staleOnly: RateLimitsResponse = {
+      windows: [
+        makeWindow({
+          usedPercent: 100,
+          quotaOrigin: "stale",
+          remainingIsZero: null,
+          stale: true,
+        }),
+      ],
+      warnPercent: 85,
+      billing: { claude: "subscription" },
+    };
+    expect(computeSidebarUsageAlert(staleOnly, BASE_NOW)).toBeNull();
+
+    const subOne: RateLimitsResponse = {
+      windows: [makeWindow({ usedPercent: 99.6, quotaOrigin: "measured", remainingIsZero: false })],
+      warnPercent: 85,
+      billing: { claude: "subscription" },
+    };
+    expect(computeSidebarUsageAlert(subOne, BASE_NOW)).toEqual({
+      kind: "warning",
+      remainingPercent: 0,
+      isSubOnePercent: true,
+    });
+
+    const zero: RateLimitsResponse = {
+      windows: [makeWindow({ usedPercent: 100, quotaOrigin: "zero", remainingIsZero: true })],
+      warnPercent: 85,
+      billing: { claude: "subscription" },
+    };
+    expect(computeSidebarUsageAlert(zero, BASE_NOW)).toEqual({
+      kind: "exhausted",
+      remainingPercent: 0,
+      isSubOnePercent: false,
+    });
+
+    const expiredReset = new Date(BASE_NOW - 5_000).toISOString();
+    const expiredLimitedWithSummary: RateLimitsResponse = {
+      windows: [
+        makeWindow({
+          accountId: "acc-exp",
+          status: "limited",
+          usedPercent: 100,
+          resetsAt: expiredReset,
+          quotaOrigin: "zero",
+          remainingIsZero: true,
+        }),
+      ],
+      summary: {
+        refreshAfterSeconds: 60,
+        entries: [
+          {
+            provider: "claude",
+            accountId: "acc-exp",
+            displayName: "Claude",
+            accountLabel: "초기화 지난 계정",
+            source: "account",
+            state: "limited",
+            remainingPercent: 0,
+            observedAt: new Date(BASE_NOW - 60_000).toISOString(),
+            resetsAt: expiredReset,
+            windowId: "5h",
+            quotaOrigin: "zero",
+          },
+        ],
+      },
+      warnPercent: 85,
+      billing: { claude: "subscription" },
+    };
+    expect(computeSidebarUsageAlert(expiredLimitedWithSummary, BASE_NOW)).toBeNull();
+
+    const windowlessRestricted: RateLimitsResponse = {
+      windows: [],
+      summary: {
+        refreshAfterSeconds: 60,
+        entries: [
+          {
+            provider: "claude",
+            accountId: "acc-res",
+            displayName: "Claude",
+            accountLabel: "제한 계정",
+            source: "account",
+            state: "restricted",
+            remainingPercent: null,
+            observedAt: new Date(BASE_NOW - 5_000).toISOString(),
+            resetsAt: new Date(BASE_NOW + 3_600_000).toISOString(),
+            windowId: null,
+          },
+        ],
+      },
+      warnPercent: 85,
+      billing: { claude: "subscription" },
+    };
+    expect(computeSidebarUsageAlert(windowlessRestricted, BASE_NOW)).toEqual({
+      kind: "exhausted",
+      remainingPercent: 0,
+      isSubOnePercent: false,
+    });
+  });
+
+  it("groups usage report strictly by accountId and isolates unattributed remainder without splitting", () => {
+    const report = makeReport({
+      hostId: "mac-a",
+      byAccount: [
+        {
+          key: "claude:acc-1",
+          hostId: "mac-a",
+          provider: "claude",
+          accountId: "acc-1",
+          label: "동일 이름",
+          totals: { ...makeReport().totals, totalTokens: 15_000, costUsd: 1.0, turns: 1 },
+        },
+        {
+          key: "claude:acc-2",
+          hostId: "mac-a",
+          provider: "claude",
+          accountId: "acc-2",
+          label: "동일 이름",
+          totals: { ...makeReport().totals, totalTokens: 10_000, costUsd: 0.5, turns: 1 },
+        },
+      ],
+      dailyByAccount: [
+        {
+          date: "2026-12-27",
+          hostId: "mac-a",
+          provider: "claude",
+          accountId: "acc-1",
+          label: "동일 이름",
+          totals: { ...makeReport().totals, totalTokens: 5_000, costUsd: 0.3, turns: 1 },
+        },
+        {
+          date: "2026-12-28",
+          hostId: "mac-a",
+          provider: "claude",
+          accountId: "acc-1",
+          label: "동일 이름",
+          totals: { ...makeReport().totals, totalTokens: 10_000, costUsd: 0.7, turns: 1 },
+        },
+      ],
+    });
+    const res = computeAccountReportGroups(report, [], {
+      providerFilter: "",
+      hostFilter: "",
+      fallbackHostId: "mac-a",
+      mode: "tokens",
+      lang: "ko",
+    });
+    expect(res.hasAttribution).toBe(true);
+    expect(res.cards).toHaveLength(3);
+    expect(res.cards[0]?.accountId).toBe("acc-1");
+    expect(res.cards[1]?.accountId).toBe("acc-2");
+    expect(res.cards[2]?.isUnattributed).toBe(true);
+    expect(res.cards[2]?.tokens).toBe(20_000);
+
+    const noAttr = computeAccountReportGroups(makeReport(), [], {
+      providerFilter: "",
+      hostFilter: "",
+      fallbackHostId: "mac-a",
+      mode: "cost",
+      lang: "ko",
+    });
+    expect(noAttr.hasAttribution).toBe(false);
+    expect(noAttr.cards).toHaveLength(0);
+  });
+
+  it("supports provider/account toggle, shared-pool detail view, retry banner on all tabs, and Esc step-back", () => {
+    const onClose = vi.fn();
+    const onRetry = vi.fn();
+    const onNavigate = vi.fn();
+    const limitsInput: MultiHostLimitsInput = {
+      hostId: "mac-a",
+      hostName: "집 Mac",
+      data: {
+        hostId: "mac-a",
+        warnPercent: 85,
+        billing: { claude: "subscription" },
+        summary: {
+          refreshAfterSeconds: 60,
+          entries: [
+            {
+              hostId: "mac-a",
+              provider: "claude",
+              accountId: "acc-shared-1",
+              displayName: "Claude",
+              accountLabel: "공유 계정",
+              source: "account",
+              state: "available",
+              remainingPercent: 0,
+              observedAt: "2026-12-28T11:55:00.000Z",
+              resetsAt: "2026-12-28T14:30:00.000Z",
+              windowId: "5h",
+              quotaOrigin: "shared",
+              quotaScope: "shared_account_pool",
+              sharedPoolId: "mac-a:claude:pool:abc123",
+              sharedAccountCount: 2,
+              remainingIsZero: false,
+            },
+          ],
+        },
+        windows: [
+          makeWindow({
+            hostId: "mac-a",
+            accountId: "acc-shared-1",
+            accountLabel: "공유 계정",
+            usedPercent: 99.6,
+            quotaOrigin: "shared",
+            quotaScope: "shared_account_pool",
+            sharedPoolId: "mac-a:claude:pool:abc123",
+            remainingIsZero: false,
+          }),
+        ],
+      },
+    };
+    const report = makeReport({
+      hostId: "mac-a",
+      byAccount: [
+        {
+          key: "claude:acc-shared-1",
+          hostId: "mac-a",
+          provider: "claude",
+          accountId: "acc-shared-1",
+          label: "공유 계정",
+          totals: { ...makeReport().totals, totalTokens: 20_000, costUsd: 1.2, turns: 2 },
+        },
+      ],
+    });
+
+    const { rerender } = render(
+      <NaraUsageOverlay
+        open
+        onClose={onClose}
+        limitsInputs={[limitsInput]}
+        staleErrorTargets={["집 Mac"]}
+        onRefreshLimits={onRetry}
+        hosts={[{ id: "mac-a", name: "집 Mac" }]}
+        report={report}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        onNavigate={onNavigate}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    expect(screen.getByTestId("usage-stale-banner")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("usage-stale-retry-btn"));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId("usage-group-account"));
+    const accCard = screen.getByTestId("usage-limit-account-card");
+    expect(accCard.textContent).toContain("1% 미만 남음");
+    expect(accCard.textContent).toContain("공유 한도");
+
+    fireEvent.click(accCard);
+    const detail = screen.getByTestId("usage-account-detail");
+    expect(detail.textContent).toContain("계정 수로 나누거나 복제하지 않았어요.");
+    expect(detail.textContent).toContain("mac-a:claude:pool:abc123");
+    expect(detail.textContent).toContain("2만");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("usage-account-detail")).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    rerender(
+      <NaraUsageOverlay
+        open
+        onClose={onClose}
+        limitsInputs={[limitsInput]}
+        staleErrorTargets={["집 Mac"]}
+        onRefreshLimits={onRetry}
+        hosts={[{ id: "mac-a", name: "집 Mac" }]}
+        report={report}
+        tab="cost"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        onNavigate={onNavigate}
+        nowMs={BASE_NOW}
+      />,
+    );
+    expect(screen.getByTestId("usage-stale-banner")).toBeTruthy();
+    expect(screen.getByTestId("usage-report-by-account")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not misattribute other host usage into unattributed bucket under hostFilter", () => {
+    const mixedReport = makeReport({
+      hostId: undefined,
+      byAccount: [
+        {
+          key: "claude:acc-a",
+          hostId: "mac-a",
+          provider: "claude",
+          accountId: "acc-a",
+          label: "Mac A",
+          totals: { ...makeReport().totals, totalTokens: 15_000, costUsd: 1.0, turns: 1 },
+        },
+        {
+          key: "claude:acc-b",
+          hostId: "mac-b",
+          provider: "claude",
+          accountId: "acc-b",
+          label: "Mac B",
+          totals: { ...makeReport().totals, totalTokens: 30_000, costUsd: 1.5, turns: 3 },
+        },
+      ],
+    });
+    const filtered = computeAccountReportGroups(mixedReport, [], {
+      providerFilter: "",
+      hostFilter: "mac-a",
+      fallbackHostId: "mac-a",
+      mode: "tokens",
+      lang: "ko",
+    });
+    expect(filtered.cards).toHaveLength(1);
+    expect(filtered.cards[0]?.accountId).toBe("acc-a");
+    expect(filtered.cards.some((c) => c.isUnattributed)).toBe(false);
+  });
+
+  it("shows loading and error states in account detail instead of empty copy and calls onRetryReport independently", () => {
+    const onRetryReport = vi.fn();
+    const limitsInput: MultiHostLimitsInput = {
+      hostId: "mac-a",
+      hostName: "집 Mac",
+      data: {
+        hostId: "mac-a",
+        warnPercent: 85,
+        billing: { claude: "subscription" },
+        summary: {
+          refreshAfterSeconds: 60,
+          entries: [
+            {
+              hostId: "mac-a",
+              provider: "claude",
+              accountId: "acc-1",
+              displayName: "Claude",
+              accountLabel: "내 계정",
+              source: "account",
+              state: "available",
+              remainingPercent: 50,
+              observedAt: "2026-12-28T11:55:00.000Z",
+              resetsAt: "2026-12-28T14:30:00.000Z",
+              windowId: "5h",
+              nextFetchAllowedAt: "2099-01-01T00:00:00.000Z",
+            },
+          ],
+        },
+        windows: [makeWindow({ hostId: "mac-a", accountId: "acc-1", usedPercent: 50 })],
+      },
+    };
+
+    const { rerender } = render(
+      <NaraUsageOverlay
+        open
+        onClose={vi.fn()}
+        limitsInputs={[limitsInput]}
+        hosts={[{ id: "mac-a", name: "집 Mac" }]}
+        reportLoading
+        reportError={false}
+        onRetryReport={onRetryReport}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        selectedAccountKey="mac-a::claude::acc-1"
+        nowMs={BASE_NOW}
+      />,
+    );
+    expect(screen.getByTestId("usage-account-detail-loading")).toBeTruthy();
+    expect(screen.queryByText("선택한 기간에 이 계정의 사용 기록이 없어요.")).toBeNull();
+
+    rerender(
+      <NaraUsageOverlay
+        open
+        onClose={vi.fn()}
+        limitsInputs={[limitsInput]}
+        hosts={[{ id: "mac-a", name: "집 Mac" }]}
+        reportLoading={false}
+        reportError
+        onRetryReport={onRetryReport}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        selectedAccountKey="mac-a::claude::acc-1"
+        nowMs={BASE_NOW}
+      />,
+    );
+    expect(screen.getByTestId("usage-account-detail-error")).toBeTruthy();
+    expect(screen.queryByText("선택한 기간에 이 계정의 사용 기록이 없어요.")).toBeNull();
+    fireEvent.click(screen.getByTestId("usage-account-detail-retry-btn"));
+    expect(onRetryReport).toHaveBeenCalledTimes(1);
+  });
+
+  it("excludes expired zero windows when a fresh measured window exists", () => {
+    const expiredReset = new Date(BASE_NOW - 5_000).toISOString();
+    const futureReset = new Date(BASE_NOW + 3_600_000).toISOString();
+    const groups = groupUsageLimitProviders(
+      [
+        {
+          hostId: "mac-a",
+          hostName: "집 Mac",
+          data: {
+            hostId: "mac-a",
+            warnPercent: 85,
+            billing: { claude: "subscription" },
+            summary: {
+              refreshAfterSeconds: 60,
+              entries: [
+                {
+                  hostId: "mac-a",
+                  provider: "claude",
+                  accountId: "acc-exp",
+                  displayName: "Claude",
+                  accountLabel: "복귀 계정",
+                  source: "account",
+                  state: "available",
+                  remainingPercent: 0,
+                  observedAt: new Date(BASE_NOW - 60_000).toISOString(),
+                  resetsAt: expiredReset,
+                  windowId: "5h",
+                  quotaOrigin: "zero",
+                },
+              ],
+            },
+            windows: [
+              makeWindow({
+                hostId: "mac-a",
+                accountId: "acc-exp",
+                windowId: "5h",
+                usedPercent: 100,
+                resetsAt: expiredReset,
+                quotaOrigin: "zero",
+                remainingIsZero: true,
+              }),
+              makeWindow({
+                hostId: "mac-a",
+                accountId: "acc-exp",
+                windowId: "weekly",
+                usedPercent: 20,
+                resetsAt: futureReset,
+                quotaOrigin: "measured",
+              }),
+            ],
+          },
+        },
+      ],
+      { hostFilter: "", providerFilter: "", nowMs: BASE_NOW, lang: "ko" },
+    );
+    const acc = groups[0]?.accounts[0];
+    expect(acc?.isExhausted).toBe(false);
+    expect(acc?.lowestRemainingPercent).toBe(80);
+    expect(acc?.quotaOrigin).toBe("measured");
+    expect(acc?.statusCritical).toBe(false);
+  });
+
+  it("scopes unattributed remainder pricing status to the provider series instead of global totals", () => {
+    const report = makeReport({
+      hostId: "mac-a",
+      totals: {
+        ...makeReport().totals,
+        costStatus: "partial",
+        unpricedTurns: 1,
+      },
+      series: {
+        ...makeReport().series,
+        provider: [
+          {
+            key: "claude",
+            label: "Claude",
+            costUsd: 1.0,
+            resolvedCostUsd: 1.0,
+            costStatus: "reported",
+            unpricedTurns: 0,
+            estimatedCostUsd: 0,
+            tokens: 30_000,
+            turns: 3,
+            sessions: 1,
+            dailyCostUsd: [1.0],
+            dailyTokens: [30_000],
+          },
+          {
+            key: "codex",
+            label: "Codex",
+            costUsd: 0,
+            resolvedCostUsd: null,
+            costStatus: "unknown",
+            unpricedTurns: 1,
+            estimatedCostUsd: 0,
+            tokens: 5_000,
+            turns: 1,
+            sessions: 1,
+            dailyCostUsd: [0],
+            dailyTokens: [5_000],
+          },
+        ],
+      },
+      byAccount: [
+        {
+          key: "claude:acc-1",
+          hostId: "mac-a",
+          provider: "claude",
+          accountId: "acc-1",
+          label: "계정 1",
+          totals: {
+            ...makeReport().totals,
+            totalTokens: 10_000,
+            costUsd: 1.0,
+            turns: 1,
+            costStatus: "reported",
+            unpricedTurns: 0,
+          },
+        },
+      ],
+    });
+    const res = computeAccountReportGroups(report, [], {
+      providerFilter: "",
+      hostFilter: "",
+      fallbackHostId: "mac-a",
+      mode: "cost",
+      lang: "ko",
+    });
+    const claudeUnattr = res.cards.find((c) => c.provider === "claude" && c.isUnattributed);
+    expect(claudeUnattr).toBeTruthy();
+    expect(claudeUnattr?.costStatus).not.toBe("unknown");
+    expect(claudeUnattr?.unpricedTurns).toBe(0);
+    expect(claudeUnattr?.resolvedCostUsd).toBe(0);
+  });
+
+  it("avoids empty usage copy when disconnected or when report has not been received", () => {
+    const limitsInput: MultiHostLimitsInput = {
+      hostId: "mac-a",
+      hostName: "집 Mac",
+      data: {
+        hostId: "mac-a",
+        warnPercent: 85,
+        billing: { claude: "subscription" },
+        summary: {
+          refreshAfterSeconds: 60,
+          entries: [
+            {
+              hostId: "mac-a",
+              provider: "claude",
+              accountId: "acc-1",
+              displayName: "Claude",
+              accountLabel: "내 계정",
+              source: "account",
+              state: "available",
+              remainingPercent: 50,
+              observedAt: "2026-12-28T11:55:00.000Z",
+              resetsAt: "2026-12-28T14:30:00.000Z",
+              windowId: "5h",
+            },
+          ],
+        },
+        windows: [makeWindow({ hostId: "mac-a", accountId: "acc-1", usedPercent: 50 })],
+      },
+    };
+    const { rerender } = render(
+      <NaraUsageOverlay
+        open
+        onClose={vi.fn()}
+        limitsInputs={[limitsInput]}
+        hosts={[{ id: "mac-a", name: "집 Mac" }]}
+        offline
+        connectionLost
+        tab="cost"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        nowMs={BASE_NOW}
+      />,
+    );
+    expect(screen.getByTestId("usage-cost-unavailable").textContent).toContain("연결이 끊겨");
+    expect(screen.queryByText("여기에는 아직 사용 기록이 없어요.")).toBeNull();
+
+    rerender(
+      <NaraUsageOverlay
+        open
+        onClose={vi.fn()}
+        limitsInputs={[limitsInput]}
+        hosts={[{ id: "mac-a", name: "집 Mac" }]}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        selectedAccountKey="mac-a::claude::acc-1"
+        nowMs={BASE_NOW}
+      />,
+    );
+    expect(screen.getByTestId("usage-account-detail-unavailable").textContent).toContain(
+      "아직 사용 기록을 받지 못했어요.",
+    );
+    expect(screen.queryByText("선택한 기간에 이 계정의 사용 기록이 없어요.")).toBeNull();
   });
 });

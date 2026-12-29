@@ -1,7 +1,9 @@
 package com.agentflow.mobile.core.designsystem.components.nara
 
+import android.animation.ValueAnimator
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
@@ -59,6 +61,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
@@ -166,6 +169,7 @@ fun NaraLiveActivityScrollDock(
     canScrollToBottom: Boolean,
     onScrollToBottom: () -> Unit,
     modifier: Modifier = Modifier,
+    hasNewResponse: Boolean = false,
     keyboardVisible: Boolean = WindowInsets.ime.getBottom(LocalDensity.current) > 0,
 ) {
     val dockState = resolveNaraActivityDockState(
@@ -177,6 +181,10 @@ fun NaraLiveActivityScrollDock(
     )
     if (!dockState.isVisible) return
     val tokens = AgentFlowTokens.colors
+    val motionPaused = LocalNaraMotionPaused.current || !ValueAnimator.areAnimatorsEnabled()
+    val sizeSpec = if (motionPaused) snap<androidx.compose.ui.unit.IntSize>() else tween(AgentFlowDuration.dur2Ms)
+    val fadeSpec = if (motionPaused) snap<Float>() else tween(AgentFlowDuration.dur2Ms)
+    val slideSpec = if (motionPaused) snap<androidx.compose.ui.unit.IntOffset>() else tween(AgentFlowDuration.dur2Ms)
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -184,7 +192,7 @@ fun NaraLiveActivityScrollDock(
         contentAlignment = Alignment.Center,
     ) {
         Row(
-            modifier = Modifier.animateContentSize(tween(AgentFlowDuration.dur2Ms)),
+            modifier = Modifier.animateContentSize(sizeSpec),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
         ) {
@@ -200,12 +208,12 @@ fun NaraLiveActivityScrollDock(
             }
             AnimatedVisibility(
                 visible = dockState.showScrollToBottom,
-                enter = fadeIn(tween(AgentFlowDuration.dur2Ms)) +
-                    slideInHorizontally(tween(AgentFlowDuration.dur2Ms)) { it / 2 } +
-                    expandHorizontally(tween(AgentFlowDuration.dur2Ms), expandFrom = Alignment.End),
-                exit = fadeOut(tween(AgentFlowDuration.dur2Ms)) +
-                    slideOutHorizontally(tween(AgentFlowDuration.dur2Ms)) { it / 2 } +
-                    shrinkHorizontally(tween(AgentFlowDuration.dur2Ms), shrinkTowards = Alignment.End),
+                enter = fadeIn(fadeSpec) +
+                    slideInHorizontally(slideSpec) { it / 2 } +
+                    expandHorizontally(sizeSpec, expandFrom = Alignment.End),
+                exit = fadeOut(fadeSpec) +
+                    slideOutHorizontally(slideSpec) { it / 2 } +
+                    shrinkHorizontally(sizeSpec, shrinkTowards = Alignment.End),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (dockState.showActivity) {
@@ -213,22 +221,39 @@ fun NaraLiveActivityScrollDock(
                     }
                     Box(
                         modifier = Modifier
-                            .size(NaraTouchMetrics.touchTarget)
-                            .shadow(elevation = AgentFlowSpacing.s1u, shape = CircleShape, clip = false)
-                            .clip(CircleShape)
-                            .background(tokens.s2, CircleShape)
-                            .border(AgentFlowBorder.hairline, tokens.line2, CircleShape)
+                            .heightIn(min = NaraTouchMetrics.touchTarget)
+                            .widthIn(min = NaraTouchMetrics.touchTarget)
+                            .shadow(elevation = AgentFlowSpacing.s1u, shape = RoundedCornerShape(AgentFlowRadius.pill), clip = false)
+                            .clip(RoundedCornerShape(AgentFlowRadius.pill))
+                            .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.pill))
+                            .border(AgentFlowBorder.hairline, tokens.line2, RoundedCornerShape(AgentFlowRadius.pill))
                             .clickable(role = Role.Button, onClick = onScrollToBottom)
-                            .semantics { contentDescription = "맨 아래로" }
+                            .padding(horizontal = if (hasNewResponse) AgentFlowSpacing.s3u else 0.dp)
+                            .semantics {
+                                contentDescription = if (hasNewResponse) "새 응답 · 맨 아래로" else "맨 아래로"
+                            }
                             .testTag("nara-scroll-to-bottom-btn"),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            imageVector = DsIcons.ChevronDown,
-                            contentDescription = null,
-                            tint = tokens.fg,
-                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                        ) {
+                            Icon(
+                                imageVector = DsIcons.ChevronDown,
+                                contentDescription = null,
+                                tint = tokens.fg,
+                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                            )
+                            if (hasNewResponse) {
+                                Text(
+                                    text = "새 응답",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = tokens.fg,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
                 }
             }

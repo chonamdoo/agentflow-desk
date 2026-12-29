@@ -137,7 +137,6 @@ public struct ThreadsView: View {
     private let onPair: () -> Void
     @State private var createRoomPresented = false
     @State private var botDetailPickerPresented = false
-    @State private var pendingDeleteBot: BotSummary?
     @State private var estopAlertPresented = false
     @State private var searchQuery = ""
     @FocusState private var searchFocused: Bool
@@ -358,10 +357,6 @@ public struct ThreadsView: View {
                                 .accessibilityAddTraits(.isHeader)
                             VStack(spacing: AgentFlowSpace.u1) {
                                 ForEach(visibleBots) { bot in
-                                    let canDelete = MobileBotActionGate.canDeleteBot(
-                                        scope: connection.state.activeProfile?.scope,
-                                        estopActive: estopActive
-                                    ) && onDeleteBot != nil
                                     let rowState: NaraRowState = bot.pendingApprovals > 0
                                         ? .waiting
                                         : (bot.state == .estopped || bot.state == .blocked ? .failed : .normal)
@@ -374,20 +369,6 @@ public struct ThreadsView: View {
                                         action: { onOpenBot(bot) }
                                     ) {
                                         botFace(bot, palette: palette)
-                                    }
-                                    .contextMenu {
-                                        if canDelete {
-                                            Button {
-                                                let alert = NaraAlertModel.deleteBotConfirmation(
-                                                    idPrefix: "threads-delete",
-                                                    bot: bot
-                                                )
-                                                guard sheetCoordinator?.presentAlert(alert) ?? true else { return }
-                                                pendingDeleteBot = bot
-                                            } label: {
-                                                Label(UserFacingCopy.deleteBotLabel, systemImage: "trash")
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -429,7 +410,7 @@ public struct ThreadsView: View {
                                     if let onOpenSchedules {
                                         NaraRow(
                                             title: "예약 스케줄",
-                                            subtitle: "전체 봇 스케줄 확인, 자연어 등록, 딥 드릴 및 지금 실행",
+                                            subtitle: "전체 봇 일정 확인, 초안 등록 및 상세 제어",
                                             action: onOpenSchedules
                                         ) {
                                             Image(systemName: "calendar")
@@ -493,14 +474,6 @@ public struct ThreadsView: View {
                     }
                 )
                 .padding(.horizontal, AgentFlowSpace.u4)
-            } else if let bot = pendingDeleteBot {
-                DeleteBotConfirmAlertOverlay(
-                    idPrefix: "threads-delete",
-                    bot: bot,
-                    estopActive: estopActive,
-                    onDeleteBot: onDeleteBot,
-                    onDismiss: { pendingDeleteBot = nil }
-                )
             }
         }
         .screenBackground(palette)
@@ -570,10 +543,9 @@ public struct ThreadsView: View {
             }
         }
         .onDisappear {
-            if estopAlertPresented || pendingDeleteBot != nil {
+            if estopAlertPresented {
                 sheetCoordinator?.dismissAlert()
                 estopAlertPresented = false
-                pendingDeleteBot = nil
             }
         }
     }
@@ -700,6 +672,7 @@ public struct BotLiveRunView: View {
     private let onDeleteBot: (() -> Void)?
     private let onToggleRoutine: ((String, Bool) -> Void)?
     private let onOpenSchedules: (() -> Void)?
+    private let onOpenScheduleDetail: ((String) -> Void)?
     private let onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)?
     private let onLoadScreenshot: ((String) async throws -> Data)?
     private let onResolveBrowserWall: ((String, String?, String) -> Void)?
@@ -744,6 +717,7 @@ public struct BotLiveRunView: View {
     @State private var lastSubmittedAttachments: [ChatAttachmentDraft] = []
     @State private var deleteAlertPresented = false
     @State private var pauseConfirmPresented = false
+    @State private var showsBotSettings = false
     @State private var dashboardMemoryViewModel = BotDashboardMemoryViewModel()
     @State private var workspaceSheetPresentation: WorkspaceSheetPresentation?
     @State private var evidencePageSummary: BotPageSummary?
@@ -845,6 +819,7 @@ public struct BotLiveRunView: View {
         onDeleteBot: (() -> Void)? = nil,
         onToggleRoutine: ((String, Bool) -> Void)? = nil,
         onOpenSchedules: (() -> Void)? = nil,
+        onOpenScheduleDetail: ((String) -> Void)? = nil,
         onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)? = nil,
         onLoadScreenshot: ((String) async throws -> Data)? = nil,
         onResolveBrowserWall: ((String, String?, String) -> Void)? = nil,
@@ -947,6 +922,7 @@ public struct BotLiveRunView: View {
         self.onDeleteBot = onDeleteBot
         self.onToggleRoutine = onToggleRoutine
         self.onOpenSchedules = onOpenSchedules
+        self.onOpenScheduleDetail = onOpenScheduleDetail
         self.onCompleteHandoff = onCompleteHandoff
         self.onLoadScreenshot = onLoadScreenshot
         self.onResolveBrowserWall = onResolveBrowserWall
@@ -1129,8 +1105,6 @@ public struct BotLiveRunView: View {
                             }
                         }
                     }
-
-                    botStateControlSection(botSummary, palette: palette)
                 }
 
                 if dashboardMemoryClient != nil {
@@ -1535,6 +1509,19 @@ public struct BotLiveRunView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                if botSummary != nil {
+                    Button {
+                        showsBotSettings = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .accessibilityLabel("\(botName) 설정")
+                    .accessibilityIdentifier("bot-settings-button")
+                }
+            }
+        }
         }
 
         VStack(spacing: AgentFlowSpace.u2) {
@@ -1705,22 +1692,13 @@ public struct BotLiveRunView: View {
         .onChange(of: canCompose) { _, enabled in
             if !enabled { composerFocused = false }
         }
-        .alert(UserFacingCopy.pauseThisBotLabel, isPresented: $pauseConfirmPresented) {
-            Button("취소", role: .cancel) {}
-            Button(UserFacingCopy.pauseThisBotConfirmAction) {
-                onToggleBotState?(false)
-            }
-            .accessibilityIdentifier("bot-pause-confirm-button")
-        } message: {
-            Text(UserFacingCopy.pauseThisBotScopeNotice(botName: botName))
+        .onChange(of: botSummary == nil) { _, isNil in
+            if isNil { showsBotSettings = false }
         }
-        .alert(UserFacingCopy.deleteBotConfirmTitle, isPresented: $deleteAlertPresented) {
-            Button("삭제") {
-                onDeleteBot?()
+        .sheet(isPresented: $showsBotSettings) {
+            if let botSummary {
+                botSettingsSheet(botSummary, state: state, palette: palette)
             }
-            Button("취소", role: .cancel) {}
-        } message: {
-            Text(UserFacingCopy.deleteBotConfirmMessage(botName: botName))
         }
         .sheet(item: $workspaceSheetPresentation) { presentation in
             let canMutateDashboard = BotDashboardMemoryPolicy.canMutate(
@@ -2340,6 +2318,108 @@ public struct BotLiveRunView: View {
     }
 
     @ViewBuilder
+    private func botSettingsSheet(
+        _ botSummary: BotSummary,
+        state: AgUiSessionState,
+        palette: AgentFlowPalette
+    ) -> some View {
+        let isPaused = botSummary.state == .paused
+        let header = Self.headerState(
+            isPaused: isPaused,
+            hasInterrupt: state.activeInterrupt != nil,
+            isRunning: state.isRunning
+        )
+        let canManageSchedules = MobileBotActionGate.canManageBotRoutines(
+            scope: sessionScope,
+            estopActive: estopActive,
+            hostMode: hostMode
+        )
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    HStack(spacing: AgentFlowSpace.u3) {
+                        NaraBotFace(
+                            seed: NaraBotFaceMapper.canonicalSeed(slug: botSummary.slug, id: botSummary.id),
+                            preset: botSummary.avatarPreset,
+                            state: header.character,
+                            size: AgentFlowComponentSize.avatarMd,
+                            groundColor: palette.s1
+                        )
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                            Text(botSummary.displayName)
+                                .font(AgentFlowFont.title.weight(.bold))
+                                .foregroundStyle(palette.fg)
+                            Text("\(UserFacingCopy.botRoleLabelKo(botSummary.role)) · 확인 기준 \(botSummary.approvalMode.labelKo)")
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg3)
+                        }
+                        Spacer(minLength: 0)
+                        if let badge = Self.headerBadge(for: header.card, isKnownBot: true) {
+                            CardStateBadge(state: badge)
+                        }
+                    }
+                    .padding(AgentFlowSpace.u3)
+                    .agentFlowCard()
+
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        if sessionScope != .standard {
+                            NaraNote(
+                                message: "조회 전용 권한",
+                                reason: "보기 전용으로 연결된 기기에서는 이 봇을 멈추거나 삭제할 수 없어요.",
+                                tone: .neutral
+                            )
+                        }
+                        Text("이 봇의 새 요청만 제어합니다. 이미 시작한 실행과 다른 봇·일정은 그대로 유지됩니다.")
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
+                        botStateControlSection(botSummary, palette: palette)
+                    }
+                    .padding(AgentFlowSpace.u3)
+                    .agentFlowCard()
+
+                    if let onOpenSchedules {
+                        Button(canManageSchedules ? "예약 일정 관리" : "예약 일정 보기") {
+                            showsBotSettings = false
+                            onOpenSchedules()
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                        .accessibilityIdentifier("bot-settings-open-schedules")
+                    }
+                }
+                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.vertical, AgentFlowSpace.u3)
+            }
+            .screenBackground(palette)
+            .navigationTitle("\(botName) 설정")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("닫기") { showsBotSettings = false }
+                }
+            }
+            .alert(UserFacingCopy.pauseThisBotLabel, isPresented: $pauseConfirmPresented) {
+                Button("취소", role: .cancel) {}
+                Button(UserFacingCopy.pauseThisBotConfirmAction) {
+                    onToggleBotState?(false)
+                }
+                .accessibilityIdentifier("bot-pause-confirm-button")
+            } message: {
+                Text(UserFacingCopy.pauseThisBotScopeNotice(botName: botName))
+            }
+            .alert(UserFacingCopy.deleteBotConfirmTitle, isPresented: $deleteAlertPresented) {
+                Button("삭제") {
+                    onDeleteBot?()
+                }
+                Button("취소", role: .cancel) {}
+            } message: {
+                Text(UserFacingCopy.deleteBotConfirmMessage(botName: botName))
+            }
+        }
+    }
+
+    @ViewBuilder
     private func botStateControlSection(_ botSummary: BotSummary, palette: AgentFlowPalette) -> some View {
         let isPaused = botSummary.state == .paused
         let canToggle = MobileBotActionGate.canToggleBotState(scope: sessionScope, estopActive: estopActive)
@@ -2391,7 +2471,6 @@ public struct BotLiveRunView: View {
 
     @ViewBuilder
     private func botRoutinesSection(palette: AgentFlowPalette) -> some View {
-        let isOwner = sessionScope == .standard
         let canManage = MobileBotActionGate.canManageBotRoutines(
             scope: sessionScope,
             estopActive: estopActive,
@@ -2425,18 +2504,11 @@ public struct BotLiveRunView: View {
                     tone: .idle,
                     icon: "calendar",
                     title: "등록된 예약 스케줄이 없습니다",
-                    detail: "상단의 '스케줄 관리'에서 자연어 입력, 딥 드릴 설정, 지금 실행을 관리할 수 있습니다."
+                    detail: "상단의 '스케줄 관리'에서 새 일정을 만들고 일정 상세에서 켜거나 일시정지할 수 있습니다."
                 )
             }
             ForEach(routines) { routine in
-                let busy = routineBusyIds.contains(routine.routineId)
-                let canToggle = MobileBotActionGate.canToggleBotRoutine(
-                    scope: sessionScope,
-                    estopActive: estopActive,
-                    hostMode: hostMode,
-                    currentlyPaused: routine.isPaused
-                )
-                HStack(spacing: AgentFlowSpace.u3) {
+                let row = HStack(spacing: AgentFlowSpace.u3) {
                     VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                         Text(routine.displayTitleKo)
                             .font(AgentFlowFont.ui.weight(.semibold))
@@ -2450,7 +2522,7 @@ public struct BotLiveRunView: View {
                                     .font(AgentFlowFont.xxxs.weight(.semibold))
                                     .foregroundStyle(palette.badgeTextColor(for: .running, isDark: colorScheme == .dark))
                             }
-                            if let nextRun = routine.nextRunDate {
+                            if let nextRun = routine.nextRunDate, !routine.isPaused {
                                 Text("다음: \(UserFacingCopy.formatDateTimeKo(nextRun, dateStyle: .abbreviated))")
                                     .font(AgentFlowFont.monoXxs)
                                     .foregroundStyle(palette.fg3)
@@ -2462,23 +2534,30 @@ public struct BotLiveRunView: View {
                         }
                     }
                     Spacer(minLength: 0)
-                    if isOwner, let onToggleRoutine {
-                        Button(busy ? "변경 중" : (routine.isPaused ? UserFacingCopy.resumeBotLabel : "일시 멈춤")) {
-                            onToggleRoutine(routine.routineId, !routine.isPaused)
-                        }
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(palette.fg)
-                        .padding(.horizontal, AgentFlowSpace.u2_5)
-                        .frame(minHeight: 36)
-                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s2))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
-                        .disabled(!canToggle || busy)
-                        .opacity(canToggle && !busy ? 1.0 : 0.36)
-                        .accessibilityIdentifier("bot-routine-toggle-\(routine.routineId)")
+                    if onOpenScheduleDetail != nil || onOpenSchedules != nil {
+                        Image(systemName: "chevron.right")
+                            .font(AgentFlowFont.xxxs.weight(.semibold))
+                            .foregroundStyle(palette.fg3)
                     }
                 }
                 .padding(AgentFlowSpace.u3)
                 .agentFlowCard()
+
+                if let onOpenScheduleDetail {
+                    Button {
+                        onOpenScheduleDetail(routine.routineId)
+                    } label: {
+                        row
+                    }
+                    .buttonStyle(TactileCardButtonStyle())
+                } else if let onOpenSchedules {
+                    Button(action: onOpenSchedules) {
+                        row
+                    }
+                    .buttonStyle(TactileCardButtonStyle())
+                } else {
+                    row
+                }
             }
         }
     }

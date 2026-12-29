@@ -499,6 +499,8 @@ final class BotParityTests: XCTestCase {
                       "botId": "bot-1",
                       "botName": "딥 드릴 봇",
                       "title": "단일 패스 점검",
+                      "scheduleMode": "weekly",
+                      "daysOfWeek": ["mon", "wed", "FRI", 7, "화"],
                       "deepDrill": false,
                       "botExecutionMode": "rewrite_and_execute",
                       "paused": false
@@ -535,6 +537,9 @@ final class BotParityTests: XCTestCase {
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
             }
             if url.path == "/api/bots/bot-1/routines" && request.httpMethod == "POST" {
+                let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
+                XCTAssertEqual(body["paused"] as? Bool, true)
+                XCTAssertEqual(body["timezone"] as? String, "America/New_York")
                 let json = """
                 {
                   "routineId": "bot-1:rt-new",
@@ -544,12 +549,43 @@ final class BotParityTests: XCTestCase {
                     "botId": "bot-1",
                     "title": "업스트림 기능 비교 분석",
                     "cron": "0 22 * * *",
+                    "timezone": "America/New_York",
                     "deepDrill": true,
-                    "paused": false
+                    "paused": true
                   }
                 }
                 """
                 return (HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            if url.path == "/api/bots/bot-1/routines/bot-1:rt-new" && request.httpMethod == "PATCH" {
+                let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
+                XCTAssertNil(body["paused"])
+                XCTAssertNil(body["scheduleMode"])
+                XCTAssertNil(body["timeOfDay"])
+                XCTAssertNil(body["daysOfWeek"])
+                XCTAssertNil(body["dayOfMonth"])
+                XCTAssertNil(body["cron"])
+                XCTAssertNil(body["timezone"])
+                XCTAssertNil(body["deepDrill"])
+                XCTAssertEqual(body["title"] as? String, "업스트림 기능 비교 수정")
+                let json = """
+                {
+                  "routineId": "bot-1:rt-new",
+                  "botId": "bot-1",
+                  "paused": true,
+                  "state": "paused",
+                  "routine": {
+                    "routineId": "bot-1:rt-new",
+                    "botId": "bot-1",
+                    "title": "업스트림 기능 비교 수정",
+                    "cron": "0 22 * * *",
+                    "timezone": "UTC",
+                    "deepDrill": true,
+                    "paused": true
+                  }
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
             }
             if url.path == "/api/bots/bot-1/routines/bot-1:rt-new/run" && request.httpMethod == "POST" {
                 let json = """
@@ -570,6 +606,7 @@ final class BotParityTests: XCTestCase {
         XCTAssertEqual(cal.routines.count, 2)
         XCTAssertEqual(cal.routines.first?.deepDrill, true)
         XCTAssertEqual(cal.routines.last?.deepDrill, false)
+        XCTAssertEqual(cal.routines.last?.daysOfWeek, [0, 1, 2, 3, 5])
         XCTAssertEqual(cal.upcoming.count, 1)
         XCTAssertNil(cal.calendarOccurrences)
         XCTAssertEqual(cal.upcomingRows, cal.upcoming)
@@ -580,9 +617,37 @@ final class BotParityTests: XCTestCase {
 
         let created = try await repo.createBotRoutine(
             botId: "bot-1",
-            spec: RoutineWriteSpec(title: parsed.title, promptMd: parsed.promptMd, cron: parsed.cron, deepDrill: true)
+            spec: RoutineWriteSpec(
+                title: parsed.title,
+                promptMd: parsed.promptMd,
+                cron: parsed.cron,
+                timezone: "America/New_York",
+                deepDrill: true,
+                paused: true
+            )
         )
         XCTAssertTrue(created.deepDrill)
+        XCTAssertTrue(created.isPaused)
+        XCTAssertEqual(created.timezone, "America/New_York")
+
+        let updated = try await repo.updateBotRoutine(
+            botId: "bot-1",
+            routineId: created.routineId,
+            spec: RoutineWriteSpec(
+                title: "업스트림 기능 비교 수정",
+                promptMd: parsed.promptMd,
+                cron: parsed.cron,
+                timezone: "UTC",
+                deepDrill: true,
+                paused: nil,
+                omitScheduleFields: true,
+                omitTimezone: true,
+                omitDeepDrill: true
+            )
+        )
+        XCTAssertTrue(updated.isPaused)
+        XCTAssertEqual(updated.timezone, "UTC")
+        XCTAssertEqual(updated.title, "업스트림 기능 비교 수정")
 
         let runId = try await repo.runBotRoutineNow(botId: "bot-1", routineId: created.routineId)
         XCTAssertEqual(runId, "run-live-1")

@@ -51,6 +51,8 @@ export interface ItemEntry {
 /** Client-side transcript of one session, built from a snapshot plus live agent events. */
 export interface TranscriptState {
   sessionId: string;
+  projectId?: string | null;
+  hostInstanceId?: string | null;
   /** Highest event seq applied. */
   seq: number;
   rootThreadId: string | null;
@@ -85,8 +87,15 @@ export function emptyTranscript(sessionId: string): TranscriptState {
 }
 
 /** Build transcript state from `GET /api/sessions/:id/snapshot`. */
-export function transcriptFromSnapshot(snap: SessionSnapshot): TranscriptState {
+export function transcriptFromSnapshot(
+  snap: SessionSnapshot,
+  opts?: { hostInstanceId?: string | null },
+): TranscriptState {
   const state = emptyTranscript(snap.session.id);
+  state.projectId = snap.session.projectId ?? null;
+  if (opts?.hostInstanceId !== undefined) {
+    state.hostInstanceId = opts.hostInstanceId;
+  }
   state.seq = snap.seq;
   state.rootThreadId = snap.session.rootThreadId;
   state.title = snap.session.title;

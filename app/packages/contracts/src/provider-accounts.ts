@@ -252,6 +252,7 @@ export const UpdateProviderAccountRequest = z.object({
   defaultEffort: ReasoningEffort.nullable().optional(),
   endpointUrl: z.string().trim().min(1).max(2048).nullable().optional(),
   apiKey: z.string().trim().min(1).max(4096).optional(),
+  profileDir: z.string().trim().min(1).max(1024).nullable().optional(),
 });
 export type UpdateProviderAccountRequest = z.infer<typeof UpdateProviderAccountRequest>;
 

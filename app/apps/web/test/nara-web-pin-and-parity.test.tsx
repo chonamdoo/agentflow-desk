@@ -491,8 +491,9 @@ describe("Conversation Pin Option C & Web Parity", () => {
     expect(statusBadge.getAttribute("data-status")).toBe("working");
     expect(statusBadge.textContent).toContain("1");
 
-    fireEvent.click(screen.getByTestId("sidebar-filter-running"));
-    expect(screen.queryByTestId("sidebar-project-tasks-p1")).toBeNull();
+    expect(screen.queryByTestId("sidebar-status-filter")).toBeNull();
+    expect(screen.queryByTestId("sidebar-filter-running")).toBeNull();
+    expect(screen.queryByTestId("statusbar-stop-trigger")).toBeNull();
 
     cleanup();
     renderWithClient(

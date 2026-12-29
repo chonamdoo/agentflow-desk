@@ -1,9 +1,13 @@
 import type { RoutineSafeDryRunResult } from "@codeden/contracts";
-import { useMemo, useRef, useState } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import { type ReactNode, useContext, useMemo, useRef, useState } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import { localTimezone, nextRuns } from "@/lib/cron";
+import { cronError, localTimezone, nextRuns, timezoneOffsetMinutes } from "@/lib/cron";
+import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
 import { useOptionalSnapshotData } from "@/lib/queries";
+import { scheduleCalendarKey } from "@/lib/schedule-calendar";
 import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -13,6 +17,7 @@ import {
   toneSurfaceStyle,
 } from "./bot-design-tokens";
 import {
+  type BotRoutineMutationInput,
   createBotRoutine,
   deleteBotRoutine,
   patchBotRoutineMetadata,
@@ -54,7 +59,10 @@ export interface RoutineEditorProps {
   readonly estopActive?: boolean;
   readonly bootHold?: boolean;
   readonly workflowOptions?: ReadonlyArray<{ readonly workflowId: string; readonly name: string }>;
-  readonly onToggleRoutine?: (routineId: string, paused: boolean) => void;
+  readonly onToggleRoutine?: (
+    routineId: string,
+    paused: boolean,
+  ) => void | Promise<string | null | undefined>;
   readonly onDryRunComplete?: (result: RoutineSafeDryRunResult) => void;
   readonly onRoutineSaved?: () => void;
 }
@@ -88,6 +96,107 @@ const COMMON_TIMEZONES = [
   "Asia/Tokyo",
 ] as const;
 
+const STRICT_TIME_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
+const UTC_OFFSET_RE = /^UTC([+-])(\d{2}):(\d{2})$/i;
+
+const MAX_INTERVAL_MINUTES = 365 * 24 * 60;
+const MAX_INTERVAL_HOURS = 365 * 24;
+
+function toIntlTimeZone(tz: string): string | null {
+  const trimmed = tz.trim();
+  if (!trimmed) return null;
+  const offsetMatch = UTC_OFFSET_RE.exec(trimmed);
+  if (offsetMatch) {
+    const hours = Number.parseInt(offsetMatch[2] ?? "0", 10);
+    const mins = Number.parseInt(offsetMatch[3] ?? "0", 10);
+    const total = hours * 60 + mins;
+    if (mins > 59 || total > 14 * 60) return null;
+    const candidate = `${offsetMatch[1]}${offsetMatch[2]}:${offsetMatch[3]}`;
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: candidate });
+      return candidate;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
+function isValidTimezone(tz: string): boolean {
+  return toIntlTimeZone(tz) !== null;
+}
+
+export function normalizeRoutineTimezone(
+  raw: string | null | undefined,
+  fallback: string = localTimezone(),
+): string {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed && isValidTimezone(trimmed)) return trimmed;
+  return isValidTimezone(fallback) ? fallback : "UTC";
+}
+
+function nextIntervalRuns(
+  stepMinutes: number,
+  timezone: string,
+  count: number,
+  after: Date = new Date(),
+): Date[] {
+  const stepMs = Math.max(1, Math.trunc(stepMinutes)) * 60_000;
+  const intlTz = toIntlTimeZone(timezone) ?? "UTC";
+  const offsetMs = timezoneOffsetMinutes(intlTz, after) * 60_000;
+  const startMs = after.getTime() + 1;
+  const shiftedStart = startMs + offsetMs;
+  const rem = ((shiftedStart % stepMs) + stepMs) % stepMs;
+  const firstShifted = rem === 0 ? shiftedStart : shiftedStart + (stepMs - rem);
+  const firstMs = firstShifted - offsetMs;
+  return Array.from({ length: count }, (_, idx) => new Date(firstMs + idx * stepMs));
+}
+
+function parseCronFixedTime(cron: string | null | undefined): string | null {
+  if (!cron) return null;
+  const fields = cron.trim().split(/\s+/);
+  if (fields.length !== 5) return null;
+  const m = Number.parseInt(fields[0] ?? "", 10);
+  const h = Number.parseInt(fields[1] ?? "", 10);
+  if (!/^\d+$/.test(fields[0] ?? "") || !/^\d+$/.test(fields[1] ?? "")) return null;
+  if (h < 0 || h > 23 || m < 0 || m > 59) return null;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+export function formatRoutineNextRun(
+  timestampMs: number | null | undefined,
+  timezone?: string | null,
+  lang?: "ko" | "en",
+): string | null {
+  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) return null;
+  const tz = toIntlTimeZone(normalizeRoutineTimezone(timezone)) ?? "UTC";
+  const locale = (lang ?? useLocaleStore.getState().language) === "en" ? "en-US" : "ko-KR";
+  return new Intl.DateTimeFormat(locale, {
+    timeZone: tz,
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(new Date(timestampMs));
+}
+
+function parseStrictTimeOfDay(
+  raw: string,
+): { readonly hour: number; readonly minute: number } | null {
+  const m = STRICT_TIME_RE.exec(raw.trim());
+  if (!m) return null;
+  return {
+    hour: Number.parseInt(m[1] ?? "0", 10),
+    minute: Number.parseInt(m[2] ?? "0", 10),
+  };
+}
+
 function computePreviewCron(opts: {
   scheduleMode: RoutineScheduleMode;
   timeOfDay: string;
@@ -100,21 +209,621 @@ function computePreviewCron(opts: {
   if (opts.scheduleMode === "off" || opts.scheduleMode === "first_chat") return null;
   if (opts.scheduleMode === "custom") return opts.customCron.trim() || null;
   if (opts.scheduleMode === "interval") {
-    const val = Math.max(1, Math.trunc(opts.intervalValue || 1));
-    return opts.intervalUnit === "minutes"
-      ? `*/${Math.min(59, val)} * * * *`
-      : `0 */${Math.min(23, val)} * * *`;
+    const val = Math.trunc(opts.intervalValue);
+    const max = opts.intervalUnit === "minutes" ? MAX_INTERVAL_MINUTES : MAX_INTERVAL_HOURS;
+    if (!Number.isFinite(val) || val < 1 || val > max) return null;
+    if (opts.intervalUnit === "minutes") {
+      return val <= 59 ? `*/${val} * * * *` : null;
+    }
+    return val <= 23 ? `0 */${val} * * *` : null;
   }
-  const m = /^(\d{1,2}):(\d{2})$/.exec(opts.timeOfDay.trim());
-  const hour = m ? Math.min(23, Math.max(0, Number.parseInt(m[1] ?? "9", 10))) : 9;
-  const minute = m ? Math.min(59, Math.max(0, Number.parseInt(m[2] ?? "0", 10))) : 0;
-  if (opts.scheduleMode === "daily") return `${minute} ${hour} * * *`;
+  const parsed = parseStrictTimeOfDay(opts.timeOfDay);
+  if (!parsed) return null;
+  if (opts.scheduleMode === "daily") return `${parsed.minute} ${parsed.hour} * * *`;
   if (opts.scheduleMode === "monthly") {
-    const dom = Math.min(31, Math.max(1, Math.trunc(opts.dayOfMonth || 1)));
-    return `${minute} ${hour} ${dom} * *`;
+    const dom = Math.trunc(opts.dayOfMonth);
+    if (!Number.isFinite(dom) || dom < 1 || dom > 31) return null;
+    return `${parsed.minute} ${parsed.hour} ${dom} * *`;
   }
   const dows = opts.daysOfWeek.map((d) => WEEKDAY_TO_CRON[d]).filter(Boolean);
-  return `${minute} ${hour} * * ${dows.length > 0 ? dows.join(",") : "1-5"}`;
+  if (dows.length === 0) return null;
+  return `${parsed.minute} ${parsed.hour} * * ${dows.join(",")}`;
+}
+
+export interface RoutineDraftFormProps {
+  readonly mode: "create" | "edit";
+  readonly initialRoutine?: RoutineEditorItem | null;
+  readonly workflowOptions?: ReadonlyArray<{ readonly workflowId: string; readonly name: string }>;
+  readonly headerSlot?: ReactNode;
+  readonly submitLabel: string;
+  readonly busy?: boolean;
+  readonly externalError?: string | null;
+  readonly onCancel: () => void;
+  readonly onSubmit: (
+    payload: BotRoutineMutationInput & { readonly deepDrill?: boolean },
+  ) => void | Promise<void>;
+}
+
+export function RoutineDraftForm({
+  mode,
+  initialRoutine = null,
+  workflowOptions = [],
+  headerSlot,
+  submitLabel,
+  busy = false,
+  externalError = null,
+  onCancel,
+  onSubmit,
+}: RoutineDraftFormProps) {
+  const defaultTz = useMemo(() => localTimezone(), []);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const disconnected = useClientDisconnected();
+  const lang = useLocaleStore((s) => s.language);
+  const writeLocked = viewOnly || disconnected;
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const runOnceOnWakeAvailable = isCapabilityAvailable(
+    capabilities,
+    "bots.routine_run_once_on_wake",
+  );
+  const defaultMissedPolicy: "skip" | "run_once_on_wake" = runOnceOnWakeAvailable
+    ? "run_once_on_wake"
+    : "skip";
+
+  const [baseline] = useState(() => {
+    const rawMode = initialRoutine?.scheduleMode as string | undefined;
+    const isWeekdays = rawMode === "weekdays";
+    const resolvedMode: RoutineScheduleMode = initialRoutine
+      ? isWeekdays
+        ? "weekly"
+        : (initialRoutine.scheduleMode ?? (initialRoutine.cron ? "custom" : "daily"))
+      : "daily";
+    const resolvedMissed: "skip" | "run_once_on_wake" | "catch_up" =
+      mode === "edit"
+        ? (initialRoutine?.missedPolicy ?? "skip")
+        : initialRoutine?.missedPolicy || defaultMissedPolicy;
+    return {
+      title: initialRoutine?.name ?? "",
+      promptMd: initialRoutine?.promptMd ?? "",
+      mode: resolvedMode,
+      timezone: normalizeRoutineTimezone(initialRoutine?.timezone, defaultTz),
+      timeOfDay: initialRoutine?.timeOfDay ?? parseCronFixedTime(initialRoutine?.cron) ?? "09:00",
+      daysOfWeek:
+        initialRoutine?.daysOfWeek && initialRoutine.daysOfWeek.length > 0
+          ? [...initialRoutine.daysOfWeek]
+          : ["mon", "tue", "wed", "thu", "fri"],
+      dayOfMonth: initialRoutine?.dayOfMonth ?? 1,
+      intervalUnit: (initialRoutine?.intervalHours ? "hours" : "minutes") as "minutes" | "hours",
+      intervalValue: initialRoutine?.intervalHours ?? initialRoutine?.intervalMinutes ?? 15,
+      cron: initialRoutine?.cron ?? "0 9 * * 1-5",
+      missedPolicy: resolvedMissed,
+      overlapPolicy: (initialRoutine?.overlapPolicy ?? "skip") as "skip" | "queue" | "run_anyway",
+      quietEnabled: Boolean(initialRoutine?.quietHours),
+      quietStart: initialRoutine?.quietHours?.start ?? "22:00",
+      quietEnd: initialRoutine?.quietHours?.end ?? "07:00",
+      quietHadExisting: Boolean(initialRoutine?.quietHours),
+      quietTimezone: initialRoutine?.quietHours?.timezone,
+      workflowId: initialRoutine?.workflowId ?? "",
+    };
+  });
+
+  const [titleDraft, setTitleDraft] = useState(baseline.title);
+  const [promptDraft, setPromptDraft] = useState(baseline.promptMd);
+  const [scheduleMode, setScheduleMode] = useState<RoutineScheduleMode>(baseline.mode);
+  const [timezoneDraft, setTimezoneDraft] = useState(baseline.timezone);
+  const [timeDraft, setTimeDraft] = useState(baseline.timeOfDay);
+  const [daysOfWeek, setDaysOfWeek] = useState<string[]>(baseline.daysOfWeek);
+  const [dayOfMonth, setDayOfMonth] = useState(baseline.dayOfMonth);
+  const [intervalUnit, setIntervalUnit] = useState<"minutes" | "hours">(baseline.intervalUnit);
+  const [intervalValue, setIntervalValue] = useState(baseline.intervalValue);
+  const [customCron, setCustomCron] = useState(baseline.cron);
+  const [missedPolicy, setMissedPolicy] = useState<"skip" | "run_once_on_wake" | "catch_up">(
+    baseline.missedPolicy,
+  );
+  const effectiveMissedPolicy: "skip" | "run_once_on_wake" | "catch_up" =
+    !runOnceOnWakeAvailable && mode === "create" && missedPolicy === "run_once_on_wake"
+      ? "skip"
+      : missedPolicy;
+  const [overlapPolicy, setOverlapPolicy] = useState<"skip" | "queue" | "run_anyway">(
+    baseline.overlapPolicy,
+  );
+  const [quietEnabled, setQuietEnabled] = useState(baseline.quietEnabled);
+  const [quietStart, setQuietStart] = useState(baseline.quietStart);
+  const [quietEnd, setQuietEnd] = useState(baseline.quietEnd);
+  const [workflowId, setWorkflowId] = useState(baseline.workflowId);
+  const [deepDrill, setDeepDrill] = useState(false);
+  const lastSaidRef = useRef({ title: "", promptMd: "" });
+  const [localError, setLocalError] = useState<string | null>(null);
+  const intlTimeZone = toIntlTimeZone(timezoneDraft);
+  const sameDays =
+    daysOfWeek.length === baseline.daysOfWeek.length &&
+    daysOfWeek.every((d) => baseline.daysOfWeek.includes(d));
+  const scheduleChanged =
+    mode === "create" ||
+    scheduleMode !== baseline.mode ||
+    timezoneDraft !== baseline.timezone ||
+    timeDraft.trim() !== baseline.timeOfDay.trim() ||
+    !sameDays ||
+    dayOfMonth !== baseline.dayOfMonth ||
+    intervalUnit !== baseline.intervalUnit ||
+    intervalValue !== baseline.intervalValue ||
+    customCron.trim() !== baseline.cron.trim();
+  const quietChanged =
+    mode === "create" ||
+    quietEnabled !== baseline.quietEnabled ||
+    (quietEnabled && (quietStart !== baseline.quietStart || quietEnd !== baseline.quietEnd));
+  const titleChanged = mode === "create" || titleDraft.trim() !== baseline.title.trim();
+  const promptChanged =
+    mode === "create"
+      ? Boolean(promptDraft.trim())
+      : promptDraft.trim() !== baseline.promptMd.trim();
+  const missedPolicyChanged = mode === "create" || effectiveMissedPolicy !== baseline.missedPolicy;
+  const overlapPolicyChanged = mode === "create" || overlapPolicy !== baseline.overlapPolicy;
+  const workflowChanged =
+    mode === "create" || (workflowId.trim() || null) !== (baseline.workflowId.trim() || null);
+
+  const previewCron = computePreviewCron({
+    scheduleMode,
+    timeOfDay: timeDraft,
+    daysOfWeek,
+    dayOfMonth,
+    intervalUnit,
+    intervalValue,
+    customCron,
+  });
+
+  const tzValid = intlTimeZone !== null;
+  const intervalMinutesTotal =
+    scheduleMode === "interval"
+      ? intervalUnit === "minutes"
+        ? Math.trunc(intervalValue)
+        : Math.trunc(intervalValue) * 60
+      : 0;
+  const intervalMax = intervalUnit === "minutes" ? MAX_INTERVAL_MINUTES : MAX_INTERVAL_HOURS;
+  const intervalValid =
+    scheduleMode === "interval" &&
+    Number.isInteger(intervalValue) &&
+    intervalValue >= 1 &&
+    intervalValue <= intervalMax;
+  const nextPreviewRuns = useMemo(() => {
+    if (!intlTimeZone) return [];
+    if (scheduleMode === "interval") {
+      if (!intervalValid) return [];
+      return nextIntervalRuns(intervalMinutesTotal, intlTimeZone, 3);
+    }
+    if (!previewCron) return [];
+    return nextRuns(previewCron, intlTimeZone, 3);
+  }, [intervalMinutesTotal, intervalValid, intlTimeZone, previewCron, scheduleMode]);
+
+  const tzChoices = useMemo(() => {
+    const set = new Set<string>([defaultTz, ...COMMON_TIMEZONES]);
+    if (timezoneDraft) set.add(timezoneDraft);
+    return [...set];
+  }, [defaultTz, timezoneDraft]);
+
+  const fillFromSaid = (draft: RoutineSayDraft) => {
+    const last = lastSaidRef.current;
+    lastSaidRef.current = { title: draft.title, promptMd: draft.promptMd };
+    setTitleDraft((cur) => (cur.trim() && cur !== last.title ? cur : draft.title));
+    setPromptDraft((cur) => (cur.trim() && cur !== last.promptMd ? cur : draft.promptMd));
+    setScheduleMode(draft.scheduleMode);
+    setDeepDrill(draft.deepDrill);
+    if (draft.timeOfDay) setTimeDraft(draft.timeOfDay);
+    if (draft.daysOfWeek.length > 0) setDaysOfWeek(draft.daysOfWeek);
+    if (draft.dayOfMonth) setDayOfMonth(draft.dayOfMonth);
+    if (draft.scheduleMode === "custom") setCustomCron(draft.cron);
+    setLocalError(null);
+  };
+
+  const toggleWeekday = (dayKey: string) => {
+    setDaysOfWeek((prev) =>
+      prev.includes(dayKey) ? prev.filter((d) => d !== dayKey) : [...prev, dayKey],
+    );
+  };
+
+  const validateAndBuild = ():
+    | { readonly error: string }
+    | {
+        readonly payload: BotRoutineMutationInput & {
+          readonly deepDrill?: boolean;
+        };
+      } => {
+    const cleanTitle = titleDraft.trim();
+    if (!cleanTitle) {
+      return { error: "스케줄 이름을 입력해 주세요." as const };
+    }
+    if (!tzValid) {
+      return { error: "유효한 시간대를 선택해 주세요." as const };
+    }
+    if (scheduleChanged) {
+      if (scheduleMode === "daily" || scheduleMode === "weekly" || scheduleMode === "monthly") {
+        if (!parseStrictTimeOfDay(timeDraft)) {
+          return { error: "실행 시각을 HH:MM 형식(00:00~23:59)으로 입력해 주세요." as const };
+        }
+      }
+      if (scheduleMode === "weekly" && daysOfWeek.length === 0) {
+        return { error: "실행 요일을 하나 이상 선택해 주세요." as const };
+      }
+      if (scheduleMode === "monthly" && (dayOfMonth < 1 || dayOfMonth > 31)) {
+        return { error: "매월 일자는 1~31 사이로 입력해 주세요." as const };
+      }
+      if (scheduleMode === "interval") {
+        const max = intervalUnit === "minutes" ? MAX_INTERVAL_MINUTES : MAX_INTERVAL_HOURS;
+        if (!Number.isInteger(intervalValue) || intervalValue < 1 || intervalValue > max) {
+          return { error: `반복 간격은 1~${max} 사이 정수로 입력해 주세요.` as const };
+        }
+      }
+      if (scheduleMode === "custom") {
+        if (
+          !customCron.trim() ||
+          !intlTimeZone ||
+          cronError(customCron.trim(), intlTimeZone) !== null
+        ) {
+          return { error: "Cron 표현식을 확인해 주세요." as const };
+        }
+      }
+    }
+    const quietTz = baseline.quietHadExisting
+      ? baseline.quietTimezone
+      : !UTC_OFFSET_RE.test(timezoneDraft.trim())
+        ? timezoneDraft
+        : undefined;
+    const payload: BotRoutineMutationInput & {
+      readonly deepDrill?: boolean;
+    } = {
+      ...(titleChanged ? { title: cleanTitle } : {}),
+      ...(promptChanged ? { promptMd: promptDraft.trim() } : {}),
+      ...(scheduleChanged
+        ? {
+            scheduleMode,
+            timezone: timezoneDraft,
+            ...(scheduleMode === "daily" || scheduleMode === "weekly" || scheduleMode === "monthly"
+              ? { timeOfDay: timeDraft.trim() }
+              : {}),
+            ...(scheduleMode === "weekly" ? { daysOfWeek } : {}),
+            ...(scheduleMode === "monthly" ? { dayOfMonth } : {}),
+            ...(scheduleMode === "interval"
+              ? intervalUnit === "minutes"
+                ? { intervalMinutes: intervalValue, intervalHours: 0 }
+                : { intervalHours: intervalValue, intervalMinutes: 0 }
+              : {}),
+            ...(scheduleMode === "custom" ? { cron: customCron.trim() } : {}),
+          }
+        : {}),
+      ...(missedPolicyChanged ? { missedPolicy: effectiveMissedPolicy } : {}),
+      ...(overlapPolicyChanged ? { overlapPolicy } : {}),
+      ...(quietChanged
+        ? {
+            quietHours: quietEnabled
+              ? {
+                  start: quietStart,
+                  end: quietEnd,
+                  ...(quietTz ? { timezone: quietTz } : {}),
+                }
+              : null,
+          }
+        : {}),
+      ...(workflowChanged ? { workflowId: workflowId.trim() || null } : {}),
+      ...(mode === "create" && deepDrill ? { deepDrill } : {}),
+    };
+    return { payload };
+  };
+
+  const handleSubmit = () => {
+    if (disconnected) {
+      setLocalError(offlineActionErrorMessage(lang));
+      return;
+    }
+    const result = validateAndBuild();
+    if ("error" in result) {
+      setLocalError(result.error);
+      return;
+    }
+    setLocalError(null);
+    void onSubmit(result.payload);
+  };
+
+  const shownError = localError ?? externalError;
+  const needsPreview = scheduleMode !== "off" && scheduleMode !== "first_chat";
+
+  return (
+    <>
+      {shownError ? (
+        <div
+          role="alert"
+          style={toneSurfaceStyle()}
+          className="mb-2 rounded-[var(--r-md)] px-3 py-2 text-[length:var(--t-2xs)] text-[var(--failed,var(--status-failed))]"
+        >
+          {shownError}
+        </div>
+      ) : null}
+      <fieldset
+        disabled={writeLocked || busy}
+        className="mt-1 flex min-w-0 flex-col gap-2 border-t border-[var(--line,var(--border))] pt-2"
+      >
+        {headerSlot}
+        {mode === "create" ? (
+          <RoutineSayField timezone={timezoneDraft} onFill={fillFromSaid} />
+        ) : null}
+        <label className="flex flex-col gap-1">
+          <span className="font-semibold text-muted-foreground">스케줄 이름</span>
+          <input
+            type="text"
+            data-testid="routine-title-input"
+            value={titleDraft}
+            onChange={(e) => setTitleDraft(e.target.value)}
+            placeholder="예: 매일 오전 PR 요약"
+            className={AF_INPUT_CLASS}
+          />
+        </label>
+        <div className="grid grid-cols-2 gap-2">
+          <label className="flex flex-col gap-1">
+            <span className="font-semibold text-muted-foreground">반복 방식</span>
+            <select
+              data-testid="routine-mode-select"
+              value={scheduleMode}
+              onChange={(e) => setScheduleMode(e.target.value as RoutineScheduleMode)}
+              className={AF_INPUT_CLASS}
+            >
+              <option value="interval">매 N분/시간</option>
+              <option value="daily">매일</option>
+              <option value="weekly">매주 요일</option>
+              <option value="monthly">매월</option>
+              <option value="custom">직접 입력(Cron)</option>
+              <option value="first_chat">첫 대화 시</option>
+              <option value="off">끔</option>
+            </select>
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="font-semibold text-muted-foreground">시간대</span>
+            <select
+              data-testid="routine-timezone-select"
+              value={timezoneDraft}
+              onChange={(e) => setTimezoneDraft(e.target.value)}
+              className={AF_INPUT_CLASS}
+            >
+              {tzChoices.map((tz) => (
+                <option key={tz} value={tz}>
+                  {tz}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        {scheduleMode === "interval" ? (
+          <div className="grid grid-cols-2 gap-2">
+            <label className="flex flex-col gap-1">
+              <span className="font-semibold text-muted-foreground">간격</span>
+              <input
+                type="number"
+                min={1}
+                max={intervalUnit === "minutes" ? MAX_INTERVAL_MINUTES : MAX_INTERVAL_HOURS}
+                data-testid="routine-interval-value"
+                value={intervalValue}
+                onChange={(e) => setIntervalValue(Math.max(1, Number(e.target.value) || 1))}
+                className={AF_INPUT_CLASS}
+              />
+            </label>
+            <label className="flex flex-col gap-1">
+              <span className="font-semibold text-muted-foreground">단위</span>
+              <select
+                data-testid="routine-interval-unit"
+                value={intervalUnit}
+                onChange={(e) => setIntervalUnit(e.target.value as "minutes" | "hours")}
+                className={AF_INPUT_CLASS}
+              >
+                <option value="minutes">분마다</option>
+                <option value="hours">시간마다</option>
+              </select>
+            </label>
+          </div>
+        ) : null}
+
+        {scheduleMode === "daily" || scheduleMode === "weekly" || scheduleMode === "monthly" ? (
+          <div className="grid grid-cols-2 gap-2">
+            <label className="flex flex-col gap-1">
+              <span className="font-semibold text-muted-foreground">시간</span>
+              <input
+                type="text"
+                data-testid="routine-time-input"
+                value={timeDraft}
+                onChange={(e) => setTimeDraft(e.target.value)}
+                placeholder="09:00"
+                className={AF_INPUT_CLASS}
+              />
+            </label>
+            {scheduleMode === "monthly" ? (
+              <label className="flex flex-col gap-1">
+                <span className="font-semibold text-muted-foreground">매월 일자</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={31}
+                  data-testid="routine-day-of-month-input"
+                  value={dayOfMonth}
+                  onChange={(e) =>
+                    setDayOfMonth(Math.min(31, Math.max(1, Number(e.target.value) || 1)))
+                  }
+                  className={AF_INPUT_CLASS}
+                />
+              </label>
+            ) : (
+              <div />
+            )}
+          </div>
+        ) : null}
+
+        {scheduleMode === "weekly" ? (
+          <div className="flex flex-col gap-1">
+            <span className="font-semibold text-muted-foreground">실행 요일</span>
+            <div className="flex flex-wrap gap-1">
+              {WEEKDAY_CHOICES.map((day) => {
+                const selected = daysOfWeek.includes(day.key);
+                return (
+                  <button
+                    key={day.key}
+                    type="button"
+                    data-testid={`routine-weekday-${day.key}`}
+                    aria-pressed={selected}
+                    onClick={() => toggleWeekday(day.key)}
+                    className={`${selected ? AF_BTN_ACTION : AF_BTN_SECONDARY} px-2 py-0.5 text-[length:var(--t-2xs)]`}
+                  >
+                    {day.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
+
+        {scheduleMode === "custom" ? (
+          <label className="flex flex-col gap-1">
+            <span className="font-semibold text-muted-foreground">Cron 표현식</span>
+            <input
+              type="text"
+              data-testid="routine-custom-cron-input"
+              value={customCron}
+              onChange={(e) => setCustomCron(e.target.value)}
+              placeholder="*/15 * * * *"
+              className={`${AF_INPUT_CLASS} font-mono`}
+            />
+          </label>
+        ) : null}
+
+        {needsPreview ? (
+          <div
+            data-testid="routine-next-runs-preview"
+            className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
+          >
+            <div className="font-mono text-[length:var(--t-2xs)] text-foreground">
+              {scheduleMode === "interval" && !previewCron && intervalValid
+                ? `${intervalValue}${intervalUnit === "minutes" ? "분" : "시간"}마다`
+                : `Cron: ${previewCron ?? "-"}`}
+            </div>
+            <div>
+              다음 3회:{" "}
+              {nextPreviewRuns.length > 0
+                ? nextPreviewRuns
+                    .map((d) => formatRoutineNextRun(d.getTime(), timezoneDraft, lang))
+                    .filter(Boolean)
+                    .join(" · ")
+                : "표현식을 확인해 주세요"}
+            </div>
+          </div>
+        ) : null}
+
+        <div className="grid grid-cols-2 gap-2">
+          <label className="flex flex-col gap-1">
+            <span className="font-semibold text-muted-foreground">누락 실행 정책</span>
+            <select
+              data-testid="routine-missed-policy-select"
+              value={effectiveMissedPolicy}
+              onChange={(e) =>
+                setMissedPolicy(e.target.value as "skip" | "run_once_on_wake" | "catch_up")
+              }
+              className={AF_INPUT_CLASS}
+            >
+              <option value="skip">건너뛰기</option>
+              {runOnceOnWakeAvailable ||
+              (mode === "edit" &&
+                (missedPolicy === "run_once_on_wake" ||
+                  initialRoutine?.missedPolicy === "run_once_on_wake")) ? (
+                <option value="run_once_on_wake">깨어날 때 1회</option>
+              ) : null}
+              <option value="catch_up">누락 실행</option>
+            </select>
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="font-semibold text-muted-foreground">중복 실행 정책</span>
+            <select
+              value={overlapPolicy}
+              onChange={(e) => setOverlapPolicy(e.target.value as "skip" | "queue" | "run_anyway")}
+              className={AF_INPUT_CLASS}
+            >
+              <option value="skip">실행 중이면 건너뛰기</option>
+              <option value="queue">대기열에 넣기</option>
+              <option value="run_anyway">동시 실행</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex items-center gap-1.5 text-[length:var(--t-2xs)] text-muted-foreground">
+            <input
+              type="checkbox"
+              checked={quietEnabled}
+              onChange={(e) => setQuietEnabled(e.target.checked)}
+            />
+            <span>방해 금지 시간</span>
+          </label>
+          {quietEnabled ? (
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={quietStart}
+                onChange={(e) => setQuietStart(e.target.value)}
+                className={`${AF_INPUT_CLASS} w-17 text-center font-mono`}
+              />
+              <span>–</span>
+              <input
+                type="text"
+                value={quietEnd}
+                onChange={(e) => setQuietEnd(e.target.value)}
+                className={`${AF_INPUT_CLASS} w-17 text-center font-mono`}
+              />
+            </div>
+          ) : null}
+        </div>
+
+        {workflowOptions.length > 0 ? (
+          <label className="flex flex-col gap-1">
+            <span className="font-semibold text-muted-foreground">연결할 워크플로우 (선택)</span>
+            <select
+              value={workflowId}
+              onChange={(e) => setWorkflowId(e.target.value)}
+              className={AF_INPUT_CLASS}
+            >
+              <option value="">일반 루틴 지침 사용</option>
+              {workflowOptions.map((wf) => (
+                <option key={wf.workflowId} value={wf.workflowId}>
+                  {wf.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+
+        <label className="flex flex-col gap-1">
+          <span className="font-semibold text-muted-foreground">실행 지침</span>
+          <textarea
+            rows={3}
+            data-testid="routine-prompt-input"
+            value={promptDraft}
+            onChange={(e) => setPromptDraft(e.target.value)}
+            className={`${AF_INPUT_CLASS} block min-h-21 w-full resize-y leading-relaxed`}
+          />
+        </label>
+      </fieldset>
+      <div className="mt-2 flex justify-end gap-2">
+        <button
+          type="button"
+          onClick={onCancel}
+          className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[length:var(--t-2xs)]`}
+        >
+          취소
+        </button>
+        <button
+          type="button"
+          data-testid="routine-save-btn"
+          disabled={writeLocked || busy}
+          onClick={handleSubmit}
+          className={`${AF_BTN_ACTION} px-2.5 py-1 text-[length:var(--t-2xs)]`}
+        >
+          {submitLabel}
+        </button>
+      </div>
+    </>
+  );
 }
 
 const DRY_RUN_CODE_LABELS: Record<string, string> = {
@@ -167,43 +876,11 @@ export function RoutineEditor({
   onDryRunComplete,
   onRoutineSaved,
 }: RoutineEditorProps) {
-  const defaultTz = useMemo(() => localTimezone(), []);
+  const queryClient = useContext(QueryClientContext);
   const [creating, setCreating] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [titleDraft, setTitleDraft] = useState("");
-  const [promptDraft, setPromptDraft] = useState("");
-  const [scheduleMode, setScheduleMode] = useState<RoutineScheduleMode>("daily");
-  const [timezoneDraft, setTimezoneDraft] = useState(defaultTz);
-  const [timeDraft, setTimeDraft] = useState("09:00");
-  const [daysOfWeek, setDaysOfWeek] = useState<string[]>(["mon", "wed", "fri"]);
-  const [dayOfMonth, setDayOfMonth] = useState(1);
-  const [intervalUnit, setIntervalUnit] = useState<"minutes" | "hours">("minutes");
-  const [intervalValue, setIntervalValue] = useState(15);
-  const [customCron, setCustomCron] = useState("0 9 * * 1-5");
-  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
-  const runOnceOnWakeAvailable = isCapabilityAvailable(
-    capabilities,
-    "bots.routine_run_once_on_wake",
-  );
-  const defaultMissedPolicy: "skip" | "run_once_on_wake" = runOnceOnWakeAvailable
-    ? "run_once_on_wake"
-    : "skip";
-  const [missedPolicy, setMissedPolicy] = useState<"skip" | "run_once_on_wake" | "catch_up">(
-    defaultMissedPolicy,
-  );
-  const effectiveMissedPolicy: "skip" | "run_once_on_wake" | "catch_up" =
-    !runOnceOnWakeAvailable && editingId === null && missedPolicy === "run_once_on_wake"
-      ? "skip"
-      : missedPolicy;
-  const [overlapPolicy, setOverlapPolicy] = useState<"skip" | "queue" | "run_anyway">("skip");
-  const [quietEnabled, setQuietEnabled] = useState(false);
-  const [quietStart, setQuietStart] = useState("22:00");
-  const [quietEnd, setQuietEnd] = useState("07:00");
-  const [workflowId, setWorkflowId] = useState("");
-  const [deepDrill, setDeepDrill] = useState(false);
   const [creatorSeq, setCreatorSeq] = useState(0);
-  const lastSaidRef = useRef({ title: "", promptMd: "" });
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const inFlightKeysRef = useRef<Set<string>>(new Set());
   const dryRunSeqRef = useRef<Record<string, number>>({});
@@ -211,6 +888,12 @@ export function RoutineEditor({
     {},
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const invalidateCalendar = () => {
+    if (queryClient) {
+      void queryClient.invalidateQueries({ queryKey: scheduleCalendarKey() });
+    }
+  };
 
   const beginBusyKey = (key: string): boolean => {
     if (inFlightKeysRef.current.has(key)) return false;
@@ -235,59 +918,14 @@ export function RoutineEditor({
 
   const blockedByGuard = estopActive || bootHold;
   const viewOnly = useConnectionStore((s) => s.viewOnly);
-
-  const previewCron = computePreviewCron({
-    scheduleMode,
-    timeOfDay: timeDraft,
-    daysOfWeek,
-    dayOfMonth,
-    intervalUnit,
-    intervalValue,
-    customCron,
-  });
-
-  const nextPreviewRuns = useMemo(() => {
-    if (!previewCron) return [];
-    return nextRuns(previewCron, timezoneDraft, 3);
-  }, [previewCron, timezoneDraft]);
+  const disconnected = useClientDisconnected();
+  const writeLocked = viewOnly || disconnected;
 
   const openCreator = () => {
     setEditingId(null);
     setConfirmDeleteId(null);
     setCreating(true);
-    setTitleDraft("");
-    setPromptDraft("");
-    setScheduleMode("daily");
-    setTimezoneDraft(defaultTz);
-    setTimeDraft("09:00");
-    setDaysOfWeek(["mon", "tue", "wed", "thu", "fri"]);
-    setDayOfMonth(1);
-    setIntervalUnit("minutes");
-    setIntervalValue(15);
-    setCustomCron("0 9 * * 1-5");
-    setMissedPolicy(defaultMissedPolicy);
-    setOverlapPolicy("skip");
-    setQuietEnabled(false);
-    setQuietStart("22:00");
-    setQuietEnd("07:00");
-    setWorkflowId("");
-    setDeepDrill(false);
     setCreatorSeq((seq) => seq + 1);
-    lastSaidRef.current = { title: "", promptMd: "" };
-    setErrorMsg(null);
-  };
-
-  const fillFromSaid = (draft: RoutineSayDraft) => {
-    const last = lastSaidRef.current;
-    lastSaidRef.current = { title: draft.title, promptMd: draft.promptMd };
-    setTitleDraft((cur) => (cur.trim() && cur !== last.title ? cur : draft.title));
-    setPromptDraft((cur) => (cur.trim() && cur !== last.promptMd ? cur : draft.promptMd));
-    setScheduleMode(draft.scheduleMode);
-    setDeepDrill(draft.deepDrill);
-    if (draft.timeOfDay) setTimeDraft(draft.timeOfDay);
-    if (draft.daysOfWeek.length > 0) setDaysOfWeek(draft.daysOfWeek);
-    if (draft.dayOfMonth) setDayOfMonth(draft.dayOfMonth);
-    if (draft.scheduleMode === "custom") setCustomCron(draft.cron);
     setErrorMsg(null);
   };
 
@@ -295,78 +933,23 @@ export function RoutineEditor({
     setCreating(false);
     setConfirmDeleteId(null);
     setEditingId(routine.routineId);
-    setTitleDraft(routine.name);
-    setPromptDraft(routine.promptMd ?? "");
-    setScheduleMode(routine.scheduleMode ?? (routine.cron ? "custom" : "daily"));
-    setTimezoneDraft(routine.timezone ?? defaultTz);
-    setTimeDraft(routine.timeOfDay ?? "09:00");
-    setDaysOfWeek(
-      routine.daysOfWeek && routine.daysOfWeek.length > 0
-        ? [...routine.daysOfWeek]
-        : ["mon", "wed", "fri"],
-    );
-    setDayOfMonth(routine.dayOfMonth ?? 1);
-    if (routine.intervalHours) {
-      setIntervalUnit("hours");
-      setIntervalValue(routine.intervalHours);
-    } else {
-      setIntervalUnit("minutes");
-      setIntervalValue(routine.intervalMinutes ?? 15);
-    }
-    setCustomCron(routine.cron ?? "0 9 * * 1-5");
-    setMissedPolicy(routine.missedPolicy || defaultMissedPolicy);
-    setOverlapPolicy(routine.overlapPolicy ?? "skip");
-    setQuietEnabled(Boolean(routine.quietHours));
-    setQuietStart(routine.quietHours?.start ?? "22:00");
-    setQuietEnd(routine.quietHours?.end ?? "07:00");
-    setWorkflowId(routine.workflowId ?? "");
     setErrorMsg(null);
   };
 
-  const toggleWeekday = (dayKey: string) => {
-    setDaysOfWeek((prev) =>
-      prev.includes(dayKey) ? prev.filter((d) => d !== dayKey) : [...prev, dayKey],
-    );
-  };
-
-  const buildPayload = () => ({
-    ...(titleDraft.trim() ? { title: titleDraft.trim() } : {}),
-    ...(promptDraft.trim() ? { promptMd: promptDraft.trim() } : {}),
-    scheduleMode,
-    timezone: timezoneDraft,
-    ...(scheduleMode === "daily" || scheduleMode === "weekly" || scheduleMode === "monthly"
-      ? { timeOfDay: timeDraft.trim() || "09:00" }
-      : {}),
-    ...(scheduleMode === "weekly" ? { daysOfWeek } : {}),
-    ...(scheduleMode === "monthly" ? { dayOfMonth } : {}),
-    ...(scheduleMode === "interval"
-      ? intervalUnit === "minutes"
-        ? { intervalMinutes: intervalValue }
-        : { intervalHours: intervalValue }
-      : {}),
-    ...(scheduleMode === "custom" ? { cron: customCron.trim() } : {}),
-    missedPolicy: effectiveMissedPolicy,
-    overlapPolicy,
-    quietHours: quietEnabled ? { start: quietStart, end: quietEnd, timezone: timezoneDraft } : null,
-    workflowId: workflowId.trim() || null,
-  });
-
-  const handleCreate = async () => {
-    if (!titleDraft.trim()) {
-      setErrorMsg("스케줄 이름을 입력해 주세요.");
-      return;
-    }
+  const handleCreate = async (
+    payload: BotRoutineMutationInput & { readonly deepDrill?: boolean },
+  ) => {
     const busyKey = "__create__";
     if (!beginBusyKey(busyKey)) return;
     setErrorMsg(null);
     try {
       await createBotRoutine(botId, {
-        ...buildPayload(),
-        title: titleDraft.trim(),
+        ...payload,
+        title: payload.title ?? "",
         paused: true,
-        ...(deepDrill ? { deepDrill } : {}),
       });
       setCreating(false);
+      invalidateCalendar();
       onRoutineSaved?.();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "스케줄 생성에 실패했습니다.");
@@ -375,13 +958,14 @@ export function RoutineEditor({
     }
   };
 
-  const handleSave = async (routineId: string) => {
+  const handleSave = async (routineId: string, payload: BotRoutineMutationInput) => {
     const busyKey = `save:${routineId}`;
     if (!beginBusyKey(busyKey)) return;
     setErrorMsg(null);
     try {
-      await patchBotRoutineMetadata(botId, routineId, buildPayload());
+      await patchBotRoutineMetadata(botId, routineId, payload);
       setEditingId(null);
+      invalidateCalendar();
       onRoutineSaved?.();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "루틴 저장에 실패했습니다.");
@@ -398,9 +982,29 @@ export function RoutineEditor({
       await deleteBotRoutine(botId, routineId);
       setConfirmDeleteId(null);
       setEditingId(null);
+      invalidateCalendar();
       onRoutineSaved?.();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "스케줄 삭제에 실패했습니다.");
+    } finally {
+      endBusyKey(busyKey);
+    }
+  };
+
+  const handleToggle = async (routineId: string, nextPaused: boolean) => {
+    if (!onToggleRoutine) return;
+    const busyKey = `toggle:${routineId}`;
+    if (!beginBusyKey(busyKey)) return;
+    setErrorMsg(null);
+    try {
+      const maybeError = await onToggleRoutine(routineId, nextPaused);
+      if (typeof maybeError === "string" && maybeError.trim()) {
+        setErrorMsg(maybeError);
+        return;
+      }
+      invalidateCalendar();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "스케줄 상태 변경에 실패했습니다.");
     } finally {
       endBusyKey(busyKey);
     }
@@ -431,312 +1035,6 @@ export function RoutineEditor({
     }
   };
 
-  const tzChoices = useMemo(() => {
-    const set = new Set<string>([defaultTz, ...COMMON_TIMEZONES]);
-    if (timezoneDraft) set.add(timezoneDraft);
-    return [...set];
-  }, [defaultTz, timezoneDraft]);
-
-  const scheduleFields = (
-    <fieldset
-      disabled={viewOnly}
-      className="mt-1 flex min-w-0 flex-col gap-2 border-t border-[var(--line,var(--border))] pt-2"
-    >
-      {creating ? (
-        <RoutineSayField key={creatorSeq} timezone={timezoneDraft} onFill={fillFromSaid} />
-      ) : null}
-      <label className="flex flex-col gap-1">
-        <span className="font-semibold text-muted-foreground">스케줄 이름</span>
-        <input
-          type="text"
-          data-testid="routine-title-input"
-          value={titleDraft}
-          onChange={(e) => setTitleDraft(e.target.value)}
-          placeholder="예: 매일 오전 PR 요약"
-          className={AF_INPUT_CLASS}
-        />
-      </label>
-      <div className="grid grid-cols-2 gap-2">
-        <label className="flex flex-col gap-1">
-          <span className="font-semibold text-muted-foreground">반복 방식</span>
-          <select
-            data-testid="routine-mode-select"
-            value={scheduleMode}
-            onChange={(e) => setScheduleMode(e.target.value as RoutineScheduleMode)}
-            className={AF_INPUT_CLASS}
-          >
-            <option value="interval">매 N분/시간</option>
-            <option value="daily">매일</option>
-            <option value="weekly">매주 요일</option>
-            <option value="monthly">매월</option>
-            <option value="custom">직접 입력(Cron)</option>
-            <option value="first_chat">첫 대화 시</option>
-            <option value="off">끔</option>
-          </select>
-        </label>
-        <label className="flex flex-col gap-1">
-          <span className="font-semibold text-muted-foreground">시간대</span>
-          <select
-            data-testid="routine-timezone-select"
-            value={timezoneDraft}
-            onChange={(e) => setTimezoneDraft(e.target.value)}
-            className={AF_INPUT_CLASS}
-          >
-            {tzChoices.map((tz) => (
-              <option key={tz} value={tz}>
-                {tz}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
-
-      {scheduleMode === "interval" ? (
-        <div className="grid grid-cols-2 gap-2">
-          <label className="flex flex-col gap-1">
-            <span className="font-semibold text-muted-foreground">간격</span>
-            <input
-              type="number"
-              min={1}
-              max={intervalUnit === "minutes" ? 59 : 23}
-              data-testid="routine-interval-value"
-              value={intervalValue}
-              onChange={(e) => setIntervalValue(Math.max(1, Number(e.target.value) || 1))}
-              className={AF_INPUT_CLASS}
-            />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className="font-semibold text-muted-foreground">단위</span>
-            <select
-              value={intervalUnit}
-              onChange={(e) => setIntervalUnit(e.target.value as "minutes" | "hours")}
-              className={AF_INPUT_CLASS}
-            >
-              <option value="minutes">분마다</option>
-              <option value="hours">시간마다</option>
-            </select>
-          </label>
-        </div>
-      ) : null}
-
-      {scheduleMode === "daily" || scheduleMode === "weekly" || scheduleMode === "monthly" ? (
-        <div className="grid grid-cols-2 gap-2">
-          <label className="flex flex-col gap-1">
-            <span className="font-semibold text-muted-foreground">시간</span>
-            <input
-              type="text"
-              value={timeDraft}
-              onChange={(e) => setTimeDraft(e.target.value)}
-              placeholder="09:00"
-              className={AF_INPUT_CLASS}
-            />
-          </label>
-          {scheduleMode === "monthly" ? (
-            <label className="flex flex-col gap-1">
-              <span className="font-semibold text-muted-foreground">매월 일자</span>
-              <input
-                type="number"
-                min={1}
-                max={31}
-                value={dayOfMonth}
-                onChange={(e) =>
-                  setDayOfMonth(Math.min(31, Math.max(1, Number(e.target.value) || 1)))
-                }
-                className={AF_INPUT_CLASS}
-              />
-            </label>
-          ) : (
-            <div />
-          )}
-        </div>
-      ) : null}
-
-      {scheduleMode === "weekly" ? (
-        <div className="flex flex-col gap-1">
-          <span className="font-semibold text-muted-foreground">실행 요일</span>
-          <div className="flex flex-wrap gap-1">
-            {WEEKDAY_CHOICES.map((day) => {
-              const selected = daysOfWeek.includes(day.key);
-              return (
-                <button
-                  key={day.key}
-                  type="button"
-                  data-testid={`routine-weekday-${day.key}`}
-                  aria-pressed={selected}
-                  onClick={() => toggleWeekday(day.key)}
-                  className={`${selected ? AF_BTN_ACTION : AF_BTN_SECONDARY} px-2 py-0.5 text-[length:var(--t-2xs)]`}
-                >
-                  {day.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      ) : null}
-
-      {scheduleMode === "custom" ? (
-        <label className="flex flex-col gap-1">
-          <span className="font-semibold text-muted-foreground">Cron 표현식</span>
-          <input
-            type="text"
-            data-testid="routine-custom-cron-input"
-            value={customCron}
-            onChange={(e) => setCustomCron(e.target.value)}
-            placeholder="*/15 * * * *"
-            className={`${AF_INPUT_CLASS} font-mono`}
-          />
-        </label>
-      ) : null}
-
-      {previewCron ? (
-        <div
-          data-testid="routine-next-runs-preview"
-          className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
-        >
-          <div className="font-mono text-[length:var(--t-2xs)] text-foreground">
-            Cron: {previewCron}
-          </div>
-          <div>
-            다음 3회:{" "}
-            {nextPreviewRuns.length > 0
-              ? nextPreviewRuns
-                  .map((d) =>
-                    new Intl.DateTimeFormat("ko-KR", {
-                      timeZone: timezoneDraft,
-                      month: "numeric",
-                      day: "numeric",
-                      hour: "2-digit",
-                      minute: "2-digit",
-                      hourCycle: "h23",
-                    }).format(d),
-                  )
-                  .join(" · ")
-              : "표현식을 확인해 주세요"}
-          </div>
-        </div>
-      ) : null}
-
-      <div className="grid grid-cols-2 gap-2">
-        <label className="flex flex-col gap-1">
-          <span className="font-semibold text-muted-foreground">누락 실행 정책</span>
-          <select
-            data-testid="routine-missed-policy-select"
-            value={effectiveMissedPolicy}
-            onChange={(e) =>
-              setMissedPolicy(e.target.value as "skip" | "run_once_on_wake" | "catch_up")
-            }
-            className={AF_INPUT_CLASS}
-          >
-            <option value="skip">건너뛰기</option>
-            {runOnceOnWakeAvailable ||
-            (editingId !== null &&
-              (missedPolicy === "run_once_on_wake" ||
-                routines.find((r) => r.routineId === editingId)?.missedPolicy ===
-                  "run_once_on_wake")) ? (
-              <option value="run_once_on_wake">깨어날 때 1회</option>
-            ) : null}
-            <option value="catch_up">누락 실행</option>
-          </select>
-        </label>
-        <label className="flex flex-col gap-1">
-          <span className="font-semibold text-muted-foreground">중복 실행 정책</span>
-          <select
-            value={overlapPolicy}
-            onChange={(e) => setOverlapPolicy(e.target.value as "skip" | "queue" | "run_anyway")}
-            className={AF_INPUT_CLASS}
-          >
-            <option value="skip">실행 중이면 건너뛰기</option>
-            <option value="queue">대기열에 넣기</option>
-            <option value="run_anyway">동시 실행</option>
-          </select>
-        </label>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2">
-        <label className="inline-flex items-center gap-1.5 text-[length:var(--t-2xs)] text-muted-foreground">
-          <input
-            type="checkbox"
-            checked={quietEnabled}
-            onChange={(e) => setQuietEnabled(e.target.checked)}
-          />
-          <span>방해 금지 시간</span>
-        </label>
-        {quietEnabled ? (
-          <div className="flex items-center gap-1.5">
-            <input
-              type="text"
-              value={quietStart}
-              onChange={(e) => setQuietStart(e.target.value)}
-              className={`${AF_INPUT_CLASS} w-17 text-center font-mono`}
-            />
-            <span>–</span>
-            <input
-              type="text"
-              value={quietEnd}
-              onChange={(e) => setQuietEnd(e.target.value)}
-              className={`${AF_INPUT_CLASS} w-17 text-center font-mono`}
-            />
-          </div>
-        ) : null}
-      </div>
-
-      {workflowOptions.length > 0 ? (
-        <label className="flex flex-col gap-1">
-          <span className="font-semibold text-muted-foreground">연결할 워크플로우 (선택)</span>
-          <select
-            value={workflowId}
-            onChange={(e) => setWorkflowId(e.target.value)}
-            className={AF_INPUT_CLASS}
-          >
-            <option value="">일반 루틴 지침 사용</option>
-            {workflowOptions.map((wf) => (
-              <option key={wf.workflowId} value={wf.workflowId}>
-                {wf.name}
-              </option>
-            ))}
-          </select>
-        </label>
-      ) : null}
-
-      <label className="flex flex-col gap-1">
-        <span className="font-semibold text-muted-foreground">실행 지침</span>
-        <textarea
-          rows={3}
-          data-testid="routine-prompt-input"
-          value={promptDraft}
-          onChange={(e) => setPromptDraft(e.target.value)}
-          className={`${AF_INPUT_CLASS} block min-h-21 w-full resize-y leading-relaxed`}
-        />
-      </label>
-    </fieldset>
-  );
-  const renderScheduleForm = (onSubmit: () => void, submitLabel: string, busyKey: string) => (
-    <>
-      {scheduleFields}
-      <div className="mt-2 flex justify-end gap-2">
-        <button
-          type="button"
-          onClick={() => {
-            setCreating(false);
-            setEditingId(null);
-          }}
-          className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[length:var(--t-2xs)]`}
-        >
-          취소
-        </button>
-        <button
-          type="button"
-          data-testid="routine-save-btn"
-          disabled={viewOnly || busyKeys.has(busyKey)}
-          onClick={onSubmit}
-          className={`${AF_BTN_ACTION} px-2.5 py-1 text-[length:var(--t-2xs)]`}
-        >
-          {submitLabel}
-        </button>
-      </div>
-    </>
-  );
-
   return (
     <div className="flex flex-col gap-2.5 text-xs">
       <div className="flex items-center justify-between gap-2">
@@ -746,13 +1044,23 @@ export function RoutineEditor({
         <button
           type="button"
           data-testid="routine-create-btn"
-          disabled={viewOnly}
+          disabled={writeLocked}
           onClick={openCreator}
           className={`${AF_BTN_ACTION} px-2.5 py-1 text-[length:var(--t-2xs)]`}
         >
           + 새 스케줄 만들기
         </button>
       </div>
+
+      {disconnected ? (
+        <div
+          data-testid="routine-offline-banner"
+          style={toneSurfaceStyle()}
+          className="rounded-[var(--r-md)] px-3 py-2 text-[length:var(--t-2xs)] text-[var(--needs,var(--status-waiting))]"
+        >
+          {offlineActionErrorMessage()}
+        </div>
+      ) : null}
 
       {bootHold ? (
         <div
@@ -772,7 +1080,7 @@ export function RoutineEditor({
         </div>
       ) : null}
 
-      {errorMsg ? (
+      {errorMsg && !creating && editingId === null ? (
         <div
           role="alert"
           style={toneSurfaceStyle()}
@@ -788,7 +1096,19 @@ export function RoutineEditor({
           className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3"
         >
           <div className="mb-1 font-semibold text-foreground">새 스케줄 만들기 (기본 멈춤)</div>
-          {renderScheduleForm(() => void handleCreate(), "스케줄 추가", "__create__")}
+          <RoutineDraftForm
+            key={`create:${creatorSeq}`}
+            mode="create"
+            workflowOptions={workflowOptions}
+            submitLabel="스케줄 추가"
+            busy={busyKeys.has("__create__")}
+            externalError={errorMsg}
+            onCancel={() => {
+              setCreating(false);
+              setErrorMsg(null);
+            }}
+            onSubmit={handleCreate}
+          />
         </div>
       ) : null}
 
@@ -804,6 +1124,10 @@ export function RoutineEditor({
         const dryRun = dryRunResultById[routine.routineId];
         const isDryRunning = busyKeys.has(`dry:${routine.routineId}`);
         const isDeleting = busyKeys.has(`delete:${routine.routineId}`);
+        const isToggling = busyKeys.has(`toggle:${routine.routineId}`);
+        const nextRunLabel = isPaused
+          ? null
+          : formatRoutineNextRun(routine.nextRunAtMs, routine.timezone);
         return (
           <div
             key={routine.routineId}
@@ -824,6 +1148,11 @@ export function RoutineEditor({
                 {routine.cron ? (
                   <p className="mt-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                     {routine.cron}
+                    {nextRunLabel ? ` · 다음 실행: ${nextRunLabel}` : ""}
+                  </p>
+                ) : nextRunLabel ? (
+                  <p className="mt-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
+                    다음 실행: {nextRunLabel}
                   </p>
                 ) : null}
               </div>
@@ -831,7 +1160,7 @@ export function RoutineEditor({
                 <button
                   type="button"
                   data-testid={`routine-test-run-${routine.routineId}`}
-                  disabled={viewOnly || isDryRunning || blockedByGuard}
+                  disabled={writeLocked || isDryRunning || blockedByGuard}
                   onClick={() => {
                     void handleSafeDryRun(routine.routineId);
                   }}
@@ -842,7 +1171,7 @@ export function RoutineEditor({
                 <button
                   type="button"
                   data-testid={`routine-edit-btn-${routine.routineId}`}
-                  disabled={viewOnly && !isEditing}
+                  disabled={writeLocked && !isEditing}
                   onClick={() => (isEditing ? setEditingId(null) : openEditor(routine))}
                   className={`${AF_BTN_SECONDARY} px-2 py-1 text-[length:var(--t-2xs)]`}
                 >
@@ -853,8 +1182,10 @@ export function RoutineEditor({
                     type="button"
                     data-testid={`routine-toggle-${routine.routineId}`}
                     aria-label={isPaused ? `Enable ${routine.name}` : `Pause ${routine.name}`}
-                    disabled={viewOnly || (blockedByGuard && isPaused)}
-                    onClick={() => onToggleRoutine(routine.routineId, !isPaused)}
+                    disabled={writeLocked || isToggling || (blockedByGuard && isPaused)}
+                    onClick={() => {
+                      void handleToggle(routine.routineId, !isPaused);
+                    }}
                     className={`${AF_BTN_SECONDARY} px-2 py-1 text-[length:var(--t-2xs)]`}
                   >
                     {isPaused ? "다시 켜기" : "멈춤"}
@@ -863,7 +1194,7 @@ export function RoutineEditor({
                 <button
                   type="button"
                   data-testid={`routine-delete-btn-${routine.routineId}`}
-                  disabled={viewOnly && confirmDeleteId !== routine.routineId}
+                  disabled={writeLocked && confirmDeleteId !== routine.routineId}
                   onClick={() =>
                     setConfirmDeleteId(
                       confirmDeleteId === routine.routineId ? null : routine.routineId,
@@ -890,7 +1221,7 @@ export function RoutineEditor({
                   <button
                     type="button"
                     data-testid={`routine-confirm-delete-${routine.routineId}`}
-                    disabled={viewOnly || isDeleting}
+                    disabled={writeLocked || isDeleting}
                     onClick={() => void handleDelete(routine.routineId)}
                     className={`${AF_BTN_ACTION} px-2 py-0.5 text-[length:var(--t-2xs)]`}
                   >
@@ -936,13 +1267,22 @@ export function RoutineEditor({
               </div>
             ) : null}
 
-            {isEditing
-              ? renderScheduleForm(
-                  () => void handleSave(routine.routineId),
-                  "저장",
-                  `save:${routine.routineId}`,
-                )
-              : null}
+            {isEditing ? (
+              <RoutineDraftForm
+                key={`edit:${routine.routineId}`}
+                mode="edit"
+                initialRoutine={routine}
+                workflowOptions={workflowOptions}
+                submitLabel="저장"
+                busy={busyKeys.has(`save:${routine.routineId}`)}
+                externalError={errorMsg}
+                onCancel={() => {
+                  setEditingId(null);
+                  setErrorMsg(null);
+                }}
+                onSubmit={(payload) => handleSave(routine.routineId, payload)}
+              />
+            ) : null}
           </div>
         );
       })}

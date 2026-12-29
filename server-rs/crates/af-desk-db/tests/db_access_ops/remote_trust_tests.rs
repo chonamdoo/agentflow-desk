@@ -1647,3 +1647,369 @@ fn authority_revocation_estop_host_rotation_owner_scope_and_failure_retry() {
 
     remove_temp_db(&path);
 }
+
+#[test]
+fn r2_schema_migration_and_atomic_evidence_guards() {
+    let path = temp_db_path("r2-mig-evidence");
+    let db = DeskDb::open(&path, Some(&migrations_dir())).expect("open db");
+    let host_id = "host-r2";
+    let session_id = "sess-r2";
+    let now_ms = 1_800_000_000_000u64;
+    let commit_sha = sample_commit('1');
+    let bundle_sha = sample_sha256('b');
+    let ev_sha = sample_sha256('c');
+    let ev_sha_2 = sample_sha256('d');
+
+    seed_session(&db, session_id, Some("proj-1"));
+    db.ensure_remote_host_identity(
+        host_id,
+        1,
+        Some(&sample_identity_key(0x11)),
+        Some(&sample_noise_key(0x21)),
+        now_ms,
+    )
+    .unwrap();
+    db.upsert_approved_remote_device(
+        host_id,
+        &make_device(
+            "owner-r2",
+            0x31,
+            "desktop:attach",
+            vec!["proj-1".to_owned()],
+            KeyProtectionLevel::HardwareSecureEnclave,
+            now_ms,
+        ),
+        now_ms,
+    )
+    .unwrap();
+    db.upsert_approved_remote_device(
+        host_id,
+        &make_device(
+            "qa-r2",
+            0x32,
+            "qa:node",
+            vec!["proj-1".to_owned()],
+            KeyProtectionLevel::HardwareSecureEnclave,
+            now_ms,
+        ),
+        now_ms,
+    )
+    .unwrap();
+    db.upsert_approved_remote_device(
+        host_id,
+        &make_device(
+            "cloud-r2",
+            0x33,
+            "cloud:web_check",
+            vec!["proj-1".to_owned()],
+            KeyProtectionLevel::HardwareSecureEnclave,
+            now_ms,
+        ),
+        now_ms,
+    )
+    .unwrap();
+
+    db.record_remote_resumption_ticket_issued(RecordRemoteResumptionTicketInput {
+        host_id,
+        ticket_id: &[0x01; 16],
+        host_key_epoch: 1,
+        device_id: "qa-r2",
+        device_key_epoch: 1,
+        permission_epoch: 1,
+        role: RemoteRole::QaNode,
+        issued_at_ms: now_ms,
+        expires_at_ms: now_ms + 30_000,
+    })
+    .unwrap();
+
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TABLE remote_resumption_tickets_old (
+                host_id TEXT NOT NULL,
+                ticket_id_sha256 TEXT NOT NULL CHECK (
+                    length(ticket_id_sha256) = 64 AND ticket_id_sha256 NOT GLOB '*[^0-9a-f]*'
+                ),
+                host_key_epoch INTEGER NOT NULL CHECK (host_key_epoch >= 1),
+                device_id TEXT NOT NULL,
+                device_key_epoch INTEGER NOT NULL CHECK (device_key_epoch >= 1),
+                permission_epoch INTEGER NOT NULL CHECK (permission_epoch >= 1),
+                role TEXT NOT NULL CHECK (
+                    role IN (
+                        'mobile_readonly',
+                        'mobile_standard',
+                        'desktop_attach',
+                        'qa_node',
+                        'worker_build'
+                    )
+                ),
+                issued_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > issued_at_ms),
+                state TEXT NOT NULL CHECK (state IN ('issued', 'consumed', 'revoked')),
+                consumed_at_ms INTEGER,
+                revoked_at_ms INTEGER,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (host_id, ticket_id_sha256),
+                FOREIGN KEY (host_id, device_id) REFERENCES remote_device_permissions(host_id, device_id) ON DELETE RESTRICT
+            );
+            INSERT INTO remote_resumption_tickets_old SELECT * FROM remote_resumption_tickets;
+            DROP TABLE remote_resumption_tickets;
+            ALTER TABLE remote_resumption_tickets_old RENAME TO remote_resumption_tickets;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+
+    let db = DeskDb::open(&path, Some(&migrations_dir())).expect("reopen upgraded db");
+    let preserved = db
+        .consume_remote_resumption_ticket(ConsumeRemoteResumptionTicketInput {
+            host_id,
+            ticket_id: &[0x01; 16],
+            host_key_epoch: 1,
+            device_id: "qa-r2",
+            device_key_epoch: 1,
+            permission_epoch: 1,
+            role: RemoteRole::QaNode,
+            now_ms: now_ms + 1_000,
+        })
+        .unwrap();
+    assert_eq!(preserved.state, "consumed");
+
+    let cloud_ticket = db
+        .record_remote_resumption_ticket_issued(RecordRemoteResumptionTicketInput {
+            host_id,
+            ticket_id: &[0x02; 16],
+            host_key_epoch: 1,
+            device_id: "cloud-r2",
+            device_key_epoch: 1,
+            permission_epoch: 1,
+            role: RemoteRole::CloudWebCheck,
+            issued_at_ms: now_ms,
+            expires_at_ms: now_ms + 30_000,
+        })
+        .unwrap();
+    assert_eq!(cloud_ticket.role, "cloud_web_check");
+
+    let plan = make_plan(
+        "plan-r2",
+        "proj-1",
+        "owner-r2",
+        1,
+        vec![FixedMacExecutor::IosSimulatorQa],
+        0,
+        now_ms,
+    );
+    let lease = make_lease(
+        "lease-r2-ev",
+        host_id,
+        "qa-r2",
+        "req-r2-ev",
+        "ios",
+        1,
+        "plan-r2",
+        "slice-r2-ev",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms + 100,
+        now_ms + 10_000,
+    );
+    db.record_remote_approved_plan_and_issue_lease_with_paths(
+        host_id,
+        &plan,
+        &lease,
+        "proj-1",
+        session_id,
+        &["src/r2/**".to_owned()],
+        now_ms + 100,
+    )
+    .unwrap();
+
+    let ev_input =
+        |upload_id: &'static str, rel_path: &'static str, alt_sha: bool, bytes: u64, at_ms: u64| {
+            af_desk_db::remote_trust::RecordRemoteWorkLeaseEvidenceInput {
+                host_id,
+                lease_id: "lease-r2-ev",
+                upload_id,
+                coordinator_host_id: host_id,
+                auth_session_id: "conn-r2",
+                node_id: "qa-r2",
+                node_key_epoch: 1,
+                artifact_rel_path: rel_path,
+                file_bytes: bytes,
+                file_sha256: if alt_sha { &ev_sha_2 } else { &ev_sha },
+                chunk_count: 1,
+                commit_sha: &commit_sha,
+                bundle_sha256: &bundle_sha,
+                reservation_job_used_bytes: 0,
+                reservation_total_used_bytes: 0,
+                available_free_bytes: af_protocol::hybrid_worker::HYBRID_EVIDENCE_MIN_FREE_BYTES
+                    + 1024,
+                recorded_at_ms: at_ms,
+            }
+        };
+
+    let first = db
+        .record_remote_work_lease_evidence(ev_input("u1", "a.png", false, 128, now_ms + 200))
+        .unwrap();
+    let dup = db
+        .record_remote_work_lease_evidence(ev_input("u2", "a.png", false, 128, now_ms + 250))
+        .unwrap();
+    assert_eq!(dup.upload_id, first.upload_id);
+
+    assert!(matches!(
+        db.record_remote_work_lease_evidence(ev_input("u3", "a.png", true, 128, now_ms + 300)),
+        Err(DbError::Conflict {
+            code: "artifact_conflict",
+            ..
+        })
+    ));
+
+    assert!(matches!(
+        db.record_remote_work_lease_evidence_with_clock(
+            ev_input("u-late", "late.png", false, 128, now_ms + 300),
+            || now_ms + 15_000,
+        ),
+        Err(DbError::Conflict {
+            code: "lease_expired",
+            ..
+        })
+    ));
+
+    let lease_estop = make_lease(
+        "lease-r2-estop",
+        host_id,
+        "qa-r2",
+        "req-r2-estop",
+        "ios",
+        1,
+        "plan-r2",
+        "slice-r2-estop",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms + 100,
+        now_ms + 10_000,
+    );
+    db.issue_remote_work_lease_with_paths(
+        host_id,
+        &lease_estop,
+        "proj-1",
+        session_id,
+        &["src/r2-estop/**".to_owned()],
+        now_ms + 100,
+    )
+    .unwrap();
+    set_estop(&db, true, 1);
+    let mut estop_ev = ev_input("u-estop", "estop.png", false, 128, now_ms + 200);
+    estop_ev.lease_id = "lease-r2-estop";
+    assert!(matches!(
+        db.record_remote_work_lease_evidence(estop_ev),
+        Err(DbError::Forbidden {
+            code: "estop_active",
+            ..
+        })
+    ));
+
+    set_estop(&db, false, 0);
+
+    let lease_plan_rev = make_lease(
+        "lease-r2-plan-rev",
+        host_id,
+        "qa-r2",
+        "req-r2-plan-rev",
+        "ios",
+        1,
+        "plan-r2",
+        "slice-r2-plan-rev",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms + 100,
+        now_ms + 10_000,
+    );
+    db.issue_remote_work_lease_with_paths(
+        host_id,
+        &lease_plan_rev,
+        "proj-1",
+        session_id,
+        &["src/r2-plan-rev/**".to_owned()],
+        now_ms + 100,
+    )
+    .unwrap();
+    db.revoke_remote_approved_plan(host_id, "plan-r2", now_ms + 150)
+        .unwrap();
+    let mut plan_rev_ev = ev_input("u-plan-rev", "rev.png", false, 128, now_ms + 200);
+    plan_rev_ev.lease_id = "lease-r2-plan-rev";
+    assert!(matches!(
+        db.record_remote_work_lease_evidence(plan_rev_ev),
+        Err(DbError::Conflict {
+            code: "stale_lease",
+            ..
+        })
+    ));
+
+    let plan_owner_rev = make_plan(
+        "plan-r2-owner",
+        "proj-1",
+        "owner-r2",
+        1,
+        vec![FixedMacExecutor::IosSimulatorQa],
+        0,
+        now_ms,
+    );
+    let lease_owner_rev = make_lease(
+        "lease-r2-owner-rev",
+        host_id,
+        "qa-r2",
+        "req-r2-owner-rev",
+        "ios",
+        1,
+        "plan-r2-owner",
+        "slice-r2-owner-rev",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms + 100,
+        now_ms + 10_000,
+    );
+    db.record_remote_approved_plan_and_issue_lease_with_paths(
+        host_id,
+        &plan_owner_rev,
+        &lease_owner_rev,
+        "proj-1",
+        session_id,
+        &["src/r2-owner-rev/**".to_owned()],
+        now_ms + 100,
+    )
+    .unwrap();
+    let mut over_budget = ev_input("u-over", "over.bin", false, 128, now_ms + 200);
+    over_budget.lease_id = "lease-r2-owner-rev";
+    over_budget.reservation_job_used_bytes =
+        af_protocol::hybrid_worker::HYBRID_EVIDENCE_MAX_JOB_BYTES;
+    assert!(matches!(
+        db.record_remote_work_lease_evidence(over_budget),
+        Err(DbError::InsufficientStorage {
+            code: "evidence_budget_exceeded",
+            ..
+        })
+    ));
+    db.revoke_remote_device(host_id, "owner-r2", "admin", now_ms + 220)
+        .unwrap();
+    let mut owner_rev_ev = ev_input("u-owner-rev", "owner.png", false, 128, now_ms + 250);
+    owner_rev_ev.lease_id = "lease-r2-owner-rev";
+    let owner_rev_res = db.record_remote_work_lease_evidence(owner_rev_ev);
+    assert!(
+        matches!(
+            owner_rev_res,
+            Err(DbError::Forbidden { .. })
+                | Err(DbError::Conflict {
+                    code: "stale_lease",
+                    ..
+                })
+        ),
+        "unexpected owner_rev_res: {owner_rev_res:?}"
+    );
+    assert!(!matches!(
+        db.get_remote_work_lease(host_id, "lease-r2-owner-rev")
+            .unwrap()
+            .unwrap()
+            .state
+            .as_str(),
+        "leased" | "running"
+    ));
+
+    remove_temp_db(&path);
+}

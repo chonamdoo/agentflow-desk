@@ -36,6 +36,7 @@ fn model_opt(
         efforts: efforts.iter().map(|s| (*s).into()).collect(),
         default_effort: efforts.first().map(|s| (*s).into()),
         description: desc.map(Into::into),
+        service_tiers: Vec::new(),
     }
 }
 
@@ -152,6 +153,7 @@ fn sel(provider: &str, model: &str, effort: &str) -> Option<ModelSelection> {
         provider: provider.into(),
         model: Some(model.into()),
         effort: Some(effort.into()),
+        service_tier: None,
     })
 }
 

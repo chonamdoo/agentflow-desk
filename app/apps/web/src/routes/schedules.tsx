@@ -1,9 +1,10 @@
 import type { Project } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { AlertCircle, Bot, Calendar, FolderKanban, RefreshCw } from "lucide-react";
+import { AlertCircle, Bot, Calendar, FolderKanban, RefreshCw, Settings2 } from "lucide-react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
+import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { automationKeys } from "@/lib/automations";
 import { useI18n } from "@/lib/i18n";
@@ -61,6 +62,14 @@ export function SchedulesPage() {
         icon={<Calendar className="size-4 text-[var(--fg3)]" />}
         title={t("nav.schedules")}
         meta={headerMeta}
+        actions={
+          <Button asChild variant="outline" size="sm" data-testid="schedules-manage-link">
+            <Link to="/settings/$section" params={{ section: "schedules" }}>
+              <Settings2 className="mr-1.5 size-3.5" aria-hidden="true" />
+              {lang === "ko" ? "예약 설정" : "Manage schedules"}
+            </Link>
+          </Button>
+        }
       />
       <div className="min-h-0 flex-1 overflow-y-auto px-[var(--s4u)] py-[var(--s3u)] sm:px-[var(--s6u)] sm:py-[var(--s5u)]">
         <div className="mx-auto flex max-w-7xl flex-col gap-[var(--s6u)]">
@@ -174,8 +183,9 @@ export function SchedulesPage() {
                 {botRoutines.map((routine) => (
                   <Link
                     key={`${routine.botId}:${routine.routineId}`}
-                    to="/bots/$botId"
-                    params={{ botId: routine.botId }}
+                    to="/settings/$section"
+                    params={{ section: "schedules" }}
+                    search={{ bot: routine.botId, routine: routine.routineId }}
                     data-testid={`schedules-bot-routine-${routine.routineId}`}
                     className="nara-focus-inset flex min-h-11 items-center gap-[var(--s2_5u)] rounded-[var(--r-lg)] bg-[var(--card)] px-[var(--s3_5u)] py-[var(--s2_5u)] text-[length:var(--t-body)] shadow-[var(--lift-1)] transition-colors hover:bg-[var(--hov)]"
                   >

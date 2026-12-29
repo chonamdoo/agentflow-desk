@@ -1132,7 +1132,11 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
       useConnectionStore.getState().markHealthy(Date.now(), { instanceId: "boot-inst-2" });
 
       await waitFor(() => {
-        expect(httpLikeClient.getSnapshot).toHaveBeenCalledTimes(2);
+        expect(httpLikeClient.getSnapshot).toHaveBeenCalledTimes(3);
+        expect(useConnectionStore.getState().checkingDrafts).toBe(false);
+        expect(queryClient.getQueryData(snapshotKey)).toMatchObject({
+          afInboxVersion: { serverId: "ephemeral-server-2", revision: 2 },
+        });
         expect(useConnectionStore.getState().draftScope?.hostEnvironmentId).toBe(
           "env-same-datadir",
         );

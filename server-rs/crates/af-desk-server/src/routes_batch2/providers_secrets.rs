@@ -300,6 +300,7 @@ fn is_direct_api_account(account: &Value) -> bool {
 }
 
 pub mod direct_api;
+pub mod runtime_settings;
 
 pub async fn handle(
     method: &Method,
@@ -382,6 +383,17 @@ pub async fn handle(
                         ));
                     }
                 }
+                if body.get("profileDir").is_some_and(|v| !v.is_null())
+                    && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
+                {
+                    return Some(json_error_opts(
+                        StatusCode::FORBIDDEN,
+                        "owner_required",
+                        "Only the Nara owner can specify account profile directories.",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 if let Some(rejection) = reserved_account_id_rejection(&body, ctx) {
                     return Some(rejection);
                 }
@@ -389,6 +401,80 @@ pub async fn handle(
                     validate_create_provider_account_profile_input(ctx.data_dir, &body)
                 {
                     return Some(profile_dir_error_response(err, ctx));
+                }
+                let _mutation_guard = if body.get("profileIsolation").and_then(Value::as_str)
+                    == Some("isolated_dir")
+                {
+                    Some(runtime_settings::mutation_lock().lock().await)
+                } else {
+                    None
+                };
+                if body.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir") {
+                    let candidate_raw = body
+                        .get("profileDir")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| {
+                            let id = body
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("pending-account");
+                            crate::providers::runtime_settings::default_profile_dir_for_account(id)
+                        });
+                    let provider_kind = body
+                        .get("providerKind")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let accounts_raw = match run_db(ctx.db, |db| db.list_provider_accounts()).await
+                    {
+                        Ok(list) => list,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    };
+                    let existing =
+                        crate::providers::runtime_settings::snapshot_accounts_from_values(
+                            &accounts_raw,
+                        );
+                    let rt_file =
+                        match crate::providers::runtime_settings::load_runtime_settings_file_strict(
+                            ctx.data_dir,
+                        ) {
+                            Ok(file) => file,
+                            Err(err) => {
+                                return Some(json_error_opts(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "read_failed",
+                                    &err,
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                ));
+                            }
+                        };
+                    let mut extra_cfg = BTreeMap::new();
+                    for (pid, cfg) in &rt_file.global {
+                        if let Some(ref dir) = cfg.config_dir {
+                            extra_cfg.insert(pid.clone(), dir.clone());
+                        }
+                    }
+                    for (project_id, proj_map) in &rt_file.projects {
+                        for (pid, cfg) in proj_map {
+                            if let Some(ref dir) = cfg.config_dir {
+                                extra_cfg.insert(format!("{project_id}:{pid}"), dir.clone());
+                            }
+                        }
+                    }
+                    let issues = crate::providers::runtime_settings::validate_profile_dir_conflicts(
+                        ctx.data_dir,
+                        &resolve_user_home_dir(ctx.data_dir),
+                        body.get("id").and_then(Value::as_str),
+                        &provider_kind,
+                        &candidate_raw,
+                        &existing,
+                        &extra_cfg,
+                    );
+                    if let Some(first) = issues.first() {
+                        return Some(profile_dir_conflict_response(first, ctx));
+                    }
                 }
                 let res = run_db(ctx.db, move |db| db.create_provider_account(&body)).await;
                 Some(match res {
@@ -1022,30 +1108,156 @@ pub async fn handle(
                     if is_direct_api_account(&existing) {
                         return Some(direct_api::patch(ctx, serial, id, existing, body).await);
                     }
-                    if detect_current_host_kind() == "cloud_vm"
-                        && let Some(raw_val) = body.get("profileDir")
-                        && !raw_val.is_null()
-                    {
-                        let Some(raw_dir) = raw_val.as_str() else {
-                            return Some(profile_dir_error_response(
-                                ProfileDirError::Invalid("profileDir must be a string".to_string()),
-                                ctx,
+                    let _mutation_guard = if body.get("profileDir").is_some() {
+                        Some(runtime_settings::mutation_lock().lock().await)
+                    } else {
+                        None
+                    };
+                    let mut profile_dir_updated = false;
+                    let prev_profile_dir = existing
+                        .get("profileDir")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    if let Some(raw_val) = body.get("profileDir") {
+                        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+                            return Some(json_error_opts(
+                                StatusCode::FORBIDDEN,
+                                "owner_required",
+                                "Only the Nara owner can modify account profile directories.",
+                                ctx.csp_host,
+                                ctx.skip_csp,
                             ));
-                        };
-                        match resolve_isolated_profile_components(ctx.data_dir, raw_dir) {
-                            Ok((_, rel_components))
-                                if rel_components.len() >= 2 && rel_components[0] == "profiles" => {
+                        }
+                        if let Err(resp) = runtime_settings::validate_optional_host_fields(
+                            body.get("hostKind").and_then(Value::as_str),
+                            body.get("hostId").and_then(Value::as_str),
+                            ctx,
+                        ) {
+                            return Some(resp);
+                        }
+                        if runtime_settings::account_has_running_turn(ctx.state, &id) {
+                            return Some(json_error_opts(
+                                StatusCode::CONFLICT,
+                                "turn_running",
+                                "Cannot change account profile directory while a turn is running.",
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                        let candidate_for_conflict = match raw_val {
+                            Value::Null => {
+                                crate::providers::runtime_settings::default_profile_dir_for_account(
+                                    &id,
+                                )
                             }
-                            Ok(_) => {
+                            Value::String(s) => {
+                                let trimmed = s.trim();
+                                if trimmed.is_empty() {
+                                    crate::providers::runtime_settings::default_profile_dir_for_account(&id)
+                                } else {
+                                    trimmed.to_string()
+                                }
+                            }
+                            _ => {
                                 return Some(profile_dir_error_response(
                                     ProfileDirError::Invalid(
-                                        "On cloud_vm hosts, profileDir must be strictly beneath data_dir/profiles/".to_string(),
+                                        "profileDir must be a string or null".to_string(),
                                     ),
                                     ctx,
                                 ));
                             }
+                        };
+                        let (_, rel_components) = match resolve_isolated_profile_components(
+                            ctx.data_dir,
+                            &candidate_for_conflict,
+                        ) {
+                            Ok(pair) => pair,
                             Err(err) => return Some(profile_dir_error_response(err, ctx)),
+                        };
+                        if detect_current_host_kind() == "cloud_vm"
+                            && (rel_components.len() < 2 || rel_components[0] != "profiles")
+                        {
+                            return Some(profile_dir_error_response(
+                                ProfileDirError::Invalid(
+                                    "On cloud_vm hosts, profileDir must be strictly beneath data_dir/profiles/".to_string(),
+                                ),
+                                ctx,
+                            ));
                         }
+                        let provider_kind = existing
+                            .get("providerKind")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if SupportedProvider::from_id(provider_kind)
+                            .is_ok_and(SupportedProvider::requires_exact_profile_dir)
+                            && (rel_components.len() != 2
+                                || rel_components[0] != "profiles"
+                                || id != rel_components[1].to_string_lossy().as_ref())
+                        {
+                            return Some(profile_dir_error_response(
+                                ProfileDirError::Invalid(
+                                    "Expected profiles/<account-id>".to_string(),
+                                ),
+                                ctx,
+                            ));
+                        }
+                        if let Err(err) =
+                            verify_existing_profile_components(ctx.data_dir, &rel_components)
+                        {
+                            return Some(profile_dir_error_response(err, ctx));
+                        }
+                        let accounts_raw =
+                            match run_db(ctx.db, |db| db.list_provider_accounts()).await {
+                                Ok(list) => list,
+                                Err(err) => return Some(db_error_response(err, &b1)),
+                            };
+                        let existing_accounts =
+                            crate::providers::runtime_settings::snapshot_accounts_from_values(
+                                &accounts_raw,
+                            );
+                        let rt_file =
+                            match crate::providers::runtime_settings::load_runtime_settings_file_strict(
+                                ctx.data_dir,
+                            ) {
+                                Ok(file) => file,
+                                Err(err) => {
+                                    return Some(json_error_opts(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "read_failed",
+                                        &err,
+                                        ctx.csp_host,
+                                        ctx.skip_csp,
+                                    ));
+                                }
+                            };
+                        let mut extra_cfg = BTreeMap::new();
+                        for (pid, cfg) in &rt_file.global {
+                            if let Some(ref dir) = cfg.config_dir {
+                                extra_cfg.insert(pid.clone(), dir.clone());
+                            }
+                        }
+                        for (project_id, proj_map) in &rt_file.projects {
+                            for (pid, cfg) in proj_map {
+                                if let Some(ref dir) = cfg.config_dir {
+                                    extra_cfg.insert(format!("{project_id}:{pid}"), dir.clone());
+                                }
+                            }
+                        }
+                        let issues =
+                            crate::providers::runtime_settings::validate_profile_dir_conflicts(
+                                ctx.data_dir,
+                                &resolve_user_home_dir(ctx.data_dir),
+                                Some(&id),
+                                provider_kind,
+                                &candidate_for_conflict,
+                                &existing_accounts,
+                                &extra_cfg,
+                            );
+                        if let Some(first) = issues.first() {
+                            return Some(profile_dir_conflict_response(first, ctx));
+                        }
+                        profile_dir_updated =
+                            prev_profile_dir.as_deref() != Some(candidate_for_conflict.as_str());
                     }
                     let api_key = match take_patch_api_key(&mut body) {
                         Ok(PatchApiKey::Omitted) => None,
@@ -1065,7 +1277,8 @@ pub async fn handle(
                         .then(|| ctx.data_dir.to_path_buf());
                     let invalidate_probe = api_key.is_some()
                         || body.get("enabled").is_some()
-                        || body.get("endpointUrl").is_some();
+                        || body.get("endpointUrl").is_some()
+                        || profile_dir_updated;
                     if let Some(ref key_value) = api_key
                         && existing.get("authMode").and_then(Value::as_str) == Some("api_key")
                     {
@@ -1132,6 +1345,24 @@ pub async fn handle(
                         Ok(acc) => {
                             if invalidate_probe {
                                 remove_probe_entry(ctx.data_dir, &patch_id);
+                            }
+                            if profile_dir_updated {
+                                let pkind = acc
+                                    .get("providerKind")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let new_gen = acc
+                                    .get("authGeneration")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(1);
+                                if let Ok(provider) = SupportedProvider::from_id(pkind) {
+                                    provider.clear_account_state(ctx.data_dir, &patch_id);
+                                    provider.reset_bound_identity_for_rebind(
+                                        ctx.data_dir,
+                                        &patch_id,
+                                        new_gen,
+                                    );
+                                }
                             }
                             let status_ctx = load_account_status_context(ctx).await;
                             let wrapped = wrap_provider_account_with_status(acc, &status_ctx);
@@ -1860,13 +2091,13 @@ pub async fn handle(
                                                     .await
                                                     {
                                                         eprintln!(
-                                                            "[af-desk] failed to mark codex quota windows stale for {acc_id}: {err}"
+                                                            "[af-desk] failed to mark {stale_provider_id} quota windows stale for {acc_id}: {err}"
                                                         );
                                                     }
                                                 }
                                                 Err(err) => {
                                                     eprintln!(
-                                                        "[af-desk] failed to begin codex quota probe for {acc_id}: {err}"
+                                                        "[af-desk] failed to begin {stale_provider_id} quota probe for {acc_id}: {err}"
                                                     );
                                                 }
                                             }
@@ -2275,6 +2506,9 @@ pub async fn handle(
         let mut parts = rest.splitn(2, '/');
         let raw_id = parts.next().unwrap_or_default().to_string();
         let subpath = parts.next();
+        if raw_id == "runtime-settings" {
+            return Some(runtime_settings::handle(method, subpath, ctx).await);
+        }
         if subpath == Some("update") && matches!(*method, Method::GET | Method::POST) {
             let Ok(provider) = SupportedProvider::from_id(&raw_id) else {
                 return Some(json_error_opts(
@@ -4314,7 +4548,11 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
         Some(db_auth_gen),
         chrono::Utc::now(),
     );
-    let verification_state = stored
+    let is_subscription_cli = auth_mode == "subscription_cli";
+    let isolated_dir =
+        account.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
+    let account_caps = crate::providers::account_capabilities_for_provider_id(provider_kind);
+    let raw_verification_state = stored
         .map(AccountProbeSnapshot::effective_verification_state)
         .unwrap_or_else(|| {
             crate::account_auth_runtime::AccountVerificationState::from_legacy_auth_state(
@@ -4322,7 +4560,25 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
             )
             .as_str()
         });
-    let isolation_status = stored
+    let verification_state = if is_subscription_cli
+        && isolated_dir
+        && !account_caps.isolated_multi_profile
+        && matches!(raw_verification_state, "verified" | "unverified")
+    {
+        "unsupported"
+    } else if is_subscription_cli
+        && !account_caps.identity_verification
+        && raw_verification_state == "verified"
+    {
+        if isolated_dir {
+            "unsupported"
+        } else {
+            "unverified"
+        }
+    } else {
+        raw_verification_state
+    };
+    let raw_isolation_status = stored
         .and_then(|s| s.isolation_status.as_deref())
         .unwrap_or_else(|| {
             if account.get("profileIsolation").and_then(Value::as_str) == Some("host_default") {
@@ -4331,11 +4587,28 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
                 "unverified"
             }
         });
-    let identity_source = stored
-        .and_then(|s| s.identity_source.as_deref())
-        .unwrap_or("none");
-    let identity_subject = stored.and_then(|s| s.identity_subject.as_deref());
-    let identity_org = stored.and_then(|s| s.identity_org.as_deref());
+    let isolation_status = if is_subscription_cli
+        && isolated_dir
+        && !account_caps.isolated_multi_profile
+        && matches!(raw_isolation_status, "isolated_verified" | "unverified")
+    {
+        "unsupported"
+    } else {
+        raw_isolation_status
+    };
+    let (identity_source, identity_subject, identity_org, account_email) =
+        if is_subscription_cli && !account_caps.identity_verification {
+            ("none", None, None, None)
+        } else {
+            (
+                stored
+                    .and_then(|s| s.identity_source.as_deref())
+                    .unwrap_or("none"),
+                stored.and_then(|s| s.identity_subject.as_deref()),
+                stored.and_then(|s| s.identity_org.as_deref()),
+                account_email,
+            )
+        };
     let failure_class = stored.and_then(|s| s.failure_class.as_deref());
     let recheck_backoff = stored
         .and_then(|s| s.recheck_attempt)
@@ -4429,9 +4702,7 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
     json!({
         "id": account_id,
         "account": account,
-        "accountCapabilities": crate::providers::account_capabilities_for_provider_id(
-            provider_kind,
-        ),
+        "accountCapabilities": account_caps,
         "status": {
             "accountId": account_id,
             "authState": auth_state,
@@ -5324,6 +5595,24 @@ fn profile_dir_error_response(
             ctx.skip_csp,
         ),
     }
+}
+
+fn profile_dir_conflict_response(
+    issue: &crate::providers::runtime_settings::RuntimeValidationIssue,
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
+    let code = if issue.code == "account_dir_conflict" {
+        "profile_dir_conflict"
+    } else {
+        issue.code.as_str()
+    };
+    json_error_opts(
+        StatusCode::CONFLICT,
+        code,
+        &issue.message,
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
 }
 
 fn canonicalize_data_dir(data_dir: &Path) -> Result<PathBuf, ProfileDirError> {
@@ -9181,6 +9470,70 @@ exit 1
         assert_eq!(codex_gen_after, codex_gen_before);
         assert_eq!(gen_before_toggle, 1);
 
+        let (st_patch_dup, patch_dup_body) = run_req(
+            http::Method::PATCH,
+            "/provider-accounts/acc-codex-pin",
+            serde_json::to_vec(&serde_json::json!({ "profileDir": "profiles/ISO-SLOT-1" }))
+                .expect("json"),
+        )
+        .await;
+        assert_eq!(st_patch_dup, http::StatusCode::CONFLICT, "{patch_dup_body}");
+        assert_eq!(patch_dup_body["error"]["code"], "profile_dir_conflict");
+        let codex_after_dup = db
+            .get_provider_account("acc-codex-pin")
+            .expect("get codex account");
+        assert_eq!(codex_after_dup["profileDir"], "profiles/codex-pin-1");
+
+        let mut rt_file = crate::providers::runtime_settings::RuntimeSettingsFile::default();
+        rt_file.global.insert(
+            "codex".to_string(),
+            crate::providers::runtime_settings::ProviderRuntimeConfig {
+                config_dir: Some(
+                    dir.join("profiles/cfg-overlap-slot")
+                        .to_string_lossy()
+                        .to_string(),
+                ),
+                ..crate::providers::runtime_settings::ProviderRuntimeConfig::default()
+            },
+        );
+        crate::providers::runtime_settings::save_runtime_settings_file(
+            &dir,
+            &mut rt_file,
+            crate::providers::runtime_settings::current_runtime_host_kind(),
+        )
+        .expect("save runtime settings");
+        let (st_post_cfg, post_cfg_body) = run_req(
+            http::Method::POST,
+            "/provider-accounts",
+            serde_json::to_vec(&serde_json::json!({
+                "id": "acc-cfg-dup",
+                "providerKind": "codex",
+                "displayAlias": "Config Collision",
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/cfg-overlap-slot",
+            }))
+            .expect("json"),
+        )
+        .await;
+        assert_eq!(st_post_cfg, http::StatusCode::CONFLICT, "{post_cfg_body}");
+        assert_eq!(
+            post_cfg_body["error"]["code"],
+            "config_account_dir_conflict"
+        );
+        let (st_patch_cfg, patch_cfg_body) = run_req(
+            http::Method::PATCH,
+            "/provider-accounts/acc-codex-pin",
+            serde_json::to_vec(&serde_json::json!({ "profileDir": "profiles/cfg-overlap-slot" }))
+                .expect("json"),
+        )
+        .await;
+        assert_eq!(st_patch_cfg, http::StatusCode::CONFLICT, "{patch_cfg_body}");
+        assert_eq!(
+            patch_cfg_body["error"]["code"],
+            "config_account_dir_conflict"
+        );
+
         let accounts = db.list_provider_accounts().expect("list");
         assert!(matches!(
             crate::account_selection::lookup_requested_account_for_provider(
@@ -9616,5 +9969,295 @@ exit 1
 
         let _ = db.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrap_provider_account_clamps_stale_isolated_verified_when_descriptor_disables_multi_profile()
+    {
+        let mut probes_map = std::collections::BTreeMap::new();
+        probes_map.insert(
+            "agy-stale".to_string(),
+            super::AccountProbeSnapshot {
+                auth_state: "unknown".to_string(),
+                account_email: Some("stale@example.test".to_string()),
+                verification_state: Some("verified".to_string()),
+                isolation_status: Some("isolated_verified".to_string()),
+                identity_source: Some("cli_status".to_string()),
+                identity_subject: Some("stale@example.test".to_string()),
+                identity_org: Some("org-stale".to_string()),
+                quota_status: Some("manual_only".to_string()),
+                ..super::AccountProbeSnapshot::default()
+            },
+        );
+        probes_map.insert(
+            "agy-host-stale".to_string(),
+            super::AccountProbeSnapshot {
+                auth_state: "ready".to_string(),
+                account_email: Some("host@example.test".to_string()),
+                verification_state: Some("verified".to_string()),
+                isolation_status: Some("host_shared".to_string()),
+                identity_source: Some("cli_status".to_string()),
+                identity_subject: Some("host@example.test".to_string()),
+                identity_org: Some("org-host".to_string()),
+                quota_status: Some("manual_only".to_string()),
+                ..super::AccountProbeSnapshot::default()
+            },
+        );
+        probes_map.insert(
+            "ollama-local".to_string(),
+            super::AccountProbeSnapshot {
+                auth_state: "ready".to_string(),
+                verification_state: Some("verified".to_string()),
+                ..super::AccountProbeSnapshot::default()
+            },
+        );
+        let status_ctx = super::AccountStatusContext {
+            secrets_map: std::collections::BTreeMap::new(),
+            direct_ready: std::collections::HashSet::new(),
+            probes_map,
+            windows_by_account: std::collections::HashMap::new(),
+            window_meta: std::collections::HashMap::new(),
+            account_generations: std::collections::HashMap::new(),
+            usage_snapshots: std::collections::HashMap::new(),
+        };
+        let account = json!({
+            "id": "agy-stale",
+            "providerKind": "agy",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/agy-stale",
+            "enabled": true,
+            "archivedAt": serde_json::Value::Null,
+        });
+        let wrapped = super::wrap_provider_account_with_status(account, &status_ctx);
+        assert_eq!(wrapped["status"]["isolationStatus"], "unsupported");
+        assert_eq!(wrapped["status"]["verificationState"], "unsupported");
+        assert_eq!(wrapped["status"]["identitySource"], "none");
+        assert!(wrapped["status"]["identitySubject"].is_null());
+        assert!(wrapped["status"]["identityOrg"].is_null());
+        assert!(wrapped["status"]["accountEmail"].is_null());
+        assert_eq!(
+            wrapped["accountCapabilities"]["isolatedMultiProfile"],
+            false
+        );
+        assert_eq!(wrapped["accountCapabilities"]["individualLogout"], false);
+        assert_eq!(
+            wrapped["accountCapabilities"]["concurrentMultiAccount"],
+            false
+        );
+        assert_eq!(
+            wrapped["accountCapabilities"]["perAccountUsageSource"],
+            false
+        );
+
+        let host_stale = json!({
+            "id": "agy-host-stale",
+            "providerKind": "agy",
+            "authMode": "subscription_cli",
+            "profileIsolation": "host_default",
+            "enabled": true,
+            "archivedAt": serde_json::Value::Null,
+        });
+        let wrapped_host = super::wrap_provider_account_with_status(host_stale, &status_ctx);
+        assert_eq!(wrapped_host["status"]["isolationStatus"], "host_shared");
+        assert_eq!(wrapped_host["status"]["verificationState"], "unverified");
+        assert_eq!(wrapped_host["status"]["identitySource"], "none");
+        assert!(wrapped_host["status"]["identitySubject"].is_null());
+        assert!(wrapped_host["status"]["identityOrg"].is_null());
+        assert!(wrapped_host["status"]["accountEmail"].is_null());
+
+        let unprobed = json!({
+            "id": "agy-unprobed",
+            "providerKind": "agy",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/agy-unprobed",
+            "enabled": true,
+            "archivedAt": serde_json::Value::Null,
+        });
+        let wrapped_unprobed = super::wrap_provider_account_with_status(unprobed, &status_ctx);
+        assert_eq!(wrapped_unprobed["status"]["isolationStatus"], "unsupported");
+        assert_eq!(
+            wrapped_unprobed["status"]["verificationState"],
+            "unsupported"
+        );
+        assert_eq!(wrapped_unprobed["status"]["identitySource"], "none");
+
+        let ollama_local = json!({
+            "id": "ollama-local",
+            "providerKind": "ollama",
+            "authMode": "local_none",
+            "profileIsolation": "host_default",
+            "enabled": true,
+            "archivedAt": serde_json::Value::Null,
+        });
+        let wrapped_ollama = super::wrap_provider_account_with_status(ollama_local, &status_ctx);
+        assert_eq!(wrapped_ollama["status"]["verificationState"], "verified");
+    }
+
+    #[test]
+    fn claude_rate_limit_header_and_codex_official_cli_usage_origins_stay_distinct() {
+        let now = chrono::Utc::now();
+        let observed = (now - chrono::TimeDelta::minutes(1)).to_rfc3339();
+        let reset = (now + chrono::TimeDelta::hours(4)).to_rfc3339();
+        let empty_ctx = || super::AccountStatusContext {
+            secrets_map: std::collections::BTreeMap::new(),
+            direct_ready: std::collections::HashSet::new(),
+            probes_map: std::collections::BTreeMap::new(),
+            windows_by_account: std::collections::HashMap::new(),
+            window_meta: std::collections::HashMap::new(),
+            usage_snapshots: std::collections::HashMap::new(),
+            account_generations: std::collections::HashMap::new(),
+        };
+
+        let claude_acc = serde_json::json!({
+            "id": "acc-claude-1",
+            "providerKind": "claude",
+            "label": "Claude Example 1",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "enabled": true,
+            "archivedAt": null,
+            "authGeneration": 2,
+        });
+        let mut claude_empty_ctx = empty_ctx();
+        claude_empty_ctx
+            .account_generations
+            .insert("acc-claude-1".to_string(), ("claude".to_string(), 2));
+        let claude_empty =
+            super::wrap_provider_account_with_status(claude_acc.clone(), &claude_empty_ctx);
+        assert_eq!(
+            claude_empty["accountCapabilities"]["perAccountUsageSource"],
+            false
+        );
+        assert_eq!(claude_empty["status"]["usage"]["dataSource"], "unavailable");
+        assert_eq!(
+            claude_empty["status"]["usage"]["unavailableReason"],
+            "not_supported"
+        );
+
+        let mut claude_hdr_ctx = empty_ctx();
+        claude_hdr_ctx
+            .account_generations
+            .insert("acc-claude-1".to_string(), ("claude".to_string(), 2));
+        claude_hdr_ctx.windows_by_account.insert(
+            "acc-claude-1".to_string(),
+            vec![af_desk_db::RateLimitWindowRecord {
+                account_id: "acc-claude-1".to_string(),
+                account_label: None,
+                provider: "claude".to_string(),
+                window_id: "5h".to_string(),
+                label: "5h".to_string(),
+                status: "ok".to_string(),
+                used_percent: Some(25.0),
+                used_percent_at: Some(observed.clone()),
+                resets_at: Some(reset.clone()),
+                window_minutes: Some(300),
+                observed_at: observed.clone(),
+                stale: false,
+                session_id: None,
+            }],
+        );
+        claude_hdr_ctx.window_meta.insert(
+            (
+                "claude".to_string(),
+                "acc-claude-1".to_string(),
+                "5h".to_string(),
+            ),
+            crate::quota_summary::WindowScopeMeta {
+                auth_generation: 2,
+                observation_source: af_protocol::RateLimitObservationSource::RateLimitHeader,
+                observed_at: observed.clone(),
+            },
+        );
+        let claude_hdr = super::wrap_provider_account_with_status(claude_acc, &claude_hdr_ctx);
+        assert_eq!(
+            claude_hdr["accountCapabilities"]["perAccountUsageSource"],
+            false
+        );
+        assert_eq!(
+            claude_hdr["status"]["usage"]["dataSource"],
+            "rate_limit_header"
+        );
+        assert_eq!(claude_hdr["status"]["usage"]["validity"], "fresh");
+        assert_eq!(
+            claude_hdr["status"]["usage"]["limitingRemainingPercent"],
+            75.0
+        );
+
+        let codex_acc = serde_json::json!({
+            "id": "acc-codex-1",
+            "providerKind": "codex",
+            "label": "Codex Example 1",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "enabled": true,
+            "archivedAt": null,
+            "authGeneration": 2,
+        });
+        let mut codex_ctx = empty_ctx();
+        codex_ctx
+            .account_generations
+            .insert("acc-codex-1".to_string(), ("codex".to_string(), 2));
+        codex_ctx.windows_by_account.insert(
+            "acc-codex-1".to_string(),
+            vec![af_desk_db::RateLimitWindowRecord {
+                account_id: "acc-codex-1".to_string(),
+                account_label: None,
+                provider: "codex".to_string(),
+                window_id: "5h".to_string(),
+                label: "5h".to_string(),
+                status: "ok".to_string(),
+                used_percent: Some(40.0),
+                used_percent_at: Some(observed.clone()),
+                resets_at: Some(reset),
+                window_minutes: Some(300),
+                observed_at: observed.clone(),
+                stale: false,
+                session_id: None,
+            }],
+        );
+        codex_ctx.window_meta.insert(
+            (
+                "codex".to_string(),
+                "acc-codex-1".to_string(),
+                "5h".to_string(),
+            ),
+            crate::quota_summary::WindowScopeMeta {
+                auth_generation: 2,
+                observation_source: af_protocol::RateLimitObservationSource::OfficialCli,
+                observed_at: observed.clone(),
+            },
+        );
+        let codex_ok = super::wrap_provider_account_with_status(codex_acc.clone(), &codex_ctx);
+        assert_eq!(
+            codex_ok["accountCapabilities"]["perAccountUsageSource"],
+            true
+        );
+        assert_eq!(codex_ok["status"]["usage"]["dataSource"], "official_cli");
+        assert_eq!(codex_ok["status"]["usage"]["validity"], "fresh");
+        assert_eq!(
+            codex_ok["status"]["usage"]["limitingRemainingPercent"],
+            60.0
+        );
+
+        codex_ctx.window_meta.insert(
+            (
+                "codex".to_string(),
+                "acc-codex-1".to_string(),
+                "5h".to_string(),
+            ),
+            crate::quota_summary::WindowScopeMeta {
+                auth_generation: 1,
+                observation_source: af_protocol::RateLimitObservationSource::OfficialCli,
+                observed_at: observed,
+            },
+        );
+        let codex_stale_gen = super::wrap_provider_account_with_status(codex_acc, &codex_ctx);
+        assert_eq!(
+            codex_stale_gen["status"]["usage"]["dataSource"],
+            "unavailable"
+        );
+        assert!(codex_stale_gen["status"]["usage"]["limitingRemainingPercent"].is_null());
     }
 }

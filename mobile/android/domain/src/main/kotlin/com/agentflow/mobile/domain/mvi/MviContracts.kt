@@ -515,6 +515,9 @@ data class BotLiveUiState(
     val automations: ImmutableList<BotAutomationSummary> = persistentListOf(),
     val busyRoutineIds: ImmutableSet<String> = persistentSetOf(),
     val isSavingRoutine: Boolean = false,
+    val routineErrorRoutineId: String? = null,
+    val routineErrorMessage: String? = null,
+    val routineErrorSeq: Int = 0,
     val busyWorkflowRunIds: ImmutableSet<String> = persistentSetOf(),
     val isTogglingBotState: Boolean = false,
     val isDeletingBot: Boolean = false,
@@ -583,6 +586,7 @@ sealed interface BotLiveUiIntent {
     @Immutable data class RoutineActionFinished(val routineId: String) : BotLiveUiIntent
     @Immutable data object RoutineSaveStarted : BotLiveUiIntent
     @Immutable data object RoutineSaveFinished : BotLiveUiIntent
+    @Immutable data class RoutineSaveFailed(val message: String) : BotLiveUiIntent
     @Immutable data class RoutineToggleFailed(val routineId: String, val message: String) : BotLiveUiIntent
     @Immutable data class WorkflowActionStarted(val workflowRunId: String) : BotLiveUiIntent
     @Immutable data class WorkflowUpdated(val updated: WorkflowRunSummary) : BotLiveUiIntent
@@ -726,15 +730,32 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
                 state.copy(busyRoutineIds = (state.busyRoutineIds - intent.routineId).toImmutableSet()),
             )
             is BotLiveUiIntent.RoutineSaveStarted -> Reduction(
-                state.copy(isSavingRoutine = true),
+                state.copy(
+                    isSavingRoutine = true,
+                    routineErrorMessage = null,
+                ),
             )
             is BotLiveUiIntent.RoutineSaveFinished -> Reduction(
-                state.copy(isSavingRoutine = false),
+                state.copy(
+                    isSavingRoutine = false,
+                    routineErrorMessage = null,
+                ),
+            )
+            is BotLiveUiIntent.RoutineSaveFailed -> Reduction(
+                state.copy(
+                    isSavingRoutine = false,
+                    routineErrorRoutineId = null,
+                    routineErrorMessage = intent.message,
+                    routineErrorSeq = state.routineErrorSeq + 1,
+                ),
             )
             is BotLiveUiIntent.RoutineToggleFailed -> Reduction(
                 state.copy(
                     busyRoutineIds = (state.busyRoutineIds - intent.routineId).toImmutableSet(),
                     detailError = intent.message,
+                    routineErrorRoutineId = intent.routineId,
+                    routineErrorMessage = intent.message,
+                    routineErrorSeq = state.routineErrorSeq + 1,
                 ),
             )
             is BotLiveUiIntent.WorkflowActionStarted -> Reduction(

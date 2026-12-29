@@ -10,6 +10,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -21,7 +22,10 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotPageDeadline
 import com.agentflow.mobile.core.model.BotPageBundle
 import com.agentflow.mobile.core.model.BotPageSummary
+import com.agentflow.mobile.core.model.HtmlPreviewNode
+import com.agentflow.mobile.core.model.HtmlResultPreview
 import com.agentflow.mobile.ui.screens.BotParitySection
+import com.agentflow.mobile.ui.screens.HtmlResultCard
 import com.agentflow.mobile.ui.screens.OpenBotPageGuard
 import com.agentflow.mobile.ui.screens.PageClock
 import com.agentflow.mobile.ui.screens.pageTimeLeftMs
@@ -236,5 +240,35 @@ class OpenBotPageScreenTest {
         }
         compose.waitUntil(5_000) { compose.onAllNodesWithText("처음 본문").fetchSemanticsNodes().isEmpty() }
         compose.onNodeWithText("철회된 자료라 화면에서 지웠습니다.").assertExists()
+    }
+
+    @Test
+    fun htmlResultCardTogglesPreviewRawAndExpands() {
+        val raw = "<section><h2>속도</h2><script>alert(1)</script></section>"
+        val preview = HtmlResultPreview(
+            schema = "afdesk.html-preview/1",
+            supported = true,
+            strippedCount = 1,
+            truncated = true,
+            nodes = listOf(
+                HtmlPreviewNode.Heading(2, "속도"),
+                HtmlPreviewNode.Table(null, listOf("항목", "값"), listOf(listOf("중앙값", "86 ms"))),
+            ),
+        )
+        compose.setContent {
+            AgentFlowTheme {
+                HtmlResultCard(pageId = "pg-html", title = "search.html", rawSource = raw, htmlPreview = preview)
+            }
+        }
+        compose.onNodeWithTag("html-result-preview").assertExists()
+        compose.onNodeWithTag("html-result-table-scroll").assertExists()
+        compose.onNodeWithTag("html-result-stripped-notice").assertExists()
+        compose.onNodeWithTag("html-result-truncated-notice").assertExists()
+        compose.onNodeWithTag("html-result-mode-raw").performClick()
+        compose.onNodeWithText(raw).assertExists()
+        compose.onNodeWithTag("html-result-expand-btn").performClick()
+        compose.onNodeWithTag("html-result-expanded-dialog").assertExists()
+        compose.onNodeWithTag("html-result-expanded-close").performClick()
+        compose.onNodeWithTag("html-result-card").assertExists()
     }
 }

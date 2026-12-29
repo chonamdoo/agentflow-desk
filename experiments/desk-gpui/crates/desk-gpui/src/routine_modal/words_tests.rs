@@ -181,3 +181,23 @@ fn a_late_answer_keeps_what_was_typed_meanwhile() {
     assert!(state.prompt_composer.text().is_empty());
     assert_eq!(state.words.note, Some(Err(EDITED.to_string())));
 }
+
+#[test]
+fn filling_from_words_only_changes_draft_and_keeps_bot_timezone_and_paused() {
+    let mut state = RoutineModalState {
+        bot_id: "bot-target".to_string(),
+        timezone_idx: 1,
+        ..Default::default()
+    };
+    assert!(state.paused);
+    state.fill(weekday_morning()).expect("fill draft");
+    assert_eq!(state.bot_id, "bot-target");
+    assert_eq!(state.timezone_idx, 1);
+    assert!(state.paused);
+    assert_eq!(state.title_composer.text(), "검토할 PR 알려 줘");
+    let Ok(RoutineSavePayload::Create { request, .. }) = state.build_payload() else {
+        panic!("expected create payload");
+    };
+    assert_eq!(request.paused, Some(true));
+    assert_eq!(request.timezone.as_deref(), Some("UTC"));
+}

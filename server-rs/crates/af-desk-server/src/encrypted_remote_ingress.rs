@@ -66,6 +66,7 @@ pub const REMOTE_SCOPE_MOBILE_STANDARD: &str = "mobile:standard";
 pub const REMOTE_SCOPE_DESKTOP_ATTACH: &str = "desktop:attach";
 pub const REMOTE_SCOPE_QA_NODE: &str = "qa:node";
 pub const REMOTE_SCOPE_WORKER_BUILD: &str = "worker:build";
+pub const REMOTE_SCOPE_CLOUD_WEB_CHECK: &str = "cloud:web_check";
 
 const FORBIDDEN_EXACT_HEADERS: &[&str] = &[
     "host",
@@ -148,6 +149,7 @@ pub fn role_from_permission_scope(scope: &str) -> Option<RemoteRole> {
         REMOTE_SCOPE_DESKTOP_ATTACH => Some(RemoteRole::DesktopAttach),
         REMOTE_SCOPE_QA_NODE => Some(RemoteRole::QaNode),
         REMOTE_SCOPE_WORKER_BUILD => Some(RemoteRole::WorkerBuild),
+        REMOTE_SCOPE_CLOUD_WEB_CHECK => Some(RemoteRole::CloudWebCheck),
         _ => None,
     }
 }
@@ -159,6 +161,7 @@ pub fn permission_scope_for_role(role: RemoteRole) -> &'static str {
         RemoteRole::DesktopAttach => REMOTE_SCOPE_DESKTOP_ATTACH,
         RemoteRole::QaNode => REMOTE_SCOPE_QA_NODE,
         RemoteRole::WorkerBuild => REMOTE_SCOPE_WORKER_BUILD,
+        RemoteRole::CloudWebCheck => REMOTE_SCOPE_CLOUD_WEB_CHECK,
     }
 }
 
@@ -716,11 +719,13 @@ fn is_explicitly_allowlisted_route(method: &Method, path: &str, scope: &str) -> 
     match scope {
         REMOTE_SCOPE_QA_NODE => is_qa_node_route(method, parts.as_slice()),
         REMOTE_SCOPE_WORKER_BUILD => is_worker_build_route(method, parts.as_slice()),
+        REMOTE_SCOPE_CLOUD_WEB_CHECK => is_cloud_web_route(method, parts.as_slice()),
         REMOTE_SCOPE_MOBILE_READONLY
         | REMOTE_SCOPE_MOBILE_STANDARD
         | REMOTE_SCOPE_DESKTOP_ATTACH => {
             if matches_path_prefix(norm, "/api/qa-node")
                 || matches_path_prefix(norm, "/api/workers")
+                || matches_path_prefix(norm, "/api/cloud-web")
             {
                 return false;
             }
@@ -738,30 +743,59 @@ fn is_explicitly_allowlisted_route(method: &Method, path: &str, scope: &str) -> 
     }
 }
 
+fn is_valid_qa_platform_segment(seg: &str) -> bool {
+    matches!(seg, "android" | "ios")
+}
+
+fn is_valid_qa_attempt_segment(seg: &str) -> bool {
+    is_safe_single_segment(seg)
+        && !seg.starts_with('0')
+        && seg.bytes().all(|b| b.is_ascii_digit())
+        && seg.parse::<i64>().is_ok_and(|n| n >= 1)
+}
+
 fn is_qa_node_route(method: &Method, parts: &[&str]) -> bool {
     let is_read = *method == Method::GET || *method == Method::HEAD;
-    let is_rw = is_read || *method == Method::POST;
-    let is_item_write = is_rw || *method == Method::PUT;
     match parts {
         ["", "api", "health"] => is_read,
         [
             "",
             "api",
             "qa-node",
-            "status" | "heartbeat" | "register" | "capabilities",
-        ] => is_rw,
-        ["", "api", "qa-node", "jobs" | "leases" | "requests"] => is_rw,
-        ["", "api", "qa-node", "jobs" | "leases" | "requests", id] => {
-            is_item_write && is_safe_single_segment(id)
+            "register" | "heartbeat" | "claim" | "started" | "report" | "cancel-ack" | "release",
+        ] => *method == Method::POST,
+        [
+            "",
+            "api",
+            "qa-node",
+            "jobs",
+            request_id,
+            platform,
+            attempt,
+            "heartbeat" | "started" | "report" | "cancel-ack" | "release",
+        ] => {
+            *method == Method::POST
+                && is_safe_single_segment(request_id)
+                && is_valid_qa_platform_segment(platform)
+                && is_valid_qa_attempt_segment(attempt)
         }
         [
             "",
             "api",
             "qa-node",
-            "jobs" | "leases" | "requests",
-            id,
-            "events" | "evidence" | "result" | "heartbeat" | "complete" | "fail" | "ack",
-        ] => is_item_write && is_safe_single_segment(id),
+            "jobs",
+            request_id,
+            platform,
+            attempt,
+            "artifacts",
+            artifact_id,
+        ] => {
+            *method == Method::PUT
+                && is_safe_single_segment(request_id)
+                && is_valid_qa_platform_segment(platform)
+                && is_valid_qa_attempt_segment(attempt)
+                && is_safe_single_segment(artifact_id)
+        }
         _ => false,
     }
 }
@@ -782,6 +816,32 @@ fn is_worker_build_route(method: &Method, parts: &[&str]) -> bool {
             "jobs" | "tasks",
             id,
             "events" | "artifacts" | "result" | "heartbeat" | "complete" | "fail" | "ack",
+        ] => is_item_write && is_safe_single_segment(id),
+        _ => false,
+    }
+}
+
+fn is_cloud_web_route(method: &Method, parts: &[&str]) -> bool {
+    let is_read = *method == Method::GET || *method == Method::HEAD;
+    let is_rw = is_read || *method == Method::POST;
+    let is_item_write = is_rw || *method == Method::PUT;
+    match parts {
+        ["", "api", "health"] => is_read,
+        [
+            "",
+            "api",
+            "cloud-web",
+            "status" | "heartbeat" | "capabilities",
+        ] => is_rw,
+        ["", "api", "cloud-web", "jobs"] => is_rw,
+        ["", "api", "cloud-web", "jobs", id] => is_item_write && is_safe_single_segment(id),
+        [
+            "",
+            "api",
+            "cloud-web",
+            "jobs",
+            id,
+            "evidence" | "result" | "complete" | "fail" | "ack",
         ] => is_item_write && is_safe_single_segment(id),
         _ => false,
     }
@@ -1512,6 +1572,59 @@ impl ActiveSessionEntry {
     }
 }
 
+pub const WORKER_HEARTBEAT_TIMEOUT_MS: u64 =
+    af_protocol::hybrid_worker::HYBRID_DEFAULT_LEASE_TTL_MS;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisteredWorkerCapability {
+    pub node_id: String,
+    pub role: af_protocol::hybrid_worker::WorkerNodeRole,
+    pub device_key_epoch: u64,
+    pub permission_epoch: u64,
+    pub host_key_epoch: u64,
+    pub capabilities: Vec<af_protocol::hybrid_worker::WorkerCapabilityTag>,
+    pub allowed_executors: Vec<af_protocol::hybrid_worker::FixedMacExecutor>,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub last_heartbeat_ms: u64,
+    pub online: bool,
+}
+
+impl RegisteredWorkerCapability {
+    pub fn is_online(&self, now_ms: u64) -> bool {
+        self.online
+            && now_ms >= self.issued_at_ms
+            && now_ms < self.expires_at_ms
+            && now_ms.saturating_sub(self.last_heartbeat_ms) <= WORKER_HEARTBEAT_TIMEOUT_MS
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisteredCloudCapability {
+    pub node_id: String,
+    pub role: af_protocol::hybrid_worker::WorkerNodeRole,
+    pub device_key_epoch: u64,
+    pub permission_epoch: u64,
+    pub host_key_epoch: u64,
+    pub capabilities: Vec<af_protocol::hybrid_worker::WorkerCapabilityTag>,
+    pub allowed_executors: Vec<af_protocol::hybrid_worker::FixedCloudExecutor>,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub last_heartbeat_ms: u64,
+    pub online: bool,
+}
+
+impl RegisteredCloudCapability {
+    pub fn is_online(&self, now_ms: u64) -> bool {
+        self.online
+            && now_ms >= self.issued_at_ms
+            && now_ms < self.expires_at_ms
+            && now_ms.saturating_sub(self.last_heartbeat_ms) <= WORKER_HEARTBEAT_TIMEOUT_MS
+    }
+}
+
 pub struct EncryptedRemoteSessionHub {
     config: EncryptedRemoteConfig,
     registry: DeviceApprovalRegistry,
@@ -1523,6 +1636,8 @@ pub struct EncryptedRemoteSessionHub {
     issued_ticket_ids_by_device: BTreeMap<String, Vec<([u8; REMOTE_TICKET_ID_LEN], u64)>>,
     revoked_ticket_ids: BTreeMap<[u8; REMOTE_TICKET_ID_LEN], u64>,
     revoked_ticket_hashes: BTreeMap<String, u64>,
+    worker_capabilities: BTreeMap<String, RegisteredWorkerCapability>,
+    cloud_capabilities: BTreeMap<String, RegisteredCloudCapability>,
 }
 
 impl EncryptedRemoteSessionHub {
@@ -1542,6 +1657,8 @@ impl EncryptedRemoteSessionHub {
             issued_ticket_ids_by_device: BTreeMap::new(),
             revoked_ticket_ids: BTreeMap::new(),
             revoked_ticket_hashes: BTreeMap::new(),
+            worker_capabilities: BTreeMap::new(),
+            cloud_capabilities: BTreeMap::new(),
         }
     }
 
@@ -1668,7 +1785,14 @@ impl EncryptedRemoteSessionHub {
             .list_remote_device_permissions(&self.config.host_id)
             .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
         let mut hydrated = 0usize;
+        let mut active_devices: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         for row in devices {
+            if row.revoked_at_ms.is_none() {
+                active_devices.insert(
+                    row.device_id.clone(),
+                    (row.device_key_epoch, row.permission_epoch),
+                );
+            }
             let record = row
                 .to_approved_device_record()
                 .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
@@ -1698,6 +1822,22 @@ impl EncryptedRemoteSessionHub {
         self.registry = next_registry;
         self.allowlist = next_allowlist;
         self.device_permission_epochs = next_permission_epochs;
+        self.worker_capabilities.retain(|node_id, cap| {
+            cap.host_key_epoch == host_state.host_key_epoch
+                && active_devices
+                    .get(node_id)
+                    .is_some_and(|&(dev_ep, perm_ep)| {
+                        cap.device_key_epoch == dev_ep && cap.permission_epoch == perm_ep
+                    })
+        });
+        self.cloud_capabilities.retain(|node_id, cap| {
+            cap.host_key_epoch == host_state.host_key_epoch
+                && active_devices
+                    .get(node_id)
+                    .is_some_and(|&(dev_ep, perm_ep)| {
+                        cap.device_key_epoch == dev_ep && cap.permission_epoch == perm_ep
+                    })
+        });
         for (hash, exp) in blocked_hashes {
             self.revoked_ticket_hashes.insert(hash, exp);
         }
@@ -2402,6 +2542,20 @@ impl EncryptedRemoteSessionHub {
         entry.close_stream(stream_id, None).is_ok()
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn narrow_session_projects_for_test(
+        &mut self,
+        connection_id: &str,
+        allowed_project_ids: Vec<String>,
+    ) -> VerifiedRemoteSession {
+        let entry = self
+            .sessions
+            .get_mut(connection_id)
+            .expect("active session");
+        entry.session.allowed_project_ids = allowed_project_ids;
+        entry.session.clone()
+    }
+
     pub fn authorize_tunnel_http_open(
         &self,
         session: &VerifiedRemoteSession,
@@ -2699,6 +2853,8 @@ impl EncryptedRemoteSessionHub {
         let invalidation = self.registry.revoke_device(device_id, revoked_at_ms)?;
         let _ = self.allowlist.revoke_device(device_id);
         self.device_coordinators.remove(device_id);
+        self.worker_capabilities.remove(device_id);
+        self.cloud_capabilities.remove(device_id);
         let mut cancelled_e2ee = 0usize;
         let mut cancelled_ws = 0usize;
         let mut cancelled_sse = 0usize;
@@ -2794,6 +2950,8 @@ impl EncryptedRemoteSessionHub {
         {
             self.revoke_device(device_id, revoked_at_ms)?
         } else {
+            self.worker_capabilities.remove(device_id);
+            self.cloud_capabilities.remove(device_id);
             DeviceRevocationReport {
                 invalidation: DeviceInvalidationEvent {
                     device_id: device_id.to_owned(),
@@ -2840,6 +2998,8 @@ impl EncryptedRemoteSessionHub {
                 })?;
         self.device_permission_epochs
             .insert(device_id.clone(), row.permission_epoch);
+        self.worker_capabilities.remove(&device_id);
+        self.cloud_capabilities.remove(&device_id);
         let stale_cids: Vec<String> = self
             .sessions
             .iter()
@@ -2911,6 +3071,8 @@ impl EncryptedRemoteSessionHub {
             }
         }
         self.device_coordinators.clear();
+        self.worker_capabilities.clear();
+        self.cloud_capabilities.clear();
         let all_issued: Vec<_> = self
             .issued_ticket_ids_by_device
             .values()
@@ -2926,6 +3088,69 @@ impl EncryptedRemoteSessionHub {
         }
         self.hydrate_from_durable_store(db, now_ms)?;
         Ok((row, invalidated))
+    }
+
+    fn load_host_and_owner_pubkeys(
+        &self,
+        db: &af_desk_db::migrate::DeskDb,
+        owner_device_id: &str,
+    ) -> Result<(IdentityPublicKey, IdentityPublicKey), RemoteIngressError> {
+        let host = db
+            .get_remote_host_identity(&self.config.host_id)
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?
+            .ok_or_else(|| RemoteIngressError::HandshakeFailed("host_not_found".to_owned()))?;
+        let host_pub_hex = host
+            .host_identity_pubkey_hex
+            .as_deref()
+            .ok_or_else(|| RemoteIngressError::HandshakeFailed("host_pubkey_missing".to_owned()))?;
+        let mut host_pub_bytes = [0u8; af_protocol::REMOTE_P256_PUBKEY_LEN];
+        decode_hex_exact_into(host_pub_hex, &mut host_pub_bytes)
+            .map_err(|_| RemoteIngressError::HandshakeFailed("host_pubkey_invalid".to_owned()))?;
+        let pm_pub = IdentityPublicKey::from_bytes(&host_pub_bytes)?;
+        let owner_row = db
+            .get_remote_device_permission(&self.config.host_id, owner_device_id)
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?
+            .ok_or(RemoteIngressError::DeviceNotFound)?;
+        let owner_record = owner_row
+            .to_approved_device_record()
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        let owner_pub =
+            IdentityPublicKey::from_bytes(owner_record.device_identity_pubkey.as_bytes())?;
+        Ok((owner_pub, pm_pub))
+    }
+
+    pub fn record_approved_plan_verified(
+        &self,
+        db: &af_desk_db::migrate::DeskDb,
+        plan: &af_protocol::hybrid_worker::OwnerApprovedPlan,
+        now_ms: u64,
+    ) -> Result<af_desk_db::remote_trust::RemoteApprovedPlanRow, RemoteIngressError> {
+        if !self.config.enabled {
+            return Err(RemoteIngressError::Disabled);
+        }
+        plan.validate(now_ms)
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        let (owner_pub, pm_pub) = self.load_host_and_owner_pubkeys(db, &plan.owner_device_id)?;
+        if owner_pub.ct_eq(&pm_pub) {
+            return Err(RemoteIngressError::HandshakeFailed(
+                "owner_equals_host_forbidden".to_owned(),
+            ));
+        }
+        let current_estop = db
+            .get_remote_estop_epoch()
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        if plan.estop_epoch != current_estop {
+            return Err(RemoteIngressError::HandshakeFailed(
+                "estop_epoch_mismatch".to_owned(),
+            ));
+        }
+        let plan_tx = af_protocol::hybrid_worker::owner_approved_plan_signing_transcript(plan)
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        owner_pub
+            .verify(&plan_tx, plan.signature.as_slice())
+            .map_err(|err| RemoteIngressError::HandshakeFailed(format!("{err:?}")))?;
+        db.record_remote_approved_plan(&self.config.host_id, plan, now_ms)
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))
     }
 
     pub fn record_approved_plan_and_issue_lease_verified(
@@ -2946,27 +3171,7 @@ impl EncryptedRemoteSessionHub {
         if !self.config.enabled {
             return Err(RemoteIngressError::Disabled);
         }
-        let host = db
-            .get_remote_host_identity(&self.config.host_id)
-            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?
-            .ok_or_else(|| RemoteIngressError::HandshakeFailed("host_not_found".to_owned()))?;
-        let host_pub_hex = host
-            .host_identity_pubkey_hex
-            .as_deref()
-            .ok_or_else(|| RemoteIngressError::HandshakeFailed("host_pubkey_missing".to_owned()))?;
-        let mut host_pub_bytes = [0u8; af_protocol::REMOTE_P256_PUBKEY_LEN];
-        decode_hex_exact_into(host_pub_hex, &mut host_pub_bytes)
-            .map_err(|_| RemoteIngressError::HandshakeFailed("host_pubkey_invalid".to_owned()))?;
-        let pm_pub = IdentityPublicKey::from_bytes(&host_pub_bytes)?;
-        let owner_row = db
-            .get_remote_device_permission(&self.config.host_id, &plan.owner_device_id)
-            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?
-            .ok_or(RemoteIngressError::DeviceNotFound)?;
-        let owner_record = owner_row
-            .to_approved_device_record()
-            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
-        let owner_pub =
-            IdentityPublicKey::from_bytes(owner_record.device_identity_pubkey.as_bytes())?;
+        let (owner_pub, pm_pub) = self.load_host_and_owner_pubkeys(db, &plan.owner_device_id)?;
         let current_estop = db
             .get_remote_estop_epoch()
             .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
@@ -2989,6 +3194,835 @@ impl EncryptedRemoteSessionHub {
             now_ms,
         )
         .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))
+    }
+
+    pub fn record_approved_plan_and_issue_lease_with_paths_verified(
+        &self,
+        db: &af_desk_db::migrate::DeskDb,
+        plan: &af_protocol::hybrid_worker::OwnerApprovedPlan,
+        lease: &af_protocol::hybrid_worker::WorkerTaskLease,
+        expected_project_id: &str,
+        session_id: &str,
+        owned_paths: &[String],
+        now_ms: u64,
+    ) -> Result<
+        (
+            af_desk_db::remote_trust::RemoteApprovedPlanRow,
+            af_desk_db::remote_trust::RemoteWorkLeaseRow,
+        ),
+        RemoteIngressError,
+    > {
+        if !self.config.enabled {
+            return Err(RemoteIngressError::Disabled);
+        }
+        let (owner_pub, pm_pub) = self.load_host_and_owner_pubkeys(db, &plan.owner_device_id)?;
+        let current_estop = db
+            .get_remote_estop_epoch()
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        af_remote_secure::verify_dual_signed_plan_and_lease(
+            &owner_pub,
+            &pm_pub,
+            plan,
+            lease,
+            expected_project_id,
+            current_estop,
+            now_ms,
+        )
+        .map_err(|err| RemoteIngressError::HandshakeFailed(format!("{err:?}")))?;
+        db.record_remote_approved_plan_and_issue_lease_with_paths(
+            &self.config.host_id,
+            plan,
+            lease,
+            expected_project_id,
+            session_id,
+            owned_paths,
+            now_ms,
+        )
+        .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))
+    }
+
+    pub fn issue_lease_for_existing_plan_verified(
+        &self,
+        db: &af_desk_db::migrate::DeskDb,
+        lease: &af_protocol::hybrid_worker::WorkerTaskLease,
+        expected_project_id: &str,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<af_desk_db::remote_trust::RemoteWorkLeaseRow, RemoteIngressError> {
+        self.issue_lease_for_existing_plan_with_paths_verified(
+            db,
+            lease,
+            expected_project_id,
+            session_id,
+            &[],
+            now_ms,
+        )
+    }
+
+    pub fn issue_lease_for_existing_plan_with_paths_verified(
+        &self,
+        db: &af_desk_db::migrate::DeskDb,
+        lease: &af_protocol::hybrid_worker::WorkerTaskLease,
+        expected_project_id: &str,
+        session_id: &str,
+        owned_paths: &[String],
+        now_ms: u64,
+    ) -> Result<af_desk_db::remote_trust::RemoteWorkLeaseRow, RemoteIngressError> {
+        if !self.config.enabled {
+            return Err(RemoteIngressError::Disabled);
+        }
+        let plan_row = db
+            .get_remote_approved_plan(&self.config.host_id, &lease.plan_id)
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?
+            .ok_or_else(|| RemoteIngressError::HandshakeFailed("plan_not_found".to_owned()))?;
+        if plan_row.status != "active" || plan_row.revoked_at_ms.is_some() {
+            return Err(RemoteIngressError::HandshakeFailed(
+                "plan_revoked".to_owned(),
+            ));
+        }
+        if now_ms >= plan_row.expires_at_ms {
+            return Err(RemoteIngressError::HandshakeFailed(
+                "plan_expired".to_owned(),
+            ));
+        }
+        let plan = plan_row
+            .to_owner_approved_plan()
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        let (owner_pub, pm_pub) = self.load_host_and_owner_pubkeys(db, &plan.owner_device_id)?;
+        let current_estop = db
+            .get_remote_estop_epoch()
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        af_remote_secure::verify_dual_signed_plan_and_lease(
+            &owner_pub,
+            &pm_pub,
+            &plan,
+            lease,
+            expected_project_id,
+            current_estop,
+            now_ms,
+        )
+        .map_err(|err| RemoteIngressError::HandshakeFailed(format!("{err:?}")))?;
+        db.issue_remote_work_lease_with_paths(
+            &self.config.host_id,
+            lease,
+            expected_project_id,
+            session_id,
+            owned_paths,
+            now_ms,
+        )
+        .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))
+    }
+
+    pub fn record_approved_cloud_plan_verified(
+        &self,
+        db: &af_desk_db::migrate::DeskDb,
+        plan: &af_protocol::hybrid_worker::OwnerApprovedCloudPlan,
+        now_ms: u64,
+    ) -> Result<af_desk_db::remote_trust::RemoteApprovedPlanRow, RemoteIngressError> {
+        if !self.config.enabled {
+            return Err(RemoteIngressError::Disabled);
+        }
+        plan.validate(now_ms)
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        let (owner_pub, pm_pub) = self.load_host_and_owner_pubkeys(db, &plan.owner_device_id)?;
+        if owner_pub.ct_eq(&pm_pub) {
+            return Err(RemoteIngressError::HandshakeFailed(
+                "owner_equals_host_forbidden".to_owned(),
+            ));
+        }
+        let current_estop = db
+            .get_remote_estop_epoch()
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        if plan.estop_epoch != current_estop {
+            return Err(RemoteIngressError::HandshakeFailed(
+                "estop_epoch_mismatch".to_owned(),
+            ));
+        }
+        let plan_tx =
+            af_protocol::hybrid_worker::owner_approved_cloud_plan_signing_transcript(plan)
+                .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        owner_pub
+            .verify(&plan_tx, plan.signature.as_slice())
+            .map_err(|err| RemoteIngressError::HandshakeFailed(format!("{err:?}")))?;
+        db.record_remote_approved_cloud_plan(&self.config.host_id, plan, now_ms)
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))
+    }
+
+    pub fn record_approved_cloud_plan_and_issue_lease_verified(
+        &self,
+        db: &af_desk_db::migrate::DeskDb,
+        plan: &af_protocol::hybrid_worker::OwnerApprovedCloudPlan,
+        lease: &af_protocol::hybrid_worker::CloudWebTaskLease,
+        expected_project_id: &str,
+        session_id: &str,
+        owned_paths: &[String],
+        now_ms: u64,
+    ) -> Result<
+        (
+            af_desk_db::remote_trust::RemoteApprovedPlanRow,
+            af_desk_db::remote_trust::RemoteWorkLeaseRow,
+        ),
+        RemoteIngressError,
+    > {
+        if !self.config.enabled {
+            return Err(RemoteIngressError::Disabled);
+        }
+        let (owner_pub, pm_pub) = self.load_host_and_owner_pubkeys(db, &plan.owner_device_id)?;
+        let current_estop = db
+            .get_remote_estop_epoch()
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        af_remote_secure::verify_dual_signed_cloud_plan_and_lease(
+            &owner_pub,
+            &pm_pub,
+            plan,
+            lease,
+            expected_project_id,
+            current_estop,
+            now_ms,
+        )
+        .map_err(|err| RemoteIngressError::HandshakeFailed(format!("{err:?}")))?;
+        db.record_remote_approved_cloud_plan_and_issue_lease(
+            &self.config.host_id,
+            plan,
+            lease,
+            expected_project_id,
+            session_id,
+            owned_paths,
+            now_ms,
+        )
+        .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))
+    }
+
+    pub fn issue_cloud_lease_for_existing_plan_verified(
+        &self,
+        db: &af_desk_db::migrate::DeskDb,
+        lease: &af_protocol::hybrid_worker::CloudWebTaskLease,
+        expected_project_id: &str,
+        session_id: &str,
+        owned_paths: &[String],
+        now_ms: u64,
+    ) -> Result<af_desk_db::remote_trust::RemoteWorkLeaseRow, RemoteIngressError> {
+        if !self.config.enabled {
+            return Err(RemoteIngressError::Disabled);
+        }
+        let plan_row = db
+            .get_remote_approved_plan(&self.config.host_id, &lease.plan_id)
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?
+            .ok_or_else(|| RemoteIngressError::HandshakeFailed("plan_not_found".to_owned()))?;
+        if plan_row.status != "active" || plan_row.revoked_at_ms.is_some() {
+            return Err(RemoteIngressError::HandshakeFailed(
+                "plan_revoked".to_owned(),
+            ));
+        }
+        if now_ms >= plan_row.expires_at_ms {
+            return Err(RemoteIngressError::HandshakeFailed(
+                "plan_expired".to_owned(),
+            ));
+        }
+        let plan = plan_row
+            .to_owner_approved_cloud_plan()
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        let (owner_pub, pm_pub) = self.load_host_and_owner_pubkeys(db, &plan.owner_device_id)?;
+        let current_estop = db
+            .get_remote_estop_epoch()
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        af_remote_secure::verify_dual_signed_cloud_plan_and_lease(
+            &owner_pub,
+            &pm_pub,
+            &plan,
+            lease,
+            expected_project_id,
+            current_estop,
+            now_ms,
+        )
+        .map_err(|err| RemoteIngressError::HandshakeFailed(format!("{err:?}")))?;
+        db.issue_remote_cloud_work_lease(
+            &self.config.host_id,
+            lease,
+            expected_project_id,
+            session_id,
+            owned_paths,
+            now_ms,
+        )
+        .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))
+    }
+
+    pub fn register_worker_capabilities(
+        &mut self,
+        db: &af_desk_db::migrate::DeskDb,
+        session: &VerifiedRemoteSession,
+        caps: &af_protocol::hybrid_worker::SignedWorkerCapabilities,
+        now_ms: u64,
+    ) -> Result<RegisteredWorkerCapability, (StatusCode, &'static str, String)> {
+        if !self.config.enabled {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                ENCRYPTED_REMOTE_DISABLED_CODE,
+                "Encrypted remote ingress is disabled.".to_owned(),
+            ));
+        }
+        let expected_role = match session.permission_scope() {
+            REMOTE_SCOPE_QA_NODE => af_protocol::hybrid_worker::WorkerNodeRole::MacQaNode,
+            REMOTE_SCOPE_WORKER_BUILD => af_protocol::hybrid_worker::WorkerNodeRole::MacWorker,
+            _ => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Only qa:node or worker:build sessions can register worker capabilities."
+                        .to_owned(),
+                ));
+            }
+        };
+        if caps.worker_node_id != session.device_id() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "worker_identity_mismatch",
+                "Capabilities workerNodeId must match authenticated device.".to_owned(),
+            ));
+        }
+        if caps.role != expected_role {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "worker_role_mismatch",
+                "Capabilities role does not match authenticated device permission scope."
+                    .to_owned(),
+            ));
+        }
+        if caps.host_key_epoch != self.config.host_key_epoch {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "host_key_epoch_mismatch",
+                "Capabilities hostKeyEpoch does not match canonical host epoch.".to_owned(),
+            ));
+        }
+        caps.validate(now_ms).map_err(|err| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_worker_capabilities",
+                err.to_string(),
+            )
+        })?;
+        let device_row = db
+            .verify_remote_device_active(
+                &self.config.host_id,
+                session.device_id(),
+                session.device_key_epoch(),
+                Some(session.permission_epoch()),
+                now_ms,
+            )
+            .map_err(|err| (StatusCode::FORBIDDEN, "forbidden", err.to_string()))?;
+        let device_rec = device_row.to_approved_device_record().map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "device_record_invalid",
+                err.to_string(),
+            )
+        })?;
+        let pubkey = IdentityPublicKey::from_bytes(device_rec.device_identity_pubkey.as_bytes())
+            .map_err(|err| (StatusCode::FORBIDDEN, "forbidden", err.to_string()))?;
+        let tx = af_protocol::hybrid_worker::worker_capabilities_signing_transcript(caps).map_err(
+            |err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_worker_capabilities",
+                    err.to_string(),
+                )
+            },
+        )?;
+        pubkey.verify(&tx, caps.signature.as_slice()).map_err(|_| {
+            (
+                StatusCode::FORBIDDEN,
+                "invalid_capabilities_signature",
+                "Worker capabilities signature failed verification.".to_owned(),
+            )
+        })?;
+        let entry = RegisteredWorkerCapability {
+            node_id: caps.worker_node_id.clone(),
+            role: caps.role,
+            device_key_epoch: device_row.device_key_epoch,
+            permission_epoch: device_row.permission_epoch,
+            host_key_epoch: caps.host_key_epoch,
+            capabilities: caps.capabilities.clone(),
+            allowed_executors: caps.allowed_executors.clone(),
+            issued_at_ms: caps.issued_at_ms,
+            expires_at_ms: caps.expires_at_ms,
+            last_heartbeat_ms: now_ms,
+            online: true,
+        };
+        self.worker_capabilities
+            .insert(entry.node_id.clone(), entry.clone());
+        Ok(entry)
+    }
+
+    pub fn heartbeat_worker(
+        &mut self,
+        db: &af_desk_db::migrate::DeskDb,
+        session: &VerifiedRemoteSession,
+        online: bool,
+        now_ms: u64,
+    ) -> Result<RegisteredWorkerCapability, (StatusCode, &'static str, String)> {
+        if !self.config.enabled {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                ENCRYPTED_REMOTE_DISABLED_CODE,
+                "Encrypted remote ingress is disabled.".to_owned(),
+            ));
+        }
+        let device_row = db
+            .verify_remote_device_active(
+                &self.config.host_id,
+                session.device_id(),
+                session.device_key_epoch(),
+                Some(session.permission_epoch()),
+                now_ms,
+            )
+            .map_err(|err| (StatusCode::FORBIDDEN, "forbidden", err.to_string()))?;
+        let Some(entry) = self.worker_capabilities.get_mut(session.device_id()) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "worker_not_registered",
+                "Worker capabilities have not been registered.".to_owned(),
+            ));
+        };
+        if entry.host_key_epoch != self.config.host_key_epoch
+            || entry.device_key_epoch != device_row.device_key_epoch
+            || entry.permission_epoch != device_row.permission_epoch
+        {
+            self.worker_capabilities.remove(session.device_id());
+            return Err((
+                StatusCode::CONFLICT,
+                "device_epoch_mismatch",
+                "Worker registration epoch is stale; re-register capabilities.".to_owned(),
+            ));
+        }
+        if now_ms >= entry.expires_at_ms {
+            return Err((
+                StatusCode::CONFLICT,
+                "worker_capabilities_expired",
+                "Worker capabilities have expired; re-register capabilities.".to_owned(),
+            ));
+        }
+        entry.last_heartbeat_ms = now_ms;
+        entry.online = online;
+        Ok(entry.clone())
+    }
+
+    pub fn get_worker_capability(&self, node_id: &str) -> Option<RegisteredWorkerCapability> {
+        self.worker_capabilities.get(node_id).cloned()
+    }
+
+    pub fn list_worker_capabilities(&self) -> Vec<RegisteredWorkerCapability> {
+        self.worker_capabilities.values().cloned().collect()
+    }
+
+    pub fn ensure_worker_eligible_for_lease(
+        &self,
+        db: &af_desk_db::migrate::DeskDb,
+        lease: &af_protocol::hybrid_worker::WorkerTaskLease,
+        expected_project_id: &str,
+        required_capabilities: &[af_protocol::hybrid_worker::WorkerCapabilityTag],
+        now_ms: u64,
+    ) -> Result<RegisteredWorkerCapability, (StatusCode, &'static str, String)> {
+        if !self.config.enabled {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                ENCRYPTED_REMOTE_DISABLED_CODE,
+                "Encrypted remote ingress is disabled.".to_owned(),
+            ));
+        }
+        if lease.coordinator_host_id != self.config.host_id {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "coordinator_host_mismatch",
+                "Lease coordinatorHostId does not match canonical host.".to_owned(),
+            ));
+        }
+        if lease.coordinator_key_epoch != self.config.host_key_epoch {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "host_key_epoch_mismatch",
+                "Lease coordinatorKeyEpoch does not match canonical host epoch.".to_owned(),
+            ));
+        }
+        let target_row = db
+            .get_remote_device_permission(&self.config.host_id, &lease.target_node_id)
+            .map_err(|err| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    err.to_string(),
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    "target_node_not_found",
+                    "Target worker node is not approved on this host.".to_owned(),
+                )
+            })?;
+        db.verify_remote_device_active(
+            &self.config.host_id,
+            &lease.target_node_id,
+            target_row.device_key_epoch,
+            Some(target_row.permission_epoch),
+            now_ms,
+        )
+        .map_err(|err| (StatusCode::FORBIDDEN, "forbidden", err.to_string()))?;
+        if target_row.project_scope_restricted
+            && !target_row
+                .allowed_project_ids
+                .iter()
+                .any(|p| p == expected_project_id)
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "project_scope_denied",
+                "Target worker node is not authorized for this project.".to_owned(),
+            ));
+        }
+        let Some(entry) = self.worker_capabilities.get(&lease.target_node_id) else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "worker_not_registered",
+                "Target worker has not registered signed capabilities.".to_owned(),
+            ));
+        };
+        if entry.host_key_epoch != self.config.host_key_epoch
+            || entry.device_key_epoch != target_row.device_key_epoch
+            || entry.permission_epoch != target_row.permission_epoch
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "device_epoch_mismatch",
+                "Target worker capability registration epoch is stale.".to_owned(),
+            ));
+        }
+        if now_ms >= entry.expires_at_ms {
+            return Err((
+                StatusCode::CONFLICT,
+                "worker_capabilities_expired",
+                "Target worker capabilities have expired.".to_owned(),
+            ));
+        }
+        if !entry.is_online(now_ms) {
+            return Err((
+                StatusCode::CONFLICT,
+                "worker_offline",
+                "Target worker is offline; silent fallback is forbidden.".to_owned(),
+            ));
+        }
+        if !entry.role.allows_executor(lease.executor)
+            || !entry.allowed_executors.contains(&lease.executor)
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "worker_capability_mismatch",
+                "Target worker is not permitted to run the requested executor.".to_owned(),
+            ));
+        }
+        for cap in required_capabilities {
+            if !entry.capabilities.contains(cap) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "worker_capability_mismatch",
+                    format!(
+                        "Target worker is missing required capability {}.",
+                        cap.as_str()
+                    ),
+                ));
+            }
+        }
+        Ok(entry.clone())
+    }
+
+    pub fn register_cloud_capabilities(
+        &mut self,
+        db: &af_desk_db::migrate::DeskDb,
+        session: &VerifiedRemoteSession,
+        caps: &af_protocol::hybrid_worker::SignedCloudCapabilities,
+        now_ms: u64,
+    ) -> Result<RegisteredCloudCapability, (StatusCode, &'static str, String)> {
+        if !self.config.enabled {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                ENCRYPTED_REMOTE_DISABLED_CODE,
+                "Encrypted remote ingress is disabled.".to_owned(),
+            ));
+        }
+        if session.permission_scope() != REMOTE_SCOPE_CLOUD_WEB_CHECK {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Only cloud:web_check sessions can register cloud capabilities.".to_owned(),
+            ));
+        }
+        if caps.worker_node_id != session.device_id() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "worker_identity_mismatch",
+                "Capabilities workerNodeId must match authenticated device.".to_owned(),
+            ));
+        }
+        if caps.role != af_protocol::hybrid_worker::WorkerNodeRole::CloudSandbox {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "worker_role_mismatch",
+                "Capabilities role must be cloud_sandbox for cloud:web_check.".to_owned(),
+            ));
+        }
+        if caps.host_key_epoch != self.config.host_key_epoch {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "host_key_epoch_mismatch",
+                "Capabilities hostKeyEpoch does not match canonical host epoch.".to_owned(),
+            ));
+        }
+        caps.validate(now_ms).map_err(|err| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_worker_capabilities",
+                err.to_string(),
+            )
+        })?;
+        let device_row = db
+            .verify_remote_device_active(
+                &self.config.host_id,
+                session.device_id(),
+                session.device_key_epoch(),
+                Some(session.permission_epoch()),
+                now_ms,
+            )
+            .map_err(|err| (StatusCode::FORBIDDEN, "forbidden", err.to_string()))?;
+        let device_rec = device_row.to_approved_device_record().map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "device_record_invalid",
+                err.to_string(),
+            )
+        })?;
+        let pubkey = IdentityPublicKey::from_bytes(device_rec.device_identity_pubkey.as_bytes())
+            .map_err(|err| (StatusCode::FORBIDDEN, "forbidden", err.to_string()))?;
+        let tx = af_protocol::hybrid_worker::cloud_capabilities_signing_transcript(caps).map_err(
+            |err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_worker_capabilities",
+                    err.to_string(),
+                )
+            },
+        )?;
+        pubkey.verify(&tx, caps.signature.as_slice()).map_err(|_| {
+            (
+                StatusCode::FORBIDDEN,
+                "invalid_capabilities_signature",
+                "Cloud capabilities signature failed verification.".to_owned(),
+            )
+        })?;
+        let entry = RegisteredCloudCapability {
+            node_id: caps.worker_node_id.clone(),
+            role: caps.role,
+            device_key_epoch: device_row.device_key_epoch,
+            permission_epoch: device_row.permission_epoch,
+            host_key_epoch: caps.host_key_epoch,
+            capabilities: caps.capabilities.clone(),
+            allowed_executors: caps.allowed_executors.clone(),
+            issued_at_ms: caps.issued_at_ms,
+            expires_at_ms: caps.expires_at_ms,
+            last_heartbeat_ms: now_ms,
+            online: true,
+        };
+        self.cloud_capabilities
+            .insert(entry.node_id.clone(), entry.clone());
+        Ok(entry)
+    }
+
+    pub fn heartbeat_cloud_worker(
+        &mut self,
+        db: &af_desk_db::migrate::DeskDb,
+        session: &VerifiedRemoteSession,
+        online: bool,
+        now_ms: u64,
+    ) -> Result<RegisteredCloudCapability, (StatusCode, &'static str, String)> {
+        if !self.config.enabled {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                ENCRYPTED_REMOTE_DISABLED_CODE,
+                "Encrypted remote ingress is disabled.".to_owned(),
+            ));
+        }
+        let device_row = db
+            .verify_remote_device_active(
+                &self.config.host_id,
+                session.device_id(),
+                session.device_key_epoch(),
+                Some(session.permission_epoch()),
+                now_ms,
+            )
+            .map_err(|err| (StatusCode::FORBIDDEN, "forbidden", err.to_string()))?;
+        let Some(entry) = self.cloud_capabilities.get_mut(session.device_id()) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "worker_not_registered",
+                "Cloud worker capabilities have not been registered.".to_owned(),
+            ));
+        };
+        if entry.host_key_epoch != self.config.host_key_epoch
+            || entry.device_key_epoch != device_row.device_key_epoch
+            || entry.permission_epoch != device_row.permission_epoch
+        {
+            self.cloud_capabilities.remove(session.device_id());
+            return Err((
+                StatusCode::CONFLICT,
+                "device_epoch_mismatch",
+                "Cloud worker registration epoch is stale; re-register capabilities.".to_owned(),
+            ));
+        }
+        if now_ms >= entry.expires_at_ms {
+            return Err((
+                StatusCode::CONFLICT,
+                "worker_capabilities_expired",
+                "Cloud worker capabilities have expired; re-register capabilities.".to_owned(),
+            ));
+        }
+        entry.last_heartbeat_ms = now_ms;
+        entry.online = online;
+        Ok(entry.clone())
+    }
+
+    pub fn get_cloud_capability(&self, node_id: &str) -> Option<RegisteredCloudCapability> {
+        self.cloud_capabilities.get(node_id).cloned()
+    }
+
+    pub fn list_cloud_capabilities(&self) -> Vec<RegisteredCloudCapability> {
+        self.cloud_capabilities.values().cloned().collect()
+    }
+
+    pub fn ensure_cloud_worker_eligible_for_lease(
+        &self,
+        db: &af_desk_db::migrate::DeskDb,
+        lease: &af_protocol::hybrid_worker::CloudWebTaskLease,
+        expected_project_id: &str,
+        required_capabilities: &[af_protocol::hybrid_worker::WorkerCapabilityTag],
+        now_ms: u64,
+    ) -> Result<RegisteredCloudCapability, (StatusCode, &'static str, String)> {
+        if !self.config.enabled {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                ENCRYPTED_REMOTE_DISABLED_CODE,
+                "Encrypted remote ingress is disabled.".to_owned(),
+            ));
+        }
+        if lease.coordinator_host_id != self.config.host_id {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "coordinator_host_mismatch",
+                "Lease coordinatorHostId does not match canonical host.".to_owned(),
+            ));
+        }
+        if lease.coordinator_key_epoch != self.config.host_key_epoch {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "host_key_epoch_mismatch",
+                "Lease coordinatorKeyEpoch does not match canonical host epoch.".to_owned(),
+            ));
+        }
+        let target_row = db
+            .get_remote_device_permission(&self.config.host_id, &lease.target_node_id)
+            .map_err(|err| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    err.to_string(),
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    "target_node_not_found",
+                    "Target cloud worker node is not approved on this host.".to_owned(),
+                )
+            })?;
+        db.verify_remote_device_active(
+            &self.config.host_id,
+            &lease.target_node_id,
+            target_row.device_key_epoch,
+            Some(target_row.permission_epoch),
+            now_ms,
+        )
+        .map_err(|err| (StatusCode::FORBIDDEN, "forbidden", err.to_string()))?;
+        if target_row.permission_scope != REMOTE_SCOPE_CLOUD_WEB_CHECK {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "worker_capability_mismatch",
+                "Target node does not hold cloud:web_check permission.".to_owned(),
+            ));
+        }
+        if target_row.project_scope_restricted
+            && !target_row
+                .allowed_project_ids
+                .iter()
+                .any(|p| p == expected_project_id)
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "project_scope_denied",
+                "Target cloud worker node is not authorized for this project.".to_owned(),
+            ));
+        }
+        let Some(entry) = self.cloud_capabilities.get(&lease.target_node_id) else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "worker_not_registered",
+                "Target cloud worker has not registered signed capabilities.".to_owned(),
+            ));
+        };
+        if entry.host_key_epoch != self.config.host_key_epoch
+            || entry.device_key_epoch != target_row.device_key_epoch
+            || entry.permission_epoch != target_row.permission_epoch
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "device_epoch_mismatch",
+                "Target cloud worker capability registration epoch is stale.".to_owned(),
+            ));
+        }
+        if now_ms >= entry.expires_at_ms {
+            return Err((
+                StatusCode::CONFLICT,
+                "worker_capabilities_expired",
+                "Target cloud worker capabilities have expired.".to_owned(),
+            ));
+        }
+        if !entry.is_online(now_ms) {
+            return Err((
+                StatusCode::CONFLICT,
+                "worker_offline",
+                "Target cloud worker is offline; silent fallback is forbidden.".to_owned(),
+            ));
+        }
+        if !entry.role.allows_cloud_executor(lease.executor)
+            || !entry.allowed_executors.contains(&lease.executor)
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "worker_capability_mismatch",
+                "Target cloud worker is not permitted to run the requested cloud executor."
+                    .to_owned(),
+            ));
+        }
+        for cap in required_capabilities {
+            if !entry.capabilities.contains(cap) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "worker_capability_mismatch",
+                    format!(
+                        "Target cloud worker is missing required capability {}.",
+                        cap.as_str()
+                    ),
+                ));
+            }
+        }
+        Ok(entry.clone())
     }
 
     pub fn disconnect_transport(
@@ -3291,14 +4325,12 @@ impl EncryptedRemoteTestPeer {
 }
 
 #[cfg(feature = "test-support")]
-pub fn handshake_hub_and_session_for_test(
-    scope: &str,
-    allowed_project_ids: Vec<String>,
+pub fn handshake_hub_and_sessions_for_test(
+    devices: &[(&str, &str, Vec<String>)],
     now_ms: u64,
 ) -> (
     EncryptedRemoteSessionHub,
-    RemoteChannelHandle,
-    VerifiedRemoteSession,
+    Vec<(RemoteChannelHandle, VerifiedRemoteSession)>,
 ) {
     use af_protocol::{
         ApprovedDeviceRecord, KeyProtectionLevel, REMOTE_PROTOCOL_VERSION, RedactedArray,
@@ -3307,8 +4339,6 @@ pub fn handshake_hub_and_session_for_test(
     use af_remote_secure::{HostPin, IdentityKeypair, NoiseInitiator, auth_signing_transcript};
     let host_noise = NoiseStaticKeypair::generate().unwrap();
     let host_identity = IdentityKeypair::generate().unwrap();
-    let device_noise = NoiseStaticKeypair::generate().unwrap();
-    let device_identity = IdentityKeypair::generate().unwrap();
     let registry = DeviceApprovalRegistry::new("host-test".to_owned(), 1).unwrap();
     let ticket_key = ResumptionTicketKey::generate().unwrap();
     let issuer = ResumptionTicketIssuer::new(
@@ -3322,71 +4352,98 @@ pub fn handshake_hub_and_session_for_test(
         registry,
         issuer,
     );
-    hub.seed_approved_device(ApprovedDeviceRecord {
-        device_id: "dev-test".to_owned(),
-        device_key_epoch: 1,
-        device_identity_pubkey: RedactedArray(*device_identity.public_key().as_bytes()),
-        device_noise_pubkey: RedactedArray(*device_noise.public_key()),
-        key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
-        permission_scope: scope.to_owned(),
-        can_approve_enrollments: false,
-        project_scope_restricted: !allowed_project_ids.is_empty(),
-        allowed_project_ids,
-        approved_by: "qr:test".to_owned(),
-        approved_at_ms: now_ms.saturating_sub(1_000),
-        expires_at_ms: None,
-        revoked_at_ms: None,
-    })
-    .unwrap();
-    let pin = HostPin::new(
-        "host-test".to_owned(),
-        1,
-        host_identity.public_key(),
-        *host_noise.public_key(),
-    )
-    .unwrap();
-    let mut initiator = NoiseInitiator::new(&device_noise, pin).unwrap();
-    let msg1 = initiator.write_msg1().unwrap();
-    let session_id = [1u8; REMOTE_SESSION_ID_LEN];
-    let pending = hub
-        .begin_handshake(
-            HostMode::Normal,
-            &host_noise,
-            &msg1,
-            session_id,
-            "conn-test".to_owned(),
-            now_ms / 1_000,
-            RekeyPolicy::default(),
-        )
+    let mut out = Vec::with_capacity(devices.len());
+    for (idx, (device_id, scope, allowed_project_ids)) in devices.iter().enumerate() {
+        let device_noise = NoiseStaticKeypair::generate().unwrap();
+        let device_identity = IdentityKeypair::generate().unwrap();
+        hub.seed_approved_device(ApprovedDeviceRecord {
+            device_id: (*device_id).to_owned(),
+            device_key_epoch: 1,
+            device_identity_pubkey: RedactedArray(*device_identity.public_key().as_bytes()),
+            device_noise_pubkey: RedactedArray(*device_noise.public_key()),
+            key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+            permission_scope: (*scope).to_owned(),
+            can_approve_enrollments: false,
+            project_scope_restricted: true,
+            allowed_project_ids: allowed_project_ids.clone(),
+            approved_by: "qr:test".to_owned(),
+            approved_at_ms: now_ms.saturating_sub(1_000),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        })
         .unwrap();
-    let (_ct, hash) = initiator
-        .read_msg2(
-            &pending.msg2,
-            session_id,
+        let pin = HostPin::new(
+            "host-test".to_owned(),
             1,
-            now_ms / 1_000,
-            RekeyPolicy::default(),
+            host_identity.public_key(),
+            *host_noise.public_key(),
         )
         .unwrap();
-    let challenge = [0x11u8; REMOTE_CHALLENGE_LEN];
-    let mut auth = RemoteAuthPayload {
-        protocol_version: REMOTE_PROTOCOL_VERSION,
-        host_id: "host-test".to_owned(),
-        host_key_epoch: 1,
-        device_id: "dev-test".to_owned(),
-        device_key_epoch: 1,
-        noise_handshake_hash: RedactedArray(hash),
-        connection_id: "conn-test".to_owned(),
-        session_generation: 1,
-        challenge: RedactedArray(challenge),
-        expires_at_ms: now_ms.saturating_add(30_000),
-        signature: RedactedBytes(Vec::new()),
-    };
-    let transcript = auth_signing_transcript(&auth).unwrap();
-    auth.signature = RedactedBytes(device_identity.sign(&transcript).unwrap().to_vec());
-    let (handle, session, _cancel) = hub
-        .finish_auth_handshake(HostMode::Normal, pending, &auth, &challenge, now_ms)
-        .unwrap();
+        let mut initiator = NoiseInitiator::new(&device_noise, pin).unwrap();
+        let msg1 = initiator.write_msg1().unwrap();
+        let session_id = [(idx as u8).saturating_add(1); REMOTE_SESSION_ID_LEN];
+        let conn_id = if devices.len() == 1 && *device_id == "dev-test" {
+            "conn-test".to_owned()
+        } else {
+            format!("conn-test-{idx}")
+        };
+        let pending = hub
+            .begin_handshake(
+                HostMode::Normal,
+                &host_noise,
+                &msg1,
+                session_id,
+                conn_id.clone(),
+                now_ms / 1_000,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+        let (_ct, hash) = initiator
+            .read_msg2(
+                &pending.msg2,
+                session_id,
+                1,
+                now_ms / 1_000,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+        let challenge = [0x11u8.wrapping_add(idx as u8); REMOTE_CHALLENGE_LEN];
+        let mut auth = RemoteAuthPayload {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: "host-test".to_owned(),
+            host_key_epoch: 1,
+            device_id: (*device_id).to_owned(),
+            device_key_epoch: 1,
+            noise_handshake_hash: RedactedArray(hash),
+            connection_id: conn_id,
+            session_generation: 1,
+            challenge: RedactedArray(challenge),
+            expires_at_ms: now_ms.saturating_add(30_000),
+            signature: RedactedBytes(Vec::new()),
+        };
+        let transcript = auth_signing_transcript(&auth).unwrap();
+        auth.signature = RedactedBytes(device_identity.sign(&transcript).unwrap().to_vec());
+        let (handle, session, _cancel) = hub
+            .finish_auth_handshake(HostMode::Normal, pending, &auth, &challenge, now_ms)
+            .unwrap();
+        out.push((handle, session));
+    }
+    (hub, out)
+}
+
+#[cfg(feature = "test-support")]
+pub fn handshake_hub_and_session_for_test(
+    scope: &str,
+    allowed_project_ids: Vec<String>,
+    now_ms: u64,
+) -> (
+    EncryptedRemoteSessionHub,
+    RemoteChannelHandle,
+    VerifiedRemoteSession,
+) {
+    let (hub, mut sessions) =
+        handshake_hub_and_sessions_for_test(&[("dev-test", scope, allowed_project_ids)], now_ms);
+    let (handle, session) = sessions.pop().unwrap();
     (hub, handle, session)
 }
 
@@ -3396,6 +4453,309 @@ pub fn handshake_session_for_test(
     allowed_project_ids: Vec<String>,
 ) -> VerifiedRemoteSession {
     handshake_hub_and_session_for_test(scope, allowed_project_ids, 1_000).2
+}
+
+#[cfg(feature = "test-support")]
+pub fn restarted_hub_for_test(
+    db: &af_desk_db::migrate::DeskDb,
+    host_id: &str,
+    host_key_epoch: u64,
+    now_ms: u64,
+) -> EncryptedRemoteSessionHub {
+    let registry = DeviceApprovalRegistry::new(host_id.to_owned(), host_key_epoch).unwrap();
+    let issuer = ResumptionTicketIssuer::new(
+        host_id.to_owned(),
+        ResumptionTicketKey::generate().unwrap(),
+        af_protocol::REMOTE_RESUMPTION_TICKET_TTL_SECS,
+    )
+    .unwrap();
+    let mut hub = EncryptedRemoteSessionHub::new(
+        EncryptedRemoteConfig::opt_in_enabled(host_id, host_key_epoch),
+        registry,
+        issuer,
+    );
+    hub.hydrate_from_durable_store(db, now_ms).unwrap();
+    hub
+}
+
+#[cfg(feature = "test-support")]
+pub struct RemoteWorkTestCluster {
+    pub host_id: String,
+    pub host_key_epoch: u64,
+    pub hub: EncryptedRemoteSessionHub,
+    pub qa_session: VerifiedRemoteSession,
+    pub worker_session: VerifiedRemoteSession,
+    pub cloud_session: VerifiedRemoteSession,
+    pub owner_device_id: String,
+    pub qa_node_id: String,
+    pub worker_node_id: String,
+    pub cloud_node_id: String,
+    host_identity: af_remote_secure::IdentityKeypair,
+    owner_identity: af_remote_secure::IdentityKeypair,
+    qa_identity: af_remote_secure::IdentityKeypair,
+    worker_identity: af_remote_secure::IdentityKeypair,
+    cloud_identity: af_remote_secure::IdentityKeypair,
+}
+
+#[cfg(feature = "test-support")]
+impl RemoteWorkTestCluster {
+    pub fn setup(
+        db: &af_desk_db::migrate::DeskDb,
+        host_id: &str,
+        project_id: &str,
+        now_ms: u64,
+    ) -> Self {
+        use af_protocol::{
+            ApprovedDeviceRecord, KeyProtectionLevel, REMOTE_PROTOCOL_VERSION, RedactedArray,
+            RedactedBytes,
+        };
+        use af_remote_secure::{HostPin, IdentityKeypair, NoiseInitiator, auth_signing_transcript};
+
+        let host_noise = NoiseStaticKeypair::generate().unwrap();
+        let host_identity = IdentityKeypair::generate().unwrap();
+        let owner_noise = NoiseStaticKeypair::generate().unwrap();
+        let owner_identity = IdentityKeypair::generate().unwrap();
+        let qa_noise = NoiseStaticKeypair::generate().unwrap();
+        let qa_identity = IdentityKeypair::generate().unwrap();
+        let worker_noise = NoiseStaticKeypair::generate().unwrap();
+        let worker_identity = IdentityKeypair::generate().unwrap();
+        let cloud_noise = NoiseStaticKeypair::generate().unwrap();
+        let cloud_identity = IdentityKeypair::generate().unwrap();
+
+        let owner_device_id = "dev-owner-4291".to_owned();
+        let qa_node_id = "dev-mac-qa".to_owned();
+        let worker_node_id = "dev-mac-worker".to_owned();
+        let cloud_node_id = "dev-cloud-web".to_owned();
+
+        db.ensure_remote_host_identity(
+            host_id,
+            1,
+            Some(host_identity.public_key().as_bytes()),
+            Some(host_noise.public_key()),
+            now_ms,
+        )
+        .unwrap();
+
+        let make_rec =
+            |device_id: &str,
+             scope: &str,
+             id_key: &IdentityKeypair,
+             noise_key: &NoiseStaticKeypair| ApprovedDeviceRecord {
+                device_id: device_id.to_owned(),
+                device_key_epoch: 1,
+                device_identity_pubkey: RedactedArray(*id_key.public_key().as_bytes()),
+                device_noise_pubkey: RedactedArray(*noise_key.public_key()),
+                key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+                permission_scope: scope.to_owned(),
+                can_approve_enrollments: false,
+                project_scope_restricted: true,
+                allowed_project_ids: vec![project_id.to_owned()],
+                approved_by: "qr:4291".to_owned(),
+                approved_at_ms: now_ms.saturating_sub(1_000),
+                expires_at_ms: None,
+                revoked_at_ms: None,
+            };
+
+        db.upsert_approved_remote_device(
+            host_id,
+            &make_rec(
+                &owner_device_id,
+                REMOTE_SCOPE_DESKTOP_ATTACH,
+                &owner_identity,
+                &owner_noise,
+            ),
+            now_ms,
+        )
+        .unwrap();
+        db.upsert_approved_remote_device(
+            host_id,
+            &make_rec(&qa_node_id, REMOTE_SCOPE_QA_NODE, &qa_identity, &qa_noise),
+            now_ms,
+        )
+        .unwrap();
+        db.upsert_approved_remote_device(
+            host_id,
+            &make_rec(
+                &worker_node_id,
+                REMOTE_SCOPE_WORKER_BUILD,
+                &worker_identity,
+                &worker_noise,
+            ),
+            now_ms,
+        )
+        .unwrap();
+        db.upsert_approved_remote_device(
+            host_id,
+            &make_rec(
+                &cloud_node_id,
+                REMOTE_SCOPE_CLOUD_WEB_CHECK,
+                &cloud_identity,
+                &cloud_noise,
+            ),
+            now_ms,
+        )
+        .unwrap();
+
+        let registry = DeviceApprovalRegistry::new(host_id.to_owned(), 1).unwrap();
+        let issuer = ResumptionTicketIssuer::new(
+            host_id.to_owned(),
+            ResumptionTicketKey::generate().unwrap(),
+            af_protocol::REMOTE_RESUMPTION_TICKET_TTL_SECS,
+        )
+        .unwrap();
+        let mut hub = EncryptedRemoteSessionHub::new(
+            EncryptedRemoteConfig::opt_in_enabled(host_id, 1),
+            registry,
+            issuer,
+        );
+        hub.hydrate_from_durable_store(db, now_ms).unwrap();
+
+        let handshake = |hub: &mut EncryptedRemoteSessionHub,
+                         dev_id: &str,
+                         dev_id_key: &IdentityKeypair,
+                         dev_noise_key: &NoiseStaticKeypair,
+                         sid_byte: u8,
+                         conn_id: &str| {
+            let pin = HostPin::new(
+                host_id.to_owned(),
+                1,
+                host_identity.public_key(),
+                *host_noise.public_key(),
+            )
+            .unwrap();
+            let mut init = NoiseInitiator::new(dev_noise_key, pin).unwrap();
+            let msg1 = init.write_msg1().unwrap();
+            let sid = [sid_byte; REMOTE_SESSION_ID_LEN];
+            let pending = hub
+                .begin_handshake(
+                    HostMode::Normal,
+                    &host_noise,
+                    &msg1,
+                    sid,
+                    conn_id.to_owned(),
+                    now_ms / 1_000,
+                    RekeyPolicy::default(),
+                )
+                .unwrap();
+            let (_ct, hash) = init
+                .read_msg2(
+                    &pending.msg2,
+                    sid,
+                    1,
+                    now_ms / 1_000,
+                    RekeyPolicy::default(),
+                )
+                .unwrap();
+            let challenge = [sid_byte.wrapping_add(1); REMOTE_CHALLENGE_LEN];
+            let mut auth = RemoteAuthPayload {
+                protocol_version: REMOTE_PROTOCOL_VERSION,
+                host_id: host_id.to_owned(),
+                host_key_epoch: 1,
+                device_id: dev_id.to_owned(),
+                device_key_epoch: 1,
+                noise_handshake_hash: RedactedArray(hash),
+                connection_id: conn_id.to_owned(),
+                session_generation: 1,
+                challenge: RedactedArray(challenge),
+                expires_at_ms: now_ms.saturating_add(60_000),
+                signature: RedactedBytes(Vec::new()),
+            };
+            let tx = auth_signing_transcript(&auth).unwrap();
+            auth.signature = RedactedBytes(dev_id_key.sign(&tx).unwrap().to_vec());
+            hub.finish_auth_handshake(HostMode::Normal, pending, &auth, &challenge, now_ms)
+                .unwrap()
+                .1
+        };
+
+        let qa_session = handshake(
+            &mut hub,
+            &qa_node_id,
+            &qa_identity,
+            &qa_noise,
+            0x41,
+            "conn-qa-4291",
+        );
+        let worker_session = handshake(
+            &mut hub,
+            &worker_node_id,
+            &worker_identity,
+            &worker_noise,
+            0x42,
+            "conn-worker-4291",
+        );
+        let cloud_session = handshake(
+            &mut hub,
+            &cloud_node_id,
+            &cloud_identity,
+            &cloud_noise,
+            0x43,
+            "conn-cloud-4291",
+        );
+
+        Self {
+            host_id: host_id.to_owned(),
+            host_key_epoch: 1,
+            hub,
+            qa_session,
+            worker_session,
+            cloud_session,
+            owner_device_id,
+            qa_node_id,
+            worker_node_id,
+            cloud_node_id,
+            host_identity,
+            owner_identity,
+            qa_identity,
+            worker_identity,
+            cloud_identity,
+        }
+    }
+
+    pub fn sign_plan(&self, plan: &mut af_protocol::hybrid_worker::OwnerApprovedPlan) {
+        let tx = af_protocol::hybrid_worker::owner_approved_plan_signing_transcript(plan).unwrap();
+        plan.signature =
+            af_protocol::RedactedBytes(self.owner_identity.sign(&tx).unwrap().to_vec());
+    }
+
+    pub fn sign_lease(&self, lease: &mut af_protocol::hybrid_worker::WorkerTaskLease) {
+        let tx = af_protocol::hybrid_worker::worker_task_lease_signing_transcript(lease).unwrap();
+        lease.pm_host_signature =
+            af_protocol::RedactedBytes(self.host_identity.sign(&tx).unwrap().to_vec());
+    }
+
+    pub fn sign_qa_caps(&self, caps: &mut af_protocol::hybrid_worker::SignedWorkerCapabilities) {
+        let tx = af_protocol::hybrid_worker::worker_capabilities_signing_transcript(caps).unwrap();
+        caps.signature = af_protocol::RedactedBytes(self.qa_identity.sign(&tx).unwrap().to_vec());
+    }
+
+    pub fn sign_worker_caps(
+        &self,
+        caps: &mut af_protocol::hybrid_worker::SignedWorkerCapabilities,
+    ) {
+        let tx = af_protocol::hybrid_worker::worker_capabilities_signing_transcript(caps).unwrap();
+        caps.signature =
+            af_protocol::RedactedBytes(self.worker_identity.sign(&tx).unwrap().to_vec());
+    }
+
+    pub fn sign_cloud_caps(&self, caps: &mut af_protocol::hybrid_worker::SignedCloudCapabilities) {
+        let tx = af_protocol::hybrid_worker::cloud_capabilities_signing_transcript(caps).unwrap();
+        caps.signature =
+            af_protocol::RedactedBytes(self.cloud_identity.sign(&tx).unwrap().to_vec());
+    }
+
+    pub fn sign_cloud_plan(&self, plan: &mut af_protocol::hybrid_worker::OwnerApprovedCloudPlan) {
+        let tx =
+            af_protocol::hybrid_worker::owner_approved_cloud_plan_signing_transcript(plan).unwrap();
+        plan.signature =
+            af_protocol::RedactedBytes(self.owner_identity.sign(&tx).unwrap().to_vec());
+    }
+
+    pub fn sign_cloud_lease(&self, lease: &mut af_protocol::hybrid_worker::CloudWebTaskLease) {
+        let tx =
+            af_protocol::hybrid_worker::cloud_web_task_lease_signing_transcript(lease).unwrap();
+        lease.pm_host_signature =
+            af_protocol::RedactedBytes(self.host_identity.sign(&tx).unwrap().to_vec());
+    }
 }
 
 #[cfg(test)]
@@ -5147,6 +6507,111 @@ mod tests {
 
         fx.hub.rollback_open_ws_stream(&session, 10_000);
         assert_eq!(fx.hub.open_stream_count(&session), 0);
+    }
+
+    #[test]
+    fn qa_node_route_allowlist_matches_real_job_lifecycle_and_rejects_speculative_paths() {
+        for (method, path) in [
+            (Method::GET, "/api/health"),
+            (Method::HEAD, "/api/health"),
+            (Method::POST, "/api/qa-node/register"),
+            (Method::POST, "/api/qa-node/heartbeat"),
+            (Method::POST, "/api/qa-node/claim"),
+            (Method::POST, "/api/qa-node/started"),
+            (Method::POST, "/api/qa-node/report"),
+            (Method::POST, "/api/qa-node/cancel-ack"),
+            (Method::POST, "/api/qa-node/release"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/1/heartbeat"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/1/started"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/1/report"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/1/cancel-ack"),
+            (Method::POST, "/api/qa-node/jobs/req-1/ios/2/release"),
+            (
+                Method::PUT,
+                "/api/qa-node/jobs/req-1/android/1/artifacts/shot-1.png",
+            ),
+            (
+                Method::PUT,
+                "/api/qa-node/jobs/req-1/ios/3/artifacts/summary.json",
+            ),
+        ] {
+            assert!(
+                check_remote_route_policy(&method, path, REMOTE_SCOPE_QA_NODE).is_ok(),
+                "expected {method} {path} allowed for qa:node"
+            );
+            for other_scope in [
+                REMOTE_SCOPE_MOBILE_READONLY,
+                REMOTE_SCOPE_MOBILE_STANDARD,
+                REMOTE_SCOPE_DESKTOP_ATTACH,
+                REMOTE_SCOPE_WORKER_BUILD,
+            ] {
+                if path == "/api/health" {
+                    continue;
+                }
+                let err = check_remote_route_policy(&method, path, other_scope).unwrap_err();
+                assert_eq!(
+                    err.error_code(),
+                    ENCRYPTED_REMOTE_FORBIDDEN_ROUTE_CODE,
+                    "expected {method} {path} denied for {other_scope}"
+                );
+            }
+        }
+
+        for (method, path) in [
+            (Method::GET, "/api/qa-node/status"),
+            (Method::POST, "/api/qa-node/status"),
+            (Method::GET, "/api/qa-node/capabilities"),
+            (Method::POST, "/api/qa-node/capabilities"),
+            (Method::GET, "/api/qa-node/register"),
+            (Method::GET, "/api/qa-node/heartbeat"),
+            (Method::GET, "/api/qa-node/claim"),
+            (Method::GET, "/api/qa-node/jobs"),
+            (Method::POST, "/api/qa-node/jobs"),
+            (Method::GET, "/api/qa-node/leases"),
+            (Method::POST, "/api/qa-node/leases"),
+            (Method::GET, "/api/qa-node/requests"),
+            (Method::POST, "/api/qa-node/requests"),
+            (Method::GET, "/api/qa-node/jobs/req-1"),
+            (Method::PUT, "/api/qa-node/jobs/req-1"),
+            (Method::POST, "/api/qa-node/jobs/req-1/events"),
+            (Method::POST, "/api/qa-node/jobs/req-1/evidence"),
+            (Method::POST, "/api/qa-node/jobs/req-1/result"),
+            (Method::POST, "/api/qa-node/jobs/req-1/complete"),
+            (Method::POST, "/api/qa-node/jobs/req-1/fail"),
+            (Method::POST, "/api/qa-node/jobs/req-1/ack"),
+            (Method::GET, "/api/qa-node/jobs/req-1/android/1/report"),
+            (Method::PUT, "/api/qa-node/jobs/req-1/android/1/report"),
+            (
+                Method::POST,
+                "/api/qa-node/jobs/req-1/android/1/artifacts/shot-1.png",
+            ),
+            (
+                Method::GET,
+                "/api/qa-node/jobs/req-1/android/1/artifacts/shot-1.png",
+            ),
+            (Method::POST, "/api/qa-node/jobs/req-1/linux/1/started"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/0/started"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/01/started"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/+1/started"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/-1/started"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/abc/started"),
+            (
+                Method::PUT,
+                "/api/qa-node/jobs/req-1/android/1/artifacts/sub/nested.png",
+            ),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/1/unknown"),
+            (Method::POST, "/api/health"),
+            (Method::GET, "/api/projects"),
+            (Method::GET, "/api/qa/requests"),
+            (Method::POST, "/api/qa/requests/req-1/approve"),
+        ] {
+            let err = check_remote_route_policy(&method, path, REMOTE_SCOPE_QA_NODE).unwrap_err();
+            assert_eq!(
+                err.error_code(),
+                ENCRYPTED_REMOTE_FORBIDDEN_ROUTE_CODE,
+                "expected {method} {path} denied for qa:node"
+            );
+        }
     }
 
     #[test]

@@ -295,7 +295,8 @@ fun AgentFlowAppShell(
                     available = state.available,
                     activeDeviceName = state.activeSurface?.displayName
                         ?.takeIf { it.isNotBlank() }
-                        ?.takeIf { state.available && state.surfaces.isNotEmpty() },
+                        ?.takeIf { state.available && state.surfaces.isNotEmpty() }
+                        ?.let { com.agentflow.mobile.core.model.formatLiveSurfaceDisplayName(it) },
                 )
             }
             .distinctUntilChanged()
@@ -971,6 +972,9 @@ fun AgentFlowAppShell(
         null
     }
     val overviewBindings = SessionOverviewBindings(
+        sessionStatusLabel = projectSessionState.session
+            ?.takeIf { activeSessionId != null && it.sessionId == activeSessionId }
+            ?.statusLabelKo,
         data = sessionOverviewState.data.takeIf { activeSessionId != null && it.sessionId == activeSessionId }
             ?: com.agentflow.mobile.core.model.SessionOverviewData(),
         workItems = if (activeSessionId != null && projectSessionState.sessionId == activeSessionId) {
@@ -1921,14 +1925,14 @@ fun AgentFlowAppShell(
                                 SessionCompactAction(
                                     enabled = canMutateSession && projectSessionState.session != null,
                                     blockedReason = sessionActionBlockedReason,
-                                    isCompacting = sessionParityState.isCompacting,
-                                    noticeMessage = sessionParityState.noticeMessage,
-                                    errorMessage = sessionParityState.compactError,
+                                    isCompacting = projectSessionState.compaction.phase == com.agentflow.mobile.viewmodel.SessionCompactionPhase.BUSY,
+                                    noticeMessage = null,
+                                    errorMessage = null,
                                     showNotices = false,
                                     onCompact = {
-                                        sessionParityViewModel.compactSession {
-                                            projectSessionViewModel.refresh()
-                                        }
+                                        projectSessionViewModel.requestManualCompact(
+                                            writable = canMutateSession,
+                                        )
                                     },
                                 )
                             },
@@ -1936,9 +1940,16 @@ fun AgentFlowAppShell(
                                 SessionCompactNotices(
                                     enabled = canMutateSession && projectSessionState.session != null,
                                     blockedReason = sessionActionBlockedReason,
-                                    noticeMessage = sessionParityState.noticeMessage,
-                                    errorMessage = sessionParityState.compactError,
+                                    noticeMessage = null,
+                                    errorMessage = null,
                                 )
+                            },
+                            onRetryCompact = {
+                                if (canMutateSession && !sessionOffline && projectSessionState.session != null) {
+                                    projectSessionViewModel.retryCompaction(
+                                        writable = canMutateSession,
+                                    )
+                                }
                             },
                             swarmPlanSlot = if (
                                 pmSessionProjectId != null &&
@@ -2098,6 +2109,7 @@ fun AgentFlowAppShell(
                                         onOpenKind = { liveSurfaceViewModel.openKind(it) },
                                         onOpenPicker = liveSurfaceViewModel::switchToPicker,
                                         onStopSurface = liveSurfaceViewModel::stopSurface,
+                                        onShutdownDevice = liveSurfaceViewModel::shutdownDevice,
                                     )
                                     if (liveSurfaceCapabilities.isReported && liveSurfaceState.pickerOpen) {
                                         com.agentflow.mobile.ui.components.LiveSurfacePickerSheet(
@@ -2249,10 +2261,8 @@ fun AgentFlowAppShell(
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         onSelectCategory = botCatalogViewModel::selectCategory,
                         onRetry = botCatalogViewModel::load,
-                        onToggleBotPaused = botCatalogViewModel::toggleBotPaused,
                         onOpenBot = { botId -> push(AppDestination.BotThread(botId)) },
                         onBack = ::pop,
-                        onDeleteBot = botCatalogViewModel::deleteBot,
                         onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.BotCatalog),
                     )
                 }
@@ -2281,10 +2291,11 @@ fun AgentFlowAppShell(
                         onCreateRoutine = schedulesViewModel::createRoutine,
                         onUpdateRoutine = schedulesViewModel::updateRoutine,
                         onToggleRoutinePaused = schedulesViewModel::toggleRoutinePaused,
-                        onDeleteRoutine = schedulesViewModel::deleteRoutine,
+                        onDeleteRoutine = { botId, routineId -> schedulesViewModel.deleteRoutine(botId, routineId) },
                         onRunRoutineNow = schedulesViewModel::runRoutineNow,
                         onOpenBot = { botId -> push(AppDestination.BotThread(botId)) },
                         onBack = ::pop,
+                        onDeleteRoutineWithDone = schedulesViewModel::deleteRoutine,
                     )
                 }
                 entry<AppDestination.HealthStudio> {
@@ -2591,6 +2602,11 @@ fun AgentFlowAppShell(
                     val onDeleteRoutine = remember(botLiveViewModel, key.botId) {
                         { routineId: String -> botLiveViewModel.deleteRoutine(key.botId, routineId) }
                     }
+                    val onDeleteRoutineWithDone = remember(botLiveViewModel, key.botId) {
+                        { routineId: String, onDone: () -> Unit ->
+                            botLiveViewModel.deleteRoutine(key.botId, routineId, onDone)
+                        }
+                    }
                     val onRunRoutineNow = remember(botLiveViewModel, key.botId) {
                         { routineId: String -> botLiveViewModel.runRoutineNow(key.botId, routineId) }
                     }
@@ -2682,6 +2698,7 @@ fun AgentFlowAppShell(
                         onCreateRoutine = onCreateRoutine,
                         onUpdateRoutine = onUpdateRoutine,
                         onDeleteRoutine = onDeleteRoutine,
+                        onDeleteRoutineWithDone = onDeleteRoutineWithDone,
                         onRunRoutineNow = onRunRoutineNow,
                         onResolveWorkflowHandoff = onResolveWorkflowHandoff,
                         qaRequests = botQaRequests,

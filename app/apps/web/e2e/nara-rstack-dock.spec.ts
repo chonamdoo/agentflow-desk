@@ -108,23 +108,41 @@ test("nara rstack header width, dock width alignment, live browser pip flow, and
     animations: "disabled",
   });
 
-  for (const width of [1023, 1100, 1180] as const) {
-    await page.setViewportSize({ width, height: 844 });
-    await page.waitForTimeout(150);
-    const geometry = await page.evaluate(() => {
-      const el = document.querySelector('[data-part="dock"]');
+  const measureDock = async (selector: string) =>
+    page.evaluate((sel) => {
+      const el = document.querySelector(sel);
       const parent = el?.parentElement;
       if (!el || !parent) return null;
       const d = el.getBoundingClientRect();
       const p = parent.getBoundingClientRect();
+      const ps = getComputedStyle(parent);
+      const parentContentWidth =
+        p.width - (parseFloat(ps.paddingLeft) || 0) - (parseFloat(ps.paddingRight) || 0);
       return {
         dockWidth: d.width,
         dockRight: d.right,
-        parentWidth: p.width,
+        parentWidth: parentContentWidth,
         innerWidth: window.innerWidth,
         overflowX: document.documentElement.scrollWidth - window.innerWidth,
       };
-    });
+    }, selector);
+
+  const checkDockGeometry = async (width: number, selector: string) => {
+    await expect
+      .poll(
+        async () => {
+          const g = await measureDock(selector);
+          if (!g) return false;
+          return (
+            g.dockRight <= g.innerWidth + 1 &&
+            Math.abs(g.dockWidth - g.parentWidth) <= 1 &&
+            g.overflowX <= 0
+          );
+        },
+        { message: `dock geometry settled at ${width}px` },
+      )
+      .toBe(true);
+    const geometry = await measureDock(selector);
     expect(geometry, `dock geometry at ${width}px`).toBeTruthy();
     if (geometry) {
       expect(geometry.dockRight, `dock not clipped at ${width}px`).toBeLessThanOrEqual(
@@ -136,7 +154,26 @@ test("nara rstack header width, dock width alignment, live browser pip flow, and
       ).toBeLessThanOrEqual(1);
       expect(geometry.overflowX, `zero horizontal overflow at ${width}px`).toBeLessThanOrEqual(0);
     }
-  }
+  };
+
+  await page.setViewportSize({ width: 1023, height: 844 });
+  await expect(page.locator('[data-part="dock"]')).toHaveCount(0);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+    "zero horizontal overflow when folded at 1023px",
+  ).toBeLessThanOrEqual(0);
+  await page.getByRole("button", { name: /^(오른쪽 패널 토글|Toggle right panel)$/ }).click();
+  await expect(page.getByTestId("right-sheet")).toBeVisible();
+  await checkDockGeometry(1023, '[data-testid="right-sheet"] [data-part="dock"]');
+
+  await page.setViewportSize({ width: 1100, height: 844 });
+  await expect(page.getByTestId("right-sheet")).toBeVisible();
+  await checkDockGeometry(1100, '[data-testid="right-sheet"] [data-part="dock"]');
+
+  await page.setViewportSize({ width: 1180, height: 844 });
+  await expect(page.getByTestId("right-sheet")).toHaveCount(0);
+  await expect(page.locator('[data-part="dock"]').first()).toBeVisible();
+  await checkDockGeometry(1180, '[data-part="dock"]');
 
   await page.setViewportSize({ width: 1100, height: 844 });
   await page.waitForTimeout(150);
@@ -247,7 +284,7 @@ test("nara rstack header width, dock width alignment, live browser pip flow, and
   await expect(pip).toHaveCount(0);
 
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.getByRole("button", { name: /^(Close panel|패널 닫기)$/ }).click();
+  await page.getByRole("button", { name: /^(오른쪽 패널 토글|Toggle right panel)$/ }).click();
   await page.getByTestId("nara-overview-toggle-changes").click();
   await expect(page.getByText("nara-check-7.txt")).toBeVisible();
   await expect(page.getByText("nara-check-11.txt")).toBeVisible();

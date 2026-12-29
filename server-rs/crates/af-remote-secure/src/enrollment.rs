@@ -1080,6 +1080,46 @@ pub fn verify_dual_signed_plan_and_lease(
     Ok(())
 }
 
+pub fn verify_dual_signed_cloud_plan_and_lease(
+    owner_pub: &IdentityPublicKey,
+    pm_pub: &IdentityPublicKey,
+    plan: &af_protocol::hybrid_worker::OwnerApprovedCloudPlan,
+    lease: &af_protocol::hybrid_worker::CloudWebTaskLease,
+    expected_project_id: &str,
+    current_estop_epoch: u64,
+    now_ms: u64,
+) -> Result<(), DualSignatureError> {
+    if owner_pub.ct_eq(pm_pub) {
+        return Err(DualSignatureError::OwnerEqualsPm);
+    }
+    plan.enforce_lease_within_plan(lease, expected_project_id, current_estop_epoch, now_ms)
+        .map_err(|err| match err {
+            HybridWorkerError::PlanProjectMismatch => DualSignatureError::ProjectMismatch,
+            HybridWorkerError::EstopEpochMismatch { .. } => DualSignatureError::EstopEpochMismatch,
+            HybridWorkerError::PlanIdMismatch => DualSignatureError::PlanIdMismatch,
+            HybridWorkerError::PlanShaMismatch => DualSignatureError::PlanShaMismatch,
+            HybridWorkerError::CommitShaMismatch => DualSignatureError::CommitShaMismatch,
+            HybridWorkerError::LeaseExceedsPlanExpiry { .. } => {
+                DualSignatureError::LeaseExceedsPlanExpiry
+            }
+            HybridWorkerError::CloudExecutorNotApprovedForPlan(_) => {
+                DualSignatureError::ExecutorNotApproved
+            }
+            _ => DualSignatureError::PlanOrLeaseInvalid,
+        })?;
+    let plan_tx = af_protocol::hybrid_worker::owner_approved_cloud_plan_signing_transcript(plan)
+        .map_err(|_| DualSignatureError::PlanTranscriptInvalid)?;
+    owner_pub
+        .verify(&plan_tx, plan.signature.as_slice())
+        .map_err(|_| DualSignatureError::PlanSignatureInvalid)?;
+    let lease_tx = af_protocol::hybrid_worker::cloud_web_task_lease_signing_transcript(lease)
+        .map_err(|_| DualSignatureError::LeaseTranscriptInvalid)?;
+    pm_pub
+        .verify(&lease_tx, lease.pm_host_signature.as_slice())
+        .map_err(|_| DualSignatureError::LeaseSignatureInvalid)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceIntegrityError {
     InvalidHeader,

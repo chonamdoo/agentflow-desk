@@ -70,12 +70,13 @@ import { useProject, useSession } from "@/lib/queries";
 import { runnerStatusText } from "@/lib/runner-status";
 import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
 import { isWorkSession } from "@/lib/session-filter";
-import { hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
+import { hasOverviewPanel, hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
-import { resolveRightPanelLayout, useLayoutStore } from "@/stores/layout";
+import { useLayoutStore } from "@/stores/layout";
+import { resolveWorkspacePaneLayout, useLiveSurfaceStore } from "@/stores/live-surface";
 import { useUiStore } from "@/stores/ui";
 import { DeleteSessionDialog } from "./delete-session-dialog";
 import { EverydayPromoteMenu } from "./promote-everyday";
@@ -194,13 +195,34 @@ export function ThreadHeader({
   const viewport = useViewport();
   const viewportWidth = useWindowWidth();
   const { t } = useI18n();
-  const rightPanelLayout = resolveRightPanelLayout({
+  const liveMirrorOpen = useLiveSurfaceStore((s) => s.open);
+  const liveMirrorSessionId = useLiveSurfaceStore((s) => s.sessionId);
+  const liveMirrorWidth = useLiveSurfaceStore((s) => s.panelWidth);
+  const sidebarForceExpanded = useLiveSurfaceStore((s) => s.sidebarForceExpanded);
+  const keepRightInlineAfterMirror = useLiveSurfaceStore((s) => s.keepRightInlineAfterMirror);
+  const liveMirrorActive = Boolean(
+    liveMirrorOpen && liveMirrorSessionId === session.id,
+  );
+  const hasDetailsPanel = hasRightPanel(session) || (!hideProjectMenu && hasSessionPanel(session));
+  const canTogglePanel =
+    hasDetailsPanel ||
+    hasOverviewPanel(session) ||
+    layout.sideChat?.parentSessionId === session.id;
+  const { rightPanelLayout } = resolveWorkspacePaneLayout({
     viewportWidth,
+    isPhone: viewport.phone,
     inlineSidebar: !viewport.drawerNav,
-    sidebarCollapsed: viewport.railNav || layout.sidebarCollapsed,
-    sidebarWidth: layout.sidebarWidth,
-    requestedRightWidth: layout.rightWidth,
+    railNav: viewport.railNav,
+    sidebarCollapsed: layout.sidebarCollapsed,
+    sidebarForceExpanded,
+    savedSidebarWidth: layout.sidebarWidth,
     sheetPanels: viewport.sheetPanels,
+    hasRightPanel: canTogglePanel,
+    rightOpen: layout.rightOpen,
+    requestedRightWidth: layout.rightWidth,
+    liveMirrorActive,
+    requestedMirrorWidth: liveMirrorWidth,
+    keepRightInlineAfterMirror,
   });
   const panelOpen = rightPanelLayout.mode === "sheet" ? layout.rightSheetOpen : layout.rightOpen;
   const togglePanel = useToggleRightPanel();
@@ -223,8 +245,6 @@ export function ThreadHeader({
   const [archiveOpen, setArchiveOpen] = useState(false);
 
   const everyday = isEverydaySession(session);
-  const hasDetailsPanel = hasRightPanel(session) || (!hideProjectMenu && hasSessionPanel(session));
-  const canTogglePanel = hasDetailsPanel || layout.sideChat?.parentSessionId === session.id;
   const projectMenu = !hideProjectMenu && session.role !== "orchestrator" ? project : undefined;
   const trimmedTitle = session.title?.trim();
   const normalizedTitle =
@@ -243,7 +263,6 @@ export function ThreadHeader({
       : session.role === "pm"
         ? (project?.name ?? t("role.pm"))
         : normalizedPurpose;
-  const statusLabel = `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`;
   const connectionText =
     socket === "closed"
       ? t("ambient.offline")
@@ -431,7 +450,6 @@ export function ThreadHeader({
                   {runnerStatusText(socket, runner).label}
                 </span>
               </span>
-              <span className="text-[length:var(--t-3xs)] text-[var(--fg3)]">{statusLabel}</span>
             </DropdownMenuLabel>
             <div className="px-[var(--s2u)] pb-[var(--s1_5u)] text-[length:var(--t-2xs)]">
               <TodayUsageLink

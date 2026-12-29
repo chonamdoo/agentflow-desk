@@ -522,6 +522,68 @@ class BotParityMappersAndReposTest {
     }
 
     @Test
+    fun flexibleDaysOfWeekDecodesStringsAndIntsAndUpdateOmitsUnchangedFields() = runTest {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val fromStrings = json.decodeFromString(
+            BotRoutineDto.serializer(),
+            """{"routineId":"rt-s","daysOfWeek":["fri","mon","wed","sun","일","7"]}""",
+        )
+        assertEquals(listOf(0, 1, 3, 5), fromStrings.daysOfWeek)
+
+        val fromInts = json.decodeFromString(
+            BotRoutineDto.serializer(),
+            """{"routineId":"rt-i","daysOfWeek":[5,1,3,7]}""",
+        )
+        assertEquals(listOf(0, 1, 3, 5), fromInts.daysOfWeek)
+
+        val hostRepo = FakeHostRepository()
+        var capturedPatch: PatchBotRoutineRequestDto? = null
+        val api = object : StubApiService() {
+            override suspend fun patchBotRoutine(
+                botId: String,
+                routineId: String,
+                request: PatchBotRoutineRequestDto,
+            ): Response<PatchBotRoutineResponseDto> {
+                capturedPatch = request
+                return Response.success(
+                    PatchBotRoutineResponseDto(
+                        routineId = routineId,
+                        botId = botId,
+                        paused = true,
+                        state = "paused",
+                    ),
+                )
+            }
+        }
+        val ops = BotOperationsRepositoryImpl(hostRepo, api)
+        ops.updateRoutine(
+            botId = "bot-1",
+            routineId = "rt-1",
+            spec = RoutineWriteSpec(
+                title = "제목만 변경",
+                promptMd = "지침 유지",
+                scheduleMode = "interval",
+                timeOfDay = null,
+                cron = null,
+                timezone = "Asia/Seoul",
+                paused = false,
+                includePaused = false,
+                includeSchedule = false,
+                includeTimezone = false,
+                includeDeepDrill = false,
+            ),
+        ).getOrThrow()
+        assertEquals(null, capturedPatch?.paused)
+        assertEquals(null, capturedPatch?.scheduleMode)
+        assertEquals(null, capturedPatch?.timeOfDay)
+        assertEquals(null, capturedPatch?.daysOfWeek)
+        assertEquals(null, capturedPatch?.dayOfMonth)
+        assertEquals(null, capturedPatch?.cron)
+        assertEquals(null, capturedPatch?.timezone)
+        assertEquals(null, capturedPatch?.deepDrill)
+    }
+
+    @Test
     fun loadBotDetailKeepsSurvivingRunsAndMetadataWhenOneParallelStepFails() = runTest {
         val hostRepo = FakeHostRepository()
         val api = object : StubApiService() {

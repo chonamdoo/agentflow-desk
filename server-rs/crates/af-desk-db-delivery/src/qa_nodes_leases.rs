@@ -1310,6 +1310,27 @@ struct BindingEvaluation {
 }
 
 pub const QA_SUMMARY_JSON_ARTIFACT_ID: &str = "summary.json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QaNodeBinding {
+    pub node_id: String,
+    pub session_id: String,
+    pub platforms: Vec<String>,
+    pub project_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct QaNodeAttemptAccess<'a> {
+    pub request_id: &'a str,
+    pub platform: &'a str,
+    pub attempt: i64,
+    pub node_id: &'a str,
+    pub session_id: &'a str,
+    pub allowed_project_ids: &'a [String],
+    pub allowed_platforms: &'a [String],
+    pub require_current_lease_owner: bool,
+    pub expected_lease_id: Option<&'a str>,
+}
 pub const QA_REPORT_ARTIFACT_PREFIX: &str = "report.";
 
 fn verify_attempt_evidence_files(
@@ -3173,6 +3194,47 @@ impl crate::DeliveryDb<'_> {
         })
     }
 
+    pub fn resolve_active_qa_node_by_node_id(
+        &self,
+        node_id: &str,
+    ) -> Result<QaNodeBinding, DbError> {
+        let nid = node_id.trim();
+        if nid.is_empty() {
+            return Err(DbError::Forbidden {
+                code: "qa_node_unauthorized",
+                message: "QA node is not registered".to_string(),
+            });
+        }
+        self.with_conn(|conn| {
+            let row: Option<(String, String, String, String, String)> = conn
+                .query_row(
+                    "SELECT node_id, session_id, state, platforms_json, project_ids_json
+                     FROM qa_nodes WHERE node_id = ?1 LIMIT 1",
+                    [nid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((found_node_id, session_id, state, platforms_raw, projects_raw)) = row else {
+                return Err(DbError::Forbidden {
+                    code: "qa_node_unauthorized",
+                    message: "QA node is not registered".to_string(),
+                });
+            };
+            if state != "active" {
+                return Err(DbError::Forbidden {
+                    code: "qa_node_revoked",
+                    message: "QA node is revoked".to_string(),
+                });
+            }
+            Ok(QaNodeBinding {
+                node_id: found_node_id,
+                session_id,
+                platforms: parse_string_vec(Some(&platforms_raw)),
+                project_ids: parse_string_vec(Some(&projects_raw)),
+            })
+        })
+    }
+
     pub fn verify_qa_node_owns_attempt(
         &self,
         request_id: &str,
@@ -3217,6 +3279,104 @@ impl crate::DeliveryDb<'_> {
                 code: "lease_owner_mismatch",
                 message: "QA attempt is not owned by this QA node".to_string(),
             })
+        })
+    }
+
+    pub fn verify_qa_node_attempt_scope_and_owner(
+        &self,
+        access: &QaNodeAttemptAccess<'_>,
+    ) -> Result<(), DbError> {
+        validate_qa_platform(access.platform)?;
+        validate_qa_attempt_number(access.attempt)?;
+        self.with_conn(|conn| {
+            verify_qa_node_attempt_scope_and_owner_on_conn(conn, access, now_mono_ms())
+        })
+    }
+
+    pub fn record_qa_artifact_if_authorized(
+        &self,
+        input: af_desk_db_core::QaArtifactInput<'_>,
+        access: &QaNodeAttemptAccess<'_>,
+    ) -> Result<Value, DbError> {
+        validate_qa_platform(access.platform)?;
+        validate_qa_attempt_number(access.attempt)?;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let now_mono = now_mono_ms();
+                let now = now_iso();
+                verify_qa_node_attempt_scope_and_owner_on_conn(tx, access, now_mono)?;
+                record_qa_artifact_idempotent_on_tx(tx, &input, &now)
+            })
+        })
+    }
+
+    pub fn verify_qa_node_lease_scope(
+        &self,
+        lease_id: &str,
+        node_id: &str,
+        session_id: &str,
+        allowed_project_ids: &[String],
+        allowed_platforms: &[String],
+    ) -> Result<(), DbError> {
+        let lid = lease_id.trim();
+        if lid.is_empty() {
+            return Err(DbError::Forbidden {
+                code: "lease_owner_mismatch",
+                message: "Authenticated qa:node job actions require a matching leaseId."
+                    .to_string(),
+            });
+        }
+        self.with_conn(|conn| {
+            let _ = resolve_active_node_on_conn(conn, Some(node_id), Some(session_id))?;
+            let active_row: Option<(String, String, Option<String>)> = conn
+                .query_row(
+                    "SELECT r.project_id, a.platform, a.leased_by_node_id
+                     FROM qa_attempts a
+                     JOIN qa_requests r ON r.request_id = a.request_id
+                     WHERE a.lease_id = ?1
+                     LIMIT 1",
+                    [lid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let hist_row: Option<(String, String, String)> = if active_row.is_none() {
+                conn.query_row(
+                    "SELECT r.project_id, l.platform, l.node_id
+                     FROM qa_job_leases l
+                     JOIN qa_requests r ON r.request_id = l.request_id
+                     WHERE l.lease_id = ?1
+                     LIMIT 1",
+                    [lid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            let found = active_row
+                .map(|(p, plat, owner)| (p, plat, owner))
+                .or_else(|| hist_row.map(|(p, plat, owner)| (p, plat, Some(owner))));
+            let Some((project_id, platform, owner)) = found else {
+                return Err(DbError::Forbidden {
+                    code: "lease_owner_mismatch",
+                    message: "No matching QA lease for this QA node".to_string(),
+                });
+            };
+            if !allowed_project_ids.iter().any(|p| p == &project_id)
+                || !allowed_platforms.iter().any(|p| p == &platform)
+            {
+                return Err(DbError::Forbidden {
+                    code: "qa_node_scope_mismatch",
+                    message: "QA lease is outside authenticated qa:node allowlist".to_string(),
+                });
+            }
+            if owner.as_deref() != Some(node_id) {
+                return Err(DbError::Forbidden {
+                    code: "lease_owner_mismatch",
+                    message: "QA lease is not owned by this QA node".to_string(),
+                });
+            }
+            Ok(())
         })
     }
 
@@ -3269,85 +3429,220 @@ impl crate::DeliveryDb<'_> {
         input: af_desk_db_core::QaArtifactInput<'_>,
     ) -> Result<Value, DbError> {
         let now = now_iso();
-        let rid = input.request_id.to_string();
-        let plat = input.platform.to_string();
-        let aid = input.artifact_id.to_string();
-        let rel = input.rel_path.to_string();
-        let sha = input.sha256.to_ascii_lowercase();
-        let attempt = input.attempt;
-        let bytes = input.bytes;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let existing: Option<(String, String, i64)> = tx
-                    .query_row(
-                        "SELECT relative_path, sha256, bytes FROM qa_artifacts
-                         WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 AND artifact_id = ?4
-                         LIMIT 1",
-                        params![rid, plat, attempt, aid],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()?;
-                if let Some((prev_rel, prev_sha, prev_bytes)) = existing {
-                    if prev_sha.eq_ignore_ascii_case(&sha) && prev_bytes == bytes {
-                        return Ok(json!({
-                            "requestId": rid,
-                            "platform": plat,
-                            "attempt": attempt,
-                            "artifactId": aid,
-                            "relativePath": prev_rel,
-                            "sha256": prev_sha.to_ascii_lowercase(),
-                            "bytes": prev_bytes,
-                            "idempotent": true,
-                        }));
-                    }
-                    return Err(DbError::Conflict {
-                        code: "artifact_conflict",
-                        message: "QA artifact already exists with a different digest".to_string(),
-                    });
-                }
-                let by_rel: Option<(String, i64)> = tx
-                    .query_row(
-                        "SELECT sha256, bytes FROM qa_artifacts
-                         WHERE request_id = ?1 AND relative_path = ?2 LIMIT 1",
-                        params![rid, rel],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                if let Some((prev_sha, prev_bytes)) = by_rel {
-                    if prev_sha.eq_ignore_ascii_case(&sha) && prev_bytes == bytes {
-                        return Ok(json!({
-                            "requestId": rid,
-                            "platform": plat,
-                            "attempt": attempt,
-                            "artifactId": aid,
-                            "relativePath": rel,
-                            "sha256": prev_sha.to_ascii_lowercase(),
-                            "bytes": prev_bytes,
-                            "idempotent": true,
-                        }));
-                    }
-                    return Err(DbError::Conflict {
-                        code: "artifact_conflict",
-                        message: "QA artifact path already exists with a different digest"
-                            .to_string(),
-                    });
-                }
-                tx.execute(
-                    "INSERT INTO qa_artifacts (
-                        request_id, platform, attempt, artifact_id, kind, relative_path, sha256, bytes, created_at
-                    ) VALUES (?1, ?2, ?3, ?4, 'evidence', ?5, ?6, ?7, ?8)",
-                    params![rid, plat, attempt, aid, rel, sha, bytes, now],
-                )?;
-                Ok(json!({
-                    "requestId": rid,
-                    "platform": plat,
-                    "attempt": attempt,
-                    "artifactId": aid,
-                    "relativePath": rel,
-                    "sha256": sha,
-                    "bytes": bytes,
-                }))
+                record_qa_artifact_idempotent_on_tx(tx, &input, &now)
             })
         })
     }
+}
+
+fn verify_qa_node_attempt_scope_and_owner_on_conn(
+    conn: &Connection,
+    access: &QaNodeAttemptAccess<'_>,
+    now_mono: i64,
+) -> Result<(), DbError> {
+    let _ = resolve_active_node_on_conn(conn, Some(access.node_id), Some(access.session_id))?;
+    let row: Option<(
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    )> = conn
+        .query_row(
+            "SELECT r.project_id, r.state, r.discarded_at, a.state, a.lease_id,
+                    a.leased_by_node_id, a.lease_expires_mono_ms, a.stop_requested_at
+             FROM qa_attempts a
+             JOIN qa_requests r ON r.request_id = a.request_id
+             WHERE a.request_id = ?1 AND a.platform = ?2 AND a.attempt = ?3
+             LIMIT 1",
+            params![access.request_id, access.platform, access.attempt],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        project_id,
+        req_state,
+        req_discarded_at,
+        state,
+        lease_id,
+        leased_by,
+        lease_expires_mono_ms,
+        stop_requested_at,
+    )) = row
+    else {
+        return Err(DbError::NotFound {
+            code: "qa_attempt_not_found",
+            message: "No matching QA attempt".to_string(),
+        });
+    };
+    if !access.allowed_project_ids.iter().any(|p| p == &project_id) {
+        return Err(DbError::Forbidden {
+            code: "qa_node_scope_mismatch",
+            message: "QA attempt project is outside authenticated qa:node allowlist".to_string(),
+        });
+    }
+    if !access
+        .allowed_platforms
+        .iter()
+        .any(|p| p == access.platform)
+    {
+        return Err(DbError::Forbidden {
+            code: "qa_node_scope_mismatch",
+            message: "QA attempt platform is outside authenticated qa:node allowlist".to_string(),
+        });
+    }
+    if access.require_current_lease_owner {
+        let is_active_state = matches!(state.as_str(), "leased" | "running");
+        let owner_ok = leased_by.as_deref() == Some(access.node_id);
+        let lease_present = lease_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let lease_match = access
+            .expected_lease_id
+            .is_none_or(|expected| lease_id.as_deref() == Some(expected));
+        if !is_active_state || !owner_ok || !lease_present || !lease_match {
+            return Err(DbError::Forbidden {
+                code: "lease_owner_mismatch",
+                message: "QA attempt is not currently leased by this QA node".to_string(),
+            });
+        }
+        if req_state != "approved" || req_discarded_at.is_some() {
+            return Err(DbError::Conflict {
+                code: "qa_request_not_active",
+                message: "QA request is not approved or has been discarded".to_string(),
+            });
+        }
+        if stop_requested_at.is_some() {
+            return Err(DbError::Conflict {
+                code: "stale_lease",
+                message: "QA attempt cancellation has been requested".to_string(),
+            });
+        }
+        if !lease_expires_mono_ms.is_some_and(|exp| exp > now_mono) {
+            return Err(DbError::Conflict {
+                code: "stale_lease",
+                message: "QA attempt lease has expired".to_string(),
+            });
+        }
+        return Ok(());
+    }
+    if leased_by.as_deref() == Some(access.node_id) {
+        return Ok(());
+    }
+    let leased_ever: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM qa_job_leases
+             WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 AND node_id = ?4 LIMIT 1",
+            params![
+                access.request_id,
+                access.platform,
+                access.attempt,
+                access.node_id
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if leased_ever.is_some() {
+        return Ok(());
+    }
+    Err(DbError::Forbidden {
+        code: "lease_owner_mismatch",
+        message: "QA attempt is not owned by this QA node".to_string(),
+    })
+}
+
+fn record_qa_artifact_idempotent_on_tx(
+    tx: &Connection,
+    input: &af_desk_db_core::QaArtifactInput<'_>,
+    now: &str,
+) -> Result<Value, DbError> {
+    let rid = input.request_id;
+    let plat = input.platform;
+    let aid = input.artifact_id;
+    let rel = input.rel_path;
+    let sha = input.sha256.to_ascii_lowercase();
+    let attempt = input.attempt;
+    let bytes = input.bytes;
+    let existing: Option<(String, String, i64)> = tx
+        .query_row(
+            "SELECT relative_path, sha256, bytes FROM qa_artifacts
+             WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 AND artifact_id = ?4
+             LIMIT 1",
+            params![rid, plat, attempt, aid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((prev_rel, prev_sha, prev_bytes)) = existing {
+        if prev_sha.eq_ignore_ascii_case(&sha) && prev_bytes == bytes {
+            return Ok(json!({
+                "requestId": rid,
+                "platform": plat,
+                "attempt": attempt,
+                "artifactId": aid,
+                "relativePath": prev_rel,
+                "sha256": prev_sha.to_ascii_lowercase(),
+                "bytes": prev_bytes,
+                "idempotent": true,
+            }));
+        }
+        return Err(DbError::Conflict {
+            code: "artifact_conflict",
+            message: "QA artifact already exists with a different digest".to_string(),
+        });
+    }
+    let by_rel: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT sha256, bytes FROM qa_artifacts
+             WHERE request_id = ?1 AND relative_path = ?2 LIMIT 1",
+            params![rid, rel],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((prev_sha, prev_bytes)) = by_rel {
+        if prev_sha.eq_ignore_ascii_case(&sha) && prev_bytes == bytes {
+            return Ok(json!({
+                "requestId": rid,
+                "platform": plat,
+                "attempt": attempt,
+                "artifactId": aid,
+                "relativePath": rel,
+                "sha256": prev_sha.to_ascii_lowercase(),
+                "bytes": prev_bytes,
+                "idempotent": true,
+            }));
+        }
+        return Err(DbError::Conflict {
+            code: "artifact_conflict",
+            message: "QA artifact path already exists with a different digest".to_string(),
+        });
+    }
+    tx.execute(
+        "INSERT INTO qa_artifacts (
+            request_id, platform, attempt, artifact_id, kind, relative_path, sha256, bytes, created_at
+        ) VALUES (?1, ?2, ?3, ?4, 'evidence', ?5, ?6, ?7, ?8)",
+        params![rid, plat, attempt, aid, rel, sha, bytes, now],
+    )?;
+    Ok(json!({
+        "requestId": rid,
+        "platform": plat,
+        "attempt": attempt,
+        "artifactId": aid,
+        "relativePath": rel,
+        "sha256": sha,
+        "bytes": bytes,
+    }))
 }

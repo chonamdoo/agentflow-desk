@@ -1365,6 +1365,31 @@ async fn open_relay_ws(
     }
 }
 
+enum RelaySelectEvent {
+    Stop,
+    ModeCheck,
+    Reply(Option<OutgoingHttpReply>),
+    Incoming(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
+    IdleCheck,
+}
+
+async fn next_relay_select_event(
+    ws: &mut RelayWsStream,
+    stop_rx: &mut watch::Receiver<bool>,
+    mode_check: &mut tokio::time::Interval,
+    reply_rx: &mut mpsc::Receiver<OutgoingHttpReply>,
+    idle_check: &mut tokio::time::Interval,
+) -> RelaySelectEvent {
+    tokio::select! {
+        biased;
+        _ = wait_for_stop(stop_rx) => RelaySelectEvent::Stop,
+        _ = mode_check.tick() => RelaySelectEvent::ModeCheck,
+        reply = reply_rx.recv() => RelaySelectEvent::Reply(reply),
+        incoming = ws.next() => RelaySelectEvent::Incoming(incoming),
+        _ = idle_check.tick() => RelaySelectEvent::IdleCheck,
+    }
+}
+
 async fn connect_and_serve_once(
     state: &Arc<ServerState>,
     creds: &EgressCredentials,
@@ -1430,30 +1455,32 @@ async fn connect_and_serve_once(
         sweep_expired_pending_http(state, &mut routes, tokio::time::Instant::now());
         refresh_active_sessions(state, status);
 
-        tokio::select! {
-            biased;
-            _ = wait_for_stop(stop_rx) => {
+        match next_relay_select_event(
+            &mut ws,
+            stop_rx,
+            &mut mode_check,
+            &mut reply_rx,
+            &mut idle_check,
+        )
+        .await
+        {
+            RelaySelectEvent::Stop => {
                 ws_close_timeout(&mut ws).await;
                 break SessionOutcome::Stopped;
             }
-            _ = mode_check.tick() => {
-                if let Err(err) = check_host_mode_for_relay_registration(state.host_state.current_mode()) {
+            RelaySelectEvent::ModeCheck => {
+                if let Err(err) =
+                    check_host_mode_for_relay_registration(state.host_state.current_mode())
+                {
                     ws_close_timeout(&mut ws).await;
                     break SessionOutcome::BlockedHostMode(err.error_code());
                 }
             }
-            _ = idle_check.tick() => {
-                if last_inbound.elapsed() >= idle_timeout {
-                    ws_close_timeout(&mut ws).await;
-                    break SessionOutcome::Disconnected {
-                        was_connected: true,
-                        error_code: "relay_idle_timeout".to_owned(),
-                    };
-                }
-            }
-            reply = reply_rx.recv() => {
+            RelaySelectEvent::Reply(reply) => {
                 if let Some(reply) = reply
-                    && flush_outgoing_http_reply(state, &mut routes, &mut ws, reply, max_payload).await == SendStatus::IoFailed
+                    && flush_outgoing_http_reply(state, &mut routes, &mut ws, reply, max_payload)
+                        .await
+                        == SendStatus::IoFailed
                 {
                     break SessionOutcome::Disconnected {
                         was_connected: true,
@@ -1461,7 +1488,7 @@ async fn connect_and_serve_once(
                     };
                 }
             }
-            incoming = ws.next() => {
+            RelaySelectEvent::Incoming(incoming) => {
                 let Some(msg_res) = incoming else {
                     break SessionOutcome::Disconnected {
                         was_connected: true,
@@ -1532,6 +1559,15 @@ async fn connect_and_serve_once(
                         break SessionOutcome::Rejected("binary_required".to_owned());
                     }
                     Message::Frame(_) => {}
+                }
+            }
+            RelaySelectEvent::IdleCheck => {
+                if last_inbound.elapsed() >= idle_timeout {
+                    ws_close_timeout(&mut ws).await;
+                    break SessionOutcome::Disconnected {
+                        was_connected: true,
+                        error_code: "relay_idle_timeout".to_owned(),
+                    };
                 }
             }
         }
@@ -4500,5 +4536,74 @@ mod tests {
         relay.stop().await;
         state.release_lock();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn select_prefers_buffered_ping_over_overdue_idle_and_still_times_out_when_silent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let req = format!("ws://{addr}/").into_client_request().unwrap();
+        let (mut host_ws, _) =
+            tokio_tungstenite::client_async_with_config(req, RelayIo::Plain(tcp), None)
+                .await
+                .unwrap();
+        let mut relay_ws = accept_task.await.unwrap();
+
+        tokio::time::pause();
+        let idle_timeout = Duration::from_secs(60);
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let mut mode_check = tokio::time::interval(Duration::from_secs(3600));
+        mode_check.tick().await;
+        let mut idle_check = tokio::time::interval(Duration::from_secs(5));
+        idle_check.tick().await;
+        let (_reply_tx, mut reply_rx) = mpsc::channel::<OutgoingHttpReply>(4);
+        let mut last_inbound = tokio::time::Instant::now();
+
+        relay_ws
+            .send(Message::Ping(Bytes::from_static(b"slow-reply-ping")))
+            .await
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        tokio::time::advance(idle_timeout + Duration::from_secs(1)).await;
+        assert!(last_inbound.elapsed() >= idle_timeout);
+
+        let event = next_relay_select_event(
+            &mut host_ws,
+            &mut stop_rx,
+            &mut mode_check,
+            &mut reply_rx,
+            &mut idle_check,
+        )
+        .await;
+        match event {
+            RelaySelectEvent::Incoming(Some(Ok(Message::Ping(payload)))) => {
+                assert_eq!(payload.as_ref(), b"slow-reply-ping");
+                last_inbound = tokio::time::Instant::now();
+                assert!(ws_send_timeout(&mut host_ws, Message::Pong(payload)).await);
+            }
+            _ => panic!("expected buffered ping before overdue idle_check"),
+        }
+        let pong = relay_ws.next().await.unwrap().unwrap();
+        assert_eq!(pong, Message::Pong(Bytes::from_static(b"slow-reply-ping")));
+        assert!(last_inbound.elapsed() < idle_timeout);
+
+        tokio::time::advance(idle_timeout + Duration::from_secs(1)).await;
+        let idle_event = next_relay_select_event(
+            &mut host_ws,
+            &mut stop_rx,
+            &mut mode_check,
+            &mut reply_rx,
+            &mut idle_check,
+        )
+        .await;
+        assert!(matches!(idle_event, RelaySelectEvent::IdleCheck));
+        assert!(last_inbound.elapsed() >= idle_timeout);
+
+        ws_close_timeout(&mut host_ws).await;
     }
 }

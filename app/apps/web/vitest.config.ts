@@ -8,6 +8,7 @@ const DOM_TS_TESTS = [
   "test/bot-drafts-scope.test.ts",
   "test/bot-outbound-send.test.ts",
   "test/composer-attachments.test.ts",
+  "test/cross-device-session-continuity.test.ts",
   "test/decision-card-hostile-fixtures.test.ts",
   "test/factory-lanes.test.ts",
   "test/features.test.ts",

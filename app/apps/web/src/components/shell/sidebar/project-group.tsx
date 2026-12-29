@@ -24,6 +24,7 @@ import { useSessionActions } from "@/lib/session-actions";
 import { comparePinnedSessions } from "@/lib/session-filter";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
+import { isSessionUnread, useSessionReadStore } from "@/stores/session-read";
 import { ArchiveSessionDialog } from "./archive-open-work-list";
 import { ArchiveProjectDialog } from "./archive-project-dialog";
 import { rowActive, rowBase, useIsActive } from "./nav-row";
@@ -239,6 +240,13 @@ function SessionTaskMenuRow({
   const { t } = useI18n();
   const actions = useSessionActions(session);
   const menu = useRowMenu();
+  const activeSessionId = useLayoutStore((s) => s.shellSessionId);
+  const baselineMs = useSessionReadStore((s) => s.baselineMs);
+  const seenUpdatedAt = useSessionReadStore((s) => s.seenUpdatedAt);
+  const unread = isSessionUnread(session, activeSessionId ?? undefined, {
+    baselineMs,
+    seenUpdatedAt,
+  });
   const [renaming, setRenaming] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const renameDoneRef = useRef(false);
@@ -278,7 +286,14 @@ function SessionTaskMenuRow({
     >
       {renaming ? (
         <div className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)]">
-          <StatusDot tone={task.tone} />
+          {unread && (
+            <span
+              data-slot="unread-dot"
+              data-testid={`sidebar-unread-dot-${task.sessionId}`}
+              aria-label={t("nav.filterUnread")}
+              className="size-2 shrink-0 rounded-full bg-[var(--needs)]"
+            />
+          )}
           <input
             type="text"
             ref={(el) => {
@@ -312,7 +327,14 @@ function SessionTaskMenuRow({
             data-active={active ? "true" : undefined}
             className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-[var(--r-md)] outline-none"
           >
-            <StatusDot tone={task.tone} />
+            {unread && (
+              <span
+                data-slot="unread-dot"
+                data-testid={`sidebar-unread-dot-${task.sessionId}`}
+                aria-label={t("nav.filterUnread")}
+                className="size-2 shrink-0 rounded-full bg-[var(--needs)]"
+              />
+            )}
             <span className="flex min-w-0 flex-1 flex-col">
               <span
                 className={cn(
@@ -459,7 +481,6 @@ function SessionChildTaskRow({
             data-active={active ? "true" : undefined}
             className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-[var(--r-md)] outline-none"
           >
-            <StatusDot tone={task.tone} />
             <span
               className={cn(
                 "min-w-0 flex-1 truncate",

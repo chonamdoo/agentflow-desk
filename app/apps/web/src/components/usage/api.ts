@@ -151,12 +151,12 @@ export const usageKeys = {
   settings: ["usage", "settings"] as const,
 };
 
-export function useUsageReport(q: UsageQuery | null) {
+export function useUsageReport(q: UsageQuery | null, enabled = true) {
   const api = useUsageApi();
   return useQuery({
     queryKey: q ? usageKeys.report(q) : ["usage", "report", "none"],
     queryFn: () => api.report(q as UsageQuery),
-    enabled: q !== null,
+    enabled: q !== null && enabled,
     placeholderData: (prev) => prev,
     staleTime: 30_000,
   });
