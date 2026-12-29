@@ -336,9 +336,16 @@ impl LimitSwitchModal {
         }
     }
 
-    fn update_focus(&mut self, window: &mut Window, cx: &mut Context<DeskApp>) {
+    fn update_focus(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<DeskApp>,
+    ) {
         if self.inbox.active.is_none() {
-            if let Some(previous_focus) = self.previous_focus.take() {
+            if let Some(previous_focus) = self.previous_focus.take()
+                && restore_focus
+            {
                 previous_focus.focus(window);
             }
         } else if std::mem::take(&mut self.pending_focus) && !self.focus.is_focused(window) {
@@ -555,7 +562,9 @@ impl DeskApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        self.limit_switch_modal.update_focus(window, cx);
+        let restore_focus = !self.settings_open && !self.non_settings_modal_open();
+        self.limit_switch_modal
+            .update_focus(restore_focus, window, cx);
         let state = self.limit_switch_modal.inbox.active.as_ref()?;
         let connection = self.limit_switch_modal.connection;
         let revision = self.limit_switch_modal.inbox.revision;
