@@ -9,8 +9,8 @@ import {
 import { type AddressInfo, connect as netConnect, type Socket } from "node:net";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
-import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { expectComposerValue } from "./support/composer";
 import { type ProxyHttpHook, startLoopbackProxy } from "./support/loopback-proxy";
 import { startE2eServer } from "./support/server";
 import { captureLayout, layoutSizes } from "./support/web-layout";
@@ -548,9 +548,11 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             }
           });
           await page.context().setOffline(true);
-          const reconnect = page.getByRole("button", { name: "다시 연결", exact: true });
+          const banner = page.getByTestId("host-disconnect-banner");
+          await expect(banner).toHaveCount(1);
+          await expect(banner).toBeVisible();
+          const reconnect = banner.getByTestId("host-disconnect-retry");
           await expect(reconnect).toBeVisible();
-          await expect(page.getByText("오프라인 · 초안 보관 중")).toBeVisible();
           if (width === 1440) {
             await expect(page.getByTestId("ambient-connection-menu")).toContainText("오프라인");
           }
@@ -563,11 +565,13 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           await expect(reconnect).toBeEnabled();
           await expectComposerValue(input, "재연결 테스트 결과를 정리해 줘.");
           await expect(file).toBeVisible();
-          const box = await page.getByTestId("room-composer-form").boundingBox();
+          const box = await banner.boundingBox();
           const action = await reconnect.boundingBox();
-          if (!box || !action) throw new Error("Missing reconnect or draft");
+          if (!box || !action) throw new Error("Missing reconnect or banner");
           expect(action.x + action.width).toBeLessThanOrEqual(box.x + box.width + 1);
-          expect(action.height).toBeGreaterThanOrEqual(44);
+          if (width < 768) {
+            expect(action.height).toBeGreaterThanOrEqual(44);
+          }
           for (const [screenWidth, height] of [
             ...(width === 390 ? layoutSizes(320) : []),
             ...layoutSizes(width),
@@ -982,7 +986,8 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
                 writes.push(request.url());
             });
             await page.context().setOffline(true);
-            await expect(page.getByText("오프라인 · 초안 보관 중")).toBeVisible();
+            await expect(page.getByTestId("host-disconnect-banner")).toHaveCount(1);
+            await expect(page.getByTestId("host-disconnect-banner")).toBeVisible();
             await replace.scrollIntoViewIfNeeded();
             await page.screenshot({
               path: info.outputPath(`offline-actions-${width}.png`),

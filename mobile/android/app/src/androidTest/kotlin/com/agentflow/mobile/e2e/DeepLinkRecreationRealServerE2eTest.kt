@@ -10,6 +10,7 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -57,9 +58,7 @@ class DeepLinkRecreationRealServerE2eTest {
             val initialActivity = launchMainActivity(launchIntent)
             completeInitialPairing()
 
-            waitForText("프로젝트", timeoutMs = 20_000L)
-            composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
-            composeRule.waitForIdle()
+            composeRule.clickBottomTab("프로젝트", timeoutMs = 20_000L)
 
             waitForScrollableText(expectedProject, timeoutMs = 20_000L)
             scrollToAndClick(expectedProject)
@@ -123,7 +122,7 @@ class DeepLinkRecreationRealServerE2eTest {
 
         try {
             val activity = launchMainActivity(launcherIntent)
-            waitForText("프로젝트", timeoutMs = 20_000L)
+            composeRule.waitForBottomTab("프로젝트", timeoutMs = 20_000L)
             assertNoPairingPromptVisible()
 
             runOnMain {
@@ -140,13 +139,13 @@ class DeepLinkRecreationRealServerE2eTest {
             composeRule.onAllNodesWithText("1 / 4").onFirst().assertIsDisplayed()
 
             scrollToAndClick("뒤로")
-            waitForText("프로젝트", timeoutMs = 15_000L)
+            composeRule.waitForBottomTab("프로젝트", timeoutMs = 15_000L)
             assertNoPairingPromptVisible()
 
             val currentBeforeRecreate = requireNotNull(currentResumedMainActivity())
             recreateAndWaitForNewActivity(currentBeforeRecreate)
 
-            waitForText("프로젝트", timeoutMs = 15_000L)
+            composeRule.waitForBottomTab("프로젝트", timeoutMs = 15_000L)
             assertNoPairingPromptVisible()
         } finally {
             finishAllMainActivities()

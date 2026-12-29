@@ -997,9 +997,12 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
         let _ = af_desk_server::server::serve_with_signals(listener, srv_state, signals).await;
     });
 
+    let expected_host_id =
+        af_desk_server::static_web::resolve_environment_id(Some(&data_dir), "inst-usage");
     let (st, _, raw_limits) = send_get(port, "/api/usage/limits", true).await;
     assert_eq!(st, StatusCode::OK);
     let limits: Value = serde_json::from_slice(&raw_limits).expect("limits json");
+    assert_eq!(limits["hostId"], expected_host_id, "limits={limits}");
     assert_eq!(limits["warnPercent"], 82, "limits={limits}");
     assert_eq!(
         limits["billing"]["claude"], "subscription",
@@ -1054,6 +1057,8 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
     assert_eq!(claude_weekly["stale"], false);
     assert_eq!(claude_weekly["accountLabel"], "work@corp.example");
     assert!(claude_weekly["usedPercent"].is_null());
+    assert_eq!(claude_weekly["quotaOrigin"], "unknown");
+    assert!(claude_weekly.get("remainingIsZero").is_none());
 
     let codex_5h = windows
         .iter()
@@ -1080,6 +1085,7 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
     assert_eq!(st, StatusCode::OK);
     let report: Value = serde_json::from_slice(&raw_report).expect("report json");
 
+    assert_eq!(report["hostId"], expected_host_id);
     assert_eq!(report["from"], "2026-11-28");
     assert_eq!(report["to"], "2026-11-29");
     assert_eq!(report["query"]["from"], "2026-11-28");
@@ -1089,6 +1095,78 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
         report["days"],
         serde_json::json!(["2026-11-28", "2026-11-29"])
     );
+    let mut series_keys: Vec<&str> = report["series"]
+        .as_object()
+        .expect("series obj")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    series_keys.sort();
+    assert_eq!(
+        series_keys,
+        vec!["model", "project", "provider", "role", "source"]
+    );
+    assert!(
+        report["accountSeries"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+    let (st_mm, _, raw_mm) = send_get(
+        port,
+        "/api/usage/report?from=2026-11-28&to=2026-11-29&hostId=wrong-host",
+        true,
+    )
+    .await;
+    assert_eq!(st_mm, StatusCode::OK);
+    let mismatch_report: Value = serde_json::from_slice(&raw_mm).expect("mismatch json");
+    assert_eq!(mismatch_report["hostId"], expected_host_id);
+    assert_eq!(mismatch_report["query"]["hostId"], "wrong-host");
+    assert_eq!(mismatch_report["totals"]["turns"], 0);
+    for dim in ["provider", "model", "project", "role", "source"] {
+        assert_eq!(mismatch_report["series"][dim], serde_json::json!([]));
+    }
+    assert!(mismatch_report["series"].get("account").is_none());
+    assert_eq!(mismatch_report["accountSeries"], serde_json::json!([]));
+
+    let post_stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect post");
+    let (mut post_sender, post_conn) =
+        hyper::client::conn::http1::handshake(TokioIo::new(post_stream))
+            .await
+            .expect("post handshake");
+    tokio::spawn(async move {
+        let _ = post_conn.await;
+    });
+    let post_body = serde_json::json!({
+        "from": "2026-11-28",
+        "to": "2026-11-29",
+        "groupBy": "account_day",
+        "tzOffsetMinutes": 540
+    })
+    .to_string();
+    let post_req = Request::builder()
+        .method("POST")
+        .uri("/api/usage/breakdown")
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"))
+        .header("content-type", "application/json")
+        .body(http_body_util::Full::new(bytes::Bytes::from(post_body)))
+        .expect("post req");
+    let post_resp = post_sender.send_request(post_req).await.expect("send post");
+    assert_eq!(post_resp.status(), StatusCode::OK);
+    let post_bytes = post_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("post body")
+        .to_bytes();
+    let bd_json: Value = serde_json::from_slice(&post_bytes).expect("bd json");
+    assert_eq!(bd_json["hostId"], expected_host_id);
+    assert!(bd_json["buckets"].as_array().is_some_and(|a| !a.is_empty()));
+    assert_eq!(bd_json["buckets"][0]["hostId"], expected_host_id);
+    assert!(bd_json["buckets"][0]["date"].is_string());
+    assert!(bd_json["buckets"][0]["accountId"].is_string());
 
     assert_eq!(report["totals"]["turns"], 3);
     assert_eq!(report["totals"]["sessions"], 2);
@@ -1266,6 +1344,51 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
 
     srv_task.abort();
     state.release_lock();
+
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind2");
+    let port2 = listener2.local_addr().expect("addr2").port();
+    let cfg2 = Config {
+        host: "127.0.0.1".to_string(),
+        port: port2,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-usage".to_string(),
+        host_mode: HostMode::Normal,
+        attach_port: None,
+        headless_host: true,
+        enable_ssh_attach: false,
+        instance_id: "inst-usage-restarted".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir.clone(),
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+    let state2 = Arc::new(
+        ServerState::from_config(cfg2, port2, None)
+            .await
+            .expect("from_config2"),
+    );
+    let signals2 = af_desk_server::server::ShutdownSignals::register().expect("signals2");
+    let srv_state2 = Arc::clone(&state2);
+    let srv_task2 = tokio::spawn(async move {
+        let _ = af_desk_server::server::serve_with_signals(listener2, srv_state2, signals2).await;
+    });
+    let (st_r, _, raw_r) = send_get(
+        port2,
+        "/api/usage/report?from=2026-11-28&to=2026-11-29",
+        true,
+    )
+    .await;
+    assert_eq!(st_r, StatusCode::OK);
+    let report2: Value = serde_json::from_slice(&raw_r).expect("report2 json");
+    assert_eq!(report2["hostId"], expected_host_id);
+    srv_task2.abort();
+    state2.release_lock();
     let _ = fs::remove_dir_all(&root);
 }
 

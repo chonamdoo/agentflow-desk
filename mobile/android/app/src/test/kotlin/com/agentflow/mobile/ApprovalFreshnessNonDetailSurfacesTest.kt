@@ -12,6 +12,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasStateDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
@@ -282,7 +283,7 @@ class ApprovalFreshnessNonDetailSurfacesTest {
     }
 
     private fun assertApprovalBadge(pending: Boolean) {
-        val tab = isSelectable() and hasText("확인")
+        val tab = isSelectable() and hasContentDescription("확인")
         composeRule.onAllNodesWithText("1").assertCountEquals(0)
         if (pending) {
             composeRule.onNode(tab and hasStateDescription("대기 중 1건")).assertIsDisplayed()

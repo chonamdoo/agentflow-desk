@@ -1,5 +1,5 @@
 import { isActiveSession, type Project, type Session } from "@codeden/contracts";
-import { useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery } from "@tanstack/react-query";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { useState } from "react";
 import {
@@ -83,19 +83,23 @@ export function ArchiveProjectDialog({
   const basePmSessions = Array.from(pmSessionsById.values());
   const openTasksQuery = useQuery({
     queryKey: ["project-open-work-tasks", project.id, basePmSessions.map((s) => s.id).join(",")],
-    queryFn: async (): Promise<OpenWorkTaskItem[]> => {
-      const merged = new Map<string, Session>();
-      for (const s of basePmSessions) merged.set(s.id, s);
-      const archivedPmSessions = await fetchArchivedPmSessions(client, project.id);
-      for (const s of archivedPmSessions) merged.set(s.id, s);
-      const allPmSessions = Array.from(merged.values());
-      if (allPmSessions.length === 0) return [];
-      const lists = await Promise.all(
-        allPmSessions.map((s) => fetchOpenWorkTasksForSession(client, s.id, Boolean(s.archivedAt))),
-      );
-      return lists.flat();
-    },
-    enabled: open && workTasksAvailable,
+    queryFn:
+      open && workTasksAvailable
+        ? async (): Promise<OpenWorkTaskItem[]> => {
+            const merged = new Map<string, Session>();
+            for (const s of basePmSessions) merged.set(s.id, s);
+            const archivedPmSessions = await fetchArchivedPmSessions(client, project.id);
+            for (const s of archivedPmSessions) merged.set(s.id, s);
+            const allPmSessions = Array.from(merged.values());
+            if (allPmSessions.length === 0) return [];
+            const lists = await Promise.all(
+              allPmSessions.map((s) =>
+                fetchOpenWorkTasksForSession(client, s.id, Boolean(s.archivedAt)),
+              ),
+            );
+            return lists.flat();
+          }
+        : skipToken,
     staleTime: 0,
     retry: false,
   });

@@ -21,12 +21,17 @@ import { toast } from "sonner";
 import { hasOpenModalDialog } from "@/lib/focus-safety";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
+import { AskCheckFirstButton } from "./nara-ask";
 import {
   buildAllQuestionAnswers,
   effectiveQuestionAnswer,
   findFirstUnansweredIndex,
   formatQuestionCollapsedSummary,
   getQuestionFormatError,
+  QUESTION_CHECK_FAILED_NOTICE,
+  QUESTION_CHECKING_NOTICE,
+  QUESTION_UNKNOWN_OUTCOME_NOTICE,
+  type QuestionCheckFirstState,
   type QuestionDockItem,
   type QuestionDockPayload,
   resolveAnswerLabels,
@@ -174,9 +179,13 @@ export interface NaraQuestionDockProps {
   readonly offline?: boolean;
   readonly disabledReason?: string | null;
   readonly errorText?: string | null;
+  readonly unknownOutcome?: boolean;
+  readonly checkFirstState?: QuestionCheckFirstState;
+  readonly checkFirstMessage?: string | null;
   readonly submitLabelOverride?: string;
   readonly mode?: "docked" | "standalone";
   readonly onSubmit: (answers: Record<string, string[]>) => void;
+  readonly onCheckFirst?: () => void;
   readonly onCancel?: () => void;
   readonly onStop?: () => void;
   readonly onExpandedChange?: (expanded: boolean) => void;
@@ -190,9 +199,13 @@ export function NaraQuestionDock({
   offline = false,
   disabledReason = null,
   errorText = null,
+  unknownOutcome = false,
+  checkFirstState = "idle",
+  checkFirstMessage = null,
   submitLabelOverride,
   mode = "docked",
   onSubmit,
+  onCheckFirst,
   onCancel,
   onStop,
   onExpandedChange,
@@ -241,8 +254,9 @@ export function NaraQuestionDock({
   const currentQuestion: QuestionDockItem | undefined = payload.questions[safeStep];
   const isLastStep = safeStep === payload.questions.length - 1;
   const locked = pending || Boolean(disabledReason);
-  const submitBlocked = locked || offline;
-  const primaryBlocked = locked || (isLastStep && offline);
+  const inputLocked = locked || unknownOutcome;
+  const submitBlocked = inputLocked || offline;
+  const primaryBlocked = inputLocked || (isLastStep && offline);
 
   const currentSelected = currentQuestion
     ? (selectedByQuestion.get(currentQuestion.id) ?? [])
@@ -294,7 +308,7 @@ export function NaraQuestionDock({
 
   const toggleOption = useCallback(
     (question: QuestionDockItem, optionId: string) => {
-      if (locked) return;
+      if (inputLocked) return;
       const typed = (freeTextByQuestion.get(question.id) ?? "").trim();
       if (!question.multiSelect && typed.length > 0) {
         toast("적은 글을 지우면 고를 수 있어요");
@@ -312,11 +326,11 @@ export function NaraQuestionDock({
         return next;
       });
     },
-    [freeTextByQuestion, locked],
+    [freeTextByQuestion, inputLocked],
   );
 
   const handleAdvanceOrSubmit = useCallback(() => {
-    if (locked || !currentQuestion) return;
+    if (inputLocked || !currentQuestion) return;
     if (currentEffective.length === 0 || currentFormatError) return;
     if (!isLastStep) {
       goToStep(safeStep + 1);
@@ -344,8 +358,8 @@ export function NaraQuestionDock({
     currentQuestion,
     freeTextRecord,
     goToStep,
+    inputLocked,
     isLastStep,
-    locked,
     offline,
     onExpandedChange,
     onSubmit,
@@ -381,7 +395,7 @@ export function NaraQuestionDock({
       },
       {
         collapsed,
-        disabled: locked,
+        disabled: inputLocked,
         modalOpen: hasOpenModalDialog(),
         isCoarsePointer: coarsePointer,
         isPhone,
@@ -482,7 +496,20 @@ export function NaraQuestionDock({
       <section
         aria-label="질문"
         data-part="ask"
-        data-state={pending ? "sending" : offline ? "offline" : "waiting"}
+        data-state={
+          pending
+            ? "sending"
+            : unknownOutcome
+              ? checkFirstState === "checking"
+                ? "loading"
+                : checkFirstState === "error"
+                  ? "failed"
+                  : "waiting"
+              : offline
+                ? "offline"
+                : "waiting"
+        }
+        data-unknown={unknownOutcome ? "true" : undefined}
         data-testid="nara-question-card"
         data-collapsed={collapsed ? "true" : "false"}
         className={cn("nara-qsq", collapsed && "nara-qsq-cl")}
@@ -591,7 +618,7 @@ export function NaraQuestionDock({
                         role={currentQuestion.multiSelect ? "checkbox" : "radio"}
                         aria-checked={checked}
                         aria-disabled={singleTextOverride ? "true" : undefined}
-                        disabled={locked}
+                        disabled={inputLocked}
                         data-testid={`question-dock-option-${optionIdx}`}
                         onClick={() => toggleOption(currentQuestion, option.id)}
                         onKeyDown={(event) => handleOptionKeyDown(event, optionIdx)}
@@ -653,7 +680,7 @@ export function NaraQuestionDock({
           ref={textareaRef}
           rows={1}
           value={currentFreeText}
-          disabled={locked || !currentQuestion.allowFreeText}
+          disabled={inputLocked || !currentQuestion.allowFreeText}
           aria-label={`${currentQuestion.question} 직접 답하기`}
           aria-invalid={currentFormatError !== undefined}
           aria-describedby={currentFormatError ? errorId : undefined}
@@ -686,7 +713,32 @@ export function NaraQuestionDock({
             {disabledReason}
           </p>
         )}
-        {!disabledReason && errorText && (
+        {!disabledReason && unknownOutcome && (
+          <p
+            role={checkFirstState === "error" ? "alert" : "status"}
+            data-testid="question-dock-outcome-notice"
+            className={cn(
+              "px-[var(--s1u)] pt-[var(--s1u)] text-[length:var(--t-2xs)]",
+              checkFirstState === "error" ? "text-[var(--failed)]" : "text-[var(--fg2)]",
+            )}
+          >
+            {checkFirstState === "checking"
+              ? QUESTION_CHECKING_NOTICE
+              : checkFirstState === "error"
+                ? (checkFirstMessage ?? QUESTION_CHECK_FAILED_NOTICE)
+                : (checkFirstMessage ?? QUESTION_UNKNOWN_OUTCOME_NOTICE)}
+          </p>
+        )}
+        {!disabledReason && !unknownOutcome && !errorText && checkFirstMessage && (
+          <p
+            role="status"
+            data-testid="question-dock-outcome-notice"
+            className="px-[var(--s1u)] pt-[var(--s1u)] text-[length:var(--t-2xs)] text-[var(--fg2)]"
+          >
+            {checkFirstMessage}
+          </p>
+        )}
+        {!disabledReason && !unknownOutcome && errorText && (
           <p role="alert" className="px-1 pt-1 text-[length:var(--t-2xs)] text-[var(--failed)]">
             {errorText}
           </p>
@@ -707,38 +759,49 @@ export function NaraQuestionDock({
             </span>
           )}
           <span className="flex-1" />
-          {payload.mcpServer && onCancel && (
-            <button
-              type="button"
-              disabled={submitBlocked}
-              onClick={onCancel}
-              data-testid="question-dock-cancel"
-              className="nara-focus-inset inline-flex min-h-9 shrink-0 items-center justify-center rounded-[var(--r-pill)] px-3 text-[length:var(--t-body)] font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:cursor-default disabled:opacity-45 pointer-coarse:min-h-11 max-[599.98px]:min-h-11"
-            >
-              닫기
-            </button>
+          {unknownOutcome ? (
+            <AskCheckFirstButton
+              variant="dock"
+              loading={checkFirstState === "checking"}
+              disabled={!onCheckFirst}
+              onClick={onCheckFirst}
+            />
+          ) : (
+            <>
+              {payload.mcpServer && onCancel && (
+                <button
+                  type="button"
+                  disabled={submitBlocked}
+                  onClick={onCancel}
+                  data-testid="question-dock-cancel"
+                  className="nara-focus-inset inline-flex min-h-9 shrink-0 items-center justify-center rounded-[var(--r-pill)] px-3 text-[length:var(--t-body)] font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:cursor-default disabled:opacity-45 pointer-coarse:min-h-11 max-[599.98px]:min-h-11"
+                >
+                  닫기
+                </button>
+              )}
+              {payload.via === "respond" && onStop && (
+                <button
+                  type="button"
+                  disabled={submitBlocked}
+                  onClick={onStop}
+                  aria-label="멈추기"
+                  data-testid="question-dock-stop"
+                  className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-[var(--r-pill)] bg-[var(--action)] text-[var(--action-ink)] disabled:cursor-default disabled:bg-[var(--s3)] disabled:text-[var(--fg3)] pointer-coarse:size-11 max-[599.98px]:size-11"
+                >
+                  <Square className="size-3.5 fill-current" aria-hidden="true" />
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={primaryBlocked || !canAdvance}
+                onClick={handleAdvanceOrSubmit}
+                data-testid="question-dock-submit"
+                className="nara-qsn nara-focus-inset"
+              >
+                {primaryLabel}
+              </button>
+            </>
           )}
-          {payload.via === "respond" && onStop && (
-            <button
-              type="button"
-              disabled={submitBlocked}
-              onClick={onStop}
-              aria-label="멈추기"
-              data-testid="question-dock-stop"
-              className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-[var(--r-pill)] bg-[var(--action)] text-[var(--action-ink)] disabled:cursor-default disabled:bg-[var(--s3)] disabled:text-[var(--fg3)] pointer-coarse:size-11 max-[599.98px]:size-11"
-            >
-              <Square className="size-3.5 fill-current" aria-hidden="true" />
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={primaryBlocked || !canAdvance}
-            onClick={handleAdvanceOrSubmit}
-            data-testid="question-dock-submit"
-            className="nara-qsn nara-focus-inset"
-          >
-            {primaryLabel}
-          </button>
         </div>
       </div>
     </div>

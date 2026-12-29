@@ -683,8 +683,10 @@ async fn real_server_create_options_hosts_and_lsp_status_round_trip() {
     assert_eq!(re_status.language, "rust");
     assert!(re_status.display_name().contains("rust-analyzer"));
 
-    let preview = client
-        .preview_lsp_install(&desk_protocol::lsp::InstallPreviewInput {
+    let preview_resp = http
+        .post(format!("{}/api/lsp/install/preview", srv.base_url))
+        .bearer_auth(TEST_TOKEN)
+        .json(&desk_protocol::lsp::InstallPreviewInput {
             language: "rust".to_owned(),
             version: "2026-03-01".to_owned(),
             source: desk_protocol::lsp::InstallSourceSpec {
@@ -694,8 +696,14 @@ async fn real_server_create_options_hosts_and_lsp_status_round_trip() {
                 size_bytes: 40,
             },
         })
+        .send()
         .await
-        .expect("preview lsp install");
+        .expect("preview lsp install request");
+    assert_eq!(preview_resp.status().as_u16(), 200);
+    let preview: desk_protocol::lsp::InstallPreviewResponse = preview_resp
+        .json()
+        .await
+        .expect("preview lsp install response");
     let (_, with_pending) = client
         .lsp_status_for_root(&repo_str, "src/lib.rs")
         .await

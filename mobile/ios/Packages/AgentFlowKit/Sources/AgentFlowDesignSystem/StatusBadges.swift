@@ -386,38 +386,37 @@ public struct AgentFlowTabBar: View {
                         onSelect(tab)
                     }
                 } label: {
-                    VStack(spacing: AgentFlowSpace.u0_5) {
-                        ZStack {
-                            DsGlyphView(
-                                tab.glyph,
-                                size: AgentFlowComponentSize.iconLg,
-                                color: selected ? palette.fg : palette.fg3
-                            )
-                            if badgeCount > 0 {
-                                Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
-                                    .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .bold))
-                                    .monospacedDigit()
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: true)
-                                    .padding(.horizontal, badgeCount > 9 ? AgentFlowSpace.u1 : 0)
-                                    .frame(minWidth: 16, minHeight: 16)
-                                    .background(Capsule(style: .continuous).fill(palette.radioSelected))
-                                    .offset(x: 13, y: -7)
-                                    .accessibilityHidden(true)
-                            }
+                    ZStack {
+                        DsGlyphView(
+                            tab.glyph,
+                            size: AgentFlowSpace.u6,
+                            color: selected ? palette.fg : palette.fg3
+                        )
+                        if badgeCount > 0 {
+                            Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
+                                .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .bold))
+                                .monospacedDigit()
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: true)
+                                .padding(.horizontal, badgeCount > 9 ? AgentFlowSpace.u1 : 0)
+                                .frame(minWidth: 16, minHeight: 16)
+                                .background(Capsule(style: .continuous).fill(palette.radioSelected))
+                                .offset(x: 13, y: -9)
+                                .accessibilityHidden(true)
                         }
-                        Text(title)
-                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: selected ? .semibold : .medium))
-                            .foregroundStyle(selected ? palette.fg : palette.fg3)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                            .fixedSize(horizontal: true, vertical: true)
                     }
                     .frame(maxWidth: .infinity, minHeight: Self.activePillHeight, maxHeight: Self.activePillHeight)
                     .background {
                         if selected {
-                            trackShape.fill(activePillFill)
+                            trackShape
+                                .fill(activePillFill)
+                                .shadow(
+                                    color: colorScheme == .dark ? .clear : AgentFlowElevation.lift1.shadowColor(isDark: false),
+                                    radius: 2,
+                                    x: 0,
+                                    y: 1
+                                )
                         }
                     }
                     .contentShape(trackShape)

@@ -27,6 +27,8 @@ struct MobileSubscriptionServices: View {
                             .font(.system(size: AgentFlowComponentSize.iconMd))
                             .frame(width: AgentFlowComponentSize.iconLg)
                         Text("사용량")
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         Spacer(minLength: 0)
                     }
                     .font(AgentFlowFont.ui)
@@ -253,6 +255,8 @@ private struct SubscriptionRail: View {
                 Text("사용량")
                     .font(AgentFlowFont.ui)
                     .foregroundStyle(palette.fg3)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Spacer(minLength: AgentFlowSpace.u2)
                 if case .loaded(let services, let now) = state.current(for: request),
                    let summary = Self.representativeRemainingLabel(

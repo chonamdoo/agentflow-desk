@@ -19,6 +19,7 @@ public struct EvidenceListView: View {
     private let qaPendingCount: Int
     private let estopActive: Bool
     private let unreadCount: Int
+    private let hasShellConnectionBanner: Bool
     private let workspaceContextOverride: ProjectWorkspaceContext?
     private let onOpen: (BoardCard) -> Void
     private let onOpenSession: ((ProjectSessionSummary, ProjectSummary) -> Void)?
@@ -54,6 +55,7 @@ public struct EvidenceListView: View {
         qaPendingCount: Int = 0,
         estopActive: Bool = false,
         unreadCount: Int = 0,
+        hasShellConnectionBanner: Bool = false,
         workspaceContextOverride: ProjectWorkspaceContext? = nil,
         initialSearchQuery: String = "",
         onOpen: @escaping (BoardCard) -> Void,
@@ -75,6 +77,7 @@ public struct EvidenceListView: View {
         self.qaPendingCount = qaPendingCount
         self.estopActive = estopActive
         self.unreadCount = unreadCount
+        self.hasShellConnectionBanner = hasShellConnectionBanner
         self.workspaceContextOverride = workspaceContextOverride
         self.onOpen = onOpen
         self.onOpenSession = onOpenSession
@@ -338,7 +341,7 @@ public struct EvidenceListView: View {
                             action: onPair
                         )
                     } else {
-                        if let projError = projects?.state.errorMessage, activeSelection == nil || effectiveProjectListWidth == nil {
+                        if let projError = projects?.state.errorMessage, !hasShellConnectionBanner, activeSelection == nil || effectiveProjectListWidth == nil {
                             RefusalNoticeBanner(title: "프로젝트를 불러오지 못했습니다", detail: projError)
                         }
 
@@ -383,7 +386,9 @@ public struct EvidenceListView: View {
                             .onTapGesture { searchFocused = true }
                         }
 
-                        if (activeSelection == nil ? projectItems.isEmpty && trimmedQuery.isEmpty : selectedProject == nil) && visibleRuns.isEmpty {
+                        if projects?.state.errorMessage == nil
+                            && (activeSelection == nil ? projectItems.isEmpty && trimmedQuery.isEmpty : selectedProject == nil)
+                            && visibleRuns.isEmpty {
                             Text("+로 프로젝트를 추가하세요.")
                                 .font(AgentFlowFont.ui)
                                 .foregroundStyle(palette.fg3)

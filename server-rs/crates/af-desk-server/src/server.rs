@@ -689,7 +689,9 @@ impl ServerState {
             None => None,
         };
         let auth = AuthConfig::new(config.token.clone(), bound_port, &config.allowed_origins);
-        let host_state = HostRuntimeState::new(config.host_mode);
+        let stable_host_id =
+            crate::static_web::resolve_environment_id(data_dir.as_deref(), &config.instance_id);
+        let host_state = HostRuntimeState::new(config.host_mode).with_host_id(stable_host_id);
         let effective_resume_handler =
             resume_handler.or_else(|| config.resume_cmd.clone().map(command_resume_handler));
         let (shutdown_tx, _) = watch::channel(false);
