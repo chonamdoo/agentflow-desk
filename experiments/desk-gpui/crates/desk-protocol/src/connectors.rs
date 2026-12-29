@@ -58,7 +58,7 @@ impl ExternalConnectorKind {
             Self::Discord => "Discord",
             Self::Whatsapp => "WhatsApp",
             Self::Gmail => "Gmail",
-            Self::ImapSmtp => "IMAP / SMTP",
+            Self::ImapSmtp => "IMAP (읽기 전용)",
             Self::X => "X (Twitter)",
             Self::Threads => "Threads",
             Self::Linkedin => "LinkedIn",

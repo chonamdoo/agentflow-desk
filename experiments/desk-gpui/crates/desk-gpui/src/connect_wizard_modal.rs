@@ -521,7 +521,7 @@ pub struct ConnectWizardModal {
     callbacks: ConnectWizardCallbacks,
 }
 
-const WIZARD_KINDS: [ExternalConnectorKind; 8] = [
+const WIZARD_KINDS: [ExternalConnectorKind; 9] = [
     ExternalConnectorKind::Gmail,
     ExternalConnectorKind::X,
     ExternalConnectorKind::Threads,
@@ -529,6 +529,7 @@ const WIZARD_KINDS: [ExternalConnectorKind; 8] = [
     ExternalConnectorKind::Slack,
     ExternalConnectorKind::Telegram,
     ExternalConnectorKind::Discord,
+    ExternalConnectorKind::Whatsapp,
     ExternalConnectorKind::ImapSmtp,
 ];
 
@@ -1142,11 +1143,20 @@ impl ConnectWizardModal {
                 .border_1()
                 .border_color(rgba(palette.line))
                 .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::legacy::LH_17))
+                .line_height(px(type_scale::LH_XS2))
                 .text_color(rgb(palette.fg2))
-                .child(
-                    "• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 메일 발송·게시글 작성은 항상 사용자 승인 후에만 실행합니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.",
-                ),
+                .child(match kind {
+                    ExternalConnectorKind::Gmail => format!(
+                        "• {} ({} 기본 잠금)\n• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.",
+                        crate::connections_hub::GMAIL_CAPABILITY_LABEL,
+                        crate::connections_hub::GMAIL_APPROVAL_LOCK_LABEL
+                    ),
+                    ExternalConnectorKind::Threads => format!(
+                        "• {}으로 동작하며 외부 게시·발송은 지원하지 않습니다.\n• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.",
+                        crate::connections_hub::THREADS_CAPABILITY_LABEL
+                    ),
+                    _ => "• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 메일 발송·게시글 작성은 항상 사용자 승인 후에만 실행합니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.".to_string(),
+                }),
         );
 
         let advanced_open = self.state.show_advanced;
@@ -1743,6 +1753,12 @@ impl Render for ConnectWizardModal {
                         ExternalConnectorKind::Telegram | ExternalConnectorKind::Discord => {
                             ("Bot Token", "봇 토큰을 입력하세요", None, None)
                         }
+                        ExternalConnectorKind::Whatsapp => (
+                            "Access Token",
+                            "WhatsApp Cloud API 토큰을 입력하세요",
+                            Some("App Secret"),
+                            Some("필수 입력"),
+                        ),
                         ExternalConnectorKind::ImapSmtp => (
                             "앱 비밀번호",
                             "앱 전용 비밀번호",
@@ -1758,6 +1774,23 @@ impl Render for ConnectWizardModal {
                     };
 
                     content = content.child(self.render_kind_row(palette, cx));
+
+                    if let Some(cap) =
+                        crate::connections_hub::channel_capability_label(self.state.kind)
+                    {
+                        content = content.child(
+                            div()
+                                .p(px(space::S2_5U))
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.sunk))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg2))
+                                .child(cap),
+                        );
+                    }
 
                     if matches!(
                         self.state.kind,
@@ -2326,5 +2359,34 @@ mod tests {
                 .as_ref()
                 .is_some_and(|rule| rule.owner_only_chat)
         );
+    }
+
+    #[test]
+    fn wizard_includes_whatsapp_and_builds_valid_request() {
+        assert!(WIZARD_KINDS.contains(&ExternalConnectorKind::Whatsapp));
+        assert_eq!(WIZARD_KINDS.len(), 9);
+
+        let mut state = ConnectWizardState::default();
+        state.reset_for_kind(ExternalConnectorKind::Whatsapp, false);
+        assert!(state.build_upsert_request().is_err());
+
+        state
+            .account_composer
+            .replace_text_in_range(None, "1234567890");
+        state
+            .primary_secret_composer
+            .replace_text_in_range(None, "wa-access-token");
+        state
+            .secondary_secret_composer
+            .replace_text_in_range(None, "wa-app-secret");
+
+        let req = state
+            .build_upsert_request()
+            .expect("valid whatsapp request");
+        assert_eq!(req.kind, ExternalConnectorKind::Whatsapp);
+        let secrets = req.secrets.expect("whatsapp secrets");
+        assert_eq!(secrets["accessToken"], "wa-access-token");
+        assert_eq!(secrets["phoneNumberId"], "1234567890");
+        assert_eq!(secrets["appSecret"], "wa-app-secret");
     }
 }

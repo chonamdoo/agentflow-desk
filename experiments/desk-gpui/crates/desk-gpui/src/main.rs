@@ -33,6 +33,7 @@ pub(crate) mod composer_usage;
 pub mod composer_ux;
 pub(crate) mod connect_wizard_modal;
 mod connection_status;
+pub(crate) mod connections_hub;
 pub(crate) mod connections_pane;
 pub(crate) mod diff_pane;
 pub(crate) mod evidence_decision_card;
@@ -562,7 +563,7 @@ const SETTINGS_LINKS: &[SettingsLink] = &[
     },
     SettingsLink {
         group: "작업 공간",
-        title: "연결과 채널",
+        title: "연결",
         page: SettingsPage::Connections,
     },
     SettingsLink {
@@ -3321,6 +3322,7 @@ pub struct DeskApp {
     pending_global_search_focus: bool,
     search_return_focus: Option<FocusHandle>,
     settings_page: SettingsPage,
+    connections_hub_tab: connections_hub::ConnectionsHubTab,
     settings_single_column: bool,
     settings_detail_open: bool,
     review_outcomes: review_outcomes::ReviewOutcomes,
@@ -7001,6 +7003,7 @@ impl DeskApp {
             pending_global_search_focus: false,
             search_return_focus: None,
             settings_page: SettingsPage::Native(SettingsTab::General),
+            connections_hub_tab: connections_hub::ConnectionsHubTab::Mcp,
             settings_single_column: false,
             settings_detail_open: false,
             review_outcomes: Default::default(),
@@ -13912,10 +13915,9 @@ impl DeskApp {
                 });
             }
             BackendMsg::NavigateConnections => {
-                self.center_mode = CenterMode::Connections;
-                self.ensure_connections_hydrated(true);
-                self.sync_sidebar_selection(cx);
-                cx.notify();
+                self.connections_hub_tab = connections_hub::ConnectionsHubTab::Channels;
+                self.navigate_to_settings(None, cx);
+                self.choose_settings_page(SettingsPage::Connections, cx);
             }
             BackendMsg::NavigateAutomations => {
                 self.center_mode = CenterMode::Automations;
@@ -26240,6 +26242,8 @@ impl DeskApp {
                                 .focus(|s| s.border_color(rgb(palette.ring)))
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
+                                        this.connections_hub_tab =
+                                            connections_hub::ConnectionsHubTab::Mcp;
                                         this.navigate_to_settings(None, cx);
                                         this.choose_settings_page(SettingsPage::Connections, cx);
                                     },
@@ -26254,12 +26258,11 @@ impl DeskApp {
                                 .tab_index(0)
                                 .focus(|s| s.border_color(rgb(palette.ring)))
                                 .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.switch_session_submode(
-                                            CenterMode::Connections,
-                                            window,
-                                            cx,
-                                        );
+                                    |this, _, _, cx| {
+                                        this.connections_hub_tab =
+                                            connections_hub::ConnectionsHubTab::Channels;
+                                        this.navigate_to_settings(None, cx);
+                                        this.choose_settings_page(SettingsPage::Connections, cx);
                                     },
                                 )),
                             ),
@@ -28188,6 +28191,81 @@ impl DeskApp {
         }))
     }
 
+    fn render_connections_hub(
+        &self,
+        palette: &'static ThemePalette,
+        wide_content: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let active_tab = self.connections_hub_tab;
+        let weak = cx.weak_entity();
+        let tab_header = connections_hub::render_connections_hub_header(
+            active_tab,
+            palette,
+            move |tab, _, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.connections_hub_tab = tab;
+                    this.settings_scroll.set_offset(Point::default());
+                    match tab {
+                        connections_hub::ConnectionsHubTab::Mcp => {
+                            this.ensure_mcp_marketplace_hydrated(false);
+                        }
+                        connections_hub::ConnectionsHubTab::Channels => {
+                            this.ensure_connections_hydrated(false);
+                        }
+                        connections_hub::ConnectionsHubTab::ExternalBots => {}
+                    }
+                    cx.notify();
+                });
+            },
+        );
+        let header_wrap = ui_components::render_workspace_content(
+            theme::workspace_content::settings(wide_content),
+            div().flex().flex_col().child(tab_header),
+        );
+        let content = match active_tab {
+            connections_hub::ConnectionsHubTab::Mcp => {
+                render_fill_column().child(render_block_scroll_viewport(
+                    "settings-body-scroll",
+                    &self.settings_scroll,
+                    ui_components::render_workspace_content(
+                        theme::workspace_content::settings(wide_content),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(self.mcp_marketplace_pane.clone()),
+                    ),
+                ))
+            }
+            connections_hub::ConnectionsHubTab::Channels => {
+                render_fill_clip().child(self.connections_pane.clone())
+            }
+            connections_hub::ConnectionsHubTab::ExternalBots => {
+                render_fill_column().child(render_block_scroll_viewport(
+                    "settings-body-scroll",
+                    &self.settings_scroll,
+                    ui_components::render_workspace_content(
+                        theme::workspace_content::settings(wide_content),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(connections_hub::render_external_bots_tab(palette)),
+                    ),
+                ))
+            }
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header_wrap)
+            .child(content)
+    }
+
     fn render_settings_body(
         &self,
         palette: &'static ThemePalette,
@@ -28208,6 +28286,9 @@ impl DeskApp {
         let current = SettingsLink::current(page);
         let wide_content =
             current.uses_wide_content(viewport_width, self.workspace_rail_width(viewport_width));
+        if page == SettingsPage::Connections {
+            return body.child(self.render_connections_hub(palette, wide_content, cx));
+        }
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let estop_active = self.bots_estop;
         let (can_toggle, estop_label) =
@@ -28454,81 +28535,6 @@ impl DeskApp {
                     })
                     .child(card)
             });
-
-        let connections_card = (page == SettingsPage::Connections).then(|| {
-            let channel_chips =
-                crate::ui_components::render_connections_channel_chips(palette, None, self.display_lang);
-            let (conn_bg, conn_fg) = primary_action_style(palette, true);
-            div()
-                .relative()
-                .w_full()
-                .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
-                .flex_shrink_0()
-                .p(px(space::S4U))
-                .rounded(px(radius::XL))
-                .bg(rgb(palette.surface_card))
-                .border_1()
-                .border_color(rgba(palette.border_subtle))
-                .shadow(palette.lift_1())
-                .flex()
-                .flex_col()
-                .gap(px(space::S2_5U))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S3U))
-                        .child(
-                            render_fill_column_dense()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(space::legacy::PX7))
-                                        .child(icon_svg(
-                                            IconName::Link,
-                                            14.0,
-                                            Hsla::from(rgb(palette.fg2)),
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(type_scale::legacy::T13))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(palette.text_primary))
-                                                .child(lang.text("외부 채널 · 소셜 연결", "External channels and social")),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::legacy::T11_5))
-                                        .text_color(rgb(palette.text_tertiary))
-                                        .child(lang.text("Slack · Discord · Telegram · Gmail · X · Threads · LinkedIn 연동 및 연결 상태 관리", "Connect Slack, Discord, Telegram, Gmail, X, Threads, and LinkedIn, and manage their status")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("settings-open-connections")
-                                .flex_shrink_0()
-                                .px(px(space::S3U))
-                                .py(px(space::legacy::PX6_5))
-                                .rounded(px(radius::MD))
-                                .bg(conn_bg)
-                                .hover(|s| s.shadow(palette.lift_2()))
-                                .active(|s| s.shadow(palette.lift_1()))
-                                .shadow(palette.lift_1())
-                                .text_size(px(type_scale::legacy::T11_5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(conn_fg)
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.switch_session_submode(CenterMode::Connections, window, cx);
-                                }))
-                                .child(lang.text("연결 관리 →", "Manage connections →")),
-                        ),
-                )
-                .child(channel_chips)
-        });
 
         let shortcuts_card =
             (page == SettingsPage::Native(SettingsTab::General)).then(|| {
@@ -28970,7 +28976,6 @@ impl DeskApp {
             })
             .children(agent_config_card)
             .children(provider_accounts_section)
-            .children(connections_card)
             .children(mobile_pairing_card)
             .when(page == SettingsPage::Bots, |body| {
                 body.child(
@@ -29088,9 +29093,6 @@ impl DeskApp {
             )
             .when(matches!(page, SettingsPage::Native(_)), |body| {
                 body.child(self.settings_pane.clone())
-            })
-            .when(page == SettingsPage::Connections, |body| {
-                body.child(self.mcp_marketplace_pane.clone())
             })
             .children(shortcuts_card);
         if let SettingsPage::Native(SettingsTab::General | SettingsTab::UpdatesNetwork) = page {
@@ -29266,7 +29268,7 @@ impl DeskApp {
                 self.render_project_body(palette, mode_workspace_width, viewport_height, cx)
             }
             CenterMode::Bots => render_fill_clip().child(self.bots_pane.clone()),
-            CenterMode::Connections => render_fill_clip().child(self.connections_pane.clone()),
+            CenterMode::Connections => self.render_connections_hub(palette, true, cx),
             CenterMode::Schedule => render_fill_clip().child(self.schedule_pane.clone()),
             CenterMode::HealthStudio => render_fill_clip().child(self.health_studio_pane.clone()),
             CenterMode::Reports => render_fill_clip().child(self.reports_pane.clone()),
@@ -29665,6 +29667,10 @@ impl DeskApp {
             footer_height,
         }
     }
+}
+
+fn is_settings_sidebar_active(mode: CenterMode) -> bool {
+    mode == CenterMode::Settings
 }
 
 fn settings_rail_width(
@@ -31662,7 +31668,7 @@ impl Render for DeskApp {
                     && self.center_mode != CenterMode::Settings;
                 let build_sidebar =
                     |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                        if this.center_mode == CenterMode::Settings {
+                        if is_settings_sidebar_active(this.center_mode) {
                             let navigation = this.render_settings_navigation(palette, cx);
                             this.task_pane
                                 .read(cx)
@@ -37610,6 +37616,21 @@ mod tests {
                 assert_eq!(settings_rail_width(width, visible, true, true), 0.);
             }
         }
+    }
+
+    #[test]
+    fn settings_sidebar_replaces_workspace_rail_and_links_connections_hub() {
+        assert!(is_settings_sidebar_active(CenterMode::Settings));
+        assert!(!is_settings_sidebar_active(CenterMode::Home));
+        assert!(!is_settings_sidebar_active(CenterMode::Project));
+        assert!(!is_settings_sidebar_active(CenterMode::Bots));
+        assert_eq!(
+            ui_components::nara::UiCopyKey::ShellSettingsBack.text(NaraDisplayLang::Ko),
+            "← 앱으로 돌아가기"
+        );
+        let conn = SettingsLink::current(SettingsPage::Connections);
+        assert_eq!(conn.title, "연결");
+        assert_eq!(conn.title_label(NaraDisplayLang::Ko), "연결");
     }
 
     #[test]

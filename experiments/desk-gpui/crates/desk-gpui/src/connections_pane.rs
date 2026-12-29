@@ -131,7 +131,7 @@ pub fn connector_kind_label(kind: ExternalConnectorKind) -> &'static str {
         ExternalConnectorKind::Discord => "Discord",
         ExternalConnectorKind::Whatsapp => "WhatsApp",
         ExternalConnectorKind::Gmail => "Gmail",
-        ExternalConnectorKind::ImapSmtp => "IMAP / SMTP",
+        ExternalConnectorKind::ImapSmtp => "IMAP (읽기 전용)",
         ExternalConnectorKind::X => "X",
         ExternalConnectorKind::Threads => "Threads",
         ExternalConnectorKind::Linkedin => "LinkedIn",
@@ -538,6 +538,27 @@ impl ConnectionsPane {
                                             )),
                                     )
                                     .child(status_pill(palette, "●", state_label, state_tone)),
+                            )
+                            .when_some(
+                                crate::connections_hub::channel_capability_label(kind),
+                                |col, cap| {
+                                    col.child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(space::S1_5U))
+                                            .child(status_pill(palette, "●", cap, StatusTone::Idle))
+                                            .when(kind == ExternalConnectorKind::Gmail, |row| {
+                                                row.child(status_pill(
+                                                    palette,
+                                                    "●",
+                                                    crate::connections_hub::GMAIL_APPROVAL_LOCK_LABEL,
+                                                    StatusTone::Idle,
+                                                ))
+                                            }),
+                                    )
+                                },
                             )
                             .when_some(tg_badge, |row, (icon, label, tone)| {
                                 row.child(status_pill(palette, icon, label, tone))
@@ -1099,7 +1120,7 @@ impl Render for ConnectionsPane {
             .child(self.render_section(
                 (
                     "이메일 · 소셜",
-                    "Gmail OAuth · IMAP/SMTP TLS · X · Threads · LinkedIn 연동 및 발송 미리보기 승인 게이트.",
+                    "Gmail (읽기·검색·초안·승인 후 답장 발송) · IMAP (읽기 전용 · SMTP 발송 미지원) · X · Threads (초안 전용) · LinkedIn",
                 ),
                 &email_social_items,
                 ExternalConnectorKind::Gmail,
@@ -1388,5 +1409,15 @@ mod tests {
         assert!(is_connector_gate_blocked(&normal, HostMode::Normal, true));
         let msg = gate_block_reason(&normal, HostMode::BootHold, false).expect("reason");
         assert!(msg.contains("재개 대기"));
+    }
+
+    #[test]
+    fn imap_label_reports_read_only_without_smtp_claim() {
+        let label = connector_kind_label(ExternalConnectorKind::ImapSmtp);
+        assert_eq!(label, "IMAP (읽기 전용)");
+        assert!(!label.contains("SMTP"));
+        assert!(!crate::connections_hub::supports_outbound_send(
+            ExternalConnectorKind::ImapSmtp
+        ));
     }
 }

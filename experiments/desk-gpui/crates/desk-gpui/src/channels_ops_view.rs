@@ -338,7 +338,7 @@ pub fn allows_multiple_recipients(kind: ExternalConnectorKind) -> bool {
 }
 
 pub fn is_send_request_connector(connector: &ExternalConnectorStatus) -> bool {
-    connector.kind != ExternalConnectorKind::ImapSmtp
+    crate::connections_hub::supports_outbound_send(connector.kind)
 }
 
 fn is_current_generation_and_config(
@@ -384,7 +384,16 @@ pub fn build_outbound_send_request(
     input: OutboundSendFormInput<'_>,
 ) -> Result<OutboundSendRequestBody, String> {
     if !is_send_request_connector(input.connector) {
-        return Err("IMAP/SMTP 커넥터는 외부 발송 승인 요청을 지원하지 않습니다.".to_string());
+        let message = match input.connector.kind {
+            ExternalConnectorKind::ImapSmtp => {
+                "IMAP 연결은 읽기 전용이라 외부 발송을 지원하지 않습니다."
+            }
+            ExternalConnectorKind::Threads => {
+                "Threads 연결은 초안 전용이라 외부 발송을 지원하지 않습니다."
+            }
+            _ => "이 연결은 외부 발송을 지원하지 않습니다.",
+        };
+        return Err(message.to_string());
     }
     let bot_id = input.bot_id.trim();
     let run_id = input.run_id.trim();

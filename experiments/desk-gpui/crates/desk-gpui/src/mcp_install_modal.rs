@@ -24,8 +24,8 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::mcp_marketplace_pane::{risk_tier_tone, trust_tier_badge};
 use crate::theme::{
-    ThemeMode, ThemePalette, border, component_size, danger_pill_colors, primary_action_style,
-    radius, space, status_pill, type_scale,
+    StatusTone, ThemeMode, ThemePalette, border, component_size, danger_pill_colors,
+    primary_action_style, radius, space, status_pill, type_scale,
 };
 
 actions!(desk_mcp_install, [McpInstallPaste]);
@@ -3255,7 +3255,47 @@ impl Render for McpInstallModal {
                 );
 
                 if !self.state.bot_options.is_empty() {
-                    let mut bots_row = render_fixed_wrap_row_tight();
+                    let bot_scope = crate::connections_hub::McpBotScope::from_target_bot_ids(
+                        &self.state.target_bot_ids,
+                    );
+                    let all_allowed_active = self.state.target_bot_ids.is_empty();
+                    let mut bots_row = render_fixed_wrap_row_tight().child(
+                        div()
+                            .id("mcp-target-bot-all-allowed")
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::PILL))
+                            .bg(if all_allowed_active {
+                                rgb(palette.s3)
+                            } else {
+                                rgb(palette.s2)
+                            })
+                            .border_1()
+                            .border_color(if all_allowed_active {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.line)
+                            })
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if busy {
+                                rgb(palette.fg4)
+                            } else if all_allowed_active {
+                                rgb(palette.fg)
+                            } else {
+                                rgb(palette.fg3)
+                            })
+                            .when(!busy, |d| d.cursor_pointer())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.state.is_busy() {
+                                    return;
+                                }
+                                this.state.target_bot_ids.clear();
+                                this.state.mark_form_edited();
+                                cx.notify();
+                            }))
+                            .child(crate::connections_hub::MCP_SCOPE_ALL_ALLOWED_LABEL),
+                    );
                     for (idx, (bot_id, bot_title)) in self.state.bot_options.iter().enumerate() {
                         let active = self.state.target_bot_ids.iter().any(|id| id == bot_id);
                         let id_clone = bot_id.clone();
@@ -3303,7 +3343,7 @@ impl Render for McpInstallModal {
                                     this.state.mark_form_edited();
                                     cx.notify();
                                 }))
-                                .child(format!("이 봇에 연결 · {bot_title}")),
+                                .child(format!("선택한 봇 · {bot_title}")),
                         );
                     }
                     body = body.child(
@@ -3313,10 +3353,31 @@ impl Render for McpInstallModal {
                             .gap(px(space::S1_5U))
                             .child(
                                 div()
-                                    .text_size(px(type_scale::legacy::T11_5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.fg2))
-                                    .child("봇 연결 선택"),
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(space::S2U))
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::legacy::T11_5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(palette.fg2))
+                                            .child("적용 봇 범위"),
+                                    )
+                                    .child(status_pill(
+                                        palette,
+                                        "●",
+                                        bot_scope.label(),
+                                        StatusTone::Idle,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(bot_scope.detail()),
                             )
                             .child(bots_row),
                     );

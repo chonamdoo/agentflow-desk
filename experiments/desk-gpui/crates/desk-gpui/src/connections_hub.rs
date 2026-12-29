@@ -1,0 +1,413 @@
+use desk_protocol::ExternalConnectorKind;
+use gpui::{
+    App, Div, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString, Stateful, Styled,
+    Window, div, prelude::*, px, rgb, rgba,
+};
+
+use crate::theme::{StatusTone, ThemePalette, border, radius, space, status_pill, type_scale};
+
+pub const EXTERNAL_BOT_SECURITY_CONTRACT: &str = "읽기 전용 · 도구 실행 꺼짐";
+pub const GMAIL_CAPABILITY_LABEL: &str = "읽기 · 검색 · 초안 · 승인 후 답장 발송";
+pub const GMAIL_APPROVAL_LOCK_LABEL: &str = "보내기 전 승인 묻기";
+pub const IMAP_CAPABILITY_LABEL: &str = "읽기 전용 · SMTP 발송 미지원";
+pub const THREADS_CAPABILITY_LABEL: &str = "초안 전용";
+pub const MCP_SCOPE_ALL_ALLOWED_LABEL: &str = "모든 허용된 봇";
+pub const MCP_SCOPE_SELECTED_ONLY_LABEL: &str = "선택한 봇만";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionsHubTab {
+    #[default]
+    Mcp,
+    Channels,
+    ExternalBots,
+}
+
+impl ConnectionsHubTab {
+    pub const ALL: [Self; 3] = [Self::Mcp, Self::Channels, Self::ExternalBots];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mcp => "도구 MCP",
+            Self::Channels => "메신저·이메일 채널",
+            Self::ExternalBots => "외부 봇 연결",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Mcp => "봇이 사용할 MCP 도구를 설치하고 적용 범위를 관리합니다.",
+            Self::Channels => "메신저·이메일·소셜 계정 연결과 승인 정책을 관리합니다.",
+            Self::ExternalBots => "외부 봇은 읽기 전용으로 참여하며 도구를 실행할 수 없습니다.",
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Mcp => "connections-hub-tab-mcp",
+            Self::Channels => "connections-hub-tab-channels",
+            Self::ExternalBots => "connections-hub-tab-external-bots",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpBotScope {
+    AllAllowedBots,
+    SelectedBotsOnly(usize),
+}
+
+impl McpBotScope {
+    pub fn from_target_bot_ids(target_bot_ids: &[String]) -> Self {
+        if target_bot_ids.is_empty() {
+            Self::AllAllowedBots
+        } else {
+            Self::SelectedBotsOnly(target_bot_ids.len())
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AllAllowedBots => MCP_SCOPE_ALL_ALLOWED_LABEL,
+            Self::SelectedBotsOnly(_) => MCP_SCOPE_SELECTED_ONLY_LABEL,
+        }
+    }
+
+    pub fn detail(self) -> String {
+        match self {
+            Self::AllAllowedBots => {
+                "선택한 봇이 없으면 모든 허용된 봇에 이 도구가 적용됩니다.".to_string()
+            }
+            Self::SelectedBotsOnly(count) => {
+                format!("선택한 봇 {count}개에만 이 도구가 적용됩니다.")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExternalBotCatalogEntry {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub status_label: &'static str,
+    pub status_tone: StatusTone,
+    pub summary: &'static str,
+    pub detail: &'static str,
+}
+
+pub const EXTERNAL_BOT_CATALOG: [ExternalBotCatalogEntry; 2] = [
+    ExternalBotCatalogEntry {
+        id: "muse-bot",
+        name: "뮤즈봇 (muse.ai)",
+        status_label: "연결 준비",
+        status_tone: StatusTone::Done,
+        summary: "읽기 전용 · 도구 실행 꺼짐 상태로 허용된 대화방에 참여합니다.",
+        detail: "1회용 참여 키와 계정 연결 흐름이 준비되어 있으며, 서버 연동 완료 후 바로 활성화됩니다.",
+    },
+    ExternalBotCatalogEntry {
+        id: "pickle-bot",
+        name: "피클 (Pickle)",
+        status_label: "준비 중",
+        status_tone: StatusTone::Idle,
+        summary: "외부 봇 연결 규격이 열리면 같은 읽기 전용 보호 규칙으로 연결됩니다.",
+        detail: "현재는 전용 어댑터 연동을 준비하고 있습니다.",
+    },
+];
+
+pub const fn channel_capability_label(kind: ExternalConnectorKind) -> Option<&'static str> {
+    match kind {
+        ExternalConnectorKind::Gmail => Some(GMAIL_CAPABILITY_LABEL),
+        ExternalConnectorKind::ImapSmtp => Some(IMAP_CAPABILITY_LABEL),
+        ExternalConnectorKind::Threads => Some(THREADS_CAPABILITY_LABEL),
+        _ => None,
+    }
+}
+
+pub const fn supports_outbound_send(kind: ExternalConnectorKind) -> bool {
+    !matches!(
+        kind,
+        ExternalConnectorKind::ImapSmtp | ExternalConnectorKind::Threads
+    )
+}
+
+pub fn render_connections_hub_header(
+    active: ConnectionsHubTab,
+    palette: &'static ThemePalette,
+    on_select: impl Fn(ConnectionsHubTab, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let mut tab_strip = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::S1U))
+        .border_b_1()
+        .border_color(rgba(palette.line));
+
+    for tab in ConnectionsHubTab::ALL {
+        let selected = tab == active;
+        let on_select = on_select.clone();
+        let button: Stateful<Div> = div()
+            .id(SharedString::from(tab.id()))
+            .flex_shrink_0()
+            .px(px(space::S3U))
+            .py(px(space::S2U))
+            .border_b(px(border::THICK))
+            .border_color(if selected {
+                Hsla::from(rgb(palette.fg))
+            } else {
+                Hsla::transparent_black()
+            })
+            .text_size(px(type_scale::UI))
+            .line_height(px(type_scale::LH_UI))
+            .font_weight(if selected {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if selected {
+                rgb(palette.fg)
+            } else {
+                rgb(palette.fg3)
+            })
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .when(!selected, |d| d.hover(|s| s.text_color(rgb(palette.fg2))))
+            .on_click(move |_, window, cx| on_select(tab, window, cx))
+            .child(tab.label());
+        tab_strip = tab_strip.child(button);
+    }
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::S0_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::H2))
+                        .line_height(px(type_scale::LH_H2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.text_primary))
+                        .child("연결"),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.text_tertiary))
+                        .child(active.subtitle()),
+                ),
+        )
+        .child(tab_strip)
+}
+
+pub fn render_external_bots_tab(palette: &'static ThemePalette) -> Stateful<Div> {
+    let mut cards = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S3U));
+
+    for entry in EXTERNAL_BOT_CATALOG {
+        cards = cards.child(
+            div()
+                .id(SharedString::from(format!("external-bot-{}", entry.id)))
+                .w_full()
+                .flex_shrink_0()
+                .p(px(space::S4U))
+                .rounded(px(radius::XL))
+                .bg(rgb(palette.s1))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::BODY))
+                                .line_height(px(type_scale::LH_BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(entry.name),
+                        )
+                        .child(status_pill(
+                            palette,
+                            "●",
+                            entry.status_label,
+                            entry.status_tone,
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .text_color(rgb(palette.fg2))
+                        .child(entry.summary),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(entry.detail),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .pt(px(space::S0_5U))
+                        .child(status_pill(
+                            palette,
+                            "●",
+                            EXTERNAL_BOT_SECURITY_CONTRACT,
+                            StatusTone::Idle,
+                        )),
+                ),
+        );
+    }
+
+    div()
+        .id("connections-external-bots-tab")
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S4U))
+        .child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .p(px(space::S4U))
+                .rounded(px(radius::XL))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::BODY))
+                                .line_height(px(type_scale::LH_BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child("보안 원칙"),
+                        )
+                        .child(status_pill(
+                            palette,
+                            "●",
+                            EXTERNAL_BOT_SECURITY_CONTRACT,
+                            StatusTone::Idle,
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(
+                            "외부 봇은 허용된 대화 내용만 읽고 답합니다. 파일 수정이나 도구 실행은 기본으로 꺼져 있으며 언제든 연결을 끊을 수 있습니다.",
+                        ),
+                ),
+        )
+        .child(cards)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connections_hub_has_three_korean_tabs_in_order() {
+        let labels: Vec<&str> = ConnectionsHubTab::ALL
+            .into_iter()
+            .map(|t| t.label())
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["도구 MCP", "메신저·이메일 채널", "외부 봇 연결"]
+        );
+        assert_eq!(ConnectionsHubTab::default(), ConnectionsHubTab::Mcp);
+    }
+
+    #[test]
+    fn mcp_bot_scope_distinguishes_all_allowed_and_selected_only() {
+        let all = McpBotScope::from_target_bot_ids(&[]);
+        assert_eq!(all, McpBotScope::AllAllowedBots);
+        assert_eq!(all.label(), "모든 허용된 봇");
+        assert!(all.detail().contains("모든 허용된 봇"));
+
+        let ids = vec!["bot-a".to_string(), "bot-b".to_string()];
+        let selected = McpBotScope::from_target_bot_ids(&ids);
+        assert_eq!(selected, McpBotScope::SelectedBotsOnly(2));
+        assert_eq!(selected.label(), "선택한 봇만");
+        assert!(selected.detail().contains("2개"));
+    }
+
+    #[test]
+    fn channel_capabilities_are_honest_for_gmail_imap_and_threads() {
+        assert_eq!(
+            channel_capability_label(ExternalConnectorKind::Gmail),
+            Some("읽기 · 검색 · 초안 · 승인 후 답장 발송")
+        );
+        assert!(supports_outbound_send(ExternalConnectorKind::Gmail));
+        assert_eq!(GMAIL_APPROVAL_LOCK_LABEL, "보내기 전 승인 묻기");
+
+        assert_eq!(
+            channel_capability_label(ExternalConnectorKind::ImapSmtp),
+            Some("읽기 전용 · SMTP 발송 미지원")
+        );
+        assert!(!supports_outbound_send(ExternalConnectorKind::ImapSmtp));
+
+        assert_eq!(
+            channel_capability_label(ExternalConnectorKind::Threads),
+            Some("초안 전용")
+        );
+        assert!(!supports_outbound_send(ExternalConnectorKind::Threads));
+    }
+
+    #[test]
+    fn external_bots_catalog_uses_clean_korean_copy_and_read_only_contract() {
+        let names: Vec<&str> = EXTERNAL_BOT_CATALOG.iter().map(|e| e.name).collect();
+        assert_eq!(names, vec!["뮤즈봇 (muse.ai)", "피클 (Pickle)"]);
+        assert_eq!(EXTERNAL_BOT_CATALOG[0].status_label, "연결 준비");
+        assert_eq!(EXTERNAL_BOT_CATALOG[1].status_label, "준비 중");
+        assert_eq!(EXTERNAL_BOT_SECURITY_CONTRACT, "읽기 전용 · 도구 실행 꺼짐");
+
+        for forbidden in ["쿨다운", "바인딩", "executed=false"] {
+            assert!(!EXTERNAL_BOT_SECURITY_CONTRACT.contains(forbidden));
+            for entry in EXTERNAL_BOT_CATALOG {
+                assert!(!entry.name.contains(forbidden));
+                assert!(!entry.status_label.contains(forbidden));
+                assert!(!entry.summary.contains(forbidden));
+                assert!(!entry.detail.contains(forbidden));
+            }
+        }
+    }
+}
