@@ -9022,6 +9022,12 @@ impl BotsPane {
         );
         let field = layout
             .field()
+            .when_some(self.layout_probe.as_ref(), |el, probe| {
+                el.on_children_prepainted(crate::project_home_starters::record_children(
+                    probe,
+                    &["bots-composer-input"],
+                ))
+            })
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
                 let delta_y = event.delta.pixel_delta(px(COMPOSER_LINE_HEIGHT_PX)).y;
                 this.scroll_composer_by(delta_y, cx);
