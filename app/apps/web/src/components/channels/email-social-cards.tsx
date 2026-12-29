@@ -31,12 +31,17 @@ const EMAIL_SOCIAL_KINDS: ReadonlyArray<{
   readonly category: "email" | "social";
   readonly transportLabel: string;
 }> = [
-  { kind: "gmail", title: "Gmail", category: "email", transportLabel: "OAuth · 포트 개방 불필요" },
+  {
+    kind: "gmail",
+    title: "Gmail",
+    category: "email",
+    transportLabel: "읽기 · 검색 · 초안 · 승인 후 답장 발송",
+  },
   {
     kind: "imap_smtp",
-    title: "IMAP / SMTP",
+    title: "IMAP 읽기 전용",
     category: "email",
-    transportLabel: "앱 비밀번호 · TLS",
+    transportLabel: "읽기·검색 전용 · SMTP 발송 미지원",
   },
   { kind: "x", title: "X (Twitter)", category: "social", transportLabel: "OAuth · 승인 후 게시" },
   { kind: "threads", title: "Threads", category: "social", transportLabel: "OAuth · 승인 후 게시" },

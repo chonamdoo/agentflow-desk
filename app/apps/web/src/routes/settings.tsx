@@ -15,8 +15,8 @@ import {
   ImageIcon,
   Info,
   Keyboard,
+  Link2,
   type LucideIcon,
-  MessageSquare,
   RefreshCw,
   Search,
   Settings2,
@@ -36,6 +36,10 @@ import {
   useSyncExternalStore,
 } from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
+import { ConnectionsHub } from "@/components/connections/connections-hub";
+import { type ConnectionsTab, isConnectionsTab } from "@/components/connections/connections-model";
+import type { BotOptionItem } from "@/components/mcp-marketplace/McpInstallDrawer";
+import { LIVE_BOTS, useSidebarBots } from "@/components/shell/sidebar/sidebar-bots";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
 import { AutonomySettings } from "@/components/settings/autonomy-settings";
 import { BotBackupsSettings } from "@/components/settings/bot-backups";
@@ -193,11 +197,17 @@ interface SettingsSectionDef {
   descKey: MessageKey;
   keywords: string;
   icon: LucideIcon;
-  render: (section: string, providerTab?: ProviderSettingsTab) => ReactNode;
+  render: (
+    section: string,
+    providerTab?: ProviderSettingsTab,
+    connectionsTab?: ConnectionsTab,
+    onConnectionsTabChange?: (tab: ConnectionsTab) => void,
+    bots?: readonly BotOptionItem[],
+  ) => ReactNode;
 }
 
 interface SettingsCrossLink {
-  to: "/bots" | "/channels" | "/agents" | "/incidents" | "/setup";
+  to: "/bots" | "/agents" | "/incidents" | "/setup";
   group: SettingsGroupId;
   labelKey: MessageKey;
   keywords: string;
@@ -207,8 +217,8 @@ interface SettingsCrossLink {
 const GROUP_ORDER: { id: SettingsGroupId; labelKey: MessageKey }[] = [
   { id: "personal", labelKey: "settings.group.personal" },
   { id: "workspace", labelKey: "settings.group.workspace" },
-  { id: "system", labelKey: "settings.group.system" },
   { id: "more", labelKey: "settings.group.more" },
+  { id: "system", labelKey: "settings.group.system" },
 ];
 
 const SECTIONS: SettingsSectionDef[] = [
@@ -258,6 +268,22 @@ const SECTIONS: SettingsSectionDef[] = [
     keywords: "단축키 키보드 핫키 shortcuts keyboard hotkeys",
     icon: Keyboard,
     render: () => <SettingsShortcuts />,
+  },
+  {
+    id: "connections",
+    group: "more",
+    labelKey: "settings.nav.connections",
+    descKey: "settings.desc.connections",
+    keywords:
+      "연결 mcp 도구 메신저 이메일 채널 외부 봇 gmail imap telegram slack discord whatsapp threads x linkedin webhook connections",
+    icon: Link2,
+    render: (_section, _providerTab, connectionsTab, onConnectionsTabChange, bots) => (
+      <ConnectionsHub
+        activeTab={connectionsTab ?? "mcp"}
+        bots={bots ?? []}
+        onTabChange={onConnectionsTabChange}
+      />
+    ),
   },
   {
     id: "memory",
@@ -401,21 +427,14 @@ const SECTIONS: SettingsSectionDef[] = [
 const CROSS_LINKS: SettingsCrossLink[] = [
   {
     to: "/bots",
-    group: "workspace",
+    group: "more",
     labelKey: "settings.nav.bots",
     keywords: "봇 관리 그룹 대화 bots groups",
     icon: Bot,
   },
   {
-    to: "/channels",
-    group: "workspace",
-    labelKey: "settings.nav.connections",
-    keywords: "연결 채널 수신 channels connections",
-    icon: MessageSquare,
-  },
-  {
     to: "/agents",
-    group: "workspace",
+    group: "more",
     labelKey: "settings.nav.devConfig",
     keywords: "개발 설정 에이전트 구성 mcp 훅 스킬 agents config",
     icon: SlidersHorizontal,
@@ -449,12 +468,6 @@ function SettingsCrossNavLink({ link, label }: { link: SettingsCrossLink; label:
     case "/bots":
       return (
         <Link to="/bots" className={cls}>
-          {body}
-        </Link>
-      );
-    case "/channels":
-      return (
-        <Link to="/channels" data-testid="settings-nav-connections" className={cls}>
           {body}
         </Link>
       );
@@ -500,10 +513,12 @@ function useCompactNav(): boolean {
 export function SettingsPage({
   section,
   providerTab,
+  connectionsTab,
   isIndexRoute = false,
 }: {
   section: string;
   providerTab?: ProviderSettingsTab;
+  connectionsTab?: ConnectionsTab;
   isIndexRoute?: boolean;
 }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
@@ -522,6 +537,19 @@ export function SettingsPage({
   const [searchQuery, setSearchQuery] = useState("");
   const navigate = useNavigate();
   const router = useRouter({ warn: false });
+  const sidebarBots = useSidebarBots(LIVE_BOTS && active?.id === "connections");
+  const botOptions: readonly BotOptionItem[] = (sidebarBots.data?.bots ?? []).map((bot) => ({
+    botId: bot.botId,
+    name: bot.displayName,
+  }));
+  const handleConnectionsTabChange = (tab: ConnectionsTab) => {
+    void navigate({
+      to: "/settings/$section",
+      params: { section: "connections" },
+      search: { tab },
+      replace: true,
+    });
+  };
   const { t } = useI18n();
   const { viewportRef, innerRef, selectedRef } = useVisibleSelection<HTMLAnchorElement>();
   const [indexFor, setIndexFor] = useState<string | null>(isIndexRoute ? section : null);
@@ -676,6 +704,10 @@ export function SettingsPage({
                       <Link key={s.id} {...linkProps} data-testid="settings-nav-usage">
                         {content}
                       </Link>
+                    ) : s.id === "connections" ? (
+                      <Link key={s.id} {...linkProps} data-testid="settings-nav-connections">
+                        {content}
+                      </Link>
                     ) : (
                       <Link key={s.id} {...linkProps}>
                         {content}
@@ -723,13 +755,19 @@ export function SettingsPage({
           ) : null}
         </header>
         <div className="set-body scroll-thin" key={active?.id}>
-          <div className="set-detail">
+          <div className={cn("set-detail", active?.id === "connections" && "max-w-5xl")}>
             {active && compactNav ? (
               <h1 className="set-heading" data-testid="settings-section-heading">
                 {t(active.headingKey ?? active.labelKey)}
               </h1>
             ) : null}
-            {active?.render(section || "general", providerTab)}
+            {active?.render(
+              section || "general",
+              providerTab,
+              isConnectionsTab(connectionsTab) ? connectionsTab : undefined,
+              handleConnectionsTabChange,
+              botOptions,
+            )}
           </div>
         </div>
       </div>

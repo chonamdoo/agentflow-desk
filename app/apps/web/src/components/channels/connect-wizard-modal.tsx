@@ -26,10 +26,18 @@ import {
 export interface ConnectWizardModalProps {
   readonly open: boolean;
   readonly initialKind?: ExternalConnectorKind;
+  readonly connectorId?: string | null;
+  readonly initialLabel?: string | null;
+  readonly initialAccountLabel?: string | null;
+  readonly existingAllowlist?: {
+    readonly allowlistedSenders?: readonly string[];
+    readonly allowlistedChannels?: readonly string[];
+    readonly ownerOnlyChat?: boolean;
+  } | null;
   readonly gateBlocked?: boolean;
   readonly oauthConfiguredProviders?: readonly string[];
   readonly onClose: () => void;
-  readonly onConnected: () => Promise<void>;
+  readonly onConnected: (connectedKind: ExternalConnectorKind) => Promise<void>;
 }
 
 export interface ParsedGoogleCredentials {
@@ -93,7 +101,7 @@ const WIZARD_PRESETS: readonly WizardPreset[] = [
     kind: "gmail",
     title: "Gmail",
     transportMode: "oauth_polling",
-    transportBadge: "브라우저 간편 연결 · 읽기/초안 기본",
+    transportBadge: "읽기 · 검색 · 초안 · 승인 후 답장 발송",
     guide: "브라우저에서 Google 계정에 로그인하면 메일을 안전하게 연결합니다.",
   },
   {
@@ -143,16 +151,20 @@ const WIZARD_PRESETS: readonly WizardPreset[] = [
   },
   {
     kind: "imap_smtp",
-    title: "IMAP / SMTP",
+    title: "IMAP 읽기 전용",
     transportMode: "imap_smtp",
-    transportBadge: "앱 비밀번호 · TLS",
-    guide: "Naver, Daum, iCloud, Fastmail 등의 앱 비밀번호와 IMAP/SMTP 호스트를 입력하세요.",
+    transportBadge: "읽기·검색 전용 · SMTP 발송 미지원",
+    guide: "Naver, Daum, iCloud, Fastmail 등의 앱 비밀번호와 IMAP 호스트를 입력하세요. SMTP 발송은 지원하지 않습니다.",
   },
 ];
 
 export function ConnectWizardModal({
   open,
   initialKind = "slack",
+  connectorId: existingConnectorId = null,
+  initialLabel = null,
+  initialAccountLabel = null,
+  existingAllowlist = null,
   gateBlocked = false,
   oauthConfiguredProviders,
   onClose,
@@ -160,11 +172,11 @@ export function ConnectWizardModal({
 }: ConnectWizardModalProps) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [kind, setKind] = useState<ExternalConnectorKind>(initialKind);
-  const [label, setLabel] = useState("");
+  const [label, setLabel] = useState(() => initialLabel ?? "");
   const [botToken, setBotToken] = useState("");
   const [appToken, setAppToken] = useState("");
   const [accessToken, setAccessToken] = useState("");
-  const [accountLabel, setAccountLabel] = useState("");
+  const [accountLabel, setAccountLabel] = useState(() => initialAccountLabel ?? "");
   const [oauthMode, setOauthMode] = useState<"loopback" | "paste_code">("loopback");
   const [oauthClientId, setOauthClientId] = useState("");
   const [oauthClientSecret, setOauthClientSecret] = useState("");
@@ -175,10 +187,11 @@ export function ConnectWizardModal({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [discoveredOAuthProviders, setDiscoveredOAuthProviders] = useState<readonly string[]>([]);
   const [imapHost, setImapHost] = useState("imap.gmail.com");
-  const [smtpHost, setSmtpHost] = useState("smtp.gmail.com");
   const [appPassword, setAppPassword] = useState("");
   const [allowSend, setAllowSend] = useState(false);
-  const [allowlistedSenders, setAllowlistedSenders] = useState("");
+  const [allowlistedSenders, setAllowlistedSenders] = useState(
+    () => existingAllowlist?.allowlistedSenders?.join(", ") ?? "",
+  );
   const [confirmedApprovalPolicy, setConfirmedApprovalPolicy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -217,7 +230,9 @@ export function ConnectWizardModal({
     return () => controller.abort();
   }, [open, oauthConfiguredProviders]);
 
-  const connectorId = `${kind}-primary`;
+  const connectorId =
+    existingConnectorId && kind === initialKind ? existingConnectorId : `${kind}-primary`;
+  const preserveExistingAllowlist = Boolean(existingAllowlist && kind === initialKind);
   const effectiveOAuthProviders = oauthConfiguredProviders ?? discoveredOAuthProviders;
   const oauthKind = isOAuthKind(kind);
   const isProviderPreconfigured = oauthKind && effectiveOAuthProviders.includes(kind);
@@ -250,7 +265,7 @@ export function ConnectWizardModal({
             setOauthState("");
             setOauthAuthUrl("");
             setInfoMessage(`${found.label} 연결이 완료되었습니다.`);
-            await onConnected();
+            await onConnected(found.kind);
           }
         })
         .catch(() => {})
@@ -279,12 +294,27 @@ export function ConnectWizardModal({
   if (!preset) return null;
 
   const handleSelectKind = (nextKind: ExternalConnectorKind) => {
+    if (nextKind === kind) return;
     setKind(nextKind);
+    const sameAsInitial = nextKind === initialKind;
+    setLabel(sameAsInitial ? (initialLabel ?? "") : "");
+    setAccountLabel(sameAsInitial ? (initialAccountLabel ?? "") : "");
+    setAllowlistedSenders(
+      sameAsInitial ? (existingAllowlist?.allowlistedSenders?.join(", ") ?? "") : "",
+    );
+    setBotToken("");
+    setAppToken("");
+    setAccessToken("");
+    setAppPassword("");
+    setAllowSend(false);
+    setConfirmedApprovalPolicy(false);
     setStep(1);
     setShowAdvanced(false);
     setError(null);
     setInfoMessage(null);
     setTestOutcome(null);
+    setOauthClientId("");
+    setOauthClientSecret("");
     setOauthState("");
     setOauthAuthUrl("");
     setOauthCode("");
@@ -312,6 +342,10 @@ export function ConnectWizardModal({
 
   const handleStartOAuth = async () => {
     if (!isOAuthKind(kind)) return;
+    if (gateBlocked) {
+      setError("안전 잠금 상태에서는 연결을 시작할 수 없습니다.");
+      return;
+    }
     setError(null);
     setInfoMessage(null);
     const trimmedClientId = oauthClientId.trim();
@@ -321,9 +355,43 @@ export function ConnectWizardModal({
     }
     setBusy(true);
     try {
-      const current = await fetchUnifiedConnectors().catch(() => null);
+      let current: Awaited<ReturnType<typeof fetchUnifiedConnectors>> | null = null;
+      try {
+        current = await fetchUnifiedConnectors();
+      } catch {
+        setError("연결 가능 상태를 확인하지 못했어요. 잠시 후 다시 시도해 주세요.");
+        return;
+      }
+      if (
+        !current ||
+        !Array.isArray(current.connectors) ||
+        !current.gate ||
+        typeof current.gate.blocked !== "boolean"
+      ) {
+        setError("연결 가능 상태를 확인하지 못했어요. 잠시 후 다시 시도해 주세요.");
+        return;
+      }
+      if (current.gate.blocked !== false) {
+        setError(
+          current.gate.code === "estop_active"
+            ? "전체 봇 멈춤 상태에서는 연결을 시작할 수 없습니다."
+            : current.gate.code === "host_boot_hold"
+              ? "재개 대기 상태에서는 연결을 시작할 수 없습니다."
+              : "안전 잠금 상태에서는 연결을 시작할 수 없습니다.",
+        );
+        return;
+      }
+      if (Array.isArray(current.oauthConfiguredProviders)) {
+        setDiscoveredOAuthProviders(current.oauthConfiguredProviders);
+        if (!current.oauthConfiguredProviders.includes(kind) && trimmedClientId.length < 4) {
+          setError(
+            "이 서비스의 브라우저 연결 설정이 준비되지 않았어요. credentials.json을 불러오거나 Client ID를 입력해 주세요.",
+          );
+          return;
+        }
+      }
       prevUpdatedAtRef.current =
-        current?.connectors.find((c) => c.id === connectorId)?.updatedAt ?? null;
+        current.connectors.find((c) => c.id === connectorId)?.updatedAt ?? null;
 
       const res = await startConnectorOAuth(connectorId, {
         kind,
@@ -351,6 +419,10 @@ export function ConnectWizardModal({
   };
 
   const handleCompleteOAuthCode = async () => {
+    if (gateBlocked) {
+      setError("안전 잠금 상태에서는 연결을 완료할 수 없습니다.");
+      return;
+    }
     if (!oauthState || !oauthCode.trim()) {
       setError("인증 코드 또는 리디렉션 주소를 붙여넣어 주세요.");
       return;
@@ -369,7 +441,7 @@ export function ConnectWizardModal({
       setOauthAuthUrl("");
       setOauthCode("");
       setInfoMessage(`${label.trim() || preset.title} 연결이 완료되었습니다.`);
-      await onConnected();
+      await onConnected(kind);
     } catch (err) {
       setError(err instanceof Error ? err.message : "인증 완료 처리에 실패했습니다.");
     } finally {
@@ -378,6 +450,10 @@ export function ConnectWizardModal({
   };
 
   const handleSaveManualOAuthToken = async () => {
+    if (gateBlocked) {
+      setError("안전 잠금 상태에서는 연결을 저장할 수 없습니다.");
+      return;
+    }
     if (!accessToken.trim()) {
       setError("Access Token을 입력해 주세요.");
       return;
@@ -397,15 +473,23 @@ export function ConnectWizardModal({
         ...(accountLabel.trim() ? { accountLabel: accountLabel.trim() } : {}),
         allowlist: {
           allowlistedSenders: senders,
-          allowlistedChannels: [],
-          ownerOnlyChat: true,
+          allowlistedChannels: preserveExistingAllowlist
+            ? [...(existingAllowlist?.allowlistedChannels ?? [])]
+            : [],
+          ownerOnlyChat: preserveExistingAllowlist
+            ? (existingAllowlist?.ownerOnlyChat ?? true)
+            : true,
         },
         secrets: { accessToken: accessToken.trim() },
       });
       const res = await testUnifiedConnector(connectorId);
       setTestOutcome(res);
       setAccessToken("");
-      await onConnected();
+      if (res.ok) {
+        await onConnected(kind);
+      } else {
+        setError(res.error ?? "연결 확인에 실패했습니다.");
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "연결 확인에 실패했습니다.");
     } finally {
@@ -414,6 +498,10 @@ export function ConnectWizardModal({
   };
 
   const handleSaveAndTest = async () => {
+    if (gateBlocked) {
+      setError("안전 잠금 상태에서는 연결을 저장할 수 없습니다.");
+      return;
+    }
     setError(null);
     setBusy(true);
     try {
@@ -427,7 +515,6 @@ export function ConnectWizardModal({
         secrets.username = accountLabel.trim();
         secrets.password = appPassword;
         secrets.imapHost = imapHost.trim();
-        secrets.smtpHost = smtpHost.trim();
       } else {
         secrets.accessToken = accessToken.trim();
       }
@@ -445,14 +532,22 @@ export function ConnectWizardModal({
         ...(accountLabel.trim() ? { accountLabel: accountLabel.trim() } : {}),
         allowlist: {
           allowlistedSenders: senders,
-          allowlistedChannels: [],
-          ownerOnlyChat: true,
+          allowlistedChannels: preserveExistingAllowlist
+            ? [...(existingAllowlist?.allowlistedChannels ?? [])]
+            : [],
+          ownerOnlyChat: preserveExistingAllowlist
+            ? (existingAllowlist?.ownerOnlyChat ?? true)
+            : true,
         },
         secrets,
       });
       const res = await testUnifiedConnector(connectorId);
       setTestOutcome(res);
-      await onConnected();
+      if (res.ok) {
+        await onConnected(kind);
+      } else {
+        setError(res.error ?? "연결 확인에 실패했습니다.");
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "연결 확인에 실패했습니다.");
     } finally {
@@ -671,7 +766,7 @@ export function ConnectWizardModal({
                         type="button"
                         size="sm"
                         data-testid="wizard-oauth-complete-btn"
-                        disabled={busy || !oauthCode.trim()}
+                        disabled={busy || gateBlocked || !oauthCode.trim()}
                         onClick={() => void handleCompleteOAuthCode()}
                         className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
                       >
@@ -824,7 +919,7 @@ export function ConnectWizardModal({
                         type="button"
                         size="sm"
                         variant="outline"
-                        disabled={busy || !oauthCode.trim()}
+                        disabled={busy || gateBlocked || !oauthCode.trim()}
                         onClick={() => void handleCompleteOAuthCode()}
                       >
                         완료
@@ -970,14 +1065,13 @@ export function ConnectWizardModal({
                           placeholder="user@naver.com"
                         />
                       </div>
-                      <div className="flex flex-col gap-1">
+                      <div className="col-span-2 flex flex-col gap-1">
                         <Label className="text-xs">IMAP 호스트</Label>
                         <Input value={imapHost} onChange={(e) => setImapHost(e.target.value)} />
                       </div>
-                      <div className="flex flex-col gap-1">
-                        <Label className="text-xs">SMTP 호스트</Label>
-                        <Input value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} />
-                      </div>
+                      <p className="col-span-2 text-2xs text-fg3">
+                        읽기·검색 전용입니다. SMTP 발송은 지원하지 않습니다.
+                      </p>
                       <div className="col-span-2 flex flex-col gap-1">
                         <Label className="text-xs">앱 비밀번호</Label>
                         <Input
@@ -1010,21 +1104,24 @@ export function ConnectWizardModal({
                       임의로 바꾸지 않습니다.
                     </li>
                     <li>
-                      • 모든 외부 이메일 발송·소셜 게시·채널 전송은 항상 사용자 승인 후에만
-                      실행합니다.
+                      {kind === "imap_smtp"
+                        ? "• IMAP 계정은 읽기·검색 전용이며 SMTP 발송을 지원하지 않습니다."
+                        : "• 모든 외부 이메일 발송·소셜 게시·채널 전송은 항상 사용자 승인 후에만 실행합니다."}
                     </li>
                   </ul>
                 </div>
 
-                <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
-                  <input
-                    type="checkbox"
-                    data-testid="wizard-allow-send-toggle"
-                    checked={allowSend}
-                    onChange={(e) => setAllowSend(e.target.checked)}
-                  />
-                  <span>승인 후 외부 전송 허용 (기본값: 읽기·초안 전용)</span>
-                </label>
+                {kind !== "imap_smtp" ? (
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                    <input
+                      type="checkbox"
+                      data-testid="wizard-allow-send-toggle"
+                      checked={allowSend}
+                      onChange={(e) => setAllowSend(e.target.checked)}
+                    />
+                    <span>승인 후 외부 전송 허용 (기본값: 읽기·초안 전용)</span>
+                  </label>
+                ) : null}
 
                 <div className="flex flex-col gap-1">
                   <Label className="text-xs">
@@ -1045,7 +1142,11 @@ export function ConnectWizardModal({
                     checked={confirmedApprovalPolicy}
                     onChange={(e) => setConfirmedApprovalPolicy(e.target.checked)}
                   />
-                  <span>외부 발송·게시는 항상 승인/거절 확인을 거침을 확인합니다.</span>
+                  <span>
+                    {kind === "imap_smtp"
+                      ? "읽기·검색 전용이며 SMTP 발송을 지원하지 않음을 확인합니다."
+                      : "외부 발송·게시는 항상 승인/거절 확인을 거침을 확인합니다."}
+                  </span>
                 </label>
               </div>
             ) : null}
@@ -1118,7 +1219,7 @@ export function ConnectWizardModal({
                   type="button"
                   size="sm"
                   data-testid="wizard-save-test-btn"
-                  disabled={busy}
+                  disabled={busy || gateBlocked}
                   onClick={() => void handleSaveAndTest()}
                   className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
                 >

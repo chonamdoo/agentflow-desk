@@ -67,7 +67,7 @@ const BUILTIN_CONNECTOR_ENTRIES: readonly BuiltinConnectorCatalogEntry[] = [
     kind: "gmail",
     category: "collab_messenger",
     titleKo: "Gmail",
-    summaryKo: "Gmail 메일을 읽고 답장 초안을 작성해 소유자 승인 후 발송합니다.",
+    summaryKo: "읽기 · 검색 · 초안 · 승인 후 답장 발송을 지원합니다.",
     publisher: "Google",
     transport: "OAuth",
     tags: ["gmail", "지메일", "email", "mail", "메일", "google"],
@@ -107,7 +107,7 @@ const BUILTIN_CONNECTOR_ENTRIES: readonly BuiltinConnectorCatalogEntry[] = [
     kind: "threads",
     category: "social",
     titleKo: "Threads",
-    summaryKo: "Meta Threads 텍스트·캐러셀 초안을 작성하고 소유자 승인 후 게시합니다.",
+    summaryKo: "Threads 게시물 초안을 작성하고 소유자 승인 후 게시합니다.",
     publisher: "Meta",
     transport: "OAuth",
     tags: ["threads", "스레드", "meta", "소셜", "social", "sns"],
@@ -893,9 +893,9 @@ export function McpMarketplaceView({
           gateBlocked={connectorGateBlocked}
           oauthConfiguredProviders={connectorsQuery.data?.oauthConfiguredProviders}
           onClose={() => setWizardKind(null)}
-          onConnected={async () => {
+          onConnected={async (connectedKind) => {
             const connectedEntry = BUILTIN_CONNECTOR_ENTRIES.find(
-              (item) => item.kind === wizardKind,
+              (item) => item.kind === connectedKind,
             );
             setStatusMessage(
               connectedEntry

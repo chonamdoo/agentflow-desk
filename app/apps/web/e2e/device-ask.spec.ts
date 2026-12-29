@@ -100,7 +100,8 @@ async function deviceQueryFlag() {
 
 async function openAsk(page: Page) {
   await page.goto(`${server.url}/channels`);
-  await page.getByTestId("channels-tab-connectors").click();
+  await page.getByTestId("connections-tab-channels").click();
+  await page.getByTestId("channels-personal-toggle").click();
   const ask = page.getByTestId("device-ask");
   await expect(ask).toBeVisible({ timeout: 15_000 });
   return ask;

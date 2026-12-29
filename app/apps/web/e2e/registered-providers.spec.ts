@@ -50,6 +50,7 @@ test("setup and the connector catalog follow the provider list of a real server"
 
     const openCatalog = async () => {
       await page.goto(`${server.url}/channels`);
+      await page.getByTestId("channels-advanced-toggle").click();
       await page.getByTestId("channels-tab-catalog").click();
     };
     await openCatalog();
@@ -130,6 +131,7 @@ test("uses D25-P2 provider descriptors from a real server for SSE MCP and setup 
     }
 
     await page.goto(`${server.url}/channels`);
+    await page.getByTestId("channels-advanced-toggle").click();
     await page.getByTestId("channels-tab-catalog").click();
     await page.getByTestId("catalog-mcp-preset-btn-remote-sse").click();
     const sseSelect = page.getByTestId("catalog-mcp-provider-select");

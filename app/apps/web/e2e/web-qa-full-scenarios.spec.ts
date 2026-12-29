@@ -139,7 +139,7 @@ koQA("S-01: first-run setup checklist and full navigation across core routes", a
     {
       path: "/channels",
       verify: async () => {
-        const el = page.getByTestId("channels-page");
+        const el = page.getByTestId("connections-hub");
         await expect(el).toBeVisible();
         return el;
       },
@@ -439,12 +439,14 @@ koQA("S-06: Channels and Inbox filters have no console or page errors", async ({
 
   await test.step("exercise all 5 tabs on /channels", async () => {
     await page.goto(`${env("CODEDEN_E2E_URL")}/channels`);
-    await expect(page.getByTestId("channels-page")).toBeVisible();
+    await expect(page.getByTestId("connections-hub")).toBeVisible();
+    await expect(page.getByTestId("connections-channels-panel")).toBeVisible();
+    await expect(page.getByTestId("channels-active-section")).toBeVisible();
+    await expect(page.getByTestId("channels-open-wizard-btn")).toBeVisible();
+    await page.getByTestId("channels-advanced-toggle").click();
     await page.getByTestId("channels-tab-connectors").click();
     await expect(page.getByTestId("channels-connectors-section")).toBeVisible();
     await expect(page.getByTestId("connector-card-telegram")).toBeVisible();
-    await expect(page.getByTestId("email-social-section")).toBeVisible();
-    await expect(page.getByTestId("channels-open-wizard-btn")).toBeVisible();
     await page.getByTestId("channels-tab-pairings").click();
     await expect(page.getByTestId("pairing-request-submit")).toBeVisible();
     await page.getByTestId("channels-tab-tickets").click();

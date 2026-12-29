@@ -104,6 +104,7 @@ test("personal management uses a local owner and rechecks authorizations", async
         await expect(button("봇 목록 불러오기")).toBeVisible();
       }
     };
+    await page.getByTestId("channels-personal-toggle").click();
     await expect(panel).toBeVisible();
     await button("Gmail 연결").click();
     await expect(panel.getByRole("checkbox")).not.toBeChecked();
