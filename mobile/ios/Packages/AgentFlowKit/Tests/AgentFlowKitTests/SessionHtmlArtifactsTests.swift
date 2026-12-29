@@ -409,6 +409,42 @@ final class SessionHtmlArtifactsTests: XCTestCase {
         XCTAssertTrue(model.previewsByArtifactId.isEmpty)
         XCTAssertNil(model.expandedArtifactId)
         XCTAssertTrue(model.groupedByItem.isEmpty)
+
+        await model.loadList(scope: baseScope, refreshToken: 5, force: true) { _ in [artifact] }
+        let errEntered = AsyncStream<Void>.makeStream()
+        let errRelease = AsyncStream<Void>.makeStream()
+        let lateErrorTask = Task { @MainActor in
+            await model.loadPreview(for: artifact, scope: baseScope, itemId: "m1") { _, _, _ in
+                errEntered.continuation.yield(())
+                errEntered.continuation.finish()
+                for await _ in errRelease.stream { break }
+                throw SessionHtmlArtifactPreviewError.conflict(code: "preview_changed")
+            }
+        }
+        for await _ in errEntered.stream { break }
+        await model.loadList(scope: baseScope, refreshToken: 6, force: true) { _ in [] }
+        errRelease.continuation.finish()
+        await lateErrorTask.value
+        XCTAssertNil(model.errorsByArtifactId[artifact.id])
+
+        await model.loadList(scope: baseScope, refreshToken: 7, force: true) { _ in [artifact] }
+        let authEntered = AsyncStream<Void>.makeStream()
+        let authRelease = AsyncStream<Void>.makeStream()
+        let staleAuthTask = Task { @MainActor in
+            await model.loadPreview(for: artifact, scope: baseScope, itemId: "m1") { _, _, _ in
+                authEntered.continuation.yield(())
+                authEntered.continuation.finish()
+                for await _ in authRelease.stream { break }
+                throw SessionHtmlArtifactPreviewError.unauthorized
+            }
+        }
+        for await _ in authEntered.stream { break }
+        model.syncScope(switchedScope)
+        await model.loadList(scope: switchedScope, refreshToken: 0, force: true) { _ in [artifact] }
+        authRelease.continuation.finish()
+        await staleAuthTask.value
+        XCTAssertEqual(model.currentScope, switchedScope)
+        XCTAssertTrue(model.hasLoadedList)
     }
 
     func testRealtimeArtifactCreatedTriggersCurrentSessionRefreshOnly() {
@@ -493,18 +529,67 @@ final class SessionHtmlArtifactsTests: XCTestCase {
         model.handleHostDisappear()
         XCTAssertTrue(model.isExpanded(okArtifact.id))
         XCTAssertEqual(model.previewsByArtifactId[okArtifact.id]?.rawSource, rawHtml)
+        XCTAssertTrue(model.isShowingRaw(okArtifact.id))
         model.setExpanded(false, for: okArtifact.id)
+        XCTAssertEqual(model.previewsByArtifactId[okArtifact.id]?.rawSource, rawHtml)
+        XCTAssertTrue(model.isShowingRaw(okArtifact.id))
+        XCTAssertNil(model.expandedArtifactId)
+
+        let artCap = "tres-\(String(repeating: "4", count: 64))"
+        let cappedArtifact = makeArtifact(id: artCap, name: "capped.html")
+        await model.loadList(scope: scope, refreshToken: 2, force: true) { _ in [okArtifact, cappedArtifact] }
+        for attempt in 0...SessionHtmlArtifactsModel.maxAutoRetriesPerArtifact {
+            await model.loadPreview(for: cappedArtifact, scope: scope, itemId: "m1") { _, _, _ in
+                throw SessionHtmlArtifactPreviewError.conflict(code: "preview_changed")
+            }
+            XCTAssertEqual(model.errorsByArtifactId[cappedArtifact.id], .conflict(code: "preview_changed"))
+            let nextToken = UInt64(3 + attempt)
+            await model.loadList(scope: scope, refreshToken: nextToken) { _ in [okArtifact, cappedArtifact] }
+            if attempt < SessionHtmlArtifactsModel.maxAutoRetriesPerArtifact {
+                XCTAssertNil(model.errorsByArtifactId[cappedArtifact.id])
+            } else {
+                XCTAssertEqual(model.errorsByArtifactId[cappedArtifact.id], .conflict(code: "preview_changed"))
+            }
+        }
+        await model.loadList(scope: scope, refreshToken: 99) { _ in [okArtifact, cappedArtifact] }
+        XCTAssertEqual(model.errorsByArtifactId[cappedArtifact.id], .conflict(code: "preview_changed"))
+        model.retryPreview(cappedArtifact.id)
+        XCTAssertNil(model.errorsByArtifactId[cappedArtifact.id])
+        await model.loadPreview(for: cappedArtifact, scope: scope, itemId: "m1") { _, _, _ in
+            makePreview(artifactId: artCap, title: "capped.html")
+        }
+        XCTAssertEqual(model.previewsByArtifactId[cappedArtifact.id]?.title, "capped.html")
+
+        await model.loadList(scope: scope, refreshToken: 100) { _ in
+            throw DomainError.serverRefused(code: "http_503", message: "down")
+        }
+        XCTAssertNotNil(model.listErrorMessage)
+        XCTAssertEqual(model.previewsByArtifactId[okArtifact.id]?.rawSource, rawHtml)
+        XCTAssertTrue(model.isShowingRaw(okArtifact.id))
+
+        model.setExpanded(true, for: okArtifact.id)
+        model.handleHostDisappear()
+        await model.loadList(scope: scope, refreshToken: 101) { _ in
+            throw DomainError.serverRefused(code: "token_revoked", message: "revoked")
+        }
         XCTAssertTrue(model.previewsByArtifactId.isEmpty)
         XCTAssertNil(model.expandedArtifactId)
+        XCTAssertTrue(model.rawModeArtifactIds.isEmpty)
 
         let art3 = "tres-\(String(repeating: "3", count: 64))"
         let hugeArtifact = makeArtifact(id: art3, name: "huge.html")
-        model.setHostVisible(true)
-        await model.loadList(scope: scope, refreshToken: 2) { _ in [hugeArtifact] }
+        await model.loadList(scope: scope, refreshToken: 200) { _ in
+            throw DomainError.networkFailure("offline")
+        }
+        XCTAssertNotNil(model.listErrorMessage)
+        XCTAssertTrue(model.groupedByItem.isEmpty)
+        model.retryList()
+        await model.loadList(scope: scope, refreshToken: 200, force: true) { _ in [hugeArtifact] }
+        XCTAssertNil(model.listErrorMessage)
         await model.loadPreview(for: hugeArtifact, scope: scope, itemId: "m1") { _, _, _ in
             throw SessionHtmlArtifactPreviewError.tooLarge
         }
-        await model.loadList(scope: scope, refreshToken: 3) { _ in [hugeArtifact] }
+        await model.loadList(scope: scope, refreshToken: 201) { _ in [hugeArtifact] }
         XCTAssertEqual(model.errorsByArtifactId[hugeArtifact.id], .tooLarge)
         model.retryPreview(hugeArtifact.id)
         XCTAssertEqual(model.errorsByArtifactId[hugeArtifact.id], .tooLarge)
