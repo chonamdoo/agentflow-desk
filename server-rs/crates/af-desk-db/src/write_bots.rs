@@ -1255,6 +1255,10 @@ impl DeskDb {
             .lookup_improvement_selection_by_approval(bot_id, approval_id)
     }
 
+    pub fn is_improvement_approval(&self, approval_id: &str) -> Result<bool, DbError> {
+        self.bots().is_improvement_approval(approval_id)
+    }
+
     pub fn get_improvement_handoff_map(
         &self,
         report_id: &str,

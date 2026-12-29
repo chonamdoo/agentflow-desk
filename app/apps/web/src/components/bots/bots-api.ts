@@ -1331,6 +1331,7 @@ export async function postBotMessage(
 async function postExecuteBotApproval(params: {
   readonly botId: string;
   readonly approvalId: string;
+  readonly decision: "approve" | "deny";
   readonly expectedPayloadSha256?: string;
   readonly expectedPolicyEpoch?: number;
 }): Promise<
@@ -1344,6 +1345,7 @@ async function postExecuteBotApproval(params: {
         credentials: "include",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          decision: params.decision,
           ...(params.expectedPayloadSha256
             ? { expectedPayloadSha256: params.expectedPayloadSha256 }
             : {}),
@@ -1673,10 +1675,31 @@ export async function dispatchCardTicket(
     return result.ok ? result : { ...result, error: result.error || SERVER_UNREACHABLE_MESSAGE };
   }
 
+  const isImprovementApproval = ticket.approvalId.startsWith("impr_appr_");
+  if (
+    isImprovementApproval &&
+    (ticket.action === "approve" || ticket.action === "deny") &&
+    sourceCard?.botId
+  ) {
+    const executed = await postExecuteBotApproval({
+      botId: sourceCard.botId,
+      approvalId: ticket.approvalId,
+      decision: ticket.action,
+      expectedPayloadSha256: ticket.payloadSha256,
+      expectedPolicyEpoch: ticket.policyEpoch,
+    });
+    if (executed.ok) {
+      const executeOutcome: { ok: true } = { ok: true };
+      return executeOutcome;
+    }
+    return { ok: false, error: executed.error };
+  }
+
   if (ticket.action === "approve" && sourceCard?.botId) {
     const executed = await postExecuteBotApproval({
       botId: sourceCard.botId,
       approvalId: ticket.approvalId,
+      decision: "approve",
       expectedPayloadSha256: ticket.payloadSha256,
       expectedPolicyEpoch: ticket.policyEpoch,
     });

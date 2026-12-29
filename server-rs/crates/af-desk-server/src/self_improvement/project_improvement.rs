@@ -27,8 +27,8 @@ use af_protocol::project_improvement::{
     ImprovementFinding, ImprovementMeasurementRecord, ImprovementReport, ImprovementReportSource,
     ImprovementReportStatus, RefutationVerdict, RefuteImprovementCandidateRequest,
     RefuteImprovementCandidateResponse, SelectImprovementCandidateRequest,
-    SelectImprovementCandidateResponse, canonical_candidate_evidence_payload, is_full_commit_hex,
-    required_refutation_checks,
+    SelectImprovementCandidateResponse, canonical_candidate_evidence_payload,
+    contains_report_only_term, is_full_commit_hex, required_refutation_checks,
 };
 use af_redact::{
     SecretVerdict, inspect_chat_markdown_for_persistence, inspect_json_for_persistence,
@@ -654,24 +654,8 @@ fn classify_risk(finding: &ImprovementFinding) -> ImprovementCandidateRisk {
     let combined = format!(
         "{} {} {}",
         finding.check, finding.target, finding.reason_code
-    )
-    .to_ascii_lowercase();
-    if finding.check == "backlog"
-        || [
-            "auth",
-            "billing",
-            "payment",
-            "financial",
-            "migration",
-            "delete",
-            "destructive",
-            "security",
-            "secret",
-            "credential",
-        ]
-        .iter()
-        .any(|kw| combined.contains(kw))
-    {
+    );
+    if finding.check == "backlog" || contains_report_only_term(&combined) {
         return ImprovementCandidateRisk::High;
     }
     if matches!(
@@ -813,11 +797,11 @@ async fn resolve_accessible_project_id(
     })
     .await;
     res.map_err(|_| {
-        ctx.err(
+        with_no_store(ctx.err(
             StatusCode::NOT_FOUND,
             "report_not_found",
             "Improvement report or project not found",
-        )
+        ))
     })
 }
 
@@ -1050,8 +1034,12 @@ fn build_candidates_from_report(
             check_key: finding.check.clone(),
             action_kind: if scope == "coding" {
                 "code_delegation".to_string()
+            } else if finding.check == "recurrence" {
+                "lesson_add".to_string()
+            } else if finding.check == "history" {
+                "bot_instruction_proposal".to_string()
             } else {
-                "general_proposal".to_string()
+                "doc_draft".to_string()
             },
             target: finding.target.clone(),
             task,
@@ -2317,7 +2305,7 @@ pub(crate) fn guard_improvement_direct_approve(
 pub(crate) struct ImprovementExecuteRequest<'a> {
     pub(crate) bot_id: &'a str,
     pub(crate) approval_id: &'a str,
-    pub(crate) decision: &'a str,
+    pub(crate) decision: Option<&'a str>,
     pub(crate) run_id: Option<&'a str>,
     pub(crate) step_id: Option<&'a str>,
     pub(crate) expected_sha: Option<&'a str>,
@@ -2372,7 +2360,16 @@ pub(crate) async fn try_handle_improvement_execute(
                 "Approval not found",
             )));
         }
-        Err(err) => return Some(with_no_store(db_error_response(err, &b1))),
+        Err(err) => {
+            if !req.approver_is_owner {
+                return Some(with_no_store(ctx.err(
+                    StatusCode::FORBIDDEN,
+                    "owner_required",
+                    "Only the local owner can decide improvement approvals.",
+                )));
+            }
+            return Some(with_no_store(db_error_response(err, &b1)));
+        }
     };
     if !req.approver_is_owner {
         return Some(with_no_store(ctx.err(
@@ -2391,6 +2388,13 @@ pub(crate) async fn try_handle_improvement_execute(
             "Approvals over email channel are forbidden",
         )));
     }
+    let Some(decision) = req.decision.filter(|d| matches!(*d, "approve" | "deny")) else {
+        return Some(with_no_store(ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "decision ('approve' or 'deny') is required for improvement approvals",
+        )));
+    };
     let (Some(expected_sha), Some(expected_epoch)) = (
         req.expected_sha.map(str::trim).filter(|s| !s.is_empty()),
         req.expected_epoch,
@@ -2419,7 +2423,7 @@ pub(crate) async fn try_handle_improvement_execute(
             "stepId does not match improvement approval binding",
         )));
     }
-    if req.decision == "deny" {
+    if decision == "deny" {
         let bid = req.bot_id.to_string();
         let aid = req.approval_id.trim().to_string();
         let sha = expected_sha.to_string();
@@ -2475,6 +2479,7 @@ pub(crate) async fn try_handle_improvement_execute(
         let sid = sel.step_id.clone();
         let sha = expected_sha.to_string();
         let actor = req.actor.to_string();
+        let draft_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
             db.execute_general_improvement_approval(ExecuteGeneralImprovementApprovalDbInput {
                 bot_id: &bid,
@@ -2485,6 +2490,7 @@ pub(crate) async fn try_handle_improvement_execute(
                 expected_payload_sha256: &sha,
                 expected_policy_epoch: expected_epoch,
                 actor: &actor,
+                draft_dir: Some(&draft_dir),
             })
         })
         .await;
@@ -2509,12 +2515,84 @@ pub(crate) async fn try_handle_improvement_execute(
             "expectedPayloadSha256 or expectedPolicyEpoch does not match improvement approval",
         )));
     }
-    if sel.handoff_status != "pending" {
+    if sel.handoff_status == "submitted"
+        || (sel.handoff_status == "pending" && sel.delegation_id.is_some())
+    {
+        if let Some(ref existing_did) = sel.delegation_id {
+            let did_lookup = existing_did.clone();
+            let existing = run_db(ctx.db, move |db| db.get_af_delegation(&did_lookup)).await;
+            if let Ok(rec) = existing
+                && rec.bot_id == sel.bot_id
+                && rec.run_id == sel.run_id
+                && rec.step_id == sel.step_id
+                && rec.status != "FAILED"
+                && (sel.handoff_status == "submitted" || rec.af_run_id.is_some())
+            {
+                if sel.handoff_status != "submitted" {
+                    let aid_repair = sel.approval_id.clone();
+                    let did_repair = rec.delegation_id.clone();
+                    if let Err(err) = run_db(ctx.db, move |db| {
+                        db.mark_improvement_selection_handoff(
+                            &aid_repair,
+                            "submitted",
+                            Some(&did_repair),
+                            Some(&did_repair),
+                        )
+                    })
+                    .await
+                    {
+                        return Some(with_no_store(db_error_response(err, &b1)));
+                    }
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                }
+                return Some(with_no_store(json_response_opts(
+                    StatusCode::OK,
+                    &json!({
+                        "ok": true,
+                        "status": "submitted",
+                        "approvalId": sel.approval_id,
+                        "delegationId": rec.delegation_id,
+                        "afRunId": rec.af_run_id,
+                        "handoffRef": rec.delegation_id,
+                        "idempotentReplay": true,
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )));
+            }
+        }
+        if sel.handoff_status != "pending" {
+            return Some(with_no_store(ctx.err(
+                StatusCode::CONFLICT,
+                "approval_already_consumed",
+                "Improvement approval has already been settled",
+            )));
+        }
+    } else if sel.handoff_status != "pending" {
         return Some(with_no_store(ctx.err(
             StatusCode::CONFLICT,
             "approval_already_consumed",
             "Improvement approval has already been settled",
         )));
+    }
+    let bid_policy = sel.bot_id.clone();
+    let pid_policy = sel.project_id.clone();
+    let policy_decision = match run_db(ctx.db, move |db| {
+        db.evaluate_af_delegation_policy(&bid_policy, &pid_policy, false, None)
+    })
+    .await
+    {
+        Ok(decision) => decision,
+        Err(err) => return Some(with_no_store(db_error_response(err, &b1))),
+    };
+    if policy_decision.effect == af_desk_db::bot_policy::DecisionEffect::Deny {
+        return Some(with_no_store(
+            crate::routes_batch3::bots_platform::delegation_policy_denied(
+                ctx,
+                &sel.bot_id,
+                &policy_decision.reason_code,
+            ),
+        ));
     }
     let pid_load = sel.project_id.clone();
     let project = match run_db(ctx.db, move |db| db.get_project(&pid_load)).await {
@@ -2603,7 +2681,7 @@ pub(crate) async fn try_handle_improvement_execute(
             ctx.state.notify_af_start(Some(&project_path), None);
             let aid_mark = sel.approval_id.clone();
             let del_mark = delegation_id.clone();
-            let _ = run_db(ctx.db, move |db| {
+            if let Err(err) = run_db(ctx.db, move |db| {
                 db.mark_improvement_selection_handoff(
                     &aid_mark,
                     "submitted",
@@ -2611,7 +2689,10 @@ pub(crate) async fn try_handle_improvement_execute(
                     Some(&del_mark),
                 )
             })
-            .await;
+            .await
+            {
+                return Some(with_no_store(db_error_response(err, &b1)));
+            }
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             Some(with_no_store(json_response_opts(
                 StatusCode::OK,
@@ -2683,7 +2764,9 @@ pub async fn handle_reports_route(
         && !report_id.contains('/')
     {
         if *method == Method::POST {
-            return Some(handle_select_candidate(pid, report_id, ctx).await);
+            return Some(with_no_store(
+                handle_select_candidate(pid, report_id, ctx).await,
+            ));
         }
         return Some(method_not_allowed(ctx, "POST"));
     }
@@ -2700,7 +2783,7 @@ pub async fn handle_reports_route(
     }
     if !tail.is_empty() && !tail.contains('/') {
         if matches!(*method, Method::GET | Method::HEAD) {
-            return Some(handle_get_report(pid, tail, ctx).await);
+            return Some(with_no_store(handle_get_report(pid, tail, ctx).await));
         }
         return Some(method_not_allowed(ctx, "GET, HEAD"));
     }

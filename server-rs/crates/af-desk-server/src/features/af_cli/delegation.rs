@@ -1406,6 +1406,9 @@ fn persist_failure_reason(err: &DbError) -> (&'static str, String) {
                         | "project_path_unavailable"
                         | "invalid_request"
                         | "bot_not_active"
+                        | "stale_report"
+                        | "report_only"
+                        | "improvement_requires_execute"
                 ) =>
         {
             (

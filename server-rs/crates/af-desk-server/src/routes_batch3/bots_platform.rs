@@ -2058,7 +2058,7 @@ fn parse_room_reply_target(body: &Value) -> Result<RoomReplyTarget, (&'static st
     }
 }
 
-fn delegation_policy_denied(
+pub(crate) fn delegation_policy_denied(
     ctx: &Batch3Context<'_>,
     canonical_bot_id: &str,
     reason_code: &str,
@@ -2160,7 +2160,9 @@ fn delegation_refusal_response(
         | "scope_paths_required"
         | "mixed_scope_unenforceable"
         | "invalid_project_mode"
-        | "path_escape" => StatusCode::FORBIDDEN,
+        | "path_escape"
+        | "report_only" => StatusCode::FORBIDDEN,
+        "improvement_requires_execute" | "stale_report" => StatusCode::CONFLICT,
         _ => return None,
     };
     Some(ctx.err(status, fallback_reason_code, reason))
@@ -6119,9 +6121,11 @@ async fn handle_bot_subroute(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let decision = match body.get("decision") {
-            None => "approve".to_string(),
-            Some(Value::String(s)) if matches!(s.as_str(), "approve" | "deny") => s.clone(),
+        let (decision, explicit_decision) = match body.get("decision") {
+            None => ("approve".to_string(), None),
+            Some(Value::String(s)) if matches!(s.as_str(), "approve" | "deny") => {
+                (s.clone(), Some(s.clone()))
+            }
             Some(_) => {
                 return Some(ctx.err(
                     StatusCode::BAD_REQUEST,
@@ -6163,7 +6167,7 @@ async fn handle_bot_subroute(
                 crate::self_improvement::project_improvement::ImprovementExecuteRequest {
                     bot_id: &bot_id,
                     approval_id: &approval_id,
-                    decision: &decision,
+                    decision: explicit_decision.as_deref(),
                     run_id: run_id.as_deref(),
                     step_id: step_id.as_deref(),
                     expected_sha: expected_sha.as_deref(),

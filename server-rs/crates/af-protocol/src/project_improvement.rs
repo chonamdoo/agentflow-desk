@@ -40,36 +40,160 @@ pub const IMPROVEMENT_ALLOWED_P0_ACTION_KINDS: [&str; 5] = [
     "doc_draft",
     "bot_instruction_proposal",
 ];
-const REPORT_ONLY_TOKENS: [&str; 18] = [
+pub const IMPROVEMENT_APPROVAL_ID_PREFIX: &str = "impr_appr_";
+
+pub fn is_improvement_approval_id(approval_id: &str) -> bool {
+    approval_id
+        .trim()
+        .starts_with(IMPROVEMENT_APPROVAL_ID_PREFIX)
+}
+
+const REPORT_ONLY_TOKENS: [&str; 49] = [
     "auth",
+    "authn",
+    "authz",
+    "authentication",
+    "authorization",
+    "oauth",
+    "oidc",
+    "saml",
+    "jwt",
+    "sso",
     "billing",
     "payment",
     "payments",
+    "invoice",
+    "invoices",
+    "charge",
+    "charges",
+    "refund",
+    "refunds",
+    "payout",
+    "payouts",
     "financial",
+    "finance",
+    "ledger",
     "migration",
+    "migrations",
     "migrate",
+    "migrating",
+    "schema",
     "delete",
+    "deleted",
+    "deleting",
     "deletion",
     "remove",
+    "removal",
     "drop",
+    "dropped",
+    "dropping",
+    "purge",
+    "purged",
+    "purging",
+    "truncate",
+    "truncated",
+    "destroy",
+    "destroying",
     "destructive",
+    "wipe",
+    "wiping",
     "security",
+];
+const REPORT_ONLY_EXTRA_TOKENS: [&str; 12] = [
     "secret",
+    "secrets",
     "credential",
     "credentials",
     "password",
+    "passwords",
+    "token",
+    "tokens",
+    "apikey",
+    "permission",
+    "permissions",
     "backlog",
 ];
-const REPORT_ONLY_PHRASES: [&str; 4] = ["bulk_close", "batch_close", "close_issues", "close_prs"];
+const REPORT_ONLY_PHRASES: [&str; 16] = [
+    "bulk close",
+    "batch close",
+    "mass close",
+    "close all issues",
+    "close all prs",
+    "close issues",
+    "close prs",
+    "bulk delete",
+    "mass delete",
+    "api key",
+    "access token",
+    "data migration",
+    "schema migration",
+    "db migration",
+    "database migration",
+    "drop table",
+];
+const REPORT_ONLY_KO_TERMS: [&str; 24] = [
+    "결제",
+    "청구",
+    "환불",
+    "송금",
+    "정산",
+    "인증",
+    "권한",
+    "비밀",
+    "비밀번호",
+    "암호",
+    "토큰",
+    "자격증명",
+    "자격 증명",
+    "데이터 이전",
+    "데이터이전",
+    "마이그레이션",
+    "스키마 변경",
+    "삭제",
+    "폐기",
+    "초기화",
+    "파괴",
+    "영구 제거",
+    "일괄 닫기",
+    "이슈 일괄",
+];
+const REPORT_ONLY_KO_EXTRA_TERMS: [&str; 3] = ["pr 일괄", "대량 닫기", "대량 삭제"];
 
-fn contains_report_only_term(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    if REPORT_ONLY_PHRASES.iter().any(|p| lower.contains(p)) {
+fn normalize_report_only_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+pub fn contains_report_only_term(raw: &str) -> bool {
+    let normalized = normalize_report_only_text(raw);
+    if normalized.is_empty() {
+        return false;
+    }
+    if REPORT_ONLY_PHRASES.iter().any(|p| normalized.contains(p))
+        || REPORT_ONLY_KO_TERMS.iter().any(|p| normalized.contains(p))
+        || REPORT_ONLY_KO_EXTRA_TERMS
+            .iter()
+            .any(|p| normalized.contains(p))
+    {
         return true;
     }
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| !tok.is_empty() && REPORT_ONLY_TOKENS.contains(&tok))
+    normalized.split(' ').any(|tok| {
+        !tok.is_empty()
+            && (REPORT_ONLY_TOKENS.contains(&tok) || REPORT_ONLY_EXTRA_TOKENS.contains(&tok))
+    })
 }
 
 pub fn is_report_only_candidate(
@@ -86,7 +210,26 @@ pub fn is_report_only_candidate(
     if !IMPROVEMENT_ALLOWED_P0_ACTION_KINDS.contains(&ak.as_str()) {
         return true;
     }
+    if target.trim().is_empty() || task.trim().is_empty() {
+        return true;
+    }
     contains_report_only_term(target) || contains_report_only_term(task)
+}
+
+pub fn is_report_only_candidate_with_risk(
+    check_key: &str,
+    action_kind: &str,
+    target: &str,
+    task: &str,
+    risk: Option<&str>,
+) -> bool {
+    let Some(risk_raw) = risk.map(str::trim) else {
+        return true;
+    };
+    if ImprovementCandidateRisk::parse_strict(risk_raw).is_none() {
+        return true;
+    }
+    is_report_only_candidate(check_key, action_kind, target, task)
 }
 
 pub fn required_refutation_checks(check_scope: &str) -> &'static [&'static str] {
@@ -1658,6 +1801,87 @@ mod tests {
             "general_proposal",
             "author-notes",
             "dedup"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "oauth-handler",
+            "tune retry"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "api",
+            "bulk-close stale items"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "repo",
+            "close_all_prs"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "billing",
+            "refund_invoices"
+        ));
+        assert!(is_report_only_candidate(
+            "tests",
+            "code_delegation",
+            "db",
+            "deleting migrations"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "작업",
+            "결제 흐름 정리"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "인증",
+            "토큰 캐시 조정"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "문서",
+            "데이터 이전 절차"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "이슈",
+            "PR 일괄 닫기"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "저장소",
+            "오래된 항목 삭제"
+        ));
+        assert!(is_report_only_candidate_with_risk(
+            "tools",
+            "doc_draft",
+            "read_file",
+            "cache reads",
+            None
+        ));
+        assert!(is_report_only_candidate_with_risk(
+            "tools",
+            "doc_draft",
+            "read_file",
+            "cache reads",
+            Some("unknown")
+        ));
+        assert!(!is_report_only_candidate_with_risk(
+            "tools",
+            "doc_draft",
+            "read_file",
+            "cache reads",
+            Some("low")
         ));
 
         let unknown_verdict = json!({

@@ -1640,11 +1640,31 @@ export function BotImprovementReportPanel({
         return;
       }
       selectKeysRef.current.delete(intentKey);
+      setReport((prev) => {
+        if (!prev || prev.reportId !== targetReportId || prev.revision !== targetRevision) {
+          return prev;
+        }
+        return {
+          ...prev,
+          selectedCandidateId: res.data.candidateId,
+          candidates: prev.candidates.map((cand) =>
+            cand.id === res.data.candidateId
+              ? {
+                  ...cand,
+                  approvalId: res.data.approvalId,
+                  handoffStatus: cand.handoffStatus ?? "pending",
+                }
+              : cand,
+          ),
+        };
+      });
       setNotice(t("bots.improvement.selectRequested"));
       const refreshed = await getImprovementReport(targetProjectId, targetReportId);
       if (!isActiveRequest(seq, reqScope)) return;
       if (refreshed.ok) {
         setReport(refreshed.data);
+      } else {
+        setError(refreshed.error || t("bots.improvement.loadFailed"));
       }
     } finally {
       if (isActiveRequest(seq, reqScope)) {
