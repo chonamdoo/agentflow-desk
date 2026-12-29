@@ -4231,7 +4231,7 @@ mod tests {
         let runner = QaNodeRunner::with_coordinator_transport(
             make_node_config("mac-qa-err-frame"),
             "gcp-pm-seoul",
-            Arc::clone(&transport),
+            transport.clone(),
             Arc::new(FakeProbe {
                 device_id: "emulator-err".to_string(),
             }),
