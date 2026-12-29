@@ -59,8 +59,12 @@ pub enum RemoteContinuityError {
     HostRotationInvalid(&'static str),
     #[error("device has been revoked")]
     DeviceRevoked,
+    #[error("transport is not open")]
+    TransportNotOpen,
     #[error("candidate route is not authenticated")]
     CandidateNotAuthenticated,
+    #[error("candidate established_at_ms {established_at_ms} is after now_ms {now_ms}")]
+    FutureEstablishedAt { established_at_ms: u64, now_ms: u64 },
     #[error("lan dwell incomplete: {elapsed_ms}ms < {required_ms}ms")]
     LanDwellIncomplete { elapsed_ms: u64, required_ms: u64 },
     #[error("stale route generation: provided {provided}, active {active}")]
@@ -492,17 +496,17 @@ pub trait HostSignatureVerifier {
     ) -> Result<(), RemoteContinuityError>;
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct HostKeyPinStore {
     pins: BTreeMap<String, HostKeyPin>,
 }
 
 impl HostKeyPinStore {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self::default()
     }
 
-    pub fn pin_initial(&mut self, pin: HostKeyPin) -> Result<(), RemoteContinuityError> {
+    fn pin_initial(&mut self, pin: HostKeyPin) -> Result<(), RemoteContinuityError> {
         validate_remote_identifier(&pin.host_id, "hostId")
             .map_err(|_| RemoteContinuityError::InvalidIdentifier("hostId"))?;
         if let Some(existing) = self.pins.get(&pin.host_id) {
@@ -548,7 +552,7 @@ impl HostKeyPinStore {
         Ok(())
     }
 
-    pub fn apply_rotation(
+    fn apply_rotation(
         &mut self,
         cert: &HostKeyRotationCertificate,
         verifier: &dyn HostSignatureVerifier,
@@ -636,22 +640,38 @@ pub enum RekeyReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateRoute {
+    pub host_id: String,
+    pub host_key_epoch: u64,
+    pub identity_key: HostIdentityKey,
+    pub noise_key: HostNoiseKey,
+    pub network_id: String,
     pub generation: u64,
     pub path: RoutePathKind,
-    pub verified_host_key_matches_pin: bool,
     pub candidate_authenticated: bool,
+    pub resets_rekey_window: bool,
     pub established_at_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+struct LanDwellState {
+    host_id: String,
+    network_id: String,
+    started_at_ms: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct RouteController {
+    active_host_id: Option<String>,
+    active_host_key_epoch: Option<u64>,
     active_generation: Option<u64>,
+    highest_generation: u64,
     active_path: Option<RoutePathKind>,
     active_started_at_ms: u64,
     bytes_tx: u64,
     bytes_rx: u64,
-    messages_sent: u64,
-    lan_dwell_started_at_ms: Option<u64>,
+    messages_tx: u64,
+    messages_rx: u64,
+    lan_dwell: Option<LanDwellState>,
     high_water_now_ms: u64,
     lan_dwell_required_ms: u64,
     rekey_after_ms: u64,
@@ -660,16 +680,20 @@ pub struct RouteController {
 }
 
 impl RouteController {
-    pub fn new(config: &RemoteContinuityConfig) -> Result<Self, RemoteContinuityError> {
+    fn new(config: &RemoteContinuityConfig) -> Result<Self, RemoteContinuityError> {
         config.validate()?;
         Ok(Self {
+            active_host_id: None,
+            active_host_key_epoch: None,
             active_generation: None,
+            highest_generation: 0,
             active_path: None,
             active_started_at_ms: 0,
             bytes_tx: 0,
             bytes_rx: 0,
-            messages_sent: 0,
-            lan_dwell_started_at_ms: None,
+            messages_tx: 0,
+            messages_rx: 0,
+            lan_dwell: None,
             high_water_now_ms: 0,
             lan_dwell_required_ms: config.lan_dwell_ms,
             rekey_after_ms: config.rekey_after_ms,
@@ -678,12 +702,28 @@ impl RouteController {
         })
     }
 
+    pub fn active_host_id(&self) -> Option<&str> {
+        self.active_host_id.as_deref()
+    }
+
+    pub const fn active_host_key_epoch(&self) -> Option<u64> {
+        self.active_host_key_epoch
+    }
+
     pub const fn active_generation(&self) -> Option<u64> {
         self.active_generation
     }
 
+    pub const fn highest_generation(&self) -> u64 {
+        self.highest_generation
+    }
+
     pub const fn active_path(&self) -> Option<RoutePathKind> {
         self.active_path
+    }
+
+    pub const fn active_started_at_ms(&self) -> u64 {
+        self.active_started_at_ms
     }
 
     pub const fn bytes_tx(&self) -> u64 {
@@ -694,102 +734,175 @@ impl RouteController {
         self.bytes_rx
     }
 
-    pub const fn messages_sent(&self) -> u64 {
-        self.messages_sent
+    pub const fn messages_tx(&self) -> u64 {
+        self.messages_tx
+    }
+
+    pub const fn messages_rx(&self) -> u64 {
+        self.messages_rx
     }
 
     pub const fn high_water_now_ms(&self) -> u64 {
         self.high_water_now_ms
     }
 
-    pub const fn lan_dwell_started_at_ms(&self) -> Option<u64> {
-        self.lan_dwell_started_at_ms
+    pub fn lan_dwell_started_at_ms(&self) -> Option<u64> {
+        self.lan_dwell.as_ref().map(|d| d.started_at_ms)
     }
 
-    fn advance_clock(&mut self, now_ms: u64) -> Result<u64, RemoteContinuityError> {
-        if now_ms < self.high_water_now_ms {
-            return Err(RemoteContinuityError::ClockRollback {
-                observed_ms: now_ms,
-                high_water_ms: self.high_water_now_ms,
-            });
+    pub fn lan_dwell_scope(&self) -> Option<(&str, &str)> {
+        self.lan_dwell
+            .as_ref()
+            .map(|d| (d.host_id.as_str(), d.network_id.as_str()))
+    }
+
+    fn reset_lan_dwell(&mut self) {
+        self.lan_dwell = None;
+    }
+
+    fn reset_lan_dwell_for_host(&mut self, host_id: &str) {
+        if self
+            .lan_dwell
+            .as_ref()
+            .is_some_and(|d| d.host_id == host_id)
+        {
+            self.lan_dwell = None;
         }
-        self.high_water_now_ms = now_ms;
-        Ok(now_ms)
     }
 
-    pub fn reset_lan_dwell(&mut self) {
-        self.lan_dwell_started_at_ms = None;
+    fn invalidate_active_route(&mut self) {
+        self.active_host_id = None;
+        self.active_host_key_epoch = None;
+        self.active_generation = None;
+        self.active_path = None;
+        self.active_started_at_ms = 0;
+        self.bytes_tx = 0;
+        self.bytes_rx = 0;
+        self.messages_tx = 0;
+        self.messages_rx = 0;
     }
 
-    pub fn on_transport_lost(&mut self) {
+    fn on_transport_lost(&mut self) {
         self.reset_lan_dwell();
     }
 
-    pub fn observe_lan_stability(
-        &mut self,
-        on_lan: bool,
-        verified_host_key_matches_pin: bool,
-        now_ms: u64,
-    ) -> Result<u64, RemoteContinuityError> {
-        self.advance_clock(now_ms)?;
-        if !on_lan || !verified_host_key_matches_pin {
-            self.reset_lan_dwell();
-            return Ok(0);
+    fn on_host_key_rotated(&mut self, host_id: &str) -> bool {
+        self.reset_lan_dwell_for_host(host_id);
+        if self.active_host_id.as_deref() == Some(host_id) {
+            self.invalidate_active_route();
+            return true;
         }
-        let started = *self.lan_dwell_started_at_ms.get_or_insert(now_ms);
-        Ok(now_ms.saturating_sub(started))
+        false
     }
 
-    pub fn cutover(
+    fn observe_lan_stability(
+        &mut self,
+        host_id: &str,
+        network_id: &str,
+        on_lan: bool,
+        now_ms: u64,
+    ) -> u64 {
+        if !on_lan {
+            self.reset_lan_dwell();
+            return 0;
+        }
+        let matches_existing = self
+            .lan_dwell
+            .as_ref()
+            .is_some_and(|d| d.host_id == host_id && d.network_id == network_id);
+        if matches_existing {
+            let started = self.lan_dwell.as_ref().map_or(now_ms, |d| d.started_at_ms);
+            return now_ms.saturating_sub(started);
+        }
+        self.lan_dwell = Some(LanDwellState {
+            host_id: host_id.to_owned(),
+            network_id: network_id.to_owned(),
+            started_at_ms: now_ms,
+        });
+        0
+    }
+
+    fn rekey_reason_at(&self, now_ms: u64) -> Option<RekeyReason> {
+        self.active_generation?;
+        if now_ms.saturating_sub(self.active_started_at_ms) >= self.rekey_after_ms {
+            return Some(RekeyReason::MaxAge);
+        }
+        if self.bytes_tx >= self.rekey_after_bytes || self.bytes_rx >= self.rekey_after_bytes {
+            return Some(RekeyReason::MaxBytes);
+        }
+        if self.messages_tx >= self.rekey_after_messages
+            || self.messages_rx >= self.rekey_after_messages
+        {
+            return Some(RekeyReason::MaxMessages);
+        }
+        None
+    }
+
+    fn cutover(
         &mut self,
         candidate: &CandidateRoute,
         now_ms: u64,
     ) -> Result<u64, RemoteContinuityError> {
-        self.advance_clock(now_ms)?;
-        if !candidate.verified_host_key_matches_pin {
-            self.reset_lan_dwell();
-            return Err(RemoteContinuityError::HostKeyMismatch);
-        }
         if !candidate.candidate_authenticated {
             return Err(RemoteContinuityError::CandidateNotAuthenticated);
         }
-        if candidate.generation == 0 {
-            return Err(RemoteContinuityError::StaleGeneration {
-                provided: 0,
-                active: self.active_generation.unwrap_or(0),
+        if candidate.established_at_ms > now_ms {
+            return Err(RemoteContinuityError::FutureEstablishedAt {
+                established_at_ms: candidate.established_at_ms,
+                now_ms,
             });
         }
-        if let Some(active) = self.active_generation
-            && candidate.generation <= active
-        {
+        if candidate.generation == 0 || candidate.generation <= self.highest_generation {
             return Err(RemoteContinuityError::StaleGeneration {
                 provided: candidate.generation,
-                active,
+                active: self.highest_generation,
             });
         }
+        if !candidate.resets_rekey_window {
+            let same_active_host = self.active_generation.is_some()
+                && self.active_host_id.as_deref() == Some(candidate.host_id.as_str())
+                && self.active_host_key_epoch == Some(candidate.host_key_epoch);
+            if !same_active_host {
+                return Err(RemoteContinuityError::HandshakeNotCompleted);
+            }
+            if let Some(reason) = self.rekey_reason_at(now_ms) {
+                return Err(RemoteContinuityError::RekeyRequired(reason));
+            }
+        }
         if candidate.path == RoutePathKind::LanDirect {
-            let Some(started) = self.lan_dwell_started_at_ms else {
+            let Some(dwell) = self
+                .lan_dwell
+                .as_ref()
+                .filter(|d| d.host_id == candidate.host_id && d.network_id == candidate.network_id)
+            else {
                 return Err(RemoteContinuityError::LanDwellIncomplete {
                     elapsed_ms: 0,
                     required_ms: self.lan_dwell_required_ms,
                 });
             };
-            let elapsed = now_ms.saturating_sub(started);
+            let elapsed = now_ms.saturating_sub(dwell.started_at_ms);
             if elapsed < self.lan_dwell_required_ms {
                 return Err(RemoteContinuityError::LanDwellIncomplete {
                     elapsed_ms: elapsed,
                     required_ms: self.lan_dwell_required_ms,
                 });
             }
-        } else {
+        }
+        if candidate.path != RoutePathKind::LanDirect {
             self.reset_lan_dwell();
         }
+        self.active_host_id = Some(candidate.host_id.clone());
+        self.active_host_key_epoch = Some(candidate.host_key_epoch);
         self.active_generation = Some(candidate.generation);
+        self.highest_generation = candidate.generation;
         self.active_path = Some(candidate.path);
-        self.active_started_at_ms = now_ms;
-        self.bytes_tx = 0;
-        self.bytes_rx = 0;
-        self.messages_sent = 0;
+        if candidate.resets_rekey_window {
+            self.active_started_at_ms = candidate.established_at_ms;
+            self.bytes_tx = 0;
+            self.bytes_rx = 0;
+            self.messages_tx = 0;
+            self.messages_rx = 0;
+        }
         Ok(candidate.generation)
     }
 
@@ -798,42 +911,22 @@ impl RouteController {
             Some(active) if active == generation => Ok(()),
             active => Err(RemoteContinuityError::StaleGeneration {
                 provided: generation,
-                active: active.unwrap_or(0),
+                active: active.unwrap_or(self.highest_generation),
             }),
         }
     }
 
-    pub fn rekey_reason(
-        &mut self,
-        now_ms: u64,
-    ) -> Result<Option<RekeyReason>, RemoteContinuityError> {
-        self.advance_clock(now_ms)?;
-        if self.active_generation.is_none() {
-            return Ok(None);
-        }
-        if now_ms.saturating_sub(self.active_started_at_ms) >= self.rekey_after_ms {
-            return Ok(Some(RekeyReason::MaxAge));
-        }
-        if self.bytes_tx >= self.rekey_after_bytes || self.bytes_rx >= self.rekey_after_bytes {
-            return Ok(Some(RekeyReason::MaxBytes));
-        }
-        if self.messages_sent >= self.rekey_after_messages {
-            return Ok(Some(RekeyReason::MaxMessages));
-        }
-        Ok(None)
-    }
-
-    pub fn record_traffic(
+    fn record_traffic(
         &mut self,
         generation: u64,
         tx_bytes: u64,
         rx_bytes: u64,
-        messages: u64,
+        tx_messages: u64,
+        rx_messages: u64,
         now_ms: u64,
     ) -> Result<(), RemoteContinuityError> {
-        self.advance_clock(now_ms)?;
         self.check_write_allowed(generation)?;
-        if let Some(reason) = self.rekey_reason(now_ms)? {
+        if let Some(reason) = self.rekey_reason_at(now_ms) {
             return Err(RemoteContinuityError::RekeyRequired(reason));
         }
         let next_tx = self
@@ -844,36 +937,36 @@ impl RouteController {
             .bytes_rx
             .checked_add(rx_bytes)
             .ok_or(RemoteContinuityError::CounterOverflow)?;
-        let next_msgs = self
-            .messages_sent
-            .checked_add(messages)
+        let next_tx_msgs = self
+            .messages_tx
+            .checked_add(tx_messages)
+            .ok_or(RemoteContinuityError::CounterOverflow)?;
+        let next_rx_msgs = self
+            .messages_rx
+            .checked_add(rx_messages)
             .ok_or(RemoteContinuityError::CounterOverflow)?;
         if next_tx > self.rekey_after_bytes || next_rx > self.rekey_after_bytes {
             return Err(RemoteContinuityError::RekeyRequired(RekeyReason::MaxBytes));
         }
-        if next_msgs > self.rekey_after_messages {
+        if next_tx_msgs > self.rekey_after_messages || next_rx_msgs > self.rekey_after_messages {
             return Err(RemoteContinuityError::RekeyRequired(
                 RekeyReason::MaxMessages,
             ));
         }
         self.bytes_tx = next_tx;
         self.bytes_rx = next_rx;
-        self.messages_sent = next_msgs;
+        self.messages_tx = next_tx_msgs;
+        self.messages_rx = next_rx_msgs;
         Ok(())
     }
 
-    pub fn clear_all(&mut self) {
-        self.active_generation = None;
-        self.active_path = None;
-        self.active_started_at_ms = 0;
-        self.bytes_tx = 0;
-        self.bytes_rx = 0;
-        self.messages_sent = 0;
-        self.lan_dwell_started_at_ms = None;
+    fn clear_all(&mut self) {
+        self.invalidate_active_route();
+        self.reset_lan_dwell();
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeTicketRecord {
     pub ticket_id: [u8; REMOTE_TICKET_ID_LEN],
@@ -886,19 +979,53 @@ pub struct ResumeTicketRecord {
     pub expires_at_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for ResumeTicketRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResumeTicketRecord")
+            .field("ticket_id", &"[REDACTED]")
+            .field("host_id", &self.host_id)
+            .field("host_key_epoch", &self.host_key_epoch)
+            .field("device_id", &self.device_id)
+            .field("device_key_epoch", &self.device_key_epoch)
+            .field("permission_epoch", &self.permission_epoch)
+            .field("issued_at_ms", &self.issued_at_ms)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsumedResumeTicket {
     pub ticket_id: [u8; REMOTE_TICKET_ID_LEN],
     pub expires_at_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for ConsumedResumeTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConsumedResumeTicket")
+            .field("ticket_id", &"[REDACTED]")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedResumeTicketState {
     pub high_water_now_ms: u64,
     pub pending: Vec<ResumeTicketRecord>,
     pub consumed: Vec<ConsumedResumeTicket>,
+}
+
+impl fmt::Debug for PersistedResumeTicketState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersistedResumeTicketState")
+            .field("high_water_now_ms", &self.high_water_now_ms)
+            .field("pending", &self.pending)
+            .field("consumed", &self.consumed)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -912,7 +1039,7 @@ pub struct ResumeExpectation<'a> {
     pub is_write_request: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct ResumeTicketStore {
     max_ttl_ms: u64,
     max_pending: usize,
@@ -923,8 +1050,23 @@ pub struct ResumeTicketStore {
     consumed_order: VecDeque<[u8; REMOTE_TICKET_ID_LEN]>,
 }
 
+impl fmt::Debug for ResumeTicketStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResumeTicketStore")
+            .field("max_ttl_ms", &self.max_ttl_ms)
+            .field("max_pending", &self.max_pending)
+            .field("max_consumed", &self.max_consumed)
+            .field("high_water_now_ms", &self.high_water_now_ms)
+            .field("pending", &"[REDACTED]")
+            .field("pending_count", &self.pending.len())
+            .field("consumed", &"[REDACTED]")
+            .field("consumed_count", &self.consumed.len())
+            .finish()
+    }
+}
+
 impl ResumeTicketStore {
-    pub fn new(config: &RemoteContinuityConfig) -> Result<Self, RemoteContinuityError> {
+    fn new(config: &RemoteContinuityConfig) -> Result<Self, RemoteContinuityError> {
         config.validate()?;
         Ok(Self {
             max_ttl_ms: config.resume_ticket_ttl_ms,
@@ -949,17 +1091,6 @@ impl ResumeTicketStore {
         self.consumed.len()
     }
 
-    fn advance_clock(&mut self, now_ms: u64) -> Result<u64, RemoteContinuityError> {
-        if now_ms < self.high_water_now_ms {
-            return Err(RemoteContinuityError::ClockRollback {
-                observed_ms: now_ms,
-                high_water_ms: self.high_water_now_ms,
-            });
-        }
-        self.high_water_now_ms = now_ms;
-        Ok(now_ms)
-    }
-
     fn prune_expired(&mut self, now_ms: u64) {
         self.pending
             .retain(|_, ticket| ticket.expires_at_ms > now_ms);
@@ -968,12 +1099,22 @@ impl ResumeTicketStore {
             .retain(|id| self.consumed.contains_key(id));
     }
 
-    pub fn store_ticket(
+    fn prune_for_host_epoch(&mut self, host_id: &str, live_host_key_epoch: u64) {
+        self.pending.retain(|_, ticket| {
+            ticket.host_id != host_id || ticket.host_key_epoch == live_host_key_epoch
+        });
+    }
+
+    fn prune_for_permission_epoch(&mut self, live_permission_epoch: u64) {
+        self.pending
+            .retain(|_, ticket| ticket.permission_epoch == live_permission_epoch);
+    }
+
+    fn store_ticket(
         &mut self,
         ticket: ResumeTicketRecord,
         now_ms: u64,
     ) -> Result<(), RemoteContinuityError> {
-        self.advance_clock(now_ms)?;
         validate_remote_identifier(&ticket.host_id, "hostId")
             .map_err(|_| RemoteContinuityError::InvalidIdentifier("hostId"))?;
         validate_remote_identifier(&ticket.device_id, "deviceId")
@@ -990,32 +1131,48 @@ impl ResumeTicketStore {
         if now_ms >= ticket.expires_at_ms {
             return Err(RemoteContinuityError::TicketExpired);
         }
-        self.prune_expired(now_ms);
         if self.consumed.contains_key(&ticket.ticket_id) {
             return Err(RemoteContinuityError::TicketReplayed);
         }
         if self.pending.contains_key(&ticket.ticket_id) {
             return Err(RemoteContinuityError::TicketInvalid("duplicate_ticket_id"));
         }
-        if self.pending.len() >= self.max_pending {
+        let unexpired_pending = self
+            .pending
+            .values()
+            .filter(|existing| existing.expires_at_ms > now_ms)
+            .count();
+        if unexpired_pending >= self.max_pending {
             return Err(RemoteContinuityError::TicketStoreFull);
         }
+        self.prune_expired(now_ms);
         self.pending.insert(ticket.ticket_id, ticket);
         Ok(())
     }
 
-    pub fn consume_ticket(
+    fn consume_ticket(
         &mut self,
         ticket_id: &[u8; REMOTE_TICKET_ID_LEN],
         expected: &ResumeExpectation<'_>,
+        live_host_key_epoch: u64,
+        live_device_key_epoch: u64,
+        live_permission_epoch: u64,
         now_ms: u64,
     ) -> Result<ResumeTicketRecord, RemoteContinuityError> {
-        self.advance_clock(now_ms)?;
         if expected.is_write_request {
             return Err(RemoteContinuityError::ZeroRttWriteForbidden);
         }
         if !expected.new_noise_handshake_completed {
             return Err(RemoteContinuityError::HandshakeNotCompleted);
+        }
+        if expected.host_key_epoch != live_host_key_epoch {
+            return Err(RemoteContinuityError::TicketMismatch("hostKeyEpoch"));
+        }
+        if expected.device_key_epoch != live_device_key_epoch {
+            return Err(RemoteContinuityError::TicketMismatch("deviceKeyEpoch"));
+        }
+        if expected.permission_epoch != live_permission_epoch {
+            return Err(RemoteContinuityError::TicketMismatch("permissionEpoch"));
         }
         if self.consumed.contains_key(ticket_id) {
             return Err(RemoteContinuityError::TicketReplayed);
@@ -1028,29 +1185,29 @@ impl ResumeTicketStore {
         if ticket.host_id != expected.host_id {
             return Err(RemoteContinuityError::TicketMismatch("hostId"));
         }
-        if ticket.host_key_epoch != expected.host_key_epoch {
+        if ticket.host_key_epoch != live_host_key_epoch {
             return Err(RemoteContinuityError::TicketMismatch("hostKeyEpoch"));
         }
         if ticket.device_id != expected.device_id {
             return Err(RemoteContinuityError::TicketMismatch("deviceId"));
         }
-        if ticket.device_key_epoch != expected.device_key_epoch {
+        if ticket.device_key_epoch != live_device_key_epoch {
             return Err(RemoteContinuityError::TicketMismatch("deviceKeyEpoch"));
         }
-        if ticket.permission_epoch != expected.permission_epoch {
+        if ticket.permission_epoch != live_permission_epoch {
             return Err(RemoteContinuityError::TicketMismatch("permissionEpoch"));
         }
         if ticket.issued_at_ms > now_ms {
             return Err(RemoteContinuityError::TicketInvalid("future_issued_at"));
         }
         if now_ms >= ticket.expires_at_ms {
-            self.pending.remove(ticket_id);
             return Err(RemoteContinuityError::TicketExpired);
         }
-        self.prune_expired(now_ms);
-        if self.consumed.len() >= self.max_consumed {
+        let unexpired_consumed = self.consumed.values().filter(|&&exp| exp > now_ms).count();
+        if unexpired_consumed >= self.max_consumed {
             return Err(RemoteContinuityError::TicketStoreFull);
         }
+        self.prune_expired(now_ms);
         self.pending.remove(ticket_id);
         self.consumed.insert(ticket.ticket_id, ticket.expires_at_ms);
         self.consumed_order.push_back(ticket.ticket_id);
@@ -1078,34 +1235,52 @@ impl ResumeTicketStore {
         }
     }
 
-    pub fn restore(
+    fn restore(
         &mut self,
         state: PersistedResumeTicketState,
+        min_high_water_ms: u64,
         now_ms: u64,
     ) -> Result<(), RemoteContinuityError> {
-        let next_high_water = self.high_water_now_ms.max(state.high_water_now_ms);
-        if now_ms < next_high_water {
-            self.high_water_now_ms = next_high_water;
+        let current_high_water = self.high_water_now_ms.max(min_high_water_ms);
+        if state.high_water_now_ms < current_high_water {
+            return Err(RemoteContinuityError::ClockRollback {
+                observed_ms: state.high_water_now_ms,
+                high_water_ms: current_high_water,
+            });
+        }
+        if now_ms < state.high_water_now_ms {
             return Err(RemoteContinuityError::ClockRollback {
                 observed_ms: now_ms,
-                high_water_ms: next_high_water,
+                high_water_ms: state.high_water_now_ms,
             });
         }
         if state.pending.len() > self.max_pending || state.consumed.len() > self.max_consumed {
             return Err(RemoteContinuityError::TicketStoreFull);
         }
-        let mut next_pending = BTreeMap::new();
-        let mut next_consumed = BTreeMap::new();
+        let mut next_consumed: BTreeMap<[u8; REMOTE_TICKET_ID_LEN], u64> = BTreeMap::new();
         let mut next_order = VecDeque::new();
-        for entry in state.consumed {
-            if entry.expires_at_ms > now_ms
-                && next_consumed
-                    .insert(entry.ticket_id, entry.expires_at_ms)
-                    .is_none()
+        for id in &self.consumed_order {
+            if let Some(&expires_at_ms) = self.consumed.get(id)
+                && expires_at_ms > now_ms
+                && next_consumed.insert(*id, expires_at_ms).is_none()
             {
-                next_order.push_back(entry.ticket_id);
+                next_order.push_back(*id);
             }
         }
+        for entry in state.consumed {
+            if entry.expires_at_ms > now_ms {
+                if let Some(existing) = next_consumed.get_mut(&entry.ticket_id) {
+                    *existing = (*existing).max(entry.expires_at_ms);
+                } else {
+                    next_consumed.insert(entry.ticket_id, entry.expires_at_ms);
+                    next_order.push_back(entry.ticket_id);
+                }
+            }
+        }
+        if next_consumed.len() > self.max_consumed {
+            return Err(RemoteContinuityError::TicketStoreFull);
+        }
+        let mut next_pending = BTreeMap::new();
         for ticket in state.pending {
             validate_remote_identifier(&ticket.host_id, "hostId")
                 .map_err(|_| RemoteContinuityError::InvalidIdentifier("hostId"))?;
@@ -1115,6 +1290,9 @@ impl ResumeTicketStore {
                 || ticket.expires_at_ms.saturating_sub(ticket.issued_at_ms) > self.max_ttl_ms
             {
                 return Err(RemoteContinuityError::TicketInvalid("persisted_ttl"));
+            }
+            if ticket.issued_at_ms > now_ms {
+                return Err(RemoteContinuityError::TicketInvalid("future_issued_at"));
             }
             if next_consumed.contains_key(&ticket.ticket_id) {
                 return Err(RemoteContinuityError::TicketReplayed);
@@ -1126,14 +1304,13 @@ impl ResumeTicketStore {
                 next_pending.insert(ticket.ticket_id, ticket);
             }
         }
-        self.high_water_now_ms = now_ms;
         self.pending = next_pending;
         self.consumed = next_consumed;
         self.consumed_order = next_order;
         Ok(())
     }
 
-    pub fn clear_all(&mut self) {
+    fn clear_all(&mut self) {
         self.pending.clear();
         self.consumed.clear();
         self.consumed_order.clear();
@@ -1188,21 +1365,25 @@ pub fn format_global_cursor(global_seq: u64) -> String {
     format!("g:{global_seq}")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+struct StreamCursor {
+    global_seq: u64,
+    run_seq: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct CursorStore {
     ws_seq: Option<u64>,
-    global_seq: Option<u64>,
-    run_seqs: BTreeMap<String, u64>,
+    streams: BTreeMap<String, StreamCursor>,
     current_permission_epoch: u64,
     requires_permission_recheck: bool,
 }
 
 impl CursorStore {
-    pub fn new(current_permission_epoch: u64) -> Self {
+    fn new(current_permission_epoch: u64) -> Self {
         Self {
             ws_seq: None,
-            global_seq: None,
-            run_seqs: BTreeMap::new(),
+            streams: BTreeMap::new(),
             current_permission_epoch,
             requires_permission_recheck: false,
         }
@@ -1212,12 +1393,12 @@ impl CursorStore {
         self.ws_seq
     }
 
-    pub const fn global_seq(&self) -> Option<u64> {
-        self.global_seq
+    pub fn global_seq(&self, stream_key: &str) -> Option<u64> {
+        self.streams.get(stream_key).map(|c| c.global_seq)
     }
 
-    pub fn run_seq(&self, scope_id: &str) -> Option<u64> {
-        self.run_seqs.get(scope_id).copied()
+    pub fn run_seq(&self, stream_key: &str) -> Option<u64> {
+        self.streams.get(stream_key).and_then(|c| c.run_seq)
     }
 
     pub const fn current_permission_epoch(&self) -> u64 {
@@ -1228,7 +1409,7 @@ impl CursorStore {
         self.requires_permission_recheck
     }
 
-    pub fn on_permission_changed(
+    fn on_permission_changed(
         &mut self,
         new_permission_epoch: u64,
     ) -> Result<(), RemoteContinuityError> {
@@ -1243,7 +1424,7 @@ impl CursorStore {
         Ok(())
     }
 
-    pub fn complete_permission_recheck(
+    fn complete_permission_recheck(
         &mut self,
         verified_epoch: u64,
     ) -> Result<(), RemoteContinuityError> {
@@ -1270,7 +1451,7 @@ impl CursorStore {
         Ok(())
     }
 
-    pub fn advance_ws(
+    fn advance_ws(
         &mut self,
         seq: u64,
         event_permission_epoch: u64,
@@ -1283,45 +1464,55 @@ impl CursorStore {
         Ok(())
     }
 
-    pub fn advance_sse(
+    fn advance_sse(
         &mut self,
-        scope_id: &str,
+        stream_key: &str,
         raw_last_event_id: &str,
         event_permission_epoch: u64,
     ) -> Result<ParsedSseCursor, RemoteContinuityError> {
-        validate_remote_identifier(scope_id, "scopeId")
-            .map_err(|_| RemoteContinuityError::InvalidIdentifier("scopeId"))?;
+        validate_remote_identifier(stream_key, "streamKey")
+            .map_err(|_| RemoteContinuityError::InvalidIdentifier("streamKey"))?;
         self.check_permission(event_permission_epoch)?;
         let parsed = parse_strict_sse_cursor(raw_last_event_id)?;
-        let global_advanced = match self.global_seq {
-            None => true,
-            Some(prev) if parsed.global_seq > prev => true,
-            Some(prev) if parsed.global_seq == prev => false,
-            Some(_) => return Err(RemoteContinuityError::CursorRegression),
-        };
-        let run_advanced = match parsed.run_seq {
-            None => false,
-            Some(run) => match self.run_seqs.get(scope_id).copied() {
-                None => true,
-                Some(prev) if run > prev => true,
-                Some(prev) if run == prev => false,
-                Some(_) => return Err(RemoteContinuityError::CursorRegression),
+        if let Some(prev) = self.streams.get(stream_key) {
+            let global_advanced = if parsed.global_seq > prev.global_seq {
+                true
+            } else if parsed.global_seq == prev.global_seq {
+                false
+            } else {
+                return Err(RemoteContinuityError::CursorRegression);
+            };
+            let run_advanced = match (prev.run_seq, parsed.run_seq) {
+                (Some(_), None) => return Err(RemoteContinuityError::CursorRegression),
+                (Some(prev_run), Some(next_run)) => {
+                    if next_run > prev_run {
+                        true
+                    } else if next_run == prev_run {
+                        false
+                    } else {
+                        return Err(RemoteContinuityError::CursorRegression);
+                    }
+                }
+                (None, Some(_)) => true,
+                (None, None) => false,
+            };
+            if !global_advanced && !run_advanced {
+                return Err(RemoteContinuityError::CursorRegression);
+            }
+        }
+        self.streams.insert(
+            stream_key.to_owned(),
+            StreamCursor {
+                global_seq: parsed.global_seq,
+                run_seq: parsed.run_seq,
             },
-        };
-        if !global_advanced && !run_advanced {
-            return Err(RemoteContinuityError::CursorRegression);
-        }
-        self.global_seq = Some(parsed.global_seq);
-        if let Some(run) = parsed.run_seq {
-            self.run_seqs.insert(scope_id.to_owned(), run);
-        }
+        );
         Ok(parsed)
     }
 
-    pub fn clear_all(&mut self) {
+    fn clear_all(&mut self) {
         self.ws_seq = None;
-        self.global_seq = None;
-        self.run_seqs.clear();
+        self.streams.clear();
     }
 }
 
@@ -1359,7 +1550,7 @@ pub fn can_auto_retry(request: &RemoteRequestKind) -> bool {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct RemoteContinuityAdapter {
     config: RemoteContinuityConfig,
     trust_state: DeviceTrustState,
@@ -1368,6 +1559,7 @@ pub struct RemoteContinuityAdapter {
     socket_state: PhysicalSocketState,
     device_key_epoch: u64,
     permission_epoch: u64,
+    high_water_now_ms: u64,
     pin_store: HostKeyPinStore,
     routes: RouteController,
     tickets: ResumeTicketStore,
@@ -1389,6 +1581,7 @@ impl RemoteContinuityAdapter {
             socket_state: PhysicalSocketState::Closed,
             device_key_epoch: 1,
             permission_epoch: initial_permission_epoch,
+            high_water_now_ms: 0,
             pin_store: HostKeyPinStore::new(),
             routes,
             tickets,
@@ -1400,13 +1593,17 @@ impl RemoteContinuityAdapter {
         let config = RemoteContinuityConfig::default();
         Self {
             routes: RouteController {
+                active_host_id: None,
+                active_host_key_epoch: None,
                 active_generation: None,
+                highest_generation: 0,
                 active_path: None,
                 active_started_at_ms: 0,
                 bytes_tx: 0,
                 bytes_rx: 0,
-                messages_sent: 0,
-                lan_dwell_started_at_ms: None,
+                messages_tx: 0,
+                messages_rx: 0,
+                lan_dwell: None,
                 high_water_now_ms: 0,
                 lan_dwell_required_ms: config.lan_dwell_ms,
                 rekey_after_ms: config.rekey_after_ms,
@@ -1429,6 +1626,7 @@ impl RemoteContinuityAdapter {
             socket_state: PhysicalSocketState::Closed,
             device_key_epoch: 1,
             permission_epoch: 1,
+            high_water_now_ms: 0,
             pin_store: HostKeyPinStore::new(),
             cursors: CursorStore::new(1),
         }
@@ -1466,6 +1664,10 @@ impl RemoteContinuityAdapter {
         self.permission_epoch
     }
 
+    pub const fn high_water_now_ms(&self) -> u64 {
+        self.high_water_now_ms
+    }
+
     pub const fn pin_store(&self) -> &HostKeyPinStore {
         &self.pin_store
     }
@@ -1495,6 +1697,31 @@ impl RemoteContinuityAdapter {
         Ok(())
     }
 
+    fn ensure_transport_open(&self) -> Result<(), RemoteContinuityError> {
+        if self.socket_state != PhysicalSocketState::Open
+            || self.session_state != LogicalSessionState::Active
+        {
+            return Err(RemoteContinuityError::TransportNotOpen);
+        }
+        Ok(())
+    }
+
+    fn check_clock(&self, now_ms: u64) -> Result<(), RemoteContinuityError> {
+        if now_ms < self.high_water_now_ms {
+            return Err(RemoteContinuityError::ClockRollback {
+                observed_ms: now_ms,
+                high_water_ms: self.high_water_now_ms,
+            });
+        }
+        Ok(())
+    }
+
+    fn commit_clock(&mut self, now_ms: u64) {
+        self.high_water_now_ms = now_ms;
+        self.routes.high_water_now_ms = now_ms;
+        self.tickets.high_water_now_ms = now_ms;
+    }
+
     pub fn mark_work_running(&mut self) -> Result<(), RemoteContinuityError> {
         self.ensure_operational()?;
         self.work_state = ServerWorkState::Running;
@@ -1507,23 +1734,15 @@ impl RemoteContinuityAdapter {
         Ok(())
     }
 
-    pub fn mark_session_active(&mut self) -> Result<(), RemoteContinuityError> {
-        self.ensure_operational()?;
-        self.session_state = LogicalSessionState::Active;
-        self.socket_state = PhysicalSocketState::Open;
-        Ok(())
-    }
-
     pub fn disconnect(
         &mut self,
         kind: DisconnectKind,
+        now_ms: u64,
     ) -> Result<DisconnectEffects, RemoteContinuityError> {
-        if !self.config.enabled {
-            return Err(RemoteContinuityError::Disabled);
-        }
-        match kind {
+        self.ensure_operational()?;
+        self.check_clock(now_ms)?;
+        let effects = match kind {
             DisconnectKind::TransportLost => {
-                self.ensure_operational()?;
                 self.socket_state = PhysicalSocketState::Lost;
                 if matches!(
                     self.session_state,
@@ -1532,7 +1751,7 @@ impl RemoteContinuityAdapter {
                     self.session_state = LogicalSessionState::Suspended;
                 }
                 self.routes.on_transport_lost();
-                Ok(DisconnectEffects {
+                DisconnectEffects {
                     kind,
                     clear_cursors: false,
                     clear_tickets: false,
@@ -1542,7 +1761,7 @@ impl RemoteContinuityAdapter {
                     close_physical_socket: true,
                     terminate_logical_session: false,
                     revoke_device_trust: false,
-                })
+                }
             }
             DisconnectKind::DeviceRevoked => {
                 self.trust_state = DeviceTrustState::Revoked;
@@ -1556,7 +1775,7 @@ impl RemoteContinuityAdapter {
                 self.cursors.requires_permission_recheck = true;
                 self.tickets.clear_all();
                 self.routes.clear_all();
-                Ok(DisconnectEffects {
+                DisconnectEffects {
                     kind,
                     clear_cursors: true,
                     clear_tickets: true,
@@ -1566,12 +1785,11 @@ impl RemoteContinuityAdapter {
                     close_physical_socket: true,
                     terminate_logical_session: true,
                     revoke_device_trust: true,
-                })
+                }
             }
             DisconnectKind::UserAbort => {
-                self.ensure_operational()?;
                 self.work_state = ServerWorkState::AbortRequested;
-                Ok(DisconnectEffects {
+                DisconnectEffects {
                     kind,
                     clear_cursors: false,
                     clear_tickets: false,
@@ -1581,9 +1799,11 @@ impl RemoteContinuityAdapter {
                     close_physical_socket: false,
                     terminate_logical_session: false,
                     revoke_device_trust: false,
-                })
+                }
             }
-        }
+        };
+        self.commit_clock(now_ms);
+        Ok(effects)
     }
 
     pub fn pin_initial_host(&mut self, pin: HostKeyPin) -> Result<(), RemoteContinuityError> {
@@ -1610,19 +1830,55 @@ impl RemoteContinuityAdapter {
     ) -> Result<HostKeyPin, RemoteContinuityError> {
         self.ensure_operational()?;
         let pin = self.pin_store.apply_rotation(cert, verifier)?;
-        self.routes.reset_lan_dwell();
+        if self.routes.on_host_key_rotated(&pin.host_id) {
+            if matches!(
+                self.session_state,
+                LogicalSessionState::Active | LogicalSessionState::Establishing
+            ) {
+                self.session_state = LogicalSessionState::Suspended;
+            }
+            if matches!(
+                self.socket_state,
+                PhysicalSocketState::Open | PhysicalSocketState::Connecting
+            ) {
+                self.socket_state = PhysicalSocketState::Lost;
+            }
+        }
+        self.tickets
+            .prune_for_host_epoch(&pin.host_id, pin.host_key_epoch);
         Ok(pin)
     }
 
     pub fn observe_lan_stability(
         &mut self,
+        presented_host: &HostKeyPin,
+        network_id: &str,
         on_lan: bool,
-        verified_host_key_matches_pin: bool,
         now_ms: u64,
     ) -> Result<u64, RemoteContinuityError> {
         self.ensure_operational()?;
-        self.routes
-            .observe_lan_stability(on_lan, verified_host_key_matches_pin, now_ms)
+        self.check_clock(now_ms)?;
+        validate_remote_identifier(&presented_host.host_id, "hostId")
+            .map_err(|_| RemoteContinuityError::InvalidIdentifier("hostId"))?;
+        validate_remote_identifier(network_id, "networkId")
+            .map_err(|_| RemoteContinuityError::InvalidIdentifier("networkId"))?;
+        if on_lan
+            && let Err(err) = self.pin_store.verify_host(
+                &presented_host.host_id,
+                presented_host.host_key_epoch,
+                &presented_host.identity_key,
+                &presented_host.noise_key,
+            )
+        {
+            self.routes
+                .reset_lan_dwell_for_host(&presented_host.host_id);
+            return Err(err);
+        }
+        let elapsed =
+            self.routes
+                .observe_lan_stability(&presented_host.host_id, network_id, on_lan, now_ms);
+        self.commit_clock(now_ms);
+        Ok(elapsed)
     }
 
     pub fn reset_lan_dwell(&mut self) -> Result<(), RemoteContinuityError> {
@@ -1637,14 +1893,30 @@ impl RemoteContinuityAdapter {
         now_ms: u64,
     ) -> Result<u64, RemoteContinuityError> {
         self.ensure_operational()?;
+        self.check_clock(now_ms)?;
+        validate_remote_identifier(&candidate.host_id, "hostId")
+            .map_err(|_| RemoteContinuityError::InvalidIdentifier("hostId"))?;
+        validate_remote_identifier(&candidate.network_id, "networkId")
+            .map_err(|_| RemoteContinuityError::InvalidIdentifier("networkId"))?;
+        if let Err(err) = self.pin_store.verify_host(
+            &candidate.host_id,
+            candidate.host_key_epoch,
+            &candidate.identity_key,
+            &candidate.noise_key,
+        ) {
+            self.routes.reset_lan_dwell_for_host(&candidate.host_id);
+            return Err(err);
+        }
         let generation = self.routes.cutover(candidate, now_ms)?;
         self.session_state = LogicalSessionState::Active;
         self.socket_state = PhysicalSocketState::Open;
+        self.commit_clock(now_ms);
         Ok(generation)
     }
 
     pub fn check_write_allowed(&self, generation: u64) -> Result<(), RemoteContinuityError> {
         self.ensure_operational()?;
+        self.ensure_transport_open()?;
         self.routes.check_write_allowed(generation)
     }
 
@@ -1653,12 +1925,23 @@ impl RemoteContinuityAdapter {
         generation: u64,
         tx_bytes: u64,
         rx_bytes: u64,
-        messages: u64,
+        tx_messages: u64,
+        rx_messages: u64,
         now_ms: u64,
     ) -> Result<(), RemoteContinuityError> {
         self.ensure_operational()?;
-        self.routes
-            .record_traffic(generation, tx_bytes, rx_bytes, messages, now_ms)
+        self.ensure_transport_open()?;
+        self.check_clock(now_ms)?;
+        self.routes.record_traffic(
+            generation,
+            tx_bytes,
+            rx_bytes,
+            tx_messages,
+            rx_messages,
+            now_ms,
+        )?;
+        self.commit_clock(now_ms);
+        Ok(())
     }
 
     pub fn rekey_reason(
@@ -1666,7 +1949,10 @@ impl RemoteContinuityAdapter {
         now_ms: u64,
     ) -> Result<Option<RekeyReason>, RemoteContinuityError> {
         self.ensure_operational()?;
-        self.routes.rekey_reason(now_ms)
+        self.check_clock(now_ms)?;
+        let reason = self.routes.rekey_reason_at(now_ms);
+        self.commit_clock(now_ms);
+        Ok(reason)
     }
 
     pub fn store_resume_ticket(
@@ -1675,7 +1961,27 @@ impl RemoteContinuityAdapter {
         now_ms: u64,
     ) -> Result<(), RemoteContinuityError> {
         self.ensure_operational()?;
-        self.tickets.store_ticket(ticket, now_ms)
+        self.check_clock(now_ms)?;
+        validate_remote_identifier(&ticket.host_id, "hostId")
+            .map_err(|_| RemoteContinuityError::InvalidIdentifier("hostId"))?;
+        validate_remote_identifier(&ticket.device_id, "deviceId")
+            .map_err(|_| RemoteContinuityError::InvalidIdentifier("deviceId"))?;
+        let pin = self
+            .pin_store
+            .get(&ticket.host_id)
+            .ok_or(RemoteContinuityError::HostNotPinned)?;
+        if ticket.host_key_epoch != pin.host_key_epoch {
+            return Err(RemoteContinuityError::TicketMismatch("hostKeyEpoch"));
+        }
+        if ticket.device_key_epoch != self.device_key_epoch {
+            return Err(RemoteContinuityError::TicketMismatch("deviceKeyEpoch"));
+        }
+        if ticket.permission_epoch != self.permission_epoch {
+            return Err(RemoteContinuityError::TicketMismatch("permissionEpoch"));
+        }
+        self.tickets.store_ticket(ticket, now_ms)?;
+        self.commit_clock(now_ms);
+        Ok(())
     }
 
     pub fn consume_resume_ticket(
@@ -1685,7 +1991,45 @@ impl RemoteContinuityAdapter {
         now_ms: u64,
     ) -> Result<ResumeTicketRecord, RemoteContinuityError> {
         self.ensure_operational()?;
-        self.tickets.consume_ticket(ticket_id, expected, now_ms)
+        self.check_clock(now_ms)?;
+        validate_remote_identifier(expected.host_id, "hostId")
+            .map_err(|_| RemoteContinuityError::InvalidIdentifier("hostId"))?;
+        validate_remote_identifier(expected.device_id, "deviceId")
+            .map_err(|_| RemoteContinuityError::InvalidIdentifier("deviceId"))?;
+        let live_host_key_epoch = self
+            .pin_store
+            .get(expected.host_id)
+            .ok_or(RemoteContinuityError::HostNotPinned)?
+            .host_key_epoch;
+        let ticket = self.tickets.consume_ticket(
+            ticket_id,
+            expected,
+            live_host_key_epoch,
+            self.device_key_epoch,
+            self.permission_epoch,
+            now_ms,
+        )?;
+        self.commit_clock(now_ms);
+        Ok(ticket)
+    }
+
+    pub fn snapshot_resume_tickets(&self) -> PersistedResumeTicketState {
+        let mut state = self.tickets.snapshot();
+        state.high_water_now_ms = state.high_water_now_ms.max(self.high_water_now_ms);
+        state
+    }
+
+    pub fn restore_resume_tickets(
+        &mut self,
+        state: PersistedResumeTicketState,
+        now_ms: u64,
+    ) -> Result<(), RemoteContinuityError> {
+        self.ensure_operational()?;
+        self.check_clock(now_ms)?;
+        self.tickets
+            .restore(state, self.high_water_now_ms, now_ms)?;
+        self.commit_clock(now_ms);
+        Ok(())
     }
 
     pub fn on_permission_changed(
@@ -1695,6 +2039,8 @@ impl RemoteContinuityAdapter {
         self.ensure_operational()?;
         self.cursors.on_permission_changed(new_permission_epoch)?;
         self.permission_epoch = new_permission_epoch;
+        self.tickets
+            .prune_for_permission_epoch(new_permission_epoch);
         Ok(())
     }
 
@@ -1717,13 +2063,13 @@ impl RemoteContinuityAdapter {
 
     pub fn advance_sse_cursor(
         &mut self,
-        scope_id: &str,
+        stream_key: &str,
         raw_last_event_id: &str,
         event_permission_epoch: u64,
     ) -> Result<ParsedSseCursor, RemoteContinuityError> {
         self.ensure_operational()?;
         self.cursors
-            .advance_sse(scope_id, raw_last_event_id, event_permission_epoch)
+            .advance_sse(stream_key, raw_last_event_id, event_permission_epoch)
     }
 
     pub fn can_auto_retry(&self, request: &RemoteRequestKind) -> bool {
@@ -1767,6 +2113,37 @@ mod tests {
         RemoteContinuityConfig {
             enabled: true,
             ..RemoteContinuityConfig::default()
+        }
+    }
+
+    fn make_pin(
+        host_id: &str,
+        epoch: u64,
+        identity: HostIdentityKey,
+        noise: HostNoiseKey,
+    ) -> HostKeyPin {
+        HostKeyPin::new(host_id.to_owned(), epoch, identity, noise).unwrap()
+    }
+
+    fn make_candidate(
+        pin: &HostKeyPin,
+        network_id: &str,
+        generation: u64,
+        path: RoutePathKind,
+        resets_rekey_window: bool,
+        established_at_ms: u64,
+    ) -> CandidateRoute {
+        CandidateRoute {
+            host_id: pin.host_id.clone(),
+            host_key_epoch: pin.host_key_epoch,
+            identity_key: pin.identity_key,
+            noise_key: pin.noise_key,
+            network_id: network_id.to_owned(),
+            generation,
+            path,
+            candidate_authenticated: true,
+            resets_rekey_window,
+            established_at_ms,
         }
     }
 
@@ -1884,26 +2261,28 @@ mod tests {
     #[test]
     fn four_lifetimes_and_tri_state_disconnect_semantics() {
         let mut adapter = RemoteContinuityAdapter::new(enabled_config(), 1).unwrap();
+        let id_k = key_g();
+        let n_k = noise_key(0x10);
+        let pin1 = make_pin("host-1", 1, id_k, n_k);
+        adapter.pin_initial_host(pin1.clone()).unwrap();
         adapter.mark_work_running().unwrap();
         adapter
             .cutover_route(
-                &CandidateRoute {
-                    generation: 1,
-                    path: RoutePathKind::Relay,
-                    verified_host_key_matches_pin: true,
-                    candidate_authenticated: true,
-                    established_at_ms: 1_000,
-                },
+                &make_candidate(&pin1, "net-a", 1, RoutePathKind::Relay, true, 1_000),
                 1_000,
             )
             .unwrap();
-        adapter.observe_lan_stability(true, true, 1_100).unwrap();
+        adapter
+            .observe_lan_stability(&pin1, "net-a", true, 1_100)
+            .unwrap();
         adapter.advance_ws_cursor(5, 1).unwrap();
         adapter
             .store_resume_ticket(make_ticket(1, 1_000, 60_000, 1), 1_200)
             .unwrap();
 
-        let lost = adapter.disconnect(DisconnectKind::TransportLost).unwrap();
+        let lost = adapter
+            .disconnect(DisconnectKind::TransportLost, 1_300)
+            .unwrap();
         assert!(!lost.clear_cursors);
         assert!(!lost.clear_tickets);
         assert!(!lost.clear_routes);
@@ -1919,8 +2298,26 @@ mod tests {
         assert_eq!(adapter.routes().lan_dwell_started_at_ms(), None);
         assert_eq!(adapter.cursors().ws_seq(), Some(5));
         assert_eq!(adapter.tickets().pending_count(), 1);
+        assert_eq!(adapter.routes().highest_generation(), 1);
+        assert_eq!(
+            adapter.check_write_allowed(1),
+            Err(RemoteContinuityError::TransportNotOpen)
+        );
+        assert_eq!(
+            adapter.record_traffic(1, 10, 0, 1, 0, 1_350),
+            Err(RemoteContinuityError::TransportNotOpen)
+        );
+        assert_eq!(
+            adapter.disconnect(DisconnectKind::UserAbort, 1_299),
+            Err(RemoteContinuityError::ClockRollback {
+                observed_ms: 1_299,
+                high_water_ms: 1_300,
+            })
+        );
 
-        let abort = adapter.disconnect(DisconnectKind::UserAbort).unwrap();
+        let abort = adapter
+            .disconnect(DisconnectKind::UserAbort, 1_400)
+            .unwrap();
         assert!(abort.invoke_af_abort);
         assert!(!abort.hold_mobile_devices);
         assert!(!abort.clear_cursors);
@@ -1929,7 +2326,9 @@ mod tests {
 
         let prev_device_epoch = adapter.device_key_epoch();
         let prev_perm_epoch = adapter.permission_epoch();
-        let revoked = adapter.disconnect(DisconnectKind::DeviceRevoked).unwrap();
+        let revoked = adapter
+            .disconnect(DisconnectKind::DeviceRevoked, 1_500)
+            .unwrap();
         assert!(revoked.clear_cursors);
         assert!(revoked.clear_tickets);
         assert!(revoked.clear_routes);
@@ -1943,18 +2342,25 @@ mod tests {
         assert_eq!(adapter.device_key_epoch(), prev_device_epoch + 1);
         assert_eq!(adapter.permission_epoch(), prev_perm_epoch + 1);
         assert_eq!(adapter.cursors().ws_seq(), None);
-        assert_eq!(adapter.cursors().global_seq(), None);
+        assert_eq!(adapter.cursors().global_seq("bot:bot-1"), None);
         assert!(adapter.cursors().requires_permission_recheck());
         assert_eq!(adapter.tickets().pending_count(), 0);
         assert_eq!(adapter.tickets().consumed_count(), 0);
         assert_eq!(adapter.routes().active_generation(), None);
+        assert_eq!(adapter.routes().highest_generation(), 1);
 
         assert_eq!(
-            adapter.disconnect(DisconnectKind::UserAbort),
+            adapter.disconnect(DisconnectKind::DeviceRevoked, 1_600),
+            Err(RemoteContinuityError::DeviceRevoked)
+        );
+        assert_eq!(adapter.device_key_epoch(), prev_device_epoch + 1);
+        assert_eq!(adapter.permission_epoch(), prev_perm_epoch + 1);
+        assert_eq!(
+            adapter.disconnect(DisconnectKind::UserAbort, 1_600),
             Err(RemoteContinuityError::DeviceRevoked)
         );
         assert_eq!(
-            adapter.disconnect(DisconnectKind::TransportLost),
+            adapter.disconnect(DisconnectKind::TransportLost, 1_600),
             Err(RemoteContinuityError::DeviceRevoked)
         );
         assert_eq!(
@@ -1963,14 +2369,8 @@ mod tests {
         );
         assert_eq!(
             adapter.cutover_route(
-                &CandidateRoute {
-                    generation: 2,
-                    path: RoutePathKind::Relay,
-                    verified_host_key_matches_pin: true,
-                    candidate_authenticated: true,
-                    established_at_ms: 2_000,
-                },
-                2_000
+                &make_candidate(&pin1, "net-a", 2, RoutePathKind::Relay, true, 2_000),
+                2_000,
             ),
             Err(RemoteContinuityError::DeviceRevoked)
         );
@@ -2028,13 +2428,13 @@ mod tests {
         let new_id = key_2g();
         let old_noise = noise_key(0x10);
         let new_noise = noise_key(0x20);
-        let pin = HostKeyPin::new("host-1".to_owned(), 1, old_id, old_noise).unwrap();
+        let pin = make_pin("host-1", 1, old_id, old_noise);
         assert_eq!(pin.fingerprint_hex().len(), 64);
 
         store.pin_initial(pin.clone()).unwrap();
         assert!(store.pin_initial(pin).is_ok());
         assert_eq!(
-            store.pin_initial(HostKeyPin::new("host-1".to_owned(), 1, new_id, old_noise).unwrap()),
+            store.pin_initial(make_pin("host-1", 1, new_id, old_noise)),
             Err(RemoteContinuityError::HostKeyMismatch)
         );
         assert_eq!(
@@ -2158,166 +2558,350 @@ mod tests {
     }
 
     #[test]
-    fn route_controller_enforces_dwell_fencing_rekey_and_clock_rollback() {
-        let mut rc = RouteController::new(&enabled_config()).unwrap();
+    fn adapter_enforces_authoritative_pins_and_invalidates_route_and_tickets_on_rotation() {
+        let mut adapter = RemoteContinuityAdapter::new(enabled_config(), 1).unwrap();
+        let old_id = key_g();
+        let new_id = key_2g();
+        let old_noise = noise_key(0x10);
+        let new_noise = noise_key(0x20);
+
+        let old_pin = make_pin("host-1", 1, old_id, old_noise);
+        let wrong_pin = make_pin("host-1", 1, new_id, old_noise);
+        let new_pin = make_pin("host-1", 2, new_id, new_noise);
 
         assert_eq!(
-            rc.cutover(
-                &CandidateRoute {
-                    generation: 1,
-                    path: RoutePathKind::Relay,
-                    verified_host_key_matches_pin: false,
-                    candidate_authenticated: true,
-                    established_at_ms: 1_000,
-                },
-                1_000
+            adapter.observe_lan_stability(&old_pin, "net-a", true, 1_000),
+            Err(RemoteContinuityError::HostNotPinned)
+        );
+        assert_eq!(adapter.high_water_now_ms(), 0);
+        assert_eq!(
+            adapter.cutover_route(
+                &make_candidate(&old_pin, "net-a", 1, RoutePathKind::Relay, true, 1_000),
+                1_000,
+            ),
+            Err(RemoteContinuityError::HostNotPinned)
+        );
+        assert_eq!(adapter.high_water_now_ms(), 0);
+
+        adapter.pin_initial_host(old_pin.clone()).unwrap();
+        assert_eq!(
+            adapter.cutover_route(
+                &make_candidate(&wrong_pin, "net-a", 1, RoutePathKind::Relay, true, 1_000),
+                1_000,
             ),
             Err(RemoteContinuityError::HostKeyMismatch)
         );
-        assert_eq!(
-            rc.cutover(
-                &CandidateRoute {
-                    generation: 1,
-                    path: RoutePathKind::Relay,
-                    verified_host_key_matches_pin: true,
-                    candidate_authenticated: false,
-                    established_at_ms: 1_000,
-                },
-                1_000
-            ),
-            Err(RemoteContinuityError::CandidateNotAuthenticated)
-        );
+        assert_eq!(adapter.high_water_now_ms(), 0);
 
-        rc.cutover(
-            &CandidateRoute {
-                generation: 1,
-                path: RoutePathKind::Relay,
-                verified_host_key_matches_pin: true,
-                candidate_authenticated: true,
-                established_at_ms: 1_000,
-            },
-            1_000,
-        )
-        .unwrap();
-        assert!(rc.check_write_allowed(1).is_ok());
+        adapter
+            .cutover_route(
+                &make_candidate(&old_pin, "net-a", 1, RoutePathKind::Relay, true, 1_000),
+                1_000,
+            )
+            .unwrap();
+        adapter
+            .observe_lan_stability(&old_pin, "net-a", true, 1_500)
+            .unwrap();
+        adapter
+            .store_resume_ticket(make_ticket(1, 1_000, 60_000, 1), 1_600)
+            .unwrap();
+        assert_eq!(adapter.tickets().pending_count(), 1);
+
+        let cert = sample_rotation_cert(1, 2, &new_id, &new_noise);
+        let verifier = StubVerifier {
+            accept_old: true,
+            accept_new: true,
+            old_key_expected: old_id,
+            new_key_expected: new_id,
+            expected_old_sig: [0x11; REMOTE_P256_SIG_LEN],
+            expected_new_sig: [0x22; REMOTE_P256_SIG_LEN],
+        };
+        adapter.rotate_host_key(&cert, &verifier).unwrap();
+
+        assert_eq!(adapter.routes().active_generation(), None);
+        assert_eq!(adapter.routes().highest_generation(), 1);
+        assert_eq!(adapter.routes().lan_dwell_started_at_ms(), None);
+        assert_eq!(adapter.session_state(), LogicalSessionState::Suspended);
+        assert_eq!(adapter.socket_state(), PhysicalSocketState::Lost);
+        assert_eq!(adapter.tickets().pending_count(), 0);
         assert_eq!(
-            rc.check_write_allowed(2),
+            adapter.check_write_allowed(1),
+            Err(RemoteContinuityError::TransportNotOpen)
+        );
+        assert_eq!(
+            adapter.cutover_route(
+                &make_candidate(&old_pin, "net-a", 2, RoutePathKind::Relay, true, 2_000),
+                2_000,
+            ),
+            Err(RemoteContinuityError::HostEpochDowngrade)
+        );
+        assert_eq!(
+            adapter.cutover_route(
+                &make_candidate(&new_pin, "net-a", 1, RoutePathKind::Relay, true, 2_000),
+                2_000,
+            ),
             Err(RemoteContinuityError::StaleGeneration {
-                provided: 2,
-                active: 1
+                provided: 1,
+                active: 1,
             })
         );
-
-        assert_eq!(rc.observe_lan_stability(true, true, 2_000).unwrap(), 0);
-        assert_eq!(rc.observe_lan_stability(true, true, 3_999).unwrap(), 1_999);
         assert_eq!(
-            rc.cutover(
-                &CandidateRoute {
-                    generation: 2,
-                    path: RoutePathKind::LanDirect,
-                    verified_host_key_matches_pin: true,
-                    candidate_authenticated: true,
-                    established_at_ms: 3_999,
-                },
-                3_999
+            adapter.cutover_route(
+                &make_candidate(&new_pin, "net-a", 2, RoutePathKind::Relay, false, 2_000),
+                2_000,
+            ),
+            Err(RemoteContinuityError::HandshakeNotCompleted)
+        );
+        adapter
+            .cutover_route(
+                &make_candidate(&new_pin, "net-a", 2, RoutePathKind::Relay, true, 2_000),
+                2_000,
+            )
+            .unwrap();
+        assert!(adapter.check_write_allowed(2).is_ok());
+    }
+
+    #[test]
+    fn route_controller_enforces_dwell_scope_rekey_window_and_per_direction_messages() {
+        let mut adapter = RemoteContinuityAdapter::new(enabled_config(), 1).unwrap();
+        let id_k = key_g();
+        let n_k = noise_key(0x10);
+        let pin1 = make_pin("host-1", 1, id_k, n_k);
+        let pin2 = make_pin("host-2", 1, key_2g(), noise_key(0x20));
+        adapter.pin_initial_host(pin1.clone()).unwrap();
+        adapter.pin_initial_host(pin2.clone()).unwrap();
+
+        let mut unauth = make_candidate(&pin1, "net-a", 1, RoutePathKind::Relay, true, 1_000);
+        unauth.candidate_authenticated = false;
+        assert_eq!(
+            adapter.cutover_route(&unauth, 1_000),
+            Err(RemoteContinuityError::CandidateNotAuthenticated)
+        );
+        assert_eq!(adapter.high_water_now_ms(), 0);
+
+        assert_eq!(
+            adapter.cutover_route(
+                &make_candidate(&pin1, "net-a", 1, RoutePathKind::Relay, true, 1_500),
+                1_000,
+            ),
+            Err(RemoteContinuityError::FutureEstablishedAt {
+                established_at_ms: 1_500,
+                now_ms: 1_000,
+            })
+        );
+        assert_eq!(adapter.high_water_now_ms(), 0);
+
+        assert_eq!(
+            adapter.cutover_route(
+                &make_candidate(&pin1, "net-a", 1, RoutePathKind::LanDirect, true, 1_000),
+                1_000,
+            ),
+            Err(RemoteContinuityError::LanDwellIncomplete {
+                elapsed_ms: 0,
+                required_ms: 2_000,
+            })
+        );
+        assert_eq!(adapter.high_water_now_ms(), 0);
+
+        adapter
+            .cutover_route(
+                &make_candidate(&pin1, "net-a", 1, RoutePathKind::Relay, true, 900),
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(adapter.routes().active_started_at_ms(), 900);
+        assert!(adapter.check_write_allowed(1).is_ok());
+
+        adapter.record_traffic(1, 100, 200, 3, 4, 1_100).unwrap();
+        assert_eq!(adapter.routes().bytes_tx(), 100);
+        assert_eq!(adapter.routes().bytes_rx(), 200);
+        assert_eq!(adapter.routes().messages_tx(), 3);
+        assert_eq!(adapter.routes().messages_rx(), 4);
+
+        assert_eq!(
+            adapter
+                .observe_lan_stability(&pin1, "net-a", true, 2_000)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            adapter
+                .observe_lan_stability(&pin1, "net-b", true, 4_500)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            adapter.routes().lan_dwell_scope(),
+            Some(("host-1", "net-b"))
+        );
+        assert_eq!(
+            adapter.cutover_route(
+                &make_candidate(&pin1, "net-a", 2, RoutePathKind::LanDirect, false, 4_500),
+                4_500,
+            ),
+            Err(RemoteContinuityError::LanDwellIncomplete {
+                elapsed_ms: 0,
+                required_ms: 2_000,
+            })
+        );
+        assert_eq!(
+            adapter
+                .observe_lan_stability(&pin1, "net-b", true, 6_499)
+                .unwrap(),
+            1_999
+        );
+        assert_eq!(
+            adapter.cutover_route(
+                &make_candidate(&pin1, "net-b", 2, RoutePathKind::LanDirect, false, 6_499),
+                6_499,
             ),
             Err(RemoteContinuityError::LanDwellIncomplete {
                 elapsed_ms: 1_999,
-                required_ms: 2_000
+                required_ms: 2_000,
             })
         );
-
-        rc.on_transport_lost();
-        assert_eq!(rc.lan_dwell_started_at_ms(), None);
-        assert_eq!(rc.observe_lan_stability(true, true, 5_000).unwrap(), 0);
-        assert_eq!(rc.observe_lan_stability(false, true, 5_500).unwrap(), 0);
-        assert_eq!(rc.lan_dwell_started_at_ms(), None);
-        assert_eq!(rc.observe_lan_stability(true, true, 6_000).unwrap(), 0);
         assert_eq!(
-            rc.cutover(
-                &CandidateRoute {
-                    generation: 2,
-                    path: RoutePathKind::LanDirect,
-                    verified_host_key_matches_pin: true,
-                    candidate_authenticated: true,
-                    established_at_ms: 8_000,
-                },
-                8_000
-            )
-            .unwrap(),
+            adapter
+                .observe_lan_stability(&pin1, "net-b", true, 6_500)
+                .unwrap(),
+            2_000
+        );
+        assert_eq!(
+            adapter.cutover_route(
+                &make_candidate(&pin2, "net-b", 2, RoutePathKind::LanDirect, true, 6_500),
+                6_500,
+            ),
+            Err(RemoteContinuityError::LanDwellIncomplete {
+                elapsed_ms: 0,
+                required_ms: 2_000,
+            })
+        );
+        assert_eq!(
+            adapter
+                .cutover_route(
+                    &make_candidate(&pin1, "net-b", 2, RoutePathKind::LanDirect, false, 6_500),
+                    6_500,
+                )
+                .unwrap(),
             2
         );
-        assert_eq!(
-            rc.check_write_allowed(1),
-            Err(RemoteContinuityError::StaleGeneration {
-                provided: 1,
-                active: 2
-            })
-        );
-        assert!(rc.check_write_allowed(2).is_ok());
+        assert_eq!(adapter.routes().active_started_at_ms(), 900);
+        assert_eq!(adapter.routes().bytes_tx(), 100);
+        assert_eq!(adapter.routes().bytes_rx(), 200);
+        assert_eq!(adapter.routes().messages_tx(), 3);
+        assert_eq!(adapter.routes().messages_rx(), 4);
 
-        assert_eq!(
-            rc.record_traffic(2, u64::MAX, 0, 1, 8_100),
-            Err(RemoteContinuityError::RekeyRequired(RekeyReason::MaxBytes))
-        );
-        rc.record_traffic(2, 100, 100, 1, 8_100).unwrap();
-        assert_eq!(
-            rc.record_traffic(2, u64::MAX, 0, 1, 8_200),
-            Err(RemoteContinuityError::CounterOverflow)
-        );
-        assert_eq!(
-            rc.rekey_reason(8_199),
-            Err(RemoteContinuityError::ClockRollback {
-                observed_ms: 8_199,
-                high_water_ms: 8_200
-            })
-        );
-        assert_eq!(
-            rc.record_traffic(2, REMOTE_REKEY_AFTER_BYTES - 99, 0, 1, 9_000),
-            Err(RemoteContinuityError::RekeyRequired(RekeyReason::MaxBytes))
-        );
-        rc.record_traffic(2, REMOTE_REKEY_AFTER_BYTES - 100, 0, 1, 9_000)
+        adapter
+            .record_traffic(
+                2,
+                0,
+                0,
+                REMOTE_REKEY_AFTER_MESSAGES - 3,
+                REMOTE_REKEY_AFTER_MESSAGES - 4,
+                7_000,
+            )
             .unwrap();
-        assert_eq!(rc.rekey_reason(9_000).unwrap(), Some(RekeyReason::MaxBytes));
+        assert_eq!(adapter.routes().messages_tx(), REMOTE_REKEY_AFTER_MESSAGES);
+        assert_eq!(adapter.routes().messages_rx(), REMOTE_REKEY_AFTER_MESSAGES);
         assert_eq!(
-            rc.record_traffic(2, 1, 0, 1, 9_001),
-            Err(RemoteContinuityError::RekeyRequired(RekeyReason::MaxBytes))
+            adapter.rekey_reason(7_000).unwrap(),
+            Some(RekeyReason::MaxMessages)
         );
-
-        rc.cutover(
-            &CandidateRoute {
-                generation: 3,
-                path: RoutePathKind::P2p,
-                verified_host_key_matches_pin: true,
-                candidate_authenticated: true,
-                established_at_ms: 10_000,
-            },
-            10_000,
-        )
-        .unwrap();
-        assert_eq!(rc.lan_dwell_started_at_ms(), None);
         assert_eq!(
-            rc.rekey_reason(10_000 + DEFAULT_REKEY_AFTER_MS).unwrap(),
+            adapter.cutover_route(
+                &make_candidate(&pin1, "net-b", 3, RoutePathKind::P2p, false, 7_100),
+                7_100,
+            ),
+            Err(RemoteContinuityError::RekeyRequired(
+                RekeyReason::MaxMessages
+            ))
+        );
+        adapter
+            .cutover_route(
+                &make_candidate(&pin1, "net-b", 3, RoutePathKind::P2p, true, 7_050),
+                7_100,
+            )
+            .unwrap();
+        assert_eq!(adapter.routes().active_started_at_ms(), 7_050);
+        assert_eq!(adapter.routes().bytes_tx(), 0);
+        assert_eq!(adapter.routes().bytes_rx(), 0);
+        assert_eq!(adapter.routes().messages_tx(), 0);
+        assert_eq!(adapter.routes().messages_rx(), 0);
+        assert_eq!(adapter.routes().lan_dwell_started_at_ms(), None);
+        assert_eq!(
+            adapter
+                .observe_lan_stability(&pin1, "net-b", false, 7_200)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            adapter
+                .rekey_reason(7_050 + DEFAULT_REKEY_AFTER_MS)
+                .unwrap(),
             Some(RekeyReason::MaxAge)
         );
     }
 
     #[test]
-    fn resume_ticket_store_enforces_single_use_ttl_zero_rtt_and_persisted_clock() {
+    fn resume_tickets_enforce_live_epochs_rollback_proof_restore_and_redacted_debug() {
         let mut cfg = enabled_config();
         cfg.max_pending_tickets = 2;
         cfg.max_consumed_tickets = 2;
-        let mut store = ResumeTicketStore::new(&cfg).unwrap();
+        let mut adapter = RemoteContinuityAdapter::new(cfg.clone(), 3).unwrap();
+        let id_k = key_g();
+        let n_k = noise_key(0x10);
+        adapter
+            .pin_initial_host(make_pin("host-1", 1, id_k, n_k))
+            .unwrap();
 
-        let t1 = make_ticket(1, 10_000, 60_000, 3);
-        let t2 = make_ticket(2, 10_000, 60_000, 3);
-        let t3 = make_ticket(3, 10_000, 60_000, 3);
-        store.store_ticket(t1.clone(), 10_500).unwrap();
-        store.store_ticket(t2.clone(), 10_500).unwrap();
+        let t1 = make_ticket(0xab, 10_000, 60_000, 3);
+        let t2 = make_ticket(0xcd, 10_000, 60_000, 3);
+        let t3 = make_ticket(0xef, 10_000, 60_000, 3);
+
+        let ticket_dbg = format!("{t1:?}");
+        assert!(ticket_dbg.contains("[REDACTED]"));
+        assert!(!ticket_dbg.contains("171"));
+
+        let mut bad_host_epoch = t1.clone();
+        bad_host_epoch.host_key_epoch = 2;
         assert_eq!(
-            store.store_ticket(t3, 10_500),
+            adapter.store_resume_ticket(bad_host_epoch, 10_500),
+            Err(RemoteContinuityError::TicketMismatch("hostKeyEpoch"))
+        );
+        assert_eq!(adapter.high_water_now_ms(), 0);
+
+        let mut bad_perm = t1.clone();
+        bad_perm.permission_epoch = 4;
+        assert_eq!(
+            adapter.store_resume_ticket(bad_perm, 10_500),
+            Err(RemoteContinuityError::TicketMismatch("permissionEpoch"))
+        );
+        assert_eq!(adapter.high_water_now_ms(), 0);
+
+        let mut bad_dev_epoch = t1.clone();
+        bad_dev_epoch.device_key_epoch = 99;
+        assert_eq!(
+            adapter.store_resume_ticket(bad_dev_epoch, 10_500),
+            Err(RemoteContinuityError::TicketMismatch("deviceKeyEpoch"))
+        );
+        assert_eq!(adapter.high_water_now_ms(), 0);
+
+        adapter.store_resume_ticket(t1.clone(), 10_500).unwrap();
+        let older_snapshot = adapter.snapshot_resume_tickets();
+        assert_eq!(older_snapshot.high_water_now_ms, 10_500);
+        assert_eq!(older_snapshot.pending.len(), 1);
+        assert_eq!(older_snapshot.consumed.len(), 0);
+
+        adapter.store_resume_ticket(t2.clone(), 10_600).unwrap();
+        assert_eq!(
+            adapter.store_resume_ticket(t3, 10_700),
             Err(RemoteContinuityError::TicketStoreFull)
         );
+        assert_eq!(adapter.high_water_now_ms(), 10_600);
+
+        let store_dbg = format!("{:?}", adapter.tickets());
+        assert!(store_dbg.contains("[REDACTED]"));
+        assert!(!store_dbg.contains("171"));
 
         let expect_write = ResumeExpectation {
             host_id: "host-1",
@@ -2329,9 +2913,10 @@ mod tests {
             is_write_request: true,
         };
         assert_eq!(
-            store.consume_ticket(&t1.ticket_id, &expect_write, 11_000),
+            adapter.consume_resume_ticket(&t1.ticket_id, &expect_write, 11_000),
             Err(RemoteContinuityError::ZeroRttWriteForbidden)
         );
+        assert_eq!(adapter.high_water_now_ms(), 10_600);
 
         let expect_no_hs = ResumeExpectation {
             is_write_request: false,
@@ -2339,7 +2924,7 @@ mod tests {
             ..expect_write
         };
         assert_eq!(
-            store.consume_ticket(&t1.ticket_id, &expect_no_hs, 11_000),
+            adapter.consume_resume_ticket(&t1.ticket_id, &expect_no_hs, 11_000),
             Err(RemoteContinuityError::HandshakeNotCompleted)
         );
 
@@ -2350,7 +2935,7 @@ mod tests {
             ..expect_write
         };
         assert_eq!(
-            store.consume_ticket(&t1.ticket_id, &expect_wrong_perm, 11_000),
+            adapter.consume_resume_ticket(&t1.ticket_id, &expect_wrong_perm, 11_000),
             Err(RemoteContinuityError::TicketMismatch("permissionEpoch"))
         );
 
@@ -2361,48 +2946,200 @@ mod tests {
             ..expect_write
         };
         assert_eq!(
-            store
-                .consume_ticket(&t1.ticket_id, &expect_ok, 11_000)
+            adapter
+                .consume_resume_ticket(&t1.ticket_id, &expect_ok, 11_000)
                 .unwrap(),
             t1
         );
         assert_eq!(
-            store.consume_ticket(&t1.ticket_id, &expect_ok, 11_001),
+            adapter.consume_resume_ticket(&t1.ticket_id, &expect_ok, 11_001),
             Err(RemoteContinuityError::TicketReplayed)
         );
 
-        let persisted = store.snapshot();
-        assert_eq!(persisted.high_water_now_ms, 11_001);
-        assert_eq!(persisted.pending.len(), 1);
-        assert_eq!(persisted.consumed.len(), 1);
-
-        let mut restored = ResumeTicketStore::new(&cfg).unwrap();
         assert_eq!(
-            restored.restore(persisted.clone(), 11_000),
+            adapter.restore_resume_tickets(older_snapshot, 11_500),
             Err(RemoteContinuityError::ClockRollback {
-                observed_ms: 11_000,
-                high_water_ms: 11_001
+                observed_ms: 10_500,
+                high_water_ms: 11_000,
             })
         );
-        restored.restore(persisted, 12_000).unwrap();
+
+        let mut resurrect = adapter.snapshot_resume_tickets();
+        resurrect.consumed.clear();
+        resurrect.pending.push(t1.clone());
+        resurrect.high_water_now_ms = 11_200;
         assert_eq!(
-            restored.consume_ticket(&t1.ticket_id, &expect_ok, 12_001),
+            adapter.restore_resume_tickets(resurrect, 11_500),
             Err(RemoteContinuityError::TicketReplayed)
         );
+
+        let mut future_ticket_state = adapter.snapshot_resume_tickets();
+        future_ticket_state.pending.clear();
+        future_ticket_state
+            .pending
+            .push(make_ticket(0x99, 12_000, 10_000, 3));
+        future_ticket_state.high_water_now_ms = 11_500;
         assert_eq!(
-            restored.consume_ticket(&t2.ticket_id, &expect_ok, 70_000),
-            Err(RemoteContinuityError::TicketExpired)
+            adapter.restore_resume_tickets(future_ticket_state, 11_500),
+            Err(RemoteContinuityError::TicketInvalid("future_issued_at"))
         );
 
-        let over_ttl = make_ticket(4, 70_000, 60_001, 3);
+        let mut shortened = adapter.snapshot_resume_tickets();
+        shortened.consumed[0].expires_at_ms = 12_000;
+        shortened.high_water_now_ms = 11_500;
+        adapter.restore_resume_tickets(shortened, 11_500).unwrap();
         assert_eq!(
-            restored.store_ticket(over_ttl, 70_001),
+            adapter.consume_resume_ticket(&t1.ticket_id, &expect_ok, 12_500),
+            Err(RemoteContinuityError::TicketReplayed)
+        );
+
+        let mut revoked_snapshot = adapter.snapshot_resume_tickets();
+        revoked_snapshot.high_water_now_ms = 13_000;
+        adapter.on_permission_changed(4).unwrap();
+        assert_eq!(adapter.tickets().pending_count(), 0);
+        assert_eq!(
+            adapter.restore_resume_tickets(revoked_snapshot, 13_000),
+            Ok(())
+        );
+        assert_eq!(
+            adapter.consume_resume_ticket(&t2.ticket_id, &expect_ok, 13_001),
+            Err(RemoteContinuityError::TicketMismatch("permissionEpoch"))
+        );
+
+        let over_ttl = make_ticket(0x44, 70_000, 60_001, 4);
+        assert_eq!(
+            adapter.store_resume_ticket(over_ttl, 70_001),
             Err(RemoteContinuityError::TicketInvalid("ttl_exceeds_limit"))
         );
+        assert_eq!(
+            adapter.consume_resume_ticket(&t2.ticket_id, &expect_ok, 70_000),
+            Err(RemoteContinuityError::TicketMismatch("permissionEpoch"))
+        );
+
+        let t4 = make_ticket(0x55, 70_000, 10_000, 4);
+        adapter.store_resume_ticket(t4.clone(), 70_001).unwrap();
+        let expect_epoch4 = ResumeExpectation {
+            permission_epoch: 4,
+            ..expect_ok
+        };
+        assert_eq!(
+            adapter.consume_resume_ticket(&t4.ticket_id, &expect_epoch4, 80_000),
+            Err(RemoteContinuityError::TicketExpired)
+        );
+        assert_eq!(adapter.high_water_now_ms(), 70_001);
+
+        let mut overflow_consumed = adapter.snapshot_resume_tickets();
+        overflow_consumed.high_water_now_ms = 70_001;
+        overflow_consumed.consumed.push(ConsumedResumeTicket {
+            ticket_id: [0x61; REMOTE_TICKET_ID_LEN],
+            expires_at_ms: 90_000,
+        });
+        overflow_consumed.consumed.push(ConsumedResumeTicket {
+            ticket_id: [0x62; REMOTE_TICKET_ID_LEN],
+            expires_at_ms: 90_000,
+        });
+        overflow_consumed.consumed.push(ConsumedResumeTicket {
+            ticket_id: [0x63; REMOTE_TICKET_ID_LEN],
+            expires_at_ms: 90_000,
+        });
+        assert_eq!(
+            adapter.restore_resume_tickets(overflow_consumed, 70_002),
+            Err(RemoteContinuityError::TicketStoreFull)
+        );
+        assert_eq!(adapter.high_water_now_ms(), 70_001);
+
+        let mut merge_overflow = adapter.snapshot_resume_tickets();
+        merge_overflow.high_water_now_ms = 70_001;
+        merge_overflow.consumed.clear();
+        let t_merge_1 = make_ticket(0x71, 70_000, 10_000, 4);
+        let t_merge_2 = make_ticket(0x72, 70_000, 10_000, 4);
+        adapter
+            .store_resume_ticket(t_merge_1.clone(), 70_002)
+            .unwrap();
+        adapter
+            .consume_resume_ticket(&t_merge_1.ticket_id, &expect_epoch4, 70_003)
+            .unwrap();
+        adapter
+            .store_resume_ticket(t_merge_2.clone(), 70_004)
+            .unwrap();
+        adapter
+            .consume_resume_ticket(&t_merge_2.ticket_id, &expect_epoch4, 70_005)
+            .unwrap();
+        merge_overflow.high_water_now_ms = 70_005;
+        merge_overflow.consumed.push(ConsumedResumeTicket {
+            ticket_id: [0x73; REMOTE_TICKET_ID_LEN],
+            expires_at_ms: 90_000,
+        });
+        assert_eq!(
+            adapter.restore_resume_tickets(merge_overflow, 70_006),
+            Err(RemoteContinuityError::TicketStoreFull)
+        );
+        assert_eq!(adapter.high_water_now_ms(), 70_005);
+
+        let persisted_dbg = format!("{:?}", adapter.snapshot_resume_tickets());
+        assert!(persisted_dbg.contains("[REDACTED]"));
+        assert!(!persisted_dbg.contains("171"));
     }
 
     #[test]
-    fn cursor_store_validates_strict_format_permissions_and_monotonicity() {
+    fn unified_clock_prevents_poisoning_from_rejected_calls() {
+        let mut adapter = RemoteContinuityAdapter::new(enabled_config(), 1).unwrap();
+        let id_k = key_g();
+        let n_k = noise_key(0x10);
+        let pin1 = make_pin("host-1", 1, id_k, n_k);
+        let wrong_pin = make_pin("host-1", 1, key_2g(), n_k);
+        adapter.pin_initial_host(pin1.clone()).unwrap();
+
+        assert_eq!(
+            adapter.observe_lan_stability(&wrong_pin, "net-a", true, 999_999),
+            Err(RemoteContinuityError::HostKeyMismatch)
+        );
+        assert_eq!(adapter.high_water_now_ms(), 0);
+
+        adapter
+            .cutover_route(
+                &make_candidate(&pin1, "net-a", 1, RoutePathKind::Relay, true, 1_000),
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(adapter.high_water_now_ms(), 1_000);
+        assert_eq!(adapter.routes().high_water_now_ms(), 1_000);
+        assert_eq!(adapter.tickets().high_water_now_ms(), 1_000);
+
+        assert_eq!(
+            adapter.store_resume_ticket(make_ticket(1, 500, 60_000, 1), 999),
+            Err(RemoteContinuityError::ClockRollback {
+                observed_ms: 999,
+                high_water_ms: 1_000,
+            })
+        );
+        assert_eq!(
+            adapter.store_resume_ticket(make_ticket(1, 500, 60_000, 1), 1_200),
+            Ok(())
+        );
+        assert_eq!(adapter.high_water_now_ms(), 1_200);
+        assert_eq!(adapter.routes().high_water_now_ms(), 1_200);
+        assert_eq!(adapter.tickets().high_water_now_ms(), 1_200);
+
+        assert_eq!(
+            adapter.record_traffic(1, 10, 0, 1, 0, 1_199),
+            Err(RemoteContinuityError::ClockRollback {
+                observed_ms: 1_199,
+                high_water_ms: 1_200,
+            })
+        );
+        assert_eq!(
+            adapter.record_traffic(99, 10, 0, 1, 0, 999_999),
+            Err(RemoteContinuityError::StaleGeneration {
+                provided: 99,
+                active: 1,
+            })
+        );
+        assert_eq!(adapter.high_water_now_ms(), 1_200);
+    }
+
+    #[test]
+    fn cursor_store_validates_strict_format_per_stream_permissions_and_recheck_after_clear() {
         assert_eq!(
             parse_strict_sse_cursor("r:12,g:34").unwrap(),
             ParsedSseCursor {
@@ -2456,23 +3193,37 @@ mod tests {
             })
         );
 
-        cursors.advance_sse("bot-1", "r:1,g:10", 2).unwrap();
-        cursors.advance_sse("bot-1", "r:2,g:10", 2).unwrap();
+        cursors.advance_sse("bot:bot-a", "g:100", 2).unwrap();
+        cursors.advance_sse("bot:bot-b", "g:90", 2).unwrap();
+        assert_eq!(cursors.global_seq("bot:bot-a"), Some(100));
+        assert_eq!(cursors.global_seq("bot:bot-b"), Some(90));
+
+        cursors.advance_sse("room:room-1", "r:1,g:10", 2).unwrap();
+        cursors.advance_sse("room:room-1", "r:2,g:10", 2).unwrap();
         assert_eq!(
-            cursors.advance_sse("bot-1", "r:2,g:10", 2),
+            cursors.advance_sse("room:room-1", "r:2,g:10", 2),
             Err(RemoteContinuityError::CursorRegression)
         );
         assert_eq!(
-            cursors.advance_sse("bot-1", "r:1,g:11", 2),
+            cursors.advance_sse("room:room-1", "r:1,g:11", 2),
             Err(RemoteContinuityError::CursorRegression)
         );
         assert_eq!(
-            cursors.advance_sse("bot-1", "r:3,g:9", 2),
+            cursors.advance_sse("room:room-1", "r:3,g:9", 2),
             Err(RemoteContinuityError::CursorRegression)
         );
-        cursors.advance_sse("bot-2", "g:11", 2).unwrap();
+        assert_eq!(
+            cursors.advance_sse("room:room-1", "g:11", 2),
+            Err(RemoteContinuityError::CursorRegression)
+        );
 
         cursors.on_permission_changed(3).unwrap();
+        assert!(cursors.requires_permission_recheck());
+        cursors.clear_all();
+        assert_eq!(cursors.ws_seq(), None);
+        assert_eq!(cursors.global_seq("bot:bot-a"), None);
+        assert_eq!(cursors.run_seq("room:room-1"), None);
+        assert!(cursors.requires_permission_recheck());
         assert_eq!(
             cursors.advance_ws(12, 3),
             Err(RemoteContinuityError::PermissionRecheckRequired)
@@ -2485,12 +3236,8 @@ mod tests {
             })
         );
         cursors.complete_permission_recheck(3).unwrap();
+        assert!(!cursors.requires_permission_recheck());
         cursors.advance_ws(12, 3).unwrap();
-
-        cursors.clear_all();
-        assert_eq!(cursors.ws_seq(), None);
-        assert_eq!(cursors.global_seq(), None);
-        assert_eq!(cursors.run_seq("bot-1"), None);
     }
 
     #[test]
