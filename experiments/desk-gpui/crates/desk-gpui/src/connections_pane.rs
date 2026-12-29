@@ -540,8 +540,12 @@ impl ConnectionsPane {
                                     .child(status_pill(palette, "●", state_label, state_tone)),
                             )
                             .when_some(
-                                crate::connections_hub::channel_capability_label(kind),
+                                crate::connections_hub::connector_capability_label(item),
                                 |col, cap| {
+                                    let show_approval_lock = kind == ExternalConnectorKind::Gmail
+                                        && crate::connections_hub::gmail_scopes_allow_send(
+                                            &item.scopes,
+                                        );
                                     col.child(
                                         div()
                                             .flex()
@@ -549,7 +553,7 @@ impl ConnectionsPane {
                                             .items_center()
                                             .gap(px(space::S1_5U))
                                             .child(status_pill(palette, "●", cap, StatusTone::Idle))
-                                            .when(kind == ExternalConnectorKind::Gmail, |row| {
+                                            .when(show_approval_lock, |row| {
                                                 row.child(status_pill(
                                                     palette,
                                                     "●",
@@ -1120,7 +1124,7 @@ impl Render for ConnectionsPane {
             .child(self.render_section(
                 (
                     "이메일 · 소셜",
-                    "Gmail (읽기·검색·초안·승인 후 답장 발송) · IMAP (읽기 전용 · SMTP 발송 미지원) · X · Threads (초안 전용) · LinkedIn",
+                    "Gmail (권한별 읽기·초안·승인 후 답장 발송) · IMAP (읽기 전용 · SMTP 발송 미지원) · X · Threads (승인 후 게시) · LinkedIn",
                 ),
                 &email_social_items,
                 ExternalConnectorKind::Gmail,

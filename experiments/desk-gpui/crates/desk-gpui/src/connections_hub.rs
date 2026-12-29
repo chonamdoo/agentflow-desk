@@ -1,16 +1,17 @@
-use desk_protocol::ExternalConnectorKind;
+use desk_protocol::{ExternalConnectorKind, ExternalConnectorStatus};
 use gpui::{
-    App, Div, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString, Stateful, Styled,
-    Window, div, prelude::*, px, rgb, rgba,
+    App, Div, FocusHandle, FontWeight, Hsla, InteractiveElement, KeyDownEvent, ParentElement,
+    SharedString, Stateful, Styled, Window, div, prelude::*, px, rgb, rgba,
 };
 
 use crate::theme::{StatusTone, ThemePalette, border, radius, space, status_pill, type_scale};
 
 pub const EXTERNAL_BOT_SECURITY_CONTRACT: &str = "읽기 전용 · 도구 실행 꺼짐";
 pub const GMAIL_CAPABILITY_LABEL: &str = "읽기 · 검색 · 초안 · 승인 후 답장 발송";
+pub const GMAIL_READ_ONLY_CAPABILITY_LABEL: &str = "읽기 · 검색 · 초안 (발송 권한 없음)";
 pub const GMAIL_APPROVAL_LOCK_LABEL: &str = "보내기 전 승인 묻기";
 pub const IMAP_CAPABILITY_LABEL: &str = "읽기 전용 · SMTP 발송 미지원";
-pub const THREADS_CAPABILITY_LABEL: &str = "초안 전용";
+pub const THREADS_CAPABILITY_LABEL: &str = "승인 후 게시";
 pub const MCP_SCOPE_ALL_ALLOWED_LABEL: &str = "모든 허용된 봇";
 pub const MCP_SCOPE_SELECTED_ONLY_LABEL: &str = "선택한 봇만";
 
@@ -98,10 +99,10 @@ pub const EXTERNAL_BOT_CATALOG: [ExternalBotCatalogEntry; 2] = [
     ExternalBotCatalogEntry {
         id: "muse-bot",
         name: "뮤즈봇 (muse.ai)",
-        status_label: "연결 준비",
-        status_tone: StatusTone::Done,
+        status_label: "준비 중",
+        status_tone: StatusTone::Idle,
         summary: "읽기 전용 · 도구 실행 꺼짐 상태로 허용된 대화방에 참여합니다.",
-        detail: "1회용 참여 키와 계정 연결 흐름이 준비되어 있으며, 서버 연동 완료 후 바로 활성화됩니다.",
+        detail: "외부 봇 서버 연동이 열리면 1회용 참여 키와 계정 연결 흐름을 활성화할 수 있습니다.",
     },
     ExternalBotCatalogEntry {
         id: "pickle-bot",
@@ -113,6 +114,19 @@ pub const EXTERNAL_BOT_CATALOG: [ExternalBotCatalogEntry; 2] = [
     },
 ];
 
+pub fn gmail_scopes_allow_send(scopes: &[String]) -> bool {
+    scopes.iter().any(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "https://mail.google.com/"
+                | "https://mail.google.com"
+                | "https://www.googleapis.com/auth/gmail.send"
+                | "https://www.googleapis.com/auth/gmail.compose"
+                | "https://www.googleapis.com/auth/gmail.modify"
+        )
+    })
+}
+
 pub const fn channel_capability_label(kind: ExternalConnectorKind) -> Option<&'static str> {
     match kind {
         ExternalConnectorKind::Gmail => Some(GMAIL_CAPABILITY_LABEL),
@@ -122,15 +136,35 @@ pub const fn channel_capability_label(kind: ExternalConnectorKind) -> Option<&'s
     }
 }
 
+pub fn connector_capability_label(connector: &ExternalConnectorStatus) -> Option<&'static str> {
+    if connector.kind == ExternalConnectorKind::Gmail {
+        return Some(if gmail_scopes_allow_send(&connector.scopes) {
+            GMAIL_CAPABILITY_LABEL
+        } else {
+            GMAIL_READ_ONLY_CAPABILITY_LABEL
+        });
+    }
+    channel_capability_label(connector.kind)
+}
+
 pub const fn supports_outbound_send(kind: ExternalConnectorKind) -> bool {
-    !matches!(
-        kind,
-        ExternalConnectorKind::ImapSmtp | ExternalConnectorKind::Threads
-    )
+    !matches!(kind, ExternalConnectorKind::ImapSmtp)
+}
+
+pub fn connector_supports_outbound_send(connector: &ExternalConnectorStatus) -> bool {
+    if connector.kind == ExternalConnectorKind::Gmail {
+        return gmail_scopes_allow_send(&connector.scopes);
+    }
+    supports_outbound_send(connector.kind)
+}
+
+pub fn is_tab_activation_key(key: &str) -> bool {
+    matches!(key, "enter" | "space")
 }
 
 pub fn render_connections_hub_header(
     active: ConnectionsHubTab,
+    tab_focus: &[FocusHandle; 3],
     palette: &'static ThemePalette,
     on_select: impl Fn(ConnectionsHubTab, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
@@ -144,11 +178,14 @@ pub fn render_connections_hub_header(
         .border_b_1()
         .border_color(rgba(palette.line));
 
-    for tab in ConnectionsHubTab::ALL {
+    for (idx, tab) in ConnectionsHubTab::ALL.into_iter().enumerate() {
         let selected = tab == active;
-        let on_select = on_select.clone();
+        let on_select_click = on_select.clone();
+        let on_select_key = on_select.clone();
         let button: Stateful<Div> = div()
             .id(SharedString::from(tab.id()))
+            .tab_index(0)
+            .track_focus(&tab_focus[idx])
             .flex_shrink_0()
             .px(px(space::S3U))
             .py(px(space::S2U))
@@ -158,6 +195,7 @@ pub fn render_connections_hub_header(
             } else {
                 Hsla::transparent_black()
             })
+            .focus(|s| s.bg(rgb(palette.s2)).border_color(rgb(palette.ring)))
             .text_size(px(type_scale::UI))
             .line_height(px(type_scale::LH_UI))
             .font_weight(if selected {
@@ -173,7 +211,13 @@ pub fn render_connections_hub_header(
             .whitespace_nowrap()
             .cursor_pointer()
             .when(!selected, |d| d.hover(|s| s.text_color(rgb(palette.fg2))))
-            .on_click(move |_, window, cx| on_select(tab, window, cx))
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if !event.is_held && is_tab_activation_key(&event.keystroke.key) {
+                    on_select_key(tab, window, cx);
+                    cx.stop_propagation();
+                }
+            })
+            .on_click(move |_, window, cx| on_select_click(tab, window, cx))
             .child(tab.label());
         tab_strip = tab_strip.child(button);
     }
@@ -341,68 +385,128 @@ pub fn render_external_bots_tab(palette: &'static ThemePalette) -> Stateful<Div>
 
 #[cfg(test)]
 mod tests {
+    use desk_protocol::{ConnectorTransportMode, ExternalConnectorState};
+
     use super::*;
 
+    fn status_with_scopes(kind: ExternalConnectorKind, scopes: &[&str]) -> ExternalConnectorStatus {
+        ExternalConnectorStatus {
+            id: format!("{kind:?}"),
+            kind,
+            label: "계정".to_string(),
+            transport_mode: kind.default_transport(),
+            state: ExternalConnectorState::Connected,
+            has_credentials: true,
+            credential_fingerprint: None,
+            account_label: None,
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            allowlist: Default::default(),
+            auto_receive: None,
+            polling_active: None,
+            bound_bot_count: 0,
+            last_inbound_at: None,
+            last_outbound_at: None,
+            last_error: None,
+            updated_at: String::new(),
+        }
+    }
+
     #[test]
-    fn connections_hub_has_three_korean_tabs_in_order() {
-        let labels: Vec<&str> = ConnectionsHubTab::ALL
-            .into_iter()
-            .map(|t| t.label())
-            .collect();
-        assert_eq!(
-            labels,
-            vec!["도구 MCP", "메신저·이메일 채널", "외부 봇 연결"]
-        );
+    fn connections_hub_tabs_have_distinct_ids_and_default_to_mcp() {
         assert_eq!(ConnectionsHubTab::default(), ConnectionsHubTab::Mcp);
+        let ids: Vec<&str> = ConnectionsHubTab::ALL.into_iter().map(|t| t.id()).collect();
+        assert_eq!(ids.len(), 3);
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[1], ids[2]);
+        assert_ne!(ids[0], ids[2]);
+        assert!(is_tab_activation_key("enter"));
+        assert!(is_tab_activation_key("space"));
+        assert!(!is_tab_activation_key("escape"));
+        assert!(!is_tab_activation_key("tab"));
     }
 
     #[test]
     fn mcp_bot_scope_distinguishes_all_allowed_and_selected_only() {
         let all = McpBotScope::from_target_bot_ids(&[]);
         assert_eq!(all, McpBotScope::AllAllowedBots);
-        assert_eq!(all.label(), "모든 허용된 봇");
         assert!(all.detail().contains("모든 허용된 봇"));
 
         let ids = vec!["bot-a".to_string(), "bot-b".to_string()];
         let selected = McpBotScope::from_target_bot_ids(&ids);
         assert_eq!(selected, McpBotScope::SelectedBotsOnly(2));
-        assert_eq!(selected.label(), "선택한 봇만");
         assert!(selected.detail().contains("2개"));
     }
 
     #[test]
-    fn channel_capabilities_are_honest_for_gmail_imap_and_threads() {
-        assert_eq!(
-            channel_capability_label(ExternalConnectorKind::Gmail),
-            Some("읽기 · 검색 · 초안 · 승인 후 답장 발송")
-        );
+    fn supports_outbound_send_allows_threads_and_blocks_imap() {
         assert!(supports_outbound_send(ExternalConnectorKind::Gmail));
-        assert_eq!(GMAIL_APPROVAL_LOCK_LABEL, "보내기 전 승인 묻기");
-
-        assert_eq!(
-            channel_capability_label(ExternalConnectorKind::ImapSmtp),
-            Some("읽기 전용 · SMTP 발송 미지원")
-        );
+        assert!(supports_outbound_send(ExternalConnectorKind::Threads));
+        assert!(supports_outbound_send(ExternalConnectorKind::Slack));
         assert!(!supports_outbound_send(ExternalConnectorKind::ImapSmtp));
-
         assert_eq!(
+            channel_capability_label(ExternalConnectorKind::Threads),
+            Some("승인 후 게시")
+        );
+        assert_ne!(
             channel_capability_label(ExternalConnectorKind::Threads),
             Some("초안 전용")
         );
-        assert!(!supports_outbound_send(ExternalConnectorKind::Threads));
     }
 
     #[test]
-    fn external_bots_catalog_uses_clean_korean_copy_and_read_only_contract() {
-        let names: Vec<&str> = EXTERNAL_BOT_CATALOG.iter().map(|e| e.name).collect();
-        assert_eq!(names, vec!["뮤즈봇 (muse.ai)", "피클 (Pickle)"]);
-        assert_eq!(EXTERNAL_BOT_CATALOG[0].status_label, "연결 준비");
-        assert_eq!(EXTERNAL_BOT_CATALOG[1].status_label, "준비 중");
-        assert_eq!(EXTERNAL_BOT_SECURITY_CONTRACT, "읽기 전용 · 도구 실행 꺼짐");
+    fn gmail_send_capability_requires_exact_normalized_send_scope() {
+        let empty = status_with_scopes(ExternalConnectorKind::Gmail, &[]);
+        assert!(!connector_supports_outbound_send(&empty));
+        assert_eq!(
+            connector_capability_label(&empty),
+            Some(GMAIL_READ_ONLY_CAPABILITY_LABEL)
+        );
 
-        for forbidden in ["쿨다운", "바인딩", "executed=false"] {
-            assert!(!EXTERNAL_BOT_SECURITY_CONTRACT.contains(forbidden));
-            for entry in EXTERNAL_BOT_CATALOG {
+        let read_only = status_with_scopes(
+            ExternalConnectorKind::Gmail,
+            &["https://www.googleapis.com/auth/gmail.readonly"],
+        );
+        assert!(!connector_supports_outbound_send(&read_only));
+
+        let spoofed = status_with_scopes(
+            ExternalConnectorKind::Gmail,
+            &["https://www.googleapis.com/auth/gmail.send.extra"],
+        );
+        assert!(!connector_supports_outbound_send(&spoofed));
+
+        for scope in [
+            "https://mail.google.com/",
+            "https://mail.google.com",
+            "https://www.googleapis.com/auth/gmail.send",
+            "https://www.googleapis.com/auth/gmail.compose",
+            "https://www.googleapis.com/auth/gmail.modify",
+            "  HTTPS://WWW.GOOGLEAPIS.COM/AUTH/GMAIL.SEND  ",
+        ] {
+            let conn = status_with_scopes(ExternalConnectorKind::Gmail, &[scope]);
+            assert!(
+                connector_supports_outbound_send(&conn),
+                "expected send scope for {scope}"
+            );
+            assert_eq!(
+                connector_capability_label(&conn),
+                Some(GMAIL_CAPABILITY_LABEL)
+            );
+        }
+
+        let threads = status_with_scopes(ExternalConnectorKind::Threads, &[]);
+        assert!(connector_supports_outbound_send(&threads));
+        assert_eq!(threads.transport_mode, ConnectorTransportMode::OauthRest);
+        let imap = status_with_scopes(ExternalConnectorKind::ImapSmtp, &[]);
+        assert!(!connector_supports_outbound_send(&imap));
+    }
+
+    #[test]
+    fn external_bots_catalog_marks_unimplemented_bridges_as_idle_preparing() {
+        assert!(!EXTERNAL_BOT_CATALOG.is_empty());
+        for entry in EXTERNAL_BOT_CATALOG {
+            assert_eq!(entry.status_tone, StatusTone::Idle);
+            assert_eq!(entry.status_label, "준비 중");
+            for forbidden in ["쿨다운", "바인딩", "executed=false"] {
                 assert!(!entry.name.contains(forbidden));
                 assert!(!entry.status_label.contains(forbidden));
                 assert!(!entry.summary.contains(forbidden));

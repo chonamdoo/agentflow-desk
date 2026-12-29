@@ -1074,8 +1074,12 @@ impl SecondaryHydrationTracker {
             )
     }
 
-    fn should_hydrate_mcp_marketplace_now(center_mode: CenterMode) -> bool {
-        center_mode == CenterMode::Settings
+    fn should_hydrate_mcp_marketplace_now(
+        center_mode: CenterMode,
+        settings_page: SettingsPage,
+    ) -> bool {
+        center_mode == CenterMode::Connections
+            || (center_mode == CenterMode::Settings && settings_page == SettingsPage::Connections)
     }
 
     fn should_hydrate_diff_now(diff_open: bool, bench_enabled: bool) -> bool {
@@ -3323,6 +3327,7 @@ pub struct DeskApp {
     search_return_focus: Option<FocusHandle>,
     settings_page: SettingsPage,
     connections_hub_tab: connections_hub::ConnectionsHubTab,
+    connections_hub_tab_focus: [FocusHandle; 3],
     settings_single_column: bool,
     settings_detail_open: bool,
     review_outcomes: review_outcomes::ReviewOutcomes,
@@ -7004,6 +7009,7 @@ impl DeskApp {
             search_return_focus: None,
             settings_page: SettingsPage::Native(SettingsTab::General),
             connections_hub_tab: connections_hub::ConnectionsHubTab::Mcp,
+            connections_hub_tab_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             settings_single_column: false,
             settings_detail_open: false,
             review_outcomes: Default::default(),
@@ -10397,6 +10403,13 @@ impl DeskApp {
         }
     }
 
+    fn is_connections_surface_active(&self) -> bool {
+        SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(
+            self.center_mode,
+            self.settings_page,
+        )
+    }
+
     fn ensure_connections_hydrated(&mut self, force: bool) {
         if force || !self.hydration.connections_hydrated {
             self.hydration.connections_hydrated = true;
@@ -11200,8 +11213,8 @@ impl DeskApp {
             cx.notify();
         });
         if page == SettingsPage::Connections {
-            self.ensure_mcp_marketplace_hydrated(false);
-            self.ensure_connections_hydrated(false);
+            self.ensure_mcp_marketplace_hydrated(true);
+            self.ensure_connections_hydrated(true);
         }
         if page == SettingsPage::Native(SettingsTab::Models) {
             self.backend.refresh_provider_accounts();
@@ -11256,6 +11269,21 @@ impl DeskApp {
             },
             cx,
         );
+    }
+
+    fn open_settings_connections(
+        &mut self,
+        tab: connections_hub::ConnectionsHubTab,
+        cx: &mut Context<Self>,
+    ) {
+        self.connections_hub_tab = tab;
+        self.center_mode = CenterMode::Settings;
+        self.choose_settings_page(SettingsPage::Connections, cx);
+        self.factory_stop
+            .update(cx, |control, cx| control.refresh(cx));
+        self.backend.refresh_settings_document();
+        self.sync_sidebar_selection(cx);
+        cx.notify();
     }
 
     fn navigate_to_settings(
@@ -11617,6 +11645,7 @@ impl DeskApp {
             }
             CenterMode::Connections => {
                 self.backend.refresh_connectors();
+                self.ensure_mcp_marketplace_hydrated(true);
                 self.connections_pane.update(cx, |pane, cx| {
                     pane.reload_ops(cx);
                 });
@@ -11644,6 +11673,13 @@ impl DeskApp {
             }
             CenterMode::Settings => {
                 self.backend.refresh_settings_document();
+                if self.is_connections_surface_active() {
+                    self.backend.refresh_connectors();
+                    self.ensure_mcp_marketplace_hydrated(true);
+                    self.connections_pane.update(cx, |pane, cx| {
+                        pane.reload_ops(cx);
+                    });
+                }
             }
             CenterMode::Reports => {
                 self.reports_pane.update(cx, |pane, cx| {
@@ -12159,7 +12195,10 @@ impl DeskApp {
                 } else {
                     self.hydration.qa_dirty = true;
                 }
-                if SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(self.center_mode) {
+                if SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(
+                    self.center_mode,
+                    self.settings_page,
+                ) {
                     self.ensure_mcp_marketplace_hydrated(true);
                 } else {
                     self.hydration.mcp_marketplace_hydrated = false;
@@ -12171,7 +12210,7 @@ impl DeskApp {
                     self.backend.refresh_rooms(None);
                     self.sync_status_bar_usage(true);
                 }
-                if self.center_mode == CenterMode::Connections
+                if self.is_connections_surface_active()
                     && self.connections_pane.read(cx).active_tab
                         != crate::connections_pane::ConnectionsTab::Connectors
                 {
@@ -12546,12 +12585,20 @@ impl DeskApp {
                                     }
                                     CenterMode::Connections => {
                                         self.backend.refresh_connectors();
+                                        self.ensure_mcp_marketplace_hydrated(true);
                                         self.connections_pane.update(cx, |pane, cx| {
                                             pane.reload_ops(cx);
                                         });
                                     }
                                     CenterMode::Settings => {
                                         self.backend.refresh_settings_document();
+                                        if self.is_connections_surface_active() {
+                                            self.backend.refresh_connectors();
+                                            self.ensure_mcp_marketplace_hydrated(true);
+                                            self.connections_pane.update(cx, |pane, cx| {
+                                                pane.reload_ops(cx);
+                                            });
+                                        }
                                     }
                                     CenterMode::Reports => {
                                         self.reports_pane.update(cx, |pane, cx| {
@@ -13915,9 +13962,7 @@ impl DeskApp {
                 });
             }
             BackendMsg::NavigateConnections => {
-                self.connections_hub_tab = connections_hub::ConnectionsHubTab::Channels;
-                self.navigate_to_settings(None, cx);
-                self.choose_settings_page(SettingsPage::Connections, cx);
+                self.open_settings_connections(connections_hub::ConnectionsHubTab::Channels, cx);
             }
             BackendMsg::NavigateAutomations => {
                 self.center_mode = CenterMode::Automations;
@@ -23458,6 +23503,7 @@ impl DeskApp {
                 return;
             }
             CenterMode::Connections => {
+                self.ensure_mcp_marketplace_hydrated(true);
                 self.ensure_connections_hydrated(true);
                 self.connections_pane.read(cx).focus_handle.focus(window);
             }
@@ -23531,9 +23577,9 @@ impl DeskApp {
                 self.agent_config_pane.read(cx).focus_handle.focus(window);
             }
             CenterMode::Settings => {
-                if self.settings_page == SettingsPage::Connections {
-                    self.ensure_mcp_marketplace_hydrated(false);
-                    self.ensure_connections_hydrated(false);
+                if self.is_connections_surface_active() {
+                    self.ensure_mcp_marketplace_hydrated(true);
+                    self.ensure_connections_hydrated(true);
                 }
             }
             CenterMode::Setup => {
@@ -26242,10 +26288,10 @@ impl DeskApp {
                                 .focus(|s| s.border_color(rgb(palette.ring)))
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.connections_hub_tab =
-                                            connections_hub::ConnectionsHubTab::Mcp;
-                                        this.navigate_to_settings(None, cx);
-                                        this.choose_settings_page(SettingsPage::Connections, cx);
+                                        this.open_settings_connections(
+                                            connections_hub::ConnectionsHubTab::Mcp,
+                                            cx,
+                                        );
                                     },
                                 )),
                             )
@@ -26259,10 +26305,10 @@ impl DeskApp {
                                 .focus(|s| s.border_color(rgb(palette.ring)))
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.connections_hub_tab =
-                                            connections_hub::ConnectionsHubTab::Channels;
-                                        this.navigate_to_settings(None, cx);
-                                        this.choose_settings_page(SettingsPage::Connections, cx);
+                                        this.open_settings_connections(
+                                            connections_hub::ConnectionsHubTab::Channels,
+                                            cx,
+                                        );
                                     },
                                 )),
                             ),
@@ -28201,6 +28247,7 @@ impl DeskApp {
         let weak = cx.weak_entity();
         let tab_header = connections_hub::render_connections_hub_header(
             active_tab,
+            &self.connections_hub_tab_focus,
             palette,
             move |tab, _, cx| {
                 let _ = weak.update(cx, |this, cx| {
@@ -31081,6 +31128,7 @@ impl Render for DeskApp {
             self.capabilities.as_ref(),
             workspace_capabilities(
                 self.center_mode,
+                self.settings_page,
                 self.project_tab,
                 self.bots_pane.read(cx).viewing_pages(),
             ),
@@ -31985,11 +32033,14 @@ pub fn should_auto_ensure_orchestrator(
 
 fn workspace_capabilities(
     mode: CenterMode,
+    settings_page: SettingsPage,
     project_tab: ProjectTab,
     viewing_pages: bool,
 ) -> &'static [desk_protocol::CapabilityId] {
     if mode == CenterMode::Bots && viewing_pages {
         &[]
+    } else if SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(mode, settings_page) {
+        surface_capabilities_for_mode(CenterMode::Connections, project_tab)
     } else {
         surface_capabilities_for_mode(mode, project_tab)
     }
@@ -36020,9 +36071,29 @@ mod tests {
             true
         ));
 
-        assert!(!SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(CenterMode::Home));
         assert!(
-            SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(CenterMode::Settings)
+            !SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(
+                CenterMode::Home,
+                SettingsPage::Native(SettingsTab::General),
+            )
+        );
+        assert!(
+            !SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(
+                CenterMode::Settings,
+                SettingsPage::Native(SettingsTab::General),
+            )
+        );
+        assert!(
+            SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(
+                CenterMode::Settings,
+                SettingsPage::Connections,
+            )
+        );
+        assert!(
+            SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(
+                CenterMode::Connections,
+                SettingsPage::Native(SettingsTab::General),
+            )
         );
 
         assert!(!SecondaryHydrationTracker::should_hydrate_diff_now(
@@ -37673,14 +37744,53 @@ mod tests {
     #[test]
     fn workspace_content_stored_pages_leave_other_capability_warnings_intact() {
         use desk_protocol::CapabilityId;
-        assert!(workspace_capabilities(CenterMode::Bots, ProjectTab::Chat, true).is_empty());
         assert!(
-            workspace_capabilities(CenterMode::Bots, ProjectTab::Chat, false)
-                .contains(&CapabilityId::BotsComputerControl)
+            workspace_capabilities(
+                CenterMode::Bots,
+                SettingsPage::Native(SettingsTab::General),
+                ProjectTab::Chat,
+                true
+            )
+            .is_empty()
         );
         assert!(
-            workspace_capabilities(CenterMode::Project, ProjectTab::Qa, true)
-                .contains(&CapabilityId::QaMobileTooling)
+            workspace_capabilities(
+                CenterMode::Bots,
+                SettingsPage::Native(SettingsTab::General),
+                ProjectTab::Chat,
+                false
+            )
+            .contains(&CapabilityId::BotsComputerControl)
+        );
+        assert!(
+            workspace_capabilities(
+                CenterMode::Project,
+                SettingsPage::Native(SettingsTab::General),
+                ProjectTab::Qa,
+                true
+            )
+            .contains(&CapabilityId::QaMobileTooling)
+        );
+        assert_eq!(
+            workspace_capabilities(
+                CenterMode::Settings,
+                SettingsPage::Connections,
+                ProjectTab::Chat,
+                false
+            ),
+            &[
+                CapabilityId::ChannelsDelivery,
+                CapabilityId::ConnectorsRuntime
+            ]
+        );
+        assert!(
+            workspace_capabilities(
+                CenterMode::Settings,
+                SettingsPage::Native(SettingsTab::General),
+                ProjectTab::Chat,
+                false
+            )
+            .is_empty()
         );
     }
 

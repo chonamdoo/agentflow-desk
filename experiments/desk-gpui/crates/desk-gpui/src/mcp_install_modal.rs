@@ -375,6 +375,20 @@ impl McpInstallModalState {
         self.error_message = None;
     }
 
+    pub fn clear_target_bots(&mut self) {
+        self.target_bot_ids.clear();
+        self.mark_form_edited();
+    }
+
+    pub fn toggle_target_bot(&mut self, bot_id: &str) {
+        if let Some(pos) = self.target_bot_ids.iter().position(|id| id == bot_id) {
+            self.target_bot_ids.remove(pos);
+        } else {
+            self.target_bot_ids.push(bot_id.to_string());
+        }
+        self.mark_form_edited();
+    }
+
     pub fn begin_submit(&mut self) -> u64 {
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
         let id = self.next_request_id;
@@ -1332,6 +1346,132 @@ impl McpInstallModal {
             )
     }
 
+    fn render_target_bot_scope_section(
+        &self,
+        id_prefix: &'static str,
+        busy: bool,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if self.state.bot_options.is_empty() {
+            return None;
+        }
+        let bot_scope =
+            crate::connections_hub::McpBotScope::from_target_bot_ids(&self.state.target_bot_ids);
+        let all_allowed_active = self.state.target_bot_ids.is_empty();
+        let mut bots_row = render_fixed_wrap_row_tight().child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-all-allowed")))
+                .px(px(space::S2_5U))
+                .py(px(space::S1U))
+                .rounded(px(radius::PILL))
+                .bg(if all_allowed_active {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s2)
+                })
+                .border_1()
+                .border_color(if all_allowed_active {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line)
+                })
+                .text_size(px(type_scale::XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if busy {
+                    rgb(palette.fg4)
+                } else if all_allowed_active {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg3)
+                })
+                .when(!busy, |d| d.cursor_pointer())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.state.is_busy() {
+                        return;
+                    }
+                    this.state.clear_target_bots();
+                    cx.notify();
+                }))
+                .child(crate::connections_hub::MCP_SCOPE_ALL_ALLOWED_LABEL),
+        );
+        for (idx, (bot_id, bot_title)) in self.state.bot_options.iter().enumerate() {
+            let active = self.state.target_bot_ids.iter().any(|id| id == bot_id);
+            let id_clone = bot_id.clone();
+            bots_row = bots_row.child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-{idx}")))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::PILL))
+                    .bg(if active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if busy {
+                        rgb(palette.fg4)
+                    } else if active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .when(!busy, |d| d.cursor_pointer())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.state.is_busy() {
+                            return;
+                        }
+                        this.state.toggle_target_bot(&id_clone);
+                        cx.notify();
+                    }))
+                    .child(format!("선택한 봇 · {bot_title}")),
+            );
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(palette.fg2))
+                                .child("적용 봇 범위"),
+                        )
+                        .child(status_pill(
+                            palette,
+                            "●",
+                            bot_scope.label(),
+                            StatusTone::Idle,
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(bot_scope.detail()),
+                )
+                .child(bots_row),
+        )
+    }
+
     fn render_custom_modal(
         &mut self,
         palette: &'static ThemePalette,
@@ -1762,6 +1902,15 @@ impl McpInstallModal {
                 )
                 .child(providers_row),
         );
+
+        if let Some(bot_scope_section) = self.render_target_bot_scope_section(
+            "mcp-custom-target-bot",
+            self.state.is_busy(),
+            palette,
+            cx,
+        ) {
+            body = body.child(bot_scope_section);
+        }
 
         if let Some(test_res) = &self.state.preview_test_result {
             body = body.child(match test_res {
@@ -3254,133 +3403,10 @@ impl Render for McpInstallModal {
                         .child(providers_row),
                 );
 
-                if !self.state.bot_options.is_empty() {
-                    let bot_scope = crate::connections_hub::McpBotScope::from_target_bot_ids(
-                        &self.state.target_bot_ids,
-                    );
-                    let all_allowed_active = self.state.target_bot_ids.is_empty();
-                    let mut bots_row = render_fixed_wrap_row_tight().child(
-                        div()
-                            .id("mcp-target-bot-all-allowed")
-                            .px(px(space::S2_5U))
-                            .py(px(space::S1U))
-                            .rounded(px(radius::PILL))
-                            .bg(if all_allowed_active {
-                                rgb(palette.s3)
-                            } else {
-                                rgb(palette.s2)
-                            })
-                            .border_1()
-                            .border_color(if all_allowed_active {
-                                palette.active_border()
-                            } else {
-                                rgba(palette.line)
-                            })
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if busy {
-                                rgb(palette.fg4)
-                            } else if all_allowed_active {
-                                rgb(palette.fg)
-                            } else {
-                                rgb(palette.fg3)
-                            })
-                            .when(!busy, |d| d.cursor_pointer())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.state.is_busy() {
-                                    return;
-                                }
-                                this.state.target_bot_ids.clear();
-                                this.state.mark_form_edited();
-                                cx.notify();
-                            }))
-                            .child(crate::connections_hub::MCP_SCOPE_ALL_ALLOWED_LABEL),
-                    );
-                    for (idx, (bot_id, bot_title)) in self.state.bot_options.iter().enumerate() {
-                        let active = self.state.target_bot_ids.iter().any(|id| id == bot_id);
-                        let id_clone = bot_id.clone();
-                        bots_row = bots_row.child(
-                            div()
-                                .id(("mcp-target-bot", idx))
-                                .px(px(space::S2_5U))
-                                .py(px(space::S1U))
-                                .rounded(px(radius::PILL))
-                                .bg(if active {
-                                    rgb(palette.s3)
-                                } else {
-                                    rgb(palette.s2)
-                                })
-                                .border_1()
-                                .border_color(if active {
-                                    palette.active_border()
-                                } else {
-                                    rgba(palette.line)
-                                })
-                                .text_size(px(type_scale::XS2))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if busy {
-                                    rgb(palette.fg4)
-                                } else if active {
-                                    rgb(palette.fg)
-                                } else {
-                                    rgb(palette.fg3)
-                                })
-                                .when(!busy, |d| d.cursor_pointer())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.state.is_busy() {
-                                        return;
-                                    }
-                                    if let Some(pos) = this
-                                        .state
-                                        .target_bot_ids
-                                        .iter()
-                                        .position(|id| *id == id_clone)
-                                    {
-                                        this.state.target_bot_ids.remove(pos);
-                                    } else {
-                                        this.state.target_bot_ids.push(id_clone.clone());
-                                    }
-                                    this.state.mark_form_edited();
-                                    cx.notify();
-                                }))
-                                .child(format!("선택한 봇 · {bot_title}")),
-                        );
-                    }
-                    body = body.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S1_5U))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(space::S2U))
-                                    .child(
-                                        div()
-                                            .text_size(px(type_scale::legacy::T11_5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(palette.fg2))
-                                            .child("적용 봇 범위"),
-                                    )
-                                    .child(status_pill(
-                                        palette,
-                                        "●",
-                                        bot_scope.label(),
-                                        StatusTone::Idle,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::XS2))
-                                    .line_height(px(type_scale::LH_XS2))
-                                    .text_color(rgb(palette.fg3))
-                                    .child(bot_scope.detail()),
-                            )
-                            .child(bots_row),
-                    );
+                if let Some(bot_scope_section) =
+                    self.render_target_bot_scope_section("mcp-target-bot", busy, palette, cx)
+                {
+                    body = body.child(bot_scope_section);
                 }
 
                 body = body.child(
@@ -4549,5 +4575,66 @@ mod tests {
         state.confirmed_by_owner = true;
         assert!(state.can_save_oauth_token());
         assert!(state.build_oauth_save_request().is_ok());
+    }
+
+    #[test]
+    fn target_bot_scope_toggle_and_clear_update_catalog_and_custom_requests() {
+        let bots = vec![
+            ("bot-a".to_string(), "Bot A".to_string()),
+            ("bot-b".to_string(), "Bot B".to_string()),
+        ];
+
+        let mut catalog = McpInstallModalState::default();
+        catalog.open(sample_entry_with_secret(), None, bots.clone());
+        catalog.target_providers = vec![McpMarketplaceProviderTarget::new("claude")];
+        catalog
+            .secret_composers
+            .get_mut("GITHUB_TOKEN")
+            .expect("github token composer")
+            .replace_text_in_range(None, "ghp_test");
+        assert!(catalog.target_bot_ids.is_empty());
+
+        catalog.toggle_target_bot("bot-a");
+        catalog.toggle_target_bot("bot-b");
+        assert_eq!(catalog.target_bot_ids, vec!["bot-a", "bot-b"]);
+        catalog.toggle_target_bot("bot-a");
+        assert_eq!(catalog.target_bot_ids, vec!["bot-b"]);
+
+        let preview_req = catalog.build_preview_request().expect("preview request");
+        assert_eq!(preview_req.target_bot_ids, vec!["bot-b"]);
+        catalog.preview = Some(sample_preview(true));
+        catalog.confirmed_by_owner = true;
+        let install_req = catalog.build_install_request().expect("install request");
+        assert_eq!(install_req.target_bot_ids, Some(vec!["bot-b".to_string()]));
+
+        catalog.clear_target_bots();
+        assert!(catalog.target_bot_ids.is_empty());
+        assert!(!catalog.confirmed_by_owner);
+        catalog.confirmed_by_owner = true;
+        let cleared_install = catalog.build_install_request().expect("cleared install");
+        assert_eq!(cleared_install.target_bot_ids, Some(Vec::new()));
+
+        let mut custom = McpInstallModalState::default();
+        custom.open_custom(Vec::new(), bots);
+        custom.target_providers = vec![McpMarketplaceProviderTarget::new("claude")];
+        custom.custom_name.replace_text_in_range(None, "Custom MCP");
+        custom
+            .custom_install_id
+            .replace_text_in_range(None, "custom-mcp");
+        custom.custom_command.replace_text_in_range(None, "npx");
+        custom.toggle_target_bot("bot-a");
+        custom.confirmed_by_owner = true;
+        let custom_req = custom
+            .build_custom_install_request()
+            .expect("custom install request");
+        assert_eq!(custom_req.target_bot_ids, vec!["bot-a"]);
+
+        custom.clear_target_bots();
+        assert!(custom.target_bot_ids.is_empty());
+        custom.confirmed_by_owner = true;
+        let custom_cleared = custom
+            .build_custom_install_request()
+            .expect("custom install cleared");
+        assert!(custom_cleared.target_bot_ids.is_empty());
     }
 }

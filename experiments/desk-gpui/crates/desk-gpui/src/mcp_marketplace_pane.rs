@@ -91,7 +91,7 @@ pub const BUILTIN_CONNECTOR_CATALOG_ENTRIES: [BuiltinConnectorCatalogEntry; 6] =
         kind: ExternalConnectorKind::Threads,
         category: MarketplaceFilterCategory::Social,
         title_ko: "Threads",
-        summary_ko: "Meta Threads 텍스트·캐러셀 초안 전용 (외부 게시·발송 미지원).",
+        summary_ko: "Meta Threads 텍스트 게시물을 승인 후 게시합니다.",
         publisher: "Meta",
         transport_label: "OAuth",
         tags: &["threads", "스레드", "meta", "소셜", "social", "sns"],

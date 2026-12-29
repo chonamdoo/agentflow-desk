@@ -137,6 +137,7 @@ pub struct ConnectWizardState {
     pub use_oauth_paste: bool,
     pub show_advanced: bool,
     pub owner_only_chat: bool,
+    pub include_send_scope: bool,
     pub policy_acknowledged: bool,
     pub active_field: WizardField,
     pub label_composer: ComposerBuffer,
@@ -165,6 +166,7 @@ impl Default for ConnectWizardState {
             use_oauth_paste: false,
             show_advanced: false,
             owner_only_chat: true,
+            include_send_scope: false,
             policy_acknowledged: false,
             active_field: WizardField::PrimarySecret,
             label_composer: ComposerBuffer::default(),
@@ -199,6 +201,7 @@ impl ConnectWizardState {
         self.use_oauth_paste = is_remote;
         self.show_advanced = false;
         self.owner_only_chat = true;
+        self.include_send_scope = false;
         self.policy_acknowledged = false;
         self.active_field = WizardField::PrimarySecret;
         self.loaded_credentials_filename = None;
@@ -450,7 +453,11 @@ impl ConnectWizardState {
                 } else {
                     "loopback".to_string()
                 },
-                include_send_scope: None,
+                include_send_scope: matches!(
+                    self.kind,
+                    ExternalConnectorKind::Gmail | ExternalConnectorKind::Threads
+                )
+                .then_some(self.include_send_scope),
             },
         ))
     }
@@ -484,6 +491,28 @@ impl ConnectWizardState {
                 },
             },
         ))
+    }
+}
+
+pub fn oauth_capability_notice(kind: ExternalConnectorKind, include_send_scope: bool) -> String {
+    match kind {
+        ExternalConnectorKind::Gmail if include_send_scope => format!(
+            "• {} ({} 기본 잠금)\n• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.",
+            crate::connections_hub::GMAIL_CAPABILITY_LABEL,
+            crate::connections_hub::GMAIL_APPROVAL_LOCK_LABEL
+        ),
+        ExternalConnectorKind::Gmail => format!(
+            "• {} — 위 토글을 켜야 발송 권한을 함께 요청합니다.\n• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.",
+            crate::connections_hub::GMAIL_READ_ONLY_CAPABILITY_LABEL
+        ),
+        ExternalConnectorKind::Threads if include_send_scope => format!(
+            "• {} (올리기 전 승인 묻기 기본 잠금)\n• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.",
+            crate::connections_hub::THREADS_CAPABILITY_LABEL
+        ),
+        ExternalConnectorKind::Threads => {
+            "• 기본 프로필 읽기 전용 (게시 권한 없음) — 위 토글을 켜야 게시 권한을 함께 요청합니다.\n• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.".to_string()
+        }
+        _ => "• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 메일 발송·게시글 작성은 항상 사용자 승인 후에만 실행합니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.".to_string(),
     }
 }
 
@@ -1135,6 +1164,69 @@ impl ConnectWizardModal {
             }
         }
 
+        if matches!(
+            kind,
+            ExternalConnectorKind::Gmail | ExternalConnectorKind::Threads
+        ) {
+            let include_send = self.state.include_send_scope;
+            let toggle_label = if kind == ExternalConnectorKind::Gmail {
+                format!(
+                    "발송 권한 포함 ({} 기본 잠금)",
+                    crate::connections_hub::GMAIL_APPROVAL_LOCK_LABEL
+                )
+            } else {
+                "게시 권한 포함 (올리기 전 승인 묻기 기본 잠금)".to_string()
+            };
+            card = card.child(
+                div()
+                    .id("wizard-oauth-send-scope-toggle")
+                    .w_full()
+                    .p(px(space::S2_5U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(if include_send {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.include_send_scope = !this.state.include_send_scope;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(space::S1_5U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::XS))
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(if include_send {
+                                palette.active_border()
+                            } else {
+                                rgba(palette.line)
+                            })
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg))
+                            .child(if include_send { "✓" } else { " " }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(toggle_label),
+                    ),
+            );
+        }
+
         card = card.child(
             div()
                 .p(px(space::S3U))
@@ -1145,18 +1237,7 @@ impl ConnectWizardModal {
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
                 .text_color(rgb(palette.fg2))
-                .child(match kind {
-                    ExternalConnectorKind::Gmail => format!(
-                        "• {} ({} 기본 잠금)\n• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.",
-                        crate::connections_hub::GMAIL_CAPABILITY_LABEL,
-                        crate::connections_hub::GMAIL_APPROVAL_LOCK_LABEL
-                    ),
-                    ExternalConnectorKind::Threads => format!(
-                        "• {}으로 동작하며 외부 게시·발송은 지원하지 않습니다.\n• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.",
-                        crate::connections_hub::THREADS_CAPABILITY_LABEL
-                    ),
-                    _ => "• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 메일 발송·게시글 작성은 항상 사용자 승인 후에만 실행합니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.".to_string(),
-                }),
+                .child(oauth_capability_notice(kind, self.state.include_send_scope)),
         );
 
         let advanced_open = self.state.show_advanced;
@@ -2388,5 +2469,42 @@ mod tests {
         assert_eq!(secrets["accessToken"], "wa-access-token");
         assert_eq!(secrets["phoneNumberId"], "1234567890");
         assert_eq!(secrets["appSecret"], "wa-app-secret");
+    }
+
+    #[test]
+    fn oauth_start_request_matches_send_scope_toggle_and_notice_copy() {
+        let mut state = ConnectWizardState {
+            oauth_configured_providers: vec!["gmail".to_string(), "threads".to_string()],
+            ..Default::default()
+        };
+
+        state.reset_for_kind(ExternalConnectorKind::Gmail, false);
+        assert!(!state.include_send_scope);
+        let (_, gmail_ro) = state.build_oauth_start_request().expect("gmail ro");
+        assert_eq!(gmail_ro.include_send_scope, Some(false));
+        let ro_copy = oauth_capability_notice(ExternalConnectorKind::Gmail, false);
+        assert!(ro_copy.contains("발송 권한 없음"));
+
+        state.include_send_scope = true;
+        let (_, gmail_send) = state.build_oauth_start_request().expect("gmail send");
+        assert_eq!(gmail_send.include_send_scope, Some(true));
+        let send_copy = oauth_capability_notice(ExternalConnectorKind::Gmail, true);
+        assert!(send_copy.contains("승인 후 답장 발송"));
+        assert!(!send_copy.contains("발송 권한 없음"));
+
+        state.reset_for_kind(ExternalConnectorKind::Threads, false);
+        assert!(!state.include_send_scope);
+        let (_, threads_ro) = state.build_oauth_start_request().expect("threads ro");
+        assert_eq!(threads_ro.include_send_scope, Some(false));
+        let threads_ro_copy = oauth_capability_notice(ExternalConnectorKind::Threads, false);
+        assert!(threads_ro_copy.contains("게시 권한 없음"));
+        assert!(!threads_ro_copy.contains("초안 전용"));
+
+        state.include_send_scope = true;
+        let (_, threads_pub) = state.build_oauth_start_request().expect("threads pub");
+        assert_eq!(threads_pub.include_send_scope, Some(true));
+        let threads_pub_copy = oauth_capability_notice(ExternalConnectorKind::Threads, true);
+        assert!(threads_pub_copy.contains("승인 후 게시"));
+        assert!(!threads_pub_copy.contains("지원하지 않습니다"));
     }
 }
