@@ -1,0 +1,1043 @@
+use serde::Serialize;
+
+pub const HTML_PREVIEW_SCHEMA: &str = "afdesk.html-preview/1";
+pub const MAX_HTML_PREVIEW_BYTES: usize = 524_288;
+const MAX_SANITIZE_NODES: usize = 50_000;
+const MAX_HTML_PREVIEW_NODES: usize = 256;
+const MAX_HTML_PREVIEW_TABLE_ROWS: usize = 200;
+const MAX_HTML_PREVIEW_TABLE_COLS: usize = 24;
+const MAX_HTML_PREVIEW_LIST_ITEMS: usize = 200;
+const MAX_HTML_PREVIEW_CELL_CHARS: usize = 4_000;
+
+const DROP_CONTENT_TAGS: &[&str] = &[
+    "script",
+    "style",
+    "iframe",
+    "frame",
+    "frameset",
+    "object",
+    "embed",
+    "applet",
+    "foreignobject",
+    "noscript",
+    "template",
+    "svg",
+    "math",
+    "form",
+    "input",
+    "button",
+    "select",
+    "textarea",
+    "option",
+    "base",
+    "link",
+    "meta",
+    "title",
+    "audio",
+    "video",
+    "source",
+    "track",
+    "canvas",
+    "portal",
+    "img",
+];
+
+const VOID_TAGS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "frame", "hr", "img", "input", "link", "meta", "param",
+    "source", "track", "wbr",
+];
+
+const ALLOWED_TAGS: &[&str] = &[
+    "html",
+    "head",
+    "body",
+    "main",
+    "article",
+    "section",
+    "header",
+    "footer",
+    "nav",
+    "aside",
+    "div",
+    "span",
+    "p",
+    "br",
+    "hr",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "ul",
+    "ol",
+    "li",
+    "dl",
+    "dt",
+    "dd",
+    "blockquote",
+    "pre",
+    "code",
+    "em",
+    "strong",
+    "b",
+    "i",
+    "u",
+    "s",
+    "small",
+    "sub",
+    "sup",
+    "mark",
+    "kbd",
+    "samp",
+    "var",
+    "abbr",
+    "cite",
+    "q",
+    "time",
+    "table",
+    "caption",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
+    "th",
+    "td",
+    "colgroup",
+    "col",
+    "details",
+    "summary",
+    "figure",
+    "figcaption",
+];
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlResultPreview {
+    pub schema: &'static str,
+    pub supported: bool,
+    pub nodes: Vec<HtmlPreviewNode>,
+    pub stripped_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsupported_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum HtmlPreviewNode {
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Paragraph {
+        text: String,
+    },
+    Quote {
+        text: String,
+    },
+    Code {
+        text: String,
+    },
+    List {
+        ordered: bool,
+        items: Vec<String>,
+    },
+    Table {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Divider,
+}
+
+impl HtmlResultPreview {
+    fn unsupported(reason: &str, stripped_count: usize) -> Self {
+        Self {
+            schema: HTML_PREVIEW_SCHEMA,
+            supported: false,
+            nodes: Vec::new(),
+            stripped_count,
+            unsupported_reason: Some(reason.to_string()),
+        }
+    }
+}
+
+fn decode_basic_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(rel_semi) = bytes[i + 1..bytes.len().min(i + 14)]
+                .iter()
+                .position(|&b| b == b';')
+        {
+            let entity = &input[i + 1..i + 1 + rel_semi];
+            let decoded = if let Some(hex) = entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+            {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = entity.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                match entity.to_ascii_lowercase().as_str() {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "colon" => Some(':'),
+                    "tab" => Some('\t'),
+                    "newline" => Some('\n'),
+                    "nbsp" => Some('\u{00a0}'),
+                    _ => None,
+                }
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                i += rel_semi + 2;
+                continue;
+            }
+        }
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn find_tag_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_declaration_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    let mut bracket_depth = 0usize;
+    while i < bytes.len() {
+        if quote.is_none() && bytes[i..].starts_with(b"<!--") {
+            let after = i + 4;
+            i = input[after..]
+                .find("-->")
+                .map(|pos| after + pos + 3)
+                .unwrap_or(bytes.len());
+            continue;
+        }
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                b'>' if bracket_depth == 0 => return Some(i),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_tag_name_and_attrs(raw: &str) -> (&str, &str, bool) {
+    let trimmed = raw.trim();
+    let self_closing = trimmed.ends_with('/');
+    let body = trimmed
+        .strip_suffix('/')
+        .map(str::trim_end)
+        .unwrap_or(trimmed);
+    let split_at = body
+        .find(|ch: char| ch.is_ascii_whitespace() || ch == '/')
+        .unwrap_or(body.len());
+    (&body[..split_at], &body[split_at..], self_closing)
+}
+
+fn count_disallowed_html_attrs(raw_attrs: &str) -> usize {
+    let mut count = 0usize;
+    let bytes = raw_attrs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'>')
+        {
+            i += 1;
+        }
+        if i == name_start {
+            i += 1;
+            continue;
+        }
+        let name = raw_attrs[name_start..i].to_ascii_lowercase();
+        if name.starts_with("on")
+            || matches!(
+                name.as_str(),
+                "style"
+                    | "src"
+                    | "srcset"
+                    | "srcdoc"
+                    | "href"
+                    | "xlink:href"
+                    | "action"
+                    | "formaction"
+                    | "ping"
+                    | "background"
+                    | "poster"
+                    | "data"
+                    | "codebase"
+                    | "manifest"
+                    | "form"
+            )
+        {
+            count += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+fn push_preview_text(buf: &mut String, text: &str, preserve_whitespace: bool) {
+    if preserve_whitespace {
+        for ch in text.chars() {
+            if buf.chars().count() >= MAX_HTML_PREVIEW_CELL_CHARS {
+                break;
+            }
+            buf.push(ch);
+        }
+        return;
+    }
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_ascii_whitespace() || ch == '\u{00a0}' {
+            if !buf.is_empty() && !buf.ends_with('\n') && !buf.ends_with(' ') {
+                pending_space = true;
+            }
+            continue;
+        }
+        if buf.chars().count() >= MAX_HTML_PREVIEW_CELL_CHARS {
+            break;
+        }
+        if pending_space {
+            buf.push(' ');
+            pending_space = false;
+        }
+        buf.push(ch);
+    }
+}
+
+fn normalize_preview_text(raw: &str, preserve_whitespace: bool) -> String {
+    let trimmed = if preserve_whitespace {
+        raw.trim_matches('\r')
+    } else {
+        raw.trim()
+    };
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if preserve_whitespace {
+        return trimmed.chars().take(MAX_HTML_PREVIEW_CELL_CHARS).collect();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut saw_newline = false;
+    let mut saw_space = false;
+    for ch in trimmed.chars() {
+        if ch == '\n' {
+            if !out.is_empty() && !saw_newline {
+                out.push('\n');
+            }
+            saw_newline = true;
+            saw_space = false;
+        } else if ch.is_ascii_whitespace() || ch == '\u{00a0}' {
+            if !out.is_empty() && !saw_newline {
+                saw_space = true;
+            }
+        } else {
+            if saw_space && !saw_newline {
+                out.push(' ');
+            }
+            out.push(ch);
+            saw_newline = false;
+            saw_space = false;
+        }
+    }
+    out.trim()
+        .chars()
+        .take(MAX_HTML_PREVIEW_CELL_CHARS)
+        .collect()
+}
+
+struct HtmlTableDraft {
+    caption: Option<String>,
+    headers: Vec<String>,
+    rows: Vec<Vec<String>>,
+    in_thead: bool,
+    in_caption: bool,
+    in_row: bool,
+    current_row: Vec<String>,
+    current_row_all_th: bool,
+    current_cell_is_th: bool,
+    in_cell: bool,
+    cell_buf: String,
+    caption_buf: String,
+}
+
+impl HtmlTableDraft {
+    fn new() -> Self {
+        Self {
+            caption: None,
+            headers: Vec::new(),
+            rows: Vec::new(),
+            in_thead: false,
+            in_caption: false,
+            in_row: false,
+            current_row: Vec::new(),
+            current_row_all_th: true,
+            current_cell_is_th: false,
+            in_cell: false,
+            cell_buf: String::new(),
+            caption_buf: String::new(),
+        }
+    }
+
+    fn finish_cell(&mut self) {
+        if !self.in_cell {
+            return;
+        }
+        self.in_cell = false;
+        if self.current_row.len() < MAX_HTML_PREVIEW_TABLE_COLS {
+            let text = normalize_preview_text(&self.cell_buf, false);
+            if !self.current_cell_is_th {
+                self.current_row_all_th = false;
+            }
+            self.current_row.push(text);
+        }
+        self.cell_buf.clear();
+    }
+
+    fn finish_row(&mut self) {
+        self.finish_cell();
+        if !self.in_row {
+            return;
+        }
+        self.in_row = false;
+        if self.current_row.is_empty() || self.current_row.iter().all(|c| c.is_empty()) {
+            self.current_row.clear();
+            return;
+        }
+        let promote_header = self.headers.is_empty() && (self.in_thead || self.current_row_all_th);
+        if promote_header {
+            self.headers = std::mem::take(&mut self.current_row);
+        } else if self.rows.len() < MAX_HTML_PREVIEW_TABLE_ROWS {
+            self.rows.push(std::mem::take(&mut self.current_row));
+        } else {
+            self.current_row.clear();
+        }
+    }
+
+    fn finish_caption(&mut self) {
+        if !self.in_caption {
+            return;
+        }
+        self.in_caption = false;
+        let text = normalize_preview_text(&self.caption_buf, false);
+        if !text.is_empty() && self.caption.is_none() {
+            self.caption = Some(text);
+        }
+        self.caption_buf.clear();
+    }
+
+    fn into_node(mut self) -> Option<HtmlPreviewNode> {
+        self.finish_caption();
+        self.finish_row();
+        if self.headers.is_empty() && self.rows.is_empty() {
+            return None;
+        }
+        Some(HtmlPreviewNode::Table {
+            caption: self.caption,
+            headers: self.headers,
+            rows: self.rows,
+        })
+    }
+}
+
+struct HtmlListDraft {
+    ordered: bool,
+    items: Vec<String>,
+    in_item: bool,
+    item_buf: String,
+}
+
+impl HtmlListDraft {
+    fn new(ordered: bool) -> Self {
+        Self {
+            ordered,
+            items: Vec::new(),
+            in_item: false,
+            item_buf: String::new(),
+        }
+    }
+
+    fn finish_item(&mut self) {
+        if !self.in_item {
+            return;
+        }
+        self.in_item = false;
+        let text = normalize_preview_text(&self.item_buf, false);
+        if !text.is_empty() && self.items.len() < MAX_HTML_PREVIEW_LIST_ITEMS {
+            self.items.push(text);
+        }
+        self.item_buf.clear();
+    }
+
+    fn into_node(mut self) -> Option<HtmlPreviewNode> {
+        self.finish_item();
+        if self.items.is_empty() {
+            return None;
+        }
+        Some(HtmlPreviewNode::List {
+            ordered: self.ordered,
+            items: self.items,
+        })
+    }
+}
+
+enum HtmlActiveBlock {
+    Heading(u8),
+    Paragraph,
+    Quote,
+    Code,
+}
+
+pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
+    if input.len() > MAX_HTML_PREVIEW_BYTES {
+        return HtmlResultPreview::unsupported("html_too_large", 0);
+    }
+
+    let mut nodes: Vec<HtmlPreviewNode> = Vec::new();
+    let mut stripped_count = 0usize;
+    let mut drop_stack: Vec<String> = Vec::new();
+    let mut table_draft: Option<HtmlTableDraft> = None;
+    let mut list_draft: Option<HtmlListDraft> = None;
+    let mut active_block: Option<HtmlActiveBlock> = None;
+    let mut text_buf = String::new();
+    let mut scanned = 0usize;
+    let mut i = 0usize;
+
+    let push_node = |list: &mut Vec<HtmlPreviewNode>, node: HtmlPreviewNode| {
+        if list.len() < MAX_HTML_PREVIEW_NODES {
+            list.push(node);
+        }
+    };
+
+    let flush_text_block =
+        |list: &mut Vec<HtmlPreviewNode>, block: &mut Option<HtmlActiveBlock>, buf: &mut String| {
+            let Some(kind) = block.take() else {
+                let text = normalize_preview_text(buf, false);
+                buf.clear();
+                if !text.is_empty() && list.len() < MAX_HTML_PREVIEW_NODES {
+                    list.push(HtmlPreviewNode::Paragraph { text });
+                }
+                return;
+            };
+            let preserve = matches!(kind, HtmlActiveBlock::Code);
+            let text = normalize_preview_text(buf, preserve);
+            buf.clear();
+            if text.is_empty() || list.len() >= MAX_HTML_PREVIEW_NODES {
+                return;
+            }
+            let node = match kind {
+                HtmlActiveBlock::Heading(level) => HtmlPreviewNode::Heading { level, text },
+                HtmlActiveBlock::Paragraph => HtmlPreviewNode::Paragraph { text },
+                HtmlActiveBlock::Quote => HtmlPreviewNode::Quote { text },
+                HtmlActiveBlock::Code => HtmlPreviewNode::Code { text },
+            };
+            list.push(node);
+        };
+
+    let append_text = |raw: &str,
+                       table: &mut Option<HtmlTableDraft>,
+                       list_item: &mut Option<HtmlListDraft>,
+                       active: &Option<HtmlActiveBlock>,
+                       buf: &mut String| {
+        let decoded = decode_basic_html_entities(raw);
+        if let Some(t) = table.as_mut() {
+            if t.in_caption {
+                push_preview_text(&mut t.caption_buf, &decoded, false);
+            } else if t.in_cell {
+                push_preview_text(&mut t.cell_buf, &decoded, false);
+            }
+            return;
+        }
+        if let Some(l) = list_item.as_mut() {
+            if l.in_item {
+                push_preview_text(&mut l.item_buf, &decoded, false);
+            }
+            return;
+        }
+        let preserve = matches!(active, Some(HtmlActiveBlock::Code));
+        push_preview_text(buf, &decoded, preserve);
+    };
+
+    while i < input.len() {
+        let Some(rel_lt) = input[i..].find('<') else {
+            if drop_stack.is_empty() {
+                append_text(
+                    &input[i..],
+                    &mut table_draft,
+                    &mut list_draft,
+                    &active_block,
+                    &mut text_buf,
+                );
+            }
+            break;
+        };
+        let lt = i + rel_lt;
+        if lt > i && drop_stack.is_empty() {
+            append_text(
+                &input[i..lt],
+                &mut table_draft,
+                &mut list_draft,
+                &active_block,
+                &mut text_buf,
+            );
+        }
+        scanned += 1;
+        if scanned > MAX_SANITIZE_NODES {
+            return HtmlResultPreview::unsupported("html_too_large", stripped_count);
+        }
+        if input[lt..].starts_with("<!--") {
+            let after = lt + 4;
+            i = input[after..]
+                .find("-->")
+                .map(|pos| after + pos + 3)
+                .unwrap_or(input.len());
+            continue;
+        }
+        if input[lt..].starts_with("<?") {
+            let after = lt + 2;
+            i = input[after..]
+                .find("?>")
+                .map(|pos| after + pos + 2)
+                .unwrap_or(input.len());
+            continue;
+        }
+        if input[lt..].starts_with("<![CDATA[") {
+            let after = lt + 9;
+            i = input[after..]
+                .find("]]>")
+                .map(|pos| after + pos + 3)
+                .unwrap_or(input.len());
+            continue;
+        }
+        if input[lt..].starts_with("<!") {
+            let after = lt + 2;
+            i = find_declaration_end(input, after)
+                .map(|pos| pos + 1)
+                .unwrap_or(input.len());
+            continue;
+        }
+        let Some(gt) = find_tag_end(input, lt + 1) else {
+            break;
+        };
+        let inner = &input[lt + 1..gt];
+        i = gt + 1;
+        if let Some(close_raw) = inner.strip_prefix('/') {
+            let close_name = close_raw
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if let Some(top) = drop_stack.last() {
+                if *top == close_name {
+                    drop_stack.pop();
+                }
+                continue;
+            }
+            match close_name.as_str() {
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "blockquote" | "pre" => {
+                    if table_draft.is_none() && list_draft.is_none() {
+                        flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                    }
+                }
+                "caption" => {
+                    if let Some(t) = table_draft.as_mut() {
+                        t.finish_caption();
+                    }
+                }
+                "thead" => {
+                    if let Some(t) = table_draft.as_mut() {
+                        t.finish_row();
+                        t.in_thead = false;
+                    }
+                }
+                "th" | "td" => {
+                    if let Some(t) = table_draft.as_mut() {
+                        t.finish_cell();
+                    }
+                }
+                "tr" => {
+                    if let Some(t) = table_draft.as_mut() {
+                        t.finish_row();
+                    }
+                }
+                "table" => {
+                    if let Some(t) = table_draft.take()
+                        && let Some(node) = t.into_node()
+                    {
+                        push_node(&mut nodes, node);
+                    }
+                }
+                "li" => {
+                    if let Some(l) = list_draft.as_mut() {
+                        l.finish_item();
+                    }
+                }
+                "ul" | "ol" => {
+                    if let Some(l) = list_draft.take()
+                        && let Some(node) = l.into_node()
+                    {
+                        push_node(&mut nodes, node);
+                    }
+                }
+                "div" | "section" | "article" | "header" | "footer" | "main" | "aside"
+                | "figure" | "figcaption" | "details" | "summary" | "dl" | "dt" | "dd" => {
+                    if table_draft.is_none() && list_draft.is_none() && active_block.is_some() {
+                        flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let (raw_name, raw_attrs, self_closing) = split_tag_name_and_attrs(inner);
+        let tag_name = raw_name.to_ascii_lowercase();
+        if tag_name.is_empty()
+            || !tag_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b':' || b == b'_')
+        {
+            continue;
+        }
+        let is_html_foreign_root = matches!(tag_name.as_str(), "svg" | "math");
+        let effective_self_closing = self_closing && is_html_foreign_root;
+        if !drop_stack.is_empty() {
+            if !effective_self_closing
+                && !VOID_TAGS.contains(&tag_name.as_str())
+                && drop_stack.last().is_some_and(|top| *top == tag_name)
+            {
+                drop_stack.push(tag_name);
+            }
+            continue;
+        }
+        if DROP_CONTENT_TAGS.contains(&tag_name.as_str()) {
+            stripped_count += 1;
+            if !effective_self_closing && !VOID_TAGS.contains(&tag_name.as_str()) {
+                drop_stack.push(tag_name);
+            }
+            continue;
+        }
+        if tag_name == "a" {
+            stripped_count += count_disallowed_html_attrs(raw_attrs);
+            continue;
+        }
+        if !ALLOWED_TAGS.contains(&tag_name.as_str()) {
+            stripped_count += 1;
+            continue;
+        }
+        stripped_count += count_disallowed_html_attrs(raw_attrs);
+        match tag_name.as_str() {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                if table_draft.is_none() && list_draft.is_none() {
+                    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                    let level = tag_name.as_bytes()[1].saturating_sub(b'0').clamp(1, 6);
+                    active_block = Some(HtmlActiveBlock::Heading(level));
+                }
+            }
+            "p" => {
+                if table_draft.is_none() && list_draft.is_none() {
+                    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                    active_block = Some(HtmlActiveBlock::Paragraph);
+                }
+            }
+            "blockquote" => {
+                if table_draft.is_none() && list_draft.is_none() {
+                    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                    active_block = Some(HtmlActiveBlock::Quote);
+                }
+            }
+            "pre" => {
+                if table_draft.is_none() && list_draft.is_none() {
+                    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                    active_block = Some(HtmlActiveBlock::Code);
+                }
+            }
+            "hr" => {
+                if table_draft.is_none() && list_draft.is_none() {
+                    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                    push_node(&mut nodes, HtmlPreviewNode::Divider);
+                }
+            }
+            "br" => {
+                if let Some(t) = table_draft.as_mut() {
+                    if t.in_cell {
+                        t.cell_buf.push('\n');
+                    }
+                } else if let Some(l) = list_draft.as_mut() {
+                    if l.in_item {
+                        l.item_buf.push('\n');
+                    }
+                } else {
+                    text_buf.push('\n');
+                }
+            }
+            "table" => {
+                if list_draft.is_none() && table_draft.is_none() {
+                    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                    table_draft = Some(HtmlTableDraft::new());
+                } else if table_draft.is_some() {
+                    stripped_count += 1;
+                }
+            }
+            "caption" => {
+                if let Some(t) = table_draft.as_mut() {
+                    t.finish_caption();
+                    t.in_caption = true;
+                }
+            }
+            "thead" => {
+                if let Some(t) = table_draft.as_mut() {
+                    t.in_thead = true;
+                }
+            }
+            "tbody" | "tfoot" => {
+                if let Some(t) = table_draft.as_mut() {
+                    t.finish_row();
+                    t.in_thead = false;
+                }
+            }
+            "tr" => {
+                if let Some(t) = table_draft.as_mut() {
+                    t.finish_row();
+                    t.in_row = true;
+                    t.current_row_all_th = true;
+                }
+            }
+            "th" | "td" => {
+                if let Some(t) = table_draft.as_mut() {
+                    if !t.in_row {
+                        t.in_row = true;
+                        t.current_row_all_th = true;
+                    }
+                    t.finish_cell();
+                    t.in_cell = true;
+                    t.current_cell_is_th = tag_name == "th";
+                }
+            }
+            "ul" | "ol" => {
+                if table_draft.is_none() && list_draft.is_none() {
+                    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                    list_draft = Some(HtmlListDraft::new(tag_name == "ol"));
+                }
+            }
+            "li" => {
+                if let Some(l) = list_draft.as_mut() {
+                    l.finish_item();
+                    l.in_item = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(t) = table_draft.take()
+        && let Some(node) = t.into_node()
+    {
+        push_node(&mut nodes, node);
+    }
+    if let Some(l) = list_draft.take()
+        && let Some(node) = l.into_node()
+    {
+        push_node(&mut nodes, node);
+    }
+    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+
+    if nodes.is_empty() {
+        return HtmlResultPreview::unsupported("no_renderable_content", stripped_count);
+    }
+    HtmlResultPreview {
+        schema: HTML_PREVIEW_SCHEMA,
+        supported: true,
+        nodes,
+        stripped_count,
+        unsupported_reason: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_result_preview_projects_table_and_strips_active_content() {
+        let html = concat!(
+            "<section>",
+            "<h2>대화 검색 속도</h2>",
+            "<table>",
+            "<tr><th>측정값</th><th>개선 전</th><th>개선 후</th></tr>",
+            "<tr><th>중앙값</th><td>420 ms</td><td>86 ms</td></tr>",
+            "<tr><th>가장 느린 5%</th><td>810 ms</td><td>154 ms</td></tr>",
+            "</table>",
+            "<p>대화 1만 건 · 같은 검색어로 20회 측정</p>",
+            "<script>alert(1)</script>",
+            "<img src=\"https://evil.example/tracker.png\" onerror=\"alert(2)\">",
+            "<a href=\"javascript:alert(3)\">안전 텍스트</a>",
+            "<form><button>Approve</button></form>",
+            "<iframe src=\"https://evil.example/frame\"></iframe>",
+            "<svg><svg/>dropped</svg>",
+            "<ul><li>첫째</li><li>둘째</li></ul>",
+            "<pre>line1\n  line2</pre>",
+            "<blockquote>인용</blockquote>",
+            "<hr>",
+            "</section>",
+        );
+        let preview = build_html_result_preview(html);
+        assert_eq!(preview.schema, HTML_PREVIEW_SCHEMA);
+        assert!(preview.supported);
+        assert!(preview.stripped_count >= 6);
+        assert!(preview.unsupported_reason.is_none());
+        let json = serde_json::to_string(&preview).expect("serialize preview");
+        assert!(!json.contains("evil.example"));
+        assert!(!json.contains("alert("));
+        assert!(!json.contains("Approve"));
+        assert!(!json.contains("dropped"));
+        assert!(!json.contains("javascript:"));
+        assert_eq!(
+            preview.nodes[0],
+            HtmlPreviewNode::Heading {
+                level: 2,
+                text: "대화 검색 속도".to_string(),
+            }
+        );
+        assert_eq!(
+            preview.nodes[1],
+            HtmlPreviewNode::Table {
+                caption: None,
+                headers: vec![
+                    "측정값".to_string(),
+                    "개선 전".to_string(),
+                    "개선 후".to_string(),
+                ],
+                rows: vec![
+                    vec![
+                        "중앙값".to_string(),
+                        "420 ms".to_string(),
+                        "86 ms".to_string(),
+                    ],
+                    vec![
+                        "가장 느린 5%".to_string(),
+                        "810 ms".to_string(),
+                        "154 ms".to_string(),
+                    ],
+                ],
+            }
+        );
+        assert!(preview.nodes.contains(&HtmlPreviewNode::Paragraph {
+            text: "대화 1만 건 · 같은 검색어로 20회 측정".to_string(),
+        }));
+        assert!(preview.nodes.contains(&HtmlPreviewNode::Paragraph {
+            text: "안전 텍스트".to_string(),
+        }));
+        assert!(preview.nodes.contains(&HtmlPreviewNode::List {
+            ordered: false,
+            items: vec!["첫째".to_string(), "둘째".to_string()],
+        }));
+        assert!(preview.nodes.contains(&HtmlPreviewNode::Code {
+            text: "line1\n  line2".to_string(),
+        }));
+        assert!(preview.nodes.contains(&HtmlPreviewNode::Quote {
+            text: "인용".to_string(),
+        }));
+        assert!(preview.nodes.contains(&HtmlPreviewNode::Divider));
+    }
+
+    #[test]
+    fn html_result_preview_fails_closed_for_script_only_unclosed_and_oversized() {
+        let only_script = build_html_result_preview("<script>alert(1)</script>");
+        assert!(!only_script.supported);
+        assert!(only_script.nodes.is_empty());
+        assert_eq!(
+            only_script.unsupported_reason.as_deref(),
+            Some("no_renderable_content")
+        );
+        assert!(only_script.stripped_count >= 1);
+
+        let unclosed = build_html_result_preview("<p>앞</p><script>alert(1)<p>뒤</p>");
+        assert!(unclosed.supported);
+        assert_eq!(
+            unclosed.nodes,
+            vec![HtmlPreviewNode::Paragraph {
+                text: "앞".to_string(),
+            }]
+        );
+
+        let oversized = "x".repeat(MAX_HTML_PREVIEW_BYTES + 1);
+        let too_large = build_html_result_preview(&oversized);
+        assert!(!too_large.supported);
+        assert_eq!(
+            too_large.unsupported_reason.as_deref(),
+            Some("html_too_large")
+        );
+    }
+}

@@ -3,7 +3,7 @@ use crate::ui_components::{
     choice_menu::{ChoiceMenu, Entry},
     render_secondary_button, render_toolbar_icon_button,
 };
-use desk_protocol::bot_pages::{PageCard, PageView};
+use desk_protocol::bot_pages::{HtmlPreviewNode, HtmlResultPreview, PageCard, PageView};
 
 pub(super) fn page_button(
     id: impl Into<gpui::ElementId>,
@@ -25,6 +25,8 @@ pub(super) struct Viewer {
     pub(super) result: Option<PageView>,
     timer: Option<gpui::Task<()>>,
     slides: SlideSelection,
+    html_show_raw: bool,
+    html_expanded: bool,
 }
 
 #[derive(Default)]
@@ -248,6 +250,8 @@ impl BotsPane {
             result: None,
             timer: None,
             slides: SlideSelection::default(),
+            html_show_raw: false,
+            html_expanded: false,
         });
         load(bot.clone(), page_id.clone(), self.page_serial);
         if page_id.is_none() {
@@ -969,6 +973,9 @@ impl BotsPane {
                     Some(PageView::Failed(Some(410))) => {
                         "자료가 만료되거나 철회되었습니다 (HTTP 410).".to_owned()
                     }
+                    Some(PageView::Failed(Some(401 | 403))) => {
+                        "권한이 없어 미리보기를 열 수 없습니다.".to_owned()
+                    }
                     Some(PageView::Failed(Some(status))) => {
                         format!("미리보기를 열 수 없습니다 (HTTP {status}).")
                     }
@@ -1036,10 +1043,56 @@ impl BotsPane {
                         )
                         .child(actions),
                 );
-                if !preview.content.is_empty() {
+                if preview.source_kind == "html_subset" {
+                    let show_raw = view.html_show_raw;
+                    let expanded = view.html_expanded;
+                    let html_card = render_html_result_card(
+                        &preview.title,
+                        &preview.raw_content,
+                        preview.html_preview.as_ref(),
+                        show_raw,
+                        expanded,
+                        p,
+                        cx,
+                    );
+                    if expanded {
+                        return div().size_full().child(
+                            div()
+                                .id("html-result-expanded-overlay")
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .bg(rgb(p.bg))
+                                .p(px(space::S4U))
+                                .on_key_down(cx.listener(
+                                    |this, event: &gpui::KeyDownEvent, _, cx| {
+                                        if event.keystroke.key == "escape"
+                                            && let Some(viewer) = this.page_viewer.as_mut()
+                                            && viewer.html_expanded
+                                        {
+                                            viewer.html_expanded = false;
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .id("html-result-expanded-scroll")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .child(html_card),
+                                ),
+                        );
+                    }
+                    body = body.child(html_card);
+                } else if !preview.content.is_empty() {
                     body = body.child(preview.content.clone());
                 }
-                if preview.cards.is_empty() && preview.content.is_empty() {
+                if preview.source_kind != "html_subset"
+                    && preview.cards.is_empty()
+                    && preview.content.is_empty()
+                {
                     body = body.child("아직 표시할 내용이 없습니다.");
                 }
                 let mut index = 0;
@@ -1090,6 +1143,348 @@ impl BotsPane {
                         .child(body),
                 )),
         )
+    }
+}
+
+fn render_html_result_card(
+    title: &str,
+    raw_source: &str,
+    html_preview: Option<&HtmlResultPreview>,
+    show_raw: bool,
+    expanded: bool,
+    p: &ThemePalette,
+    cx: &mut Context<BotsPane>,
+) -> gpui::Stateful<gpui::Div> {
+    let label = if title.trim().is_empty() {
+        "HTML 결과"
+    } else {
+        title
+    };
+    let preview_btn = page_button(
+        if expanded {
+            "html-result-expanded-preview"
+        } else {
+            "html-result-mode-preview"
+        },
+        "미리 보기",
+        p,
+    )
+    .when(!show_raw, |b| {
+        b.bg(p.selected_surface()).text_color(rgb(p.fg))
+    })
+    .on_click(cx.listener(|this, _, _, cx| {
+        if let Some(viewer) = this.page_viewer.as_mut() {
+            viewer.html_show_raw = false;
+            cx.notify();
+        }
+    }));
+    let raw_btn = page_button(
+        if expanded {
+            "html-result-expanded-raw"
+        } else {
+            "html-result-mode-raw"
+        },
+        "원문",
+        p,
+    )
+    .when(show_raw, |b| {
+        b.bg(p.selected_surface()).text_color(rgb(p.fg))
+    })
+    .on_click(cx.listener(|this, _, _, cx| {
+        if let Some(viewer) = this.page_viewer.as_mut() {
+            viewer.html_show_raw = true;
+            cx.notify();
+        }
+    }));
+    let zoom_btn = page_button(
+        if expanded {
+            "html-result-expanded-close"
+        } else {
+            "html-result-expand-btn"
+        },
+        if expanded { "닫기" } else { "확대" },
+        p,
+    )
+    .on_click(cx.listener(move |this, _, _, cx| {
+        if let Some(viewer) = this.page_viewer.as_mut() {
+            viewer.html_expanded = !expanded;
+            cx.notify();
+        }
+    }));
+    let header = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .px(px(space::S3U))
+        .py(px(space::S2U))
+        .border_b_1()
+        .border_color(rgba(p.line))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(type_scale::UI))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(p.fg))
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(space::S1U))
+                .child(preview_btn)
+                .child(raw_btn)
+                .child(zoom_btn),
+        );
+    let content = if show_raw {
+        div()
+            .id("html-result-raw")
+            .w_full()
+            .max_h(px(if expanded {
+                stored_page_layout::GRID_MIN - stored_page_layout::PREVIEW_FRAME_MIN
+            } else {
+                stored_page_layout::PREVIEW_FRAME_MIN + stored_page_layout::PREVIEW_FRAME_MIN
+            }))
+            .overflow_y_scroll()
+            .p(px(space::S3_5U))
+            .font_family(crate::theme::MONO_FONT_FAMILY)
+            .text_size(px(type_scale::XS2))
+            .text_color(rgb(p.fg))
+            .child(raw_source.to_owned())
+            .into_any_element()
+    } else {
+        let mut body = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U))
+            .p(px(space::S3_5U));
+        let stripped = html_preview.map(|h| h.stripped_count).unwrap_or(0);
+        if stripped > 0 {
+            body = body.child(
+                div()
+                    .rounded(px(radius::MD))
+                    .bg(rgb(p.s2))
+                    .border_1()
+                    .border_color(rgba(p.line))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(p.fg3))
+                    .child(format!(
+                        "보안상 허용되지 않은 요소 {stripped}개를 표시에서 제외했어요."
+                    )),
+            );
+        }
+        match html_preview.filter(|h| h.supported && !h.nodes.is_empty()) {
+            Some(preview) => {
+                for (idx, node) in preview.nodes.iter().enumerate() {
+                    body = body.child(render_html_preview_node(idx, node, p));
+                }
+            }
+            None => {
+                let reason = html_preview.and_then(|h| h.unsupported_reason.as_deref());
+                let detail = match reason {
+                    Some("html_too_large") => {
+                        "파일 크기가 커서 안전한 미리 보기를 만들지 못했습니다. 원문에서 텍스트로 확인해 주세요."
+                    }
+                    Some("no_renderable_content") => {
+                        "실행 요소나 지원되지 않는 태그를 제외하고 표시할 읽기 전용 내용이 없습니다."
+                    }
+                    _ => {
+                        "서버가 허용한 읽기 전용 구조가 없어 미리 보기를 표시할 수 없습니다. 원문만 볼 수 있습니다."
+                    }
+                };
+                body = body.child(
+                    div()
+                        .rounded(px(radius::MD))
+                        .bg(rgb(p.s2))
+                        .border_1()
+                        .border_color(rgba(p.line))
+                        .p(px(space::S3U))
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S1U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.fg))
+                                .child("지원하지 않는 HTML 결과입니다"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(p.fg3))
+                                .child(detail),
+                        ),
+                );
+            }
+        }
+        body.into_any_element()
+    };
+    div()
+        .id(if expanded {
+            "html-result-card-expanded"
+        } else {
+            "html-result-card"
+        })
+        .w_full()
+        .min_w(px(space::S0_5U))
+        .flex()
+        .flex_col()
+        .rounded(px(radius::LG))
+        .bg(rgb(p.s1))
+        .border_1()
+        .border_color(rgba(p.line))
+        .child(header)
+        .child(content)
+}
+
+fn render_html_preview_node(
+    idx: usize,
+    node: &HtmlPreviewNode,
+    p: &ThemePalette,
+) -> gpui::AnyElement {
+    match node {
+        HtmlPreviewNode::Heading { level, text } => {
+            let size = match level {
+                1 => type_scale::H2,
+                2 => type_scale::TITLE,
+                _ => type_scale::UI,
+            };
+            div()
+                .text_size(px(size))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(p.fg))
+                .child(text.clone())
+                .into_any_element()
+        }
+        HtmlPreviewNode::Paragraph { text } => div()
+            .text_size(px(type_scale::UI))
+            .text_color(rgb(p.fg2))
+            .child(text.clone())
+            .into_any_element(),
+        HtmlPreviewNode::Quote { text } => div()
+            .border_l(px(crate::theme::border::FOCUS))
+            .border_color(rgba(p.line))
+            .pl(px(space::S3U))
+            .text_size(px(type_scale::UI))
+            .text_color(rgb(p.fg2))
+            .child(text.clone())
+            .into_any_element(),
+        HtmlPreviewNode::Code { text } => div()
+            .rounded(px(radius::MD))
+            .bg(rgb(p.s2))
+            .border_1()
+            .border_color(rgba(p.line))
+            .p(px(space::S3U))
+            .font_family(crate::theme::MONO_FONT_FAMILY)
+            .text_size(px(type_scale::XS2))
+            .text_color(rgb(p.fg))
+            .child(text.clone())
+            .into_any_element(),
+        HtmlPreviewNode::List { ordered, items } => {
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .pl(px(space::S3U));
+            for (item_idx, item) in items.iter().enumerate() {
+                let marker = if *ordered {
+                    format!("{}. ", item_idx + 1)
+                } else {
+                    "• ".to_owned()
+                };
+                list = list.child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .text_color(rgb(p.fg2))
+                        .child(format!("{marker}{item}")),
+                );
+            }
+            list.into_any_element()
+        }
+        HtmlPreviewNode::Table {
+            caption,
+            headers,
+            rows,
+        } => {
+            let mut table = div().flex().flex_col().min_w(px(space::S0_5U));
+            if let Some(cap) = caption {
+                table = table.child(
+                    div()
+                        .px(px(space::S3U))
+                        .py(px(space::S2U))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(p.fg3))
+                        .child(cap.clone()),
+                );
+            }
+            if !headers.is_empty() {
+                table = table.child(
+                    div()
+                        .flex()
+                        .bg(rgb(p.s2))
+                        .border_b_1()
+                        .border_color(rgba(p.line))
+                        .children(headers.iter().map(|h| {
+                            div()
+                                .min_w(px(space::S9U))
+                                .flex_1()
+                                .px(px(space::S3U))
+                                .py(px(space::S2U))
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.fg3))
+                                .child(h.clone())
+                        })),
+                );
+            }
+            for row in rows {
+                table = table.child(
+                    div()
+                        .flex()
+                        .border_b_1()
+                        .border_color(rgba(p.line))
+                        .children(row.iter().enumerate().map(|(col_idx, cell)| {
+                            div()
+                                .min_w(px(space::S9U))
+                                .flex_1()
+                                .px(px(space::S3U))
+                                .py(px(space::S2U))
+                                .text_size(px(type_scale::UI))
+                                .when(col_idx == 0 && !headers.is_empty(), |d| {
+                                    d.font_weight(FontWeight::MEDIUM).text_color(rgb(p.fg))
+                                })
+                                .when(col_idx > 0 || headers.is_empty(), |d| {
+                                    d.text_color(rgb(p.fg2))
+                                })
+                                .child(cell.clone())
+                        })),
+                );
+            }
+            div()
+                .id(("html-result-table-scroll", idx))
+                .w_full()
+                .min_w(px(space::S0_5U))
+                .overflow_x_scroll()
+                .rounded(px(radius::MD))
+                .border_1()
+                .border_color(rgba(p.line))
+                .child(table)
+                .into_any_element()
+        }
+        HtmlPreviewNode::Divider => div()
+            .w_full()
+            .h(px(crate::theme::border::HAIRLINE))
+            .bg(rgba(p.line))
+            .into_any_element(),
     }
 }
 
@@ -1500,6 +1895,8 @@ mod tests {
             result: Some(sample_preview()),
             timer: None,
             slides: SlideSelection::default(),
+            html_show_raw: false,
+            html_expanded: false,
         };
         assert_eq!(
             apply_page_revoked(&mut viewer, &mut page_serial, "other-page", 1, Ok(())),
@@ -1544,6 +1941,8 @@ mod tests {
             result: Some(sample_preview()),
             timer: None,
             slides: SlideSelection::default(),
+            html_show_raw: false,
+            html_expanded: false,
         };
         assert!(apply_page_result(
             &mut preview_viewer,
@@ -1560,6 +1959,8 @@ mod tests {
             result: Some(sample_preview()),
             timer: None,
             slides: SlideSelection::default(),
+            html_show_raw: false,
+            html_expanded: false,
         };
         assert!(apply_page_result(
             &mut preview_503,
@@ -1579,6 +1980,8 @@ mod tests {
                     result: Some(terminal.clone()),
                     timer: None,
                     slides: SlideSelection::default(),
+                    html_show_raw: false,
+                    html_expanded: false,
                 };
                 assert!(!apply_page_result(&mut viewer, failure));
                 if expected_revoked {

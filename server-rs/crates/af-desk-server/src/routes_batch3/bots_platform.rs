@@ -7297,9 +7297,15 @@ async fn handle_bot_subroute(
                 }
                 upgraded_page
             };
+            let mut response_body = json!({ "page": page, "bundle": bundle });
+            if bundle.get("sourceKind").and_then(Value::as_str) == Some("html_subset") {
+                let raw_html = bundle.get("content").and_then(Value::as_str).unwrap_or("");
+                let preview = crate::html_preview::build_html_result_preview(raw_html);
+                response_body["htmlPreview"] = serde_json::to_value(preview).unwrap_or(Value::Null);
+            }
             return Some(with_sandboxed_artifact_headers(json_response_opts(
                 StatusCode::OK,
-                &json!({ "page": page, "bundle": bundle }),
+                &response_body,
                 ctx.csp_host,
                 ctx.skip_csp,
             )));

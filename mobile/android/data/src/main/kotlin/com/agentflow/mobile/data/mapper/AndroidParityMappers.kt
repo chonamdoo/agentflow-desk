@@ -22,6 +22,8 @@ import com.agentflow.mobile.core.model.BotMemoryNote
 import com.agentflow.mobile.core.model.BotMemoryReceipt
 import com.agentflow.mobile.core.model.BotPageBlock
 import com.agentflow.mobile.core.model.BotPageBundle
+import com.agentflow.mobile.core.model.HtmlPreviewNode
+import com.agentflow.mobile.core.model.HtmlResultPreview
 import com.agentflow.mobile.core.model.BotPageSummary
 import com.agentflow.mobile.core.model.BotToneFile
 import com.agentflow.mobile.core.model.BotToneSnapshot
@@ -136,12 +138,77 @@ object AndroidParityMappers {
         val blocks = (bundle["blocks"] as? JsonArray).orEmpty().map(::mapPageBlock)
         val safeText = (bundle["htmlSource"] as? JsonPrimitive)?.contentOrNull
             ?: (bundle["content"] as? JsonPrimitive)?.contentOrNull
+        val htmlPreview = if (sourceKind == "html_subset") {
+            mapHtmlPreview(dto.htmlPreview)
+        } else {
+            null
+        }
         return BotPageBundle(
             page = page,
             sourceKind = sourceKind,
             blocks = blocks,
             safeTextPreview = safeText,
+            htmlPreview = htmlPreview,
         )
+    }
+
+    private fun mapHtmlPreview(obj: JsonObject?): HtmlResultPreview? {
+        if (obj == null) return null
+        val schema = (obj["schema"] as? JsonPrimitive)?.contentOrNull ?: return null
+        if (schema != "afdesk.html-preview/1") return null
+        val supported = (obj["supported"] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull()
+            ?: return null
+        val strippedCount = (obj["strippedCount"] as? JsonPrimitive)?.intOrNull?.coerceAtLeast(0)
+            ?: 0
+        val unsupportedReason = (obj["unsupportedReason"] as? JsonPrimitive)?.contentOrNull
+        val nodes = (obj["nodes"] as? JsonArray).orEmpty().mapNotNull(::mapHtmlPreviewNode)
+        return HtmlResultPreview(
+            schema = schema,
+            supported = supported,
+            nodes = nodes,
+            strippedCount = strippedCount,
+            unsupportedReason = unsupportedReason,
+        )
+    }
+
+    private fun mapHtmlPreviewNode(element: kotlinx.serialization.json.JsonElement): HtmlPreviewNode? {
+        val obj = element as? JsonObject ?: return null
+        val kind = (obj["kind"] as? JsonPrimitive)?.contentOrNull ?: return null
+        return when (kind) {
+            "heading" -> HtmlPreviewNode.Heading(
+                level = (obj["level"] as? JsonPrimitive)?.intOrNull ?: 2,
+                text = (obj["text"] as? JsonPrimitive)?.contentOrNull ?: return null,
+            )
+            "paragraph" -> HtmlPreviewNode.Paragraph(
+                text = (obj["text"] as? JsonPrimitive)?.contentOrNull ?: return null,
+            )
+            "quote" -> HtmlPreviewNode.Quote(
+                text = (obj["text"] as? JsonPrimitive)?.contentOrNull ?: return null,
+            )
+            "code" -> HtmlPreviewNode.Code(
+                text = (obj["text"] as? JsonPrimitive)?.contentOrNull ?: return null,
+            )
+            "list" -> HtmlPreviewNode.ListBlock(
+                ordered = (obj["ordered"] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull()
+                    ?: false,
+                items = (obj["items"] as? JsonArray).orEmpty().mapNotNull {
+                    (it as? JsonPrimitive)?.contentOrNull
+                },
+            )
+            "table" -> HtmlPreviewNode.Table(
+                caption = (obj["caption"] as? JsonPrimitive)?.contentOrNull,
+                headers = (obj["headers"] as? JsonArray).orEmpty().mapNotNull {
+                    (it as? JsonPrimitive)?.contentOrNull
+                },
+                rows = (obj["rows"] as? JsonArray).orEmpty().mapNotNull { rowEl ->
+                    (rowEl as? JsonArray)?.mapNotNull { cellEl ->
+                        (cellEl as? JsonPrimitive)?.contentOrNull
+                    }
+                },
+            )
+            "divider" -> HtmlPreviewNode.Divider
+            else -> null
+        }
     }
 
     private fun mapPageBlock(element: kotlinx.serialization.json.JsonElement): BotPageBlock {

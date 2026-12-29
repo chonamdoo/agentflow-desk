@@ -1,8 +1,51 @@
 use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
 use reqwest::Method;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::{Duration, Instant, SystemTime};
+
+pub const HTML_PREVIEW_SCHEMA: &str = "afdesk.html-preview/1";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlResultPreview {
+    pub schema: String,
+    pub supported: bool,
+    pub nodes: Vec<HtmlPreviewNode>,
+    pub stripped_count: usize,
+    #[serde(default)]
+    pub unsupported_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum HtmlPreviewNode {
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Paragraph {
+        text: String,
+    },
+    Quote {
+        text: String,
+    },
+    Code {
+        text: String,
+    },
+    List {
+        ordered: bool,
+        items: Vec<String>,
+    },
+    Table {
+        #[serde(default)]
+        caption: Option<String>,
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Divider,
+}
 
 #[derive(Clone, Debug)]
 pub enum PageView {
@@ -18,6 +61,8 @@ pub struct PagePreview {
     pub version: u64,
     pub source_kind: String,
     pub content: String,
+    pub raw_content: String,
+    pub html_preview: Option<HtmlResultPreview>,
     pub cards: Vec<PageCard>,
     request: RequestTime,
     lifetime: Option<Duration>,
@@ -193,8 +238,19 @@ fn parse_bundle(
         Value::Null => "",
         s => s.as_str()?,
     };
+    let html_preview = if source_kind == "html_subset" {
+        parse_html_preview(raw.get("htmlPreview"))
+    } else {
+        None
+    };
     let content = match source_kind {
-        "html_subset" if blocks.is_empty() => plain_text(text),
+        "html_subset" if blocks.is_empty() => {
+            if html_preview.as_ref().is_some_and(|p| p.supported) {
+                String::new()
+            } else {
+                plain_text(text)
+            }
+        }
         "page_blocks_v1" => text.to_owned(),
         _ => return None,
     };
@@ -207,10 +263,21 @@ fn parse_bundle(
         version: page["currentVersion"].as_u64()?,
         source_kind: source_kind.to_owned(),
         content,
+        raw_content: text.to_owned(),
+        html_preview,
         cards,
         request,
         lifetime,
     })
+}
+
+fn parse_html_preview(raw: Option<&Value>) -> Option<HtmlResultPreview> {
+    let val = raw?.clone();
+    let parsed: HtmlResultPreview = serde_json::from_value(val).ok()?;
+    if parsed.schema != HTML_PREVIEW_SCHEMA {
+        return None;
+    }
+    Some(parsed)
 }
 
 fn plain_text(html: &str) -> String {
@@ -474,5 +541,51 @@ mod tests {
         );
         assert_eq!(plain_text("<p>하나<p>둘<style>숨김</style>"), "하나\n둘");
         assert!(plain_text("<script>foo</script><iframe>bar</iframe>").is_empty());
+    }
+
+    #[test]
+    fn parses_server_html_preview_and_rejects_wrong_schema() {
+        let mut raw = json!({
+            "page": {
+                "botId": "b",
+                "pageId": "p",
+                "title": "search.html",
+                "sourceKind": "html_subset",
+                "revokedAt": null,
+                "compilerVersion": "v1",
+                "currentVersion": 1,
+                "expiresAt": null
+            },
+            "bundle": {
+                "pageId": "p",
+                "title": "search.html",
+                "sourceKind": "html_subset",
+                "cspHeader": "default-src 'none'; sandbox",
+                "blocks": [],
+                "content": "<section><h2>속도</h2><script>alert(1)</script></section>"
+            },
+            "htmlPreview": {
+                "schema": HTML_PREVIEW_SCHEMA,
+                "supported": true,
+                "strippedCount": 1,
+                "nodes": [
+                    { "kind": "heading", "level": 2, "text": "속도" }
+                ]
+            }
+        });
+        let preview = parse_bundle(raw.clone(), "b", "p", None, RequestTime::now()).unwrap();
+        assert_eq!(preview.source_kind, "html_subset");
+        assert_eq!(
+            preview.raw_content,
+            "<section><h2>속도</h2><script>alert(1)</script></section>"
+        );
+        let hp = preview.html_preview.expect("html preview parsed");
+        assert!(hp.supported);
+        assert_eq!(hp.stripped_count, 1);
+        assert_eq!(hp.nodes.len(), 1);
+
+        raw["htmlPreview"]["schema"] = json!("afdesk.inline-report/1");
+        let rejected = parse_bundle(raw, "b", "p", None, RequestTime::now()).unwrap();
+        assert!(rejected.html_preview.is_none());
     }
 }

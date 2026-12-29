@@ -2827,7 +2827,13 @@ public struct BotPageBundleViewerSheet: View {
                         if let summary = bundleResponse.bundle.summary, !summary.isEmpty {
                             InlineNotice(tone: .idle, icon: "doc.text", title: "요약", detail: summary)
                         }
-                        if !bundleResponse.bundle.bodyText.isEmpty {
+                        if displayPage.sourceKind == "html_subset" || bundleResponse.bundle.sourceKind == "html_subset" {
+                            HtmlResultCardView(
+                                title: displayPage.title,
+                                rawSource: bundleResponse.bundle.rawContent ?? bundleResponse.bundle.bodyText,
+                                htmlPreview: bundleResponse.htmlPreview
+                            )
+                        } else if !bundleResponse.bundle.bodyText.isEmpty {
                             MarkdownText(
                                 bundleResponse.bundle.bodyText,
                                 font: AgentFlowFont.ui,
@@ -2912,6 +2918,266 @@ public struct BotPageBundleViewerSheet: View {
             } message: { page in
                 Text("'\(page.title)' 문서를 철회하면 재접근이 거절됩니다.")
             }
+        }
+    }
+}
+
+public struct HtmlResultCardView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let title: String
+    private let rawSource: String
+    private let htmlPreview: BotHtmlResultPreview?
+    @State private var showRaw = false
+    @State private var expanded = false
+
+    public init(
+        title: String,
+        rawSource: String,
+        htmlPreview: BotHtmlResultPreview?
+    ) {
+        self.title = title
+        self.rawSource = rawSource
+        self.htmlPreview = htmlPreview
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        cardBody(isExpanded: false, palette: palette)
+            #if os(iOS)
+            .fullScreenCover(isPresented: $expanded) {
+                NavigationStack {
+                    ScrollView {
+                        cardBody(isExpanded: true, palette: palette)
+                            .padding(AgentFlowSpace.u4)
+                    }
+                    .screenBackground(palette)
+                    .navigationTitle(title.isEmpty ? "HTML 결과" : title)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("닫기") { expanded = false }
+                                .accessibilityIdentifier("html-result-expanded-close")
+                        }
+                    }
+                }
+            }
+            #else
+            .sheet(isPresented: $expanded) {
+                NavigationStack {
+                    ScrollView {
+                        cardBody(isExpanded: true, palette: palette)
+                            .padding(AgentFlowSpace.u4)
+                    }
+                    .screenBackground(palette)
+                    .navigationTitle(title.isEmpty ? "HTML 결과" : title)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("닫기") { expanded = false }
+                                .accessibilityIdentifier("html-result-expanded-close")
+                        }
+                    }
+                }
+            }
+            #endif
+    }
+
+    @ViewBuilder
+    private func cardBody(isExpanded: Bool, palette: AgentFlowPalette) -> some View {
+        let stripped = htmlPreview?.strippedCount ?? 0
+        let supported = (htmlPreview?.supported ?? false) && !(htmlPreview?.nodes.isEmpty ?? true)
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: AgentFlowSpace.u1_5) {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityHidden(true)
+                Text(title.isEmpty ? "HTML 결과" : title)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                Spacer(minLength: AgentFlowSpace.u1)
+                Button("미리 보기") { showRaw = false }
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(!showRaw ? palette.fg : palette.fg3)
+                    .padding(.horizontal, AgentFlowSpace.u2)
+                    .padding(.vertical, AgentFlowSpace.u1)
+                    .background(!showRaw ? palette.s2 : Color.clear)
+                    .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .accessibilityIdentifier(isExpanded ? "html-result-expanded-preview" : "html-result-mode-preview")
+                Button("원문") { showRaw = true }
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(showRaw ? palette.fg : palette.fg3)
+                    .padding(.horizontal, AgentFlowSpace.u2)
+                    .padding(.vertical, AgentFlowSpace.u1)
+                    .background(showRaw ? palette.s2 : Color.clear)
+                    .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .accessibilityIdentifier(isExpanded ? "html-result-expanded-raw" : "html-result-mode-raw")
+                if !isExpanded {
+                    Button {
+                        expanded = true
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .foregroundStyle(palette.fg3)
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .accessibilityLabel("HTML 확대")
+                    .accessibilityIdentifier("html-result-expand-button")
+                }
+            }
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u1_5)
+
+            Divider()
+
+            if showRaw {
+                ScrollView([.vertical, .horizontal]) {
+                    Text(rawSource)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(palette.fg)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(AgentFlowSpace.u3)
+                }
+                .frame(maxHeight: isExpanded ? .infinity : 270)
+                .accessibilityIdentifier(isExpanded ? "html-result-raw-expanded" : "html-result-raw")
+            } else {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    if stripped > 0 {
+                        InlineNotice(
+                            tone: .idle,
+                            icon: "shield",
+                            title: "보안 안내",
+                            detail: "보안상 허용되지 않은 요소 \(stripped)개를 표시에서 제외했어요."
+                        )
+                        .accessibilityIdentifier("html-result-stripped-notice")
+                    }
+                    if supported, let nodes = htmlPreview?.nodes {
+                        ForEach(Array(nodes.enumerated()), id: \.offset) { _, node in
+                            nodeView(node, palette: palette)
+                        }
+                    } else {
+                        InlineNotice(
+                            tone: .needs,
+                            icon: "exclamationmark.triangle",
+                            title: "지원하지 않는 HTML 결과입니다",
+                            detail: unsupportedDetail(htmlPreview?.unsupportedReason)
+                        )
+                        .accessibilityIdentifier("html-result-unsupported")
+                    }
+                }
+                .padding(AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier(isExpanded ? "html-result-preview-expanded" : "html-result-preview")
+            }
+        }
+        .agentFlowCard()
+        .accessibilityIdentifier(isExpanded ? "html-result-card-expanded" : "html-result-card")
+    }
+
+    @ViewBuilder
+    private func nodeView(_ node: BotHtmlPreviewNode, palette: AgentFlowPalette) -> some View {
+        switch node {
+        case .heading(let level, let text):
+            Text(text)
+                .font(level <= 2 ? AgentFlowFont.title.weight(.semibold) : AgentFlowFont.ui.weight(.semibold))
+                .foregroundStyle(palette.fg)
+                .fixedSize(horizontal: false, vertical: true)
+        case .paragraph(let text):
+            Text(text)
+                .font(AgentFlowFont.ui)
+                .foregroundStyle(palette.fg2)
+                .fixedSize(horizontal: false, vertical: true)
+        case .quote(let text):
+            HStack(spacing: AgentFlowSpace.u2) {
+                Rectangle()
+                    .fill(palette.line)
+                    .frame(width: 2)
+                Text(text)
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        case .code(let text):
+            ScrollView(.horizontal) {
+                Text(text)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(palette.fg)
+                    .textSelection(.enabled)
+                    .padding(AgentFlowSpace.u2_5)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.s2)
+            .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
+        case .list(let ordered, let items):
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                    Text("\(ordered ? "\(idx + 1)." : "•") \(item)")
+                        .font(AgentFlowFont.ui)
+                        .foregroundStyle(palette.fg2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        case .table(let caption, let headers, let rows):
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                if let caption, !caption.isEmpty {
+                    Text(caption)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                }
+                ScrollView(.horizontal) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if !headers.isEmpty {
+                            HStack(spacing: 0) {
+                                ForEach(Array(headers.enumerated()), id: \.offset) { _, header in
+                                    Text(header)
+                                        .font(AgentFlowFont.xxs.weight(.semibold))
+                                        .foregroundStyle(palette.fg3)
+                                        .padding(.horizontal, AgentFlowSpace.u2_5)
+                                        .padding(.vertical, AgentFlowSpace.u2)
+                                        .frame(minWidth: 88, alignment: .leading)
+                                }
+                            }
+                            .background(palette.s2)
+                            Divider()
+                        }
+                        ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                            HStack(spacing: 0) {
+                                ForEach(Array(row.enumerated()), id: \.offset) { colIdx, cell in
+                                    Text(cell)
+                                        .font(colIdx == 0 && !headers.isEmpty ? AgentFlowFont.ui.weight(.medium) : AgentFlowFont.ui)
+                                        .foregroundStyle(colIdx == 0 && !headers.isEmpty ? palette.fg : palette.fg2)
+                                        .padding(.horizontal, AgentFlowSpace.u2_5)
+                                        .padding(.vertical, AgentFlowSpace.u2)
+                                        .frame(minWidth: 88, alignment: .leading)
+                                }
+                            }
+                            if rowIdx < rows.count - 1 {
+                                Divider()
+                            }
+                        }
+                    }
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: AgentFlowRadius.sm)
+                        .stroke(palette.line, lineWidth: 1)
+                )
+                .accessibilityIdentifier("html-result-table-scroll")
+            }
+        case .divider:
+            Divider()
+        }
+    }
+
+    private func unsupportedDetail(_ reason: String?) -> String {
+        switch reason {
+        case "html_too_large":
+            return "파일 크기가 커서 안전한 미리 보기를 만들지 못했습니다. 원문에서 텍스트로 확인해 주세요."
+        case "no_renderable_content":
+            return "실행 요소나 지원되지 않는 태그를 제외하고 표시할 읽기 전용 내용이 없습니다."
+        default:
+            return "서버가 허용한 읽기 전용 구조가 없어 미리 보기를 표시할 수 없습니다. 원문만 볼 수 있습니다."
         }
     }
 }

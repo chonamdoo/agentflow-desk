@@ -1122,12 +1122,141 @@ public struct BotPageBundleSection: Identifiable, Codable, Sendable, Equatable, 
     }
 }
 
+public enum BotHtmlPreviewNode: Codable, Sendable, Equatable, Hashable, Identifiable {
+    case heading(level: Int, text: String)
+    case paragraph(text: String)
+    case quote(text: String)
+    case code(text: String)
+    case list(ordered: Bool, items: [String])
+    case table(caption: String?, headers: [String], rows: [[String]])
+    case divider
+
+    public var id: String {
+        switch self {
+        case .heading(let level, let text): return "h\(level):\(text)"
+        case .paragraph(let text): return "p:\(text)"
+        case .quote(let text): return "q:\(text)"
+        case .code(let text): return "c:\(text)"
+        case .list(let ordered, let items): return "l:\(ordered):\(items.joined(separator: "|"))"
+        case .table(let caption, let headers, let rows):
+            return "t:\(caption ?? ""):\(headers.joined(separator: "|")):\(rows.count)"
+        case .divider: return "hr"
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case level
+        case text
+        case ordered
+        case items
+        case caption
+        case headers
+        case rows
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try container.decode(String.self, forKey: .kind)
+        switch kind {
+        case "heading":
+            let level = try container.decode(Int.self, forKey: .level)
+            let text = try container.decode(String.self, forKey: .text)
+            self = .heading(level: level, text: text)
+        case "paragraph":
+            self = .paragraph(text: try container.decode(String.self, forKey: .text))
+        case "quote":
+            self = .quote(text: try container.decode(String.self, forKey: .text))
+        case "code":
+            self = .code(text: try container.decode(String.self, forKey: .text))
+        case "list":
+            self = .list(
+                ordered: try container.decode(Bool.self, forKey: .ordered),
+                items: try container.decode([String].self, forKey: .items)
+            )
+        case "table":
+            self = .table(
+                caption: try container.decodeIfPresent(String.self, forKey: .caption),
+                headers: try container.decode([String].self, forKey: .headers),
+                rows: try container.decode([[String]].self, forKey: .rows)
+            )
+        case "divider":
+            self = .divider
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .kind,
+                in: container,
+                debugDescription: "Unsupported html preview node kind: \(kind)"
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .heading(let level, let text):
+            try container.encode("heading", forKey: .kind)
+            try container.encode(level, forKey: .level)
+            try container.encode(text, forKey: .text)
+        case .paragraph(let text):
+            try container.encode("paragraph", forKey: .kind)
+            try container.encode(text, forKey: .text)
+        case .quote(let text):
+            try container.encode("quote", forKey: .kind)
+            try container.encode(text, forKey: .text)
+        case .code(let text):
+            try container.encode("code", forKey: .kind)
+            try container.encode(text, forKey: .text)
+        case .list(let ordered, let items):
+            try container.encode("list", forKey: .kind)
+            try container.encode(ordered, forKey: .ordered)
+            try container.encode(items, forKey: .items)
+        case .table(let caption, let headers, let rows):
+            try container.encode("table", forKey: .kind)
+            try container.encodeIfPresent(caption, forKey: .caption)
+            try container.encode(headers, forKey: .headers)
+            try container.encode(rows, forKey: .rows)
+        case .divider:
+            try container.encode("divider", forKey: .kind)
+        }
+    }
+}
+
+public struct BotHtmlResultPreview: Codable, Sendable, Equatable, Hashable {
+    public static let expectedSchema = "afdesk.html-preview/1"
+
+    public let schema: String
+    public let supported: Bool
+    public let nodes: [BotHtmlPreviewNode]
+    public let strippedCount: Int
+    public let unsupportedReason: String?
+
+    public init(
+        schema: String = expectedSchema,
+        supported: Bool,
+        nodes: [BotHtmlPreviewNode],
+        strippedCount: Int = 0,
+        unsupportedReason: String? = nil
+    ) {
+        self.schema = schema
+        self.supported = supported
+        self.nodes = nodes
+        self.strippedCount = strippedCount
+        self.unsupportedReason = unsupportedReason
+    }
+
+    public var isValidSchema: Bool {
+        schema == Self.expectedSchema
+    }
+}
+
 public struct BotPageBundleContent: Codable, Sendable, Equatable, Hashable {
     public let pageId: String
     public let title: String
     public let sourceKind: String
     public let summary: String?
     public let bodyText: String
+    public let rawContent: String?
     public let sections: [BotPageBundleSection]
 
     public init(
@@ -1136,6 +1265,7 @@ public struct BotPageBundleContent: Codable, Sendable, Equatable, Hashable {
         sourceKind: String,
         summary: String? = nil,
         bodyText: String = "",
+        rawContent: String? = nil,
         sections: [BotPageBundleSection] = []
     ) {
         self.pageId = pageId
@@ -1143,6 +1273,7 @@ public struct BotPageBundleContent: Codable, Sendable, Equatable, Hashable {
         self.sourceKind = sourceKind
         self.summary = summary
         self.bodyText = bodyText
+        self.rawContent = rawContent
         self.sections = sections
     }
 
@@ -1153,6 +1284,7 @@ public struct BotPageBundleContent: Codable, Sendable, Equatable, Hashable {
         case summary
         case markdown
         case html
+        case htmlSource
         case text
         case body
         case content
@@ -1167,10 +1299,14 @@ public struct BotPageBundleContent: Codable, Sendable, Equatable, Hashable {
         self.summary = try container.decodeIfPresent(String.self, forKey: .summary)
         let markdown = try container.decodeIfPresent(String.self, forKey: .markdown)
         let html = try container.decodeIfPresent(String.self, forKey: .html)
+        let htmlSource = try container.decodeIfPresent(String.self, forKey: .htmlSource)
         let text = try container.decodeIfPresent(String.self, forKey: .text)
         let body = try container.decodeIfPresent(String.self, forKey: .body)
         let content = try container.decodeIfPresent(String.self, forKey: .content)
-        self.bodyText = [markdown, text, body, content, html]
+        self.rawContent = [htmlSource, content, html]
+            .compactMap { $0 }
+            .first
+        self.bodyText = [markdown, text, body, content, html, htmlSource]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty } ?? ""
         self.sections = try container.decodeIfPresent([BotPageBundleSection].self, forKey: .sections) ?? []
@@ -1183,6 +1319,7 @@ public struct BotPageBundleContent: Codable, Sendable, Equatable, Hashable {
         try container.encode(sourceKind, forKey: .sourceKind)
         try container.encodeIfPresent(summary, forKey: .summary)
         try container.encode(bodyText, forKey: .body)
+        try container.encodeIfPresent(rawContent, forKey: .content)
         try container.encode(sections, forKey: .sections)
     }
 }
@@ -1190,16 +1327,35 @@ public struct BotPageBundleContent: Codable, Sendable, Equatable, Hashable {
 public struct BotPageBundleResponse: Codable, Sendable, Equatable, Hashable {
     public let page: BotPageSummary
     public let bundle: BotPageBundleContent
+    public let htmlPreview: BotHtmlResultPreview?
     public var deadline: BotPageDeadline?
 
     private enum CodingKeys: String, CodingKey {
         case page
         case bundle
+        case htmlPreview
     }
 
-    public init(page: BotPageSummary, bundle: BotPageBundleContent) {
+    public init(
+        page: BotPageSummary,
+        bundle: BotPageBundleContent,
+        htmlPreview: BotHtmlResultPreview? = nil
+    ) {
         self.page = page
         self.bundle = bundle
+        self.htmlPreview = htmlPreview
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.page = try container.decode(BotPageSummary.self, forKey: .page)
+        self.bundle = try container.decode(BotPageBundleContent.self, forKey: .bundle)
+        if let decoded = try? container.decodeIfPresent(BotHtmlResultPreview.self, forKey: .htmlPreview),
+           decoded.isValidSchema {
+            self.htmlPreview = decoded
+        } else {
+            self.htmlPreview = nil
+        }
     }
 }
 

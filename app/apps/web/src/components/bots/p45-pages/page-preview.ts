@@ -42,9 +42,55 @@ const storedPageSchema = z.strictObject({
   dataSnapshot: PageDataSnapshotSchema.optional(),
 });
 
+const htmlPreviewNodeSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("heading"),
+    level: z.number().int().min(1).max(6),
+    text: z.string(),
+  }),
+  z.strictObject({
+    kind: z.literal("paragraph"),
+    text: z.string(),
+  }),
+  z.strictObject({
+    kind: z.literal("quote"),
+    text: z.string(),
+  }),
+  z.strictObject({
+    kind: z.literal("code"),
+    text: z.string(),
+  }),
+  z.strictObject({
+    kind: z.literal("list"),
+    ordered: z.boolean(),
+    items: z.array(z.string()),
+  }),
+  z.strictObject({
+    kind: z.literal("table"),
+    caption: z.string().optional(),
+    headers: z.array(z.string()),
+    rows: z.array(z.array(z.string())),
+  }),
+  z.strictObject({
+    kind: z.literal("divider"),
+  }),
+]);
+
+export const HtmlResultPreviewSchema = z.strictObject({
+  schema: z.literal("afdesk.html-preview/1"),
+  supported: z.boolean(),
+  nodes: z.array(htmlPreviewNodeSchema),
+  strippedCount: z.number().int().nonnegative(),
+  unsupportedReason: z.string().optional(),
+});
+
+export type HtmlPreviewNode = z.infer<typeof htmlPreviewNodeSchema>;
+export type HtmlResultPreview = z.infer<typeof HtmlResultPreviewSchema>;
+
 const envelopeSchema = z.object({
   page: PageRecordSchema,
   bundle: z.unknown(),
+  htmlPreview: z.unknown().optional(),
 });
 
 export function readPagePreview(
@@ -56,7 +102,12 @@ export function readPagePreview(
 ) {
   const parsed = envelopeSchema.safeParse(value);
   if (!parsed.success) return null;
-  const { page, bundle } = parsed.data;
+  const { page, bundle, htmlPreview: rawHtmlPreview } = parsed.data;
+  const parsedHtmlPreview =
+    rawHtmlPreview !== undefined && rawHtmlPreview !== null
+      ? HtmlResultPreviewSchema.safeParse(rawHtmlPreview)
+      : null;
+  const htmlPreview = parsedHtmlPreview?.success ? parsedHtmlPreview.data : null;
   if (page.botId !== botId || page.pageId !== pageId || page.revokedAt !== null) {
     return null;
   }
@@ -93,7 +144,7 @@ export function readPagePreview(
     ) {
       return null;
     }
-    return { ...body, displayDeadline };
+    return { ...body, displayDeadline, htmlPreview };
   }
   if (body.sourceKind === "html_subset" && body.blocks.length > 0) return null;
   return {
@@ -101,6 +152,7 @@ export function readPagePreview(
     botId,
     version: page.currentVersion,
     displayDeadline,
+    htmlPreview,
     assets: [],
     dataSnapshot: body.dataSnapshot ?? { columns: [], rows: [], declaredKpis: [] },
   };
