@@ -42,6 +42,14 @@ public enum LiveSurfaceContract {
     public static let errorForbiddenOrigin = "forbidden_origin"
     public static let errorInUse = "in_use"
     public static let errorCapabilityUnavailable = "capability_unavailable"
+    public static let errorDeviceNotFound = "device_not_found"
+    public static let errorBootTimeout = "boot_timeout"
+    public static let errorBootFailed = "boot_failed"
+    public static let errorDeviceBooting = "device_booting"
+    public static let errorInvalidTargetId = "invalid_target_id"
+    public static let errorAmbiguousDevice = "ambiguous_device"
+    public static let errorDeviceIdentityUnknown = "device_identity_unknown"
+    public static let errorDeviceShuttingDown = "device_shutting_down"
 }
 
 public enum LiveSurfaceKind: String, Codable, Sendable, Equatable, Hashable {
@@ -284,6 +292,16 @@ public struct LiveSurfaceSummary: Identifiable, Codable, Sendable, Equatable, Ha
 
     public var isForcedPaused: Bool {
         isSensitivePaused || isDeviceLockedPaused
+    }
+
+    public var isTerminalBootFailure: Bool {
+        guard state == .error, let code = reasonCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return code == LiveSurfaceContract.errorBootTimeout
+            || code == LiveSurfaceContract.errorBootFailed
+            || code == LiveSurfaceContract.errorDeviceNotFound
+            || code == LiveSurfaceContract.errorInvalidTargetId
     }
 
     public func renamed(_ name: String) -> LiveSurfaceSummary {
@@ -724,11 +742,21 @@ public enum LiveSurfaceMirrorCopy {
         if surface.isDeviceLockedPaused {
             return "기기가 잠겨 있어요"
         }
+        if surface.state == .starting {
+            return surface.kind == .android ? "기기를 켜는 중" : "화면을 여는 중"
+        }
         if surface.state == .reconnecting {
             return "다시 연결하는 중"
         }
         if surface.state == .error || surface.state == .ended {
-            return "연결이 끊겼어요"
+            switch surface.reasonCode?.lowercased() {
+            case LiveSurfaceContract.errorBootTimeout:
+                return "부팅 시간이 초과됐어요"
+            case LiveSurfaceContract.errorBootFailed:
+                return "에뮬레이터를 켜지 못했어요"
+            default:
+                return "연결이 끊겼어요"
+            }
         }
         if surface.state == .paused {
             return "화면을 잠시 멈췄어요"
@@ -758,8 +786,16 @@ public enum LiveSurfaceMirrorCopy {
         if surface.isDeviceLockedPaused {
             return "기기의 잠금을 해제하면 다시 보거나 다룰 수 있어요."
         }
+        if surface.state == .starting {
+            return surface.kind == .android ? "켜지면 자동으로 화면이 보여요." : nil
+        }
         if surface.state == .paused {
             return "다시 이어지면 바로 보여요."
+        }
+        if surface.state == .error, let reasonCode = surface.reasonCode {
+            if let mapped = LiveSurfaceOpenCopy.reasonMessage(code: reasonCode) {
+                return mapped
+            }
         }
         if isMissingControlTool {
             return "이 컴퓨터에는 화면을 다루는 도구가 없어요"
@@ -787,6 +823,10 @@ public protocol LiveSurfaceClientProtocol: Sendable {
     func listDevices() async throws -> [LiveSurfaceDevice]
     func webSocketURL(surfaceId: String, ticket: String) async -> URL?
     func makeWebSocket(url: URL) -> any LiveSurfaceWebSocketTask
+}
+
+public protocol LiveSurfaceDevicePowerClientProtocol: Sendable {
+    func shutdownDevice(platform: LiveSurfaceKind, deviceId: String) async throws
 }
 
 public protocol LiveSurfaceWebSocketTask: Sendable {

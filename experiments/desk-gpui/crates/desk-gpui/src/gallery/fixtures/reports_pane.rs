@@ -127,6 +127,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
             totals: counts(120_000, 1.84, 14),
             previous_totals: TokenCountsSummary::default(),
             series: Default::default(),
+            top_sessions: Vec::new(),
             by_day: vec![
                 bucket("2026-12-07", "2026-12-07", 50_000, 0.72, 6),
                 bucket("2026-12-08", "2026-12-08", 70_000, 1.12, 8),

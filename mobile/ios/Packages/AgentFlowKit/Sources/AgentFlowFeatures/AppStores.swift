@@ -1942,6 +1942,9 @@ public final class AppStores {
         qa.send(.load(projectId: nil, afRun: nil))
         qa.send(.loadNodes)
         bots.send(.loadResumableSessions)
+        if usage.state.errorMessage != nil {
+            usage.send(.load)
+        }
     }
 
     public func handleWorkspaceRealtimeEvent(_ event: DeskWorkspaceRealtimeEvent) {
@@ -2973,5 +2976,8 @@ extension AppStores {
         qa.send(.resumeFromBackgroundOrReconnect)
         qa.send(.loadNodes)
         bots.send(.loadResumableSessions)
+        if usage.state.errorMessage != nil {
+            usage.send(.load)
+        }
     }
 }

@@ -466,7 +466,7 @@ fn remote_role_rank(role: RemoteRole) -> Option<u8> {
         RemoteRole::MobileReadonly => Some(1),
         RemoteRole::MobileStandard => Some(2),
         RemoteRole::DesktopAttach => Some(3),
-        RemoteRole::QaNode | RemoteRole::WorkerBuild => None,
+        RemoteRole::QaNode | RemoteRole::WorkerBuild | RemoteRole::CloudWebCheck => None,
     }
 }
 

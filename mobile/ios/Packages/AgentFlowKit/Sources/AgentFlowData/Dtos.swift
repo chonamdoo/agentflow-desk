@@ -92,6 +92,82 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
         public let scopeJson: String?
     }
 
+    enum FlexibleWeekdayToken {
+        private struct IgnoredElement: Decodable {
+            init(from decoder: Decoder) throws {
+                if var unkeyed = try? decoder.unkeyedContainer() {
+                    while !unkeyed.isAtEnd {
+                        _ = try? unkeyed.decode(IgnoredElement.self)
+                    }
+                    return
+                }
+                if let keyed = try? decoder.container(keyedBy: AnyKey.self) {
+                    for key in keyed.allKeys {
+                        _ = try? keyed.decode(IgnoredElement.self, forKey: key)
+                    }
+                    return
+                }
+                let single = try decoder.singleValueContainer()
+                if single.decodeNil() { return }
+                if (try? single.decode(Bool.self)) != nil { return }
+                if (try? single.decode(Double.self)) != nil { return }
+                if (try? single.decode(String.self)) != nil { return }
+            }
+
+            private struct AnyKey: CodingKey {
+                let stringValue: String
+                let intValue: Int?
+                init?(stringValue: String) { self.stringValue = stringValue; self.intValue = nil }
+                init?(intValue: Int) { self.stringValue = String(intValue); self.intValue = intValue }
+            }
+        }
+
+        static func decode(from container: inout UnkeyedDecodingContainer) -> Int? {
+            if let value = try? container.decode(Int.self) {
+                guard (0...7).contains(value) else { return nil }
+                return value == 7 ? 0 : value
+            }
+            if let raw = try? container.decode(String.self) {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                let upper = trimmed.uppercased()
+                switch upper {
+                case "SUN", "SUNDAY", "일": return 0
+                case "MON", "MONDAY", "월": return 1
+                case "TUE", "TUESDAY", "화": return 2
+                case "WED", "WEDNESDAY", "수": return 3
+                case "THU", "THURSDAY", "목": return 4
+                case "FRI", "FRIDAY", "금": return 5
+                case "SAT", "SATURDAY", "토": return 6
+                default:
+                    guard let value = Int(trimmed), (0...7).contains(value) else { return nil }
+                    return value == 7 ? 0 : value
+                }
+            }
+            _ = try? container.decode(IgnoredElement.self)
+            return nil
+        }
+
+        static func decodeArray<K: CodingKey>(
+            from container: KeyedDecodingContainer<K>,
+            forKey key: K
+        ) -> [Int]? {
+            guard container.contains(key) else { return nil }
+            if (try? container.decodeNil(forKey: key)) == true {
+                return nil
+            }
+            guard var array = try? container.nestedUnkeyedContainer(forKey: key) else {
+                return nil
+            }
+            var result: [Int] = []
+            while !array.isAtEnd {
+                if let dow = decode(from: &array), !result.contains(dow) {
+                    result.append(dow)
+                }
+            }
+            return result.sorted()
+        }
+    }
+
     public struct RoutineMetaDTO: Decodable, Sendable {
         public let title: String?
         public let name: String?
@@ -106,6 +182,28 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
         public let timezone: String?
         public let deepDrill: Bool?
         public let executionMode: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case title, name, promptMd, cron, scheduleExpr, scheduleMode, scheduleKind
+            case timeOfDay, daysOfWeek, dayOfMonth, timezone, deepDrill, executionMode
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            title = try container.decodeIfPresent(String.self, forKey: .title)
+            name = try container.decodeIfPresent(String.self, forKey: .name)
+            promptMd = try container.decodeIfPresent(String.self, forKey: .promptMd)
+            cron = try container.decodeIfPresent(String.self, forKey: .cron)
+            scheduleExpr = try container.decodeIfPresent(String.self, forKey: .scheduleExpr)
+            scheduleMode = try container.decodeIfPresent(String.self, forKey: .scheduleMode)
+            scheduleKind = try container.decodeIfPresent(String.self, forKey: .scheduleKind)
+            timeOfDay = try container.decodeIfPresent(String.self, forKey: .timeOfDay)
+            daysOfWeek = FlexibleWeekdayToken.decodeArray(from: container, forKey: .daysOfWeek)
+            dayOfMonth = try container.decodeIfPresent(Int.self, forKey: .dayOfMonth)
+            timezone = try container.decodeIfPresent(String.self, forKey: .timezone)
+            deepDrill = try container.decodeIfPresent(Bool.self, forKey: .deepDrill)
+            executionMode = try container.decodeIfPresent(String.self, forKey: .executionMode)
+        }
     }
 
     public struct RoutineDTO: Decodable, Sendable {
@@ -131,6 +229,39 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
         public let consecutiveErrors: Int?
         public let needsYouCardId: String?
         public let meta: RoutineMetaDTO?
+
+        private enum CodingKeys: String, CodingKey {
+            case routineId, botId, botName, title, promptMd, triggerKind, state, paused
+            case watchDisabled, cron, timeOfDay, daysOfWeek, dayOfMonth, timezone
+            case scheduleMode, scheduleSummary, deepDrill, botExecutionMode
+            case nextRunAtMs, consecutiveErrors, needsYouCardId, meta
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            routineId = try container.decode(String.self, forKey: .routineId)
+            botId = try container.decodeIfPresent(String.self, forKey: .botId)
+            botName = try container.decodeIfPresent(String.self, forKey: .botName)
+            title = try container.decodeIfPresent(String.self, forKey: .title)
+            promptMd = try container.decodeIfPresent(String.self, forKey: .promptMd)
+            triggerKind = try container.decodeIfPresent(String.self, forKey: .triggerKind)
+            state = try container.decodeIfPresent(String.self, forKey: .state)
+            paused = try container.decodeIfPresent(Bool.self, forKey: .paused)
+            watchDisabled = try container.decodeIfPresent(Bool.self, forKey: .watchDisabled)
+            cron = try container.decodeIfPresent(String.self, forKey: .cron)
+            timeOfDay = try container.decodeIfPresent(String.self, forKey: .timeOfDay)
+            daysOfWeek = FlexibleWeekdayToken.decodeArray(from: container, forKey: .daysOfWeek)
+            dayOfMonth = try container.decodeIfPresent(Int.self, forKey: .dayOfMonth)
+            timezone = try container.decodeIfPresent(String.self, forKey: .timezone)
+            scheduleMode = try container.decodeIfPresent(String.self, forKey: .scheduleMode)
+            scheduleSummary = try container.decodeIfPresent(String.self, forKey: .scheduleSummary)
+            deepDrill = try container.decodeIfPresent(Bool.self, forKey: .deepDrill)
+            botExecutionMode = try container.decodeIfPresent(String.self, forKey: .botExecutionMode)
+            nextRunAtMs = try container.decodeIfPresent(Int64.self, forKey: .nextRunAtMs)
+            consecutiveErrors = try container.decodeIfPresent(Int.self, forKey: .consecutiveErrors)
+            needsYouCardId = try container.decodeIfPresent(String.self, forKey: .needsYouCardId)
+            meta = try container.decodeIfPresent(RoutineMetaDTO.self, forKey: .meta)
+        }
     }
 
     public struct ProviderPreference: Decodable, Sendable {
@@ -1655,6 +1786,25 @@ public struct ParseScheduleResponseDTO: Decodable, Sendable {
     public let timezone: String?
     public let deepDrill: Bool?
     public let scheduleSummary: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case title, promptMd, scheduleMode, timeOfDay, daysOfWeek, dayOfMonth
+        case cron, timezone, deepDrill, scheduleSummary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        title = try container.decodeIfPresent(String.self, forKey: .title)
+        promptMd = try container.decodeIfPresent(String.self, forKey: .promptMd)
+        scheduleMode = try container.decodeIfPresent(String.self, forKey: .scheduleMode)
+        timeOfDay = try container.decodeIfPresent(String.self, forKey: .timeOfDay)
+        daysOfWeek = BotDetailResponseDTO.FlexibleWeekdayToken.decodeArray(from: container, forKey: .daysOfWeek)
+        dayOfMonth = try container.decodeIfPresent(Int.self, forKey: .dayOfMonth)
+        cron = try container.decodeIfPresent(String.self, forKey: .cron)
+        timezone = try container.decodeIfPresent(String.self, forKey: .timezone)
+        deepDrill = try container.decodeIfPresent(Bool.self, forKey: .deepDrill)
+        scheduleSummary = try container.decodeIfPresent(String.self, forKey: .scheduleSummary)
+    }
 }
 
 public struct BrowserWallResolveRequestDTO: Encodable, Sendable {

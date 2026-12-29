@@ -38,6 +38,9 @@ public struct NaraUsageSheetView: View {
     private let store: UsageStore
     private let connection: ConnectionStore?
     private let isOnline: Bool
+    private let hostLinkPhase: HostLinkState.Phase
+    private let hostLinkName: String?
+    private let hostLinkLastConfirmedAt: Date?
     private let onOpenBudgetSettings: (() -> Void)?
     private let onPair: (() -> Void)?
     private let onReconnect: (() -> Void)?
@@ -54,6 +57,9 @@ public struct NaraUsageSheetView: View {
         store: UsageStore,
         connection: ConnectionStore? = nil,
         isOnline: Bool = true,
+        hostLinkPhase: HostLinkState.Phase = .connected,
+        hostLinkName: String? = nil,
+        hostLinkLastConfirmedAt: Date? = nil,
         onOpenBudgetSettings: (() -> Void)? = nil,
         onPair: (() -> Void)? = nil,
         onReconnect: (() -> Void)? = nil,
@@ -63,6 +69,9 @@ public struct NaraUsageSheetView: View {
         self.store = store
         self.connection = connection
         self.isOnline = isOnline
+        self.hostLinkPhase = hostLinkPhase
+        self.hostLinkName = hostLinkName
+        self.hostLinkLastConfirmedAt = hostLinkLastConfirmedAt
         self.onOpenBudgetSettings = onOpenBudgetSettings
         self.onPair = onPair
         self.onReconnect = onReconnect
@@ -117,6 +126,9 @@ public struct NaraUsageSheetView: View {
                         store: store,
                         connection: connection,
                         isOnline: isOnline,
+                        hostLinkPhase: hostLinkPhase,
+                        hostLinkName: hostLinkName,
+                        hostLinkLastConfirmedAt: hostLinkLastConfirmedAt,
                         selectedTab: $selectedTab,
                         selectedRange: $selectedRange,
                         selectedHostId: $selectedHostId,
@@ -326,6 +338,9 @@ public struct NaraUsageContentView: View {
     private let store: UsageStore
     private let connection: ConnectionStore?
     private let isOnline: Bool
+    private let hostLinkPhase: HostLinkState.Phase
+    private let hostLinkName: String?
+    private let hostLinkLastConfirmedAt: Date?
     @Binding private var selectedTab: NaraUsageTab
     @Binding private var selectedRange: NaraUsageRange
     @Binding private var selectedHostId: String?
@@ -343,6 +358,9 @@ public struct NaraUsageContentView: View {
         store: UsageStore,
         connection: ConnectionStore? = nil,
         isOnline: Bool = true,
+        hostLinkPhase: HostLinkState.Phase = .connected,
+        hostLinkName: String? = nil,
+        hostLinkLastConfirmedAt: Date? = nil,
         selectedTab: Binding<NaraUsageTab>,
         selectedRange: Binding<NaraUsageRange>,
         selectedHostId: Binding<String?>,
@@ -356,6 +374,9 @@ public struct NaraUsageContentView: View {
         self.store = store
         self.connection = connection
         self.isOnline = isOnline
+        self.hostLinkPhase = hostLinkPhase
+        self.hostLinkName = hostLinkName
+        self.hostLinkLastConfirmedAt = hostLinkLastConfirmedAt
         self._selectedTab = selectedTab
         self._selectedRange = selectedRange
         self._selectedHostId = selectedHostId
@@ -374,7 +395,9 @@ public struct NaraUsageContentView: View {
         let hostMatchesFilter = selectedHostId == nil || selectedHostId == activeHostId
         let isUnpaired = connection != nil && connection?.state.activeProfile == nil
         let requiresRepair = !isUnpaired && connection?.state.requiresRepair == true
-        let canRefresh = isOnline && !isUnpaired && !requiresRepair && !state.isLoading
+        let isHostLinkDisconnected = hostLinkPhase != .connected
+        let isConnectionBlocked = !isOnline || isHostLinkDisconnected
+        let canRefresh = !isConnectionBlocked && !hasShellConnectionBanner && !isUnpaired && !requiresRepair && !state.isLoading
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             if showsEmbeddedTabBar {
@@ -422,13 +445,23 @@ public struct NaraUsageContentView: View {
                     )
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("nara-usage-offline-note")
+                } else if isHostLinkDisconnected {
+                    let resolvedHostName = hostLinkName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let displayHost = (resolvedHostName?.isEmpty == false ? resolvedHostName! : nil)
+                        ?? (activeHostLabel?.isEmpty == false ? activeHostLabel! : "컴퓨터")
+                    HostLinkLine(
+                        hostName: displayHost,
+                        phase: hostLinkPhase,
+                        lastConfirmedAt: hostLinkLastConfirmedAt,
+                        onRetry: { onRetryConnection?() }
+                    )
                 }
             }
             if state.overview == nil, state.isLoading, !isUnpaired {
                 ProgressView()
                     .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg * 2)
             } else if state.overview == nil, let error = state.errorMessage {
-                if !isUnpaired && !requiresRepair && isOnline && !hasShellConnectionBanner {
+                if !isUnpaired && !requiresRepair && !isConnectionBlocked && !hasShellConnectionBanner {
                     NaraNote(
                         message: "사용량을 불러오지 못했어요",
                         reason: error,
@@ -439,7 +472,7 @@ public struct NaraUsageContentView: View {
                     )
                 }
             } else if let overview = state.overview, !isUnpaired {
-                let showRefreshError = state.errorMessage != nil && !requiresRepair && isOnline && !hasShellConnectionBanner
+                let showRefreshError = state.errorMessage != nil && !requiresRepair && !isConnectionBlocked && !hasShellConnectionBanner
                 switch selectedTab {
                 case .limits:
                     limitsContent(
@@ -466,7 +499,7 @@ public struct NaraUsageContentView: View {
                     )
                 }
                 refreshRow(overview: overview, isLoading: state.isLoading, canRefresh: canRefresh)
-            } else if !isUnpaired && !requiresRepair && isOnline && !hasShellConnectionBanner {
+            } else if !isUnpaired && !requiresRepair && !isConnectionBlocked && !hasShellConnectionBanner {
                 NaraNote(
                     message: "아직 확인된 사용량이 없어요",
                     reason: "연결된 컴퓨터에서 사용량 정보를 받으면 여기에 보여 줘요.",
@@ -550,10 +583,11 @@ public struct NaraUsageContentView: View {
                             .foregroundStyle(palette.fg3)
                     }
 
-                    if let staleMessage = NaraUsageStaleCopy.bannerMessage(
-                        failedHostNames: staleHostNames,
-                        isOffline: !isOnline
-                    ) {
+                    if !hasShellConnectionBanner,
+                       let staleMessage = NaraUsageStaleCopy.bannerMessage(
+                           failedHostNames: staleHostNames,
+                           isOffline: !isOnline || hostLinkPhase != .connected
+                       ) {
                         NaraUsageStaleBanner(message: staleMessage)
                     }
                 }
@@ -1072,6 +1106,9 @@ public struct UsageSheetHostView: View {
     private let store: UsageStore
     private let connection: ConnectionStore
     private let isOnline: Bool
+    private let hostLinkPhase: HostLinkState.Phase
+    private let hostLinkName: String?
+    private let hostLinkLastConfirmedAt: Date?
     private let onRetryConnection: (() -> Void)?
     @State private var presentsSheet = false
     @State private var pendingOpenBudgetSettings = false
@@ -1082,12 +1119,18 @@ public struct UsageSheetHostView: View {
         store: UsageStore,
         connection: ConnectionStore,
         isOnline: Bool,
+        hostLinkPhase: HostLinkState.Phase = .connected,
+        hostLinkName: String? = nil,
+        hostLinkLastConfirmedAt: Date? = nil,
         onRetryConnection: (() -> Void)? = nil
     ) {
         self.router = router
         self.store = store
         self.connection = connection
         self.isOnline = isOnline
+        self.hostLinkPhase = hostLinkPhase
+        self.hostLinkName = hostLinkName
+        self.hostLinkLastConfirmedAt = hostLinkLastConfirmedAt
         self.onRetryConnection = onRetryConnection
     }
 
@@ -1141,12 +1184,20 @@ public struct UsageSheetHostView: View {
                     sheetCoordinator?.dismissSheet(id: Self.sheetId)
                 }
             }
+            .onChange(of: hostLinkPhase) { oldPhase, newPhase in
+                if presentsSheet && oldPhase != .connected && newPhase == .connected {
+                    store.send(.load)
+                }
+            }
             #if os(iOS)
             .fullScreenCover(isPresented: $presentsSheet, onDismiss: handleSheetDismiss) {
                 NaraUsageSheetView(
                     store: store,
                     connection: connection,
                     isOnline: isOnline,
+                    hostLinkPhase: hostLinkPhase,
+                    hostLinkName: hostLinkName,
+                    hostLinkLastConfirmedAt: hostLinkLastConfirmedAt,
                     onOpenBudgetSettings: {
                         pendingOpenPairing = false
                         pendingOpenBudgetSettings = true
@@ -1172,6 +1223,9 @@ public struct UsageSheetHostView: View {
                     store: store,
                     connection: connection,
                     isOnline: isOnline,
+                    hostLinkPhase: hostLinkPhase,
+                    hostLinkName: hostLinkName,
+                    hostLinkLastConfirmedAt: hostLinkLastConfirmedAt,
                     onOpenBudgetSettings: {
                         pendingOpenPairing = false
                         pendingOpenBudgetSettings = true

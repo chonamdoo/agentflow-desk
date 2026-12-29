@@ -433,9 +433,7 @@ describe("subagent individual stop (#1747)", () => {
       nextStatus = 401;
       nextPayload = { error: { code: "unauthorized", message: "expired" } };
       await expect(client.getSessionSnapshot(session.id)).rejects.toMatchObject({ status: 401 });
-      expect(
-        useTranscriptsStore.getState().byId[session.id]?.items["sub-1"]?.item,
-      ).not.toHaveProperty("controlId");
+      expect(useTranscriptsStore.getState().byId[session.id]).toBeUndefined();
       nextPayload = snap;
       await client.getSessionSnapshot(session.id);
       expect(recorded.at(-1)?.headers[CONNECTION_ID_HEADER]).toBeUndefined();

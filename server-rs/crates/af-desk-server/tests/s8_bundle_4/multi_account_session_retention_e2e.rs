@@ -4642,3 +4642,148 @@ async fn remote_owner_ssh_attach_login_session_device_auth_state_binding_and_per
 
     cb_task.abort();
 }
+
+#[tokio::test]
+async fn disabled_archived_or_mismatched_project_default_returns_account_unavailable_without_fallback()
+ {
+    let fx = ServerFx::start(
+        "proj-default-unavail",
+        &[("AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE", "1")],
+    )
+    .await;
+    fx.create_account("acc-codex-def", "codex", "Codex Default")
+        .await;
+    fx.create_account("acc-codex-1", "codex", "Codex Active 1")
+        .await;
+    fx.create_account("acc-codex-2", "codex", "Codex Active 2")
+        .await;
+    fx.create_account("acc-codex-arch", "codex", "Codex Archived")
+        .await;
+    fx.create_account("acc-claude-wrong", "claude", "Claude Wrong")
+        .await;
+
+    let pid = fx.create_project("Default Guard E2E", "proj-a").await;
+    let (st, patched) = fx
+        .api(
+            Method::PATCH,
+            &format!("/api/projects/{pid}"),
+            Some(json!({ "defaultAccounts": { "codex": "acc-codex-def" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+
+    let (st, dis_body) = fx
+        .api(
+            Method::PATCH,
+            "/api/provider-accounts/acc-codex-def",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{dis_body}");
+
+    let (st, body_two_active) = fx
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "projectId": pid, "role": "agent", "provider": "codex" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body_two_active}");
+    assert_eq!(body_two_active["error"]["code"], "account_unavailable");
+
+    let (st, _) = fx
+        .api(
+            Method::PATCH,
+            "/api/provider-accounts/acc-codex-2",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = fx
+        .api(
+            Method::PATCH,
+            "/api/provider-accounts/acc-codex-arch",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, body_one_active) = fx
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "projectId": pid, "role": "agent", "provider": "codex" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body_one_active}");
+    assert_eq!(body_one_active["error"]["code"], "account_unavailable");
+
+    let (st, body_with_turn) = fx
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "projectId": pid, "role": "agent", "provider": "codex", "text": "hi" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body_with_turn}");
+    assert_eq!(body_with_turn["error"]["code"], "account_unavailable");
+
+    {
+        let db = DeskDb::open(&fx.sub("data/agentflow.db"), None).expect("open db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE provider_accounts SET archived_at = '2026-12-29T00:00:00Z' WHERE id = 'acc-codex-arch'",
+                [],
+            )?;
+            let enc_arch = serde_json::to_string(&json!({ "codex": "acc-codex-arch" })).unwrap();
+            conn.execute(
+                "UPDATE projects SET default_accounts_json = ?1 WHERE id = ?2",
+                af_desk_db::rusqlite::params![enc_arch, pid],
+            )?;
+            Ok(())
+        })
+        .expect("set archived default");
+    }
+    let (st, body_archived) = fx
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "projectId": pid, "role": "agent", "provider": "codex" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body_archived}");
+    assert_eq!(body_archived["error"]["code"], "account_unavailable");
+
+    let (st, rot_settings) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "providers": { "accountFailover": { "codex": { "ownerAutoRotate": true } } }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{rot_settings}");
+    {
+        let db = DeskDb::open(&fx.sub("data/agentflow.db"), None).expect("open db");
+        db.with_conn(|conn| {
+            let enc_mismatch =
+                serde_json::to_string(&json!({ "codex": "acc-claude-wrong" })).unwrap();
+            conn.execute(
+                "UPDATE projects SET default_accounts_json = ?1 WHERE id = ?2",
+                af_desk_db::rusqlite::params![enc_mismatch, pid],
+            )?;
+            Ok(())
+        })
+        .expect("set mismatched default");
+    }
+    let (st, body_mismatch) = fx
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "projectId": pid, "role": "agent", "provider": "codex" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body_mismatch}");
+    assert_eq!(body_mismatch["error"]["code"], "account_unavailable");
+}

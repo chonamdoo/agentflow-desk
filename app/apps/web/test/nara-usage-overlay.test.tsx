@@ -931,6 +931,70 @@ describe("NaraUsageOverlay rendering contract", () => {
     expect((screen.getByTestId("usage-refresh-btn") as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it("suppresses connection and stale banners when shell already shows connection banner", () => {
+    render(
+      <NaraUsageOverlay
+        open
+        isMobile={false}
+        offline
+        connectionLost
+        hasShellConnectionBanner
+        staleErrorTargets={["집 Mac"]}
+        onRefreshLimits={vi.fn()}
+        onClose={vi.fn()}
+        limitsInputs={[]}
+        hosts={[{ id: "mac", name: "집 Mac" }]}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    expect(screen.queryByTestId("usage-connection-notice")).toBeNull();
+    expect(screen.queryByTestId("usage-stale-banner")).toBeNull();
+    expect((screen.getByTestId("usage-refresh-btn") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("shows clickable retry inside desktop overlay when offline and disables limits retry buttons", () => {
+    const onRetryConnection = vi.fn();
+    render(
+      <NaraUsageOverlay
+        open
+        isMobile={false}
+        offline
+        connectionLost
+        limitsError
+        onRetryConnection={onRetryConnection}
+        onRefreshLimits={vi.fn()}
+        onClose={vi.fn()}
+        limitsInputs={[]}
+        hosts={[{ id: "mac", name: "집 Mac" }]}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    const retryBtn = screen.getByTestId("usage-connection-retry");
+    fireEvent.click(retryBtn);
+    expect(onRetryConnection).toHaveBeenCalledTimes(1);
+    expect((screen.getByTestId("usage-refresh-btn") as HTMLButtonElement).disabled).toBe(true);
+    const errorRetry = screen.getByRole("button", { name: "다시 불러오기" }) as HTMLButtonElement;
+    expect(errorRetry.disabled).toBe(true);
+  });
+
   it("shows sidebar usage alert only when near-limit or exhausted and separates sub-1% from zero", () => {
     const healthy: RateLimitsResponse = {
       windows: [makeWindow({ usedPercent: 30, quotaOrigin: "measured", remainingIsZero: false })],
@@ -1484,5 +1548,80 @@ describe("NaraUsageOverlay rendering contract", () => {
     expect(claudeUnattr?.costStatus).not.toBe("unknown");
     expect(claudeUnattr?.unpricedTurns).toBe(0);
     expect(claudeUnattr?.resolvedCostUsd).toBe(0);
+  });
+
+  it("avoids empty usage copy when disconnected or when report has not been received", () => {
+    const limitsInput: MultiHostLimitsInput = {
+      hostId: "mac-a",
+      hostName: "집 Mac",
+      data: {
+        hostId: "mac-a",
+        warnPercent: 85,
+        billing: { claude: "subscription" },
+        summary: {
+          refreshAfterSeconds: 60,
+          entries: [
+            {
+              hostId: "mac-a",
+              provider: "claude",
+              accountId: "acc-1",
+              displayName: "Claude",
+              accountLabel: "내 계정",
+              source: "account",
+              state: "available",
+              remainingPercent: 50,
+              observedAt: "2026-12-28T11:55:00.000Z",
+              resetsAt: "2026-12-28T14:30:00.000Z",
+              windowId: "5h",
+            },
+          ],
+        },
+        windows: [makeWindow({ hostId: "mac-a", accountId: "acc-1", usedPercent: 50 })],
+      },
+    };
+    const { rerender } = render(
+      <NaraUsageOverlay
+        open
+        onClose={vi.fn()}
+        limitsInputs={[limitsInput]}
+        hosts={[{ id: "mac-a", name: "집 Mac" }]}
+        offline
+        connectionLost
+        tab="cost"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        nowMs={BASE_NOW}
+      />,
+    );
+    expect(screen.getByTestId("usage-cost-unavailable").textContent).toContain("연결이 끊겨");
+    expect(screen.queryByText("여기에는 아직 사용 기록이 없어요.")).toBeNull();
+
+    rerender(
+      <NaraUsageOverlay
+        open
+        onClose={vi.fn()}
+        limitsInputs={[limitsInput]}
+        hosts={[{ id: "mac-a", name: "집 Mac" }]}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        selectedAccountKey="mac-a::claude::acc-1"
+        nowMs={BASE_NOW}
+      />,
+    );
+    expect(screen.getByTestId("usage-account-detail-unavailable").textContent).toContain(
+      "아직 사용 기록을 받지 못했어요.",
+    );
+    expect(screen.queryByText("선택한 기간에 이 계정의 사용 기록이 없어요.")).toBeNull();
   });
 });

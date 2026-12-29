@@ -76,37 +76,66 @@ export function stepResponsiveShellFold<TPanel extends string>(
   prev: ResponsiveSnapshot,
   next: ResponsiveSnapshot,
   state: ResponsiveFoldState<TPanel>,
-  options: { readonly canRestoreRightPanel?: boolean } = {},
+  options: {
+    readonly canRestoreRightPanel?: boolean;
+    readonly preserveInlineRight?: boolean;
+    readonly preserveChanged?: boolean;
+    readonly preserveSideChatSheet?: boolean;
+  } = {},
 ): ResponsiveFoldState<TPanel> {
-  if (prev.widthTierIndex === next.widthTierIndex && prev.isShortHeight === next.isShortHeight) {
+  const preserveChanged = Boolean(options.preserveChanged);
+  if (
+    !preserveChanged &&
+    prev.widthTierIndex === next.widthTierIndex &&
+    prev.isShortHeight === next.isShortHeight
+  ) {
     return state;
   }
 
   let { rightOpen, rightSheetOpen, rightTab, savedRightPanel, navOpen } = state;
   const canRestore = options.canRestoreRightPanel ?? true;
+  const preserveInlineRight = Boolean(options.preserveInlineRight && !next.isPhone);
+  const preserveSideChat = Boolean(options.preserveSideChatSheet && !next.isShortHeight);
   const tierChanged = prev.widthTierIndex !== next.widthTierIndex;
 
   if (tierChanged) {
     navOpen = false;
-    rightSheetOpen = false;
-    if (!(prev.isPhone && next.isPhone) && next.widthTierIndex < prev.widthTierIndex) {
-      if (rightOpen) {
-        savedRightPanel = rightTab;
-        rightOpen = false;
+    if (preserveSideChat) {
+      rightSheetOpen = next.sheetPanels;
+      rightOpen = true;
+    } else {
+      rightSheetOpen = false;
+      if (
+        !preserveInlineRight &&
+        !(prev.isPhone && next.isPhone) &&
+        next.widthTierIndex < prev.widthTierIndex
+      ) {
+        if (rightOpen) {
+          savedRightPanel = rightTab;
+          rightOpen = false;
+        }
       }
     }
+  } else if (preserveChanged && !preserveInlineRight && !next.isPhone && rightOpen) {
+    savedRightPanel = rightTab;
+    rightOpen = false;
   }
 
   if (next.isShortHeight !== prev.isShortHeight) {
     navOpen = false;
     rightSheetOpen = false;
-    if (next.isShortHeight && rightOpen && savedRightPanel === null) {
+    if (!preserveInlineRight && next.isShortHeight && rightOpen && savedRightPanel === null) {
       savedRightPanel = rightTab;
       rightOpen = false;
     }
   }
 
-  if (!next.isPhone && next.widthTierIndex === 3 && savedRightPanel !== null && canRestore) {
+  if (
+    !next.isPhone &&
+    (next.widthTierIndex === 3 || preserveInlineRight) &&
+    savedRightPanel !== null &&
+    canRestore
+  ) {
     rightTab = savedRightPanel;
     rightOpen = true;
     rightSheetOpen = false;

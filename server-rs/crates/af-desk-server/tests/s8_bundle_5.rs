@@ -27,3 +27,5 @@ pub mod pm_work_tasks_e2e;
 pub mod projection_hot_journal_e2e;
 #[path = "s8_bundle_5/qa_node_report_evidence_real_node_e2e.rs"]
 pub mod qa_node_report_evidence_real_node_e2e;
+#[path = "s8_bundle_5/remote_work_dispatch_e2e.rs"]
+pub mod remote_work_dispatch_e2e;

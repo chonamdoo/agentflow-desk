@@ -1021,6 +1021,11 @@ impl UsageOverlayState {
         out
     }
 
+    pub fn clear_transient_errors(&mut self) {
+        self.refresh_error = None;
+        self.report_error = None;
+    }
+
     pub fn stale_banner_message(&self, lang: NaraDisplayLang) -> Option<String> {
         let stale_hosts: Vec<String> = self
             .limits_by_host
@@ -1179,7 +1184,11 @@ impl DeskApp {
         (host_id, host_label)
     }
 
-    fn dispatch_usage_overlay_reports(&mut self, range: UsageOverlayRange) {
+    pub(crate) fn dispatch_usage_overlay_reports(&mut self, range: UsageOverlayRange) {
+        if !self.surface_state.connection.connected {
+            self.usage_overlay.loading_report = false;
+            return;
+        }
         let (host_id, host_label) = self.current_usage_host();
         let connection_gen = self.backend.connection_generation();
         let provider_filter =
@@ -1216,6 +1225,7 @@ impl DeskApp {
     }
 
     pub(crate) fn open_usage_overlay(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_settings_for_navigation(cx);
         self.usage_overlay.open = true;
         self.usage_overlay.open_filter_menu = None;
         self.refresh_usage_overlay(cx);
@@ -1433,9 +1443,15 @@ impl DeskApp {
                         this.usage_overlay.open_filter_menu = None;
                         this.usage_overlay.active_tab = tab;
                         if matches!(tab, UsageOverlayTab::Cost | UsageOverlayTab::Tokens) {
-                            this.usage_overlay.loading_report =
-                                !this.usage_overlay.has_cached_report_for_active_range();
-                            this.dispatch_usage_overlay_reports(this.usage_overlay.active_range);
+                            if this.surface_state.connection.connected {
+                                this.usage_overlay.loading_report =
+                                    !this.usage_overlay.has_cached_report_for_active_range();
+                                this.dispatch_usage_overlay_reports(
+                                    this.usage_overlay.active_range,
+                                );
+                            } else {
+                                this.usage_overlay.loading_report = false;
+                            }
                         }
                         cx.notify();
                     }))
@@ -1682,34 +1698,40 @@ impl DeskApp {
                 }
             };
 
-        let stale_banner = self.usage_overlay.stale_banner_message(lang).map(|msg| {
-            let can_retry = self
-                .usage_overlay
-                .can_manual_refresh(self.surface_state.connection.connected);
-            render_usage_stale_banner(msg, palette)
-                .id("usage-overlay-stale-banner")
-                .when(can_retry, |banner| {
-                    banner.child(
-                        div()
-                            .id("usage-overlay-stale-retry-btn")
-                            .flex_shrink_0()
-                            .px(px(space::S2_5U))
-                            .py(px(space::S1U))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.lift))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(palette.s2)))
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.fg))
-                            .whitespace_nowrap()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_usage_overlay(cx);
-                            }))
-                            .child(lang.text("다시 시도", "Retry")),
-                    )
-                })
-        });
+        let stale_banner = self
+            .surface_state
+            .connection
+            .connected
+            .then(|| self.usage_overlay.stale_banner_message(lang))
+            .flatten()
+            .map(|msg| {
+                let can_retry = self
+                    .usage_overlay
+                    .can_manual_refresh(self.surface_state.connection.connected);
+                render_usage_stale_banner(msg, palette)
+                    .id("usage-overlay-stale-banner")
+                    .when(can_retry, |banner| {
+                        banner.child(
+                            div()
+                                .id("usage-overlay-stale-retry-btn")
+                                .flex_shrink_0()
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.lift))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(palette.s2)))
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg))
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_usage_overlay(cx);
+                                }))
+                                .child(lang.text("다시 시도", "Retry")),
+                        )
+                    })
+            });
 
         div()
             .id("usage-overlay-body-scroll")
@@ -1773,9 +1795,13 @@ impl DeskApp {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.usage_overlay.active_range = option;
-                        this.usage_overlay.loading_report =
-                            !this.usage_overlay.has_cached_report_for_active_range();
-                        this.dispatch_usage_overlay_reports(option);
+                        if this.surface_state.connection.connected {
+                            this.usage_overlay.loading_report =
+                                !this.usage_overlay.has_cached_report_for_active_range();
+                            this.dispatch_usage_overlay_reports(option);
+                        } else {
+                            this.usage_overlay.loading_report = false;
+                        }
                         cx.notify();
                     }))
                     .child(option.label(lang)),
@@ -2215,28 +2241,53 @@ impl DeskApp {
                                 "Could not load usage report.",
                             )),
                     )
-                    .child(
-                        div()
-                            .id("usage-overlay-detail-retry-btn")
-                            .px(px(space::S2_5U))
-                            .py(px(space::S1U))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s3))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(palette.s2)))
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.fg))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.usage_overlay.loading_report = true;
-                                this.usage_overlay.report_error = None;
-                                this.dispatch_usage_overlay_reports(
-                                    this.usage_overlay.active_range,
-                                );
-                                cx.notify();
-                            }))
-                            .child(lang.text("다시 시도", "Retry")),
-                    ),
+                    .when(self.surface_state.connection.connected, |el| {
+                        el.child(
+                            div()
+                                .id("usage-overlay-detail-retry-btn")
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s3))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(palette.s2)))
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.surface_state.connection.connected {
+                                        return;
+                                    }
+                                    this.usage_overlay.loading_report = true;
+                                    this.usage_overlay.report_error = None;
+                                    this.dispatch_usage_overlay_reports(
+                                        this.usage_overlay.active_range,
+                                    );
+                                    cx.notify();
+                                }))
+                                .child(lang.text("다시 시도", "Retry")),
+                        )
+                    }),
+            );
+        } else if !self.surface_state.connection.connected && !has_cached_report {
+            period_card = period_card.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(lang.text(
+                        "연결이 끊겨 사용 기록을 확인할 수 없어요.",
+                        "Cannot check usage report while disconnected.",
+                    )),
+            );
+        } else if !has_cached_report {
+            period_card = period_card.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(lang.text(
+                        "아직 사용 기록을 받지 못했어요.",
+                        "Usage report has not been received yet.",
+                    )),
             );
         } else {
             period_card = period_card.child(
@@ -2902,6 +2953,42 @@ impl DeskApp {
             .flex_col()
             .gap(px(space::S4U))
             .child(view_bar);
+
+        if !self.surface_state.connection.connected
+            && !self.usage_overlay.has_cached_report_for_active_range()
+        {
+            return root.child(
+                div()
+                    .w_full()
+                    .py(px(space::S8U))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(type_scale::BODY))
+                    .text_color(rgb(palette.fg3))
+                    .child(lang.text(
+                        "연결이 끊겨 사용 기록을 확인할 수 없어요.",
+                        "Cannot check usage report while disconnected.",
+                    )),
+            );
+        }
+
+        if !self.usage_overlay.has_cached_report_for_active_range() {
+            return root.child(
+                div()
+                    .w_full()
+                    .py(px(space::S8U))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(type_scale::BODY))
+                    .text_color(rgb(palette.fg3))
+                    .child(lang.text(
+                        "아직 사용 기록을 받지 못했어요.",
+                        "Usage report has not been received yet.",
+                    )),
+            );
+        }
 
         if !view.has_records {
             return root.child(

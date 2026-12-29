@@ -41,6 +41,7 @@ fn sample_provider(
                 efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
                 default_effort: Some("high".to_string()),
                 is_default: true,
+                service_tiers: Vec::new(),
             },
             PickerModelOption {
                 id: format!("{model_id}-fast"),
@@ -50,6 +51,7 @@ fn sample_provider(
                 efforts: vec!["low".to_string(), "high".to_string()],
                 default_effort: Some("low".to_string()),
                 is_default: false,
+                service_tiers: Vec::new(),
             },
         ],
     }

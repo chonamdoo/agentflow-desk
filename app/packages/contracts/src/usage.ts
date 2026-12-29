@@ -867,7 +867,7 @@ export const RateLimitSummaryEntry = z
     manualRefreshAllowed: z.boolean().optional(),
     quotaOrigin: QuotaOrigin.catch("unknown").optional(),
     quotaScope: QuotaScope.catch("unknown").optional(),
-    sharedPoolId: z.string().nullable().optional(),
+    sharedPoolId: z.string().min(1).nullable().optional(),
     sharedAccountCount: z.int().nonnegative().nullable().optional(),
     remainingIsZero: z.boolean().nullable().optional(),
     ...OptionalLimitingWindowSummaryShape,

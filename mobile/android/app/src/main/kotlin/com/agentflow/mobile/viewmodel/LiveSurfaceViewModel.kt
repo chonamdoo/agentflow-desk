@@ -18,8 +18,11 @@ import com.agentflow.mobile.core.model.LiveSurfaceSummary
 import com.agentflow.mobile.core.model.LiveSurfaceTarget
 import com.agentflow.mobile.core.model.formatLiveSurfaceChipLabel
 import com.agentflow.mobile.core.model.liveCapabilityReasonText
+import com.agentflow.mobile.core.model.liveSurfaceBootBlockedText
 import com.agentflow.mobile.core.model.liveSurfaceKindLabel
 import com.agentflow.mobile.core.model.liveSurfaceOpenErrorText
+import com.agentflow.mobile.core.model.liveSurfaceShutdownErrorText
+import com.agentflow.mobile.core.model.liveSurfaceStateErrorText
 import com.agentflow.mobile.core.model.validateLiveSurfaceText
 import com.agentflow.mobile.core.model.validateNormalizedPoint
 import com.agentflow.mobile.domain.repository.LiveSurfaceEventListener
@@ -73,6 +76,7 @@ data class LiveSurfaceUiState(
     val pickerOpen: Boolean = false,
     val openingKind: LiveSurfaceKind? = null,
     val targetChoices: ImmutableList<LiveSurfaceTarget> = persistentListOf(),
+    val targetChoicesKind: LiveSurfaceKind = LiveSurfaceKind.ANDROID,
     val openFailure: String? = null,
 ) {
     val available: Boolean
@@ -155,6 +159,7 @@ class LiveSurfaceViewModel internal constructor(
     private var suspendedSurfaceId: String? = null
     private var failureBeforeRestore: String? = null
     private var stoppingSurfaceId: String? = null
+    private var shuttingDownSurfaceId: String? = null
     private var reopenPickerOnClose: Boolean = false
 
     private sealed interface PendingControlAction {
@@ -214,7 +219,7 @@ class LiveSurfaceViewModel internal constructor(
     private fun cancelOpeningWhenBlocked() {
         val current = _state.value
         val pendingKind = current.openingKind
-            ?: LiveSurfaceKind.ANDROID.takeIf { current.targetChoices.isNotEmpty() }
+            ?: current.targetChoicesKind.takeIf { current.targetChoices.isNotEmpty() }
             ?: return
         val reason = openBlockReason(pendingKind) ?: return
         openSequence += 1L
@@ -234,6 +239,10 @@ class LiveSurfaceViewModel internal constructor(
         val surfaceId = suspendedSurfaceId ?: return false
         suspendedSurfaceId = null
         if (!_state.value.isOpen || userClosed) return false
+        if (activeStream != null) {
+            if (!isAppBackgrounded) activeStream?.resume()
+            return true
+        }
         startStream(surfaceId)
         failureBeforeRestore = reason
         return true
@@ -269,6 +278,13 @@ class LiveSurfaceViewModel internal constructor(
         val current = _state.value
         val sessionId = current.sessionId ?: return
         if (!current.available || kind == LiveSurfaceKind.UNKNOWN || current.openingKind != null) return
+        if (targetId != null && kind == current.targetChoicesKind) {
+            val blockedChoice = current.targetChoices.firstOrNull { it.id == targetId && it.isBootBlocked }
+            if (blockedChoice != null) {
+                failOpen(liveSurfaceBootBlockedText(blockedChoice.bootBlockedReason))
+                return
+            }
+        }
         val sessionGen = sessionGeneration
         val sequence = ++openSequence
         _state.update { it.copy(openingKind = kind, openFailure = null, targetChoices = persistentListOf()) }
@@ -289,10 +305,10 @@ class LiveSurfaceViewModel internal constructor(
                 return@launch
             }
             val target = when {
-                targetId != null || kind != LiveSurfaceKind.ANDROID -> targetId
-                else -> {
+                targetId != null || kind == LiveSurfaceKind.CHROME -> targetId
+                kind == LiveSurfaceKind.ANDROID -> {
                     val targets = repository.listAndroidTargets().getOrElse { err ->
-                        if (isCurrentOpen(sessionGen, sequence)) failOpen(targetFailureText(err))
+                        if (isCurrentOpen(sessionGen, sequence)) failOpen(targetFailureText(kind, err))
                         return@launch
                     }
                     if (!isCurrentOpen(sessionGen, sequence)) return@launch
@@ -304,12 +320,34 @@ class LiveSurfaceViewModel internal constructor(
                         failOpen(NO_ANDROID_TARGET_MESSAGE)
                         return@launch
                     }
-                    if (targets.size > 1) {
-                        offerTargets(targets)
+                    val single = targets.singleOrNull()
+                    if (single != null && !single.isStopped) {
+                        single.id
+                    } else {
+                        offerTargets(targets, LiveSurfaceKind.ANDROID)
                         return@launch
                     }
-                    targets.single().id
                 }
+                kind == LiveSurfaceKind.IOS -> {
+                    val targets = repository.listIosTargets().getOrElse { err ->
+                        if (isCurrentOpen(sessionGen, sequence)) failOpen(targetFailureText(kind, err))
+                        return@launch
+                    }
+                    if (!isCurrentOpen(sessionGen, sequence)) return@launch
+                    openBlockReason(kind)?.let { reason ->
+                        failOpen(reason)
+                        return@launch
+                    }
+                    when {
+                        targets.size > 1 -> {
+                            offerTargets(targets, LiveSurfaceKind.IOS)
+                            return@launch
+                        }
+                        targets.size == 1 -> targets.single().id
+                        else -> null
+                    }
+                }
+                else -> targetId
             }
             createAndShow(sessionId, kind, target, sessionGen, sequence)
         }
@@ -323,18 +361,10 @@ class LiveSurfaceViewModel internal constructor(
         sequence: Long,
     ) {
         val hostKey = attachedHostKey
-        suspendedSurfaceId = _state.value.activeSurfaceId.takeIf { _state.value.isOpen }
-        if (suspendedSurfaceId != null) {
-            closeStreamOnly()
-            clearFrame()
-            _state.update {
-                it.copy(
-                    connectionStatus = LiveSurfaceConnectionStatus.CONNECTING,
-                    holdsLocalControlLease = false,
-                    textInputOpen = false,
-                    textInputDraft = "",
-                )
-            }
+        val activeBeforeCreate = _state.value.activeSurfaceId.takeIf { _state.value.isOpen }
+        suspendedSurfaceId = activeBeforeCreate
+        if (activeBeforeCreate != null) {
+            activeStream?.pause("switching")
         }
         val created = repository.createSurface(sessionId, kind, targetId)
         if (!isCurrentOpen(sessionGen, sequence)) {
@@ -376,13 +406,13 @@ class LiveSurfaceViewModel internal constructor(
         _state.update { it.copy(openingKind = null, openFailure = message) }
     }
 
-    private fun offerTargets(targets: List<LiveSurfaceTarget>) {
-        if (_state.value.isOpen) closeOverlay()
+    private fun offerTargets(targets: List<LiveSurfaceTarget>, kind: LiveSurfaceKind = LiveSurfaceKind.ANDROID) {
         _state.update {
             it.copy(
                 pickerOpen = true,
                 openingKind = null,
                 targetChoices = targets.toImmutableList(),
+                targetChoicesKind = kind,
             )
         }
     }
@@ -391,16 +421,24 @@ class LiveSurfaceViewModel internal constructor(
         sessionGeneration == expectedSessionGen && openSequence == sequence
 
     private fun openFailureText(kind: LiveSurfaceKind, error: Throwable): String = when (error) {
-        is LiveSurfaceHttpException -> liveSurfaceOpenErrorText(kind, error.statusCode, error.code, error.reason)
+        is LiveSurfaceHttpException -> liveSurfaceOpenErrorText(
+            kind = kind,
+            statusCode = error.statusCode,
+            code = error.code,
+            reason = error.reason,
+            isReadOnly = _state.value.isReadOnly,
+        )
         is UnauthorizedSessionException -> liveSurfaceOpenErrorText(kind, 401, null, null)
         else -> "컴퓨터와 연결되지 않아 ${liveSurfaceKindLabel(kind)} 화면을 열지 못했어요."
     }
 
-    private fun targetFailureText(error: Throwable): String = when {
+    private fun targetFailureText(kind: LiveSurfaceKind, error: Throwable): String = when {
         error is LiveSurfaceHttpException && error.code == "capability_unavailable" ->
-            openFailureText(LiveSurfaceKind.ANDROID, error)
+            openFailureText(kind, error)
+        error is LiveSurfaceHttpException && kind == LiveSurfaceKind.IOS ->
+            "iOS 시뮬레이터 목록을 받지 못했어요. 잠시 뒤 다시 눌러 주세요."
         error is LiveSurfaceHttpException -> "Android 에뮬레이터 목록을 받지 못했어요. 잠시 뒤 다시 눌러 주세요."
-        else -> openFailureText(LiveSurfaceKind.ANDROID, error)
+        else -> openFailureText(kind, error)
     }
 
     fun refreshSurfaces(preserveError: Boolean = false) {
@@ -461,12 +499,14 @@ class LiveSurfaceViewModel internal constructor(
                 activeBefore.controlEpoch == activeAfter.controlEpoch &&
                 activeAfter.controlOwner == LiveSurfaceControlOwner.USER &&
                 activeAfter.canControl
+            val lostHeldLease = current.holdsLocalControlLease && !keepLease
+            val clearDraft = activeChanged || lostHeldLease
             current.copy(
                 surfaces = merged.toImmutableList(),
                 activeSurfaceId = nextActiveId,
                 holdsLocalControlLease = keepLease,
-                textInputOpen = if (activeChanged || !keepLease) false else current.textInputOpen,
-                textInputDraft = if (activeChanged || !keepLease) "" else current.textInputDraft,
+                textInputOpen = if (clearDraft) false else current.textInputOpen,
+                textInputDraft = if (clearDraft) "" else current.textInputDraft,
             )
         }
     }
@@ -547,6 +587,10 @@ class LiveSurfaceViewModel internal constructor(
         pendingControlClaim = false
         pendingControlAction = null
         pendingTextInput = null
+        val heldState = _state.value
+        if (heldState.holdsLocalControlLease) {
+            heldState.activeSurface?.let { activeStream?.releaseControl(it.controlEpoch) }
+        }
         closeStreamOnly()
         _frameBytes.value = null
         _state.update {
@@ -594,7 +638,7 @@ class LiveSurfaceViewModel internal constructor(
             }
             return
         }
-        if (stoppingSurfaceId == surfaceId) return
+        if (stoppingSurfaceId == surfaceId || shuttingDownSurfaceId == surfaceId) return
         stoppingSurfaceId = surfaceId
         val expectedSessionGen = sessionGeneration
         viewModelScope.launch {
@@ -632,6 +676,7 @@ class LiveSurfaceViewModel internal constructor(
     private fun completeSurfaceRemoval(
         surfaceId: String,
         refreshAfter: Boolean,
+        noticeOverride: String? = null,
     ) {
         val current = _state.value
         val wasListed = current.surfaces.any { it.surfaceId == surfaceId }
@@ -671,7 +716,7 @@ class LiveSurfaceViewModel internal constructor(
                 deviceLocked = if (removedActive) false else state.deviceLocked,
                 openFailure = if (removedActive) null else state.openFailure,
                 errorMessage = if (removedActive || targetMatches) null else state.errorMessage,
-                noticeMessage = if (removedActive || (wasListed && targetMatches)) {
+                noticeMessage = noticeOverride ?: if (removedActive || (wasListed && targetMatches)) {
                     "미러링을 종료했어요."
                 } else {
                     state.noticeMessage
@@ -734,6 +779,7 @@ class LiveSurfaceViewModel internal constructor(
     fun claimControl() {
         val active = _state.value.activeSurface ?: return
         if (pendingControlClaim || _state.value.controlBlocked || !active.canControl ||
+            active.state != LiveSurfaceState.LIVE ||
             _state.value.connectionStatus != LiveSurfaceConnectionStatus.CONNECTED
         ) {
             return
@@ -771,6 +817,7 @@ class LiveSurfaceViewModel internal constructor(
     fun sendTap(x: Double, y: Double) {
         val active = _state.value.activeSurface ?: return
         if (_state.value.controlBlocked || !active.canControl || !active.actions.tap ||
+            active.state != LiveSurfaceState.LIVE ||
             _state.value.connectionStatus != LiveSurfaceConnectionStatus.CONNECTED
         ) {
             return
@@ -789,6 +836,7 @@ class LiveSurfaceViewModel internal constructor(
     fun sendSwipe(startX: Double, startY: Double, endX: Double, endY: Double, durationMs: Int = 250) {
         val active = _state.value.activeSurface ?: return
         if (_state.value.controlBlocked || !active.canControl || !active.actions.swipe ||
+            active.state != LiveSurfaceState.LIVE ||
             _state.value.connectionStatus != LiveSurfaceConnectionStatus.CONNECTED
         ) {
             return
@@ -816,6 +864,7 @@ class LiveSurfaceViewModel internal constructor(
         val active = _state.value.activeSurface ?: return
         val isMobileSurface = active.kind == LiveSurfaceKind.ANDROID || active.kind == LiveSurfaceKind.IOS
         if (!isMobileSurface || _state.value.controlBlocked || !active.canControl || !active.actions.swipe ||
+            active.state != LiveSurfaceState.LIVE ||
             _state.value.connectionStatus != LiveSurfaceConnectionStatus.CONNECTED
         ) {
             return
@@ -831,6 +880,7 @@ class LiveSurfaceViewModel internal constructor(
     fun sendKey(key: LiveSurfaceKey) {
         val active = _state.value.activeSurface ?: return
         if (_state.value.controlBlocked || !active.canControl ||
+            active.state != LiveSurfaceState.LIVE ||
             _state.value.connectionStatus != LiveSurfaceConnectionStatus.CONNECTED
         ) {
             return
@@ -859,6 +909,7 @@ class LiveSurfaceViewModel internal constructor(
         }
         val active = _state.value.activeSurface ?: return
         if (_state.value.controlBlocked || !active.canControl || !active.actions.unicodeText ||
+            active.state != LiveSurfaceState.LIVE ||
             _state.value.connectionStatus != LiveSurfaceConnectionStatus.CONNECTED
         ) {
             return
@@ -906,6 +957,51 @@ class LiveSurfaceViewModel internal constructor(
         }
     }
 
+    fun shutdownDevice(surfaceId: String) {
+        val current = _state.value
+        if (current.isReadOnly) {
+            if (current.activeSurfaceId == surfaceId) {
+                _state.update {
+                    it.copy(errorMessage = "이 휴대폰은 공유 기기 전원을 끌 수 없어요. 허용된 컴퓨터에서 종료해 주세요.")
+                }
+            }
+            return
+        }
+        val surface = current.surfaces.firstOrNull { it.surfaceId == surfaceId } ?: return
+        if (surface.state == LiveSurfaceState.STARTING) return
+        val targetId = surface.shutdownTargetId ?: return
+        if (shuttingDownSurfaceId == surfaceId || stoppingSurfaceId == surfaceId) return
+        shuttingDownSurfaceId = surfaceId
+        val expectedSessionGen = sessionGeneration
+        viewModelScope.launch {
+            repository.shutdownDevice(surface.kind, targetId)
+                .onSuccess {
+                    if (sessionGeneration != expectedSessionGen) return@onSuccess
+                    val deleteResult = repository.deleteSurface(surfaceId)
+                    if (sessionGeneration != expectedSessionGen) return@onSuccess
+                    if (shuttingDownSurfaceId == surfaceId) shuttingDownSurfaceId = null
+                    val notice = if (deleteResult.isSuccess ||
+                        (deleteResult.exceptionOrNull() as? LiveSurfaceHttpException)?.statusCode == 404
+                    ) {
+                        "기기 전원을 껐어요."
+                    } else {
+                        "기기 전원을 껐어요. 미러 정리를 다시 확인해 주세요."
+                    }
+                    completeSurfaceRemoval(surfaceId, refreshAfter = true, noticeOverride = notice)
+                }
+                .onFailure { error ->
+                    if (sessionGeneration != expectedSessionGen) return@onFailure
+                    if (shuttingDownSurfaceId == surfaceId) shuttingDownSurfaceId = null
+                    val message = when (error) {
+                        is LiveSurfaceHttpException -> liveSurfaceShutdownErrorText(error.statusCode, error.code)
+                        is UnauthorizedSessionException -> liveSurfaceShutdownErrorText(401, null)
+                        else -> "기기 전원을 끄지 못했어요. 잠시 뒤 다시 시도해 주세요."
+                    }
+                    _state.update { it.copy(errorMessage = message) }
+                }
+        }
+    }
+
     fun detachSession(expectedSessionId: String? = null) {
         if (expectedSessionId != null && _state.value.sessionId != expectedSessionId) return
         sessionGeneration += 1L
@@ -914,6 +1010,7 @@ class LiveSurfaceViewModel internal constructor(
         suspendedSurfaceId = null
         failureBeforeRestore = null
         stoppingSurfaceId = null
+        shuttingDownSurfaceId = null
         userClosed = true
         idleRefreshJob?.cancel()
         idleRefreshJob = null
@@ -951,9 +1048,19 @@ class LiveSurfaceViewModel internal constructor(
                     else -> null
                 }
                 if (terminalStatus != null) {
+                    val wasStarting = _state.value.surfaces
+                        .firstOrNull { it.surfaceId == surfaceId }
+                        ?.state == LiveSurfaceState.STARTING
+                    val terminalMessage = when {
+                        terminalStatus == 404 && wasStarting ->
+                            liveSurfaceStateErrorText("boot_failed", err.message)
+                        terminalStatus == 401 ->
+                            liveSurfaceOpenErrorText(LiveSurfaceKind.UNKNOWN, 401, null, null)
+                        else -> err.message
+                    } ?: "실행 화면을 열 수 없어요."
                     handleTerminalStreamFailure(
                         surfaceId = surfaceId,
-                        message = err.message ?: "실행 화면을 열 수 없어요.",
+                        message = terminalMessage,
                     )
                 } else {
                     _frameBytes.value = null
@@ -1046,7 +1153,11 @@ class LiveSurfaceViewModel internal constructor(
                                     lastFrameAt = lastFrameAt ?: it.lastFrameAt,
                                     sensitiveRedacted = redacted,
                                     deviceLocked = locked,
-                                    errorMessage = if (state == LiveSurfaceState.ERROR) message else it.errorMessage,
+                                    errorMessage = if (state == LiveSurfaceState.ERROR) {
+                                        liveSurfaceStateErrorText(reasonCode, message)
+                                    } else {
+                                        it.errorMessage
+                                    },
                                 )
                             }
                             if (state == LiveSurfaceState.LIVE) resumeAfterForcedPause()
@@ -1228,7 +1339,8 @@ class LiveSurfaceViewModel internal constructor(
                                         LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN,
                                         LiveSurfaceConstants.ERROR_DEVICE_LOCKED,
                                         -> it.errorMessage
-                                        else -> message.ifBlank { "실행 화면 오류가 발생했어요." }
+                                        else -> liveSurfaceStateErrorText(normalizedCode, message)
+                                            ?: "실행 화면 오류가 발생했어요."
                                     },
                                 )
                             }
@@ -1256,9 +1368,16 @@ class LiveSurfaceViewModel internal constructor(
                                 }
                                 return@launch
                             }
+                            val previousReason = _state.value.surfaces
+                                .firstOrNull { it.surfaceId == surfaceId }
+                                ?.reasonCode
+                                ?.trim()
+                                ?.lowercase()
+                            val effectiveReason = normalizedReason?.takeIf { it.isNotEmpty() } ?: previousReason
                             handleTerminalStreamFailure(
                                 surfaceId = surfaceId,
-                                message = message ?: "실행 화면이 종료됐어요.",
+                                message = liveSurfaceStateErrorText(effectiveReason, message)
+                                    ?: "실행 화면이 종료됐어요.",
                             )
                         }
                     }
@@ -1438,7 +1557,7 @@ class LiveSurfaceViewModel internal constructor(
         const val IDLE_DELETE_REFRESH_DELAY_MS: Long = 2_500L
         private const val READ_ONLY_OPEN_MESSAGE: String = "이 휴대폰은 보기만 할 수 있어요. 화면은 허용한 컴퓨터에서 열어 주세요."
         private const val NO_ANDROID_TARGET_MESSAGE: String =
-            "켜진 Android 에뮬레이터가 없어요. 컴퓨터에서 에뮬레이터를 켠 뒤 다시 눌러 주세요."
+            "켜진 Android 에뮬레이터가 없어요. 가상 기기를 만들거나 켠 뒤 다시 눌러 주세요."
         private val TERMINAL_TICKET_STATUSES: Set<Int> = setOf(401, 403, 404, 409, 410)
         private val TERMINAL_SURFACE_CLOSE_CODES: Set<String> = setOf(
             "surface_deleted",

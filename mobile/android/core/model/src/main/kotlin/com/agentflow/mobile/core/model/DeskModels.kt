@@ -351,6 +351,10 @@ data class RoutineWriteSpec(
     val timezone: String = "Asia/Seoul",
     val deepDrill: Boolean = false,
     val paused: Boolean = false,
+    val includePaused: Boolean = true,
+    val includeSchedule: Boolean = true,
+    val includeTimezone: Boolean = true,
+    val includeDeepDrill: Boolean = true,
 )
 
 @Serializable

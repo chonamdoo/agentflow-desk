@@ -73,5 +73,38 @@
         "message": "Read-only mobile sessions cannot control live surfaces."
       }
     }
+  },
+  "projectScopedDeviceLifecycleForbiddenResponse": {
+    "status": 403,
+    "body": {
+      "error": {
+        "code": "forbidden",
+        "message": "Project-scoped mobile sessions cannot boot or shut down shared host devices."
+      }
+    }
+  },
+  "deviceLifecyclePolicy": {
+    "projectScoped": {
+      "allowAlreadyRunningExplicitTarget": true,
+      "allowBoot": false,
+      "allowShutdown": false,
+      "allowAvdMirrorBoot": false,
+      "allowImplicitIosBooted": false,
+      "stoppedDeviceCanBootField": false
+    },
+    "unrestricted": {
+      "normalBootWindowless": false,
+      "mirrorBootWindowless": true,
+      "qaBootWindowlessOptInField": "windowless",
+      "closeMirrorShutsDownDevice": false
+    },
+    "errorCodes": [
+      "device_booting",
+      "boot_timeout",
+      "boot_failed",
+      "ambiguous_device",
+      "device_identity_unknown",
+      "device_shutting_down"
+    ]
   }
 }
