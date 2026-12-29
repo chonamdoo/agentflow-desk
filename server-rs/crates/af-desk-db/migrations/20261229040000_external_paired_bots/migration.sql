@@ -62,3 +62,12 @@ CREATE INDEX IF NOT EXISTS `idx_external_paired_bot_tokens_bot_epoch` ON `extern
 CREATE INDEX IF NOT EXISTS `idx_external_paired_bot_tokens_family` ON `external_paired_bot_tokens` (`token_family_id`);
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS `idx_external_paired_bot_codes_expires` ON `external_paired_bot_codes` (`expires_at_ms`);
+--> statement-breakpoint
+CREATE TABLE IF NOT EXISTS `external_paired_bot_state_meta` (
+	`singleton` integer PRIMARY KEY NOT NULL,
+	`version` integer NOT NULL DEFAULT 0,
+	CONSTRAINT `external_paired_bot_state_meta_singleton_chk` CHECK(`singleton` = 1),
+	CONSTRAINT `external_paired_bot_state_meta_version_chk` CHECK(`version` >= 0)
+);
+--> statement-breakpoint
+INSERT OR IGNORE INTO `external_paired_bot_state_meta` (`singleton`, `version`) VALUES (1, 0);

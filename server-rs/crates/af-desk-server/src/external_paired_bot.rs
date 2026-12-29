@@ -49,6 +49,7 @@ struct PendingBotMeta {
 struct ExternalPairedBotState {
     config: PairedBotConfig,
     registry: Option<PairedBotRegistry>,
+    loaded_version: u64,
     high_water_now_ms: u64,
     code_ids: BTreeMap<String, String>,
     bot_meta: BTreeMap<String, PendingBotMeta>,
@@ -61,6 +62,7 @@ impl ExternalPairedBotState {
         Self {
             config,
             registry: None,
+            loaded_version: 0,
             high_water_now_ms: 0,
             code_ids: BTreeMap::new(),
             bot_meta: BTreeMap::new(),
@@ -71,6 +73,7 @@ impl ExternalPairedBotState {
 
     fn clear_cache(&mut self) {
         self.registry = None;
+        self.loaded_version = 0;
         self.code_ids.clear();
         self.bot_meta.clear();
         self.bot_created_at_ms.clear();
@@ -149,15 +152,27 @@ impl ExternalPairedBotRuntime {
         hydrate_state_from_snapshot(&mut guard, config, db_snap).map_err(|e| e.to_string())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn debug_aux_map_sizes(&self) -> (usize, usize, usize, usize) {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            guard.code_ids.len(),
+            guard.bot_meta.len(),
+            guard.bot_created_at_ms.len(),
+            guard.token_created_at_ms.len(),
+        )
+    }
+
     fn ensure_hydrated_locked(
         guard: &mut ExternalPairedBotState,
         db: &DeskDb,
+        now_ms: u64,
     ) -> Result<(), PairedBotError> {
         if guard.registry.is_some() {
             return Ok(());
         }
         let db_snap = db
-            .load_external_paired_bot_snapshot()
+            .load_external_paired_bot_snapshot_at(now_ms)
             .map_err(|_| PairedBotError::InternalState)?;
         hydrate_state_from_snapshot(guard, guard.config.clone(), db_snap)
     }
@@ -289,6 +304,7 @@ impl ExternalPairedBotRuntime {
             .bot_created_at_ms
             .retain(|k, _| live_bot_ids.contains(k));
         Ok(ExternalPairedBotSnapshot {
+            version: guard.loaded_version,
             bots,
             codes,
             tokens,
@@ -300,6 +316,7 @@ impl ExternalPairedBotRuntime {
         db: &DeskDb,
         now_ms: u64,
     ) -> Result<(), PairedBotError> {
+        let expected_version = guard.loaded_version;
         let snap = match Self::export_db_snapshot_locked(guard, now_ms) {
             Ok(snap) => snap,
             Err(err) => {
@@ -307,10 +324,16 @@ impl ExternalPairedBotRuntime {
                 return Err(err);
             }
         };
-        if db.persist_external_paired_bot_snapshot(&snap).is_err() {
+        if db
+            .persist_external_paired_bot_snapshot(&snap, expected_version)
+            .is_err()
+        {
             guard.clear_cache();
             return Err(PairedBotError::InternalState);
         }
+        guard.loaded_version = expected_version
+            .checked_add(1)
+            .ok_or(PairedBotError::CounterExhausted)?;
         Ok(())
     }
 
@@ -323,7 +346,7 @@ impl ExternalPairedBotRuntime {
         if !guard.config.enabled {
             return Err(PairedBotError::FeatureDisabled);
         }
-        Self::ensure_hydrated_locked(&mut guard, db)?;
+        Self::ensure_hydrated_locked(&mut guard, db, now_ms)?;
         let rows = db
             .list_external_paired_bots()
             .map_err(|_| PairedBotError::InternalState)?;
@@ -351,7 +374,7 @@ impl ExternalPairedBotRuntime {
         if !guard.config.enabled {
             return Err(PairedBotError::FeatureDisabled);
         }
-        Self::ensure_hydrated_locked(&mut guard, db)?;
+        Self::ensure_hydrated_locked(&mut guard, db, now_ms)?;
         let reg = guard
             .registry
             .as_mut()
@@ -390,7 +413,7 @@ impl ExternalPairedBotRuntime {
         if !guard.config.enabled {
             return Err(PairedBotError::FeatureDisabled);
         }
-        Self::ensure_hydrated_locked(&mut guard, db)?;
+        Self::ensure_hydrated_locked(&mut guard, db, now_ms)?;
         let reg = guard
             .registry
             .as_ref()
@@ -432,7 +455,7 @@ impl ExternalPairedBotRuntime {
         if !guard.config.enabled {
             return Err(PairedBotError::FeatureDisabled);
         }
-        Self::ensure_hydrated_locked(&mut guard, db)?;
+        Self::ensure_hydrated_locked(&mut guard, db, now_ms)?;
         let result = {
             let reg_mut = guard
                 .registry
@@ -455,7 +478,7 @@ impl ExternalPairedBotRuntime {
         if !guard.config.enabled {
             return Err(PairedBotError::FeatureDisabled);
         }
-        Self::ensure_hydrated_locked(&mut guard, db)?;
+        Self::ensure_hydrated_locked(&mut guard, db, now_ms)?;
         let effective_now = now_ms.max(guard.high_water_now_ms);
         let entry = {
             let reg_mut = guard
@@ -490,7 +513,7 @@ impl ExternalPairedBotRuntime {
         if !guard.config.enabled {
             return Err(PairedBotError::FeatureDisabled);
         }
-        Self::ensure_hydrated_locked(&mut guard, db)?;
+        Self::ensure_hydrated_locked(&mut guard, db, now_ms)?;
         let effective_now = now_ms.max(guard.high_water_now_ms);
         let entry = {
             let reg_mut = guard
@@ -561,7 +584,7 @@ impl ExternalPairedBotRuntime {
         input: &PairedBotBridgeInput,
         mut now_ms_fn: F,
     ) -> PairedBotTurnOutcome {
-        let request = {
+        let (request, dispatched_token_hash) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if !guard.config.enabled {
                 return make_skip_outcome(
@@ -571,8 +594,9 @@ impl ExternalPairedBotRuntime {
                     "외부 연결 봇 기능이 꺼져 있어요.",
                 );
             }
+            let now_start = now_ms_fn();
             if let Some(db) = db
-                && Self::ensure_hydrated_locked(&mut guard, db).is_err()
+                && Self::ensure_hydrated_locked(&mut guard, db, now_start).is_err()
             {
                 return make_skip_outcome(
                     input.scope,
@@ -581,7 +605,6 @@ impl ExternalPairedBotRuntime {
                     "외부 연결 봇 상태를 불러오지 못했어요.",
                 );
             }
-            let now_start = now_ms_fn();
             let active_token = Some(input.access_token.as_str());
             {
                 let Some(reg) = guard.registry.as_ref() else {
@@ -653,7 +676,9 @@ impl ExternalPairedBotRuntime {
             {
                 return map_error_to_skip(input.scope, &err, now_start);
             }
-            request
+            let dispatched_token_hash =
+                PairedBotRegistry::access_token_hash_for(&input.access_token);
+            (request, dispatched_token_hash)
         };
 
         let send_result = transport.send_turn(&request);
@@ -667,8 +692,9 @@ impl ExternalPairedBotRuntime {
                 "외부 연결 봇 기능이 꺼져 있어요.",
             );
         }
+        let now_end = now_ms_fn();
         if let Some(db) = db
-            && Self::ensure_hydrated_locked(&mut guard, db).is_err()
+            && Self::ensure_hydrated_locked(&mut guard, db, now_end).is_err()
         {
             return make_skip_outcome(
                 input.scope,
@@ -677,7 +703,6 @@ impl ExternalPairedBotRuntime {
                 "외부 연결 봇 상태를 불러오지 못했어요.",
             );
         }
-        let now_end = now_ms_fn();
         match send_result {
             Ok(resp) => {
                 if let Some(entry) = guard
@@ -738,14 +763,15 @@ impl ExternalPairedBotRuntime {
                 if let PairedBotError::BotUnavailable(avail) = &err
                     && !matches!(avail, PairedBotAvailability::Ready)
                 {
-                    let same_active_epoch = guard
-                        .registry
-                        .as_ref()
-                        .and_then(|reg| reg.get_roster_entry(&input.bot_id))
-                        .is_some_and(|entry| {
-                            !entry.removed && entry.pairing_epoch == request.pairing_epoch
-                        });
-                    if same_active_epoch {
+                    let same_active_turn = guard.registry.as_ref().is_some_and(|reg| {
+                        reg.is_access_token_hash_active(
+                            &input.bot_id,
+                            request.pairing_epoch,
+                            &dispatched_token_hash,
+                            now_end,
+                        )
+                    });
+                    if same_active_turn {
                         let effective_now = now_end.max(guard.high_water_now_ms);
                         if let PairedBotAvailability::SubscriptionSuspended { reason } = avail
                             && (PairedBotRegistry::contains_loopback(reason)
@@ -805,6 +831,12 @@ impl ExternalPairedBotRuntime {
                                 "연결 세대가 변경되어 이전 요청을 중단했어요.",
                             );
                         }
+                        return make_skip_outcome(
+                            input.scope,
+                            PairedBotFaultReason::TokenInvalid,
+                            None,
+                            "외부 봇 인증 토큰이 유효하지 않아요.",
+                        );
                     }
                 }
                 map_error_to_skip(input.scope, &err, now_end)
@@ -912,6 +944,7 @@ fn hydrate_state_from_snapshot(
             refresh_tokens,
         },
     )?;
+    guard.loaded_version = db_snap.version;
     guard.high_water_now_ms = high_water_now_ms;
     guard.code_ids = code_ids;
     guard.bot_meta = bot_meta;

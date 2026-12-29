@@ -504,6 +504,8 @@ async fn external_paired_bot_http_lifecycle_pkce_replay_revoke_and_restart() {
     assert_eq!(rev_resp["bot"]["pairingEpoch"], 2);
     assert!(rev_resp["bot"]["revokedAtMs"].as_u64().is_some());
 
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
     let verifier = "v".repeat(64);
     let challenge = pkce_challenge_s256(&verifier);
     let (pkce_code_st, pkce_code_resp, _) = harness
@@ -1073,16 +1075,16 @@ fn external_paired_bot_prunes_past_8192_mints_and_rehydrates_cleanly() {
     let cfg = PairedBotConfig {
         enabled: true,
         access_token_ttl_ms: 100,
-        refresh_token_ttl_ms: 200,
+        refresh_token_ttl_ms: 2_000_000,
         ..PairedBotConfig::default()
     };
-    let mut reg =
-        crate::external_paired_bot::PairedBotRegistry::new(cfg.clone()).expect("registry");
-    let code = reg
-        .issue_pairing_code(vec!["room-1".to_owned()], None, 1_000)
+    let runtime = ExternalPairedBotRuntime::new(cfg.clone()).expect("runtime");
+    let code = runtime
+        .issue_code(&db, vec!["room-1".to_owned()], None, None, Some(500), 1_000)
         .expect("issue code");
-    let mut pair = reg
-        .exchange_pairing_code(
+    let mut pair = runtime
+        .pair_bot(
+            &db,
             &af_protocol::PairedBotPairingRequest {
                 grant_type: af_protocol::PairedBotGrantType::Pairing,
                 code: Some(code.code.expose().to_owned()),
@@ -1095,74 +1097,367 @@ fn external_paired_bot_prunes_past_8192_mints_and_rehydrates_cleanly() {
                 code_verifier: None,
                 code_challenge_s256: None,
             },
+            None,
+            None,
             1_000,
         )
         .expect("pair");
     let mut now = 1_000u64;
     for _ in 0..8_250 {
         now += 150;
-        let next = reg
-            .refresh_token("muse-ai", pair.refresh_token.expose(), now)
+        let next = runtime
+            .refresh_token(&db, "muse-ai", pair.refresh_token.expose(), now)
             .expect("refresh");
         pair = next;
     }
-    let snap = reg.export_snapshot();
-    assert!(snap.access_tokens.len() <= 8_192);
-    assert!(snap.refresh_tokens.len() <= 8_192);
 
-    let db_snap = af_desk_db::external_paired_bots::ExternalPairedBotSnapshot {
-        bots: vec![af_desk_db::external_paired_bots::ExternalPairedBotRow {
-            bot_id: "muse-ai".to_owned(),
-            display_name: "Muse".to_owned(),
-            role: "reviewer".to_owned(),
-            avatar: None,
-            color: None,
-            provider_id: "external_paired".to_owned(),
-            endpoint_url: None,
-            allowed_room_ids: vec!["room-1".to_owned()],
-            pairing_epoch: 1,
-            status: "active".to_owned(),
-            availability: "ready".to_owned(),
-            availability_reason: None,
-            retry_after_ms: None,
-            revoked_at_ms: None,
-            created_at_ms: 1_000,
-            updated_at_ms: now,
-        }],
-        codes: Vec::new(),
-        tokens: snap
-            .refresh_tokens
-            .iter()
-            .map(|t| {
-                let mut hash = String::with_capacity(64);
-                for b in t.token_hash {
-                    hash.push_str(&format!("{b:02x}"));
-                }
-                af_desk_db::external_paired_bots::ExternalPairedBotTokenRow {
-                    token_hash: hash,
-                    token_kind: "refresh".to_owned(),
-                    bot_id: t.bot_id.clone(),
-                    pairing_epoch: t.pairing_epoch,
-                    token_family_id: t.token_family_id.clone(),
-                    expires_at_ms: t.expires_at_ms,
-                    consumed: t.consumed,
-                    revoked: t.revoked,
-                    created_at_ms: now,
-                }
-            })
-            .collect(),
-    };
-    db.persist_external_paired_bot_snapshot(&db_snap)
-        .expect("persist bounded snapshot");
+    let (code_rows, token_rows): (i64, i64) = db
+        .with_read_conn(|conn| {
+            let codes: i64 =
+                conn.query_row("SELECT COUNT(*) FROM external_paired_bot_codes", [], |r| {
+                    r.get(0)
+                })?;
+            let tokens: i64 =
+                conn.query_row("SELECT COUNT(*) FROM external_paired_bot_tokens", [], |r| {
+                    r.get(0)
+                })?;
+            Ok((codes, tokens))
+        })
+        .expect("count db rows");
+    assert_eq!(code_rows, 0);
+    assert!(token_rows <= 34, "unexpected token row count: {token_rows}");
 
-    let runtime = ExternalPairedBotRuntime::new(cfg).expect("runtime");
-    runtime
-        .reload_from_db_at(&db, now)
-        .expect("rehydrate cleanly after >8192 mints");
-    let next = runtime
+    let (code_ids_len, bot_meta_len, bot_created_len, token_created_len) =
+        runtime.debug_aux_map_sizes();
+    assert_eq!(code_ids_len, 0);
+    assert_eq!(bot_meta_len, 1);
+    assert_eq!(bot_created_len, 1);
+    assert!(
+        token_created_len <= 34,
+        "unexpected token_created_at_ms len: {token_created_len}"
+    );
+
+    let fresh_runtime = ExternalPairedBotRuntime::new(cfg).expect("fresh runtime");
+    let next = fresh_runtime
         .refresh_token(&db, "muse-ai", pair.refresh_token.expose(), now + 10)
-        .expect("refresh works after rehydrate");
+        .expect("refresh works via production ensure_hydrated_locked after >8192 mints");
     assert_eq!(next.bot_id, "muse-ai");
+    let (fresh_codes, fresh_meta, fresh_created, fresh_tokens) =
+        fresh_runtime.debug_aux_map_sizes();
+    assert_eq!(fresh_codes, 0);
+    assert_eq!(fresh_meta, 1);
+    assert_eq!(fresh_created, 1);
+    assert!(
+        fresh_tokens <= 34,
+        "unexpected fresh token_created_at_ms len: {fresh_tokens}"
+    );
+}
+
+#[test]
+fn external_paired_bot_stale_runtime_fails_closed_without_clobbering_newer_tokens() {
+    let root = TestDir::new("stale-runtime");
+    let db = DeskDb::open(
+        &root.0.join("desk.sqlite"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    let cfg = PairedBotConfig {
+        enabled: true,
+        ..PairedBotConfig::default()
+    };
+    let runtime_a = ExternalPairedBotRuntime::new(cfg.clone()).expect("runtime a");
+    let runtime_b = ExternalPairedBotRuntime::new(cfg).expect("runtime b");
+
+    let code = runtime_a
+        .issue_code(&db, vec!["room-1".to_owned()], None, None, None, 1_000)
+        .expect("code");
+    let pair1 = runtime_a
+        .pair_bot(
+            &db,
+            &af_protocol::PairedBotPairingRequest {
+                grant_type: af_protocol::PairedBotGrantType::Pairing,
+                code: Some(code.code.expose().to_owned()),
+                refresh_token: None,
+                bot_id: "muse-ai".to_owned(),
+                display_name: Some("Muse".to_owned()),
+                role: Some("reviewer".to_owned()),
+                avatar: None,
+                color: None,
+                code_verifier: None,
+                code_challenge_s256: None,
+            },
+            None,
+            None,
+            1_100,
+        )
+        .expect("pair");
+
+    let pair2 = runtime_b
+        .refresh_token(&db, "muse-ai", pair1.refresh_token.expose(), 1_200)
+        .expect("runtime b refreshes token");
+
+    let stale_err = runtime_a
+        .update_availability(&db, "muse-ai", PairedBotAvailability::AuthExpired, 1_300)
+        .expect_err("stale runtime a must fail closed");
+    assert_eq!(stale_err, PairedBotError::InternalState);
+
+    let bot_row = db
+        .get_external_paired_bot("muse-ai")
+        .expect("get bot")
+        .expect("exists");
+    assert_eq!(bot_row.status, "active");
+    assert_eq!(bot_row.availability, "ready");
+
+    let mut transport = MapTransport::new();
+    transport.set_ok(
+        "muse-ai",
+        sample_turn_response("turn-fresh", "muse-ai", "room-1", 1, "ok with t2"),
+    );
+    let outcome = runtime_a.dispatch_turn(
+        Some(&db),
+        &mut transport,
+        &PairedBotBridgeInput {
+            bot_id: "muse-ai".to_owned(),
+            turn_id: "turn-fresh".to_owned(),
+            room_id: "room-1".to_owned(),
+            scope: PairedBotChatScope::Direct,
+            access_token: pair2.access_token.expose().to_owned(),
+            allowed_messages: Vec::new(),
+            expected_pairing_epoch: Some(1),
+        },
+        || 1_400,
+    );
+    assert!(matches!(
+        outcome,
+        PairedBotTurnOutcome::Executed {
+            executed: true,
+            ref text,
+            ..
+        } if text == "ok with t2"
+    ));
+
+    let pair3 = runtime_b
+        .refresh_token(&db, "muse-ai", pair2.refresh_token.expose(), 1_500)
+        .expect("b refreshes to t3");
+    let stale_refresh = runtime_a
+        .refresh_token(&db, "muse-ai", pair1.refresh_token.expose(), 1_600)
+        .expect_err("stale runtime a refresh persist must fail closed");
+    assert_eq!(stale_refresh, PairedBotError::InternalState);
+
+    let after_stale_refresh = db
+        .get_external_paired_bot("muse-ai")
+        .expect("get bot after stale refresh")
+        .expect("exists");
+    assert_eq!(after_stale_refresh.status, "active");
+    assert_eq!(after_stale_refresh.availability, "ready");
+    transport.set_ok(
+        "muse-ai",
+        sample_turn_response("turn-t3-ok", "muse-ai", "room-1", 1, "ok with t3"),
+    );
+    let t3_still_valid = runtime_b.dispatch_turn(
+        Some(&db),
+        &mut transport,
+        &PairedBotBridgeInput {
+            bot_id: "muse-ai".to_owned(),
+            turn_id: "turn-t3-ok".to_owned(),
+            room_id: "room-1".to_owned(),
+            scope: PairedBotChatScope::Direct,
+            access_token: pair3.access_token.expose().to_owned(),
+            allowed_messages: Vec::new(),
+            expected_pairing_epoch: Some(1),
+        },
+        || 1_650,
+    );
+    assert!(matches!(
+        t3_still_valid,
+        PairedBotTurnOutcome::Executed { executed: true, .. }
+    ));
+
+    let _ = runtime_a.list_bots_at(&db, 1_660).expect("rehydrate a");
+    let revoked = runtime_b
+        .revoke_bot(&db, "muse-ai", 1_700)
+        .expect("b revokes");
+    assert_eq!(revoked["status"], "revoked");
+    let stale_err2 = runtime_a
+        .update_availability(&db, "muse-ai", PairedBotAvailability::Ready, 1_800)
+        .expect_err("stale runtime a cannot resurrect revoked bot");
+    assert_eq!(stale_err2, PairedBotError::InternalState);
+
+    let final_row = db
+        .get_external_paired_bot("muse-ai")
+        .expect("get final bot")
+        .expect("exists");
+    assert_eq!(final_row.status, "revoked");
+    assert_eq!(final_row.pairing_epoch, 2);
+
+    let outcome_after_revoke = runtime_a.dispatch_turn(
+        Some(&db),
+        &mut transport,
+        &PairedBotBridgeInput {
+            bot_id: "muse-ai".to_owned(),
+            turn_id: "turn-after-revoke".to_owned(),
+            room_id: "room-1".to_owned(),
+            scope: PairedBotChatScope::Direct,
+            access_token: pair3.access_token.expose().to_owned(),
+            allowed_messages: Vec::new(),
+            expected_pairing_epoch: Some(2),
+        },
+        || 1_900,
+    );
+    assert!(matches!(
+        outcome_after_revoke,
+        PairedBotTurnOutcome::Skipped {
+            reason: PairedBotFaultReason::Revoked,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn external_paired_bot_rotated_token_ignores_stale_bot_unavailable_mutation() {
+    for err_to_return in [
+        PairedBotError::BotUnavailable(PairedBotAvailability::Revoked),
+        PairedBotError::BotUnavailable(PairedBotAvailability::SubscriptionSuspended {
+            reason: "billing_suspended".to_owned(),
+        }),
+    ] {
+        let root = TestDir::new("stale-unavailable-token");
+        let db = Arc::new(
+            DeskDb::open(
+                &root.0.join("desk.sqlite"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+        let runtime = Arc::new(
+            ExternalPairedBotRuntime::new(PairedBotConfig {
+                enabled: true,
+                ..PairedBotConfig::default()
+            })
+            .expect("runtime"),
+        );
+        let code = runtime
+            .issue_code(&db, vec!["room-1".to_owned()], None, None, None, 1_000)
+            .expect("code");
+        let pair1 = runtime
+            .pair_bot(
+                &db,
+                &af_protocol::PairedBotPairingRequest {
+                    grant_type: af_protocol::PairedBotGrantType::Pairing,
+                    code: Some(code.code.expose().to_owned()),
+                    refresh_token: None,
+                    bot_id: "muse-ai".to_owned(),
+                    display_name: Some("Muse".to_owned()),
+                    role: Some("reviewer".to_owned()),
+                    avatar: None,
+                    color: None,
+                    code_verifier: None,
+                    code_challenge_s256: None,
+                },
+                None,
+                None,
+                1_100,
+            )
+            .expect("pair");
+
+        struct RotatingErrTransport {
+            entered_tx: std::sync::mpsc::Sender<()>,
+            release_rx: std::sync::mpsc::Receiver<()>,
+            err: PairedBotError,
+        }
+        impl PairedBotTransport for RotatingErrTransport {
+            fn send_turn(
+                &mut self,
+                _request: &PairedBotTurnRequest,
+            ) -> Result<PairedBotTurnResponse, PairedBotError> {
+                self.entered_tx.send(()).expect("signal entered");
+                self.release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("wait for rotate release");
+                Err(self.err.clone())
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let runtime_bg = Arc::clone(&runtime);
+        let db_bg = Arc::clone(&db);
+        let t1 = pair1.access_token.expose().to_owned();
+        let handle = std::thread::spawn(move || {
+            let mut transport = RotatingErrTransport {
+                entered_tx,
+                release_rx,
+                err: err_to_return,
+            };
+            let input = PairedBotBridgeInput {
+                bot_id: "muse-ai".to_owned(),
+                turn_id: "turn-stale-t1".to_owned(),
+                room_id: "room-1".to_owned(),
+                scope: PairedBotChatScope::Direct,
+                access_token: t1,
+                allowed_messages: Vec::new(),
+                expected_pairing_epoch: Some(1),
+            };
+            runtime_bg.dispatch_turn(Some(&db_bg), &mut transport, &input, || 1_200)
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("turn entered send_turn");
+        let pair2 = runtime
+            .refresh_token(&db, "muse-ai", pair1.refresh_token.expose(), 1_300)
+            .expect("rotate to t2 while t1 in flight");
+        release_tx.send(()).expect("release transport");
+
+        let outcome = handle.join().expect("join turn thread");
+        assert!(
+            matches!(
+                outcome,
+                PairedBotTurnOutcome::Skipped {
+                    executed: false,
+                    reason: PairedBotFaultReason::TokenInvalid,
+                    ..
+                }
+            ),
+            "unexpected outcome: {outcome:?}"
+        );
+
+        let row = db
+            .get_external_paired_bot("muse-ai")
+            .expect("get bot")
+            .expect("exists");
+        assert_eq!(row.status, "active");
+        assert_eq!(row.availability, "ready");
+        assert_eq!(row.pairing_epoch, 1);
+
+        let mut transport = MapTransport::new();
+        transport.set_ok(
+            "muse-ai",
+            sample_turn_response("turn-t2", "muse-ai", "room-1", 1, "t2 still valid"),
+        );
+        let t2_outcome = runtime.dispatch_turn(
+            Some(&db),
+            &mut transport,
+            &PairedBotBridgeInput {
+                bot_id: "muse-ai".to_owned(),
+                turn_id: "turn-t2".to_owned(),
+                room_id: "room-1".to_owned(),
+                scope: PairedBotChatScope::Direct,
+                access_token: pair2.access_token.expose().to_owned(),
+                allowed_messages: Vec::new(),
+                expected_pairing_epoch: Some(1),
+            },
+            || 1_400,
+        );
+        assert!(matches!(
+            t2_outcome,
+            PairedBotTurnOutcome::Executed {
+                executed: true,
+                ref text,
+                ..
+            } if text == "t2 still valid"
+        ));
+    }
 }
 
 #[test]
@@ -1422,4 +1717,125 @@ async fn external_paired_bot_http_405_404_413_redaction_retry_after_and_b3_bridg
             ..
         } if text == "hello from b3"
     ));
+}
+
+#[tokio::test]
+async fn external_paired_bot_wire_http_413_includes_no_store_header() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let root = TestDir::new("wire-413");
+    let token = "test-wire-413-token-0123456789abcdef";
+    let server = crate::server::spawn_server(
+        crate::config::Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            attach_port: None,
+            token: token.to_string(),
+            version: "0.0.0-ext-bot-wire".to_string(),
+            host_mode: crate::config::HostMode::Normal,
+            headless_host: true,
+            enable_ssh_attach: false,
+            instance_id: "ext-bot-wire".to_string(),
+            legacy_upstream: None,
+            shadow_log: None,
+            allowed_origins: Vec::new(),
+            resume_cmd: None,
+            lock_home: root.0.join("lock"),
+            data_dir: Some(root.0.join("data")),
+            web_dir: None,
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        },
+        None,
+    )
+    .await
+    .expect("spawn server");
+    server
+        .set_test_external_paired_bots_config(PairedBotConfig {
+            enabled: true,
+            ..PairedBotConfig::default()
+        })
+        .expect("enable paired bots");
+    let port = server.port();
+    let oversized =
+        serde_json::to_vec(&json!({ "padding": "x".repeat(70 * 1024) })).expect("encode oversized");
+
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let req_head = format!(
+        "POST /api/external-bots/pair HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        oversized.len()
+    );
+    stream
+        .write_all(req_head.as_bytes())
+        .await
+        .expect("write head");
+    let _ = stream.write_all(&oversized).await;
+    let mut raw_resp = Vec::new();
+    stream.read_to_end(&mut raw_resp).await.expect("read resp");
+    let resp_text = String::from_utf8_lossy(&raw_resp);
+    let head = resp_text.split("\r\n\r\n").next().unwrap_or("");
+    let status_line = head.lines().next().unwrap_or("");
+    assert!(
+        status_line.contains("413"),
+        "expected 413 status line, got: {status_line:?}"
+    );
+    let has_no_store = head.lines().any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("cache-control")
+                && v.trim().eq_ignore_ascii_case("no-store")
+        })
+    });
+    assert!(
+        has_no_store,
+        "expected Cache-Control: no-store in headers:\n{head}"
+    );
+
+    let mut chunk_stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect chunked");
+    let chunk_head = format!(
+        "POST /api/external-bots/pair HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n{:x}\r\n",
+        oversized.len()
+    );
+    chunk_stream
+        .write_all(chunk_head.as_bytes())
+        .await
+        .expect("write chunk head");
+    let _ = chunk_stream.write_all(&oversized).await;
+    let _ = chunk_stream.write_all(b"\r\n0\r\n\r\n").await;
+    let mut chunk_resp = Vec::new();
+    chunk_stream
+        .read_to_end(&mut chunk_resp)
+        .await
+        .expect("read chunk resp");
+    let chunk_text = String::from_utf8_lossy(&chunk_resp);
+    let chunk_resp_head = chunk_text.split("\r\n\r\n").next().unwrap_or("");
+    let chunk_status = chunk_resp_head.lines().next().unwrap_or("");
+    assert!(
+        chunk_status.contains("413"),
+        "expected 413 chunked status line, got: {chunk_status:?}"
+    );
+    let chunk_no_store = chunk_resp_head.lines().any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("cache-control")
+                && v.trim().eq_ignore_ascii_case("no-store")
+        })
+    });
+    assert!(
+        chunk_no_store,
+        "expected Cache-Control: no-store in chunked headers:\n{chunk_resp_head}"
+    );
+
+    server.shutdown().await;
 }

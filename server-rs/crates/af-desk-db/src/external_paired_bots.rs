@@ -64,6 +64,7 @@ pub struct ExternalPairedBotTokenRow {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExternalPairedBotSnapshot {
+    pub version: u64,
     pub bots: Vec<ExternalPairedBotRow>,
     pub codes: Vec<ExternalPairedBotCodeRow>,
     pub tokens: Vec<ExternalPairedBotTokenRow>,
@@ -339,6 +340,21 @@ impl DeskDb {
         let now_i64 = to_opt_i64(now_ms, "now_ms")?;
         self.with_read_conn(|conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+            let version_raw: i64 = tx
+                .query_row(
+                    "SELECT version FROM external_paired_bot_state_meta WHERE singleton = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    bad_input(
+                        "missing_state_meta",
+                        "external_paired_bot_state_meta row missing",
+                    )
+                })?;
+            let version = from_i64(version_raw, "version")?;
+
             let bot_sql = format!(
                 "SELECT {SELECT_BOT_COLS} FROM external_paired_bots ORDER BY created_at_ms ASC, bot_id ASC"
             );
@@ -395,6 +411,7 @@ impl DeskDb {
 
             tx.commit()?;
             Ok(ExternalPairedBotSnapshot {
+                version,
                 bots,
                 codes,
                 tokens,
@@ -405,7 +422,9 @@ impl DeskDb {
     pub fn persist_external_paired_bot_snapshot(
         &self,
         snapshot: &ExternalPairedBotSnapshot,
+        expected_version: u64,
     ) -> Result<(), DbError> {
+        let expected_i64 = to_i64(expected_version, "expected_version")?;
         for bot in &snapshot.bots {
             validate_bot_row(bot)?;
         }
@@ -427,6 +446,19 @@ impl DeskDb {
             .collect();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let bumped = tx.execute(
+                    "UPDATE external_paired_bot_state_meta
+                     SET version = version + 1
+                     WHERE singleton = 1 AND version = ?1",
+                    params![expected_i64],
+                )?;
+                if bumped != 1 {
+                    return Err(DbError::Conflict {
+                        code: "external_paired_bot_snapshot_stale",
+                        message: "external paired bot snapshot is stale".to_owned(),
+                    });
+                }
+
                 for bot in &snapshot.bots {
                     let rooms_json = encode_rooms_json(&bot.allowed_room_ids)?;
                     tx.execute(
@@ -610,6 +642,18 @@ impl DeskDb {
                     "UPDATE external_paired_bot_tokens SET revoked = 1 WHERE bot_id = ?1",
                     params![bot_id],
                 )?;
+                let bumped = tx.execute(
+                    "UPDATE external_paired_bot_state_meta
+                     SET version = version + 1
+                     WHERE singleton = 1",
+                    [],
+                )?;
+                if bumped != 1 {
+                    return Err(bad_input(
+                        "missing_state_meta",
+                        "external_paired_bot_state_meta row missing",
+                    ));
+                }
                 Ok(true)
             })
         })
@@ -656,6 +700,20 @@ impl DeskDb {
                         params![bot_id],
                     )?;
                 }
+                if changed > 0 {
+                    let bumped = tx.execute(
+                        "UPDATE external_paired_bot_state_meta
+                         SET version = version + 1
+                         WHERE singleton = 1",
+                        [],
+                    )?;
+                    if bumped != 1 {
+                        return Err(bad_input(
+                            "missing_state_meta",
+                            "external_paired_bot_state_meta row missing",
+                        ));
+                    }
+                }
                 Ok(changed > 0)
             })
         })
@@ -673,6 +731,7 @@ mod tests {
 
     fn sample_snapshot() -> ExternalPairedBotSnapshot {
         ExternalPairedBotSnapshot {
+            version: 0,
             bots: vec![ExternalPairedBotRow {
                 bot_id: "muse-ai".to_owned(),
                 display_name: "Muse External".to_owned(),
@@ -742,7 +801,7 @@ mod tests {
 
         let db = DeskDb::open(&db_path, Some(&migs)).expect("open db");
         let mut snap = sample_snapshot();
-        db.persist_external_paired_bot_snapshot(&snap)
+        db.persist_external_paired_bot_snapshot(&snap, 0)
             .expect("persist snapshot");
 
         let bots = db.list_external_paired_bots().expect("list bots");
@@ -757,7 +816,7 @@ mod tests {
         snap.bots[0].endpoint_url = None;
         snap.codes[0].code_id = "code-different".to_owned();
         snap.codes[0].attempts = 3;
-        db.persist_external_paired_bot_snapshot(&snap)
+        db.persist_external_paired_bot_snapshot(&snap, 1)
             .expect("update snapshot");
 
         let reloaded_bot = db
@@ -796,8 +855,16 @@ mod tests {
         stale_snap.codes[0].consumed = false;
         stale_snap.codes[0].attempts = 0;
         stale_snap.tokens[0].revoked = false;
-        db.persist_external_paired_bot_snapshot(&stale_snap)
-            .expect("stale persist guarded");
+        let stale_err = db
+            .persist_external_paired_bot_snapshot(&stale_snap, 1)
+            .expect_err("stale persist must fail closed");
+        assert!(matches!(
+            stale_err,
+            DbError::Conflict {
+                code: "external_paired_bot_snapshot_stale",
+                ..
+            }
+        ));
 
         db.close().expect("close db");
 
@@ -805,6 +872,7 @@ mod tests {
         let loaded = reopened
             .load_external_paired_bot_snapshot()
             .expect("load snapshot");
+        assert_eq!(loaded.version, 4);
         assert_eq!(loaded.bots.len(), 1);
         assert_eq!(loaded.bots[0].status, EXTERNAL_PAIRED_BOT_STATUS_REVOKED);
         assert_eq!(loaded.bots[0].availability, "revoked");
@@ -820,11 +888,12 @@ mod tests {
         pruned_snap.codes.clear();
         pruned_snap.tokens.truncate(1);
         reopened
-            .persist_external_paired_bot_snapshot(&pruned_snap)
+            .persist_external_paired_bot_snapshot(&pruned_snap, loaded.version)
             .expect("prune snapshot");
         let after_prune = reopened
             .load_external_paired_bot_snapshot()
             .expect("load after prune");
+        assert_eq!(after_prune.version, 5);
         assert!(after_prune.codes.is_empty());
         assert_eq!(after_prune.tokens.len(), 1);
 
@@ -867,12 +936,75 @@ mod tests {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open mem db");
         let mut bad_code = sample_snapshot();
         bad_code.codes[0].code_hash = "pb_code_plaintext_secret".to_owned();
-        assert!(db.persist_external_paired_bot_snapshot(&bad_code).is_err());
+        assert!(
+            db.persist_external_paired_bot_snapshot(&bad_code, 0)
+                .is_err()
+        );
 
         let mut bad_token = sample_snapshot();
         bad_token.tokens[0].token_hash = "pb_at_plaintext_secret".to_owned();
-        assert!(db.persist_external_paired_bot_snapshot(&bad_token).is_err());
+        assert!(
+            db.persist_external_paired_bot_snapshot(&bad_token, 0)
+                .is_err()
+        );
 
         assert!(db.list_external_paired_bots().expect("list").is_empty());
+    }
+
+    #[test]
+    fn external_paired_bot_stale_snapshot_never_deletes_newer_or_resurrects_pruned_tokens() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open mem db");
+        let initial = sample_snapshot();
+        db.persist_external_paired_bot_snapshot(&initial, 0)
+            .expect("initial persist");
+
+        let stale = db
+            .load_external_paired_bot_snapshot()
+            .expect("load stale snapshot");
+        assert_eq!(stale.version, 1);
+
+        let mut refreshed = stale.clone();
+        refreshed.codes.clear();
+        refreshed
+            .tokens
+            .retain(|t| t.token_hash != sample_hash('b'));
+        refreshed.tokens.push(ExternalPairedBotTokenRow {
+            token_hash: sample_hash('d'),
+            token_kind: EXTERNAL_PAIRED_BOT_TOKEN_ACCESS.to_owned(),
+            bot_id: "muse-ai".to_owned(),
+            pairing_epoch: 1,
+            token_family_id: "fam-1".to_owned(),
+            expires_at_ms: 999_000,
+            consumed: false,
+            revoked: false,
+            created_at_ms: 2_000,
+        });
+        db.persist_external_paired_bot_snapshot(&refreshed, stale.version)
+            .expect("refresh persist");
+
+        let err = db
+            .persist_external_paired_bot_snapshot(&stale, stale.version)
+            .expect_err("stale write must fail before pruning or inserting");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: "external_paired_bot_snapshot_stale",
+                ..
+            }
+        ));
+
+        let current = db
+            .load_external_paired_bot_snapshot()
+            .expect("load current snapshot");
+        assert_eq!(current.version, 2);
+        assert!(current.codes.is_empty());
+        let token_hashes: HashSet<&str> = current
+            .tokens
+            .iter()
+            .map(|t| t.token_hash.as_str())
+            .collect();
+        assert!(token_hashes.contains(sample_hash('d').as_str()));
+        assert!(token_hashes.contains(sample_hash('c').as_str()));
+        assert!(!token_hashes.contains(sample_hash('b').as_str()));
     }
 }

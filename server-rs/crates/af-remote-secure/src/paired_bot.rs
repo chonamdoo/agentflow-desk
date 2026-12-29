@@ -526,6 +526,36 @@ impl PairedBotRegistry {
         *hash_with_domain(PAIRING_CODE_HASH_DOMAIN, code.as_bytes())
     }
 
+    pub fn access_token_hash_for(access_token: &str) -> [u8; REMOTE_SHA256_LEN] {
+        *hash_with_domain(ACCESS_TOKEN_HASH_DOMAIN, access_token.as_bytes())
+    }
+
+    pub fn is_access_token_hash_active(
+        &self,
+        bot_id: &str,
+        pairing_epoch: u64,
+        token_hash: &[u8; REMOTE_SHA256_LEN],
+        now_ms: u64,
+    ) -> bool {
+        let effective_now = now_ms.max(self.high_water_now_ms);
+        let Some(token_idx) = find_access_token_index(&self.access_tokens, token_hash) else {
+            return false;
+        };
+        let token = &self.access_tokens[token_idx];
+        if token.bot_id != bot_id
+            || token.pairing_epoch != pairing_epoch
+            || token.revoked
+            || effective_now >= token.expires_at_ms
+        {
+            return false;
+        }
+        self.bots.get(bot_id).is_some_and(|bot| {
+            !bot.removed
+                && bot.availability != PairedBotAvailability::Revoked
+                && bot.pairing_epoch == pairing_epoch
+        })
+    }
+
     pub fn sanitize_public_error_message(
         &self,
         message: &str,

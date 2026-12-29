@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{CONTENT_LENGTH, EXPECT, HeaderMap, TRANSFER_ENCODING};
-use http::{Response, StatusCode};
+use http::header::{CACHE_CONTROL, CONTENT_LENGTH, EXPECT, HeaderMap, TRANSFER_ENCODING};
+use http::{HeaderValue, Response, StatusCode};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::{Body, Incoming};
 use tokio::sync::watch;
@@ -112,13 +112,16 @@ pub fn payload_too_large_response(
     csp_host: Option<&str>,
     skip_csp: bool,
 ) -> Response<BoxBody> {
-    boxed_response(json_error_opts(
+    let mut resp = json_error_opts(
         StatusCode::PAYLOAD_TOO_LARGE,
         "payload_too_large",
         &format!("Request body exceeds maximum size of {max_size} bytes"),
         csp_host,
         skip_csp,
-    ))
+    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    boxed_response(resp)
 }
 
 pub async fn drain_early_body_bytes(
