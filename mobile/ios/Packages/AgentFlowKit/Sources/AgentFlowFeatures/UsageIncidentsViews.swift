@@ -7,14 +7,29 @@ public struct UsageView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let store: UsageStore
     private let connection: ConnectionStore?
+    private let isOnline: Bool
+    private let hasShellConnectionBanner: Bool
+    private let onPair: (() -> Void)?
+    private let onRetryConnection: (() -> Void)?
     @State private var selectedTab: NaraUsageTab = .limits
     @State private var selectedRange: NaraUsageRange = .week
     @State private var selectedHostId: String?
     @State private var selectedProvider: String?
 
-    public init(store: UsageStore, connection: ConnectionStore? = nil) {
+    public init(
+        store: UsageStore,
+        connection: ConnectionStore? = nil,
+        isOnline: Bool = true,
+        hasShellConnectionBanner: Bool = false,
+        onPair: (() -> Void)? = nil,
+        onRetryConnection: (() -> Void)? = nil
+    ) {
         self.store = store
         self.connection = connection
+        self.isOnline = isOnline
+        self.hasShellConnectionBanner = hasShellConnectionBanner
+        self.onPair = onPair
+        self.onRetryConnection = onRetryConnection
     }
 
     public static func limitLoadState(
@@ -50,11 +65,16 @@ public struct UsageView: View {
                 NaraUsageContentView(
                     store: store,
                     connection: connection,
+                    isOnline: isOnline,
                     selectedTab: $selectedTab,
                     selectedRange: $selectedRange,
                     selectedHostId: $selectedHostId,
                     selectedProvider: $selectedProvider,
-                    showsEmbeddedTabBar: true
+                    showsEmbeddedTabBar: true,
+                    hasShellConnectionBanner: hasShellConnectionBanner,
+                    onPair: onPair,
+                    onReconnect: onPair,
+                    onRetryConnection: onRetryConnection
                 )
                 if let usage = store.state.overview {
                     let isStale = store.state.errorMessage != nil
@@ -94,8 +114,11 @@ public struct UsageView: View {
                     }
                 }
                 if let connection {
-                    UsageSettingsSectionView(connection: connection)
-                        .id(DirectoryScope(connection.state))
+                    UsageSettingsSectionView(
+                        connection: connection,
+                        hasShellConnectionBanner: hasShellConnectionBanner
+                    )
+                    .id(DirectoryScope(connection.state))
                 } else {
                     NaraNote(
                         message: "모바일에서는 읽기만 합니다",
