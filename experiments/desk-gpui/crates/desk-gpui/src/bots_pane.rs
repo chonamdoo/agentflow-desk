@@ -3719,6 +3719,17 @@ impl BotsPane {
         }
     }
 
+    pub fn set_model_favorites(
+        &mut self,
+        favorites: Vec<desk_protocol::FavoriteModelEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model_favorites != favorites {
+            self.model_favorites = favorites;
+            cx.notify();
+        }
+    }
+
     pub fn set_mention_candidates(
         &mut self,
         candidates: Vec<BotMentionCandidate>,
