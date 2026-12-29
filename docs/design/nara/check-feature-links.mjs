@@ -34,7 +34,7 @@ try {
       coverage: audit,
     }));
     assert.equal(rows.length, 548);
-    assert.equal(requestsCount, 32);
+    assert.equal(requestsCount, 35);
     const tabs = index.locator("#tabs button");
     assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈", "동작 대조"]);
     for (const button of await tabs.all()) {
@@ -43,7 +43,7 @@ try {
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1630);
+    assert.equal(screens.length, 1678);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -51,12 +51,16 @@ try {
     }
     const seen = new Set();
     const jobs = [];
-    for (const [label, title, , refs, , state, result, href] of rows) {
+    for (const [label, title, criteria, refs, , state, result, href] of rows) {
       const line = Number(label.match(/(\d+)행$/)?.[1]);
       const section = source.slice(0, line).reverse().find(s => /^#+ [0-9]/.test(s))?.split(" ")[1];
       assert.equal(label.split(" · ")[1], section, label);
       assert.ok(!seen.has(line) && /^\| [^ |:-].*\|$/.test(source[line - 1]), label);
       assert.ok(!/^\|[ :|-]+$/.test(source[line]), label);
+      if ([56, 58, 65, 67, 221, 229, 580, 583, 645, 691, 704, 832, 893, 894, 916, 942, 949, 950].includes(line)) {
+        const cell = source[line - 1].split("|").at(-2).trim().replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+        assert.equal(criteria, cell, label);
+      }
       seen.add(line);
       assert.ok(title && result, label);
       assert.ok(refs.every(id => ids.has(id)), label);
@@ -130,7 +134,7 @@ try {
         assert.ok(await action.isDisabled(), id);
       }
     }
-    for (const [path, expected] of [["dev=iPhone&sheet=model", "action694"], ["dev=Android&at=set", "prefs"], ["dev=iPhone&at=ask", "pairedConfirm"]]) {
+    for (const [path, expected] of [["dev=iPhone&at=chat&sheet=model", "action694"], ["dev=iPhone&at=chat", "paired"], ["dev=Android&at=set", "prefs"], ["dev=iPhone&at=ask", "pairedConfirm"]]) {
       await index.goto(new URL("index.html?" + path, catalog).href);
       await index.waitForURL(url => url.searchParams.get("screen") === expected);
       assert.equal(await index.locator("#screen").inputValue(), expected);
@@ -158,40 +162,206 @@ try {
     await rail.getByText("할 일 추가", { exact: true }).waitFor();
     assert.equal(await mirror.count(), 0);
     const pending = [];
+    const legacy = (id, dev) => {
+      const url = new URL("index.html", catalog);
+      url.searchParams.set(id.startsWith("=") ? "example" : "at", id.replace(/^=/, ""));
+      if (dev) url.searchParams.set("dev", dev);
+      return url.href;
+    };
+    for (const id of ["term", "tools"]) {
+      await index.goto(legacy(id, "iPhone"));
+      await index.waitForURL(url => url.pathname === catalog.pathname && decodeURIComponent(url.hash) === "#동작 대조");
+    }
+    await index.goto(legacy("st_pair", "Mac"));
+    await index.waitForURL(url => url.searchParams.get("platform") === "phone");
+    await index.frameLocator("iframe").locator(".phone").waitFor();
     assert.equal(coverage.length, 589);
     assert.equal(new Set(coverage.map(row => row[7])).size, coverage.length);
     assert.equal(coverage.filter(row => row[5] === "제외").length, 12);
     assert.equal(coverage.filter(row => row[6].length).length, 478);
     const byId = new Map(screens);
-    for (const [, label, , refs, number, state, steps] of coverage) {
+    for (const [, label, , refs, number, state, steps, alias] of coverage) {
       if (state === "제외") {
         assert.deepEqual(refs, []);
+        await index.goto(legacy(alias));
+        await index.waitForURL(url => url.pathname === catalog.pathname && decodeURIComponent(url.hash) === "#동작 대조");
         continue;
       }
       assert.equal(refs.length, 1, label);
       assert.ok(byId.has(refs[0]), label);
       const link = new URL(byId.get(refs[0]), catalog);
       if (steps.length) assert.equal(refs[0], "+detail" + number, label);
-      pending.push({ label, url: link.href, target: link.searchParams.get("screen"), theme: "dark", steps });
+      const platform = link.searchParams.get("platform");
+      if ([126, 277, 278, 507, 508, 509, 514, 515, 516, 541, 543].includes(number)) assert.equal(platform, "phone", label);
+      for (const theme of themes) {
+        link.searchParams.set("theme", theme);
+        const url = theme === "dark" ? legacy(alias) : link.href;
+        pending.push({ label, url, platform, target: link.searchParams.get("screen"), theme, steps });
+      }
     }
+    const scenes = ["answerOne", "answerMany", "answerWrite", "jump", "reading", "rendered", "packing", "packingError", "packed",
+      "schedule", "schedulePaused", "scheduleNew", "scheduleDetail",
+      "updateEntry", "updates", "updateTools", "updateApp", "updateUnknown", "updateQuiet", "updateConfirm"];
+    const features = [];
+    for (const prefix of ["", "browser-", "ios-", "android-", "web-"]) {
+      for (const target of scenes) {
+        const phone = ["ios-", "android-", "web-"].includes(prefix);
+        if (phone && target === "updateConfirm") continue;
+        const label = "+" + prefix + target;
+        const link = new URL(byId.get(label), catalog);
+        assert.equal(link.searchParams.get("screen"), target, label);
+        if (target.startsWith("update")) {
+          for (const line of [221, 229, 704]) assert.ok(rows.find(row => row[0].endsWith(" " + line + "행"))[3].includes(label), label);
+        }
+        for (const theme of themes) {
+          link.searchParams.set("theme", theme);
+          features.push({ label, url: link.href, target, theme, phone });
+        }
+      }
+    }
+    assert.equal(features.length, 194);
+    pending.unshift(...features);
     pending.push(...jobs);
     async function verify() {
       const page = await context.newPage();
       page.setDefaultTimeout(9000);
       while (pending.length) {
-        const { label, url, target, theme, steps } = pending.shift();
+        const { label, url, target, theme, steps, platform, phone } = pending.shift();
         await page.goto(url, { waitUntil: "domcontentloaded" });
+        if (platform) {
+          await page.waitForURL(link => link.searchParams.get("platform") === platform);
+          assert.equal(await page.locator("#platform").inputValue(), platform, label);
+        }
         assert.equal(await page.locator("#screen").inputValue(), target, label);
         assert.equal(await page.locator("iframe").count(), 1, label);
         const frame = page.frameLocator("iframe");
+        const press = name => frame.getByRole("button", { name, exact: typeof name === "string" }).first().click();
+        const drop = () => frame.locator("body").evaluate(el => el.ownerDocument.defaultView.dispatchEvent(new Event("nara-drop")));
+        if (target === "sideChat") await frame.getByPlaceholder("질문 입력", { exact: true }).waitFor();
+        if (phone !== undefined) {
+          if (target === "updateEntry") {
+            const dot = frame.locator(".releaseDot:visible");
+            await dot.first().waitFor();
+            assert.equal(await dot.count(), 1, label);
+            await dot.click();
+            await dot.click();
+          }
+          if (target.startsWith("update")) {
+            await frame.locator(".releaseCenter").waitFor();
+            assert.equal(await frame.locator(".releaseDot:visible").count(), 0, label);
+            const expected = { updateQuiet: 0, updateUnknown: 0, updateTools: 1, updateApp: 1 }[target] ?? 2;
+            assert.equal(await frame.locator(".releaseNew").count(), expected, label);
+            if (target === "updateUnknown") assert.equal(await frame.getByText("최신", { exact: true }).count(), 0, label);
+            if (target === "updateConfirm") await press("취소");
+            if (target === "updates") {
+              await press(/^Codex/);
+              assert.equal(await frame.getByRole("button", { name: "지금 업데이트" }).count(), phone ? 0 : 1, label);
+              await press("나중에");
+              await press("알림 다시 표시");
+              await drop();
+              if (!phone) assert.ok(await frame.getByRole("button", { name: "지금 업데이트" }).isDisabled(), label);
+            }
+          } else if (target.startsWith("answer")) {
+            const card = frame.getByRole("region", { name: "질문에 답하기" });
+            const action = name => card.getByRole("button", { name, exact: true });
+            const input = card.getByRole("textbox", { name: "직접 입력" });
+            await card.waitFor();
+            assert.equal(await frame.getByLabel("메시지", { exact: true }).count(), 0, label);
+            if (target === "answerMany") {
+              await action("이전").click();
+            } else if (target === "answerOne") {
+              assert.equal(await action("이전").count(), 0, label);
+              assert.ok(await action("다음").isDisabled(), label);
+              await card.getByRole("radio").first().click();
+              await input.fill("다른 기기");
+              assert.equal(await card.getByRole("radio", { checked: true }).count(), 0, label);
+              await input.fill("");
+              assert.equal(await card.getByRole("radio", { checked: true }).count(), 1, label);
+            } else {
+              assert.equal(await input.inputValue(), "태블릿", label);
+            }
+            await action("다음").click();
+            if (target !== "answerMany") {
+              await card.getByRole("checkbox").nth(0).click();
+              await card.getByRole("checkbox").nth(1).click();
+            }
+            await input.fill("검색");
+            await action("질문 접기").click();
+            await press("대화 바로가기");
+            await frame.locator(".jumpIndex").getByRole("button", { name: /답변 대기/ }).click();
+            assert.equal(await input.inputValue(), "검색", label);
+            assert.equal(await card.getByRole("checkbox", { checked: true }).count(), 2, label);
+            await action("다음").click();
+            assert.equal(await action("다음").count(), 0, label);
+            await card.getByRole("radio").last().click();
+            await action("보내기").click();
+            const sent = frame.locator(".replySent");
+            await sent.waitFor();
+            assert.match(await sent.innerText(), /대화, 확인, 검색/);
+            assert.ok((await sent.innerText()).includes(target === "answerWrite" ? "태블릿" : "웹"), label);
+            assert.equal(await sent.count(), 1, label);
+            assert.equal(await card.count(), 0, label);
+            assert.equal(await frame.getByLabel("메시지", { exact: true }).inputValue(), "검색 결과를 표로 정리해 줘.", label);
+          } else if (target === "rendered") {
+            await press("원문");
+            await frame.locator(".htmlResult pre").waitFor();
+            await press("HTML 확대");
+            await frame.locator(".previewLarge").waitFor();
+            await page.keyboard.press("Escape");
+            await frame.locator(".previewLarge").waitFor({ state: "hidden" });
+          } else if (target === "reading") {
+            if (phone) {
+              const dock = frame.locator(".activityRow");
+              const latest = dock.getByRole("button", { name: /맨 아래로/ });
+              const group = dock.locator(".mirDock");
+              await latest.waitFor();
+              assert.ok(await group.isVisible(), label);
+              const middle = await group.evaluate(el => el.getBoundingClientRect().left);
+              await latest.click();
+              await latest.waitFor({ state: "hidden" });
+              await group.evaluate(el => Promise.all(el.parentElement.getAnimations({ subtree: true }).map(a => a.finished)));
+              assert.ok(await group.evaluate(el => el.getBoundingClientRect().left) > middle, label);
+              await frame.locator(".historyLog").evaluate(el => { el.scrollTop = 0; });
+              await dock.getByRole("button", { name: "맨 아래로 이동", exact: true }).waitFor();
+              assert.equal(await frame.locator(".toLatest").count(), 0, label);
+            } else {
+              await press(/맨 아래로/);
+              await frame.locator(".toLatest").waitFor({ state: "hidden" });
+            }
+          } else if (target.startsWith("pack")) {
+            await frame.locator(".packing [role=status]").waitFor();
+            if (target === "packingError") {
+              if (theme === "dark") {
+                await drop();
+                await frame.locator(".packing button:disabled").waitFor();
+              } else {
+                await press("다시 시도");
+                await frame.getByText("대화 압축 중", { exact: true }).waitFor();
+              }
+            } else await press("압축 설명");
+          } else if (target === "jump") {
+            if (!phone) await press("대화 바로가기");
+            await frame.locator(".indexedQuestion").nth(4).locator("button").first().click();
+            await press("원래 위치");
+          } else if (target === "schedule" || target === "scheduleNew") {
+            if (target === "schedule") await press("새 일정");
+            await frame.getByLabel("일정 이름").fill("새 이슈 정리");
+            await frame.getByLabel("실행할 작업").fill("이슈를 날짜순으로 정리해 줘.");
+            await press("일정 만들기");
+            await frame.getByText("일시정지됨", { exact: true }).waitFor();
+          } else {
+            await press(target === "schedulePaused" ? "다시 켜기" : "일시정지");
+            await frame.getByText(target === "schedulePaused" ? "예약 실행 켜짐" : "일시정지됨", { exact: true }).waitFor();
+          }
+        }
         if (steps?.length) {
           const area = frame.locator('[data-detail="' + target.slice(6) + '"]');
           const start = await area.innerText();
           let previous = start;
           for (const [operation, name, value] of steps) {
             const control = role => area.getByRole(role, { name, exact: true });
+            if (operation !== "see") previous = await area.innerText();
             if (operation === "click") {
-              previous = await area.innerText();
               await control("button").click();
             } else if (operation === "select") {
               await control("combobox").selectOption({ label: value });
@@ -204,6 +374,12 @@ try {
           }
           assert.notEqual(await area.innerText(), start, label);
           assert.ok(!previous.includes(steps.at(-1)[1]), label);
+          if (["detail17", "detail102", "detail448", "detail515", "detail516", "detail523"].includes(target)) {
+            assert.equal(await area.getByRole("button", { name: /^(모델마다 비교하기|놓친 것 모음|평가 문제 고치기|승인하기|말 보내기|Pixel 10 켜기|직접 조작|화면 누르기|글 입력)$/ }).count(), 0);
+          }
+          await drop();
+          await frame.locator(".flowScroll[inert]").waitFor();
+          assert.equal(await frame.locator(".netline:visible").count(), 1, label);
         }
         const selector = steps?.length ? '[data-detail="' + target.slice(6) + '"]'
           : target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : ".stage,.phone";
@@ -219,7 +395,7 @@ try {
     }
     await Promise.all(Array.from({ length: 4 }, verify));
     assert.deepEqual(errors, []);
-    const checks = { rows: seen.size, links: jobs.length, screens: ids.size, requests: requestsCount, coverage: coverage.length };
+    const checks = { rows: seen.size, links: jobs.length, screens: ids.size, requests: requestsCount, coverage: coverage.length, features: features.length };
     console.log(JSON.stringify(mode === "focused" ? { checks, failures: [] } : checks));
   }
 } finally {
