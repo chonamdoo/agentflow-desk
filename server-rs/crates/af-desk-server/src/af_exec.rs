@@ -33,6 +33,66 @@ pub struct AfAuditLogState {
 
 pub static AF_CALLS_LOG_STATE: OnceLock<Mutex<HashMap<PathBuf, AfAuditLogState>>> = OnceLock::new();
 
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Debug)]
+pub struct TestAfExecEnv {
+    pub home_dir: PathBuf,
+    pub state_root: PathBuf,
+    pub path: PathBuf,
+    pub tmp_dir: PathBuf,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static TEST_AF_EXEC_ENV: OnceLock<Mutex<HashMap<PathBuf, TestAfExecEnv>>> = OnceLock::new();
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_test_af_exec_env(data_dir: PathBuf, env: Option<TestAfExecEnv>) {
+    let map = TEST_AF_EXEC_ENV.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
+    match env {
+        Some(value) => {
+            guard.insert(data_dir, value);
+        }
+        None => {
+            guard.remove(&data_dir);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn test_af_state_root_env(home_dir: &Path) -> Option<String> {
+    TEST_AF_EXEC_ENV.get().and_then(|map| {
+        map.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(home_dir)
+            .map(|env| env.state_root.display().to_string())
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn apply_test_af_exec_env(cmd: &mut Command, data_dir: Option<&Path>) {
+    let Some(data_dir) = data_dir else {
+        return;
+    };
+    let env = TEST_AF_EXEC_ENV.get().and_then(|map| {
+        map.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(data_dir)
+            .cloned()
+    });
+    if let Some(env) = env {
+        cmd.env_clear()
+            .env("HOME", &env.home_dir)
+            .env("XDG_STATE_HOME", env.home_dir.join(".local/state"))
+            .env("AGENT_FLOW_STATE_ROOT", &env.state_root)
+            .env("TMPDIR", &env.tmp_dir)
+            .env("PATH", &env.path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .env("GIT_TERMINAL_PROMPT", "0");
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AfCallKind {
     Read,
@@ -320,6 +380,12 @@ pub fn resolve_af_executable(
     home_dir: &Path,
     state_root_hint: Option<&Path>,
 ) -> Result<PathBuf, AfInvokeError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if state_root_hint.is_none()
+        && let Some(test_root) = test_af_state_root_env(home_dir)
+    {
+        return resolve_af_executable_with_env(home_dir, state_root_hint, None, Some(&test_root));
+    }
     let af_bin_env = read_env_var_opt("AF_BIN", "tools_lock_invalid")?;
     let state_root_env = read_env_var_opt("AGENT_FLOW_STATE_ROOT", "state_root_resolution_failed")?;
     resolve_af_executable_with_env(
@@ -362,6 +428,7 @@ async fn read_state_root_stdout_bounded<R: tokio::io::AsyncRead + Unpin>(
 }
 
 async fn probe_state_root_once(
+    home_dir: &Path,
     af_exe: &Path,
     cwd: &Path,
     isolation_active: bool,
@@ -374,6 +441,8 @@ async fn probe_state_root_once(
         ),
     };
     let mut cmd = Command::new(af_exe);
+    #[cfg(any(test, feature = "test-support"))]
+    apply_test_af_exec_env(&mut cmd, Some(home_dir));
     cmd.arg("state-root")
         .current_dir(cwd)
         .env_remove("AF_HUMAN_SURFACE")
@@ -473,13 +542,20 @@ async fn probe_state_root_from_af(
     first_exe: &Path,
     isolation_active: bool,
 ) -> Result<PathBuf, AfInvokeError> {
-    if let Ok(path) =
-        probe_state_root_once(first_exe, cwd, isolation_active, STATE_ROOT_PROBE_TIMEOUT).await
+    if let Ok(path) = probe_state_root_once(
+        home_dir,
+        first_exe,
+        cwd,
+        isolation_active,
+        STATE_ROOT_PROBE_TIMEOUT,
+    )
+    .await
     {
         return Ok(path);
     }
     let retry_exe = resolve_af_executable_with_env(home_dir, None, af_bin_env, state_root_env)?;
     probe_state_root_once(
+        home_dir,
         &retry_exe,
         cwd,
         isolation_active,
@@ -723,6 +799,12 @@ pub fn resolve_af_executable_with_default_xdg(
     home_dir: &Path,
     state_root_hint: Option<&Path>,
 ) -> Result<PathBuf, AfInvokeError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if state_root_hint.is_none()
+        && let Some(test_root) = test_af_state_root_env(home_dir)
+    {
+        return resolve_af_executable_with_env(home_dir, state_root_hint, None, Some(&test_root));
+    }
     let af_bin_env = read_env_var_opt("AF_BIN", "tools_lock_invalid")?;
     let state_root_env = read_env_var_opt("AGENT_FLOW_STATE_ROOT", "state_root_resolution_failed")?;
     let effective_state_root_env = if state_root_hint.is_none()
@@ -746,6 +828,12 @@ pub fn read_effective_af_env(
     home_dir: &Path,
     state_root_override: Option<&Path>,
 ) -> Result<(Option<String>, Option<String>), AfInvokeError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if state_root_override.is_none()
+        && let Some(test_root) = test_af_state_root_env(home_dir)
+    {
+        return Ok((None, Some(test_root)));
+    }
     let af_bin_env = read_env_var_opt("AF_BIN", "tools_lock_invalid")?;
     let state_root_env = read_env_var_opt("AGENT_FLOW_STATE_ROOT", "state_root_resolution_failed")?;
     let effective_state_root_env = if state_root_override.is_none()
@@ -876,6 +964,8 @@ pub async fn run_af_with_launch(
     let exe_str = exe_path.display().to_string();
 
     let mut cmd = Command::new(&exe_path);
+    #[cfg(any(test, feature = "test-support"))]
+    apply_test_af_exec_env(&mut cmd, Some(opts.home_dir));
     cmd.args(opts.argv)
         .current_dir(opts.cwd)
         .stdin(if stdin_bytes.is_some() {

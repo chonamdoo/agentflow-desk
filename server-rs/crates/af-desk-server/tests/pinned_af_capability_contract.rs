@@ -11,7 +11,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -19,8 +19,8 @@ use std::time::Duration;
 use af_desk_server::features::af_cli::attach::AfAttachConfig;
 use af_desk_server::features::af_cli::attach_inbox::{af_action_choice_key, af_action_key};
 use af_desk_server::features::af_cli::cli::{
-    build_screen_af_op_argv, default_xdg_af_state_root_if_locked_from,
-    resolve_af_executable_with_env,
+    TestAfExecEnv, build_screen_af_op_argv, default_xdg_af_state_root_if_locked_from,
+    resolve_af_executable_with_env, set_test_af_exec_env,
 };
 use af_desk_server::features::af_cli::compositions::CUSTOM_WORKFLOW_CAPABILITY;
 use af_desk_server::features::af_cli::review::{
@@ -42,25 +42,56 @@ const PINNED_VERSION: &str = "2.0.0-alpha.2";
 const PINNED_MACOS_ARM64_SHA256: &str =
     "acb0c4f586e9a615ca030090017f3e39fdb041fa8f36c77109f6195984642a7f";
 
+const BLOCKED_PROVIDERS: [&str; 5] = ["claude", "codex", "agy", "omp", "pi"];
+
+fn blocked_provider_path(root: &Path) -> PathBuf {
+    let blocked = root.join("blocked-providers");
+    fs::create_dir_all(&blocked).expect("create blocked providers dir");
+    for name in BLOCKED_PROVIDERS {
+        let path = blocked.join(name);
+        if !path.exists() {
+            let script =
+                format!("#!/bin/sh\nprintf 'blocked provider cli: %s\\n' {name} >&2\nexit 97\n");
+            fs::write(&path, script).expect("write blocked provider script");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .expect("chmod blocked provider script");
+        }
+    }
+    PathBuf::from(format!("{}:/usr/bin:/bin", blocked.display()))
+}
+
 async fn start_pinned_harness(
     label: &str,
     attach: AfAttachConfig,
 ) -> (SandboxHarness, PathBuf, String, String) {
     let resolved = Mutex::new(None);
-    let h = SandboxHarness::start_with_attach_and_setup(label, attach, |root, _home, data_dir| {
-        let (af, digest, version) = verified_af(root);
-        fs::write(
-            data_dir.join("tools.lock.json"),
-            json!({
-                "schema": 1,
-                "af": { "path": af, "sha256": digest, "version": version }
-            })
-            .to_string(),
-        )
-        .expect("write isolated tools.lock.json");
-        *resolved.lock().expect("resolved lock") = Some((af, digest, version));
-    })
-    .await;
+    let h =
+        SandboxHarness::start_with_attach_and_setup(label, attach, |root, home_dir, data_dir| {
+            let (af, digest, version) = verified_af(root);
+            let state_root = home_dir.join(".local/state/agent-flow");
+            fs::create_dir_all(&state_root).expect("create isolated state root");
+            let path = blocked_provider_path(root);
+            set_test_af_exec_env(
+                data_dir.to_path_buf(),
+                Some(TestAfExecEnv {
+                    home_dir: home_dir.to_path_buf(),
+                    state_root,
+                    path,
+                    tmp_dir: root.to_path_buf(),
+                }),
+            );
+            fs::write(
+                data_dir.join("tools.lock.json"),
+                json!({
+                    "schema": 1,
+                    "af": { "path": af, "sha256": digest, "version": version }
+                })
+                .to_string(),
+            )
+            .expect("write isolated tools.lock.json");
+            *resolved.lock().expect("resolved lock") = Some((af, digest, version));
+        })
+        .await;
     let (af, digest, version) = resolved
         .into_inner()
         .expect("resolved lock")
@@ -76,14 +107,43 @@ async fn start_without_background_af(label: &str) -> (SandboxHarness, PathBuf, S
     start_pinned_harness(label, attach).await
 }
 
-fn reject_symlink_path(path: &Path, expect_dir: bool) {
-    let meta = fs::symlink_metadata(path)
-        .unwrap_or_else(|err| panic!("missing {}: {err}", path.display()));
+fn normalize_macos_system_prefix(path: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        for (link, real) in [("/tmp", "/private/tmp"), ("/var", "/private/var")] {
+            if let Ok(rest) = path.strip_prefix(link) {
+                return Path::new(real).join(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+fn reject_any_symlink_ancestor(path: &Path, expect_dir: bool) {
     assert!(
-        !meta.file_type().is_symlink(),
-        "path must not be a symlink: {}",
+        path.is_absolute(),
+        "path must be absolute: {}",
         path.display()
     );
+    let normalized = normalize_macos_system_prefix(path);
+    let mut cur = PathBuf::new();
+    for component in normalized.components() {
+        assert!(
+            !matches!(component, Component::ParentDir),
+            "path must not contain '..': {}",
+            path.display()
+        );
+        cur.push(component);
+        let meta = fs::symlink_metadata(&cur)
+            .unwrap_or_else(|err| panic!("missing {}: {err}", cur.display()));
+        assert!(
+            !meta.file_type().is_symlink(),
+            "path must not traverse a symlink: {}",
+            cur.display()
+        );
+    }
+    let meta = fs::symlink_metadata(&normalized)
+        .unwrap_or_else(|err| panic!("missing {}: {err}", normalized.display()));
     assert!(
         if expect_dir {
             meta.is_dir()
@@ -91,46 +151,12 @@ fn reject_symlink_path(path: &Path, expect_dir: bool) {
             meta.is_file()
         },
         "unexpected file type at {}",
-        path.display()
+        normalized.display()
     );
 }
 
-fn reject_parent_symlink(path: &Path) {
-    if let Some(parent) = path.parent()
-        && !matches!(parent.to_str(), Some("/" | "/tmp" | "/var"))
-    {
-        reject_symlink_path(parent, true);
-    }
-}
-
-fn reject_symlink_components_under(root: &Path, target: &Path) {
-    let base = if target.starts_with(root) {
-        Some(root.to_path_buf())
-    } else {
-        fs::canonicalize(root)
-            .ok()
-            .filter(|canon| target.starts_with(canon))
-    };
-    if let Some(mut cur) = base {
-        let rel = target.strip_prefix(&cur).expect("prefix checked");
-        for component in rel.components() {
-            cur.push(component);
-            let meta = fs::symlink_metadata(&cur)
-                .unwrap_or_else(|err| panic!("missing {}: {err}", cur.display()));
-            assert!(
-                !meta.file_type().is_symlink(),
-                "locked path component must not be a symlink: {}",
-                cur.display()
-            );
-        }
-    }
-    reject_parent_symlink(target);
-}
-
 fn isolated_state_root(h: &SandboxHarness) -> PathBuf {
-    env::var_os("AGENT_FLOW_STATE_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| h.home_dir.join(".local/state/agent-flow"))
+    h.home_dir.join(".local/state/agent-flow")
 }
 
 fn verified_af(dir: &Path) -> (PathBuf, String, String) {
@@ -149,12 +175,11 @@ fn verified_af(dir: &Path) -> (PathBuf, String, String) {
         "AGENT_FLOW_STATE_ROOT must be absolute: {}",
         state.display()
     );
-    reject_symlink_path(&state, true);
-    reject_parent_symlink(&state);
+    reject_any_symlink_ancestor(&state, true);
     let lock_path = state.join("tools.lock.json");
-    reject_symlink_path(&lock_path, false);
+    reject_any_symlink_ancestor(&lock_path, false);
     let path = resolve_af_executable_with_env(&state, None, None, None).expect("locked af.path");
-    reject_symlink_components_under(&state, &path);
+    reject_any_symlink_ancestor(&path, false);
     let lock: Value = serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
     let bytes = fs::read(&path).expect("read pinned af");
     let digest = format!("{:x}", Sha256::digest(&bytes));
@@ -174,18 +199,14 @@ fn verified_af(dir: &Path) -> (PathBuf, String, String) {
     (copy, digest, version.to_owned())
 }
 
-fn cleanup_project(h: &SandboxHarness, id: &str) {
-    let af = h.root.join("af");
-    run(h, &af, &["project", "remove", id], 0);
-}
-
 fn run(h: &SandboxHarness, program: impl AsRef<OsStr>, args: &[&str], code: i32) -> String {
     let output = command_std_without_git_env(program)
         .env_clear()
         .env("HOME", &h.home_dir)
+        .env("XDG_STATE_HOME", h.home_dir.join(".local/state"))
         .env("AGENT_FLOW_STATE_ROOT", isolated_state_root(h))
         .env("TMPDIR", &h.root)
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", blocked_provider_path(&h.root))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_ALLOW_PROTOCOL", "file")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -640,7 +661,6 @@ async fn desk_reconcile_limits_project_selectors_to_registered_repositories() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
     assert_eq!(response["error"]["code"], "invalid_request");
     assert_eq!(count_af_calls(&h.data_dir), before);
-    cleanup_project(&h, &id);
     h.shutdown().await;
 }
 
@@ -683,7 +703,6 @@ async fn desk_reconcile_matches_aliases_once_and_rejects_duplicate_registered_ro
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
     assert_eq!(count_af_calls(&h.data_dir), before);
-    cleanup_project(&h, &id);
     h.shutdown().await;
 }
 
@@ -707,7 +726,6 @@ async fn desk_diagnostics_argv_reads_pinned_board() {
         assert!(board["cards"].is_array(), "{board}");
         af_call_after(&h.data_dir, calls_before, &json!(["status", "--board"]));
     }
-    cleanup_project(&h, &id);
     h.shutdown().await;
 }
 
@@ -1354,7 +1372,6 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
         "stale/forged projection rows absent from real pinned af ledger must produce 0 write CLI calls"
     );
 
-    cleanup_project(&h, &project_id);
     h.shutdown().await;
 }
 
@@ -1483,6 +1500,5 @@ async fn pinned_kit_refuses_review_policy_writes_as_kit_too_old_without_af_revie
         snapshot["capabilities"]["items"]["af.parallel_review"],
         json!({"state":"unavailable","reason":"disabled"})
     );
-    cleanup_project(&h, &id);
     h.shutdown().await;
 }

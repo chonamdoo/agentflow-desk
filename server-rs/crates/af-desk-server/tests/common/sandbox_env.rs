@@ -163,11 +163,15 @@ pub fn populate_posix_allowlist_bin(bin_dir: &Path) {
     }
 }
 
-struct TempRootGuard(PathBuf);
+struct TempRootGuard {
+    root: PathBuf,
+    data_dir: PathBuf,
+}
 
 impl Drop for TempRootGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        af_desk_server::features::af_cli::cli::set_test_af_exec_env(self.data_dir.clone(), None);
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -289,6 +293,10 @@ impl SandboxHarness {
             root.join("bin"),
             root.join("repo"),
         );
+        let root_guard = TempRootGuard {
+            root: root.clone(),
+            data_dir: data_dir.clone(),
+        };
         for dir in [&lock_home, &data_dir, &home_dir, &repo_dir] {
             fs::create_dir_all(dir).expect("create sandbox subdir");
         }
@@ -339,7 +347,7 @@ impl SandboxHarness {
             exec_env,
             attach,
             server: Some(server),
-            _root_guard: TempRootGuard(root),
+            _root_guard: root_guard,
         }
     }
 

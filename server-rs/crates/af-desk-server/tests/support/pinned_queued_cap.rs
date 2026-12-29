@@ -26,8 +26,9 @@ impl Repo {
         let output = command_std_without_git_env(&self.af)
             .env_clear()
             .env("HOME", &self.h.home_dir)
+            .env("XDG_STATE_HOME", self.h.home_dir.join(".local/state"))
             .env("TMPDIR", &self.h.root)
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", blocked_provider_path(&self.h.root))
             .env("AGENT_FLOW_STATE_ROOT", &self.state_root)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .current_dir(&self.path)
@@ -241,6 +242,12 @@ async fn desk_records_a_queued_start_again_when_the_cap_was_lowered() {
     repo.screen_start("lost", "claude").await;
     assert_eq!(repo.recorded("lost").len(), 2);
     assert_ne!(repo.card("lost")["card_state"], "CANCELLED");
+    let board = repo.board();
+    assert_eq!(
+        board["project"]["state_root"],
+        json!(repo.state_root),
+        "queue scenario must use isolated per-test state root"
+    );
     let calls = read_af_calls(&repo.h.data_dir);
     assert!(!calls.is_empty(), "expected recorded af calls");
     let expected_exe = repo.af.display().to_string();
@@ -258,21 +265,5 @@ async fn desk_records_a_queued_start_again_when_the_cap_was_lowered() {
         }),
         "expected at least one af start call: {calls:?}"
     );
-    let board = repo.board();
-    for request in board["requests"].as_array().into_iter().flatten() {
-        if let Some(req_id) = request["request_id"].as_str()
-            && request["state"] != "cancelled"
-        {
-            repo.af(&["abort", "--request", req_id]);
-        }
-    }
-    for run in board["runs"].as_array().into_iter().flatten() {
-        if let Some(run_id) = run["run"].as_str()
-            && run["desired"] == "live"
-        {
-            repo.af(&["abort", "--run", run_id]);
-        }
-    }
-    repo.af(&["project", "remove", "."]);
     repo.h.shutdown().await;
 }

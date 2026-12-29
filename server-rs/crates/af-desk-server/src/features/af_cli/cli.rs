@@ -42,6 +42,8 @@ use crate::af_exec::{
     read_effective_af_env, read_env_var_opt, redact_error_message, resolve_af_launch,
     resolve_explicit_state_root_with_env, run_af_with_launch, verify_locked_executable,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::af_exec::{TestAfExecEnv, set_test_af_exec_env};
 pub use crate::af_exec::{invoke_af_with_options, invoke_af_with_options_and_stdin};
 use crate::batch1_context::db_error_response;
 pub use crate::capability::FeatureSupport;
@@ -2741,6 +2743,8 @@ pub async fn spawn_af_streaming(
     .await?;
     let exe_str = launch.exe_path.display().to_string();
     let mut cmd = Command::new(&launch.exe_path);
+    #[cfg(any(test, feature = "test-support"))]
+    crate::af_exec::apply_test_af_exec_env(&mut cmd, Some(home_dir));
     cmd.args(argv)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -3632,6 +3636,8 @@ pub async fn spawn_af_supervised(
     .await?;
     let exe_str = exe_path.display().to_string();
     let mut cmd = Command::new(&exe_path);
+    #[cfg(any(test, feature = "test-support"))]
+    crate::af_exec::apply_test_af_exec_env(&mut cmd, Some(spawn.home_dir));
     cmd.args(spawn.argv)
         .current_dir(spawn.cwd)
         .stdin(Stdio::null())
