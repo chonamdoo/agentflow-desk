@@ -63,6 +63,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -76,6 +78,8 @@ import com.agentflow.mobile.core.model.LiveSurfaceConstants
 import com.agentflow.mobile.core.model.LiveSurfaceControlOwner
 import com.agentflow.mobile.core.model.LiveSurfaceKey
 import com.agentflow.mobile.core.model.LiveSurfaceKind
+import com.agentflow.mobile.core.model.LiveSurfaceState
+import com.agentflow.mobile.core.model.formatLiveSurfaceDisplayName
 import com.agentflow.mobile.core.model.formatLiveSurfaceTime
 import com.agentflow.mobile.core.model.liveSurfaceKindLabel
 import com.agentflow.mobile.viewmodel.LiveSurfaceUiState
@@ -190,6 +194,7 @@ internal fun LiveSurfaceMirrorOverlay(
     onOpenKind: (LiveSurfaceKind) -> Unit = {},
     onOpenPicker: (() -> Unit)? = null,
     onStopSurface: ((String) -> Unit)? = null,
+    onShutdownDevice: ((String) -> Unit)? = null,
     decodeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     if (!state.isOpen || state.activeSurface == null) return
@@ -218,6 +223,7 @@ internal fun LiveSurfaceMirrorOverlay(
             onOpenKind = onOpenKind,
             onOpenPicker = onOpenPicker,
             onStopSurface = onStopSurface,
+            onShutdownDevice = onShutdownDevice,
             decodeDispatcher = decodeDispatcher,
         )
     }
@@ -244,13 +250,21 @@ internal fun LiveSurfaceMirrorContent(
     onOpenKind: (LiveSurfaceKind) -> Unit = {},
     onOpenPicker: (() -> Unit)? = null,
     onStopSurface: ((String) -> Unit)? = null,
+    onShutdownDevice: ((String) -> Unit)? = null,
     decodeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     val active = state.activeSurface ?: return
+    val displayLabel = formatLiveSurfaceDisplayName(active.displayName)
     val tokens = AgentFlowTokens.colors
     var switcherOpen by remember(active.surfaceId) { mutableStateOf(false) }
     var moreOpen by remember(active.surfaceId) { mutableStateOf(false) }
+    var confirmPowerOff by remember(active.surfaceId) { mutableStateOf(false) }
     var isRotated by remember(active.surfaceId) { mutableStateOf(false) }
+    LaunchedEffect(active.surfaceId, active.state, state.isDisconnected) {
+        if (state.isDisconnected || active.state == LiveSurfaceState.ERROR || active.state == LiveSurfaceState.ENDED) {
+            confirmPowerOff = false
+        }
+    }
     var textFieldValue by remember(active.surfaceId) {
         mutableStateOf(TextFieldValue(state.textInputDraft, TextRange(state.textInputDraft.length)))
     }
@@ -269,8 +283,11 @@ internal fun LiveSurfaceMirrorContent(
     val sensitiveRedacted = state.sensitiveRedacted ||
         active.reasonCode == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN
     val canControlNow = state.canSendControlInput
+    val isStarting = active.state == LiveSurfaceState.STARTING
+    val isBootFailed = active.state == LiveSurfaceState.ERROR &&
+        (active.reasonCode == "boot_timeout" || active.reasonCode == "boot_failed")
     val canInteract = !state.controlBlocked && active.canControl &&
-        !state.isDisconnected && !state.isReconnecting
+        !isStarting && !state.isDisconnected && !state.isReconnecting
     val showHome = canInteract && active.actions.home
     val showBack = canInteract && active.actions.back && active.kind != LiveSurfaceKind.IOS
     val showRecents = canInteract && active.actions.swipe &&
@@ -361,7 +378,7 @@ internal fun LiveSurfaceMirrorContent(
                                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                             ) {
                                 Text(
-                                    text = active.displayName,
+                                    text = displayLabel,
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = tokens.fg,
                                     textAlign = TextAlign.Center,
@@ -386,7 +403,7 @@ internal fun LiveSurfaceMirrorContent(
                             ) {
                                 state.surfaces.forEach { item ->
                                     DropdownMenuItem(
-                                        text = { Text(item.displayName, color = tokens.fg) },
+                                        text = { Text(formatLiveSurfaceDisplayName(item.displayName), color = tokens.fg) },
                                         trailingIcon = if (item.surfaceId == active.surfaceId) {
                                             {
                                                 Icon(
@@ -565,7 +582,7 @@ internal fun LiveSurfaceMirrorContent(
                                 if (!state.isReadOnly && onStopSurface != null) {
                                     HorizontalDivider(color = tokens.line)
                                     DropdownMenuItem(
-                                        text = { Text("기기 종료", color = tokens.failed) },
+                                        text = { Text("미러링 종료", color = tokens.failed) },
                                         leadingIcon = {
                                             Icon(
                                                 imageVector = DsIcons.Close,
@@ -581,6 +598,20 @@ internal fun LiveSurfaceMirrorContent(
                                         modifier = Modifier.testTag("live-surface-action-stop"),
                                     )
                                 }
+                                if (!state.isReadOnly &&
+                                    !isStarting &&
+                                    active.shutdownTargetId != null &&
+                                    onShutdownDevice != null
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("기기 전원 끄기", color = tokens.failed) },
+                                        onClick = {
+                                            moreOpen = false
+                                            confirmPowerOff = true
+                                        },
+                                        modifier = Modifier.testTag("live-surface-action-power-off"),
+                                    )
+                                }
                             }
                         }
                     }
@@ -589,11 +620,16 @@ internal fun LiveSurfaceMirrorContent(
                 if (state.isReconnecting || state.isDisconnected) {
                     val lastFrameSuffix = formatLiveSurfaceTime(state.lastFrameAt)
                         ?.let { " · 마지막 화면 $it" }.orEmpty()
+                    val retryAction = if (isBootFailed && onOpenPicker != null) onOpenPicker else onReconnect
                     NaraNote(
-                        title = if (state.isReconnecting) "다시 연결하는 중" else "연결이 끊겼어요",
+                        title = when {
+                            isBootFailed -> "기기를 켜지 못했어요"
+                            state.isReconnecting -> "다시 연결하는 중"
+                            else -> "연결이 끊겼어요"
+                        },
                         reason = (state.errorMessage ?: "화면 연결 상태를 확인해 주세요.") + lastFrameSuffix,
-                        actionLabel = "다시 연결",
-                        onAction = onReconnect,
+                        actionLabel = if (isBootFailed && onOpenPicker != null) "다시 선택" else "다시 연결",
+                        onAction = retryAction,
                         isError = state.isDisconnected,
                         modifier = Modifier
                             .padding(horizontal = AgentFlowSpacing.s3u)
@@ -751,7 +787,7 @@ internal fun LiveSurfaceMirrorContent(
                                 val unrotH = with(density) { (bh * fitScale).toDp() }
                                 Image(
                                     bitmap = currentBitmap.asImageBitmap(),
-                                    contentDescription = "${active.displayName} 화면",
+                                    contentDescription = "$displayLabel 화면",
                                     contentScale = ContentScale.FillBounds,
                                     modifier = Modifier
                                         .requiredSize(unrotW, unrotH)
@@ -761,7 +797,7 @@ internal fun LiveSurfaceMirrorContent(
                             } else {
                                 Image(
                                     bitmap = currentBitmap.asImageBitmap(),
-                                    contentDescription = "${active.displayName} 화면",
+                                    contentDescription = "$displayLabel 화면",
                                     contentScale = ContentScale.Fit,
                                     modifier = Modifier.fillMaxSize().testTag("live-surface-frame-image"),
                                 )
@@ -770,9 +806,15 @@ internal fun LiveSurfaceMirrorContent(
                             Text(
                                 text = when {
                                     state.openingKind != null -> "${liveSurfaceKindLabel(state.openingKind)} 여는 중…"
+                                    isStarting -> if (active.displayName.startsWith("avd:")) {
+                                        "가상 기기를 창 없이 켜는 중…"
+                                    } else {
+                                        "기기를 켜는 중…"
+                                    }
                                     sensitiveRedacted -> "가려 둔 화면이에요"
                                     deviceLocked -> "잠금이 풀리면 다시 보여요"
                                     state.isReconnecting -> "다시 연결하는 중…"
+                                    isBootFailed -> "기기를 켜지 못했어요"
                                     state.isDisconnected -> "연결이 끊겼어요"
                                     state.isPaused -> "화면이 잠시 멈췄어요"
                                     else -> "화면을 불러오는 중…"
@@ -813,7 +855,7 @@ internal fun LiveSurfaceMirrorContent(
                                 textFieldValue = next
                                 onEditTextDraft(next.text)
                             },
-                            label = { Text("${active.displayName}에 넣을 글") },
+                            label = { Text("${displayLabel}에 넣을 글") },
                             singleLine = true,
                             modifier = Modifier.weight(1f).testTag("live-surface-text-input"),
                         )
@@ -876,12 +918,32 @@ internal fun LiveSurfaceMirrorContent(
                         SecondaryActionButton(
                             label = if (isLocalOwner) "돌려주기" else "넘겨받기",
                             onClick = if (isLocalOwner) onReleaseControl else onClaimControl,
-                            enabled = !state.isDisconnected && !state.isReconnecting,
+                            enabled = !isStarting && !state.isDisconnected && !state.isReconnecting,
                             modifier = Modifier.testTag("live-surface-control-toggle"),
                         )
                     }
                 }
             }
+        }
+        if (confirmPowerOff && active.shutdownTargetId != null && onShutdownDevice != null) {
+            NaraAlert(
+                spec = NaraAlertSpec(
+                    title = "기기 전원을 끌까요?",
+                    body = "$displayLabel 전원을 끄면 이 컴퓨터에서 같은 기기를 보는 다른 작업도 끊겨요.",
+                    confirmLabel = "전원 끄기",
+                    cancelLabel = "취소",
+                    onConfirm = {
+                        confirmPowerOff = false
+                        onShutdownDevice(active.surfaceId)
+                    },
+                    onDismiss = { confirmPowerOff = false },
+                ),
+                onConfirm = {
+                    confirmPowerOff = false
+                    onShutdownDevice(active.surfaceId)
+                },
+                onDismiss = { confirmPowerOff = false },
+            )
         }
     }
 
