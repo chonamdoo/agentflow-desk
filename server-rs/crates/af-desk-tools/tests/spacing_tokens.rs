@@ -143,6 +143,11 @@ fn changing_single_source_value_propagates_to_all_four_platforms_and_fails_check
         android.contains("val s8u = 52.dp"),
         "android missing 52.dp:\n{android}"
     );
+    assert_eq!(
+        android.matches("val zero = 0.dp").count(),
+        1,
+        "android must emit zero once:\n{android}"
+    );
     assert!(
         ios.contains("static let u8: CGFloat = 52"),
         "ios missing 52:\n{ios}"
@@ -186,6 +191,16 @@ fn manual_override_in_any_platform_wiring_file_fails_check() {
             GPUI_WIRING_REL,
             "pub const SPACE_SCALE: [f32; generated_spacing::SPACE_SCALE.len()] = generated_spacing::SPACE_SCALE;",
             "pub const SPACE_SCALE: [f32; 13] = [0.0; 13];",
+        ),
+        (
+            ANDROID_WIRING_REL,
+            "val zero = GeneratedAgentFlowSpacing.zero",
+            "",
+        ),
+        (
+            ANDROID_WIRING_REL,
+            "val zero = GeneratedAgentFlowSpacing.zero",
+            "val zero = 0.dp",
         ),
         (
             ANDROID_WIRING_REL,
@@ -302,6 +317,15 @@ fn invalid_spec_missing_required_symbol_half_step_mismatch_and_cli_flags_fail_cl
         load_spec(&bad_source)
             .expect_err("misaligned full-step px must fail")
             .contains("multiple of base_unit_px")
+    );
+
+    let reserved_zero = valid_raw.replace("\"kotlin\": \"s3u\",", "\"kotlin\": \"zero\",");
+    assert_ne!(reserved_zero, valid_raw);
+    fs::write(&bad_source, &reserved_zero).expect("write reserved kotlin zero ident");
+    assert!(
+        load_spec(&bad_source)
+            .expect_err("kotlin ident zero must fail")
+            .contains("reserved for the shared zero spacing token")
     );
 
     let bad_base = valid_raw.replace("\"base_unit_px\": 4,", "\"base_unit_px\": 3,");

@@ -133,19 +133,24 @@ sh tools/lint-diff.sh --staged
   python3 -c 'import runpy; runpy.run_path("tools/dev-check.py")["print_metrics_summary"](days=7)'
   ```
 
-저장소 루트에서 아래 명령을 사용합니다. 서로 다른 터미널에서 독립적인 Rust와 웹 시험을 함께 실행할 때 양쪽에 `--parallel`을 붙입니다.
+저장소 루트에서 아래 명령을 사용합니다. 기기가 필요 없는 독립 선별 검사(범위 지정 Rust, 웹, Android 단위 시험, iOS 패키지 시험)를 함께 실행할 때는 양쪽에 `--parallel --wait 60`을 붙입니다.
 
 ```sh
-python3 tools/dev-check.py --parallel server -p af-protocol --test a2ui_express_contract
-python3 tools/dev-check.py --parallel web test/browser-viewport.test.ts
-python3 tools/dev-check.py android :core:designsystem:testDebugUnitTest
-python3 tools/dev-check.py ios
+python3 tools/dev-check.py --parallel --wait 60 server -p af-protocol --test a2ui_express_contract
+python3 tools/dev-check.py --parallel --wait 60 web test/browser-viewport.test.ts
+python3 tools/dev-check.py --parallel --wait 60 android :core:designsystem:testDebugUnitTest
+python3 tools/dev-check.py --parallel --wait 60 ios
 python3 tools/dev-check.py server --workspace
 python3 tools/dev-check.py changed
 python3 tools/dev-check.py changed main
 python3 tools/dev-check.py changed-full
 python3 tools/dev-check.py changed-full main
 ```
+
+- 기기 없는 Android·iOS 선별 검사에 `--parallel`을 빼면 단독 실행으로 입장합니다. 실측(Rust `1.101.0`)에서 이 경우 병렬 GPUI·서버 선별이 120초 이상 대기했고, 단독 전체 시험 입장도 60초에 `admission` 만료됐습니다.
+- `--parallel --wait 60`은 기기·공유 자원을 쓰지 않는 독립 선별 검사에만 붙입니다(`server`/`gpui`의 `--lib`·글로브 없는 `--test`, `server-check`의 명시적 `-p`/`--package`, `web`/`web-shared`, 기기·설치·`cAT` 인수가 없는 `android`, `swift test` 패키지 시험인 `ios`).
+- 기존 슬롯(Rust 최대 4건·별도 `client` 최대 2건), 메모리 압력(`pressure() == 1`일 때만 공유 입장), 경로 경합(`CARGO_TARGET_DIR`·작업 폴더별 플랫폼 잠금, `ios`는 작업 폴더가 달라도 전체 1건 직렬화) 규칙은 그대로 유지합니다.
+- 기기·에뮬레이터(`connected`·`deviceCheck`·`allDevicesCheck`·`install`·`uninstall`·`cAT`), 외부 포트·서버·공유 캐시, 전체 서버 시험(`server --workspace`, `changed-full`, `bash tools/server-tests.sh`)은 단독 실행합니다.
 
 - `changed`는 작업 중에 씁니다. 기준 브랜치(기본 `origin/main`)와 작업 트리 사이에서 바뀐 파일을 보고, 관련 클라이언트 시험과 바뀐 기능의 서버 시험만 순서대로 실행합니다. 첫 실패에서 멈춥니다. 전체 시험은 병합 직전에 묶음당 한 번 돌립니다. 다른 기능이 깨진 것은 병합 직전에야 드러납니다.
   - `server-rs/`가 바뀌지 않으면 서버 명령을 돌리지 않습니다.
@@ -185,6 +190,7 @@ python3 tools/dev-check.py changed-full main
 - 기본값은 단독 실행입니다. 병렬 실행은 메모리 압력이 정상일 때 Rust 그룹(서버·GPUI) 여러 건과 클라이언트 그룹(Android·iOS·웹) 두 건까지 허용합니다. 클라이언트 그룹에서는 같은 작업 폴더의 같은 플랫폼(`web`·`web-shared`는 `web`으로 묶음)을 한 번에 한 건만 실행합니다. `ios`는 작업 폴더가 달라도 한 건만 실행합니다. macOS의 `swift test`가 사용자 계정에 하나뿐인 `UserDefaults.standard`를 함께 쓰기 때문입니다. 병렬 Rust 실행은 해석된 `CARGO_TARGET_DIR`(기본 `<워크스페이스>/target`) 경로별 잠금을 잡아 같은 빌드 폴더의 동시 실행을 직렬화합니다. `changed`는 단계별로 병렬 가능 여부를 판단해 클라이언트 그룹(`connected`·`deviceCheck`·`allDevicesCheck`·`install`·`uninstall`·`cAT` 제외), `-p`/`--package`로 범위를 지정한 `server-check`, `--lib`로 범위를 지정한 `server`는 병렬 실행하고, 통합 시험(`--test`)·전체 `server`·`gpui`·`changed-full`은 단독 실행합니다. Rust 동시 실행 수는 CPU 4개와 메모리 10GB당 하나이며 시스템 몫 8GB를 먼저 빼고, 최소 2건입니다(CPU 18개·메모리 48GB 장비에서 4건). 압력이 높으면 실행 중인 다른 작업이 모두 끝난 뒤에 들어갑니다. 들어간 뒤에는 자리를 나누므로, 압력이 정상으로 돌아오면 다음 실행이 바로 함께 돕니다. 근거: `af-desk-server`를 처음부터 빌드할 때 프로세스 하나의 최대 RSS는 9.2GB였고, 작업자 13개가 시험하는 동안 10초마다 잰 컴파일러 전체 RSS 합계는 최대 14.6GB였으며, 두 건만 허용했을 때 29회 실행의 평균 CPU 사용은 18개 중 1.6개였습니다. 작업 트리마다 `CARGO_TARGET_DIR`을 따로 두세요. 같은 폴더를 쓰면 Cargo 잠금에서 다시 기다립니다. 압력을 조회할 수 없으면 끝날 때까지 단독 실행합니다. 단독 실행이 공용 잠금을 기다리는 동안 다른 그룹의 새 시험도 기다립니다.
 - macOS에서 `gpui`가 관찰 패치를 적용할 때는 임시 폴더 대신 `experiments/desk-gpui/target/dev-check-gpui-observe` 고정 경로를 써서 두 번째 실행부터 바뀐 것만 다시 빌드합니다. 매번 같은 부모 폴더의 임시 자리에 패치 결과를 만든 뒤 기존 고정 폴더와 이름·종류·내용·심볼릭 링크 대상이 완전히 같으면 고정 폴더를 그대로 두고(파일 시각 유지) 임시 자리를 지우며, 다르거나 없으면 교체합니다. 고정 경로나 `experiments/desk-gpui/target`이 심볼릭 링크이면 거절하고, 같은 작업 폴더에서는 `dev-check-gpui-observe.lock`으로 동시 사용을 막습니다. `tools/gallery-gate.sh`의 `target/gallery/gpui-observe`와는 분리되어 있습니다.
 - Rust 실행에서는 `CARGO_INCREMENTAL` 값을 지우고 `sccache`가 켜질 때 `CARGO_PROFILE_DEV_INCREMENTAL=false`·`CARGO_PROFILE_TEST_INCREMENTAL=false`·`CARGO_PROFILE_DEV_CODEGEN_UNITS=256`·`CARGO_PROFILE_TEST_CODEGEN_UNITS=256`을 기본값으로 적용해 외부 크레이트를 비증분 캐시합니다. 단일 크레이트 편집 루프에서 `AF_LEAF_INCREMENTAL=1`을 켜면 명시적 `-p`/`--package` 대상에만 `--config profile.{dev,test}.package."<pkg>".incremental=true`를 적용해 의존성은 `sccache`에 남긴 채 리프만 증분 빌드합니다(`af-desk-server --lib` 단일 편집 재빌드 실측 `17.36s -> 1.66s`). 같은 폴더라도 작업 트리 경로가 바뀌면 증분 캐시를 쓰지 못하므로 다른 작업 트리의 `target`을 복사하거나 나눠 쓰지 마세요.
+- GPUI `desk-gpui` 증분 예외: `experiments/desk-gpui/Cargo.toml`은 워크스페이스 기본 프로파일(`debug = "line-tables-only"`, `codegen-units = 256`)과 별도로 `[profile.dev.package.desk-gpui]`·`[profile.test.package.desk-gpui]`에 `incremental = true`·`debug = 0`을 고정합니다(`#4469`). `desk-gpui`는 `AF_LEAF_INCREMENTAL=1` 없이도 증분 빌드되어 `sccache` 대신 작업 트리별 `target`을 재사용하며, 트레이드오프로 `desk-gpui` 프레임의 디버그 줄번호·심볼이 생략됩니다(줄번호가 필요한 진단에서는 해당 패키지 프로파일의 `debug`를 잠시 `"line-tables-only"`로 올려 확인합니다).
 - Rust 작업(`server`·`server-check`·`gpui`·`build`)에서 `PATH`에 `sccache`가 있고 호출자가 `RUSTC_WRAPPER`를 지정하지 않았으면 `CARGO_BUILD_INCREMENTAL`을 비우고 `RUSTC_WRAPPER=<sccache 경로>`, `CARGO_PROFILE_DEV_INCREMENTAL=false`, `CARGO_PROFILE_TEST_INCREMENTAL=false`, `CARGO_PROFILE_DEV_CODEGEN_UNITS=256`, `CARGO_PROFILE_TEST_CODEGEN_UNITS=256`(호출자 값이 있으면 유지)을 설정합니다. `AF_SCCACHE_OFF=1`·`AFDESK_B_OFF=1`·`AF_B_OFF=1`이면 `sccache`를 끄고, 호출자가 `RUSTC_WRAPPER`를 지정하지 않았을 때만 `RUSTC_WRAPPER=""`로 덮어 `~/.cargo/config.toml` 우회를 막습니다(명시적 래퍼는 보존). `AF_RUST_NIGHTLY=1`(선택 `AF_RUST_NIGHTLY_TOOLCHAIN`, 기본 `nightly`, 기본 꺼짐)은 비릴리스 편집 루프에서 host 일치 nightly 툴체인을 확인해(미설치·충돌 시 fail-closed) `+<tc>`와 `-Zthreads=<min(jobs, 8)>`를 붙입니다.
 - `server` 또는 `server-check`가 `af-desk-server`를 고르면 실행기가 `--features af-desk-server/test-support`를 붙입니다. Cargo를 직접 부를 때는 `-p af-desk-server --features test-support`로 부르세요. 빠뜨리면 `af-test-support-guard`가 컴파일을 멈춥니다. 편집기의 rust-analyzer에는 `rust-analyzer.cargo.features`를 `["af-desk-server/test-support"]`로 설정하세요. 라이브러리를 두 번 컴파일하지 않으면서, 시험이 운영용 프로바이더 경로로 빌드되는 것을 막는 장치입니다.
 - 작업 트리는 `~/.agentflow-worktrees/<이름>`처럼 재부팅해도 남는 곳에 만드세요. macOS는 재부팅할 때 `/tmp`를 비우므로 커밋하지 않은 변경도 사라집니다.
@@ -224,7 +230,7 @@ bash tools/server-tests.sh verify
 - `nested`에는 이미 만든 시험 실행 파일 목록(`server.binaries.json`, `other.binaries.json`)을 `AFDESK_TEST_BINARIES`에 `:`로 이어 넘깁니다. `server` 빌드가 실패하면 `other.binaries.json`만 넘깁니다.
 - `run`은 첫 빌드 전에 작업 폴더의 git tree 해시를 계산해 `nested`에만 `AFDESK_TEST_BINARIES_TREE`로 넘깁니다. 무시 규칙에 걸리지 않는 새 파일은 `git add`하지 않아도 해시에 들어갑니다. index 복사본과 임시 객체 폴더를 써서 진짜 index와 작업 폴더는 바꾸지 않습니다. 계산에 실패하면 빌드 전에 실패합니다.
 - `nested` 시험이 부르는 `cargo`는 `target/nested`를 씁니다. 처음 한 번은 의존성까지 새로 빌드합니다. `target/plain`도 같습니다.
-- `run`은 시험 전에 `desk-skills`, `af-journey-runner`, `qa-node`를 만들어 임시 폴더에 복사하고 `AFDESK_DESK_SKILLS_BIN`, `AFDESK_JOURNEY_RUNNER_BIN`, `AFDESK_QA_NODE_BIN`으로 시험에 넘깁니다. 이미 값이 있으면 그 파일을 씁니다.
+- `run`은 시험 전에 `desk-skills`, `af-journey-runner`, `qa-node`, `af-skill-eval-loop`를 만들어 임시 폴더에 복사하고 `AFDESK_DESK_SKILLS_BIN`, `AFDESK_JOURNEY_RUNNER_BIN`, `AFDESK_QA_NODE_BIN`, `AF_SKILL_EVAL_LOOP_BIN`으로 시험에 넘깁니다. 이미 값이 있으면 그 파일을 씁니다.
 - 시험 중에 `cargo`를 부르는 `settings_effect_gate`, `release_audit_gate`, `prebuilt_test_binaries`는 `nested`에서 실행하고, 결과는 `junit-nested.xml`에 남깁니다. 시험이 쓰는 실행 파일이 새로 필요하면 `tools/server-tests.sh`의 `TEST_BINS`에 추가하고 시험은 환경 변수로 받으세요.
 - `af-desk-server`에 `test-support` 말고 다른 기능을 켜는 시험 줄(다른 패키지는 `--features`가 있는 줄)은 다른 시험과 기능이 섞이지 않게 `nested` 뒤에서 `cargo test`로 한 줄씩 따로 돌립니다. 실행한 시험이 0건이면 실패하고, `list`와 `verify`에도 `[features: …]`로 나옵니다.
 - `af-desk-server`와 `af-desk-db`의 통합 시험 파일은 각 크레이트의 `tests/suite/all.rs`에 적은 대로 실행 파일 하나(`all`)에 합쳐 빌드합니다. `af-desk-server`는 목록에 없는 파일을 따로 빌드하고 `cargo test --test <파일>`을 그대로 씁니다. `af-desk-db`는 `autotests = false`로 `all` 단일 바이너리만 빌드하므로 `cargo test -p af-desk-db --test all -- <모듈>::`으로 돌리고, 새 `--exact` 시험 파일을 추가하려면 `server-rs/crates/af-desk-db/Cargo.toml`의 `[[test]]` 항목과 `tools/check-adr-ci.sh`의 `--test <이름>`을 함께 추가해야 합니다.

@@ -245,7 +245,7 @@ struct SettingsHub: View {
     let appUpdates: AppUpdateStore?
     let isOnline: Bool
     let hasHostCliUpdate: Bool
-    @State private var query = ""
+    @State private var query: String
     @State private var page: DeskPreference?
     @State private var secondaryPage: DeskPreference?
     @State private var loader = SettingsModelLoader()
@@ -262,7 +262,8 @@ struct SettingsHub: View {
         initialPage: DeskPreference? = nil,
         appUpdates: AppUpdateStore? = nil,
         isOnline: Bool = true,
-        hasHostCliUpdate: Bool = false
+        hasHostCliUpdate: Bool = false,
+        initialQuery: String = ""
     ) {
         self.settings = settings
         self.router = router
@@ -271,6 +272,7 @@ struct SettingsHub: View {
         self.hasHostCliUpdate = hasHostCliUpdate
         self.initialPage = initialPage
         _page = State(initialValue: initialPage)
+        _query = State(initialValue: initialQuery)
     }
 
     private var deviceUpdateDotLabel: String? {
@@ -348,6 +350,7 @@ struct SettingsHub: View {
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     #endif
+                    .padding(.vertical, AgentFlowSpace.u1)
                     .focused($searchFocused)
                     .submitLabel(.search)
                     .onSubmit {
@@ -371,7 +374,7 @@ struct SettingsHub: View {
             }
             .padding(.leading, AgentFlowSpace.u3)
             .padding(.trailing, query.isEmpty ? AgentFlowSpace.u3 : AgentFlowSpace.u1)
-            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, maxHeight: AgentFlowComponentSize.composerButton)
+            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
             .background(palette.s1, in: Capsule(style: .continuous))
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u1)
@@ -597,14 +600,16 @@ struct SettingsHub: View {
                     .frame(width: AgentFlowComponentSize.iconLg, height: AgentFlowComponentSize.iconLg)
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text(title)
-                        .font(.system(size: AgentFlowLegacySpace.v15, weight: .regular))
+                        .font(AgentFlowFont.ui.weight(.regular))
                         .foregroundStyle(palette.fg2)
-                        .lineLimit(1)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(2)
                     if let cleanSubtitle, !cleanSubtitle.isEmpty {
                         Text(cleanSubtitle)
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
-                            .lineLimit(1)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(2)
                             .truncationMode(.tail)
                     }
                 }
@@ -618,6 +623,7 @@ struct SettingsHub: View {
             }
             .padding(.leading, AgentFlowSpace.u6)
             .padding(.trailing, AgentFlowSpace.u4)
+            .padding(.vertical, AgentFlowSpace.u2)
             .frame(maxWidth: .infinity, minHeight: cleanSubtitle?.isEmpty == false ? 56 : AgentFlowComponentSize.controlLg, alignment: .leading)
             .contentShape(Rectangle())
         }

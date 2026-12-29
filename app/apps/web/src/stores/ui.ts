@@ -16,6 +16,11 @@ export interface ReviewTarget {
   provider: string | null;
 }
 
+export interface VisibleQuestion {
+  sessionId: string;
+  requestId: string;
+}
+
 interface UiState {
   paletteOpen: boolean;
   paletteReturnFocus: HTMLElement | null;
@@ -35,6 +40,8 @@ interface UiState {
   sidebarFilterPending: boolean;
   /** Where the composer on screen is (toasts are lifted clear of it), or null without one. */
   composerBounds: ComposerBounds | null;
+  questionBounds: ComposerBounds | null;
+  visibleQuestion: VisibleQuestion | null;
   setPaletteOpen: (open: boolean, returnFocusTarget?: HTMLElement | null) => void;
   clearPaletteReturnFocus: () => void;
   /** Open the handoff dialog for a session, optionally with a provider chosen; null closes it. */
@@ -51,6 +58,8 @@ interface UiState {
   setMobileSubpageOpen: (open: boolean) => void;
   setSidebarFilterPending: (pending: boolean) => void;
   setComposerBounds: (bounds: ComposerBounds | null) => void;
+  setQuestionBounds: (bounds: ComposerBounds | null) => void;
+  setVisibleQuestion: (target: VisibleQuestion | null) => void;
 }
 
 const sameBounds = (a: ComposerBounds | null, b: ComposerBounds | null) =>
@@ -96,6 +105,8 @@ export const useUiStore = create<UiState>()((set, get) => ({
   mobileSubpageOpen: false,
   sidebarFilterPending: false,
   composerBounds: null,
+  questionBounds: null,
+  visibleQuestion: null,
   setPaletteOpen: (paletteOpen, returnFocusTarget) => {
     if (paletteOpen && !get().paletteOpen) {
       set({
@@ -135,5 +146,21 @@ export const useUiStore = create<UiState>()((set, get) => ({
   setSidebarFilterPending: (sidebarFilterPending) => set({ sidebarFilterPending }),
   setComposerBounds: (composerBounds) => {
     if (!sameBounds(get().composerBounds, composerBounds)) set({ composerBounds });
+  },
+  setQuestionBounds: (questionBounds) => {
+    if (!sameBounds(get().questionBounds, questionBounds)) set({ questionBounds });
+  },
+  setVisibleQuestion: (visibleQuestion) => {
+    const prev = get().visibleQuestion;
+    if (
+      prev === visibleQuestion ||
+      (prev !== null &&
+        visibleQuestion !== null &&
+        prev.sessionId === visibleQuestion.sessionId &&
+        prev.requestId === visibleQuestion.requestId)
+    ) {
+      return;
+    }
+    set({ visibleQuestion });
   },
 }));

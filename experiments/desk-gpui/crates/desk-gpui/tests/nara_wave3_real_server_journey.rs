@@ -3314,6 +3314,208 @@ async fn verify_settings_overlay_journey(
         "Escape must close settings overlay and restore focus and center_mode"
     );
 
+    let saved_draft = "유지할 초안";
+    cx.update_window(window, |_, w, cx| {
+        app.update(cx, |app, cx| {
+            app.thread_pane.update(cx, |pane, cx| {
+                pane.composer.clear();
+                pane.composer.replace_text_in_range(None, saved_draft);
+                pane.focus_handle.focus(w);
+                cx.notify();
+            });
+            app.open_host_picker(cx);
+            assert!(app.show_target_switcher_menu);
+        });
+        w.draw(cx).clear();
+    })
+    .expect("open host picker with draft");
+    dispatch_key(cx, "secondary-,");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw settings opened from host picker");
+    let opened_over_picker = cx
+        .update_window(window, |_, w, cx| {
+            app.read_with(cx, |app, cx| {
+                app.settings_open
+                    && !app.show_target_switcher_menu
+                    && !app.remote_access.keeps_new_draft
+                    && app.is_focus_inside_settings(w, cx)
+                    && app.thread_pane.read(cx).composer.text() == saved_draft
+            })
+        })
+        .expect("check settings focus after host picker");
+    assert!(
+        opened_over_picker,
+        "secondary-, must close host picker, focus settings, and preserve draft"
+    );
+    dispatch_key(cx, "escape");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw after single Escape from settings opened over host picker");
+    let escaped_from_picker = cx
+        .update_window(window, |_, w, cx| {
+            app.read_with(cx, |app, cx| {
+                !app.settings_open
+                    && app.thread_pane.read(cx).focus_handle.is_focused(w)
+                    && app.thread_pane.read(cx).composer.text() == saved_draft
+            })
+        })
+        .expect("check single Escape restores focus and draft");
+    assert!(
+        escaped_from_picker,
+        "first Escape must close settings and restore thread focus and draft"
+    );
+
+    app.update(cx, |app, cx| {
+        app.remote_attach_progress = Some(
+            crate::remote_attach::RemoteAttachProgress::checking_destination("demo"),
+        );
+        app.open_settings_overlay(None, cx);
+    })
+    .expect("open settings while remote_attach_progress is visible");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw while remote_attach_progress blocks settings focus");
+    let deferred_while_attach = cx
+        .update_window(window, |_, w, cx| {
+            app.read_with(cx, |app, cx| {
+                app.settings_open
+                    && app.pending_settings_focus
+                    && !app.is_focus_inside_settings(w, cx)
+            })
+        })
+        .expect("check settings focus deferred behind remote_attach_progress");
+    assert!(
+        deferred_while_attach,
+        "settings focus request must stay deferred while a front modal is open"
+    );
+    app.update(cx, |app, cx| {
+        app.remote_attach_progress = None;
+        cx.notify();
+    })
+    .expect("dismiss remote_attach_progress");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw after remote_attach_progress dismissed");
+    let focused_after_attach = cx
+        .update_window(window, |_, w, cx| {
+            app.read_with(cx, |app, cx| {
+                app.settings_open
+                    && !app.pending_settings_focus
+                    && app.is_focus_inside_settings(w, cx)
+            })
+        })
+        .expect("check deferred settings focus applies once front modal clears");
+    assert!(
+        focused_after_attach,
+        "deferred settings focus must apply after remote_attach_progress clears"
+    );
+    dispatch_key(cx, "escape");
+    app.update(cx, |app, cx| {
+        app.remote_attach_progress = Some(
+            crate::remote_attach::RemoteAttachProgress::checking_destination("demo"),
+        );
+        app.open_settings_overlay(None, cx);
+        app.find_settings(cx);
+        app.close_settings_overlay(None, cx);
+        assert!(
+            !app.pending_settings_focus
+                && !app.pending_settings_search_focus
+                && !app.settings_focus_deferred
+        );
+        app.remote_attach_progress = None;
+    })
+    .expect("verify closing settings clears deferred focus flags");
+
+    let expected_return_focus = cx
+        .update_window(window, |_, w, cx| {
+            app.update(cx, |app, cx| {
+                let handle = app.thread_pane.read(cx).focus_handle.clone();
+                handle.focus(w);
+                app.open_host_picker(cx);
+                app.remote_access.keeps_new_draft = true;
+                app.open_host_onboarding(cx);
+                assert!(!app.show_target_switcher_menu);
+                assert!(app.remote_access.keeps_new_draft);
+                assert!(app.remote_access.onboarding.read(cx).is_open());
+                handle
+            })
+        })
+        .expect("open host onboarding while keeps_new_draft is true");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw host onboarding");
+    dispatch_key(cx, "secondary-,");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw settings opened behind host onboarding");
+    let onboarding_kept_draft_and_focus = cx
+        .update_window(window, |_, w, cx| {
+            app.read_with(cx, |app, cx| {
+                app.settings_open
+                    && app.remote_access.keeps_new_draft
+                    && app.remote_access.onboarding.read(cx).is_open()
+                    && app.pending_settings_focus
+                    && app.settings_focus_deferred
+                    && !app.is_focus_inside_settings(w, cx)
+            })
+        })
+        .expect("check onboarding keeps keeps_new_draft and focus");
+    assert!(
+        onboarding_kept_draft_and_focus,
+        "secondary-, over host onboarding must keep keeps_new_draft and defer settings focus"
+    );
+    dispatch_key(cx, "escape");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw after closing host onboarding with Escape");
+    let settings_focused_after_onboarding = cx
+        .update_window(window, |_, w, cx| {
+            app.read_with(cx, |app, cx| {
+                !app.remote_access.onboarding.read(cx).is_open()
+                    && app.settings_open
+                    && !app.pending_settings_focus
+                    && !app.settings_focus_deferred
+                    && app.is_focus_inside_settings(w, cx)
+                    && app.settings_return_focus.as_ref() == Some(&expected_return_focus)
+            })
+        })
+        .expect("check settings focus and return target after onboarding closes");
+    assert!(
+        settings_focused_after_onboarding,
+        "closing host onboarding must focus settings and record the workspace as return target"
+    );
+    dispatch_key(cx, "escape");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw after closing settings with Escape");
+    let after_settings_close = cx
+        .update_window(window, |_, w, cx| {
+            app.read_with(cx, |app, cx| {
+                !app.settings_open && app.thread_pane.read(cx).focus_handle.is_focused(w)
+            })
+        })
+        .expect("check thread focus restored after closing settings");
+    assert!(
+        after_settings_close,
+        "closing settings must restore focus to the workspace rather than the vanished onboarding modal"
+    );
+    app.update(cx, |app, cx| {
+        app.thread_pane.update(cx, |pane, cx| {
+            pane.composer.clear();
+            cx.notify();
+        });
+    })
+    .expect("clear synthetic draft");
+
     println!(
         "SETTINGS_OVERLAY_REAL_EVENTS_PROOF ok=true real_keystrokes=true ime_draft_preserved=true no_stale_save=true enter_space_isolated=true full_tab_shift_tab_wrap=true cmd_f=true esc_close=true qr_opt_in_reopen=true nav_dismiss=true focus_restore=true"
     );

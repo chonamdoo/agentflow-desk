@@ -464,7 +464,7 @@ impl SettingsPane {
                     .items_center()
                     .gap(px(space::S2U))
                     .child(status_pill(palette, glyph, label, tone));
-                if let Some(pane) = entry.open_pane {
+                if computer_control_avail && let Some(pane) = entry.open_pane {
                     let pane_owned = pane.to_string();
                     let btn_id = format!("privacy-open-perm-{}", entry.id);
                     trailing = trailing.child(Self::render_action_button(
@@ -473,6 +473,10 @@ impl SettingsPane {
                         false,
                         palette,
                         move |this, _, cx| {
+                            if !this.is_capability_available(CapabilityId::BotsComputerControl) {
+                                cx.notify();
+                                return;
+                            }
                             if let Some((client, _)) = this.backend_client_and_runtime() {
                                 let pane_for_req = pane_owned.clone();
                                 let lang = this.display_lang;
@@ -605,6 +609,23 @@ mod tests {
             .unwrap();
         assert_eq!(remote_ax.state, PermissionProbeState::Granted);
         assert!(remote_ax.open_pane.is_none());
+
+        let local_unavail =
+            build_device_permission_entries(Some(&remote_mac), false, false, NaraDisplayLang::Ko);
+        let local_unavail_ax = local_unavail
+            .iter()
+            .find(|e| e.id == "accessibility")
+            .unwrap();
+        assert_eq!(local_unavail_ax.state, PermissionProbeState::Granted);
+        assert!(local_unavail_ax.open_pane.is_none());
+
+        let local_avail =
+            build_device_permission_entries(Some(&remote_mac), true, false, NaraDisplayLang::Ko);
+        let local_avail_ax = local_avail
+            .iter()
+            .find(|e| e.id == "accessibility")
+            .unwrap();
+        assert_eq!(local_avail_ax.open_pane, Some("accessibility"));
     }
 
     #[test]

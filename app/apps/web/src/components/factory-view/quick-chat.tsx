@@ -47,6 +47,7 @@ function PmThread({ session, projectId }: { session: Session; projectId: string 
           transcript={latest.transcript}
           threadId={threadId}
           sessionId={session.id}
+          disableDesktopFallback
           contentClassName="max-w-none px-3 pt-3 pb-2 text-[length:var(--t-ui)]"
         />
       ) : isLoading ? (

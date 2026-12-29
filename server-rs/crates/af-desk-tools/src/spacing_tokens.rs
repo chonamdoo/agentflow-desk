@@ -25,6 +25,8 @@ pub const ANDROID_WIRING_REL: &str = "mobile/android/core/designsystem/src/main/
 pub const IOS_WIRING_REL: &str =
     "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/Theme.swift";
 
+const ANDROID_ZERO_TOKEN: &str = "zero";
+
 const REQUIRED_TOKENS: [(&str, &str, &str, &str, &str, bool); 13] = [
     ("s0_5u", "--s0_5u", "S0_5U", "s0_5u", "u0_5", true),
     ("s1u", "--s1u", "S1U", "s1u", "u1", false),
@@ -150,6 +152,12 @@ pub fn validate_spec(spec: &SpacingTokenSpec) -> Result<(), String> {
         if !is_valid_ascii_ident(&token.kotlin) {
             return Err(format!("invalid kotlin ident {:?}", token.kotlin));
         }
+        if token.kotlin == ANDROID_ZERO_TOKEN {
+            return Err(format!(
+                "kotlin ident {:?} is reserved for the shared zero spacing token",
+                token.kotlin
+            ));
+        }
         if !is_valid_ascii_ident(&token.swift) {
             return Err(format!("invalid swift ident {:?}", token.swift));
         }
@@ -240,6 +248,7 @@ pub fn render_android_kt(spec: &SpacingTokenSpec) -> String {
     let mut out = String::from(
         "package com.agentflow.mobile.core.designsystem.theme\n\nimport androidx.compose.ui.unit.dp\n\ninternal object GeneratedAgentFlowSpacing {\n",
     );
+    out.push_str(&format!("    val {ANDROID_ZERO_TOKEN} = 0.dp\n"));
     for token in &spec.tokens {
         out.push_str(&format!("    val {} = {}.dp\n", token.kotlin, token.px));
     }
@@ -446,19 +455,17 @@ fn check_android_wiring(
             detail: "manual dp literal inside object AgentFlowSpacing is forbidden".to_string(),
         });
     }
-    for token in &spec.tokens {
-        let expected = format!(
-            "val {} = GeneratedAgentFlowSpacing.{}",
-            token.kotlin, token.kotlin
-        );
+    for kotlin_name in std::iter::once(ANDROID_ZERO_TOKEN)
+        .chain(spec.tokens.iter().map(|token| token.kotlin.as_str()))
+    {
+        let expected = format!("val {kotlin_name} = GeneratedAgentFlowSpacing.{kotlin_name}");
         let found = block.lines().any(|line| normalize_ws(line) == expected);
         if !found {
             drift.push(SpacingDriftEntry {
                 path: ANDROID_WIRING_REL.to_string(),
                 kind: SpacingDriftKind::WiringDrift,
                 detail: format!(
-                    "AgentFlowSpacing.{} must delegate to GeneratedAgentFlowSpacing.{}",
-                    token.kotlin, token.kotlin
+                    "AgentFlowSpacing.{kotlin_name} must delegate to GeneratedAgentFlowSpacing.{kotlin_name}"
                 ),
             });
         }

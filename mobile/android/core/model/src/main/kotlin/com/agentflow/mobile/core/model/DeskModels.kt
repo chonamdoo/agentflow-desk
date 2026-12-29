@@ -1121,6 +1121,7 @@ data class ProjectSessionMessage(
     val rawUserText: String? = null,
     val toolCalls: ImmutableList<SessionToolCall> = persistentListOf(),
     val sideChatDelivery: SideChatDelivery? = null,
+    val threadId: String? = null,
 ) {
     val displayContent: String
         get() = InlineA2UiFences.strip(content, renderedFenceIndices)
