@@ -842,50 +842,63 @@ pub fn nara_host_notice_bar_with_actions(
     compact: bool,
     palette: &ThemePalette,
 ) -> Div {
-    let title_el = div()
+    let title_base = div()
         .min_w(px(nara_layout::ZERO_PX))
         .max_w_full()
-        .truncate()
         .text_size(px(type_scale::UI))
         .line_height(px(type_scale::LH_UI))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(palette.fg))
         .child(notice.title.clone());
-    let metrics_el = if compact {
-        div()
-            .w_full()
-            .min_w(px(nara_layout::ZERO_PX))
-            .text_size(px(type_scale::XS2))
-            .line_height(px(type_scale::LH_XS2))
-            .text_color(rgb(palette.fg3))
-            .child(notice.metrics.clone())
+    let title_el = if compact {
+        title_base.w_full()
     } else {
-        div()
-            .flex_shrink_0()
-            .whitespace_nowrap()
-            .text_size(px(type_scale::XS2))
-            .line_height(px(type_scale::LH_XS2))
-            .text_color(rgb(palette.fg3))
-            .child(notice.metrics.clone())
+        title_base.truncate()
     };
+    let has_metrics = !notice.metrics.trim().is_empty();
+    let metrics_el = has_metrics.then(|| {
+        if compact {
+            div()
+                .w_full()
+                .min_w(px(nara_layout::ZERO_PX))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(notice.metrics.clone())
+        } else {
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(notice.metrics.clone())
+        }
+    });
     let text_group = if compact {
-        div()
+        let mut col = div()
             .flex_1()
             .min_w(px(nara_layout::ZERO_PX))
             .flex()
             .flex_col()
             .gap(px(space::S0_5U))
-            .child(title_el.w_full())
-            .child(metrics_el)
+            .child(title_el);
+        if let Some(metrics) = metrics_el {
+            col = col.child(metrics);
+        }
+        col
     } else {
-        div()
+        let mut row = div()
             .flex_1()
             .min_w(px(nara_layout::ZERO_PX))
             .flex()
             .items_center()
             .gap(px(space::S2U))
-            .child(title_el)
-            .child(metrics_el)
+            .child(title_el);
+        if let Some(metrics) = metrics_el {
+            row = row.child(metrics);
+        }
+        row
     };
     let is_expanded = expanded_slot.is_some();
     let header_min_h = if is_expanded {

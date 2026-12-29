@@ -1343,93 +1343,162 @@ pub fn run() {
                     }
                 }
                 {
-                    struct NarrowHostNoticeView {
-                        notice: crate::ui_components::nara::HostResourceNotice,
-                        expanded: bool,
-                        probe: crate::bots_pane::LayoutProbe,
+                    let live_w = DeskApp::resolve_host_notice_center_width(
+                        1180.0 - 240.0,
+                        NaraDesktopTier::Wide,
+                        false,
+                        false,
+                        true,
+                        false,
+                    );
+                    assert!(
+                        (live_w - 500.0).abs() < 0.5 && DeskApp::is_host_notice_bar_compact(live_w),
+                        "expected 1180/240/440 live/image drawer center=500 compact=true, got {live_w}"
+                    );
+                    let diff_w = DeskApp::resolve_host_notice_center_width(
+                        1180.0 - 260.0,
+                        NaraDesktopTier::Wide,
+                        false,
+                        true,
+                        false,
+                        false,
+                    );
+                    assert!(
+                        (diff_w - 540.0).abs() < 0.5 && DeskApp::is_host_notice_bar_compact(diff_w),
+                        "expected 1180/260/380 diff drawer center=540 compact=true, got {diff_w}"
+                    );
+                    let wf_w = DeskApp::resolve_host_notice_center_width(
+                        1180.0 - 240.0,
+                        NaraDesktopTier::Wide,
+                        true,
+                        false,
+                        false,
+                        false,
+                    );
+                    assert!(
+                        (wf_w - 652.0).abs() < 0.5 && DeskApp::is_host_notice_bar_compact(wf_w),
+                        "expected 1180/240/288 workflow drawer center=652 compact=true, got {wf_w}"
+                    );
+                    let wide_ov_w = DeskApp::resolve_host_notice_center_width(
+                        1440.0 - 240.0,
+                        NaraDesktopTier::Wide,
+                        false,
+                        false,
+                        false,
+                        true,
+                    );
+                    assert!(
+                        wide_ov_w > 728.0 && !DeskApp::is_host_notice_bar_compact(wide_ov_w),
+                        "expected 1440/240/overview side non-compact, got {wide_ov_w}"
+                    );
+                    let medium_w = DeskApp::resolve_host_notice_center_width(
+                        960.0 - 240.0,
+                        NaraDesktopTier::Medium,
+                        false,
+                        true,
+                        false,
+                        false,
+                    );
+                    assert!(
+                        (medium_w - 720.0).abs() < 0.5
+                            && DeskApp::is_host_notice_bar_compact(medium_w),
+                        "expected Medium overlay drawer not subtracted from center=720, got {medium_w}"
+                    );
+
+                    let orig_diff_open = app
+                        .read_with(cx, |app, _| app.right_panel.diff_open)
+                        .expect("read orig diff_open");
+                    app.update(cx, |app, cx| {
+                        let dev = app.host_alert_device_id();
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        app.right_panel.set_diff_open(true);
+                        app.surface_state.set_host_resources(
+                            &dev,
+                            Some(crate::ui_components::nara::HostResourcesSnapshot {
+                                host_name: Some(
+                                    "very-long-development-workstation-hostname-01".to_string(),
+                                ),
+                                cpu_busy_ratio: Some(0.94),
+                                overloaded: true,
+                                pressure_kind: Some(
+                                    crate::ui_components::nara::HostPressureKind::Cpu,
+                                ),
+                                memory_total_bytes: None,
+                                memory_used_bytes: None,
+                                disk_free_bytes: Some(4_200_000_000),
+                                disk_low: true,
+                                waiting_tasks_count: Some(2),
+                            }),
+                            now_ms,
+                        );
+                        app.surface_state.host_alert_menu_open = false;
+                        cx.notify();
+                    })
+                    .expect("open diff drawer with host notice");
+                    thread_probe.lock().expect("thread_probe").clear();
+                    for _ in 0..3 {
+                        window
+                            .update(cx, |_, w, cx| {
+                                let _ = w.draw(cx);
+                            })
+                            .expect("draw diff drawer with host notice");
                     }
-                    impl gpui::Render for NarrowHostNoticeView {
+                    {
+                        let map = thread_probe.lock().expect("thread_probe");
+                        let bb = *map
+                            .get("host-notice-banner")
+                            .expect("diff-drawer host-notice-banner");
+                        let ab = *map
+                            .get("host-notice-action")
+                            .expect("diff-drawer host-notice-action");
+                        let lb = *map.get("thread-list").expect("diff-drawer thread-list");
+                        println!(
+                            "[host_notice:diff-drawer-1440] banner=({:.1}..{:.1} w={:.1} h={:.1}) action=({:.1}..{:.1} h={:.1}) list_w={:.1} list_h={:.1} top_fade={}",
+                            f32::from(bb.origin.x),
+                            f32::from(bb.origin.x + bb.size.width),
+                            f32::from(bb.size.width),
+                            f32::from(bb.size.height),
+                            f32::from(ab.origin.x),
+                            f32::from(ab.origin.x + ab.size.width),
+                            f32::from(ab.size.height),
+                            f32::from(lb.size.width),
+                            f32::from(lb.size.height),
+                            map.contains_key("thread-top-fade"),
+                        );
+                        assert!(
+                            f32::from(bb.origin.x + bb.size.width)
+                                <= f32::from(lb.origin.x + lb.size.width) + 1.0,
+                            "diff-drawer banner overflowed center column (banner={bb:?}, list={lb:?})"
+                        );
+                        assert!(
+                            f32::from(ab.origin.x + ab.size.width)
+                                <= f32::from(bb.origin.x + bb.size.width) + 1.0,
+                            "diff-drawer action clipped outside banner (banner={bb:?}, action={ab:?})"
+                        );
+                    }
+                    app.update(cx, |app, cx| {
+                        app.right_panel.set_diff_open(orig_diff_open);
+                        cx.notify();
+                    })
+                    .expect("restore orig diff_open");
+
+                    struct DeskAppHostBannerHost {
+                        app: Entity<DeskApp>,
+                        center_width: f32,
+                    }
+                    impl gpui::Render for DeskAppHostBannerHost {
                         fn render(
                             &mut self,
                             _window: &mut gpui::Window,
-                            _cx: &mut gpui::Context<Self>,
+                            cx: &mut gpui::Context<Self>,
                         ) -> impl gpui::IntoElement {
-                            use gpui::{IntoElement, ParentElement, Styled, div, rgb};
+                            use gpui::{ParentElement, Styled, div};
                             let palette =
                                 crate::theme::ThemePalette::for_mode(crate::theme::ThemeMode::Dark);
-                            let action_probe = Arc::clone(&self.probe);
-                            let action = div()
-                                .flex_shrink_0()
-                                .on_children_prepainted(move |children, _, _| {
-                                    if let (Ok(mut map), Some(b)) =
-                                        (action_probe.lock(), children.first().copied())
-                                    {
-                                        map.insert("action", b);
-                                    }
-                                })
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .px(px(crate::theme::space::S2U))
-                                        .py(px(crate::theme::space::S0_5U))
-                                        .rounded(px(crate::theme::radius::SM))
-                                        .bg(rgb(palette.s2))
-                                        .text_size(px(crate::theme::type_scale::XS2))
-                                        .text_color(rgb(palette.fg2))
-                                        .child(if self.notice.can_free_disk {
-                                            "공간 비우기"
-                                        } else if self.expanded {
-                                            "접기"
-                                        } else {
-                                            "더 보기"
-                                        }),
-                                );
-                            let expanded_slot = self.expanded.then(|| {
-                                let exp_probe = Arc::clone(&self.probe);
-                                div()
-                                    .w_full()
-                                    .on_children_prepainted(move |children, _, _| {
-                                        if let (Ok(mut map), Some(b)) =
-                                            (exp_probe.lock(), children.first().copied())
-                                        {
-                                            map.insert("expanded", b);
-                                        }
-                                    })
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .text_size(px(crate::theme::type_scale::XS2))
-                                            .line_height(px(crate::theme::type_scale::LH_XS2))
-                                            .text_color(rgb(palette.fg2))
-                                            .child(
-                                                self.notice.reason.clone().unwrap_or_default(),
-                                            ),
-                                    )
-                                    .into_any_element()
+                            let banner = self.app.update(cx, |app, cx| {
+                                app.render_host_notice_banner(self.center_width, palette, cx)
                             });
-                            let banner_probe = Arc::clone(&self.probe);
-                            div()
-                                .w(px(480.0))
-                                .p(px(crate::theme::space::S4U))
-                                .flex()
-                                .justify_center()
-                                .on_children_prepainted(move |children, _, _| {
-                                    if let (Ok(mut map), Some(b)) =
-                                        (banner_probe.lock(), children.first().copied())
-                                    {
-                                        map.insert("banner", b);
-                                    }
-                                })
-                                .child(
-                                    crate::ui_components::nara::nara_host_notice_bar_with_actions(
-                                        &self.notice,
-                                        Some(gpui::IntoElement::into_any_element(action)),
-                                        expanded_slot,
-                                        true,
-                                        palette,
-                                    ),
-                                )
+                            div().w(px(self.center_width)).children(banner)
                         }
                     }
                     let narrow_cases = [
@@ -1449,7 +1518,29 @@ pub fn run() {
                                 disk_low: true,
                                 waiting_tasks_count: None,
                             },
+                            true,
+                            false,
                             96.0_f32,
+                        ),
+                        (
+                            "narrow-cpu-expanded",
+                            true,
+                            crate::ui_components::nara::HostResourcesSnapshot {
+                                host_name: Some("작업실".to_string()),
+                                cpu_busy_ratio: Some(0.94),
+                                overloaded: true,
+                                pressure_kind: Some(
+                                    crate::ui_components::nara::HostPressureKind::Cpu,
+                                ),
+                                memory_total_bytes: None,
+                                memory_used_bytes: None,
+                                disk_free_bytes: None,
+                                disk_low: false,
+                                waiting_tasks_count: Some(2),
+                            },
+                            true,
+                            true,
+                            148.0_f32,
                         ),
                         (
                             "narrow-cpu-disk-collapsed",
@@ -1469,7 +1560,9 @@ pub fn run() {
                                 disk_low: true,
                                 waiting_tasks_count: Some(2),
                             },
-                            96.0_f32,
+                            true,
+                            false,
+                            116.0_f32,
                         ),
                         (
                             "narrow-cpu-disk-expanded",
@@ -1489,23 +1582,58 @@ pub fn run() {
                                 disk_low: true,
                                 waiting_tasks_count: Some(2),
                             },
-                            128.0_f32,
+                            true,
+                            true,
+                            148.0_f32,
+                        ),
+                        (
+                            "narrow-memory-empty-metrics",
+                            false,
+                            crate::ui_components::nara::HostResourcesSnapshot {
+                                host_name: Some("작업실".to_string()),
+                                cpu_busy_ratio: None,
+                                overloaded: false,
+                                pressure_kind: Some(
+                                    crate::ui_components::nara::HostPressureKind::Memory,
+                                ),
+                                memory_total_bytes: Some(32 * 1024_u64.pow(3)),
+                                memory_used_bytes: None,
+                                disk_free_bytes: None,
+                                disk_low: false,
+                                waiting_tasks_count: None,
+                            },
+                            true,
+                            false,
+                            64.0_f32,
                         ),
                     ];
-                    for (name, expanded, snap, max_h) in narrow_cases {
-                        let notice = crate::ui_components::nara::host_resource_notice_copy(
-                            &snap, true,
-                        )
-                        .expect("narrow notice");
-                        let nprobe: crate::bots_pane::LayoutProbe =
-                            Arc::new(Mutex::new(std::collections::BTreeMap::new()));
-                        let nprobe_view = Arc::clone(&nprobe);
+                    for (name, menu_open, snap, expect_action, expect_expanded, max_h) in
+                        narrow_cases
+                    {
+                        let notice = app
+                            .update(cx, |app, cx| {
+                                let dev = app.host_alert_device_id();
+                                let now_ms = chrono::Utc::now().timestamp_millis();
+                                app.surface_state
+                                    .set_host_resources(&dev, Some(snap), now_ms);
+                                app.surface_state.host_alert_menu_open = menu_open;
+                                cx.notify();
+                                app.surface_state
+                                    .visible_host_resource_notice(&dev, now_ms)
+                                    .expect("narrow notice")
+                            })
+                            .expect("inject narrow host resources");
+                        if name == "narrow-memory-empty-metrics" {
+                            assert!(notice.metrics.is_empty());
+                        }
+                        thread_probe.lock().expect("thread_probe").clear();
+                        let app_for_host = app.clone();
                         let nwin = cx
                             .open_window(
                                 WindowOptions {
                                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                                         point(px(-20000.0), px(-20000.0)),
-                                        size(px(480.0), px(300.0)),
+                                        size(px(500.0), px(360.0)),
                                     ))),
                                     titlebar: None,
                                     show: false,
@@ -1513,55 +1641,62 @@ pub fn run() {
                                     ..Default::default()
                                 },
                                 move |_, cx| {
-                                    cx.new(|_| NarrowHostNoticeView {
-                                        notice,
-                                        expanded,
-                                        probe: nprobe_view,
+                                    cx.new(|_| DeskAppHostBannerHost {
+                                        app: app_for_host,
+                                        center_width: 500.0,
                                     })
                                 },
                             )
-                            .expect("open narrow host notice window");
+                            .expect("open narrow real DeskApp host notice window");
                         let nwin_handle: AnyWindowHandle = nwin.into();
                         for _ in 0..2 {
                             cx.update_window(nwin_handle, |_, w, cx| {
                                 let _ = w.draw(cx);
                             })
-                            .expect("draw narrow host notice");
+                            .expect("draw narrow real DeskApp host notice");
                         }
                         {
-                            let map = nprobe.lock().expect("nprobe");
-                            let bb = *map.get("banner").expect("narrow banner");
-                            let ab = *map.get("action").expect("narrow action");
-                            let eb = map.get("expanded").copied();
+                            let map = thread_probe.lock().expect("thread_probe");
+                            let bb = *map.get("host-notice-banner").expect("narrow banner");
+                            let ab = map.get("host-notice-action").copied();
+                            let eb = map.get("host-notice-expanded").copied();
                             println!(
-                                "[host_notice:{name}] banner=({:.1}..{:.1} w={:.1} h={:.1}) action=({:.1}..{:.1} h={:.1}) expanded={:?}",
+                                "[host_notice:{name}] center_w=500 banner=({:.1}..{:.1} w={:.1} h={:.1}) action={:?} expanded={:?}",
                                 f32::from(bb.origin.x),
                                 f32::from(bb.origin.x + bb.size.width),
                                 f32::from(bb.size.width),
                                 f32::from(bb.size.height),
-                                f32::from(ab.origin.x),
-                                f32::from(ab.origin.x + ab.size.width),
-                                f32::from(ab.size.height),
+                                ab.map(|b| (
+                                    f32::from(b.origin.x),
+                                    f32::from(b.origin.x + b.size.width),
+                                    f32::from(b.size.height),
+                                )),
                                 eb.map(|b| (
                                     f32::from(b.origin.y),
                                     f32::from(b.origin.y + b.size.height),
+                                    f32::from(b.size.height),
                                 )),
                             );
                             assert!(
-                                f32::from(bb.origin.x + bb.size.width) <= 480.0 + 1.0,
-                                "{name}: banner overflowed 480px: {bb:?}"
+                                f32::from(bb.origin.x + bb.size.width) <= 500.0 + 1.0,
+                                "{name}: banner overflowed 500px: {bb:?}"
                             );
                             assert!(
                                 f32::from(bb.size.height) <= max_h,
                                 "{name}: banner wrapped too tall (>{max_h:.1}px): {bb:?}"
                             );
-                            assert!(
-                                f32::from(ab.origin.x + ab.size.width)
-                                    <= f32::from(bb.origin.x + bb.size.width) + 1.0,
-                                "{name}: action clipped outside banner (banner={bb:?}, action={ab:?})"
-                            );
-                            if expanded {
-                                let eb = eb.expect("expanded bounds");
+                            assert_eq!(ab.is_some(), expect_action, "{name}: action mismatch");
+                            if let Some(ab) = ab {
+                                assert!(
+                                    f32::from(ab.origin.x + ab.size.width)
+                                        <= f32::from(bb.origin.x + bb.size.width) + 1.0
+                                        && f32::from(ab.origin.y + ab.size.height)
+                                            <= f32::from(bb.origin.y + bb.size.height) + 1.0,
+                                    "{name}: action clipped outside banner (banner={bb:?}, action={ab:?})"
+                                );
+                            }
+                            assert_eq!(eb.is_some(), expect_expanded, "{name}: expanded mismatch");
+                            if let Some(eb) = eb {
                                 assert!(
                                     f32::from(eb.origin.y + eb.size.height)
                                         <= f32::from(bb.origin.y + bb.size.height) + 1.0,
@@ -1572,7 +1707,7 @@ pub fn run() {
                         cx.update_window(nwin_handle, |_, w, _| {
                             w.remove_window();
                         })
-                        .expect("close narrow host notice window");
+                        .expect("close narrow real DeskApp host notice window");
                     }
                 }
                 app.update(cx, |app, cx| {
