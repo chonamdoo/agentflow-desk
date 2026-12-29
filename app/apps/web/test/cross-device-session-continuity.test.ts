@@ -1,17 +1,25 @@
 import type { ItemRecord, SessionSnapshot, Turn } from "@codeden/contracts";
 import { QueryClient } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CodeDenClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { MockWorld } from "@/lib/api/mock/world";
 import {
   resolveClientMessageId,
   shouldPreserveClientMessageIdOnError,
 } from "@/lib/client-message-id";
+import { useTranscript } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
+import { getSnapshotHost, setSnapshotHost, snapshotKey } from "@/lib/snapshot-inbox";
 import { useConnectionStore } from "@/stores/connection";
-import { isSessionUnread, useSessionReadStore } from "@/stores/session-read";
+import {
+  isSessionUnread,
+  resolveSessionReadScope,
+  useSessionReadStore,
+} from "@/stores/session-read";
 import { useTranscriptsStore } from "@/stores/transcripts";
-import { liveClient } from "./support/realtime";
+import { liveClient, snapshotHookWrapper } from "./support/realtime";
 
 const ROOT_THREAD = "thread-root";
 const BASE_SNAPSHOT = new MockWorld().sessionSnapshot("s-checkout");
@@ -335,8 +343,9 @@ describe("cross-device and multi-server session continuity (#4293)", () => {
 
     readStore.clearForAuthLoss();
     expect(useSessionReadStore.getState().seenUpdatedAt).toEqual({});
-    expect(useSessionReadStore.getState().byHost).toEqual({});
-    expect(window.localStorage.getItem("nara-session-read-v2")).toBeNull();
+    expect(useSessionReadStore.getState().byHost["host-a"]).toBeUndefined();
+    expect(useSessionReadStore.getState().byHost["host-b"]?.seenUpdatedAt["s-other"]).toBe(at(1));
+    expect(window.localStorage.getItem("nara-session-read-v2")).not.toBeNull();
   });
 
   it("keeps cached transcript while offline and clears caches on host switch or auth revocation in realtime", async () => {
@@ -410,7 +419,8 @@ describe("cross-device and multi-server session continuity (#4293)", () => {
 
     useConnectionStore.getState().setAuth("unauthorized");
     expect(useTranscriptsStore.getState().byId).toEqual({});
-    expect(useSessionReadStore.getState().byHost).toEqual({});
+    expect(useSessionReadStore.getState().byHost["host-b"]).toBeUndefined();
+    expect(useSessionReadStore.getState().byHost["host-a"]?.seenUpdatedAt["s-live"]).toBe(at(10));
   });
 
   it("preserves clientMessageId on lost response and rejects reuse on conflict or unauthorized", () => {
@@ -428,5 +438,223 @@ describe("cross-device and multi-server session continuity (#4293)", () => {
     expect(
       shouldPreserveClientMessageIdOnError(new ApiRequestError(401, "unauthorized", "revoked")),
     ).toBe(false);
+  });
+
+  it("does not re-tag stale host-a React Query data as host-b when useTranscript switches hosts", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const hostASnap = makeSnapshot({
+      sessionId: "s-shared",
+      projectId: "proj-1",
+      seq: 50,
+      title: "서버 A",
+      textPrefix: "hostA",
+      turns: [1, 2],
+    });
+    const hostBSnap = makeSnapshot({
+      sessionId: "s-shared",
+      projectId: "proj-1",
+      seq: 5,
+      title: "서버 B",
+      textPrefix: "hostB",
+      turns: [1],
+    });
+    let currentHost = "host-a";
+    const client = {
+      getSessionSnapshot: vi.fn(async () => (currentHost === "host-a" ? hostASnap : hostBSnap)),
+      subscribe: () => () => {},
+      onConnectionChange: () => () => {},
+    } as unknown as CodeDenClient;
+
+    const wrapper = snapshotHookWrapper(client, queryClient);
+
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a" });
+    useTranscriptsStore.getState().setHostScope("host-a");
+    const { result } = renderHook(() => useTranscript("s-shared"), { wrapper });
+
+    await waitFor(() => {
+      expect(result.current.transcript?.hostInstanceId).toBe("host-a");
+      expect(result.current.transcript?.seq).toBe(50);
+    });
+
+    await act(async () => {
+      currentHost = "host-b";
+      useConnectionStore.setState({ hostInstanceId: "host-b" });
+      useTranscriptsStore.getState().setHostScope("host-b");
+    });
+
+    await waitFor(() => {
+      expect(result.current.transcript?.hostInstanceId).toBe("host-b");
+      expect(result.current.transcript?.seq).toBe(5);
+    });
+    expect(result.current.transcript?.items["item-assistant-1"]?.item).toMatchObject({
+      kind: "assistant_message",
+      text: "hostB assistant 1",
+    });
+    expect(Object.keys(result.current.transcript?.turns ?? {})).toEqual(["turn-1"]);
+  });
+
+  it("replaces unscoped transcripts when scoped host snapshot arrives and drops mismatched scoped events", () => {
+    const store = useTranscriptsStore.getState();
+    store.load(
+      makeSnapshot({
+        sessionId: "s-unscoped",
+        projectId: "proj-1",
+        seq: 30,
+        title: "미확인",
+        textPrefix: "unknown",
+        turns: [1, 2],
+      }),
+    );
+
+    store.apply(
+      "s-unscoped",
+      {
+        type: "item.completed",
+        threadId: ROOT_THREAD,
+        turnId: "turn-1",
+        item: {
+          id: "item-scoped-late",
+          kind: "assistant_message",
+          status: "completed",
+          text: "should drop",
+        },
+      },
+      40,
+      at(4),
+      { hostInstanceId: "host-a", projectId: "proj-1" },
+    );
+    expect(
+      useTranscriptsStore.getState().byId["s-unscoped"]?.items["item-scoped-late"],
+    ).toBeUndefined();
+
+    store.load(
+      makeSnapshot({
+        sessionId: "s-unscoped",
+        projectId: "proj-1",
+        seq: 2,
+        title: "확정",
+        textPrefix: "hostA",
+        turns: [1],
+      }),
+      { hostInstanceId: "host-a" },
+    );
+    const loaded = useTranscriptsStore.getState().byId["s-unscoped"];
+    expect(loaded?.hostInstanceId).toBe("host-a");
+    expect(loaded?.seq).toBe(2);
+    expect(Object.keys(loaded?.turns ?? {})).toEqual(["turn-1"]);
+  });
+
+  it("keeps read state across server restarts, migrates v1 once, and clears only active host on 401", () => {
+    const scopeBoot1 = resolveSessionReadScope({
+      draftScope: {
+        origin: "http://127.0.0.1:4317",
+        hostEnvironmentId: "env-a",
+        accountScope: null,
+      },
+      accountScope: null,
+      hostInstanceId: "boot-1",
+    });
+    const scopeBoot2 = resolveSessionReadScope({
+      draftScope: {
+        origin: "http://127.0.0.1:4317",
+        hostEnvironmentId: "env-a",
+        accountScope: null,
+      },
+      accountScope: null,
+      hostInstanceId: "boot-2",
+    });
+    const scopeHostB = resolveSessionReadScope({
+      draftScope: {
+        origin: "http://127.0.0.1:4318",
+        hostEnvironmentId: "env-a",
+        accountScope: null,
+      },
+      accountScope: null,
+      hostInstanceId: "boot-b",
+    });
+    expect(scopeBoot1).toBe(scopeBoot2);
+    expect(scopeBoot1).not.toBe(scopeHostB);
+
+    window.localStorage.setItem(
+      "nara-session-read-v1",
+      JSON.stringify({ baselineMs: Date.parse(at(5)), seenUpdatedAt: { "s-legacy": at(5) } }),
+    );
+    useSessionReadStore.setState({
+      hostInstanceId: null,
+      legacyMigrated: false,
+      byHost: {
+        __default__: { baselineMs: Date.parse(at(5)), seenUpdatedAt: { "s-legacy": at(5) } },
+      },
+      baselineMs: Date.parse(at(5)),
+      seenUpdatedAt: { "s-legacy": at(5) },
+    });
+
+    useSessionReadStore.getState().setHostScope(scopeBoot1);
+    expect(useSessionReadStore.getState().seenUpdatedAt["s-legacy"]).toBe(at(5));
+    expect(window.localStorage.getItem("nara-session-read-v1")).toBeNull();
+
+    useSessionReadStore.getState().setHostScope(scopeHostB);
+    expect(useSessionReadStore.getState().seenUpdatedAt).toEqual({});
+    useSessionReadStore.getState().markSeen("s-b-only", at(8));
+
+    useSessionReadStore.getState().setHostScope(scopeBoot1);
+    useSessionReadStore.getState().clearForAuthLoss();
+    expect(useSessionReadStore.getState().seenUpdatedAt).toEqual({});
+    expect(useSessionReadStore.getState().byHost[scopeHostB ?? ""]?.seenUpdatedAt["s-b-only"]).toBe(
+      at(8),
+    );
+  });
+
+  it("evicts cached snapshot and session queries on host switch and clears active read bucket on account change", async () => {
+    const { snapshot, client } = await liveClient();
+    const queryClient = new QueryClient();
+    const subscribe = vi.spyOn(client, "subscribe");
+    stopRealtime = startRealtime(client, queryClient);
+    await expect.poll(() => subscribe.mock.calls.length).toBe(1);
+
+    useConnectionStore.setState({
+      auth: "ok",
+      hostInstanceId: "host-a",
+      accountScope: "acct-1",
+      draftScope: {
+        origin: "http://127.0.0.1:4317",
+        hostEnvironmentId: "env-1",
+        accountScope: "acct-1",
+        deviceId: "dev-1",
+      },
+    });
+    const scopeA1 = resolveSessionReadScope(useConnectionStore.getState()) ?? "";
+    useSessionReadStore.getState().markSeen("s-a1", at(10));
+    setSnapshotHost(queryClient, "host-a");
+    queryClient.setQueryData(snapshotKey, snapshot);
+    queryClient.setQueryData(
+      ["session", "s-live", 20, null, "host-a"],
+      makeSnapshot({
+        sessionId: "s-live",
+        projectId: "proj-1",
+        seq: 10,
+        title: "A",
+        textPrefix: "a",
+        turns: [1],
+      }),
+    );
+
+    useConnectionStore.setState({
+      accountScope: "acct-2",
+      draftScope: {
+        origin: "http://127.0.0.1:4317",
+        hostEnvironmentId: "env-1",
+        accountScope: "acct-2",
+        deviceId: "dev-1",
+      },
+    });
+    expect(useSessionReadStore.getState().byHost[scopeA1]).toBeUndefined();
+
+    useConnectionStore.setState({ hostInstanceId: "host-b" });
+    expect(getSnapshotHost(queryClient)).toBeNull();
+    expect(queryClient.getQueryData(snapshotKey)).toBeUndefined();
+    expect(queryClient.getQueryData(["session", "s-live", 20, null, "host-a"])).toBeUndefined();
   });
 });

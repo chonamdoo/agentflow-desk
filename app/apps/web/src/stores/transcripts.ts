@@ -120,9 +120,7 @@ function scopeMatchesTranscript(
   if (!expected) return true;
   if (
     expected.hostInstanceId !== undefined &&
-    existing.hostInstanceId &&
-    expected.hostInstanceId &&
-    existing.hostInstanceId !== expected.hostInstanceId
+    (existing.hostInstanceId ?? null) !== (expected.hostInstanceId ?? null)
   ) {
     return false;
   }
@@ -162,7 +160,7 @@ interface TranscriptsState {
     ts: string,
     expectedScope?: TranscriptScopeExpectation,
   ) => void;
-  applyTranscript: (msg: TranscriptMessage, expectedScope?: TranscriptScopeExpectation) => void;
+  applyTranscript: (msg: TranscriptMessage) => void;
   removeSession: (sessionId: string) => void;
   clearSubagentControls: () => void;
   invalidateSubagentControl: (
@@ -320,9 +318,7 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
         ...(resolvedHost !== null ? { hostInstanceId: resolvedHost } : {}),
       });
       const hostMismatch = Boolean(
-        existing?.hostInstanceId &&
-          loaded.hostInstanceId &&
-          existing.hostInstanceId !== loaded.hostInstanceId,
+        existing && (existing.hostInstanceId ?? null) !== (loaded.hostInstanceId ?? null),
       );
       const projectMismatch = Boolean(
         existing &&
@@ -386,14 +382,13 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
       };
     });
   },
-  applyTranscript: (msg, expectedScope) => {
+  applyTranscript: (msg) => {
     const existing = get().byId[msg.sessionId];
     if (!existing) return;
-    if (!scopeMatchesTranscript(existing, expectedScope)) return;
     const next = applyTranscriptMessage(existing, msg);
     set((s) => {
       const current = s.byId[msg.sessionId];
-      if (!current || !scopeMatchesTranscript(current, expectedScope)) return s;
+      if (!current) return s;
       const rawById = { ...s.byId, [msg.sessionId]: next };
       const retained = retainBoundedSessions(
         rawById,

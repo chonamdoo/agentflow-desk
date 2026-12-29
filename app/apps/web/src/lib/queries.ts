@@ -285,15 +285,22 @@ function transcriptQuery(
   sessionId: string | undefined,
   turns: number,
   item: string | undefined,
+  hostInstanceId: string | null,
 ) {
   return {
-    queryKey: ["session", sessionId, turns, item ?? null],
-    queryFn: () =>
-      client.getSessionSnapshot(sessionId ?? "", {
+    queryKey: ["session", sessionId, turns, item ?? null, hostInstanceId ?? null] as const,
+    queryFn: async () => {
+      const requestedHost = hostInstanceId;
+      const snap = await client.getSessionSnapshot(sessionId ?? "", {
         turns,
         countEarlier: false,
         ...(item ? { item } : {}),
-      }),
+      });
+      if (useConnectionStore.getState().hostInstanceId !== requestedHost) {
+        throw new Error("Host changed while loading session snapshot");
+      }
+      return snap;
+    },
     enabled: Boolean(sessionId),
     staleTime: Infinity,
   };
@@ -343,8 +350,9 @@ function touchesFocusedEvent(
 
 export function useFocusedTranscript(sessionId: string, item: string | undefined) {
   const client = useClient();
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
   return useQuery({
-    ...transcriptQuery(client, sessionId, TRANSCRIPT_PAGE_TURNS, item),
+    ...transcriptQuery(client, sessionId, TRANSCRIPT_PAGE_TURNS, item, hostInstanceId),
     enabled: Boolean(item),
     select: focusedPage,
   }).data;
@@ -370,15 +378,16 @@ export function useTranscript(
   const turns = opts.turns ?? TRANSCRIPT_PAGE_TURNS;
   const item = opts.item;
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
-  const query = useQuery(transcriptQuery(client, sessionId, turns, item));
+  const query = useQuery(transcriptQuery(client, sessionId, turns, item, hostInstanceId));
   useEffect(() => {
     if (!query.data || query.dataUpdatedAt === 0) return;
+    if (useConnectionStore.getState().hostInstanceId !== hostInstanceId) return;
     useTranscriptsStore.getState().load(query.data, { replace: false, hostInstanceId });
   }, [query.data, query.dataUpdatedAt, hostInstanceId]);
   const seq = query.data?.seq;
   useEffect(() => {
     if (!sessionId || seq === undefined || !item) return;
-    const { queryKey } = transcriptQuery(client, sessionId, turns, item);
+    const { queryKey } = transcriptQuery(client, sessionId, turns, item, hostInstanceId);
     return onLiveEvent((env) => {
       if (!isAgentEnvelope(env) || env.sessionId !== sessionId) return;
       const snapshot = queryClient.getQueryData<SessionSnapshot>(queryKey);
@@ -390,7 +399,7 @@ export function useTranscript(
         void queryClient.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false });
       }
     });
-  }, [client, item, queryClient, sessionId, seq, turns]);
+  }, [client, hostInstanceId, item, queryClient, sessionId, seq, turns]);
   const transcript = useTranscriptsStore((s) => (sessionId ? s.byId[sessionId] : undefined));
   const focusedTranscript = useMemo(() => focusedPage(query.data), [query.data]);
   return { transcript, focusedTranscript, isLoading: query.isLoading, error: query.error };
@@ -416,6 +425,7 @@ export function useEarlierTurns(sessionId: string): EarlierTurns {
   });
   const page = useMutation({
     mutationFn: async () => {
+      const requestedHost = useConnectionStore.getState().hostInstanceId;
       const t = useTranscriptsStore.getState().byId[sessionId];
       const before = t?.rootThreadId ? t.threads[t.rootThreadId]?.turnIds[0] : undefined;
       if (!t || !before || !hasEarlierTurns(t)) return;
@@ -424,9 +434,8 @@ export function useEarlierTurns(sessionId: string): EarlierTurns {
         before,
         countEarlier: false,
       });
-      useTranscriptsStore
-        .getState()
-        .load(snap, { hostInstanceId: useConnectionStore.getState().hostInstanceId });
+      if (useConnectionStore.getState().hostInstanceId !== requestedHost) return;
+      useTranscriptsStore.getState().load(snap, { hostInstanceId: requestedHost });
     },
     onError: (error) => toast.error("Couldn't load earlier turns", { description: error.message }),
   });

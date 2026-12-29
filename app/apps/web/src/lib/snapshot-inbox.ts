@@ -1,5 +1,6 @@
 import type { InboxItem, Snapshot, UiServerMessage } from "@codeden/contracts";
 import { type QueryClient, queryOptions } from "@tanstack/react-query";
+import { useConnectionStore } from "@/stores/connection";
 import type { CodeDenClient } from "./api/client";
 import { isAfInboxItem } from "./inbox";
 import {
@@ -14,8 +15,17 @@ export const snapshotKey = ["snapshot"] as const;
 
 const wsInboxSeqByClient = new WeakMap<QueryClient, number>();
 const snapshotEpochByClient = new WeakMap<QueryClient, number>();
+const snapshotHostByClient = new WeakMap<QueryClient, string | null>();
 const retiredInboxServers = new WeakMap<QueryClient, Set<string>>();
 const snapshotInvalidateWatchers = new WeakMap<QueryClient, Set<CodeDenClient>>();
+
+export function getSnapshotHost(queryClient: QueryClient): string | null | undefined {
+  return snapshotHostByClient.get(queryClient);
+}
+
+export function setSnapshotHost(queryClient: QueryClient, hostInstanceId: string | null): void {
+  snapshotHostByClient.set(queryClient, hostInstanceId);
+}
 
 function watchSnapshotInvalidations(client: CodeDenClient, queryClient: QueryClient): void {
   let clients = snapshotInvalidateWatchers.get(queryClient);
@@ -169,13 +179,19 @@ export function snapshotQueryOptions(client: CodeDenClient, queryClient: QueryCl
       signal?.addEventListener("abort", onAbort, { once: true });
       try {
         const read = snapshotReadGuard(queryClient);
+        const requestedHost = useConnectionStore.getState().hostInstanceId;
         const authorityEpoch = getPersonalAssistAuthorityState().epoch;
         const snap = await coalesceSnapshotRequest(client, () => client.getSnapshot());
+        if (useConnectionStore.getState().hostInstanceId !== requestedHost) {
+          throw new Error("Host changed while loading snapshot");
+        }
         const guarded = isPersonalAssistEpochCurrent(authorityEpoch)
           ? snap
           : withoutPersonalReplyStyleCapability(snap);
         const prev = queryClient.getQueryData<Snapshot>(snapshotKey);
-        return mergeGuardedSnapshot(prev, guarded, queryClient, read);
+        const merged = mergeGuardedSnapshot(prev, guarded, queryClient, read);
+        setSnapshotHost(queryClient, requestedHost);
+        return merged;
       } finally {
         signal?.removeEventListener("abort", onAbort);
       }

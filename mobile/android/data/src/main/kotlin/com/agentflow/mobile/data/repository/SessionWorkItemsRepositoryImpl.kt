@@ -160,6 +160,7 @@ class SessionWorkItemsRepositoryImpl private constructor(
     private data class RequestGuard(
         val host: HostProfile,
         val endpoint: ActiveHostEndpoint?,
+        val requireWrite: Boolean,
     )
 
     private fun requireActiveSession(requireWrite: Boolean): RequestGuard {
@@ -175,14 +176,21 @@ class SessionWorkItemsRepositoryImpl private constructor(
         }
         val endpoint = if (strictHostBinding && registry != null) {
             val snap = registry.snapshot()
-            if (snap == null || snap.baseUrl != active.baseUrl) {
+                ?: throw IllegalStateException("연결된 실행 컴퓨터가 바뀌었어요.")
+            if (snap.isRevoked) {
+                throw UnauthorizedSessionException()
+            }
+            if (snap.baseUrl != active.baseUrl ||
+                (snap.hostId != null && snap.hostId != active.id) ||
+                (snap.pairedAtEpochMs != 0L && snap.pairedAtEpochMs != active.pairedAtEpochMs)
+            ) {
                 throw IllegalStateException("연결된 실행 컴퓨터가 바뀌었어요.")
             }
             snap
         } else {
             null
         }
-        return RequestGuard(host = active, endpoint = endpoint)
+        return RequestGuard(host = active, endpoint = endpoint, requireWrite = requireWrite)
     }
 
     private fun ensureSessionUnchanged(guard: RequestGuard) {
@@ -193,8 +201,26 @@ class SessionWorkItemsRepositoryImpl private constructor(
         if (sessionExpiry?.isExpired(guard.host) == true) {
             throw UnauthorizedSessionException()
         }
-        if (strictHostBinding && registry != null && registry.snapshot() !== guard.endpoint) {
-            throw IllegalStateException("연결된 실행 컴퓨터가 바뀌었어요.")
+        if (guard.requireWrite && current != null && !MobileScope.isMobileOwner(current.scope)) {
+            throw SessionWorkItemForbiddenException(
+                errorCode = "mobile_readonly_forbidden",
+                message = "보기만 권한에서는 작업 항목을 수정할 수 없습니다",
+            )
+        }
+        if (strictHostBinding && registry != null) {
+            val snap = registry.snapshot()
+            if (snap !== guard.endpoint) {
+                throw IllegalStateException("연결된 실행 컴퓨터가 바뀌었어요.")
+            }
+            if (snap != null && snap.isRevoked) {
+                throw UnauthorizedSessionException()
+            }
+            if (snap != null && current != null &&
+                ((snap.hostId != null && snap.hostId != current.id) ||
+                    (snap.pairedAtEpochMs != 0L && snap.pairedAtEpochMs != current.pairedAtEpochMs))
+            ) {
+                throw IllegalStateException("연결된 실행 컴퓨터가 바뀌었어요.")
+            }
         }
     }
 

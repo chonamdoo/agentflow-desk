@@ -4,6 +4,7 @@ import { useSyncExternalStore } from "react";
 import type { CodeDenClient } from "@/lib/api";
 import { isClientDisconnected, offlineActionErrorMessage } from "@/lib/offline-guard";
 import { snapshotKey, TRANSCRIPT_PAGE_TURNS } from "@/lib/queries";
+import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import {
   evaluateExpressReplyInSnapshots,
@@ -210,10 +211,15 @@ export function patchInboxRequestStatus(
   );
 }
 
-function reflectSnapshotInTranscriptStore(sessionId: string, snapshot: SessionSnapshot): void {
+function reflectSnapshotInTranscriptStore(
+  sessionId: string,
+  snapshot: SessionSnapshot,
+  hostInstanceId: string | null,
+): void {
+  if (useConnectionStore.getState().hostInstanceId !== hostInstanceId) return;
   const store = useTranscriptsStore.getState();
   if (!store.byId[sessionId]) return;
-  store.load(snapshot);
+  store.load(snapshot, { hostInstanceId });
 }
 
 async function fetchActiveSessionSnapshots(
@@ -245,12 +251,13 @@ async function fetchTargetedSessionSnapshot(
   sessionId: string,
   itemId: string,
 ): Promise<SessionSnapshot> {
+  const hostInstanceId = useConnectionStore.getState().hostInstanceId;
   const targeted = await client.getSessionSnapshot(sessionId, {
     turns: TRANSCRIPT_PAGE_TURNS,
     countEarlier: false,
     item: itemId,
   });
-  reflectSnapshotInTranscriptStore(sessionId, targeted);
+  reflectSnapshotInTranscriptStore(sessionId, targeted, hostInstanceId);
   return targeted;
 }
 

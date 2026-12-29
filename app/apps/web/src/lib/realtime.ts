@@ -42,7 +42,7 @@ import {
 import { useConnectionStore } from "@/stores/connection";
 import { useFailoverNoticesStore } from "@/stores/failover-notices";
 import { useSessionLimitsStore } from "@/stores/session-limits";
-import { useSessionReadStore } from "@/stores/session-read";
+import { resolveSessionReadScope, useSessionReadStore } from "@/stores/session-read";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useTurnBookmarksStore } from "@/stores/turn-bookmarks";
 import { rereadAccountFailover } from "./account-rotation";
@@ -81,6 +81,7 @@ import {
   advanceSnapshotEpoch,
   applyLiveInbox,
   mergeGuardedSnapshot,
+  setSnapshotHost,
   snapshotKey,
   snapshotQueryOptions,
   snapshotReadGuard,
@@ -437,6 +438,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   const refreshPersonalAssistCapability = (refetchEpoch: number) => {
     if (stopped || restartInProgress) return;
     const authEpoch = getComposerDraftAuthEpoch();
+    const requestedHost = conn().hostInstanceId;
     const read = snapshotReadGuard(queryClient);
     clearSnapshotCoalesce(client);
     void coalesceSnapshotRequest(client, () => client.getSnapshot())
@@ -446,10 +448,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           restartInProgress ||
           authEpoch !== getComposerDraftAuthEpoch() ||
           conn().auth === "unauthorized" ||
+          conn().hostInstanceId !== requestedHost ||
           !isPersonalAssistEpochCurrent(refetchEpoch)
         ) {
           return;
         }
+        setSnapshotHost(queryClient, requestedHost);
         queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
           const merged = mergeGuardedSnapshot(current, snap, queryClient, read);
           return merged.capabilities === snap.capabilities
@@ -497,15 +501,28 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       prev.hostInstanceId !== null &&
       next.hostInstanceId !== null &&
       prev.hostInstanceId !== next.hostInstanceId;
+    const prevReadScope = resolveSessionReadScope(prev);
+    const nextReadScope = resolveSessionReadScope(next);
     if (next.hostInstanceId !== prev.hostInstanceId) {
       useTranscriptsStore.getState().setHostScope(next.hostInstanceId);
-      useSessionReadStore.getState().setHostScope(next.hostInstanceId);
+    }
+    if (hostInstanceChanged) {
+      setSnapshotHost(queryClient, null);
+      queryClient.removeQueries({ queryKey: ["session"] });
+      queryClient.removeQueries({ queryKey: ["session-record"] });
+      queryClient.removeQueries({ queryKey: snapshotKey });
     }
     if (next.auth === "unauthorized" && prev.auth !== "unauthorized") {
       useTranscriptsStore.getState().clearAll();
       useSessionReadStore.getState().clearForAuthLoss();
     } else if (prev.accountScope !== next.accountScope) {
       useTranscriptsStore.getState().clearAll();
+      useSessionReadStore.getState().clearForAuthLoss();
+      if (nextReadScope !== prevReadScope) {
+        useSessionReadStore.getState().setHostScope(nextReadScope);
+      }
+    } else if (nextReadScope !== prevReadScope) {
+      useSessionReadStore.getState().setHostScope(nextReadScope);
     }
     if (
       hostInstanceChanged ||
