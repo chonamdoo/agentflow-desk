@@ -60,6 +60,8 @@ class LiveSurfaceDeviceSwitchTest {
         var resumes = 0
         var targets = listOf(LiveSurfaceTarget("emulator-5554", "Pixel 8"))
         var createError: Throwable? = null
+        var shutdownError: Throwable? = null
+        val shutdownCalls = mutableListOf<Pair<LiveSurfaceKind, String>>()
         var createGate: CompletableDeferred<Unit>? = null
         var listGate: CompletableDeferred<Unit>? = null
         var targetGate: CompletableDeferred<Unit>? = null
@@ -91,6 +93,12 @@ class LiveSurfaceDeviceSwitchTest {
         override suspend fun listAndroidTargets(): Result<List<LiveSurfaceTarget>> {
             targetGate?.await()
             return Result.success(targets)
+        }
+
+        override suspend fun shutdownDevice(kind: LiveSurfaceKind, targetId: String): Result<Unit> {
+            shutdownCalls += kind to targetId
+            shutdownError?.let { return Result.failure(it) }
+            return Result.success(Unit)
         }
 
         override suspend fun issueTicket(surfaceId: String): Result<LiveSurfaceTicket> =
@@ -685,6 +693,65 @@ class LiveSurfaceDeviceSwitchTest {
             "Android 가상 기기를 켜지 못했어요. 컴퓨터에서 에뮬레이터 상태를 확인한 뒤 다시 눌러 주세요.",
             vm.state.value.openFailure,
         )
+
+        desk.surfaces = listOf(surface(LiveSurfaceKind.ANDROID))
+        vm.openOverlay("s-android")
+        runCurrent()
+        desk.listener.onConnected()
+        desk.listener.onReady("s-android", LiveSurfaceState.STARTING, 1L, 1L, LiveSurfaceControlOwner.NONE, true, null)
+        runCurrent()
+        desk.listener.onStateChanged(
+            "s-android",
+            LiveSurfaceState.ERROR,
+            null,
+            "boot_timeout",
+            "Android emulator did not finish booting in time.",
+        )
+        desk.listener.onEnded(null, "Android emulator did not finish booting in time.")
+        runCurrent()
+        assertEquals(
+            "Android 가상 기기가 제시간에 켜지지 않았어요. 다시 시도하거나 컴퓨터에서 확인해 주세요.",
+            vm.state.value.openFailure,
+        )
+        vm.detachSession()
+    }
+
+    @Test
+    fun scopedBootAndShutdownRefusalsKeepExistingViewControlAndDraft() = runVmTest {
+        val running = surface(LiveSurfaceKind.ANDROID).copy(displayName = "emulator-5554")
+        val desk = Desk(listOf(running))
+        val vm = attached(desk, isReadOnly = false)
+        vm.openOverlay("s-android")
+        runCurrent()
+        goLive(desk, "s-android")
+        vm.claimControl()
+        desk.listener.onControlChanged("s-android", 2L, LiveSurfaceControlOwner.USER, "나", true)
+        runCurrent()
+        vm.setTextInputOpen(true)
+        vm.editTextDraft("유지할 초안")
+
+        desk.shutdownError = LiveSurfaceHttpException(403, "forbidden", code = "forbidden")
+        vm.shutdownDevice("s-android")
+        runCurrent()
+        assertEquals(listOf(LiveSurfaceKind.ANDROID to "emulator-5554"), desk.shutdownCalls)
+        assertEquals(
+            "이 휴대폰은 공유 기기 전원을 끌 수 없어요. 허용된 컴퓨터에서 종료해 주세요.",
+            vm.state.value.errorMessage,
+        )
+        assertTrue(vm.state.value.isOpen)
+        assertTrue(vm.state.value.holdsLocalControlLease)
+        assertEquals("유지할 초안", vm.state.value.textInputDraft)
+        assertTrue(desk.closedStreams.isEmpty())
+
+        desk.createError = LiveSurfaceHttpException(403, "forbidden", code = "forbidden")
+        vm.openKind(LiveSurfaceKind.ANDROID, "avd:Pixel_Mirror")
+        runCurrent()
+        assertEquals(
+            "프로젝트로 범위가 제한된 휴대폰은 새 기기를 켤 수 없어요. 이미 켜진 허용 기기만 선택하거나 허용된 컴퓨터에서 켜 주세요.",
+            vm.state.value.openFailure,
+        )
+        assertTrue(vm.state.value.isOpen)
+        assertEquals("s-android", vm.state.value.activeSurfaceId)
         vm.detachSession()
     }
 

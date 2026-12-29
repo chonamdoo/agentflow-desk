@@ -121,7 +121,6 @@ internal fun ColumnScope.LiveSurfacePickerContent(
             )
             state.targetChoices.forEach { target ->
                 val subtitle = when {
-                    target.isStopped && target.id != target.name -> "선택하면 창 없이 시작 · ${target.id}"
                     target.isStopped -> "선택하면 창 없이 시작"
                     target.id != target.name -> target.id
                     else -> null

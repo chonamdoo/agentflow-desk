@@ -112,6 +112,22 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
             .sortedBy { it.isStopped }
     }
 
+    override suspend fun shutdownDevice(kind: LiveSurfaceKind, targetId: String): Result<Unit> = runCatchingSuspend {
+        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        val allowed = (kind == LiveSurfaceKind.ANDROID && targetId.startsWith(ANDROID_EMULATOR_PREFIX)) ||
+            (kind == LiveSurfaceKind.IOS && IOS_UDID_REGEX.matches(targetId))
+        if (!allowed) {
+            throw LiveSurfaceHttpException(
+                statusCode = 400,
+                message = "이 대상은 전원 종료를 지원하지 않습니다",
+                code = "invalid_target_id",
+            )
+        }
+        val response = api.shutdownMobileDevice(kind.wire, targetId)
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (!response.isSuccessful) throw httpFailure(response, "기기 전원을 끄지 못했습니다")
+    }
+
     override suspend fun issueTicket(surfaceId: String): Result<LiveSurfaceTicket> = runCatchingSuspend {
         if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
         val response = api.issueTicket(surfaceId)
@@ -284,5 +300,6 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
         const val ANDROID_EMULATOR_PREFIX = "emulator-"
         const val ANDROID_AVD_PREFIX = "avd:"
         const val MAX_AVD_NAME_LENGTH = 128
+        val IOS_UDID_REGEX = Regex("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
     }
 }

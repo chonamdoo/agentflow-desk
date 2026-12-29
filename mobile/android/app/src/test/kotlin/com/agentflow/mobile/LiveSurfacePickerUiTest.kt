@@ -129,7 +129,8 @@ class LiveSurfacePickerUiTest {
         }
         compose.onNodeWithText("실행 중").assertIsDisplayed()
         compose.onNodeWithText("꺼짐").assertIsDisplayed()
-        compose.onNodeWithText("선택하면 창 없이 시작 · avd:Tablet").assertIsDisplayed()
+        compose.onNodeWithText("선택하면 창 없이 시작").assertIsDisplayed()
+        compose.onAllNodesWithText("avd:Tablet", substring = true).assertCountEquals(0)
         compose.onNodeWithText("iOS 시뮬레이터: 컴퓨터에 iOS 시뮬레이터 도구가 없어요.").assertIsDisplayed()
         compose.onNodeWithTag("live-surface-tile-ios").assertIsNotEnabled()
         compose.onNodeWithTag("live-surface-tile-android").assertIsEnabled().performClick()
@@ -168,6 +169,7 @@ class LiveSurfacePickerUiTest {
                     onSubmitText = {},
                     onCaptureScreenshot = {},
                     onOpenPicker = {},
+                    onShutdownDevice = {},
                 )
             }
         }
@@ -221,6 +223,12 @@ class LiveSurfacePickerUiTest {
         compose.onNodeWithText("잠금이 풀리면 다시 보여요").assertExists()
         compose.onAllNodesWithTag("live-surface-frame-image").assertCountEquals(0)
 
+        compose.onNodeWithTag("live-surface-more").performClick()
+        compose.onNodeWithTag("live-surface-action-power-off").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("nara-part-alert").assertIsDisplayed()
+        compose.onNodeWithText("취소").performClick()
+        compose.onAllNodesWithTag("nara-part-alert").assertCountEquals(0)
+
         val booting = android.copy(
             state = LiveSurfaceState.STARTING,
             displayName = "avd:Pixel_Mirror",
@@ -234,9 +242,13 @@ class LiveSurfacePickerUiTest {
                 sensitiveRedacted = false,
             )
         }
+        compose.onNodeWithText("Pixel_Mirror").assertIsDisplayed()
+        compose.onAllNodesWithText("avd:Pixel_Mirror", substring = true).assertCountEquals(0)
         compose.onNodeWithText("가상 기기를 창 없이 켜는 중…").assertIsDisplayed()
         compose.onAllNodesWithTag("live-surface-home").assertCountEquals(0)
         compose.onNodeWithTag("live-surface-control-toggle").assertIsNotEnabled()
+        compose.onNodeWithTag("live-surface-more").performClick()
+        compose.onAllNodesWithTag("live-surface-action-power-off").assertCountEquals(0)
 
         val bootFailed = booting.copy(state = LiveSurfaceState.ERROR, reasonCode = "boot_timeout")
         compose.runOnIdle {

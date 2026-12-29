@@ -20,6 +20,7 @@ import com.agentflow.mobile.core.model.formatLiveSurfaceChipLabel
 import com.agentflow.mobile.core.model.liveCapabilityReasonText
 import com.agentflow.mobile.core.model.liveSurfaceKindLabel
 import com.agentflow.mobile.core.model.liveSurfaceOpenErrorText
+import com.agentflow.mobile.core.model.liveSurfaceShutdownErrorText
 import com.agentflow.mobile.core.model.liveSurfaceStateErrorText
 import com.agentflow.mobile.core.model.validateLiveSurfaceText
 import com.agentflow.mobile.core.model.validateNormalizedPoint
@@ -156,6 +157,7 @@ class LiveSurfaceViewModel internal constructor(
     private var suspendedSurfaceId: String? = null
     private var failureBeforeRestore: String? = null
     private var stoppingSurfaceId: String? = null
+    private var shuttingDownSurfaceId: String? = null
     private var reopenPickerOnClose: Boolean = false
 
     private sealed interface PendingControlAction {
@@ -393,7 +395,13 @@ class LiveSurfaceViewModel internal constructor(
         sessionGeneration == expectedSessionGen && openSequence == sequence
 
     private fun openFailureText(kind: LiveSurfaceKind, error: Throwable): String = when (error) {
-        is LiveSurfaceHttpException -> liveSurfaceOpenErrorText(kind, error.statusCode, error.code, error.reason)
+        is LiveSurfaceHttpException -> liveSurfaceOpenErrorText(
+            kind = kind,
+            statusCode = error.statusCode,
+            code = error.code,
+            reason = error.reason,
+            isReadOnly = _state.value.isReadOnly,
+        )
         is UnauthorizedSessionException -> liveSurfaceOpenErrorText(kind, 401, null, null)
         else -> "컴퓨터와 연결되지 않아 ${liveSurfaceKindLabel(kind)} 화면을 열지 못했어요."
     }
@@ -920,6 +928,43 @@ class LiveSurfaceViewModel internal constructor(
         }
     }
 
+    fun shutdownDevice(surfaceId: String) {
+        val current = _state.value
+        if (current.isReadOnly) {
+            if (current.activeSurfaceId == surfaceId) {
+                _state.update {
+                    it.copy(errorMessage = "이 휴대폰은 공유 기기 전원을 끌 수 없어요. 허용된 컴퓨터에서 종료해 주세요.")
+                }
+            }
+            return
+        }
+        val surface = current.surfaces.firstOrNull { it.surfaceId == surfaceId } ?: return
+        if (surface.state == LiveSurfaceState.STARTING) return
+        val targetId = surface.shutdownTargetId ?: return
+        if (shuttingDownSurfaceId == surfaceId) return
+        shuttingDownSurfaceId = surfaceId
+        val expectedSessionGen = sessionGeneration
+        viewModelScope.launch {
+            repository.shutdownDevice(surface.kind, targetId)
+                .onSuccess {
+                    if (sessionGeneration != expectedSessionGen) return@onSuccess
+                    if (shuttingDownSurfaceId == surfaceId) shuttingDownSurfaceId = null
+                    _state.update { it.copy(noticeMessage = "기기 전원을 껐어요.", errorMessage = null) }
+                    refreshSurfaces(preserveError = true)
+                }
+                .onFailure { error ->
+                    if (sessionGeneration != expectedSessionGen) return@onFailure
+                    if (shuttingDownSurfaceId == surfaceId) shuttingDownSurfaceId = null
+                    val message = when (error) {
+                        is LiveSurfaceHttpException -> liveSurfaceShutdownErrorText(error.statusCode, error.code)
+                        is UnauthorizedSessionException -> liveSurfaceShutdownErrorText(401, null)
+                        else -> "기기 전원을 끄지 못했어요. 잠시 뒤 다시 시도해 주세요."
+                    }
+                    _state.update { it.copy(errorMessage = message) }
+                }
+        }
+    }
+
     fun detachSession(expectedSessionId: String? = null) {
         if (expectedSessionId != null && _state.value.sessionId != expectedSessionId) return
         sessionGeneration += 1L
@@ -928,6 +973,7 @@ class LiveSurfaceViewModel internal constructor(
         suspendedSurfaceId = null
         failureBeforeRestore = null
         stoppingSurfaceId = null
+        shuttingDownSurfaceId = null
         userClosed = true
         idleRefreshJob?.cancel()
         idleRefreshJob = null
@@ -1275,9 +1321,15 @@ class LiveSurfaceViewModel internal constructor(
                                 }
                                 return@launch
                             }
+                            val previousReason = _state.value.surfaces
+                                .firstOrNull { it.surfaceId == surfaceId }
+                                ?.reasonCode
+                                ?.trim()
+                                ?.lowercase()
+                            val effectiveReason = normalizedReason?.takeIf { it.isNotEmpty() } ?: previousReason
                             handleTerminalStreamFailure(
                                 surfaceId = surfaceId,
-                                message = liveSurfaceStateErrorText(normalizedReason, message)
+                                message = liveSurfaceStateErrorText(effectiveReason, message)
                                     ?: "실행 화면이 종료됐어요.",
                             )
                         }

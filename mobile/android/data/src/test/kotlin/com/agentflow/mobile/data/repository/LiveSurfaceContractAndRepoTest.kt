@@ -209,6 +209,16 @@ class LiveSurfaceContractAndRepoTest {
             val targets = repo.listAndroidTargets().getOrThrow()
             assertEquals(listOf("emulator-5554", "avd:Tablet"), targets.map { it.id })
             assertEquals(listOf(false, true), targets.map { it.isStopped })
+
+            assertTrue(repo.shutdownDevice(LiveSurfaceKind.ANDROID, "avd:Tablet").isFailure)
+            assertTrue(repo.shutdownDevice(LiveSurfaceKind.ANDROID, "R3CN30").isFailure)
+            assertTrue(repo.shutdownDevice(LiveSurfaceKind.CHROME, "chrome").isFailure)
+            server.takeRequest()
+            server.takeRequest()
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true}"""))
+            assertTrue(repo.shutdownDevice(LiveSurfaceKind.ANDROID, "emulator-5554").isSuccess)
+            val shutdownReq = server.takeRequest()
+            assertEquals("POST /api/qa/mobile/devices/android/emulator-5554/shutdown", "${shutdownReq.method} ${shutdownReq.path}")
         } finally {
             server.shutdown()
         }

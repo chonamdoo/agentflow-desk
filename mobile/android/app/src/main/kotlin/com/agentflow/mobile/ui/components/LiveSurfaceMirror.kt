@@ -63,6 +63,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
+import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -77,6 +79,7 @@ import com.agentflow.mobile.core.model.LiveSurfaceControlOwner
 import com.agentflow.mobile.core.model.LiveSurfaceKey
 import com.agentflow.mobile.core.model.LiveSurfaceKind
 import com.agentflow.mobile.core.model.LiveSurfaceState
+import com.agentflow.mobile.core.model.formatLiveSurfaceDisplayName
 import com.agentflow.mobile.core.model.formatLiveSurfaceTime
 import com.agentflow.mobile.core.model.liveSurfaceKindLabel
 import com.agentflow.mobile.viewmodel.LiveSurfaceUiState
@@ -191,6 +194,7 @@ internal fun LiveSurfaceMirrorOverlay(
     onOpenKind: (LiveSurfaceKind) -> Unit = {},
     onOpenPicker: (() -> Unit)? = null,
     onStopSurface: ((String) -> Unit)? = null,
+    onShutdownDevice: ((String) -> Unit)? = null,
     decodeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     if (!state.isOpen || state.activeSurface == null) return
@@ -219,6 +223,7 @@ internal fun LiveSurfaceMirrorOverlay(
             onOpenKind = onOpenKind,
             onOpenPicker = onOpenPicker,
             onStopSurface = onStopSurface,
+            onShutdownDevice = onShutdownDevice,
             decodeDispatcher = decodeDispatcher,
         )
     }
@@ -245,12 +250,15 @@ internal fun LiveSurfaceMirrorContent(
     onOpenKind: (LiveSurfaceKind) -> Unit = {},
     onOpenPicker: (() -> Unit)? = null,
     onStopSurface: ((String) -> Unit)? = null,
+    onShutdownDevice: ((String) -> Unit)? = null,
     decodeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     val active = state.activeSurface ?: return
+    val displayLabel = formatLiveSurfaceDisplayName(active.displayName)
     val tokens = AgentFlowTokens.colors
     var switcherOpen by remember(active.surfaceId) { mutableStateOf(false) }
     var moreOpen by remember(active.surfaceId) { mutableStateOf(false) }
+    var confirmPowerOff by remember(active.surfaceId) { mutableStateOf(false) }
     var isRotated by remember(active.surfaceId) { mutableStateOf(false) }
     var textFieldValue by remember(active.surfaceId) {
         mutableStateOf(TextFieldValue(state.textInputDraft, TextRange(state.textInputDraft.length)))
@@ -365,7 +373,7 @@ internal fun LiveSurfaceMirrorContent(
                                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                             ) {
                                 Text(
-                                    text = active.displayName,
+                                    text = displayLabel,
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = tokens.fg,
                                     textAlign = TextAlign.Center,
@@ -390,7 +398,7 @@ internal fun LiveSurfaceMirrorContent(
                             ) {
                                 state.surfaces.forEach { item ->
                                     DropdownMenuItem(
-                                        text = { Text(item.displayName, color = tokens.fg) },
+                                        text = { Text(formatLiveSurfaceDisplayName(item.displayName), color = tokens.fg) },
                                         trailingIcon = if (item.surfaceId == active.surfaceId) {
                                             {
                                                 Icon(
@@ -585,6 +593,20 @@ internal fun LiveSurfaceMirrorContent(
                                         modifier = Modifier.testTag("live-surface-action-stop"),
                                     )
                                 }
+                                if (!state.isReadOnly &&
+                                    !isStarting &&
+                                    active.shutdownTargetId != null &&
+                                    onShutdownDevice != null
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("기기 전원 끄기", color = tokens.failed) },
+                                        onClick = {
+                                            moreOpen = false
+                                            confirmPowerOff = true
+                                        },
+                                        modifier = Modifier.testTag("live-surface-action-power-off"),
+                                    )
+                                }
                             }
                         }
                     }
@@ -760,7 +782,7 @@ internal fun LiveSurfaceMirrorContent(
                                 val unrotH = with(density) { (bh * fitScale).toDp() }
                                 Image(
                                     bitmap = currentBitmap.asImageBitmap(),
-                                    contentDescription = "${active.displayName} 화면",
+                                    contentDescription = "$displayLabel 화면",
                                     contentScale = ContentScale.FillBounds,
                                     modifier = Modifier
                                         .requiredSize(unrotW, unrotH)
@@ -770,7 +792,7 @@ internal fun LiveSurfaceMirrorContent(
                             } else {
                                 Image(
                                     bitmap = currentBitmap.asImageBitmap(),
-                                    contentDescription = "${active.displayName} 화면",
+                                    contentDescription = "$displayLabel 화면",
                                     contentScale = ContentScale.Fit,
                                     modifier = Modifier.fillMaxSize().testTag("live-surface-frame-image"),
                                 )
@@ -828,7 +850,7 @@ internal fun LiveSurfaceMirrorContent(
                                 textFieldValue = next
                                 onEditTextDraft(next.text)
                             },
-                            label = { Text("${active.displayName}에 넣을 글") },
+                            label = { Text("${displayLabel}에 넣을 글") },
                             singleLine = true,
                             modifier = Modifier.weight(1f).testTag("live-surface-text-input"),
                         )
@@ -897,6 +919,26 @@ internal fun LiveSurfaceMirrorContent(
                     }
                 }
             }
+        }
+        if (confirmPowerOff && active.shutdownTargetId != null && onShutdownDevice != null) {
+            NaraAlert(
+                spec = NaraAlertSpec(
+                    title = "기기 전원을 끌까요?",
+                    body = "$displayLabel 전원을 끄면 이 컴퓨터에서 같은 기기를 보는 다른 작업도 끊겨요.",
+                    confirmLabel = "전원 끄기",
+                    cancelLabel = "취소",
+                    onConfirm = {
+                        confirmPowerOff = false
+                        onShutdownDevice(active.surfaceId)
+                    },
+                    onDismiss = { confirmPowerOff = false },
+                ),
+                onConfirm = {
+                    confirmPowerOff = false
+                    onShutdownDevice(active.surfaceId)
+                },
+                onDismiss = { confirmPowerOff = false },
+            )
         }
     }
 

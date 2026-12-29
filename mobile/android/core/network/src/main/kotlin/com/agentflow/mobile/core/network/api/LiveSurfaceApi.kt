@@ -105,6 +105,13 @@ interface LiveSurfaceApi {
     @GET("/api/qa/mobile/devices")
     suspend fun listMobileDevices(): Response<MobileDeviceListResponseDto>
 
+    @POST("/api/qa/mobile/devices/{platform}/{deviceId}/shutdown")
+    suspend fun shutdownMobileDevice(
+        @Path("platform") platform: String,
+        @Path("deviceId") deviceId: String,
+        @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+    ): Response<Unit>
+
     @POST("/api/live-surfaces/{surfaceId}/ticket")
     suspend fun issueTicket(
         @Path("surfaceId") surfaceId: String,
