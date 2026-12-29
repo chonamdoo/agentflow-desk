@@ -1,12 +1,22 @@
 import type { SelfImprovementProposal, SelfImprovementState } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SelfImprovementSection } from "@/components/project/self-improvement";
 import { ApiRequestError } from "@/lib/api";
 import type { Fetcher } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { httpSelfImprovementApi } from "@/lib/api/self-improvement-api";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
+
+afterEach(() => {
+  useConnectionStore.setState({ hostInstanceId: null });
+});
+
+function HostScopedSelfImprovement({ projectId }: { projectId: string }) {
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId ?? "");
+  return <SelfImprovementSection key={`${hostInstanceId}:${projectId}`} projectId={projectId} />;
+}
 
 const PROPOSAL: SelfImprovementProposal = {
   id: "p-1",
@@ -311,6 +321,99 @@ describe("self-improvement drafts and lessons", () => {
       "Lesson collection is off",
     );
     expect(input.value).toBe("Draft in progress");
+  });
+
+  it("isolates cache and late addLesson completion when switching hosts with same projectId", async () => {
+    useConnectionStore.setState({ hostInstanceId: "host-a" });
+    let resolveHostASave!: (value: {
+      id: string;
+      text: string;
+      sourceRef: string;
+      occurrenceCount: number;
+      occurrenceCountLowerBound: boolean;
+      lastSeenAt: string;
+    }) => void;
+    const hostAState: SelfImprovementState = {
+      settings: { enabled: true, captureReviewLessons: true },
+      proposals: [],
+      lessons: [
+        {
+          id: "l-host-a",
+          text: "Host A lesson only",
+          sourceRef: "manual",
+          occurrenceCount: 1,
+          occurrenceCountLowerBound: false,
+          lastSeenAt: "2026-12-29T00:00:00Z",
+        },
+      ],
+    };
+    const hostBState: SelfImprovementState = {
+      settings: { enabled: true, captureReviewLessons: true },
+      proposals: [],
+      lessons: [
+        {
+          id: "l-host-b",
+          text: "Host B lesson only",
+          sourceRef: "manual",
+          occurrenceCount: 1,
+          occurrenceCountLowerBound: false,
+          lastSeenAt: "2026-12-29T00:00:00Z",
+        },
+      ],
+    };
+    const client = createMockClient();
+    const api = {
+      get: vi.fn(async () =>
+        useConnectionStore.getState().hostInstanceId === "host-a" ? hostAState : hostBState,
+      ),
+      refresh: vi.fn(async () => ({})),
+      review: vi.fn(),
+      dismiss: vi.fn(),
+      exportDraft: vi.fn(),
+      addLesson: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveHostASave = resolve;
+          }),
+      ),
+      forgetLesson: vi.fn(),
+    };
+    Object.assign(client, { selfImprovement: api });
+    renderWithClient(<HostScopedSelfImprovement projectId="proj-1" />, client);
+
+    expect(await screen.findByText("Host A lesson only")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("self-improvement-lesson-add-toggle"));
+    fireEvent.change(screen.getByTestId("self-improvement-lesson-input"), {
+      target: { value: "Host A draft" },
+    });
+    fireEvent.click(screen.getByTestId("self-improvement-lesson-save"));
+
+    await act(async () => {
+      useConnectionStore.setState({ hostInstanceId: "host-b" });
+    });
+
+    expect(await screen.findByText("Host B lesson only")).toBeTruthy();
+    expect(screen.queryByText("Host A lesson only")).toBeNull();
+    expect(screen.queryByText("Host A draft")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("self-improvement-lesson-add-toggle"));
+    const hostBInput = screen.getByTestId("self-improvement-lesson-input") as HTMLTextAreaElement;
+    fireEvent.change(hostBInput, { target: { value: "Host B draft" } });
+
+    await act(async () => {
+      resolveHostASave({
+        id: "l-new-a",
+        text: "Host A draft",
+        sourceRef: "manual",
+        occurrenceCount: 1,
+        occurrenceCountLowerBound: false,
+        lastSeenAt: "2026-12-29T00:01:00Z",
+      });
+    });
+
+    expect(hostBInput.value).toBe("Host B draft");
+    expect(screen.getByTestId("self-improvement-lesson-form")).toBeTruthy();
+    expect(screen.queryByText("Host A draft")).toBeNull();
   });
 
   it("says the server is unreachable and recovers on retry", async () => {

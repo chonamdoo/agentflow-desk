@@ -15432,6 +15432,7 @@ impl DeskApp {
                     cx.notify();
                 });
                 self.active_project_id = Some(project_id.clone());
+                self.sync_self_improvement_project_scope();
                 self.dismiss_settings_for_navigation(cx);
                 self.center_mode = CenterMode::FactoryIncidents;
                 self.sync_pre_send_readiness_slot(cx);
@@ -26302,6 +26303,7 @@ impl DeskApp {
         } else {
             self.preserved_session_id = should_persist.then(|| sid.clone());
             self.active_project_id = None;
+            self.sync_self_improvement_project_scope();
             if self.center_mode != CenterMode::Home {
                 self.center_mode = CenterMode::Home;
                 self.last_workspace_mode = CenterMode::Home;

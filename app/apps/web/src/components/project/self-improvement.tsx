@@ -27,8 +27,12 @@ import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { describeRequestError } from "@/lib/request-error";
+import { useConnectionStore } from "@/stores/connection";
 
-const stateKey = (projectId: string) => ["self-improvement", projectId] as const;
+const stateKey = (hostInstanceId: string, projectId: string) =>
+  ["self-improvement", hostInstanceId, projectId] as const;
+
+const scopeToken = (hostInstanceId: string, projectId: string) => `${hostInstanceId}\0${projectId}`;
 
 const ERRORS = {
   self_improvement_disabled: "improve.err.disabled",
@@ -75,9 +79,11 @@ function Failure({ error }: { error: unknown }) {
 }
 
 function ProposalRow({
+  hostInstanceId,
   projectId,
   proposal,
 }: {
+  hostInstanceId: string;
   projectId: string;
   proposal: SelfImprovementProposal;
 }) {
@@ -89,7 +95,8 @@ function ProposalRow({
   const [decision, setDecision] = useState<SelfImprovementDecision | "">("");
   const [confirmedClass, setConfirmedClass] = useState<SelfImprovementClass | "">("");
   const [reason, setReason] = useState("");
-  const reload = () => queryClient.invalidateQueries({ queryKey: stateKey(projectId) });
+  const reload = () =>
+    queryClient.invalidateQueries({ queryKey: stateKey(hostInstanceId, projectId) });
   const review = useMutation({
     networkMode: "always",
     mutationFn: (input: {
@@ -268,30 +275,34 @@ export function SelfImprovementSection({
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId ?? "");
   const { t, lang } = useI18n();
   const lessonInputId = useId();
   const [addingLesson, setAddingLesson] = useState(false);
   const [lessonDraft, setLessonDraft] = useState("");
   const [lessonNotice, setLessonNotice] = useState<string | null>(null);
-  const activeProjectRef = useRef<string | null>(projectId);
+  const currentScope = scopeToken(hostInstanceId, projectId);
+  const activeScopeRef = useRef<string | null>(currentScope);
   const sectionMountRef = useCallback(
     (node: HTMLDivElement | null) => {
       if (!node) return;
-      activeProjectRef.current = projectId;
+      activeScopeRef.current = currentScope;
       return () => {
-        if (activeProjectRef.current === projectId) {
-          activeProjectRef.current = null;
+        if (activeScopeRef.current === currentScope) {
+          activeScopeRef.current = null;
         }
       };
     },
-    [projectId],
+    [currentScope],
   );
-  const reload = (targetProjectId = projectId) =>
-    queryClient.invalidateQueries({ queryKey: stateKey(targetProjectId) });
+  const reload = (targetHostInstanceId = hostInstanceId, targetProjectId = projectId) =>
+    queryClient.invalidateQueries({
+      queryKey: stateKey(targetHostInstanceId, targetProjectId),
+    });
   const state = useQuery({
     networkMode: "always",
     refetchOnReconnect: "always",
-    queryKey: stateKey(projectId),
+    queryKey: stateKey(hostInstanceId, projectId),
     queryFn: () => client.selfImprovement.get(projectId),
     retry: false,
   });
@@ -299,23 +310,27 @@ export function SelfImprovementSection({
     networkMode: "always",
     mutationFn: (selfImprovement: { enabled?: boolean; captureReviewLessons?: boolean }) =>
       client.updateSettings({ selfImprovement }),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["self-improvement"] }),
+    onSettled: () =>
+      queryClient.invalidateQueries({ queryKey: ["self-improvement", hostInstanceId] }),
   });
   const refresh = useMutation({
     networkMode: "always",
-    mutationFn: () => client.selfImprovement.refresh(projectId),
-    onSettled: () => reload(projectId),
+    mutationFn: (vars: { targetHostInstanceId: string; targetProjectId: string }) =>
+      client.selfImprovement.refresh(vars.targetProjectId),
+    onSettled: (_data, _err, vars) => reload(vars.targetHostInstanceId, vars.targetProjectId),
   });
   const addLesson = useMutation({
     networkMode: "always",
-    mutationFn: (vars: { targetProjectId: string; text: string }) =>
+    mutationFn: (vars: { targetHostInstanceId: string; targetProjectId: string; text: string }) =>
       client.selfImprovement.addLesson(vars.targetProjectId, {
         text: vars.text,
         sourceRef: "manual",
       }),
     onSuccess: async (result, vars) => {
-      if (activeProjectRef.current !== vars.targetProjectId) {
-        await reload(vars.targetProjectId);
+      const targetScope = scopeToken(vars.targetHostInstanceId, vars.targetProjectId);
+      const currentLiveHost = useConnectionStore.getState().hostInstanceId ?? "";
+      if (activeScopeRef.current !== targetScope || currentLiveHost !== vars.targetHostInstanceId) {
+        await reload(vars.targetHostInstanceId, vars.targetProjectId);
         return;
       }
       if (result.forgotten === true && result.relearned === false) {
@@ -326,13 +341,17 @@ export function SelfImprovementSection({
       setAddingLesson(false);
       setLessonNotice(null);
       toast.success(t("improve.lesson.saved"));
-      await reload(vars.targetProjectId);
+      await reload(vars.targetHostInstanceId, vars.targetProjectId);
     },
   });
   const forget = useMutation({
     networkMode: "always",
-    mutationFn: (lessonId: string) => client.selfImprovement.forgetLesson(projectId, lessonId),
-    onSettled: () => reload(projectId),
+    mutationFn: (vars: {
+      targetHostInstanceId: string;
+      targetProjectId: string;
+      lessonId: string;
+    }) => client.selfImprovement.forgetLesson(vars.targetProjectId, vars.lessonId),
+    onSettled: (_data, _err, vars) => reload(vars.targetHostInstanceId, vars.targetProjectId),
   });
   const data = state.data;
   const enabled = data?.settings.enabled === true;
@@ -433,7 +452,12 @@ export function SelfImprovementSection({
                     variant="outline"
                     data-testid="self-improvement-refresh"
                     disabled={refresh.isPending}
-                    onClick={() => refresh.mutate()}
+                    onClick={() =>
+                      refresh.mutate({
+                        targetHostInstanceId: hostInstanceId,
+                        targetProjectId: projectId,
+                      })
+                    }
                   >
                     <RefreshCw className="mr-1.5 size-3.5" />
                     {t(refresh.isPending ? "improve.refreshing" : "improve.refresh")}
@@ -444,7 +468,12 @@ export function SelfImprovementSection({
                 ) : (
                   <ul className="divide-y divide-[var(--line-subtle)]">
                     {data.proposals.map((proposal) => (
-                      <ProposalRow key={proposal.id} projectId={projectId} proposal={proposal} />
+                      <ProposalRow
+                        key={proposal.id}
+                        hostInstanceId={hostInstanceId}
+                        projectId={projectId}
+                        proposal={proposal}
+                      />
                     ))}
                   </ul>
                 )}
@@ -483,7 +512,11 @@ export function SelfImprovementSection({
                       event.preventDefault();
                       if (!canSaveLesson) return;
                       setLessonNotice(null);
-                      addLesson.mutate({ targetProjectId: projectId, text: trimmedLesson });
+                      addLesson.mutate({
+                        targetHostInstanceId: hostInstanceId,
+                        targetProjectId: projectId,
+                        text: trimmedLesson,
+                      });
                     }}
                   >
                     <div className="space-y-[var(--s1_5u)]">
@@ -586,7 +619,13 @@ export function SelfImprovementSection({
                           variant="ghost"
                           disabled={forget.isPending || readOnly || archived}
                           aria-label={t("improve.forgetNamed", { text: lesson.text })}
-                          onClick={() => forget.mutate(lesson.id)}
+                          onClick={() =>
+                            forget.mutate({
+                              targetHostInstanceId: hostInstanceId,
+                              targetProjectId: projectId,
+                              lessonId: lesson.id,
+                            })
+                          }
                         >
                           {t("improve.forget")}
                         </Button>
