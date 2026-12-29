@@ -127,11 +127,19 @@ fn start_server() -> RealServer {
         ),
     )
     .expect("write stub claude");
+    let stub_adb = bin_dir.join("adb");
+    std::fs::write(
+        &stub_adb,
+        "#!/bin/sh\ncase \"$*\" in\n*\"devices -l\"*) printf 'List of devices attached\\nemulator-5554 device model:stub\\nemulator-5556 device model:stub\\n';;\n*\"wm size\"*) printf 'Physical size: 1080x1920\\n';;\n*) exit 0;;\nesac\n",
+    )
+    .expect("write stub adb");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&stub_claude, std::fs::Permissions::from_mode(0o755))
             .expect("chmod stub claude");
+        std::fs::set_permissions(&stub_adb, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub adb");
     }
     let token = format!("gpui-nara-w3-token-{nanos}");
     let mut child = Command::new(crate::test_server_bin::af_desk_server_bin())
@@ -671,8 +679,365 @@ pub fn run() {
                     assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Wide);
                     assert!(app.overview_open(1440.0, 900.0));
                     assert_eq!(app.nara_fold.saved_right_panel(), None);
+
+                    app.live_surface_width_px = 620.0;
+                    app.live_surface_panel.update(cx, |panel, _| {
+                        panel.state.dismissed = false;
+                    });
+                    app.overview_override = None;
+                    app.show_sidebar = true;
+                    app.right_panel.open_live_surface();
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.workspace_rail_width_for_viewport(1440.0, 900.0), 0.0);
+                    assert!(app.show_sidebar);
+                    assert!(app.sidebar_auto_collapsed_for_live_surface(1440.0, 900.0));
+                    assert!(app.live_surface_resize_focus.tab_stop);
+
+                    app.toggle_overview(1440.0, 900.0, cx);
+                    assert!(!app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+                    assert_eq!(app.live_surface_width_px, 620.0);
+                    assert_eq!(
+                        app.workspace_rail_width_for_viewport(1440.0, 900.0),
+                        crate::theme::nara_layout::SIDEBAR_WIDE_PX
+                    );
+
+                    app.live_surface_width_px = 760.0;
+                    app.sync_nara_fold(1180.0, 900.0, cx);
+                    app.right_panel.open_live_surface();
+                    assert!(!app.overview_open(1180.0, 900.0));
+                    assert!(app.sidebar_auto_collapsed_for_live_surface(1180.0, 900.0));
+                    assert_eq!(app.workspace_rail_width_for_viewport(1180.0, 900.0), 0.0);
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    app.live_surface_width_px = 620.0;
+                    app.right_panel.open_live_surface();
+
+                    app.right_panel.close_live_surface();
+                    assert!(!app.overview_open(1440.0, 900.0));
+                    app.right_panel.open_live_surface();
+                    assert!(!app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+
+                    app.toggle_overview(1440.0, 900.0, cx);
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+                    assert_eq!(app.live_surface_width_px, 620.0);
+
+                    app.right_panel.close_live_surface();
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(
+                        app.workspace_rail_width_for_viewport(1440.0, 900.0),
+                        crate::theme::nara_layout::SIDEBAR_WIDE_PX
+                    );
+
+                    app.right_panel.open_live_surface();
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    app.sync_nara_fold(960.0, 720.0, cx);
+                    assert!(!app.right_panel.live_surface_open);
+                    assert_eq!(
+                        app.nara_fold.saved_right_panel(),
+                        Some(FoldableRightPanel::LiveSurface)
+                    );
+                    assert_eq!(app.live_surface_width_px, 620.0);
+                    app.right_panel.open_live_surface();
+                    app.overview_override = Some((app.center_mode, true));
+                    app.toggle_overview(960.0, 720.0, cx);
+                    assert_eq!(app.overview_override, Some((app.center_mode, true)));
+                    app.show_sidebar = true;
+                    app.live_surface_width_px = 440.0;
+                    assert!(!app.sidebar_auto_collapsed_for_live_surface(960.0, 720.0));
+                    assert_eq!(
+                        app.workspace_rail_width_for_viewport(960.0, 720.0),
+                        crate::theme::nara_layout::SIDEBAR_NARROW_PX
+                    );
+                    app.live_surface_width_px = 620.0;
+                    assert!(!app.sidebar_auto_collapsed_for_live_surface(1100.0, 720.0));
+                    assert_eq!(
+                        app.workspace_rail_width_for_viewport(1100.0, 720.0),
+                        crate::theme::nara_layout::SIDEBAR_WIDE_PX
+                    );
+                    app.right_panel.close_live_surface();
+                    assert!(app.overview_open(960.0, 720.0));
+                    app.overview_override = None;
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    assert!(app.right_panel.live_surface_open);
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.live_surface_width_px, 620.0);
+
+                    app.sync_nara_fold(960.0, 720.0, cx);
+                    app.live_surface_panel.update(cx, |panel, _| {
+                        panel.state.dismiss();
+                    });
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    assert!(!app.right_panel.live_surface_open);
+                    app.live_surface_panel.update(cx, |panel, _| {
+                        panel.state.dismissed = false;
+                    });
+                    app.overview_override = None;
                 })
                 .expect("verify 3->2->1 fold restore");
+
+                let ls_sid = real_session_id.clone();
+                let (ls_cap_status, ls_cap_body) =
+                    http_json(&server_url, "GET", "/api/snapshot", &server_token, None);
+                assert_eq!(ls_cap_status, 200, "snapshot={ls_cap_body}");
+                let ls_caps: desk_protocol::Capabilities =
+                    serde_json::from_value(ls_cap_body["capabilities"].clone())
+                        .expect("decode snapshot capabilities");
+                assert!(
+                    matches!(
+                        ls_caps
+                            .items
+                            .get(desk_protocol::live_surface::CAP_LIVE_SURFACE),
+                        Some(desk_protocol::CapabilityState::Available)
+                    ),
+                    "expected live.surface available with isolated stub adb"
+                );
+                let (ls1_status, ls1_body) = http_json(
+                    &server_url,
+                    "POST",
+                    &format!("/api/sessions/{ls_sid}/live-surfaces"),
+                    &server_token,
+                    Some(&json!({
+                        "kind": "android",
+                        "targetId": "emulator-5554",
+                        "viewerMode": "expanded",
+                        "maxFps": 10
+                    })),
+                );
+                assert_eq!(ls1_status, 201, "create ls1={ls1_body}");
+                let ls1_id = ls1_body["surfaceId"].as_str().expect("ls1 id").to_string();
+                let (ls2_status, ls2_body) = http_json(
+                    &server_url,
+                    "POST",
+                    &format!("/api/sessions/{ls_sid}/live-surfaces"),
+                    &server_token,
+                    Some(&json!({
+                        "kind": "android",
+                        "targetId": "emulator-5556",
+                        "viewerMode": "expanded",
+                        "maxFps": 10
+                    })),
+                );
+                assert_eq!(ls2_status, 201, "create ls2={ls2_body}");
+                let ls2_id = ls2_body["surfaceId"].as_str().expect("ls2 id").to_string();
+
+                app.update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, _| {
+                        pane.composer.replace_text_in_range(None, "미러 초안 유지");
+                    });
+                    app.overview_override = Some((app.center_mode, true));
+                    app.live_surface_width_px = 440.0;
+                    let conn_gen = app.backend.connection_generation();
+                    app.live_surface_panel.update(cx, |panel, cx| {
+                        panel.set_capabilities(Some(ls_caps.clone()), cx);
+                        panel.set_session(Some(ls_sid.clone()), conn_gen, cx);
+                        panel.refresh_list(cx);
+                    });
+                })
+                .expect("seed live surface panel against real server");
+                let ls_list_start = Instant::now();
+                loop {
+                    let count = app
+                        .read_with(cx, |app, cx| {
+                            app.live_surface_panel.read(cx).state.surfaces.len()
+                        })
+                        .expect("read live surface count");
+                    if count == 2 {
+                        break;
+                    }
+                    assert!(
+                        ls_list_start.elapsed() < StdDuration::from_secs(10),
+                        "timed out waiting for 2 live surfaces, got {count}"
+                    );
+                    cx.background_executor()
+                        .timer(StdDuration::from_millis(25))
+                        .await;
+                }
+
+                app.update(cx, |app, cx| {
+                    app.live_surface_panel.update(cx, |panel, cx| {
+                        panel.expand_to_right_panel(cx);
+                    });
+                    app.right_panel.open_live_surface();
+                })
+                .expect("open live surface right panel");
+                cx.update_window(window, |_, win, cx| {
+                    win.resize(size(px(1440.0), px(900.0)));
+                    win.draw(cx).clear();
+                })
+                .expect("draw wide chat mirror thread");
+                let ls_conn_start = Instant::now();
+                loop {
+                    let connected = app
+                        .read_with(cx, |app, cx| {
+                            app.live_surface_panel.read(cx).state.connected
+                        })
+                        .expect("read live surface connected");
+                    if connected {
+                        break;
+                    }
+                    assert!(
+                        ls_conn_start.elapsed() < StdDuration::from_secs(10),
+                        "timed out waiting for real /ws/live-surface connection"
+                    );
+                    cx.background_executor()
+                        .timer(StdDuration::from_millis(25))
+                        .await;
+                }
+
+                let before_resize_w = app
+                    .read_with(cx, |app, _| app.live_surface_width_px)
+                    .expect("read width before keyboard resize");
+                cx.update_window(window, |_, win, cx| {
+                    let focus = app.read(cx).live_surface_resize_focus.clone();
+                    focus.focus(win);
+                    assert!(focus.is_focused(win), "resize handle must accept focus");
+                    win.draw(cx).clear();
+                    win.dispatch_keystroke(gpui::Keystroke::parse("left").expect("left key"), cx);
+                    win.draw(cx).clear();
+                })
+                .expect("dispatch keyboard resize left");
+                let after_left_w = app
+                    .read_with(cx, |app, _| app.live_surface_width_px)
+                    .expect("read width after left key");
+                assert!(
+                    after_left_w > before_resize_w,
+                    "expected left arrow to widen mirror: before={before_resize_w} after={after_left_w}"
+                );
+                cx.update_window(window, |_, win, cx| {
+                    win.dispatch_keystroke(gpui::Keystroke::parse("right").expect("right key"), cx);
+                    win.draw(cx).clear();
+                })
+                .expect("dispatch keyboard resize right");
+                let after_right_w = app
+                    .read_with(cx, |app, _| app.live_surface_width_px)
+                    .expect("read width after right key");
+                assert_eq!(after_right_w, before_resize_w);
+
+                app.update(cx, |app, cx| {
+                    app.live_surface_panel.update(cx, |panel, cx| {
+                        panel.dismiss(cx);
+                    });
+                    app.right_panel.close_live_surface();
+                })
+                .expect("dismiss live surface via X");
+                let (after_x_status, after_x_body) = http_json(
+                    &server_url,
+                    "GET",
+                    &format!("/api/sessions/{ls_sid}/live-surfaces"),
+                    &server_token,
+                    None,
+                );
+                assert_eq!(after_x_status, 200, "list after X={after_x_body}");
+                assert_eq!(
+                    after_x_body["surfaces"].as_array().map(|a| a.len()),
+                    Some(2),
+                    "X must keep both server surfaces alive: {after_x_body}"
+                );
+                app.read_with(cx, |app, cx| {
+                    let panel = app.live_surface_panel.read(cx);
+                    assert!(panel.state.dismissed);
+                    assert!(!panel.state.connected);
+                    assert!(!panel.state.holds_local_control_lease);
+                    assert_eq!(app.overview_override, Some((app.center_mode, true)));
+                    assert_eq!(
+                        app.thread_pane.read(cx).composer.text(),
+                        "미러 초안 유지"
+                    );
+                })
+                .expect("verify state preserved after X");
+
+                let deleted_id = app
+                    .read_with(cx, |app, cx| {
+                        app.live_surface_panel
+                            .read(cx)
+                            .state
+                            .active_surface_id
+                            .clone()
+                    })
+                    .expect("read active surface id before delete")
+                    .expect("active surface id must exist");
+                assert!(
+                    deleted_id == ls1_id || deleted_id == ls2_id,
+                    "unexpected active surface id: {deleted_id}"
+                );
+                let expected_kept_id = if deleted_id == ls1_id {
+                    ls2_id.clone()
+                } else {
+                    ls1_id.clone()
+                };
+                app.update(cx, |app, cx| {
+                    app.live_surface_panel.update(cx, |panel, cx| {
+                        panel.expand_to_right_panel(cx);
+                        panel.request_delete_confirmation(cx);
+                        assert!(panel.state.confirm_delete_matches_active());
+                        panel.delete_active_surface(cx);
+                    });
+                })
+                .expect("confirm and delete active surface");
+                let ls_del_start = Instant::now();
+                loop {
+                    let remaining = app
+                        .read_with(cx, |app, cx| {
+                            app.live_surface_panel.read(cx).state.surfaces.len()
+                        })
+                        .expect("read remaining surfaces");
+                    if remaining == 1 {
+                        break;
+                    }
+                    assert!(
+                        ls_del_start.elapsed() < StdDuration::from_secs(10),
+                        "timed out waiting for active surface deletion, remaining={remaining}"
+                    );
+                    cx.background_executor()
+                        .timer(StdDuration::from_millis(25))
+                        .await;
+                }
+                let (after_del_status, after_del_body) = http_json(
+                    &server_url,
+                    "GET",
+                    &format!("/api/sessions/{ls_sid}/live-surfaces"),
+                    &server_token,
+                    None,
+                );
+                assert_eq!(after_del_status, 200, "list after del={after_del_body}");
+                let remaining_arr = after_del_body["surfaces"].as_array().expect("surfaces arr");
+                assert_eq!(remaining_arr.len(), 1);
+                assert_eq!(
+                    remaining_arr[0]["surfaceId"].as_str(),
+                    Some(expected_kept_id.as_str())
+                );
+                let (clean_status, _) = http_json(
+                    &server_url,
+                    "DELETE",
+                    &format!("/api/live-surfaces/{expected_kept_id}"),
+                    &server_token,
+                    None,
+                );
+                assert_eq!(clean_status, 200);
+                app.update(cx, |app, cx| {
+                    let conn_gen = app.backend.connection_generation();
+                    app.live_surface_panel.update(cx, |panel, cx| {
+                        panel.dismiss(cx);
+                        panel.set_session(None, conn_gen, cx);
+                    });
+                    app.right_panel.close_live_surface();
+                    app.live_surface_width_px = crate::media_preview::LIVE_SURFACE_DEFAULT_WIDTH_PX;
+                    app.overview_override = None;
+                    app.show_sidebar = true;
+                    app.thread_pane.update(cx, |pane, _| {
+                        pane.composer.clear();
+                    });
+                    cx.notify();
+                })
+                .expect("clean up live surface panel state");
+                cx.update_window(window, |_, win, cx| {
+                    win.draw(cx).clear();
+                })
+                .expect("redraw after live surface cleanup");
 
                 let sid_for_ui = real_session_id.clone();
                 let url_for_ui = server_url.clone();
