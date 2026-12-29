@@ -142,6 +142,12 @@ pub enum RealtimeNotice {
     SessionTranscriptChanged {
         session_id: String,
     },
+    SessionFlowUpdated {
+        session_id: String,
+    },
+    SessionArtifactCreated {
+        session_id: Option<String>,
+    },
     SessionTurnProgress {
         session_id: String,
         turn_id: String,
@@ -1474,6 +1480,34 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
         "session.updated" if is_archived_session_payload(payload) => {
             extract_archived_session_notice(raw).into_iter().collect()
         }
+        "session.flow.updated" => {
+            let session_id =
+                extract_non_empty_str(payload, &["sessionId", "session_id"]).or_else(|| {
+                    raw.session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            session_id
+                .map(|session_id| RealtimeNotice::SessionFlowUpdated { session_id })
+                .into_iter()
+                .collect()
+        }
+        "artifact.created" => {
+            let session_id = payload
+                .get("artifact")
+                .and_then(|a| extract_non_empty_str(a, &["sessionId", "session_id"]))
+                .or_else(|| extract_non_empty_str(payload, &["sessionId", "session_id"]))
+                .or_else(|| {
+                    raw.session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            vec![RealtimeNotice::SessionArtifactCreated { session_id }]
+        }
         ty @ ("session.tool_approval.requested" | "session.tool_approval.resolved") => {
             let session_id =
                 extract_non_empty_str(payload, &["sessionId", "session_id"]).or_else(|| {
@@ -2614,5 +2648,57 @@ mod tests {
         assert_eq!(active_pings.load(Ordering::Acquire), 0);
         assert!(idle_pings.load(Ordering::Acquire) >= 1);
         assert!(saw_ack);
+    }
+
+    #[test]
+    fn session_flow_and_session_artifact_events_classify_with_session_id() {
+        let flow_env = RawEventEnvelope {
+            seq: 401,
+            session_id: None,
+            event_type: "session.flow.updated".into(),
+            payload: serde_json::json!({ "sessionId": "sess-flow-1", "stepCount": 3 }),
+            ts: String::new(),
+        };
+        assert!(matches!(
+            classify_realtime_event_notices(&flow_env).as_slice(),
+            [RealtimeNotice::SessionFlowUpdated { session_id }] if session_id == "sess-flow-1"
+        ));
+
+        let flow_fallback = RawEventEnvelope {
+            seq: 402,
+            session_id: Some("sess-flow-2".into()),
+            event_type: "session.flow.updated".into(),
+            payload: serde_json::json!({}),
+            ts: String::new(),
+        };
+        assert!(matches!(
+            classify_realtime_event_notices(&flow_fallback).as_slice(),
+            [RealtimeNotice::SessionFlowUpdated { session_id }] if session_id == "sess-flow-2"
+        ));
+
+        let artifact_env = RawEventEnvelope {
+            seq: 403,
+            session_id: None,
+            event_type: "artifact.created".into(),
+            payload: serde_json::json!({ "artifact": { "id": "art-1", "sessionId": "sess-art-1" } }),
+            ts: String::new(),
+        };
+        assert!(matches!(
+            classify_realtime_event_notices(&artifact_env).as_slice(),
+            [RealtimeNotice::SessionArtifactCreated { session_id: Some(session_id) }]
+                if session_id == "sess-art-1"
+        ));
+
+        let artifact_unscoped = RawEventEnvelope {
+            seq: 404,
+            session_id: None,
+            event_type: "artifact.created".into(),
+            payload: serde_json::json!({ "artifact": { "id": "art-2" } }),
+            ts: String::new(),
+        };
+        assert!(matches!(
+            classify_realtime_event_notices(&artifact_unscoped).as_slice(),
+            [RealtimeNotice::SessionArtifactCreated { session_id: None }]
+        ));
     }
 }

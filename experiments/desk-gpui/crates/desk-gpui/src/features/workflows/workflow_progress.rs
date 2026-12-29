@@ -52,10 +52,58 @@ pub(crate) enum WorkflowDrawer {
     #[default]
     Closed,
     Open(Arc<WorkflowScope>, FactoryObservation),
+    SessionFlow(String),
+    SessionArtifacts(String),
     Unavailable(Option<String>),
 }
 
 impl WorkflowDrawer {
+    pub(crate) fn is_open(&self) -> bool {
+        matches!(
+            self,
+            Self::Open(..) | Self::SessionFlow(_) | Self::SessionArtifacts(_)
+        )
+    }
+
+    pub(crate) fn is_session_flow_open_for(
+        &self,
+        is_workflow_chat: bool,
+        active_session_id: Option<&str>,
+    ) -> bool {
+        is_workflow_chat
+            && matches!(
+                self,
+                Self::SessionFlow(sid) if active_session_id == Some(sid.as_str())
+            )
+    }
+
+    pub(crate) fn is_session_artifacts_open_for(
+        &self,
+        is_workflow_chat: bool,
+        active_session_id: Option<&str>,
+    ) -> bool {
+        is_workflow_chat
+            && matches!(
+                self,
+                Self::SessionArtifacts(sid) if active_session_id == Some(sid.as_str())
+            )
+    }
+
+    pub(crate) fn is_open_for_chat(
+        &self,
+        is_workflow_chat: bool,
+        active_session_id: Option<&str>,
+        selected_workflow_matches: bool,
+    ) -> bool {
+        (is_workflow_chat && matches!(self, Self::Open(..)) && selected_workflow_matches)
+            || self.is_session_flow_open_for(is_workflow_chat, active_session_id)
+            || self.is_session_artifacts_open_for(is_workflow_chat, active_session_id)
+    }
+
+    pub(crate) fn reset_for_session_transition(&mut self) {
+        *self = Self::Closed;
+    }
+
     pub(crate) fn accept_factory(
         &mut self,
         request: &Arc<WorkflowScope>,
@@ -689,5 +737,41 @@ mod tests {
             format_attach_blocked_reason(blocked),
             "진전 없는 턴이 이어져 연결이 멈췄습니다 · 5턴"
         );
+    }
+
+    #[test]
+    fn workflow_drawer_gates_session_details_on_chat_and_clears_on_session_transition() {
+        let mut flow = WorkflowDrawer::SessionFlow("s1".to_string());
+        assert!(flow.is_session_flow_open_for(true, Some("s1")));
+        assert!(!flow.is_session_artifacts_open_for(true, Some("s1")));
+        assert!(flow.is_open_for_chat(true, Some("s1"), false));
+        assert!(!flow.is_session_flow_open_for(false, Some("s1")));
+        assert!(!flow.is_open_for_chat(false, Some("s1"), false));
+        assert!(!flow.is_session_flow_open_for(true, Some("s2")));
+        assert!(!flow.is_open_for_chat(true, Some("s2"), false));
+        flow.reset_for_session_transition();
+        assert!(!flow.is_open());
+        assert!(!flow.is_open_for_chat(true, Some("s1"), false));
+
+        let mut artifacts = WorkflowDrawer::SessionArtifacts("s1".to_string());
+        assert!(artifacts.is_session_artifacts_open_for(true, Some("s1")));
+        assert!(!artifacts.is_session_flow_open_for(true, Some("s1")));
+        assert!(artifacts.is_open_for_chat(true, Some("s1"), false));
+        assert!(!artifacts.is_session_artifacts_open_for(false, Some("s1")));
+        assert!(!artifacts.is_open_for_chat(false, Some("s1"), false));
+        assert!(!artifacts.is_session_artifacts_open_for(true, None));
+        artifacts.reset_for_session_transition();
+        assert!(!artifacts.is_open());
+        assert!(!artifacts.is_open_for_chat(true, Some("s1"), false));
+
+        let pin = Arc::new(WorkflowScope {
+            session: "s1".to_string(),
+            project: "p1".to_string(),
+            run: "r1".to_string(),
+        });
+        let open = WorkflowDrawer::Open(pin, FactoryObservation::Unavailable);
+        assert!(open.is_open_for_chat(true, Some("s1"), true));
+        assert!(!open.is_open_for_chat(true, Some("s1"), false));
+        assert!(!open.is_open_for_chat(false, Some("s1"), true));
     }
 }

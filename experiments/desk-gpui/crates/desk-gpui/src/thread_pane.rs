@@ -3616,6 +3616,24 @@ impl ThreadPane {
         self.work_items = items;
     }
 
+    pub fn work_items_summary_for_session(&self, session_id: &str) -> Option<(usize, usize)> {
+        if self.work_items_session_id.as_deref() != Some(session_id) {
+            return None;
+        }
+        crate::overview_rail::summarize_work_items_progress(&self.work_items)
+    }
+
+    pub fn open_work_items_panel(&mut self, cx: &mut Context<Self>) {
+        self.work_items_expanded = true;
+        if count_open_work_items(&self.work_items) == 0 && !self.work_items.is_empty() {
+            self.work_items_show_closed = true;
+        }
+        self.work_item_add_open = false;
+        self.work_item_active_field = None;
+        self.work_items_history_open = false;
+        cx.notify();
+    }
+
     /// Applies a work-items update only when its ledger/request sequence is not older than the last applied update for that session.
     pub fn apply_ordered_work_items(
         &mut self,

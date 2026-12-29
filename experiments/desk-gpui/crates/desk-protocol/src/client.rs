@@ -369,6 +369,93 @@ pub struct SelfImprovementProposalExport {
     pub g7_promotion_blocked: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFlowStep {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub owner_kind: String,
+    #[serde(rename = "ownerName", alias = "owner", default)]
+    pub owner_name: String,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFlowResponse {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub editable: bool,
+    #[serde(default)]
+    pub steps: Vec<SessionFlowStep>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionArtifactRecord {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub media_type: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub size_bytes: i64,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub item_id: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub is_executable: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionGithubIssueRef {
+    #[serde(default)]
+    pub number: i64,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionGithubResponse {
+    #[serde(default)]
+    pub connection: Option<crate::ops_studios::GithubConnectionStatus>,
+    #[serde(default)]
+    pub issue: Option<SessionGithubIssueRef>,
+    #[serde(default)]
+    pub pr: Option<crate::ops_studios::GithubPrRecord>,
+}
+
+impl SessionGithubResponse {
+    pub fn linked_count(&self) -> usize {
+        usize::from(self.issue.is_some()) + usize::from(self.pr.is_some())
+    }
+}
+
 #[derive(Deserialize)]
 struct SelfImprovementProposalEnvelope {
     proposal: SelfImprovementProposal,
@@ -1425,6 +1512,59 @@ impl DeskClient {
         session_id: &str,
     ) -> Result<SessionTranscriptExport, DeskError> {
         let url = self.session_url(session_id, "export")?;
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        decode_json_response(response).await
+    }
+
+    pub async fn get_session_flow(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionFlowResponse>, DeskError> {
+        let url = self.session_url(session_id, "flow")?;
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        match decode_json_response::<serde_json::Value>(response).await {
+            Ok(value) => parse_session_flow_value(value).map(Some),
+            Err(DeskError::HttpStatus { status: 404, .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn list_session_artifacts(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<SessionArtifactRecord>, DeskError> {
+        let clean_id = session_id.trim();
+        if clean_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut url = self.config().http_url("api/artifacts")?;
+        url.query_pairs_mut()
+            .append_pair("sessionId", clean_id)
+            .append_pair("origin", "turn");
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        decode_json_response(response).await
+    }
+
+    pub async fn get_session_github(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionGithubResponse, DeskError> {
+        let url = self.session_url(session_id, "github")?;
         let response = self
             .authorized_request(Method::GET, url)?
             .send()
@@ -2839,6 +2979,17 @@ fn parse_work_item_history_response(
     }
     let history = serde_json::from_value(history_val.clone()).map_err(DeskError::Decode)?;
     Ok(crate::transcript::SessionWorkItemHistoryResponse { history })
+}
+
+fn parse_session_flow_value(value: serde_json::Value) -> Result<SessionFlowResponse, DeskError> {
+    if value.is_array() {
+        let steps = serde_json::from_value(value).map_err(DeskError::Decode)?;
+        return Ok(SessionFlowResponse {
+            steps,
+            ..Default::default()
+        });
+    }
+    serde_json::from_value(value).map_err(DeskError::Decode)
 }
 
 #[cfg(test)]
@@ -6011,5 +6162,187 @@ mod tests {
         assert_eq!(gate.invalidate_listener_count(), 1);
         drop(cloned);
         assert_eq!(gate.invalidate_listener_count(), 0);
+    }
+
+    #[test]
+    fn session_flow_response_decodes_object_and_array_payloads() {
+        let o1_fixture = parse_session_flow_value(json!({
+            "sessionId": "sess-42",
+            "editable": true,
+            "steps": [
+                {
+                    "id": "step-1",
+                    "label": "Approve plan",
+                    "status": "waiting_human",
+                    "ownerKind": "human",
+                    "ownerName": "나",
+                    "providerId": null
+                },
+                {
+                    "id": "step-2",
+                    "label": "Implement",
+                    "status": "active",
+                    "ownerKind": "provider",
+                    "ownerName": "claude",
+                    "providerId": "claude"
+                },
+                {
+                    "id": "step-3",
+                    "label": "Verify",
+                    "status": "done",
+                    "ownerKind": "bot",
+                    "ownerName": "QA봇",
+                    "providerId": null
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(o1_fixture.session_id, "sess-42");
+        assert!(o1_fixture.editable);
+        assert_eq!(o1_fixture.steps.len(), 3);
+        assert_eq!(o1_fixture.steps[0].id, "step-1");
+        assert_eq!(o1_fixture.steps[0].label, "Approve plan");
+        assert_eq!(o1_fixture.steps[0].status, "waiting_human");
+        assert_eq!(o1_fixture.steps[0].owner_kind, "human");
+        assert_eq!(o1_fixture.steps[0].owner_name, "나");
+        assert_eq!(o1_fixture.steps[0].provider_id, None);
+        assert_eq!(o1_fixture.steps[1].status, "active");
+        assert_eq!(o1_fixture.steps[1].owner_kind, "provider");
+        assert_eq!(o1_fixture.steps[1].owner_name, "claude");
+        assert_eq!(o1_fixture.steps[1].provider_id.as_deref(), Some("claude"));
+        assert_eq!(o1_fixture.steps[2].owner_kind, "bot");
+        assert_eq!(o1_fixture.steps[2].owner_name, "QA봇");
+
+        let legacy_object = parse_session_flow_value(json!({
+            "steps": [
+                { "label": "Plan", "owner": "Planner", "status": "done" },
+                { "label": "Build", "owner": "Coder", "status": "running" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(legacy_object.steps.len(), 2);
+        assert_eq!(legacy_object.steps[0].owner_name, "Planner");
+        assert_eq!(legacy_object.steps[1].status, "running");
+
+        let array = parse_session_flow_value(json!([
+            { "label": "Review", "owner": "QA", "status": "waiting" }
+        ]))
+        .unwrap();
+        assert_eq!(array.steps.len(), 1);
+        assert_eq!(array.steps[0].owner_name, "QA");
+
+        let empty = parse_session_flow_value(json!({})).unwrap();
+        assert!(empty.steps.is_empty());
+        assert!(!empty.editable);
+    }
+
+    #[test]
+    fn session_artifact_record_decodes_server_turn_artifact_shape() {
+        let artifact: SessionArtifactRecord = serde_json::from_value(json!({
+            "id": "art-1",
+            "kind": "file",
+            "name": "report.md",
+            "mediaType": "text/markdown",
+            "path": "artifacts/report.md",
+            "sizeBytes": 1024,
+            "sha256": null,
+            "projectId": "p1",
+            "sessionId": "s1",
+            "threadId": "t1",
+            "itemId": "i1",
+            "createdAt": "2026-12-29T00:00:00Z",
+            "isExecutable": false
+        }))
+        .unwrap();
+        assert_eq!(artifact.id, "art-1");
+        assert_eq!(artifact.name, "report.md");
+        assert_eq!(artifact.size_bytes, 1024);
+        assert!(!artifact.is_executable);
+        assert_eq!(artifact.session_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn session_github_response_counts_linked_issue_and_pr() {
+        let none: SessionGithubResponse = serde_json::from_value(json!({
+            "connection": { "connected": true, "login": "octo" },
+            "issue": null,
+            "pr": null
+        }))
+        .unwrap();
+        assert_eq!(none.linked_count(), 0);
+
+        let both: SessionGithubResponse = serde_json::from_value(json!({
+            "connection": { "connected": true, "login": "octo" },
+            "issue": { "number": 42, "url": "https://github.com/org/repo/issues/42", "title": "Fix overview" },
+            "pr": {
+                "projectId": "p1",
+                "number": 43,
+                "title": "Wire overview",
+                "state": "open",
+                "url": "https://github.com/org/repo/pull/43",
+                "headBranch": "feat/overview",
+                "baseBranch": "main"
+            }
+        }))
+        .unwrap();
+        assert_eq!(both.linked_count(), 2);
+        assert_eq!(both.issue.as_ref().map(|i| i.number), Some(42));
+        assert_eq!(both.pr.as_ref().map(|p| p.number), Some(43));
+    }
+
+    #[tokio::test]
+    async fn overview_client_endpoints_request_expected_paths_and_handle_flow_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for reply in [
+                ("404 Not Found", r#"{"error":"not_found"}"#),
+                (
+                    "200 OK",
+                    r#"[{"id":"art-1","kind":"file","name":"out.txt","mediaType":"text/plain","path":"out.txt","sizeBytes":12,"createdAt":"2026-12-29T00:00:00Z","isExecutable":false}]"#,
+                ),
+                (
+                    "200 OK",
+                    r#"{"connection":{"connected":true},"issue":{"number":7,"url":"https://github.com/a/b/issues/7"},"pr":null}"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                requests.push(line);
+                let resp = format!(
+                    "HTTP/1.1 {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    reply.0,
+                    reply.1.len(),
+                    reply.1
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+
+        let config = DeskConfig::new(format!("http://{addr}"), "test-token").unwrap();
+        let client = DeskClient::new(config).unwrap();
+
+        assert_eq!(client.get_session_flow("sess-1").await.unwrap(), None);
+        let artifacts = client.list_session_artifacts("sess-1").await.unwrap();
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].id, "art-1");
+        let gh = client.get_session_github("sess-1").await.unwrap();
+        assert_eq!(gh.linked_count(), 1);
+
+        let requests = server.await.unwrap();
+        assert!(requests[0].starts_with("GET /api/sessions/sess-1/flow "));
+        assert!(requests[1].starts_with("GET /api/artifacts?sessionId=sess-1&origin=turn "));
+        assert!(requests[2].starts_with("GET /api/sessions/sess-1/github "));
     }
 }

@@ -1,5 +1,10 @@
+use std::net::Ipv6Addr;
+use std::str::FromStr;
+use std::sync::Arc;
+
 use gpui::{
-    AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, Styled, div, px, rgb, rgba,
+    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
 
 use crate::icons::{IconName, icon_svg};
@@ -874,9 +879,105 @@ pub fn nara_host_notice_bar(
         ))
 }
 
+pub type RunningServerToggleHandler = Arc<dyn Fn(&mut Window, &mut App) + 'static>;
+pub type RunningServerItemHandler =
+    Arc<dyn Fn(&RunningServerItem, &mut Window, &mut App) + 'static>;
+
+#[derive(Default)]
+pub struct RunningServerActions {
+    pub on_toggle: Option<RunningServerToggleHandler>,
+    pub on_open: Option<RunningServerItemHandler>,
+    pub on_copy: Option<RunningServerItemHandler>,
+}
+
+pub fn visible_running_server_count(total: usize, expanded: bool) -> usize {
+    if expanded { total } else { 0 }
+}
+
+fn is_valid_http_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return false;
+    }
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if hostport.is_empty() {
+        return false;
+    }
+    if let Some(after_open) = hostport.strip_prefix('[') {
+        let Some((host, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if Ipv6Addr::from_str(host).is_err() {
+            return false;
+        }
+        if tail.is_empty() {
+            return true;
+        }
+        let Some(port) = tail.strip_prefix(':') else {
+            return false;
+        };
+        return !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok();
+    }
+    if let Some((host, port)) = hostport.split_once(':') {
+        if host.is_empty() || port.contains(':') {
+            return false;
+        }
+        return !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok();
+    }
+    true
+}
+
+pub fn running_server_open_url(srv: &RunningServerItem) -> Option<String> {
+    let trimmed = srv.url.trim();
+    let candidate = if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else {
+        let host = srv.host.trim();
+        if host.is_empty() || srv.port == 0 {
+            return None;
+        }
+        if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+            format!("http://[{host}]:{}", srv.port)
+        } else {
+            format!("http://{host}:{}", srv.port)
+        }
+    };
+    is_valid_http_url(&candidate).then_some(candidate)
+}
+
 pub fn nara_running_servers_section(
     servers: &[RunningServerItem],
     expanded: bool,
+    lang: NaraDisplayLang,
+    palette: &ThemePalette,
+) -> Div {
+    nara_running_servers_section_interactive(
+        servers,
+        expanded,
+        RunningServerActions::default(),
+        lang,
+        palette,
+    )
+}
+
+pub fn nara_running_servers_section_interactive(
+    servers: &[RunningServerItem],
+    expanded: bool,
+    actions: RunningServerActions,
     lang: NaraDisplayLang,
     palette: &ThemePalette,
 ) -> Div {
@@ -885,59 +986,76 @@ pub fn nara_running_servers_section(
     } else {
         servers.len().to_string()
     };
-    let mut section = div().w_full().flex().flex_col().gap(px(space::S1U)).child(
-        div()
-            .w_full()
-            .h(px(nara_layout::HOST_SERVER_HEADER_HEIGHT_PX))
-            .px(px(space::S2U))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S2U))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S2U))
-                    .child(icon_svg(
-                        IconName::Globe,
-                        component_size::ICON_MD,
-                        Hsla::from(rgb(palette.fg3)),
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(type_scale::XS2))
-                            .line_height(px(type_scale::LH_XS2))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg3))
-                            .child(lang.text("실행 중인 서버", "Running servers")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S1U))
-                    .child(
-                        div()
-                            .text_size(px(type_scale::XS2))
-                            .line_height(px(type_scale::LH_XS2))
-                            .text_color(rgb(palette.fg4))
-                            .child(header_value),
-                    )
-                    .child(icon_svg(
-                        if expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        },
-                        component_size::ICON_SM,
-                        Hsla::from(rgb(palette.fg4)),
-                    )),
-            ),
-    );
+    let mut header = div()
+        .id("running-servers-header")
+        .w_full()
+        .h(px(nara_layout::HOST_SERVER_HEADER_HEIGHT_PX))
+        .px(px(space::S2U))
+        .rounded(px(radius::MD))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .hover(|s| s.bg(rgba(palette.hov)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(icon_svg(
+                    IconName::Globe,
+                    component_size::ICON_MD,
+                    Hsla::from(rgb(palette.fg3)),
+                ))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg3))
+                        .child(lang.text("실행 중인 서버", "Running servers")),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg4))
+                        .child(header_value),
+                )
+                .child(icon_svg(
+                    if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    },
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(palette.fg4)),
+                )),
+        );
+    if let Some(on_toggle) = actions.on_toggle {
+        header = header
+            .cursor_pointer()
+            .on_click(move |_, window, cx| on_toggle(window, cx));
+    }
 
-    let make_row = |srv: &RunningServerItem| {
+    let mut section = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+        .child(header);
+    let visible_count = visible_running_server_count(servers.len(), expanded);
+    if visible_count == 0 {
+        return section;
+    }
+
+    for (idx, srv) in servers.iter().take(visible_count).enumerate() {
         let subtitle = server_subtitle(srv, lang);
         let addr = format!("{}:{}", srv.host, srv.port);
         let source_icon = match srv.source {
@@ -945,7 +1063,32 @@ pub fn nara_running_servers_section(
             ServerSourceKind::Agent => IconName::Sparkles,
             ServerSourceKind::Host => IconName::Terminal,
         };
-        div()
+        let mut copy_btn = div()
+            .id(("running-server-copy", idx))
+            .size(px(nara_layout::HOST_COPY_BUTTON_PX))
+            .flex_shrink_0()
+            .rounded(px(radius::SM))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(rgba(palette.sel)))
+            .child(icon_svg(
+                IconName::Link,
+                component_size::ICON_SM,
+                Hsla::from(rgb(palette.fg3)),
+            ));
+        if let Some(on_copy) = actions.on_copy.clone() {
+            let srv_copy = srv.clone();
+            copy_btn = copy_btn
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_copy(&srv_copy, window, cx);
+                });
+        }
+        let mut row = div()
+            .id(("running-server-row", idx))
             .w_full()
             .h(px(nara_layout::HOST_SERVER_ROW_HEIGHT_PX))
             .px(px(space::S2U))
@@ -954,6 +1097,7 @@ pub fn nara_running_servers_section(
             .items_center()
             .justify_between()
             .gap(px(space::S2U))
+            .hover(|s| s.bg(rgba(palette.hov)))
             .child(icon_svg(
                 source_icon,
                 component_size::ICON_MD,
@@ -983,48 +1127,151 @@ pub fn nara_running_servers_section(
                             .child(subtitle),
                     ),
             )
-            .child(
-                div()
-                    .size(px(nara_layout::HOST_COPY_BUTTON_PX))
-                    .flex_shrink_0()
-                    .rounded(px(radius::SM))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon_svg(
-                        IconName::Link,
-                        component_size::ICON_SM,
-                        Hsla::from(rgb(palette.fg3)),
-                    )),
-            )
-    };
-
-    for srv in servers.iter().take(nara_layout::PREVIEW_VISIBLE_ROWS) {
-        section = section.child(make_row(srv));
-    }
-
-    if servers.len() > nara_layout::PREVIEW_VISIBLE_ROWS {
-        let hidden = servers.len() - nara_layout::PREVIEW_VISIBLE_ROWS;
-        let toggle = if expanded {
-            lang.text("접기", "Collapse").to_string()
-        } else {
-            format!("{} ({hidden})", lang.text("더 보기", "Show more"))
-        };
-        section = section.child(
-            div()
-                .w_full()
-                .px(px(space::S2U))
-                .py(px(space::S1U))
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .text_color(rgb(palette.fg3))
-                .child(toggle),
-        );
-        if expanded {
-            for srv in servers.iter().skip(nara_layout::PREVIEW_VISIBLE_ROWS) {
-                section = section.child(make_row(srv));
-            }
+            .child(copy_btn);
+        if let Some(on_open) = actions.on_open.clone() {
+            let srv_open = srv.clone();
+            row = row
+                .cursor_pointer()
+                .on_click(move |_, window, cx| on_open(&srv_open, window, cx));
         }
+        section = section.child(row);
     }
     section
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_server(port: u16, url: &str) -> RunningServerItem {
+        RunningServerItem {
+            host: "127.0.0.1".to_string(),
+            port,
+            url: url.to_string(),
+            label: "web".to_string(),
+            source: ServerSourceKind::Project,
+            project_id: Some("p1".to_string()),
+        }
+    }
+
+    #[test]
+    fn running_servers_hide_all_rows_when_collapsed_and_show_all_when_expanded() {
+        assert_eq!(visible_running_server_count(0, false), 0);
+        assert_eq!(visible_running_server_count(5, false), 0);
+        assert_eq!(visible_running_server_count(0, true), 0);
+        assert_eq!(visible_running_server_count(5, true), 5);
+    }
+
+    #[test]
+    fn running_server_open_url_validates_http_schemes_and_falls_back() {
+        assert_eq!(
+            running_server_open_url(&sample_server(3000, "http://127.0.0.1:3000")),
+            Some("http://127.0.0.1:3000".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(3000, "HTTP://127.0.0.1:3000")),
+            Some("HTTP://127.0.0.1:3000".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8443, "https://localhost:8443/app")),
+            Some("https://localhost:8443/app".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8443, "HTTPS://LOCALHOST:8443/app")),
+            Some("HTTPS://LOCALHOST:8443/app".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(5173, "")),
+            Some("http://127.0.0.1:5173".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&RunningServerItem {
+                host: "::1".to_string(),
+                port: 3000,
+                url: String::new(),
+                label: "web".to_string(),
+                source: ServerSourceKind::Project,
+                project_id: Some("p1".to_string()),
+            }),
+            Some("http://[::1]:3000".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&RunningServerItem {
+                host: "[::1]".to_string(),
+                port: 3000,
+                url: String::new(),
+                label: "web".to_string(),
+                source: ServerSourceKind::Project,
+                project_id: Some("p1".to_string()),
+            }),
+            Some("http://[::1]:3000".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(3000, "http://[::1]:3000/ok")),
+            Some("http://[::1]:3000/ok".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(3000, "http://[::1]:3000")),
+            Some("http://[::1]:3000".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8080, "http://[2001:db8::1]:8080")),
+            Some("http://[2001:db8::1]:8080".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(3000, "http://[invalid]:3000")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(3000, "http://[127.0.0.1]:3000")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(3000, "http://[::1%25en0]:3000")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(3000, "http://[fe80::1%en0]:3000")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&RunningServerItem {
+                host: "invalid:host".to_string(),
+                port: 3000,
+                url: String::new(),
+                label: "web".to_string(),
+                source: ServerSourceKind::Project,
+                project_id: Some("p1".to_string()),
+            }),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8080, "http://")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8080, "https://")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8080, "http://127.0.0.1:8080/a b")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8080, "http://127.0.0.1:8080\t/x")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8080, "http://[]")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8080, "http://127.0.0.1:99999")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8080, "javascript:alert(1)")),
+            None
+        );
+    }
 }

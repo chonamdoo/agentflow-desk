@@ -3195,6 +3195,7 @@ pub struct DeskApp {
     show_target_switcher_menu: bool,
     overview_override: Option<(CenterMode, bool)>,
     running_servers_expanded: bool,
+    overview_session_data: overview_rail::OverviewSessionData,
     nara_fold: ui_components::nara::NaraDesktopFoldState<FoldableRightPanel>,
     saved_fold_image_preview: Option<crate::media_preview::ImagePreviewGallery>,
     saved_fold_workflow_drawer: Option<workflow_progress::WorkflowDrawer>,
@@ -6876,6 +6877,7 @@ impl DeskApp {
             show_target_switcher_menu: false,
             overview_override: None,
             running_servers_expanded: false,
+            overview_session_data: Default::default(),
             nara_fold: ui_components::nara::NaraDesktopFoldState::default(),
             saved_fold_image_preview: None,
             saved_fold_workflow_drawer: None,
@@ -7459,6 +7461,7 @@ impl DeskApp {
         };
         self.last_workspace_mode = self.center_mode;
         self.project_tab = ProjectTab::Chat;
+        self.workflow_drawer.reset_for_session_transition();
         self.diff_manual_override = None;
         self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
@@ -9187,6 +9190,8 @@ impl DeskApp {
         *session_slot.lock().expect("sid") = None;
         self.clear_thread_questions();
         self.diff_file_count = 0;
+        self.overview_session_data.reset_for_session(None);
+        self.workflow_drawer.reset_for_session_transition();
         self.diff_manual_override = None;
         self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
@@ -10442,19 +10447,29 @@ impl DeskApp {
     }
 
     fn refresh_active_workspace_inspector(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let is_general = self.is_session_in_general_project(sid);
+        let (scope_choice, turn_id, open_file) = self.diff_pane.read(cx).pipe_inspector_refresh();
         if !SecondaryHydrationTracker::should_hydrate_diff_now(
             self.right_panel.diff_open,
             self.bench_enabled,
         ) {
             self.hydration.pending_diff_session_id = Some(sid.to_string());
+            if !is_general {
+                let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                let g_gen = self.git_status_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                self.backend.request_diff(
+                    sid.to_string(),
+                    d_gen,
+                    to_proto_scope(scope_choice, turn_id),
+                );
+                self.backend.load_session_git_status(sid.to_string(), g_gen);
+            }
             return;
         }
         self.hydration.pending_diff_session_id = None;
         let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let f_gen = self.files_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let g_gen = self.git_status_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let is_general = self.is_session_in_general_project(sid);
-        let (scope_choice, turn_id, open_file) = self.diff_pane.read(cx).pipe_inspector_refresh();
         if !is_general {
             self.backend.request_diff(
                 sid.to_string(),
@@ -10512,6 +10527,8 @@ impl DeskApp {
         self.git_status_gen.fetch_add(1, Ordering::Relaxed);
         self.file_content_gen.fetch_add(1, Ordering::Relaxed);
         self.diff_file_count = 0;
+        self.overview_session_data.reset_for_session(None);
+        self.workflow_drawer.reset_for_session_transition();
         self.diff_manual_override = None;
         self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
@@ -10548,6 +10565,7 @@ impl DeskApp {
         self.clear_thread_questions();
         self.sync_thread_pending_approvals(cx);
         self.sync_thread_model_picker(cx);
+        let is_general = self.is_session_in_general_project(sid);
         if SecondaryHydrationTracker::should_hydrate_diff_now(
             self.right_panel.diff_open,
             self.bench_enabled,
@@ -10556,7 +10574,6 @@ impl DeskApp {
             let d_gen = self.diff_gen.load(Ordering::Relaxed);
             let f_gen = self.files_gen.load(Ordering::Relaxed);
             let g_gen = self.git_status_gen.load(Ordering::Relaxed);
-            let is_general = self.is_session_in_general_project(sid);
             if !is_general {
                 self.backend.request_diff(
                     sid.to_string(),
@@ -10570,6 +10587,16 @@ impl DeskApp {
             }
         } else {
             self.hydration.pending_diff_session_id = Some(sid.to_string());
+            if !is_general {
+                let d_gen = self.diff_gen.load(Ordering::Relaxed);
+                let g_gen = self.git_status_gen.load(Ordering::Relaxed);
+                self.backend.request_diff(
+                    sid.to_string(),
+                    d_gen,
+                    to_proto_scope(scope_choice, None),
+                );
+                self.backend.load_session_git_status(sid.to_string(), g_gen);
+            }
         }
         self.request_thread_tracked(sid.to_string());
         self.reload_session_queue(sid.to_string(), cx);
@@ -10589,6 +10616,7 @@ impl DeskApp {
         self.sync_status_bar_usage(true);
         self.sync_thread_side_chat_context(cx);
         self.refresh_thread_slash_commands(cx);
+        self.refresh_overview_session_data(sid, cx);
     }
 
     fn sync_thread_side_chat_context(&mut self, cx: &mut Context<Self>) {
@@ -11605,7 +11633,8 @@ impl DeskApp {
             .update(cx, |pane, cx| pane.personal_capability_changed(cx));
         if let Some(sid) = self.active_session_id.clone() {
             self.request_thread_tracked(sid.clone());
-            if self.right_panel.diff_open {
+            self.refresh_overview_session_data_in_place(&sid, cx);
+            if self.right_panel.diff_open || !self.is_session_in_general_project(&sid) {
                 self.refresh_active_workspace_inspector(&sid, cx);
             }
         }
@@ -12080,6 +12109,7 @@ impl DeskApp {
             } => {
                 self.workflow_records = Default::default();
                 self.workflow_drawer = Default::default();
+                self.overview_session_data.reset_for_session(None);
                 self.slash_commands_scope_key = None;
                 self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
                 self.thread_pane.update(cx, |pane, cx| {
@@ -12138,7 +12168,11 @@ impl DeskApp {
                 });
                 self.sync_thread_work_items_writable(cx);
                 if let Some(active_sid) = self.active_session_id.clone() {
-                    self.backend.load_session_work_items(active_sid);
+                    self.backend.load_session_work_items(active_sid.clone());
+                    self.refresh_overview_session_data(&active_sid, cx);
+                    if !self.is_session_in_general_project(&active_sid) {
+                        self.refresh_active_workspace_inspector(&active_sid, cx);
+                    }
                 }
                 let ready_client = self.backend.current_desk_client();
                 let pid = self.active_project_id.clone();
@@ -13803,6 +13837,7 @@ impl DeskApp {
                     self.backend
                         .list_af_compositions(generation, project_id.clone());
                 }
+                self.workflow_drawer.reset_for_session_transition();
                 self.diff_manual_override = None;
                 self.clear_saved_fold_panels();
                 self.nara_fold.on_thread_switch();
@@ -14630,6 +14665,15 @@ impl DeskApp {
                     self.request_thread_tracked(sid);
                 }
             }
+            BackendMsg::SessionOverviewChanged { session_id } => {
+                if let Some(active_sid) = self.active_session_id.clone()
+                    && session_id
+                        .as_deref()
+                        .is_none_or(|id| id == active_sid.as_str())
+                {
+                    self.refresh_overview_session_data_in_place(&active_sid, cx);
+                }
+            }
             BackendMsg::SessionTurnProgress {
                 session_id,
                 turn_id,
@@ -14876,6 +14920,7 @@ impl DeskApp {
                         }
                         if prev_running && !now_running {
                             self.refresh_active_workspace_inspector(&session_id, cx);
+                            self.refresh_overview_session_data_in_place(&session_id, cx);
                         }
                         self.sync_diff_pane_guard_context(cx);
                         self.sync_thread_side_chat_context(cx);
@@ -14947,9 +14992,13 @@ impl DeskApp {
                     });
                 if needs_conflict_refresh {
                     self.backend
-                        .load_session_work_items_after_conflict(session_id);
+                        .load_session_work_items_after_conflict(session_id.clone());
                 } else if should_refresh_history {
-                    self.backend.load_session_work_item_history(session_id);
+                    self.backend
+                        .load_session_work_item_history(session_id.clone());
+                }
+                if ok_mutation {
+                    self.refresh_overview_session_data_in_place(&session_id, cx);
                 }
             }
             BackendMsg::WorkItemHistoryLoaded {
@@ -16667,22 +16716,38 @@ impl DeskApp {
                 }
                 match result {
                     Ok(diff) => {
-                        let (changed_count, line_count) = self.diff_pane.update(cx, |pane, cx| {
-                            pane.apply_result(session_id.clone(), diff);
-                            let cc = pane.changed_files().len();
-                            let lc = pane.line_count;
-                            cx.notify();
-                            (cc, lc)
-                        });
+                        let (changed_count, total_add, total_del, stats_measured, line_count) =
+                            self.diff_pane.update(cx, |pane, cx| {
+                                pane.apply_result(session_id.clone(), diff);
+                                let changed = pane.changed_files();
+                                let cc = changed.len();
+                                let (add, del, measured) =
+                                    overview_rail::sum_changed_file_line_counts(&changed);
+                                let lc = pane.line_count;
+                                cx.notify();
+                                (cc, add, del, measured, lc)
+                            });
                         self.diff_file_count = changed_count;
-                        self.set_diff_drawer_open(
-                            should_show_diff_after_load(
-                                self.bench_enabled,
-                                self.diff_manual_override,
-                                changed_count,
-                            ),
-                            cx,
+                        self.overview_session_data.set_diff_stats(
+                            total_add,
+                            total_del,
+                            stats_measured,
                         );
+                        let allow_auto_open = should_allow_diff_auto_open(
+                            self.bench_enabled,
+                            self.right_panel.diff_open,
+                            self.diff_manual_override,
+                        );
+                        if allow_auto_open {
+                            self.set_diff_drawer_open(
+                                should_show_diff_after_load(
+                                    self.bench_enabled,
+                                    self.diff_manual_override,
+                                    changed_count,
+                                ),
+                                cx,
+                            );
+                        }
                         self.sync_diff_pane_guard_context(cx);
                         let should_open_restore = self
                             .pending_restore_request
@@ -16700,13 +16765,14 @@ impl DeskApp {
                                 pane.request_restore_all(cx);
                             });
                         }
-                        if !self.diff_loaded_scheduled {
+                        if allow_auto_open && !self.diff_loaded_scheduled {
                             self.diff_loaded_scheduled = true;
                             self.pending_diff_loaded = Some((changed_count, line_count));
                         }
                         cx.notify();
                     }
                     Err(err) => {
+                        self.overview_session_data.clear_diff_stats();
                         let should_open_restore = self
                             .pending_restore_request
                             .as_ref()
@@ -16727,6 +16793,7 @@ impl DeskApp {
                             }
                             cx.notify();
                         });
+                        cx.notify();
                     }
                 }
             }
@@ -16780,24 +16847,41 @@ impl DeskApp {
                 {
                     return;
                 }
-                let changed_count = self.diff_pane.update(cx, |pane, cx| {
-                    match result {
-                        Ok(status) => pane.apply_git_status(status),
-                        Err(err) => pane.git_status_error = Some(err),
-                    }
-                    let cc = pane.changed_files().len();
-                    cx.notify();
-                    cc
-                });
+                let is_ok = result.is_ok();
+                let (changed_count, total_add, total_del, stats_measured) =
+                    self.diff_pane.update(cx, |pane, cx| {
+                        match result {
+                            Ok(status) => pane.apply_git_status(status),
+                            Err(err) => pane.git_status_error = Some(err),
+                        }
+                        let changed = pane.changed_files();
+                        let cc = changed.len();
+                        let (add, del, measured) =
+                            overview_rail::sum_changed_file_line_counts(&changed);
+                        cx.notify();
+                        (cc, add, del, measured)
+                    });
                 self.diff_file_count = changed_count;
-                self.set_diff_drawer_open(
-                    should_show_diff_after_load(
-                        self.bench_enabled,
-                        self.diff_manual_override,
-                        changed_count,
-                    ),
-                    cx,
-                );
+                if is_ok {
+                    self.overview_session_data
+                        .set_diff_stats(total_add, total_del, stats_measured);
+                } else {
+                    self.overview_session_data.clear_diff_stats();
+                }
+                if should_allow_diff_auto_open(
+                    self.bench_enabled,
+                    self.right_panel.diff_open,
+                    self.diff_manual_override,
+                ) {
+                    self.set_diff_drawer_open(
+                        should_show_diff_after_load(
+                            self.bench_enabled,
+                            self.diff_manual_override,
+                            changed_count,
+                        ),
+                        cx,
+                    );
+                }
                 cx.notify();
             }
             BackendMsg::SelectBot(bot_id) => {
@@ -23008,6 +23092,7 @@ impl DeskApp {
             if prev_running && !now_running {
                 should_request_thread = true;
                 self.refresh_active_workspace_inspector(&active_sid, cx);
+                self.refresh_overview_session_data_in_place(&active_sid, cx);
             }
             let post_idle_thread_gen = if should_request_thread {
                 Some(self.request_thread_tracked(active_sid.clone()))
@@ -24180,10 +24265,7 @@ impl DeskApp {
             ActiveRightPanel::LiveSurface => return Some(FoldableRightPanel::LiveSurface),
             ActiveRightPanel::None => {}
         }
-        if matches!(
-            self.workflow_drawer,
-            workflow_progress::WorkflowDrawer::Open(..)
-        ) {
+        if self.is_workflow_drawer_visible() {
             return Some(FoldableRightPanel::Workflow);
         }
         if self.overview_open(viewport_width, viewport_height) {
@@ -24211,15 +24293,14 @@ impl DeskApp {
         if self.right_panel.diff_open {
             self.right_panel.set_diff_open(false);
         }
-        if matches!(
-            self.workflow_drawer,
-            workflow_progress::WorkflowDrawer::Open(..)
-        ) {
+        clear_diff_manual_override_on_fold(&mut self.diff_manual_override);
+        if self.workflow_drawer.is_open() {
+            let was_visible = self.is_workflow_drawer_visible();
             let prev = std::mem::replace(
                 &mut self.workflow_drawer,
                 workflow_progress::WorkflowDrawer::Closed,
             );
-            if preserve_for_restore {
+            if preserve_for_restore && was_visible {
                 self.saved_fold_workflow_drawer = Some(prev);
             }
         }
@@ -29200,8 +29281,7 @@ impl DeskApp {
     }
 
     fn is_workflow_chat(&self) -> bool {
-        self.center_mode == CenterMode::Home
-            || (self.center_mode == CenterMode::Project && self.project_tab == ProjectTab::Chat)
+        overview_rail::is_workflow_chat_mode(self.center_mode, self.project_tab)
     }
 
     fn selected_workflow(&self) -> Option<workflow_progress::WorkflowProgress<'_>> {
@@ -29254,6 +29334,16 @@ impl DeskApp {
             } else {
                 WorkflowDrawer::Open(pin, FactoryObservation::Unavailable)
             }
+        } else if let Some(sid) = self.active_session_id.clone()
+            && self.overview_session_data.session_id.as_deref() == Some(sid.as_str())
+            && !self.overview_session_data.flow_steps.is_empty()
+        {
+            self.right_panel.close_image_preview();
+            self.right_panel.close_live_surface();
+            self.sync_live_surface_slot_collapsed(cx);
+            self.right_panel.set_diff_open(false);
+            self.diff_manual_override = Some(false);
+            workflow_progress::WorkflowDrawer::SessionFlow(sid)
         } else {
             workflow_progress::WorkflowDrawer::Unavailable(self.active_session_id.clone())
         };
@@ -29350,6 +29440,7 @@ impl DeskApp {
         });
 
         use workflow_progress::WorkflowDrawer;
+        let is_workflow_chat = self.is_workflow_chat();
         let progress = self.selected_workflow();
         let detail = match (&self.workflow_drawer, &progress) {
             (WorkflowDrawer::Open(pin, factory), Some(p))
@@ -29359,8 +29450,18 @@ impl DeskApp {
             }
             _ => None,
         };
+        let session_flow_detail_open = active_right_panel == ActiveRightPanel::None
+            && self
+                .workflow_drawer
+                .is_session_flow_open_for(is_workflow_chat, self.active_session_id.as_deref());
+        let session_artifacts_detail_open = active_right_panel == ActiveRightPanel::None
+            && self
+                .workflow_drawer
+                .is_session_artifacts_open_for(is_workflow_chat, self.active_session_id.as_deref());
         let live_surface_visible = is_chat_workspace
             && detail.is_none()
+            && !session_flow_detail_open
+            && !session_artifacts_detail_open
             && matches!(
                 active_right_panel,
                 ActiveRightPanel::LiveSurface | ActiveRightPanel::None
@@ -29441,6 +29542,47 @@ impl DeskApp {
                 }
                 return workflow_progress::with_drawer(center, panel, width);
             }
+        }
+        if session_flow_detail_open || session_artifacts_detail_open {
+            let panel = if session_flow_detail_open {
+                overview_rail::render_session_flow_detail_drawer(
+                    &self.overview_session_data.flow_steps,
+                    self.display_lang,
+                    palette,
+                    cx.listener(|this, _, _, cx| {
+                        this.workflow_drawer = WorkflowDrawer::Closed;
+                        cx.notify();
+                    }),
+                )
+            } else {
+                overview_rail::render_session_artifacts_detail_drawer(
+                    &self.overview_session_data.artifacts,
+                    self.display_lang,
+                    palette,
+                    cx.listener(|this, _, _, cx| {
+                        this.workflow_drawer = WorkflowDrawer::Closed;
+                        cx.notify();
+                    }),
+                )
+            };
+            let width = available_workspace_width(
+                viewport_width,
+                self.workspace_rail_width(viewport_width),
+            );
+            let wf_tier = ui_components::nara::NaraDesktopTier::from_viewport(
+                viewport_width,
+                viewport_height,
+            );
+            if wf_tier != ui_components::nara::NaraDesktopTier::Wide {
+                return Self::render_overlay_right_drawer(
+                    center,
+                    panel.into_any_element(),
+                    wf_tier,
+                    viewport_width,
+                    palette,
+                );
+            }
+            return workflow_progress::with_drawer(center, panel, width);
         }
         if unavailable {
             center = render_fill_column()
@@ -30746,6 +30888,20 @@ fn has_new_settled_turn_item(
     })
 }
 
+fn should_allow_diff_auto_open(
+    bench_enabled: bool,
+    diff_open: bool,
+    manual_override: Option<bool>,
+) -> bool {
+    bench_enabled || diff_open || manual_override.is_some()
+}
+
+fn clear_diff_manual_override_on_fold(manual_override: &mut Option<bool>) {
+    if *manual_override == Some(true) {
+        *manual_override = None;
+    }
+}
+
 fn should_show_diff_after_load(
     bench_enabled: bool,
     manual_override: Option<bool>,
@@ -31560,10 +31716,7 @@ impl Render for DeskApp {
                     }
                     if tier != ui_components::nara::NaraDesktopTier::Wide
                         && (this.active_right_panel() != ActiveRightPanel::None
-                            || matches!(
-                                this.workflow_drawer,
-                                workflow_progress::WorkflowDrawer::Open(..)
-                            ))
+                            || this.is_workflow_drawer_visible())
                     {
                         this.close_right_drawers(cx);
                         this.nara_fold.set_right_overlay_open(false);
@@ -34165,6 +34318,37 @@ mod tests {
         assert!(should_show_diff_after_load(false, None, 3));
         assert!(should_show_diff_after_load(false, Some(true), 0));
         assert!(!should_show_diff_after_load(false, Some(false), 5));
+    }
+
+    #[test]
+    fn diff_stats_auto_collapse_clears_manual_override_so_background_load_stays_closed() {
+        let mut diff_open = true;
+        let mut manual_override = Some(true);
+        assert!(should_allow_diff_auto_open(
+            false,
+            diff_open,
+            manual_override
+        ));
+        diff_open = false;
+        clear_diff_manual_override_on_fold(&mut manual_override);
+        assert_eq!(manual_override, None);
+
+        let allow_auto_open = should_allow_diff_auto_open(false, diff_open, manual_override);
+        assert!(!allow_auto_open);
+        if allow_auto_open {
+            diff_open = should_show_diff_after_load(false, manual_override, 5);
+        }
+        assert!(!diff_open);
+
+        diff_open = true;
+        manual_override = Some(true);
+        let reopen_allowed = should_allow_diff_auto_open(false, diff_open, manual_override);
+        assert!(reopen_allowed);
+        assert!(should_show_diff_after_load(false, manual_override, 0));
+
+        let mut explicit_closed = Some(false);
+        clear_diff_manual_override_on_fold(&mut explicit_closed);
+        assert_eq!(explicit_closed, Some(false));
     }
 
     #[test]

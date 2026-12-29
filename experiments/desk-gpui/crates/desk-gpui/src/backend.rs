@@ -638,6 +638,9 @@ pub enum BackendMsg {
     OpenWebUi(Option<String>),
     ToggleTheme,
     SessionTranscriptChanged(String),
+    SessionOverviewChanged {
+        session_id: Option<String>,
+    },
     SessionTurnProgress {
         session_id: String,
         turn_id: String,
@@ -1816,6 +1819,7 @@ impl BackendMsg {
                 | Self::SessionQueueActionResult { .. }
                 | Self::SessionQueueChanged { .. }
                 | Self::SessionTranscriptChanged(_)
+                | Self::SessionOverviewChanged { .. }
                 | Self::BotsActionResult(_)
                 | Self::BotPromptResult(_)
                 | Self::BotSendReadOnly
@@ -15754,6 +15758,16 @@ pub fn map_realtime_notice_to_backend_msg(
         RealtimeNotice::SessionTranscriptChanged { session_id } => Some(BackendMsg::Scoped {
             connection,
             msg: Box::new(BackendMsg::SessionTranscriptChanged(session_id)),
+        }),
+        RealtimeNotice::SessionFlowUpdated { session_id } => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::SessionOverviewChanged {
+                session_id: Some(session_id),
+            }),
+        }),
+        RealtimeNotice::SessionArtifactCreated { session_id } => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::SessionOverviewChanged { session_id }),
         }),
         RealtimeNotice::SessionToolApprovalUpdated { session_id, .. } => Some(BackendMsg::Scoped {
             connection,
