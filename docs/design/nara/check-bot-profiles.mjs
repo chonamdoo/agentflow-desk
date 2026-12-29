@@ -24,6 +24,26 @@ try {
     await face.waitFor();
     assert.equal(await face.getAttribute("data-avatar-seed"), "preset:" + index);
   };
+  const locked = async () => {
+    for (const name of ["웹페이지 읽기", "브라우저 조작"]) {
+      const toggle = frame.getByRole("switch", { name, exact: true });
+      await toggle.waitFor();
+      assert.ok(await toggle.isDisabled());
+    }
+  };
+  await scene("botImport", { platform: "web" });
+  await button("다음").click();
+  await locked();
+  await scene("botConfig", { platform: "mac" });
+  await locked();
+  const nameField = frame.getByPlaceholder("봇 이름");
+  await nameField.fill("내 리뷰");
+  await button("이전").click();
+  await button("다음").click();
+  assert.equal(await nameField.inputValue(), "내 리뷰");
+  await nameField.fill("한결");
+  await button("있는 봇 열기").click();
+  await frame.locator(".sidebar .bots button.on").getByText("한결").waitFor();
   for (const theme of ["light", "dark"]) {
     for (const platform of ["mac", "web"]) {
       await scene("botCharacter", { theme, platform });
