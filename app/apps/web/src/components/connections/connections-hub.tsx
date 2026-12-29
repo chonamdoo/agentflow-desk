@@ -62,8 +62,11 @@ import {
 import { useMcpOwnerAccess } from "@/components/mcp-marketplace/use-mcp-owner-access";
 import { LIVE_BOTS, useSidebarBots } from "@/components/shell/sidebar/sidebar-bots";
 import { useClient } from "@/lib/api";
+import { useClientDisconnected } from "@/lib/offline-guard";
 import { cn } from "@/lib/utils";
+import { useConnectionStore } from "@/stores/connection";
 import {
+  checkExternalBotRoomAccess,
   connectionsCapabilitiesQuery,
   externalPairedBotsQuery,
   issueExternalBotPairingCode,
@@ -167,6 +170,8 @@ export function ConnectionsHub({
 }: ConnectionsHubProps) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const serverDisconnected = useClientDisconnected();
+  const roomAuthRequired = useConnectionStore((s) => s.auth === "unauthorized");
   const owner = useMcpOwnerAccess();
   const sidebarBots = useSidebarBots(LIVE_BOTS && botsProp === undefined);
   const bots = useMemo<readonly BotOptionItem[]>(() => {
@@ -2061,6 +2066,9 @@ export function ConnectionsHub({
               ? (botId) => handleRevokeExternalBot(botId)
               : undefined
           }
+          serverDisconnected={serverDisconnected}
+          roomAuthRequired={roomAuthRequired}
+          onCheckRoomAccess={useLiveExternalBots ? checkExternalBotRoomAccess : undefined}
           onOpenRoom={onOpenExternalBotRoom}
         />
       ) : null}

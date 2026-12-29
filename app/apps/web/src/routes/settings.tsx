@@ -203,6 +203,7 @@ interface SettingsSectionDef {
     connectionsTab?: ConnectionsTab,
     onConnectionsTabChange?: (tab: ConnectionsTab) => void,
     bots?: readonly BotOptionItem[],
+    onOpenExternalBotRoom?: (roomId: string) => void,
   ) => ReactNode;
 }
 
@@ -277,11 +278,19 @@ const SECTIONS: SettingsSectionDef[] = [
     keywords:
       "연결 mcp 도구 메신저 이메일 채널 외부 봇 gmail imap telegram slack discord whatsapp threads x linkedin webhook connections",
     icon: Link2,
-    render: (_section, _providerTab, connectionsTab, onConnectionsTabChange, bots) => (
+    render: (
+      _section,
+      _providerTab,
+      connectionsTab,
+      onConnectionsTabChange,
+      bots,
+      onOpenExternalBotRoom,
+    ) => (
       <ConnectionsHub
         activeTab={connectionsTab ?? "mcp"}
         bots={bots ?? []}
         onTabChange={onConnectionsTabChange}
+        onOpenExternalBotRoom={onOpenExternalBotRoom}
       />
     ),
   },
@@ -550,6 +559,15 @@ export function SettingsPage({
       replace: true,
     });
   };
+  const handleOpenExternalBotRoom = (roomId: string) => {
+    const trimmed = roomId.trim();
+    if (!trimmed) return;
+    setIndexFor(null);
+    void navigate({
+      to: "/bots",
+      search: { room: trimmed },
+    });
+  };
   const { t } = useI18n();
   const { viewportRef, innerRef, selectedRef } = useVisibleSelection<HTMLAnchorElement>();
   const [indexFor, setIndexFor] = useState<string | null>(isIndexRoute ? section : null);
@@ -767,6 +785,7 @@ export function SettingsPage({
               isConnectionsTab(connectionsTab) ? connectionsTab : undefined,
               handleConnectionsTabChange,
               botOptions,
+              handleOpenExternalBotRoom,
             )}
           </div>
         </div>

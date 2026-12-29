@@ -34,6 +34,13 @@ export type ExternalPairedBotsLoadResult =
   | { readonly kind: "owner_required"; readonly message: string }
   | { readonly kind: "unavailable"; readonly message: string };
 
+export type ExternalBotRoomAccessResult =
+  | { readonly kind: "accessible"; readonly roomId: string }
+  | { readonly kind: "not_found"; readonly message: string }
+  | { readonly kind: "forbidden"; readonly message: string }
+  | { readonly kind: "disconnected"; readonly message: string }
+  | { readonly kind: "error"; readonly message: string };
+
 export interface PairExternalBotSummary {
   readonly botId: string;
   readonly pairingEpoch: number;
@@ -249,6 +256,87 @@ export async function revokeExternalBot(botId: string): Promise<ExternalPairedBo
     throw new ConnectionsApiError(res.status, "invalid_response", "Invalid revoke response");
   }
   return parsed.data.bot;
+}
+
+export async function checkExternalBotRoomAccess(
+  roomId: string,
+  signal?: AbortSignal,
+): Promise<ExternalBotRoomAccessResult> {
+  const trimmed = roomId.trim();
+  if (!trimmed) {
+    return {
+      kind: "not_found",
+      message: "연결된 대화가 없어 열 수 없어요.",
+    };
+  }
+  let res: Response;
+  try {
+    res = await fetch(`${serverOrigin}/api/bots/rooms/${encodeURIComponent(trimmed)}`, {
+      credentials: "include",
+      cache: "no-store",
+      ...(signal ? { signal } : {}),
+    });
+  } catch (err) {
+    if ((err instanceof DOMException || err instanceof Error) && err.name === "AbortError") {
+      throw err;
+    }
+    return {
+      kind: "disconnected",
+      message: "서버 연결이 끊겨 대화를 열 수 없어요. 다시 연결한 뒤 시도해 주세요.",
+    };
+  }
+  if (res.status === 401 || res.status === 403) {
+    return {
+      kind: "forbidden",
+      message: "이 대화에 접근할 권한이 없어요.",
+    };
+  }
+  if (res.status === 404) {
+    return {
+      kind: "not_found",
+      message: "연결된 대화를 찾을 수 없어요. 삭제됐거나 이동했을 수 있어요.",
+    };
+  }
+  if (!res.ok) {
+    return {
+      kind: "error",
+      message: "대화 정보를 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+    };
+  }
+  let raw: unknown;
+  try {
+    raw = await readJsonOrThrow(res);
+  } catch {
+    return {
+      kind: "error",
+      message: "대화 정보를 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+    };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      kind: "error",
+      message: "대화 정보를 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+    };
+  }
+  const record = raw as Record<string, unknown>;
+  const room =
+    record.room && typeof record.room === "object" && !Array.isArray(record.room)
+      ? (record.room as Record<string, unknown>)
+      : record;
+  const resolvedRoomId = typeof room.roomId === "string" ? room.roomId.trim() : "";
+  if (!resolvedRoomId) {
+    return {
+      kind: "error",
+      message: "대화 정보를 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+    };
+  }
+  if (resolvedRoomId !== trimmed) {
+    return {
+      kind: "not_found",
+      message: "연결된 대화를 찾을 수 없어요. 삭제됐거나 이동했을 수 있어요.",
+    };
+  }
+  return { kind: "accessible", roomId: resolvedRoomId };
 }
 
 export const connectionsCapabilitiesQuery = queryOptions({

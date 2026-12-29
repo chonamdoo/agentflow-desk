@@ -5,11 +5,11 @@ import {
   type PairExternalBotRequest,
 } from "@codeden/contracts";
 import { Bot, Check, Copy, Lock, MessageSquare, Plus, RefreshCw, Users, X } from "lucide-react";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useId, useRef, useState } from "react";
 import { copyText } from "@/lib/clipboard";
 import { useSecondClock } from "@/lib/second-clock";
 import { cn } from "@/lib/utils";
-import type { PairExternalBotSummary } from "./connections-api";
+import type { ExternalBotRoomAccessResult, PairExternalBotSummary } from "./connections-api";
 import {
   EXTERNAL_BOT_CATALOG,
   EXTERNAL_BOT_ROOM_BEHAVIOR_COPY,
@@ -52,6 +52,12 @@ export interface ExternalBotsTabProps {
   }) => Promise<IssueExternalBotPairingCodeResponse>;
   readonly onPairBot?: (input: PairExternalBotRequest) => Promise<PairExternalBotSummary>;
   readonly onDisconnectBot?: (botId: string) => void | Promise<void>;
+  readonly serverDisconnected?: boolean;
+  readonly roomAuthRequired?: boolean;
+  readonly onCheckRoomAccess?: (
+    roomId: string,
+    signal?: AbortSignal,
+  ) => Promise<ExternalBotRoomAccessResult>;
   readonly onOpenRoom?: (roomId: string) => void;
 }
 
@@ -105,11 +111,22 @@ export function ExternalBotsTab({
   onIssuePairingCode,
   onPairBot,
   onDisconnectBot,
+  serverDisconnected = false,
+  roomAuthRequired = false,
+  onCheckRoomAccess,
   onOpenRoom,
 }: ExternalBotsTabProps) {
+  const openRoomMessageId = useId();
   const mountedRef = useRef(true);
+  const openRoomAbortRef = useRef<AbortController | null>(null);
+  const openRoomSeqRef = useRef(0);
   const panelMountRef = useCallback((node: HTMLDivElement | null) => {
     mountedRef.current = node !== null;
+    if (node === null) {
+      openRoomSeqRef.current += 1;
+      openRoomAbortRef.current?.abort();
+      openRoomAbortRef.current = null;
+    }
   }, []);
   const mintSeqRef = useRef(0);
   const pairSeqRef = useRef(0);
@@ -117,6 +134,9 @@ export function ExternalBotsTab({
   const revokeSeqRef = useRef(0);
 
   const [selection, setSelection] = useState<ExternalBotSelection | "closed">(null);
+  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
+  const [checkingRoomId, setCheckingRoomId] = useState<string | null>(null);
+  const [roomOpenError, setRoomOpenError] = useState<string | null>(null);
   const [confirmDisconnectId, setConfirmDisconnectId] = useState<string | null>(null);
   const [localRevokingId, setLocalRevokingId] = useState<string | null>(null);
   const [pairingOpen, setPairingOpen] = useState(false);
@@ -193,6 +213,81 @@ export function ExternalBotsTab({
     effectiveSelection?.kind === "catalog"
       ? (catalog.find((item) => item.id === effectiveSelection.id) ?? null)
       : null;
+  const selectedRoom = selectedPaired
+    ? (selectedPaired.rooms.find((room) => room.roomId === selectedRoomId) ??
+      selectedPaired.rooms[0] ??
+      null)
+    : null;
+  const openRoomBlockedReason = selectedPaired
+    ? selectedPaired.rooms.length === 0
+      ? "연결된 대화가 없어 열 수 없어요."
+      : !onOpenRoom
+        ? "지금 화면에서는 대화를 열 수 없어요."
+        : serverDisconnected
+          ? "서버 연결이 끊겨 대화를 열 수 없어요. 다시 연결한 뒤 시도해 주세요."
+          : roomAuthRequired
+            ? "다시 로그인한 뒤 대화를 열 수 있어요."
+            : null
+    : null;
+  const openRoomMessage = openRoomBlockedReason ?? roomOpenError;
+
+  const resetRoomOpenState = () => {
+    openRoomSeqRef.current += 1;
+    openRoomAbortRef.current?.abort();
+    openRoomAbortRef.current = null;
+    setCheckingRoomId(null);
+    setRoomOpenError(null);
+  };
+
+  const handleOpenSelectedRoom = async () => {
+    if (
+      !selectedPaired ||
+      !selectedRoom ||
+      !onOpenRoom ||
+      openRoomBlockedReason ||
+      checkingRoomId !== null
+    ) {
+      return;
+    }
+    if (!onCheckRoomAccess) {
+      setRoomOpenError(null);
+      onOpenRoom(selectedRoom.roomId);
+      return;
+    }
+    const seq = ++openRoomSeqRef.current;
+    openRoomAbortRef.current?.abort();
+    const controller = new AbortController();
+    openRoomAbortRef.current = controller;
+    const targetRoomId = selectedRoom.roomId;
+    setCheckingRoomId(targetRoomId);
+    setRoomOpenError(null);
+    try {
+      const access = await onCheckRoomAccess(targetRoomId, controller.signal);
+      if (!mountedRef.current || controller.signal.aborted || openRoomSeqRef.current !== seq) {
+        return;
+      }
+      if (access.kind === "accessible") {
+        onOpenRoom(access.roomId);
+        return;
+      }
+      setRoomOpenError(access.message);
+    } catch (err) {
+      if ((err instanceof DOMException || err instanceof Error) && err.name === "AbortError") {
+        return;
+      }
+      if (!mountedRef.current || controller.signal.aborted || openRoomSeqRef.current !== seq) {
+        return;
+      }
+      setRoomOpenError("서버 연결이 끊겨 대화를 열 수 없어요. 다시 연결한 뒤 시도해 주세요.");
+    } finally {
+      if (openRoomAbortRef.current === controller) {
+        openRoomAbortRef.current = null;
+      }
+      if (mountedRef.current && openRoomSeqRef.current === seq) {
+        setCheckingRoomId(null);
+      }
+    }
+  };
 
   const closePairingPanel = () => {
     mintSeqRef.current += 1;
@@ -310,6 +405,8 @@ export function ExternalBotsTab({
       setPairEndpointUrl("");
       setCopiedCodeValue(null);
       setPairingOpen(false);
+      resetRoomOpenState();
+      setSelectedRoomId(null);
       setSelection({ kind: "paired", botId: paired.botId });
       setPairingNotice(`${trimmedName} 연결을 마쳤어요.`);
     } catch (err) {
@@ -726,6 +823,8 @@ export function ExternalBotsTab({
                     aria-current={selected ? "true" : undefined}
                     onClick={() => {
                       setConfirmDisconnectId(null);
+                      resetRoomOpenState();
+                      setSelectedRoomId(null);
                       setSelection({ kind: "paired", botId: bot.botId });
                     }}
                     className={cn(
@@ -790,6 +889,8 @@ export function ExternalBotsTab({
                     aria-current={selected ? "true" : undefined}
                     onClick={() => {
                       setConfirmDisconnectId(null);
+                      resetRoomOpenState();
+                      setSelectedRoomId(null);
                       setSelection({ kind: "catalog", id: item.id });
                     }}
                     className={cn(
@@ -841,7 +942,10 @@ export function ExternalBotsTab({
             <button
               type="button"
               aria-label="상세 닫기"
-              onClick={() => setSelection("closed")}
+              onClick={() => {
+                resetRoomOpenState();
+                setSelection("closed");
+              }}
               className="grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
             >
               <X className="size-4" aria-hidden="true" />
@@ -882,22 +986,64 @@ export function ExternalBotsTab({
             </h5>
             {selectedPaired.rooms.length > 0 ? (
               <div className="flex flex-col gap-1">
-                {selectedPaired.rooms.map((room) => (
-                  <div
-                    key={room.roomId}
-                    className="flex items-center gap-2.5 rounded-[var(--r-md)] bg-[var(--s2)] px-3 py-2 text-[length:var(--t-ui)]"
-                  >
-                    {room.kind === "direct" ? (
-                      <MessageSquare className="size-3.5 shrink-0 text-[var(--fg3)]" />
-                    ) : (
-                      <Users className="size-3.5 shrink-0 text-[var(--fg3)]" />
-                    )}
-                    <span className="min-w-0 flex-1 truncate text-[var(--fg)]">{room.name}</span>
-                    <span className="shrink-0 text-[length:var(--t-2xs)] text-[var(--fg3)]">
-                      {room.active ? "열림" : "쉼"}
-                    </span>
-                  </div>
-                ))}
+                {selectedPaired.rooms.map((room) => {
+                  const isMulti = selectedPaired.rooms.length > 1;
+                  const isSelected = selectedRoom?.roomId === room.roomId;
+                  if (isMulti) {
+                    return (
+                      <button
+                        key={room.roomId}
+                        type="button"
+                        aria-pressed={isSelected}
+                        data-testid={`external-bot-room-option-${room.roomId}`}
+                        onClick={() => {
+                          resetRoomOpenState();
+                          setSelectedRoomId(room.roomId);
+                        }}
+                        className={cn(
+                          "flex min-h-9 w-full items-center gap-2.5 rounded-[var(--r-md)] border px-3 py-2 text-left text-[length:var(--t-ui)] transition-colors outline-none focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)]",
+                          isSelected
+                            ? "border-[var(--fg3)] bg-[var(--s3)] text-[var(--fg)]"
+                            : "border-transparent bg-[var(--s2)] text-[var(--fg)] hover:bg-[var(--hov)]",
+                        )}
+                      >
+                        {room.kind === "direct" ? (
+                          <MessageSquare className="size-3.5 shrink-0 text-[var(--fg3)]" />
+                        ) : (
+                          <Users className="size-3.5 shrink-0 text-[var(--fg3)]" />
+                        )}
+                        <span className="min-w-0 flex-1 truncate">{room.name}</span>
+                        {isSelected ? (
+                          <Check className="size-3.5 shrink-0 text-[var(--fg)]" aria-hidden="true" />
+                        ) : null}
+                        <span className="shrink-0 text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                          {room.active ? "열림" : "쉼"}
+                        </span>
+                      </button>
+                    );
+                  }
+                  return (
+                    <div
+                      key={room.roomId}
+                      className="flex items-center gap-2.5 rounded-[var(--r-md)] bg-[var(--s2)] px-3 py-2 text-[length:var(--t-ui)]"
+                    >
+                      {room.kind === "direct" ? (
+                        <MessageSquare className="size-3.5 shrink-0 text-[var(--fg3)]" />
+                      ) : (
+                        <Users className="size-3.5 shrink-0 text-[var(--fg3)]" />
+                      )}
+                      <span className="min-w-0 flex-1 truncate text-[var(--fg)]">{room.name}</span>
+                      <span className="shrink-0 text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                        {room.active ? "열림" : "쉼"}
+                      </span>
+                    </div>
+                  );
+                })}
+                {selectedPaired.rooms.length > 1 ? (
+                  <p className="pt-0.5 text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                    열 대화를 선택한 뒤 대화 열기를 눌러 주세요.
+                  </p>
+                ) : null}
               </div>
             ) : (
               <p className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
@@ -942,41 +1088,59 @@ export function ExternalBotsTab({
               </div>
             </div>
           ) : (
-            <div className="flex flex-wrap items-center gap-2 border-t border-[var(--line)] pt-4">
-              <button
-                type="button"
-                disabled={selectedPaired.rooms.length === 0 || !onOpenRoom}
-                onClick={() => {
-                  const first = selectedPaired.rooms[0];
-                  if (first) onOpenRoom?.(first.roomId);
-                }}
-                className="min-h-9 flex-1 rounded-[var(--r-md)] bg-[var(--action)] px-4 text-[length:var(--t-ui)] font-semibold text-[var(--action-ink)] disabled:bg-[var(--s2)] disabled:text-[var(--fg3)]"
-              >
-                대화 열기
-              </button>
-              {onIssuePairingCode &&
-              onPairBot &&
-              selectedPaired.status === "disconnected" ? (
+            <div className="flex flex-col gap-2 border-t border-[var(--line)] pt-4">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={!pairingAllowed || anyActionBusy}
-                  data-testid="external-bot-reconnect-btn"
-                  onClick={() => openReconnectPairing(selectedPaired)}
-                  className="min-h-9 rounded-[var(--r-md)] bg-[var(--s2)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg2)] hover:bg-[var(--s3)] hover:text-[var(--fg)] disabled:opacity-50"
+                  data-testid="external-bot-open-room-btn"
+                  aria-describedby={openRoomMessage ? openRoomMessageId : undefined}
+                  disabled={Boolean(openRoomBlockedReason) || checkingRoomId !== null}
+                  onClick={() => void handleOpenSelectedRoom()}
+                  className="min-h-9 flex-1 rounded-[var(--r-md)] bg-[var(--action)] px-4 text-[length:var(--t-ui)] font-semibold text-[var(--action-ink)] disabled:bg-[var(--s2)] disabled:text-[var(--fg3)]"
                 >
-                  다시 연결
+                  {checkingRoomId !== null ? "확인 중…" : "대화 열기"}
                 </button>
-              ) : null}
-              {onDisconnectBot && selectedPaired.status !== "disconnected" ? (
-                <button
-                  type="button"
-                  disabled={!canRevoke || anyActionBusy}
-                  data-testid="external-bot-disconnect-btn"
-                  onClick={() => setConfirmDisconnectId(selectedPaired.botId)}
-                  className="min-h-9 rounded-[var(--r-md)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:opacity-50"
+                {onIssuePairingCode &&
+                onPairBot &&
+                selectedPaired.status === "disconnected" ? (
+                  <button
+                    type="button"
+                    disabled={!pairingAllowed || anyActionBusy}
+                    data-testid="external-bot-reconnect-btn"
+                    onClick={() => openReconnectPairing(selectedPaired)}
+                    className="min-h-9 rounded-[var(--r-md)] bg-[var(--s2)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg2)] hover:bg-[var(--s3)] hover:text-[var(--fg)] disabled:opacity-50"
+                  >
+                    다시 연결
+                  </button>
+                ) : null}
+                {onDisconnectBot && selectedPaired.status !== "disconnected" ? (
+                  <button
+                    type="button"
+                    disabled={!canRevoke || anyActionBusy}
+                    data-testid="external-bot-disconnect-btn"
+                    onClick={() => setConfirmDisconnectId(selectedPaired.botId)}
+                    className="min-h-9 rounded-[var(--r-md)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:opacity-50"
+                  >
+                    연결 끊기
+                  </button>
+                ) : null}
+              </div>
+              {openRoomMessage ? (
+                <p
+                  id={openRoomMessageId}
+                  role={openRoomBlockedReason ? "status" : "alert"}
+                  data-testid={
+                    openRoomBlockedReason
+                      ? "external-bot-open-room-reason"
+                      : "external-bot-open-room-error"
+                  }
+                  className={cn(
+                    "text-[length:var(--t-2xs)] leading-relaxed",
+                    openRoomBlockedReason ? "text-[var(--fg3)]" : "text-[var(--failed)]",
+                  )}
                 >
-                  연결 끊기
-                </button>
+                  {openRoomMessage}
+                </p>
               ) : null}
             </div>
           )}
@@ -999,7 +1163,10 @@ export function ExternalBotsTab({
             <button
               type="button"
               aria-label="상세 닫기"
-              onClick={() => setSelection("closed")}
+              onClick={() => {
+                resetRoomOpenState();
+                setSelection("closed");
+              }}
               className="grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
             >
               <X className="size-4" aria-hidden="true" />
