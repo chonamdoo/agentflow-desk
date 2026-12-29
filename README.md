@@ -121,16 +121,16 @@ sh tools/lint-diff.sh --staged
 로컬 macOS에서 Python 3.11 이상을 사용합니다(`tools/dev-check.py`가 `tomllib`를 씁니다). 데스크톱 실행·번들 스크립트는 Cargo 빌드 단계에서 자동으로 잠금을 잡고 앱 실행 전에 놓습니다. 각 빌드는 최대 120초 동안 입장을 기다립니다. 직접 실행한 Cargo·Gradle·Swift·웹 명령과 기존 외부 스크립트에는 자동으로 적용되지 않습니다.
 
 - **병렬 Rust 편집 검증 기준(다른 대화·작업 트리 공통 정본)**
-  - `rustc`·`cargo` 툴체인은 `+stable` `1.101.0`(저장소 기본 `1.101.0`)을 명시해 씁니다.
+  - `dev-check.py` 툴체인은 `RUSTUP_TOOLCHAIN=1.101.0 python3 tools/dev-check.py --parallel --wait 60 <작업> ...`처럼 환경 변수로 고정합니다. `+stable`은 `cargo`를 직접 부를 때만 쓰며 `dev-check.py` 인자로 넘기지 않습니다(`run()`이 인자를 `cargo test --locked` 뒤에 붙여 `server-check`는 실패하고 `--lib +stable`은 시험 필터로 해석됩니다). `stable`은 새 릴리스로 이동하므로 `1.101.0`으로 고정합니다.
   - `server`(`server`·`server-check`)와 `gpui` 검증 계층을 분리해 유지하고, 중복 게이트를 다시 돌리지 않습니다.
-  - 독립 Rust 작업은 메모리 압력과 `dev-check` 슬롯 한도 안에서 최대 4건까지 실행합니다. 작업 트리마다 서로 다른 warm `CARGO_TARGET_DIR`을 재사용해 서버 실행 파일의 출처를 보존합니다.
-  - 일반 호출은 `python3 tools/dev-check.py --parallel --wait 60 <작업> ...`을 씁니다. 입장이 만료(`exit 75`)되면 결과를 버리거나 통과로 치지 말고, `waiting_for`와 원인을 기록·진단한 뒤 다시 예약합니다.
-  - 목표 수치는 서로 구분합니다: 입장 대기 상한 `wait_s <= 60s`(`--wait 60`), 편집 검증 종단 간 목표 `wait_s + run_s <= 60s`, 서버 전체 단독 검증(`bash tools/server-tests.sh`) 목표 `< 60s`(기존 `SERVER_TESTS_TARGET_SECONDS` 기본 경고 기준 `298`초와 별도 목표). CI·GitHub Actions 설정은 바꾸지 않습니다.
-  - `report()`는 허용 목록 지표(`timestamp`, `task`, `lane`, `cached`, `shared`, `pressure`, `exit`, `wait_s`, `run_s`, `cpu_s`, `max_rss_bytes`, `sccache`, 허용된 `waiting_for` 레이블)만 저장소 밖 개인 상태 폴더(`$AGENT_FLOW_STATE_ROOT`·`$XDG_STATE_HOME/agent-flow`·`~/.local/state/agent-flow` 아래 `dev-check-metrics/<프로젝트 해시>/YYYY-MM-DD.jsonl`, `0700`/`0600`)에 작업 트리 공통으로 기록합니다. 명령 인수·경로·프롬프트·비밀값은 저장하지 않으며 쓰기 오류는 실행을 실패시키지 않습니다.
-  - 다른 대화에서 추가 빌드 없이 일별 기록(`server`/`gpui` 분리, 대기·종단 중앙값, `<=60s` 통과 수, 실패·시간 초과·캐시·누락)을 조회할 때는 저장소 루트에서 아래 명령을 실행합니다(최근 N일만 보려면 `days=7` 전달).
+  - 독립 Rust 작업은 메모리 압력과 `dev-check` 슬롯 한도 안에서 최대 4건까지 실행합니다. 작업 트리마다 기본 `target` 경로가 이미 분리되어 자동 정리(sweep)도 적용되므로 이를 그대로 재사용해 서버 실행 파일 출처를 보존합니다(별도 `CARGO_TARGET_DIR`을 지정하면 자동 정리 대상에서 빠집니다).
+  - 일반 호출은 `RUSTUP_TOOLCHAIN=1.101.0 python3 tools/dev-check.py --parallel --wait 60 <작업> ...`을 씁니다. 입장이 만료(`exit 75`)되면 결과를 버리거나 통과로 치지 말고, `waiting_for`와 원인을 기록·진단한 뒤 다시 예약합니다.
+  - 목표 수치는 서로 구분합니다: 입장 대기 상한 `wait_s <= 60s`(`--wait 60`), 편집 검증 종단 간 목표 `wait_s + run_s <= 60s`(`changed`·호출 1건 합산 기준), 서버 전체 단독 검증(`bash tools/server-tests.sh`) 목표 `< 60s`(기존 `SERVER_TESTS_TARGET_SECONDS` 기본 경고 기준 `298`초와 별도 목표, 범위 `full`로 분리 집계). CI·GitHub Actions 설정은 바꾸지 않습니다.
+  - `report()`는 허용 목록 지표(`timestamp`, `task`, `lane`, `scope`(`targeted`/`full`), `cached`, `shared`, `pressure`, `exit`, `wait_s`, `run_s`, `cpu_s`, `max_rss_bytes`, `sccache`, 허용된 `waiting_for` 레이블)만 저장소 밖 개인 상태 폴더(`$AGENT_FLOW_STATE_ROOT`·`$XDG_STATE_HOME/agent-flow`·`~/.local/state/agent-flow` 아래 `dev-check-metrics/<프로젝트 해시>/YYYY-MM-DD.jsonl`, `0700`/`0600`)에 작업 트리 공통으로 기록합니다. `changed`·`changed-full`은 호출 1건당 계층별 합산 1줄로 기록하며, `O_NONBLOCK`·`O_APPEND` 단일 쓰기로 비차단 기록합니다. `AF_DEV_CHECK_METRICS_OFF=1`·`AFDESK_B_OFF=1`·`AF_B_OFF=1`이면 기록을 끕니다. 명령 인수·경로·프롬프트·비밀값은 저장하지 않으며 쓰기 오류는 실행을 실패시키지 않습니다.
+  - 다른 대화에서 추가 빌드 없이 최근 7일 기록(`server`/`gpui`·`targeted`/`full` 분리, `total`·`ok`·`le60`·`over60`, 캐시 제외 `wait_med`, 실행 건 `run_med`·`elapsed_med`, `pressure_high`, 실패·시간 초과·캐시·누락)을 조회할 때는 저장소 루트에서 아래 명령을 실행합니다.
 
   ```sh
-  python3 -c 'import runpy; runpy.run_path("tools/dev-check.py")["print_metrics_summary"]()'
+  python3 -c 'import runpy; runpy.run_path("tools/dev-check.py")["print_metrics_summary"](days=7)'
   ```
 
 저장소 루트에서 아래 명령을 사용합니다. 서로 다른 터미널에서 독립적인 Rust와 웹 시험을 함께 실행할 때 양쪽에 `--parallel`을 붙입니다.
@@ -169,7 +169,7 @@ python3 tools/dev-check.py changed-full main
   - HEAD 커밋과 index 상태
   - 시험이 읽는 경로의 작업 트리 파일 내용과 모드
   - 툴체인 버전 출력(`rustc -vV`·`cargo -V`, `node`·`pnpm`, `java -version`, `swift`·`xcodebuild`)
-  - 환경 변수 전체. 매번 바뀌는 이름(`PWD`·`OLDPWD`·`SHLVL`·`_`·`COLUMNS`·`LINES`·`WINDOWID`·`AF_DESK_CHECK_ACTIVE`·`CARGO_INCREMENTAL`·`CARGO_BUILD_JOBS`·`CARGO_TARGET_DIR`·`CARGO_PROFILE_DEV_CODEGEN_UNITS`·`CARGO_PROFILE_TEST_CODEGEN_UNITS`·`CARGO_PROFILE_DEV_INCREMENTAL`·`CARGO_PROFILE_TEST_INCREMENTAL`·`CLAUDE_CODE_SESSION_ID`·`CLAUDE_PID`·`CLAUDE_CODE_MESSAGING_SOCKET`·`CODEX_THREAD_ID`·`ANTIGRAVITY_CONVERSATION_ID`·`ANTIGRAVITY_SESSION_ID`·`SCCACHE_DIR`·`SCCACHE_CACHE_SIZE`·`SCCACHE_IDLE_TIMEOUT`·`SCCACHE_LOG`·`SCCACHE_ERROR_LOG`·`SCCACHE_SERVER_PORT`, `TERM`·`SSH_`·`TMUX`·`T3_`·`T3CODE_`·`OTEL_`·`VSCODE_`·`ITERM_`·`XPC_`로 시작하는 이름)만 뺍니다. 모르는 변수가 바뀌면 다시 실행합니다.
+  - 환경 변수 전체. 매번 바뀌는 이름(`PWD`·`OLDPWD`·`SHLVL`·`_`·`COLUMNS`·`LINES`·`WINDOWID`·`AF_DESK_CHECK_ACTIVE`·`AF_DEV_CHECK_METRICS_OFF`·`CARGO_INCREMENTAL`·`CARGO_BUILD_JOBS`·`CARGO_TARGET_DIR`·`CARGO_PROFILE_DEV_CODEGEN_UNITS`·`CARGO_PROFILE_TEST_CODEGEN_UNITS`·`CARGO_PROFILE_DEV_INCREMENTAL`·`CARGO_PROFILE_TEST_INCREMENTAL`·`CLAUDE_CODE_SESSION_ID`·`CLAUDE_PID`·`CLAUDE_CODE_MESSAGING_SOCKET`·`CODEX_THREAD_ID`·`ANTIGRAVITY_CONVERSATION_ID`·`ANTIGRAVITY_SESSION_ID`·`SCCACHE_DIR`·`SCCACHE_CACHE_SIZE`·`SCCACHE_IDLE_TIMEOUT`·`SCCACHE_LOG`·`SCCACHE_ERROR_LOG`·`SCCACHE_SERVER_PORT`, `TERM`·`SSH_`·`TMUX`·`T3_`·`T3CODE_`·`OTEL_`·`VSCODE_`·`ITERM_`·`XPC_`로 시작하는 이름)만 뺍니다. 모르는 변수가 바뀌면 다시 실행합니다.
   - `_BIN`으로 끝나는 환경 변수가 가리키는 파일의 크기와 수정 시각
   - 저장소 루트부터 시험 폴더까지 각 폴더의 `.env*` 파일(웹은 `app/.env*` 포함), Android의 `mobile/android/local.properties`
   - 서버·GPUI: agent-flow 상태 폴더(`AGENT_FLOW_STATE_ROOT`, 없으면 `$XDG_STATE_HOME/agent-flow`, `~/.local/state/agent-flow`)의 `tools.lock.json` 내용과, 그 파일이 가리키는 `af` 실행 파일의 크기·수정 시각

@@ -84,6 +84,7 @@ TOOLCHAINS = {
 }
 
 VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "AF_DESK_CHECK_ACTIVE",
+                "AF_DEV_CHECK_METRICS_OFF",
                 "CARGO_INCREMENTAL", "CARGO_BUILD_JOBS", "CARGO_TARGET_DIR",
                 "CARGO_PROFILE_DEV_CODEGEN_UNITS", "CARGO_PROFILE_TEST_CODEGEN_UNITS",
                 "CARGO_PROFILE_DEV_INCREMENTAL", "CARGO_PROFILE_TEST_INCREMENTAL",
@@ -1920,12 +1921,17 @@ METRICS_LAYERS = {
     "gpui": "gpui",
 }
 METRICS_TASKS = frozenset(TASKS)
+METRICS_SCOPES = frozenset({"targeted", "full"})
 METRICS_WAITING_FOR = frozenset({
     "rust", "client", "admission", "af-heavy", "gpui-observe",
     "same-check", "rust-target", "client-web", "client-ios", "client-android",
 })
 METRICS_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.jsonl$")
 METRICS_TARGET_S = 60.0
+METRICS_GAP_FILL_MAX_DAYS = 366
+_METRICS_DIR_CACHE = {}
+_CURRENT_SCOPE = None
+_ACTIVE_CALL = None
 
 
 def _is_plain_int(value):
@@ -1949,10 +1955,20 @@ def _is_within(path, base):
         return False
 
 
+def _infer_scope(task, args):
+    if task not in METRICS_LAYERS:
+        return None
+    return "targeted" if parallel_eligible(task, args, in_changed=(task == "server-check")) else "full"
+
+
 def metrics_dir():
     root = state_root()
     if root is None:
         return None
+    root_real = Path(os.path.realpath(root))
+    cache_key = (os.path.realpath(ROOT), str(root_real))
+    if cache_key in _METRICS_DIR_CACHE:
+        return _METRICS_DIR_CACHE[cache_key]
     code, out = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     if code:
         return None
@@ -1961,22 +1977,25 @@ def metrics_dir():
         return None
     common_real = os.path.realpath(common)
     repo_root = Path(common_real).parent
-    if _is_within(root, ROOT) or _is_within(root, repo_root):
+    if _is_within(root_real, ROOT) or _is_within(root_real, repo_root):
         return None
     project_id = hashlib.sha256(common_real.encode()).hexdigest()[:16]
-    return root / METRICS_SUBDIR / project_id
+    resolved = root_real / METRICS_SUBDIR / project_id
+    _METRICS_DIR_CACHE[cache_key] = resolved
+    return resolved
 
 
 def _ensure_metrics_dir(target):
     base = target.parent.parent
     try:
         base.mkdir(parents=True, exist_ok=True)
+        base_real = Path(os.path.realpath(base))
+        base_info = os.stat(base_real)
     except OSError:
         return False
-    base_info = os.lstat(base)
     if not stat.S_ISDIR(base_info.st_mode) or base_info.st_uid != os.getuid():
         return False
-    for folder in (target.parent, target):
+    for folder in (base_real / target.parent.name, base_real / target.parent.name / target.name):
         try:
             os.mkdir(folder, 0o700)
         except FileExistsError:
@@ -2000,12 +2019,15 @@ def sanitize_metric(entry):
         "task": task,
         "lane": TASKS[task][0],
     }
+    scope = entry.get("scope")
+    if isinstance(scope, str) and scope in METRICS_SCOPES:
+        cleaned["scope"] = scope
     for key in ("cached", "shared", "sccache"):
         if isinstance(entry.get(key), bool):
             cleaned[key] = entry[key]
     for key in ("pressure", "exit", "max_rss_bytes"):
         value = entry.get(key)
-        if _is_plain_int(value) and (key != "max_rss_bytes" or value >= 0):
+        if _is_plain_int(value) and (key == "exit" or value >= 0):
             cleaned[key] = value
     for key in ("wait_s", "run_s", "cpu_s"):
         value = _finite_nonneg(entry.get(key))
@@ -2018,13 +2040,12 @@ def sanitize_metric(entry):
 
 
 def _append_metric_line(path, payload):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_nlink != 1 or info.st_mode & 0o077):
             return False
-        fcntl.flock(fd, fcntl.LOCK_EX)
         view = memoryview(payload)
         while view:
             written = os.write(fd, view)
@@ -2037,6 +2058,8 @@ def _append_metric_line(path, payload):
 
 
 def record_metric(entry, target_dir=None):
+    if class_b_disabled(os.environ, "AF_DEV_CHECK_METRICS_OFF"):
+        return False
     cleaned = sanitize_metric(entry)
     if cleaned is None:
         return False
@@ -2047,16 +2070,83 @@ def record_metric(entry, target_dir=None):
         day = time.strftime("%Y-%m-%d", time.localtime(cleaned["timestamp"]))
         payload = (json.dumps(cleaned, separators=(",", ":"), sort_keys=True) + "\n").encode()
         return _append_metric_line(target / f"{day}.jsonl", payload)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, OverflowError):
         return False
+
+
+def _flush_call_metrics(call):
+    steps = call["steps"]
+    if not steps:
+        return
+    scope = call["scope"]
+    call_wall_s = round(max(0.0, time.monotonic() - call["start"]), 3)
+    by_layer = {}
+    for step in steps:
+        layer = METRICS_LAYERS.get(step.get("task"))
+        if layer is None:
+            continue
+        by_layer.setdefault(layer, []).append(step)
+    if not by_layer:
+        return
+    single_layer = len(by_layer) == 1 and len(steps) == len(next(iter(by_layer.values())))
+    for layer, items in by_layer.items():
+        all_cached = all(item.get("cached") is True for item in items)
+        timed_out_item = next((item for item in items if item.get("exit") == 75), None)
+        failed_item = next(
+            (item for item in items if _is_plain_int(item.get("exit")) and item["exit"] not in (0, 75)),
+            None,
+        )
+        if timed_out_item is not None:
+            exit_code = 75
+        elif failed_item is not None:
+            exit_code = failed_item["exit"]
+        elif all(_is_plain_int(item.get("exit")) and item["exit"] == 0 for item in items):
+            exit_code = 0
+        else:
+            exit_code = None
+        relevant = items if all_cached else [item for item in items if item.get("cached") is not True]
+        waits = [_finite_nonneg(item.get("wait_s")) for item in relevant]
+        wait_s = round(sum(waits), 3) if waits and all(val is not None for val in waits) else None
+        executed = [item for item in items if item.get("cached") is not True and item.get("exit") != 75]
+        runs = [_finite_nonneg(item.get("run_s")) for item in executed]
+        if executed and all(val is not None for val in runs):
+            run_s = round(sum(runs), 3)
+            if single_layer and wait_s is not None:
+                run_s = round(max(run_s, call_wall_s - wait_s), 3)
+        else:
+            run_s = None
+        agg = {
+            "event": "af-dev-check",
+            "timestamp": items[-1]["timestamp"],
+            "task": layer,
+            "lane": TASKS[layer][0],
+            "scope": scope,
+            "cached": all_cached,
+        }
+        if exit_code is not None:
+            agg["exit"] = exit_code
+        if wait_s is not None:
+            agg["wait_s"] = wait_s
+        if run_s is not None:
+            agg["run_s"] = run_s
+        pressures = [item["pressure"] for item in items if _is_plain_int(item.get("pressure")) and item["pressure"] >= 0]
+        if pressures:
+            agg["pressure"] = max(pressures)
+        if timed_out_item is not None and "waiting_for" in timed_out_item:
+            agg["waiting_for"] = timed_out_item["waiting_for"]
+        record_metric(agg)
 
 
 def _empty_layer_bucket():
     return {
         "total": 0,
+        "ok": 0,
         "waits": [],
+        "runs": [],
         "elapseds": [],
         "le_60s": 0,
+        "over_60s": 0,
+        "pressure_high": 0,
         "failed": 0,
         "timed_out": 0,
         "cached": 0,
@@ -2064,8 +2154,26 @@ def _empty_layer_bucket():
     }
 
 
+def _finalize_bucket(bucket):
+    return {
+        "total": bucket["total"],
+        "ok": bucket["ok"],
+        "le_60s": bucket["le_60s"],
+        "over_60s": bucket["over_60s"],
+        "pressure_high": bucket["pressure_high"],
+        "wait_median_s": round(statistics.median(bucket["waits"]), 3) if bucket["waits"] else None,
+        "run_median_s": round(statistics.median(bucket["runs"]), 3) if bucket["runs"] else None,
+        "elapsed_median_s": round(statistics.median(bucket["elapseds"]), 3) if bucket["elapseds"] else None,
+        "failed": bucket["failed"],
+        "timed_out": bucket["timed_out"],
+        "cached": bucket["cached"],
+        "missing_fields": bucket["missing_fields"],
+        "missing": bucket["total"] == 0,
+    }
+
+
 def _read_day_lines(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
@@ -2076,6 +2184,17 @@ def _read_day_lines(path):
     finally:
         if fd >= 0:
             os.close(fd)
+
+
+def _expand_day_keys(found_keys):
+    if len(found_keys) < 2:
+        return found_keys
+    start_day = date.fromisoformat(found_keys[0])
+    end_day = date.fromisoformat(found_keys[-1])
+    span = (end_day - start_day).days
+    if span <= 0 or span > METRICS_GAP_FILL_MAX_DAYS:
+        return found_keys
+    return [(start_day + timedelta(days=offset)).isoformat() for offset in range(span + 1)]
 
 
 def summarize_metrics(days=None, target_dir=None):
@@ -2094,10 +2213,11 @@ def summarize_metrics(days=None, target_dir=None):
         day_keys = [(today - timedelta(days=offset)).isoformat() for offset in range(days - 1, -1, -1)]
     elif exists:
         try:
-            day_keys = sorted(
+            found_keys = sorted(
                 entry.name[:-6] for entry in os.scandir(target)
                 if METRICS_DAY_RE.fullmatch(entry.name)
             )
+            day_keys = _expand_day_keys(found_keys)
         except OSError:
             return {"days": {}, "malformed": {}, "available": False}
     else:
@@ -2105,7 +2225,10 @@ def summarize_metrics(days=None, target_dir=None):
     summary = {}
     malformed = {}
     for day in day_keys:
-        layers = {"server": _empty_layer_bucket(), "gpui": _empty_layer_bucket()}
+        layers = {
+            layer_name: {scope: _empty_layer_bucket() for scope in ("targeted", "full", "unknown")}
+            for layer_name in ("server", "gpui")
+        }
         bad = 0
         lines = None
         if exists:
@@ -2128,7 +2251,9 @@ def summarize_metrics(days=None, target_dir=None):
                 layer = METRICS_LAYERS.get(rec.get("task"))
                 if layer is None:
                     continue
-                bucket = layers[layer]
+                raw_scope = rec.get("scope")
+                scope = raw_scope if isinstance(raw_scope, str) and raw_scope in METRICS_SCOPES else "unknown"
+                bucket = layers[layer][scope]
                 bucket["total"] += 1
                 exit_code = rec.get("exit") if _is_plain_int(rec.get("exit")) else None
                 cached = rec.get("cached") is True
@@ -2143,32 +2268,35 @@ def summarize_metrics(days=None, target_dir=None):
                     bucket["timed_out"] += 1
                 if exit_code is not None and exit_code != 0 and exit_code != 75:
                     bucket["failed"] += 1
+                if exit_code == 0 and not cached:
+                    bucket["ok"] += 1
+                pressure = rec.get("pressure")
+                if _is_plain_int(pressure) and pressure > 1:
+                    bucket["pressure_high"] += 1
                 if wait_s is not None:
-                    bucket["waits"].append(wait_s)
+                    if not cached:
+                        bucket["waits"].append(wait_s)
                 else:
                     bucket["missing_fields"] += 1
                 if not cached and not timed_out:
-                    if wait_s is not None and run_s is not None:
-                        elapsed = round(wait_s + run_s, 3)
-                        bucket["elapseds"].append(elapsed)
-                        if exit_code == 0 and elapsed <= METRICS_TARGET_S:
-                            bucket["le_60s"] += 1
-                    else:
+                    if run_s is None:
                         bucket["missing_fields"] += 1
+                    else:
+                        bucket["runs"].append(run_s)
+                        if wait_s is not None:
+                            elapsed = round(wait_s + run_s, 3)
+                            bucket["elapseds"].append(elapsed)
+                            if exit_code == 0 and elapsed <= METRICS_TARGET_S:
+                                bucket["le_60s"] += 1
+                            elif elapsed > METRICS_TARGET_S:
+                                bucket["over_60s"] += 1
         row = {}
         for layer_name in ("server", "gpui"):
-            bucket = layers[layer_name]
-            row[layer_name] = {
-                "total": bucket["total"],
-                "wait_median_s": round(statistics.median(bucket["waits"]), 3) if bucket["waits"] else None,
-                "elapsed_median_s": round(statistics.median(bucket["elapseds"]), 3) if bucket["elapseds"] else None,
-                "le_60s": bucket["le_60s"],
-                "failed": bucket["failed"],
-                "timed_out": bucket["timed_out"],
-                "cached": bucket["cached"],
-                "missing_fields": bucket["missing_fields"],
-                "missing": bucket["total"] == 0,
-            }
+            scopes = {}
+            for scope in ("targeted", "full", "unknown"):
+                if scope != "unknown" or layers[layer_name][scope]["total"] > 0:
+                    scopes[scope] = _finalize_bucket(layers[layer_name][scope])
+            row[layer_name] = scopes
         summary[day] = row
         if bad:
             malformed[day] = bad
@@ -2182,24 +2310,28 @@ def _fmt_seconds(value):
 def print_metrics_summary(days=None, target_dir=None, stream=None):
     out = sys.stdout if stream is None else stream
     data = summarize_metrics(days=days, target_dir=target_dir)
-    if not data["days"]:
+    if not data["available"] or not data["days"]:
         print("dev-check metrics: no records (missing)", file=out)
         return data
     for day, layers in data["days"].items():
         for layer_name in ("server", "gpui"):
-            row = layers[layer_name]
-            if row["missing"]:
+            scopes = layers[layer_name]
+            present = [(scope, row) for scope, row in scopes.items() if not row["missing"]]
+            if not present:
                 print(f"{day}  {layer_name:<6}  missing", file=out)
                 continue
-            print(
-                f"{day}  {layer_name:<6}  total={row['total']}  "
-                f"wait_med={_fmt_seconds(row['wait_median_s'])}  "
-                f"elapsed_med={_fmt_seconds(row['elapsed_median_s'])}  "
-                f"le60={row['le_60s']}  failed={row['failed']}  "
-                f"timeout={row['timed_out']}  cached={row['cached']}  "
-                f"missing={row['missing_fields']}",
-                file=out,
-            )
+            for scope, row in present:
+                print(
+                    f"{day}  {layer_name:<6}  {scope:<8}  total={row['total']}  "
+                    f"ok={row['ok']}  le60={row['le_60s']}  over60={row['over_60s']}  "
+                    f"wait_med={_fmt_seconds(row['wait_median_s'])}  "
+                    f"run_med={_fmt_seconds(row['run_median_s'])}  "
+                    f"elapsed_med={_fmt_seconds(row['elapsed_median_s'])}  "
+                    f"pressure_high={row['pressure_high']}  "
+                    f"failed={row['failed']}  timeout={row['timed_out']}  "
+                    f"cached={row['cached']}  missing={row['missing_fields']}",
+                    file=out,
+                )
         if day in data["malformed"]:
             print(f"{day}  malformed={data['malformed'][day]}", file=out)
     return data
@@ -2208,10 +2340,17 @@ def print_metrics_summary(days=None, target_dir=None, stream=None):
 def report(**fields):
     entry = {"event": "af-dev-check", "timestamp": int(time.time()), **fields}
     print(json.dumps(entry), file=sys.stderr, flush=True)
-    record_metric(entry)
+    metric = entry
+    if "scope" not in metric and _CURRENT_SCOPE in METRICS_SCOPES:
+        metric = {**metric, "scope": _CURRENT_SCOPE}
+    if _ACTIVE_CALL is not None:
+        _ACTIVE_CALL["steps"].append(metric)
+    else:
+        record_metric(metric)
 
 
 def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None, require_passed=False):
+    global _CURRENT_SCOPE
     if os.environ.get("AF_DESK_CHECK_ACTIVE"):
         raise ValueError("nested dev-check is not supported")
     lane, directory, command = TASKS[task]
@@ -2224,60 +2363,66 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
         sccache_enabled = configure_sccache(task, env)
         leaf_args = leaf_incremental_args(task, args, env)
         command = configure_nightly(task, command, args, env)
-    start = time.monotonic()
-    tools = toolchain(task, env, args) if cacheable(task, args) else None
-    with ExitStack() as stack:
-        try:
-            record, key = reserve(stack, folder, task, args, tools, start + wait, require_passed=require_passed)
-            if record and force:
-                clear(record)
-            elif record and passed(record):
-                waited = round(time.monotonic() - start, 3)
-                if spent is not None:
-                    spent.append(waited)
-                report(task=task, lane=lane, cached=True, exit=0, wait_s=waited)
-                return 0
-            observe_dest = None
-            if gpui_observe_required(task, args):
-                observe_dest = gpui_observe_dest()
-                lock = stack.enter_context(lock_file(observe_dest.with_name(f"{observe_dest.name}.lock")))
-                acquire_blocking(lock, fcntl.LOCK_EX, "gpui-observe", start + wait)
-            scope = client_scope(task) if lane == "client" else rust_target_scope(task, env)
-            level, shared = admit(stack, folder, lane, parallel, start + wait, scope=scope)
-        except TimeoutError as exc:
-            report(task=task, waiting_for=str(exc), wait_s=round(time.monotonic() - start, 3), exit=75)
-            return 75
-        admitted = time.monotonic()
-        if spent is not None:
-            spent.append(admitted - start)
-        if record and fingerprint(task, args, tools, require_passed=require_passed) != key:
-            record = None
-        extra = gpui_observe_args(observe_dest, env) if observe_dest is not None else server_test_features(task, args)
-        code, rss, cpu, out = execute(command + extra + leaf_args + args, ROOT / directory if directory else None, env,
-                                      capture_stdout=require_passed)
-        if require_passed and code == 0:
-            missing = missing_passed_filters(out, args)
-            if missing:
-                print(
-                    f"dev-check: server test step passed 0 tests for filters: {', '.join(missing)}",
-                    file=sys.stderr, flush=True,
-                )
-                code = 1
-            elif passed_test_count(out) == 0:
-                print("dev-check: server test step passed 0 tests", file=sys.stderr, flush=True)
-                code = 1
-        if record and code == 0 and fingerprint(task, args, tools, require_passed=require_passed) == key:
-            mark(record)
-    extra_report = {"sccache": sccache_enabled} if lane == "rust" else {}
-    report(task=task, lane=lane, cached=False, shared=shared, pressure=level, exit=code,
-           wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
-           cpu_s=cpu, max_rss_bytes=rss, **extra_report)
-    if lane == "rust":
-        start_sweep()
-    return code
+    prev_scope = _CURRENT_SCOPE
+    _CURRENT_SCOPE = _infer_scope(task, args) if _ACTIVE_CALL is None else _ACTIVE_CALL["scope"]
+    try:
+        start = time.monotonic()
+        tools = toolchain(task, env, args) if cacheable(task, args) else None
+        with ExitStack() as stack:
+            try:
+                record, key = reserve(stack, folder, task, args, tools, start + wait, require_passed=require_passed)
+                if record and force:
+                    clear(record)
+                elif record and passed(record):
+                    waited = round(time.monotonic() - start, 3)
+                    if spent is not None:
+                        spent.append(waited)
+                    report(task=task, lane=lane, cached=True, exit=0, wait_s=waited)
+                    return 0
+                observe_dest = None
+                if gpui_observe_required(task, args):
+                    observe_dest = gpui_observe_dest()
+                    lock = stack.enter_context(lock_file(observe_dest.with_name(f"{observe_dest.name}.lock")))
+                    acquire_blocking(lock, fcntl.LOCK_EX, "gpui-observe", start + wait)
+                scope = client_scope(task) if lane == "client" else rust_target_scope(task, env)
+                level, shared = admit(stack, folder, lane, parallel, start + wait, scope=scope)
+            except TimeoutError as exc:
+                report(task=task, waiting_for=str(exc), wait_s=round(time.monotonic() - start, 3), exit=75)
+                return 75
+            admitted = time.monotonic()
+            if spent is not None:
+                spent.append(admitted - start)
+            if record and fingerprint(task, args, tools, require_passed=require_passed) != key:
+                record = None
+            extra = gpui_observe_args(observe_dest, env) if observe_dest is not None else server_test_features(task, args)
+            code, rss, cpu, out = execute(command + extra + leaf_args + args, ROOT / directory if directory else None, env,
+                                          capture_stdout=require_passed)
+            if require_passed and code == 0:
+                missing = missing_passed_filters(out, args)
+                if missing:
+                    print(
+                        f"dev-check: server test step passed 0 tests for filters: {', '.join(missing)}",
+                        file=sys.stderr, flush=True,
+                    )
+                    code = 1
+                elif passed_test_count(out) == 0:
+                    print("dev-check: server test step passed 0 tests", file=sys.stderr, flush=True)
+                    code = 1
+            if record and code == 0 and fingerprint(task, args, tools, require_passed=require_passed) == key:
+                mark(record)
+        extra_report = {"sccache": sccache_enabled} if lane == "rust" else {}
+        report(task=task, lane=lane, cached=False, shared=shared, pressure=level, exit=code,
+               wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
+               cpu_s=cpu, max_rss_bytes=rss, **extra_report)
+        if lane == "rust":
+            start_sweep()
+        return code
+    finally:
+        _CURRENT_SCOPE = prev_scope
 
 
 def run_changed(args, wait, force):
+    global _ACTIVE_CALL
     files = changed_files(args[0] if args else "origin/main")
     steps, server = select_changed(files)
     tasks = list(dict.fromkeys(task for task, _ in steps))
@@ -2302,16 +2447,24 @@ def run_changed(args, wait, force):
               file=sys.stderr, flush=True)
         return 1
     spent = []
-    for task, step_args in steps:
-        extra = {"require_passed": True} if task == "server" else {}
-        parallel = parallel_eligible(task, step_args, in_changed=True)
-        code = run(task, step_args, max(0, wait - sum(spent)), parallel, force=force, spent=spent, **extra)
-        if code:
-            return code
-    return 0
+    call = {"scope": "targeted", "start": time.monotonic(), "steps": []}
+    prev_call = _ACTIVE_CALL
+    _ACTIVE_CALL = call
+    try:
+        for task, step_args in steps:
+            extra = {"require_passed": True} if task == "server" else {}
+            parallel = parallel_eligible(task, step_args, in_changed=True)
+            code = run(task, step_args, max(0, wait - sum(spent)), parallel, force=force, spent=spent, **extra)
+            if code:
+                return code
+        return 0
+    finally:
+        _ACTIVE_CALL = prev_call
+        _flush_call_metrics(call)
 
 
 def run_changed_full(args, wait, force):
+    global _ACTIVE_CALL
     files = changed_files(args[0] if args else "origin/main")
     plan = select(files)
     print(json.dumps({
@@ -2324,11 +2477,18 @@ def run_changed_full(args, wait, force):
         "skipped_full_server": False,
     }), file=sys.stderr, flush=True)
     spent = []
-    for task in plan:
-        code = run(task, CHANGED_ARGS.get(task, []), max(0, wait - sum(spent)), False, force=force, spent=spent)
-        if code:
-            return code
-    return 0
+    call = {"scope": "full", "start": time.monotonic(), "steps": []}
+    prev_call = _ACTIVE_CALL
+    _ACTIVE_CALL = call
+    try:
+        for task in plan:
+            code = run(task, CHANGED_ARGS.get(task, []), max(0, wait - sum(spent)), False, force=force, spent=spent)
+            if code:
+                return code
+        return 0
+    finally:
+        _ACTIVE_CALL = prev_call
+        _flush_call_metrics(call)
 
 
 def main():
