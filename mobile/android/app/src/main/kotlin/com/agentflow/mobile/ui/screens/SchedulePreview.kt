@@ -80,47 +80,85 @@ internal object SchedulePreview {
     )
 
     private val namedTimezoneOffsetsMinutes = mapOf(
+        "asia/seoul" to 540,
+        "asia/tokyo" to 540,
         "kst" to 540,
         "jst" to 540,
+        "utc" to 0,
+        "etc/utc" to 0,
+        "gmt" to 0,
+        "europe/london" to 0,
+        "america/los_angeles" to -480,
         "pst" to -480,
+        "america/denver" to -420,
         "mst" to -420,
+        "america/chicago" to -360,
         "cst" to -360,
+        "america/new_york" to -300,
         "est" to -300,
+        "europe/berlin" to 60,
+        "europe/paris" to 60,
         "cet" to 60,
+        "asia/shanghai" to 480,
+        "asia/singapore" to 480,
+        "asia/hong_kong" to 480,
+        "australia/sydney" to 600,
     )
 
-    private val offsetRegex = Regex("""^([+-])(\d{1,2})(?::?(\d{2}))?$""")
+    private val offsetRegex = Regex("""^([+-])(\d{1,2})(?::(\d{2}))?$""")
 
-    fun resolveZoneId(timezone: String?): ZoneId? {
+    fun resolveServerOffsetMinutes(timezone: String?): Int? {
         val trimmed = timezone?.trim().orEmpty()
         if (trimmed.isEmpty()) return null
         val lower = trimmed.lowercase(Locale.ROOT)
-        namedTimezoneOffsetsMinutes[lower]?.let { mins ->
-            return ZoneOffset.ofTotalSeconds(mins * 60)
-        }
+        namedTimezoneOffsetsMinutes[lower]?.let { return it }
         val stripped = when {
             lower.startsWith("utc") -> trimmed.substring(3)
             lower.startsWith("gmt") -> trimmed.substring(3)
             else -> trimmed
         }.trim()
-        offsetRegex.matchEntire(stripped)?.let { match ->
-            val sign = if (match.groupValues[1] == "-") -1 else 1
-            val hours = match.groupValues[2].toIntOrNull() ?: return null
-            val minutes = match.groupValues[3].takeIf { it.isNotEmpty() }?.toIntOrNull() ?: 0
-            if (hours > 14 || minutes > 59) return null
-            val totalMinutes = (sign * (hours * 60 + minutes)).coerceIn(-720, 840)
-            return runCatching { ZoneOffset.ofTotalSeconds(totalMinutes * 60) }.getOrNull()
-        }
-        return runCatching { ZoneId.of(trimmed) }.getOrNull()
+        val match = offsetRegex.matchEntire(stripped) ?: return null
+        val sign = if (match.groupValues[1] == "-") -1 else 1
+        val hours = match.groupValues[2].toIntOrNull() ?: return null
+        val minutes = match.groupValues[3].takeIf { it.isNotEmpty() }?.toIntOrNull() ?: 0
+        if (hours > 14 || minutes > 59) return null
+        val totalMinutes = sign * (hours * 60 + minutes)
+        return totalMinutes.takeIf { it in -720..840 }
     }
 
-    fun availableTimezones(initialTimezone: String?, defaultTimezone: String?): List<String> =
-        buildList {
-            initialTimezone?.trim()?.takeIf { it.isNotEmpty() && isValidTimezone(it) }?.let(::add)
-            defaultTimezone?.trim()?.takeIf { it.isNotEmpty() && isValidTimezone(it) }?.let(::add)
-            runCatching { ZoneId.systemDefault().id }.getOrNull()?.takeIf(::isValidTimezone)?.let(::add)
-            addAll(commonTimezones)
-        }.distinct()
+    fun resolveZoneId(timezone: String?): ZoneId? {
+        val offsetMinutes = resolveServerOffsetMinutes(timezone) ?: return null
+        return runCatching { ZoneOffset.ofTotalSeconds(offsetMinutes * 60) }.getOrNull()
+    }
+
+    fun formatUtcOffset(totalMinutes: Int): String? {
+        if (totalMinutes !in -720..840) return null
+        val sign = if (totalMinutes < 0) "-" else "+"
+        val absMinutes = kotlin.math.abs(totalMinutes)
+        return String.format(Locale.ROOT, "UTC%s%02d:%02d", sign, absMinutes / 60, absMinutes % 60)
+    }
+
+    fun deviceDefaultTimezone(
+        systemZone: ZoneId = ZoneId.systemDefault(),
+        now: Instant = Instant.now(),
+    ): String {
+        val id = systemZone.id
+        if (isValidTimezone(id)) return id
+        val offsetMinutes = systemZone.rules.getOffset(now).totalSeconds / 60
+        return formatUtcOffset(offsetMinutes) ?: "UTC"
+    }
+
+    fun availableTimezones(
+        initialTimezone: String?,
+        defaultTimezone: String?,
+        systemZone: ZoneId = ZoneId.systemDefault(),
+        now: Instant = Instant.now(),
+    ): List<String> = buildList {
+        initialTimezone?.trim()?.takeIf { it.isNotEmpty() && isValidTimezone(it) }?.let(::add)
+        defaultTimezone?.trim()?.takeIf { it.isNotEmpty() && isValidTimezone(it) }?.let(::add)
+        add(deviceDefaultTimezone(systemZone, now))
+        addAll(commonTimezones)
+    }.distinct()
 
     fun isValidTimezone(timezone: String): Boolean = resolveZoneId(timezone) != null
 

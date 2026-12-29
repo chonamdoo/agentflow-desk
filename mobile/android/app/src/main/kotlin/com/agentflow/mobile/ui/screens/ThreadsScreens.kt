@@ -983,7 +983,7 @@ private fun BotThreadMessageList(
         routines.firstOrNull { it.botId == botId && it.routineId == routineId }
     }
     val deviceTimezone = remember {
-        java.util.TimeZone.getDefault().id.takeIf { SchedulePreview.isValidTimezone(it) } ?: "Asia/Seoul"
+        SchedulePreview.deviceDefaultTimezone()
     }
     LaunchedEffect(routines, selectedRoutineKey) {
         if (selectedRoutineKey != null && selectedRoutine == null) {

@@ -107,7 +107,29 @@ class SchedulePreviewAndScreenTest {
         assertEquals(java.time.ZoneOffset.ofHours(-8), SchedulePreview.resolveZoneId("PST"))
         assertEquals(java.time.ZoneOffset.ofHours(1), SchedulePreview.resolveZoneId("CET"))
         assertEquals(java.time.ZoneOffset.ofHoursMinutes(5, 30), SchedulePreview.resolveZoneId("UTC+05:30"))
+        assertEquals(java.time.ZoneOffset.ofHours(-12), SchedulePreview.resolveZoneId("UTC-12:00"))
+        assertEquals(java.time.ZoneOffset.ofHours(14), SchedulePreview.resolveZoneId("UTC+14:00"))
+        assertNull(SchedulePreview.resolveZoneId("UTC+0530"))
+        assertNull(SchedulePreview.resolveZoneId("UTC-14:00"))
+        assertNull(SchedulePreview.resolveZoneId("UTC+14:30"))
+        assertNull(SchedulePreview.resolveZoneId("Asia/Kolkata"))
+        assertNull(SchedulePreview.resolveZoneId("Asia/Bangkok"))
+        assertNull(SchedulePreview.resolveZoneId("Asia/Taipei"))
         assertNull(SchedulePreview.resolveZoneId(""))
+
+        val fixedInstant = Instant.ofEpochMilli(fixedNowMs)
+        assertEquals("Asia/Seoul", SchedulePreview.deviceDefaultTimezone(ZoneId.of("Asia/Seoul"), fixedInstant))
+        assertEquals("UTC+05:30", SchedulePreview.deviceDefaultTimezone(ZoneId.of("Asia/Kolkata"), fixedInstant))
+        assertEquals("UTC+07:00", SchedulePreview.deviceDefaultTimezone(ZoneId.of("Asia/Bangkok"), fixedInstant))
+        assertEquals("UTC+08:00", SchedulePreview.deviceDefaultTimezone(ZoneId.of("Asia/Taipei"), fixedInstant))
+        val kolkataChoices = SchedulePreview.availableTimezones(
+            initialTimezone = "Asia/Kolkata",
+            defaultTimezone = "Asia/Kolkata",
+            systemZone = ZoneId.of("Asia/Kolkata"),
+            now = fixedInstant,
+        )
+        assertTrue("UTC+05:30" in kolkataChoices)
+        assertTrue("Asia/Kolkata" !in kolkataChoices)
 
         assertEquals(
             "0 14 * * *",
@@ -307,6 +329,93 @@ class SchedulePreviewAndScreenTest {
         assertEquals(false, spec.includeTimezone)
         assertEquals(false, spec.includeDeepDrill)
         assertEquals(false, spec.includePaused)
+    }
+
+    @Test
+    fun unsupportedExistingTimezoneHidesPreviewAllowsTitleEditAndRequiresChoiceOnlyOnScheduleChange() {
+        val kolkataRoutine = BotRoutineSummary(
+            routineId = "rt-kolkata",
+            botId = "bot-a",
+            botName = "요약 봇",
+            title = "인도 점검",
+            promptMd = "원래 지침",
+            scheduleMode = "daily",
+            timeOfDay = "09:00",
+            cron = "0 9 * * *",
+            timezone = "Asia/Kolkata",
+            paused = true,
+            state = "paused",
+        )
+        val updated = mutableListOf<RoutineWriteSpec>()
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                SchedulesScreen(
+                    state = SchedulesUiState(
+                        timezone = "Asia/Kolkata",
+                        routines = persistentListOf(kolkataRoutine),
+                    ),
+                    bots = persistentListOf(botA),
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    nowMs = fixedNowMs,
+                    onRefresh = {},
+                    onQuickInputChange = {},
+                    onSelectQuickBot = {},
+                    onSetQuickDeepDrill = {},
+                    onParseQuickInput = {},
+                    onSubmitQuickCreate = {},
+                    onCreateRoutine = { _, _, _ -> },
+                    onUpdateRoutine = { _, _, spec, done ->
+                        updated += spec
+                        done()
+                    },
+                    onToggleRoutinePaused = { _, _, _ -> },
+                    onDeleteRoutine = { _, _ -> },
+                    onRunRoutineNow = { _, _ -> },
+                    onOpenBot = {},
+                    onBack = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("인도 점검").performClick()
+        settleSheet()
+        composeRule.onNodeWithText("서버에서 지원하지 않아 미리보기를 표시하지 않습니다", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("12월 29일 09:00", substring = true).assertDoesNotExist()
+
+        composeRule.onNodeWithTag("routine-detail-edit").performScrollTo().performClick()
+        settleSheet()
+        composeRule.onNodeWithText("기존 시간대(Asia/Kolkata)는 서버 지원 목록 밖입니다.", substring = true).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("routine-title-input").performScrollTo().performTextClearance()
+        composeRule.onNodeWithTag("routine-title-input").performTextInput("인도 점검 제목 수정")
+        composeRule.onNodeWithTag("routine-editor-save").performScrollTo().performClick()
+        settleSheet()
+
+        assertEquals(1, updated.size)
+        assertEquals("인도 점검 제목 수정", updated.first().title)
+        assertEquals(false, updated.first().includeSchedule)
+        assertEquals(false, updated.first().includeTimezone)
+        assertEquals("Asia/Kolkata", updated.first().timezone)
+
+        composeRule.onNodeWithTag("routine-detail-edit").performScrollTo().performClick()
+        settleSheet()
+        composeRule.onNodeWithTag("routine-time-input").performScrollTo().performTextClearance()
+        composeRule.onNodeWithTag("routine-time-input").performTextInput("10:00")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("일정 시간을 변경하려면 서버가 지원하는 시간대를 선택해 주세요.").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("routine-editor-save").performScrollTo().assertIsNotEnabled()
+
+        composeRule.onNodeWithTag("routine-tz-UTC").performScrollTo().performClick()
+        settleSheet()
+        composeRule.onNodeWithTag("routine-editor-save").performScrollTo().performClick()
+        settleSheet()
+
+        assertEquals(2, updated.size)
+        assertEquals(true, updated.last().includeSchedule)
+        assertEquals(true, updated.last().includeTimezone)
+        assertEquals("UTC", updated.last().timezone)
+        assertEquals("10:00", updated.last().timeOfDay)
     }
 
     @Test

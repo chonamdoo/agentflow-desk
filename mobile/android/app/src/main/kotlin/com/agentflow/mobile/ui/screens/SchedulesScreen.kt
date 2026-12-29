@@ -658,7 +658,7 @@ internal fun RoutineDetailSheet(
                         modeKey == "interval" ->
                             "반복 간격 일정입니다. 서버에서 계산한 다음 예정 시각을 확인하세요."
                         explicitTimezone != null && resolvedPreviewZone == null ->
-                            "시간대($explicitTimezone)를 앱에서 해석할 수 없어 미리보기를 표시하지 않습니다. 서버 기준으로 실행됩니다."
+                            "시간대($explicitTimezone)는 서버에서 지원하지 않아 미리보기를 표시하지 않습니다. 기존 원문은 유지됩니다."
                         previewRuns.isNotEmpty() -> {
                             val formatted = SchedulePreview.formatNextRuns(previewRuns, effectiveTimezone)
                             if (routine.paused) {
@@ -1000,11 +1000,13 @@ fun RoutineEditorSheet(
         when {
             initialRoutine != null && initialTzRaw.isNotEmpty() -> initialTzRaw
             initialRoutine != null && initialTzRaw.isEmpty() -> ""
-            else -> defaultTimezone.takeIf { SchedulePreview.isValidTimezone(it) } ?: "Asia/Seoul"
+            else -> defaultTimezone.takeIf { SchedulePreview.isValidTimezone(it) }
+                ?: SchedulePreview.deviceDefaultTimezone()
         }
     }
     val previewFallbackTz = remember(sessionKey) {
-        defaultTimezone.takeIf { SchedulePreview.isValidTimezone(it) } ?: "Asia/Seoul"
+        defaultTimezone.takeIf { SchedulePreview.isValidTimezone(it) }
+            ?: SchedulePreview.deviceDefaultTimezone()
     }
     val timezoneChoices = remember(sessionKey) {
         SchedulePreview.availableTimezones(initialRoutine?.timezone, defaultTimezone)
@@ -1097,6 +1099,8 @@ fun RoutineEditorSheet(
         ?: if (timezone.isEmpty()) previewFallbackTz else null
     val scheduleValidationError = when {
         preserveExistingSchedule -> null
+        scheduleModified && timezone.isNotEmpty() && !SchedulePreview.isValidTimezone(timezone) ->
+            "일정 시간을 변경하려면 서버가 지원하는 시간대를 선택해 주세요."
         timezoneModified && !SchedulePreview.isValidTimezone(timezone) -> "시간대를 확인해 주세요."
         initialRoutine == null && !SchedulePreview.isValidTimezone(timezone) -> "시간대를 확인해 주세요."
         scheduleMode == "monthly" && parsedDayOfMonth == null -> "매월 실행 일자는 1부터 31 사이 숫자로 입력해 주세요."
@@ -1385,6 +1389,12 @@ fun RoutineEditorSheet(
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.fg3,
                 )
+            } else if (initialRoutine != null && !timezoneModified && !SchedulePreview.isValidTimezone(timezone)) {
+                Text(
+                    text = "기존 시간대($timezone)는 서버 지원 목록 밖입니다. 직접 선택하지 않으면 원문을 유지합니다.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg3,
+                )
             }
             Box(modifier = Modifier.testTag("routine-next-runs-preview")) {
                 NoticeBox(
@@ -1394,16 +1404,17 @@ fun RoutineEditorSheet(
                         preserveExistingSchedule && initialModeRaw == "first_chat" -> "첫 대화 시 실행되는 일정입니다."
                         preserveExistingSchedule && previewOccurrences.isEmpty() ->
                             "기존 반복 설정을 유지합니다. 저장 후 일정 상세에서 확인할 수 있습니다."
-                        previewZone == null ->
-                            "시간대($timezone)를 앱에서 해석할 수 없어 미리보기를 표시하지 않습니다."
                         scheduleValidationError != null -> scheduleValidationError
+                        previewZone == null ->
+                            "시간대($timezone)는 서버에서 지원하지 않아 미리보기를 표시하지 않습니다."
                         previewOccurrences.isNotEmpty() ->
                             "${SchedulePreview.formatNextRuns(previewOccurrences, previewZone)} ($previewZone)"
                         else -> "예정 시각을 계산할 수 없습니다. 일정 표현식을 확인해 주세요."
                     },
                     tone = when {
+                        scheduleValidationError != null -> NoticeTone.WARN
                         preserveExistingSchedule || previewZone == null -> NoticeTone.INFO
-                        scheduleValidationError != null || previewOccurrences.isEmpty() -> NoticeTone.WARN
+                        previewOccurrences.isEmpty() -> NoticeTone.WARN
                         else -> NoticeTone.INFO
                     },
                 )
