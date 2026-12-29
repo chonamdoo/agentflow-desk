@@ -9,8 +9,10 @@ import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.dto.ConnectionsCapabilitiesResponseDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.data.mapper.ConnectionsCapabilitiesMapper
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
@@ -25,6 +27,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.decodeFromString
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -297,7 +301,7 @@ class ConnectionsCapabilitiesRepositoryTest {
                     "Bearer cds_blank_cat" -> MockResponse().setResponseCode(200).setBody(
                         """
                         {
-                          "channels": [],
+                          "channels": [{"id":"gmail","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false}],
                           "mcp": {"scopeModes":["all_allowed_bots"],"desktopOnlyInstall":true},
                           "externalBots": {"pairingSupported":false,"optInDefaultOff":true,"fixedSecurityLocks":["read_only"],"oneClickRevoke":true,"catalog":[{"id":" ","status":"planned"}]}
                         }
@@ -350,7 +354,7 @@ class ConnectionsCapabilitiesRepositoryTest {
                 )
                 val res = repo.connectionsCapabilities(host)
                 assertTrue("expected failure for $token", res.isFailure)
-            assertFalse(res.exceptionOrNull()?.message.orEmpty().contains("internal_secret"))
+                assertFalse(res.exceptionOrNull()?.message.orEmpty().contains("internal_secret"))
             }
         } finally {
             allowResponse.countDown()
@@ -358,7 +362,30 @@ class ConnectionsCapabilitiesRepositoryTest {
         }
     }
 
-    private fun runMapperRejectionCase(body: String, label: String) = runBlocking {
+    private fun capabilitiesPayload(
+        channels: String = """[{"id":"gmail","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false}]""",
+        scopeModes: String = """["all_allowed_bots"]""",
+        fixedSecurityLocks: String = """["read_only"]""",
+        catalog: String = """[{"id":"muse_ai","status":"planned"}]""",
+    ): String = """
+        {
+          "channels": $channels,
+          "mcp": {"scopeModes":$scopeModes,"desktopOnlyInstall":true},
+          "externalBots": {"pairingSupported":false,"optInDefaultOff":true,"fixedSecurityLocks":$fixedSecurityLocks,"oneClickRevoke":true,"catalog":$catalog}
+        }
+    """.trimIndent()
+
+    private fun runMapperRejectionCase(body: String, label: String, expectedError: String) = runBlocking {
+        val dto = NetworkModule.provideJson().decodeFromString<ConnectionsCapabilitiesResponseDto>(body)
+        val mapperError = try {
+            ConnectionsCapabilitiesMapper.map(dto)
+            null
+        } catch (error: SerializationException) {
+            error
+        }
+        assertNotNull("expected SerializationException for $label", mapperError)
+        assertEquals("unexpected mapper error for $label", expectedError, mapperError?.message)
+
         val server = MockWebServer()
         server.enqueue(MockResponse().setResponseCode(200).setBody(body))
         server.start()
@@ -377,66 +404,123 @@ class ConnectionsCapabilitiesRepositoryTest {
     }
 
     @Test
-    fun rejectsEmptyChannelsCatalogScopeModesAndSecurityLocks() {
+    fun rejectsEmptyChannels() {
         runMapperRejectionCase(
-            """
-            {
-              "channels": [],
-              "mcp": {"scopeModes":["all_allowed_bots"],"desktopOnlyInstall":true},
-              "externalBots": {"pairingSupported":false,"optInDefaultOff":true,"fixedSecurityLocks":["read_only"],"oneClickRevoke":true,"catalog":[{"id":"muse_ai","status":"planned"}]}
-            }
-            """.trimIndent(),
+            capabilitiesPayload(channels = "[]"),
             "empty_channels",
+            "Channel capabilities must not be empty",
         )
+    }
+
+    @Test
+    fun rejectsBlankChannelId() {
         runMapperRejectionCase(
-            """
-            {
-              "channels": [{"id":"gmail","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false}],
-              "mcp": {"scopeModes":["all_allowed_bots"],"desktopOnlyInstall":true},
-              "externalBots": {"pairingSupported":false,"optInDefaultOff":true,"fixedSecurityLocks":["read_only"],"oneClickRevoke":true,"catalog":[]}
-            }
-            """.trimIndent(),
+            capabilitiesPayload(
+                channels = """[{"id":" ","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false}]""",
+            ),
+            "blank_channel_id",
+            "Channel capability id must not be blank",
+        )
+    }
+
+    @Test
+    fun rejectsDuplicateChannelId() {
+        runMapperRejectionCase(
+            capabilitiesPayload(
+                channels = """[{"id":"gmail","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false},{"id":" GMAIL ","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false}]""",
+            ),
+            "dup_channels",
+            "Duplicate channel capability id: gmail",
+        )
+    }
+
+    @Test
+    fun rejectsEmptyCatalog() {
+        runMapperRejectionCase(
+            capabilitiesPayload(catalog = "[]"),
             "empty_catalog",
+            "External bot catalog must not be empty",
         )
+    }
+
+    @Test
+    fun rejectsBlankCatalogId() {
         runMapperRejectionCase(
-            """
-            {
-              "channels": [{"id":"gmail","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false}],
-              "mcp": {"scopeModes":[],"desktopOnlyInstall":true},
-              "externalBots": {"pairingSupported":false,"optInDefaultOff":true,"fixedSecurityLocks":["read_only"],"oneClickRevoke":true,"catalog":[{"id":"muse_ai","status":"planned"}]}
-            }
-            """.trimIndent(),
+            capabilitiesPayload(catalog = """[{"id":" ","status":"planned"}]"""),
+            "blank_catalog_id",
+            "External bot catalog entry must include id and status",
+        )
+    }
+
+    @Test
+    fun rejectsBlankCatalogStatus() {
+        runMapperRejectionCase(
+            capabilitiesPayload(catalog = """[{"id":"muse_ai","status":" "}]"""),
+            "blank_catalog_status",
+            "External bot catalog entry must include id and status",
+        )
+    }
+
+    @Test
+    fun rejectsDuplicateCatalogId() {
+        runMapperRejectionCase(
+            capabilitiesPayload(catalog = """[{"id":"muse_ai","status":"planned"},{"id":" MUSE_AI ","status":"planned"}]"""),
+            "dup_catalog_id",
+            "Duplicate external bot catalog id: muse_ai",
+        )
+    }
+
+    @Test
+    fun rejectsEmptyScopeModes() {
+        runMapperRejectionCase(
+            capabilitiesPayload(scopeModes = "[]"),
             "empty_scope_modes",
+            "MCP scopeModes must not be empty",
         )
+    }
+
+    @Test
+    fun rejectsBlankScopeMode() {
         runMapperRejectionCase(
-            """
-            {
-              "channels": [{"id":"gmail","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false}],
-              "mcp": {"scopeModes":["all_allowed_bots"," ALL_ALLOWED_BOTS "],"desktopOnlyInstall":true},
-              "externalBots": {"pairingSupported":false,"optInDefaultOff":true,"fixedSecurityLocks":["read_only"],"oneClickRevoke":true,"catalog":[{"id":"muse_ai","status":"planned"}]}
-            }
-            """.trimIndent(),
+            capabilitiesPayload(scopeModes = """[" "]"""),
+            "blank_scope_mode",
+            "MCP scopeMode must not be blank",
+        )
+    }
+
+    @Test
+    fun rejectsDuplicateScopeModes() {
+        runMapperRejectionCase(
+            capabilitiesPayload(scopeModes = """["all_allowed_bots"," ALL_ALLOWED_BOTS "]"""),
             "dup_scope_modes",
+            "Duplicate MCP scopeMode: all_allowed_bots",
         )
+    }
+
+    @Test
+    fun rejectsEmptySecurityLocks() {
         runMapperRejectionCase(
-            """
-            {
-              "channels": [{"id":"gmail","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false}],
-              "mcp": {"scopeModes":["all_allowed_bots"],"desktopOnlyInstall":true},
-              "externalBots": {"pairingSupported":false,"optInDefaultOff":true,"fixedSecurityLocks":[],"oneClickRevoke":true,"catalog":[{"id":"muse_ai","status":"planned"}]}
-            }
-            """.trimIndent(),
+            capabilitiesPayload(fixedSecurityLocks = "[]"),
             "empty_locks",
+            "External bot fixedSecurityLocks must not be empty",
         )
+    }
+
+    @Test
+    fun rejectsBlankSecurityLock() {
         runMapperRejectionCase(
-            """
-            {
-              "channels": [{"id":"gmail","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false}],
-              "mcp": {"scopeModes":["all_allowed_bots"],"desktopOnlyInstall":true},
-              "externalBots": {"pairingSupported":false,"optInDefaultOff":true,"fixedSecurityLocks":["read_only"," READ_ONLY "],"oneClickRevoke":true,"catalog":[{"id":"muse_ai","status":"planned"}]}
-            }
-            """.trimIndent(),
+            capabilitiesPayload(fixedSecurityLocks = """[" "]"""),
+            "blank_lock",
+            "External bot fixedSecurityLock must not be blank",
+        )
+    }
+
+    @Test
+    fun rejectsDuplicateSecurityLocks() {
+        runMapperRejectionCase(
+            capabilitiesPayload(fixedSecurityLocks = """["read_only"," READ_ONLY "]"""),
             "dup_locks",
+            "Duplicate external bot fixedSecurityLock: read_only",
         )
     }
 }
