@@ -177,6 +177,44 @@ impl DeskClient {
 }
 
 #[test]
+fn rust_extractor_tracks_send_json_and_send_json_path_local_urls() {
+    let rust_src = r#"
+impl DeskClient {
+    pub async fn network_ops(&self, device_id: &str) -> Result<(), DeskError> {
+        let url = self.config().http_url("api/network")?;
+        let _ = self.send_json(Method::GET, url, Option::<&()>::None).await;
+        let mut revoke_url = self.config().http_url("api/network/devices")?;
+        revoke_url.path_segments_mut().unwrap().push(device_id);
+        let _ = self.send_json(Method::DELETE, revoke_url, Option::<&()>::None).await;
+        let broken = self.config().http_url("api/network/missing-route")?;
+        let _ = self.send_json(Method::POST, broken, Option::<&()>::None).await;
+        let _ = self.send_json_path(Method::GET, "api/connectors", Option::<&()>::None).await;
+        let path = format!("api/external-bots/{device_id}/revoke");
+        let _ = self.send_json_path(Method::POST, &path, Some(&body)).await;
+        Ok(())
+    }
+}
+"#;
+    let calls = extract_rust_calls(rust_src, "network.rs").expect("parse");
+    let pairs: Vec<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    for expected in [
+        ("GET", "/api/network"),
+        ("DELETE", "/api/network/devices/{param}"),
+        ("POST", "/api/network/missing-route"),
+        ("GET", "/api/connectors"),
+        ("POST", "/api/external-bots/{param}/revoke"),
+    ] {
+        assert!(
+            pairs.contains(&expected),
+            "missing {expected:?} in {pairs:?}"
+        );
+    }
+}
+
+#[test]
 fn rust_extractor_recovers_preview_room_fallback_and_respects_cfg_and_receiver_bounds() {
     let src = r#"
 impl DeskClient {

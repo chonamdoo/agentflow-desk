@@ -856,6 +856,7 @@ impl RustFnVisitor {
             | "bots_send_json"
             | "network_send_json"
             | "genui_send_json"
+            | "send_json"
             | "send_agent_config_url" => {
                 if let (Some(m_arg), Some(u_arg)) = (mc.args.iter().next(), mc.args.iter().nth(1)) {
                     let methods = self.resolve_methods(m_arg);
@@ -865,7 +866,7 @@ impl RustFnVisitor {
                     }
                 }
             }
-            "send_agent_config_path" | "connector_send_json" => {
+            "send_agent_config_path" | "connector_send_json" | "send_json_path" => {
                 if let (Some(m_arg), Some(p_arg)) = (mc.args.iter().next(), mc.args.iter().nth(1)) {
                     let methods = self.resolve_methods(m_arg);
                     let paths = self.resolve_paths(p_arg);
