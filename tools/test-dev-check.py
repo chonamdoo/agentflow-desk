@@ -22,6 +22,8 @@ RUN = runpy.run_path(str(SCRIPT))["run"]
 API = RUN.__globals__
 START_SWEEP = API["start_sweep"]
 API["start_sweep"] = lambda: None
+RECORD_METRIC = API["record_metric"]
+API["record_metric"] = lambda entry, target_dir=None: False
 READS = dict(API["READS"])
 
 
@@ -2494,6 +2496,173 @@ class GpuiObserveGate(unittest.TestCase):
         self.assertEqual(self.run_gpui(args, platform="linux"), 0)
         self.assertFalse(self.patch_log.exists())
         self.assertEqual(json.loads(self.cargo_log.read_text())["args"], ["test", "--locked", *args])
+
+
+class MetricsTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.metrics = self.base / "state" / "dev-check-metrics" / "0123456789abcdef"
+
+    def _ts(self, day_text, hour=12):
+        return int(time.mktime(time.strptime(f"{day_text} {hour:02d}:00:00", "%Y-%m-%d %H:%M:%S")))
+
+    def test_whitelist_drops_commands_paths_prompts_and_unknown_reasons(self):
+        ts = self._ts("2026-12-30")
+        ok = RECORD_METRIC({
+            "event": "af-dev-check",
+            "timestamp": ts,
+            "task": "server",
+            "exit": 75,
+            "wait_s": 60.0124,
+            "waiting_for": "/Users/secret/prompt-token",
+            "args": ["cargo", "test", "secret"],
+            "cwd": "/Users/secret/worktree",
+            "prompt": "do not persist",
+            "env": {"API_KEY": "sk-secret"},
+        }, target_dir=self.metrics)
+        self.assertTrue(ok)
+        day_file = self.metrics / "2026-12-30.jsonl"
+        text = day_file.read_text(encoding="utf-8")
+        self.assertNotIn("secret", text)
+        self.assertNotIn("prompt", text)
+        self.assertNotIn("cargo", text)
+        rec = json.loads(text)
+        self.assertEqual(rec["waiting_for"], "other")
+        self.assertEqual(rec["lane"], "rust")
+        self.assertEqual(rec["wait_s"], 60.012)
+        self.assertEqual(os.stat(day_file).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.metrics).st_mode & 0o777, 0o700)
+        self.assertFalse(RECORD_METRIC({"timestamp": ts, "task": "trial"}, target_dir=self.metrics))
+
+    def test_concurrent_writes_preserve_valid_jsonl_lines(self):
+        ts = self._ts("2026-12-30")
+        barrier = threading.Barrier(8)
+        results = []
+
+        def worker(idx):
+            barrier.wait()
+            results.append(RECORD_METRIC({
+                "timestamp": ts,
+                "task": "server" if idx % 2 == 0 else "gpui",
+                "cached": False,
+                "exit": 0,
+                "wait_s": float(idx),
+                "run_s": 10.0 + idx,
+            }, target_dir=self.metrics))
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        self.assertEqual(results, [True] * 8)
+        lines = (self.metrics / "2026-12-30.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 8)
+        parsed = [json.loads(line) for line in lines]
+        self.assertEqual(sum(1 for item in parsed if item["task"] == "server"), 4)
+        self.assertEqual(sum(1 for item in parsed if item["task"] == "gpui"), 4)
+
+    def test_write_errors_and_symlinks_are_nonfatal(self):
+        ts = self._ts("2026-12-30")
+        blocker = self.base / "blocker"
+        blocker.write_text("file")
+        self.assertFalse(RECORD_METRIC({"timestamp": ts, "task": "server", "exit": 0, "wait_s": 0.1},
+                                       target_dir=blocker / "sub"))
+        real_dir = self.base / "real"
+        real_dir.mkdir(mode=0o700)
+        link_dir = self.base / "link"
+        link_dir.symlink_to(real_dir)
+        self.assertFalse(RECORD_METRIC({"timestamp": ts, "task": "server", "exit": 0, "wait_s": 0.1},
+                                       target_dir=link_dir))
+        outside = self.base / "outside.jsonl"
+        outside.write_text("")
+        self.metrics.mkdir(parents=True, mode=0o700)
+        (self.metrics / "2026-12-30.jsonl").symlink_to(outside)
+        self.assertFalse(RECORD_METRIC({"timestamp": ts, "task": "server", "exit": 0, "wait_s": 0.1},
+                                       target_dir=self.metrics))
+        output = io.StringIO()
+        with patch.dict(API, record_metric=lambda entry: RECORD_METRIC(entry, target_dir=blocker / "sub")), \
+                contextlib.redirect_stderr(output):
+            API["report"](task="server", lane="rust", cached=True, exit=0, wait_s=0.05)
+        self.assertEqual(json.loads(output.getvalue())["cached"], True)
+
+    def test_metrics_dir_stays_outside_repo_and_is_shared_across_worktrees(self):
+        fake_state = self.base / "state"
+        repo_main = self.base / "repo"
+        wt_a = self.base / "wt-a"
+        wt_b = self.base / "wt-b"
+        subprocess.run(["git", "init", str(repo_main)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", str(repo_main), "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "--allow-empty", "-m", "init"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", str(repo_main), "worktree", "add", "-b", "a", str(wt_a)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", str(repo_main), "worktree", "add", "-b", "b", str(wt_b)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with patch.dict(os.environ, AGENT_FLOW_STATE_ROOT=str(fake_state)), patch.dict(API, ROOT=wt_a):
+            dir_a = API["metrics_dir"]()
+        with patch.dict(os.environ, AGENT_FLOW_STATE_ROOT=str(fake_state)), patch.dict(API, ROOT=wt_b):
+            dir_b = API["metrics_dir"]()
+        self.assertIsNotNone(dir_a)
+        self.assertEqual(dir_a, dir_b)
+        with patch.dict(os.environ, AGENT_FLOW_STATE_ROOT=str(repo_main / "inside")), patch.dict(API, ROOT=wt_a):
+            self.assertIsNone(API["metrics_dir"]())
+
+    def test_summary_separates_server_gpui_with_medians_cache_timeout_fail_and_missing(self):
+        self.metrics.mkdir(parents=True, mode=0o700)
+        ts = self._ts("2026-12-29")
+        samples = [
+            {"timestamp": ts, "task": "server", "cached": False, "exit": 0, "wait_s": 2.0, "run_s": 20.0},
+            {"timestamp": ts, "task": "server-check", "cached": False, "exit": 0, "wait_s": 10.0, "run_s": 60.0},
+            {"timestamp": ts, "task": "server", "cached": False, "exit": 1, "wait_s": 4.0, "run_s": 10.0},
+            {"timestamp": ts, "task": "server", "waiting_for": "rust-target", "exit": 75, "wait_s": 60.0},
+            {"timestamp": ts, "task": "server", "cached": True, "exit": 0, "wait_s": 0.2},
+            {"timestamp": ts, "task": "gpui", "cached": False, "exit": 0, "wait_s": 1.0, "run_s": 39.0},
+            {"timestamp": ts, "task": "gpui", "cached": False, "exit": 0},
+        ]
+        raw = "\n".join(json.dumps(item) for item in samples) + "\n{broken-json\n"
+        (self.metrics / "2026-12-29.jsonl").write_text(raw, encoding="utf-8")
+        (self.metrics / "2026-12-30.jsonl").write_text(
+            json.dumps({"timestamp": self._ts("2026-12-30"), "task": "server", "cached": True, "exit": 0, "wait_s": 0.1}) + "\n",
+            encoding="utf-8",
+        )
+        stream = io.StringIO()
+        data = API["print_metrics_summary"](target_dir=self.metrics, stream=stream)
+        day1 = data["days"]["2026-12-29"]
+        self.assertEqual(day1["server"], {
+            "total": 5,
+            "wait_median_s": 4.0,
+            "elapsed_median_s": 22.0,
+            "le_60s": 1,
+            "failed": 1,
+            "timed_out": 1,
+            "cached": 1,
+            "missing_fields": 0,
+            "missing": False,
+        })
+        self.assertEqual(day1["gpui"], {
+            "total": 2,
+            "wait_median_s": 1.0,
+            "elapsed_median_s": 40.0,
+            "le_60s": 1,
+            "failed": 0,
+            "timed_out": 0,
+            "cached": 0,
+            "missing_fields": 2,
+            "missing": False,
+        })
+        self.assertEqual(data["malformed"], {"2026-12-29": 1})
+        self.assertTrue(data["days"]["2026-12-30"]["gpui"]["missing"])
+        text = stream.getvalue()
+        self.assertIn("2026-12-29  server", text)
+        self.assertIn("2026-12-29  gpui", text)
+        self.assertIn("malformed=1", text)
+        self.assertIn("2026-12-30  gpui    missing", text)
+        missing_stream = io.StringIO()
+        empty = API["print_metrics_summary"](target_dir=self.base / "absent", stream=missing_stream)
+        self.assertFalse(empty["available"])
+        self.assertIn("no records (missing)", missing_stream.getvalue())
 
 
 if __name__ == "__main__":

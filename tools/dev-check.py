@@ -3,12 +3,15 @@ import fcntl
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
+from datetime import date, timedelta
 from pathlib import Path
 import shutil
 import signal
 import stat
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -1910,9 +1913,302 @@ def execute(command, cwd, env, capture_stdout=False):
             signal.signal(sig, handler)
 
 
+METRICS_SUBDIR = "dev-check-metrics"
+METRICS_LAYERS = {
+    "server": "server",
+    "server-check": "server",
+    "gpui": "gpui",
+}
+METRICS_TASKS = frozenset(TASKS)
+METRICS_WAITING_FOR = frozenset({
+    "rust", "client", "admission", "af-heavy", "gpui-observe",
+    "same-check", "rust-target", "client-web", "client-ios", "client-android",
+})
+METRICS_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.jsonl$")
+METRICS_TARGET_S = 60.0
+
+
+def _is_plain_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _finite_nonneg(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        return None
+    return round(number, 3)
+
+
+def _is_within(path, base):
+    try:
+        Path(os.path.realpath(path)).relative_to(os.path.realpath(base))
+        return True
+    except ValueError:
+        return False
+
+
+def metrics_dir():
+    root = state_root()
+    if root is None:
+        return None
+    code, out = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if code:
+        return None
+    common = os.fsdecode(out.rstrip(b"\n")).strip()
+    if not common:
+        return None
+    common_real = os.path.realpath(common)
+    repo_root = Path(common_real).parent
+    if _is_within(root, ROOT) or _is_within(root, repo_root):
+        return None
+    project_id = hashlib.sha256(common_real.encode()).hexdigest()[:16]
+    return root / METRICS_SUBDIR / project_id
+
+
+def _ensure_metrics_dir(target):
+    base = target.parent.parent
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+    base_info = os.lstat(base)
+    if not stat.S_ISDIR(base_info.st_mode) or base_info.st_uid != os.getuid():
+        return False
+    for folder in (target.parent, target):
+        try:
+            os.mkdir(folder, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(folder)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return False
+    return True
+
+
+def sanitize_metric(entry):
+    if not isinstance(entry, dict):
+        return None
+    task = entry.get("task")
+    timestamp = entry.get("timestamp")
+    if not isinstance(task, str) or task not in METRICS_TASKS or not _is_plain_int(timestamp):
+        return None
+    cleaned = {
+        "event": "af-dev-check",
+        "timestamp": timestamp,
+        "task": task,
+        "lane": TASKS[task][0],
+    }
+    for key in ("cached", "shared", "sccache"):
+        if isinstance(entry.get(key), bool):
+            cleaned[key] = entry[key]
+    for key in ("pressure", "exit", "max_rss_bytes"):
+        value = entry.get(key)
+        if _is_plain_int(value) and (key != "max_rss_bytes" or value >= 0):
+            cleaned[key] = value
+    for key in ("wait_s", "run_s", "cpu_s"):
+        value = _finite_nonneg(entry.get(key))
+        if value is not None:
+            cleaned[key] = value
+    if "waiting_for" in entry:
+        reason = entry.get("waiting_for")
+        cleaned["waiting_for"] = reason if isinstance(reason, str) and reason in METRICS_WAITING_FOR else "other"
+    return cleaned
+
+
+def _append_metric_line(path, payload):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077):
+            return False
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                return False
+            view = view[written:]
+        return True
+    finally:
+        os.close(fd)
+
+
+def record_metric(entry, target_dir=None):
+    cleaned = sanitize_metric(entry)
+    if cleaned is None:
+        return False
+    try:
+        target = metrics_dir() if target_dir is None else Path(target_dir)
+        if target is None or not _ensure_metrics_dir(target):
+            return False
+        day = time.strftime("%Y-%m-%d", time.localtime(cleaned["timestamp"]))
+        payload = (json.dumps(cleaned, separators=(",", ":"), sort_keys=True) + "\n").encode()
+        return _append_metric_line(target / f"{day}.jsonl", payload)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _empty_layer_bucket():
+    return {
+        "total": 0,
+        "waits": [],
+        "elapseds": [],
+        "le_60s": 0,
+        "failed": 0,
+        "timed_out": 0,
+        "cached": 0,
+        "missing_fields": 0,
+    }
+
+
+def _read_day_lines(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
+            fd = -1
+            return handle.read().splitlines()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def summarize_metrics(days=None, target_dir=None):
+    target = metrics_dir() if target_dir is None else Path(target_dir)
+    if target is None:
+        return {"days": {}, "malformed": {}, "available": False}
+    try:
+        info = os.lstat(target)
+    except OSError:
+        info = None
+    exists = info is not None and stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+    if days is not None:
+        if not _is_plain_int(days) or days <= 0:
+            raise ValueError("days must be a positive integer")
+        today = date.today()
+        day_keys = [(today - timedelta(days=offset)).isoformat() for offset in range(days - 1, -1, -1)]
+    elif exists:
+        try:
+            day_keys = sorted(
+                entry.name[:-6] for entry in os.scandir(target)
+                if METRICS_DAY_RE.fullmatch(entry.name)
+            )
+        except OSError:
+            return {"days": {}, "malformed": {}, "available": False}
+    else:
+        return {"days": {}, "malformed": {}, "available": False}
+    summary = {}
+    malformed = {}
+    for day in day_keys:
+        layers = {"server": _empty_layer_bucket(), "gpui": _empty_layer_bucket()}
+        bad = 0
+        lines = None
+        if exists:
+            try:
+                lines = _read_day_lines(target / f"{day}.jsonl")
+            except OSError:
+                lines = None
+        if lines is not None:
+            for line in lines:
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    bad += 1
+                    continue
+                if not isinstance(rec, dict):
+                    bad += 1
+                    continue
+                layer = METRICS_LAYERS.get(rec.get("task"))
+                if layer is None:
+                    continue
+                bucket = layers[layer]
+                bucket["total"] += 1
+                exit_code = rec.get("exit") if _is_plain_int(rec.get("exit")) else None
+                cached = rec.get("cached") is True
+                timed_out = exit_code == 75
+                wait_s = _finite_nonneg(rec.get("wait_s"))
+                run_s = _finite_nonneg(rec.get("run_s"))
+                if exit_code is None:
+                    bucket["missing_fields"] += 1
+                if cached:
+                    bucket["cached"] += 1
+                if timed_out:
+                    bucket["timed_out"] += 1
+                if exit_code is not None and exit_code != 0 and exit_code != 75:
+                    bucket["failed"] += 1
+                if wait_s is not None:
+                    bucket["waits"].append(wait_s)
+                else:
+                    bucket["missing_fields"] += 1
+                if not cached and not timed_out:
+                    if wait_s is not None and run_s is not None:
+                        elapsed = round(wait_s + run_s, 3)
+                        bucket["elapseds"].append(elapsed)
+                        if exit_code == 0 and elapsed <= METRICS_TARGET_S:
+                            bucket["le_60s"] += 1
+                    else:
+                        bucket["missing_fields"] += 1
+        row = {}
+        for layer_name in ("server", "gpui"):
+            bucket = layers[layer_name]
+            row[layer_name] = {
+                "total": bucket["total"],
+                "wait_median_s": round(statistics.median(bucket["waits"]), 3) if bucket["waits"] else None,
+                "elapsed_median_s": round(statistics.median(bucket["elapseds"]), 3) if bucket["elapseds"] else None,
+                "le_60s": bucket["le_60s"],
+                "failed": bucket["failed"],
+                "timed_out": bucket["timed_out"],
+                "cached": bucket["cached"],
+                "missing_fields": bucket["missing_fields"],
+                "missing": bucket["total"] == 0,
+            }
+        summary[day] = row
+        if bad:
+            malformed[day] = bad
+    return {"days": summary, "malformed": malformed, "available": exists}
+
+
+def _fmt_seconds(value):
+    return "-" if value is None else f"{value:.3f}s"
+
+
+def print_metrics_summary(days=None, target_dir=None, stream=None):
+    out = sys.stdout if stream is None else stream
+    data = summarize_metrics(days=days, target_dir=target_dir)
+    if not data["days"]:
+        print("dev-check metrics: no records (missing)", file=out)
+        return data
+    for day, layers in data["days"].items():
+        for layer_name in ("server", "gpui"):
+            row = layers[layer_name]
+            if row["missing"]:
+                print(f"{day}  {layer_name:<6}  missing", file=out)
+                continue
+            print(
+                f"{day}  {layer_name:<6}  total={row['total']}  "
+                f"wait_med={_fmt_seconds(row['wait_median_s'])}  "
+                f"elapsed_med={_fmt_seconds(row['elapsed_median_s'])}  "
+                f"le60={row['le_60s']}  failed={row['failed']}  "
+                f"timeout={row['timed_out']}  cached={row['cached']}  "
+                f"missing={row['missing_fields']}",
+                file=out,
+            )
+        if day in data["malformed"]:
+            print(f"{day}  malformed={data['malformed'][day]}", file=out)
+    return data
+
+
 def report(**fields):
-    print(json.dumps({"event": "af-dev-check", "timestamp": int(time.time()), **fields}),
-          file=sys.stderr, flush=True)
+    entry = {"event": "af-dev-check", "timestamp": int(time.time()), **fields}
+    print(json.dumps(entry), file=sys.stderr, flush=True)
+    record_metric(entry)
 
 
 def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None, require_passed=False):

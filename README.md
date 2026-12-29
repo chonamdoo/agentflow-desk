@@ -120,6 +120,19 @@ sh tools/lint-diff.sh --staged
 
 로컬 macOS에서 Python 3.11 이상을 사용합니다(`tools/dev-check.py`가 `tomllib`를 씁니다). 데스크톱 실행·번들 스크립트는 Cargo 빌드 단계에서 자동으로 잠금을 잡고 앱 실행 전에 놓습니다. 각 빌드는 최대 120초 동안 입장을 기다립니다. 직접 실행한 Cargo·Gradle·Swift·웹 명령과 기존 외부 스크립트에는 자동으로 적용되지 않습니다.
 
+- **병렬 Rust 편집 검증 기준(다른 대화·작업 트리 공통 정본)**
+  - `rustc`·`cargo` 툴체인은 `+stable` `1.101.0`(저장소 기본 `1.101.0`)을 명시해 씁니다.
+  - `server`(`server`·`server-check`)와 `gpui` 검증 계층을 분리해 유지하고, 중복 게이트를 다시 돌리지 않습니다.
+  - 독립 Rust 작업은 메모리 압력과 `dev-check` 슬롯 한도 안에서 최대 4건까지 실행합니다. 작업 트리마다 서로 다른 warm `CARGO_TARGET_DIR`을 재사용해 서버 실행 파일의 출처를 보존합니다.
+  - 일반 호출은 `python3 tools/dev-check.py --parallel --wait 60 <작업> ...`을 씁니다. 입장이 만료(`exit 75`)되면 결과를 버리거나 통과로 치지 말고, `waiting_for`와 원인을 기록·진단한 뒤 다시 예약합니다.
+  - 목표 수치는 서로 구분합니다: 입장 대기 상한 `wait_s <= 60s`(`--wait 60`), 편집 검증 종단 간 목표 `wait_s + run_s <= 60s`, 서버 전체 단독 검증(`bash tools/server-tests.sh`) 목표 `< 60s`(기존 `SERVER_TESTS_TARGET_SECONDS` 기본 경고 기준 `298`초와 별도 목표). CI·GitHub Actions 설정은 바꾸지 않습니다.
+  - `report()`는 허용 목록 지표(`timestamp`, `task`, `lane`, `cached`, `shared`, `pressure`, `exit`, `wait_s`, `run_s`, `cpu_s`, `max_rss_bytes`, `sccache`, 허용된 `waiting_for` 레이블)만 저장소 밖 개인 상태 폴더(`$AGENT_FLOW_STATE_ROOT`·`$XDG_STATE_HOME/agent-flow`·`~/.local/state/agent-flow` 아래 `dev-check-metrics/<프로젝트 해시>/YYYY-MM-DD.jsonl`, `0700`/`0600`)에 작업 트리 공통으로 기록합니다. 명령 인수·경로·프롬프트·비밀값은 저장하지 않으며 쓰기 오류는 실행을 실패시키지 않습니다.
+  - 다른 대화에서 추가 빌드 없이 일별 기록(`server`/`gpui` 분리, 대기·종단 중앙값, `<=60s` 통과 수, 실패·시간 초과·캐시·누락)을 조회할 때는 저장소 루트에서 아래 명령을 실행합니다(최근 N일만 보려면 `days=7` 전달).
+
+  ```sh
+  python3 -c 'import runpy; runpy.run_path("tools/dev-check.py")["print_metrics_summary"]()'
+  ```
+
 저장소 루트에서 아래 명령을 사용합니다. 서로 다른 터미널에서 독립적인 Rust와 웹 시험을 함께 실행할 때 양쪽에 `--parallel`을 붙입니다.
 
 ```sh
