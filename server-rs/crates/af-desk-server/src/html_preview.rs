@@ -898,14 +898,16 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
                         } else {
                             mark_nested_break(&mut table_draft, &mut list_draft);
                         }
+                    } else if list_draft.is_some() {
+                        mark_nested_break(&mut table_draft, &mut list_draft);
                     }
                 }
                 "thead" => {
-                    if let Some(t) = table_draft.as_mut() {
-                        if t.depth == 1 {
-                            t.finish_row(&mut truncated);
-                            t.in_thead = false;
-                        }
+                    if let Some(t) = table_draft.as_mut()
+                        && t.depth == 1
+                    {
+                        t.finish_row(&mut truncated);
+                        t.in_thead = false;
                     }
                 }
                 "th" | "td" => {
@@ -915,6 +917,8 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
                         } else {
                             mark_nested_break(&mut table_draft, &mut list_draft);
                         }
+                    } else if list_draft.is_some() {
+                        mark_nested_break(&mut table_draft, &mut list_draft);
                     }
                 }
                 "tr" => {
@@ -924,6 +928,8 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
                         } else {
                             mark_nested_break(&mut table_draft, &mut list_draft);
                         }
+                    } else if list_draft.is_some() {
+                        mark_nested_break(&mut table_draft, &mut list_draft);
                     }
                 }
                 "table" => {
@@ -937,11 +943,15 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
                         } else {
                             mark_nested_break(&mut table_draft, &mut list_draft);
                         }
+                    } else if list_draft.is_some() {
+                        mark_nested_break(&mut table_draft, &mut list_draft);
                     }
                 }
                 "li" => {
                     if let Some(l) = list_draft.as_mut() {
                         l.finish_item(&mut truncated);
+                    } else if table_draft.is_some() {
+                        mark_nested_break(&mut table_draft, &mut list_draft);
                     }
                 }
                 "ul" | "ol" => {
@@ -954,6 +964,8 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
                         {
                             push_node(&mut nodes, node, &mut truncated);
                         }
+                    } else if table_draft.is_some() {
+                        mark_nested_break(&mut table_draft, &mut list_draft);
                     }
                 }
                 tag if is_block_container(tag) => {
@@ -991,7 +1003,13 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
             if drop_stack.is_empty() {
                 stripped_count += 1;
             }
-            i = find_rawtext_close(input, i, &tag_name);
+            let foreign_self_closing = self_closing
+                && drop_stack
+                    .last()
+                    .is_some_and(|top| matches!(top.as_str(), "svg" | "math"));
+            if !foreign_self_closing {
+                i = find_rawtext_close(input, i, &tag_name);
+            }
             continue;
         }
         if !drop_stack.is_empty() {
@@ -1120,6 +1138,8 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
                         &mut truncated,
                     );
                     table_draft = Some(HtmlTableDraft::new());
+                } else {
+                    mark_nested_break(&mut table_draft, &mut list_draft);
                 }
             }
             "caption" => {
@@ -1128,6 +1148,8 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
                 {
                     t.finish_caption();
                     t.in_caption = true;
+                } else if table_draft.is_some() || list_draft.is_some() {
+                    mark_nested_break(&mut table_draft, &mut list_draft);
                 }
             }
             "thead" => {
@@ -1154,6 +1176,8 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
                     } else {
                         mark_nested_break(&mut table_draft, &mut list_draft);
                     }
+                } else if list_draft.is_some() {
+                    mark_nested_break(&mut table_draft, &mut list_draft);
                 }
             }
             "th" | "td" => {
@@ -1169,6 +1193,8 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
                     } else {
                         mark_nested_break(&mut table_draft, &mut list_draft);
                     }
+                } else if list_draft.is_some() {
+                    mark_nested_break(&mut table_draft, &mut list_draft);
                 }
             }
             "ul" | "ol" => {
@@ -1184,12 +1210,16 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
                         &mut truncated,
                     );
                     list_draft = Some(HtmlListDraft::new(tag_name == "ol"));
+                } else {
+                    mark_nested_break(&mut table_draft, &mut list_draft);
                 }
             }
             "li" => {
                 if let Some(l) = list_draft.as_mut() {
                     l.finish_item(&mut truncated);
                     l.in_item = true;
+                } else if table_draft.is_some() {
+                    mark_nested_break(&mut table_draft, &mut list_draft);
                 }
             }
             tag if is_block_container(tag) => {
@@ -1450,6 +1480,44 @@ mod tests {
             }]
         );
 
+        let svg_self_closing_style =
+            build_html_result_preview("<svg><style/><path/></svg><p>본문</p>");
+        assert!(svg_self_closing_style.supported);
+        assert_eq!(
+            svg_self_closing_style.nodes,
+            vec![HtmlPreviewNode::Paragraph {
+                text: "본문".to_string(),
+            }]
+        );
+
+        let svg_self_closing_title =
+            build_html_result_preview("<svg><title/><script href=\"x\"/></svg><p>본문</p>");
+        assert!(svg_self_closing_title.supported);
+        assert_eq!(
+            svg_self_closing_title.nodes,
+            vec![HtmlPreviewNode::Paragraph {
+                text: "본문".to_string(),
+            }]
+        );
+
+        let html_self_closing_script = build_html_result_preview("<script src=\"x\"/><p>차단</p>");
+        assert!(!html_self_closing_script.supported);
+        assert!(html_self_closing_script.nodes.is_empty());
+
+        let html_self_closing_style = build_html_result_preview("<style/><p>차단</p>");
+        assert!(!html_self_closing_style.supported);
+        assert!(html_self_closing_style.nodes.is_empty());
+
+        let math_self_closing =
+            build_html_result_preview("<math><style/><mi>x</mi></math><p>수식뒤</p>");
+        assert!(math_self_closing.supported);
+        assert_eq!(
+            math_self_closing.nodes,
+            vec![HtmlPreviewNode::Paragraph {
+                text: "수식뒤".to_string(),
+            }]
+        );
+
         let cell_blocks = build_html_result_preview(
             "<table><tr><td><div>420</div><div>86</div></td></tr></table>",
         );
@@ -1459,6 +1527,29 @@ mod tests {
                 caption: None,
                 headers: vec![],
                 rows: vec![vec!["420 86".to_string()]],
+            }]
+        );
+
+        let cell_list = build_html_result_preview(
+            "<table><tr><td><ul><li>420</li><li>86</li></ul></td></tr></table>",
+        );
+        assert_eq!(
+            cell_list.nodes,
+            vec![HtmlPreviewNode::Table {
+                caption: None,
+                headers: vec![],
+                rows: vec![vec!["420 86".to_string()]],
+            }]
+        );
+
+        let list_table = build_html_result_preview(
+            "<ul><li><table><tr><td>420</td><td>86</td></tr></table></li></ul>",
+        );
+        assert_eq!(
+            list_table.nodes,
+            vec![HtmlPreviewNode::List {
+                ordered: false,
+                items: vec!["420 86".to_string()],
             }]
         );
 
