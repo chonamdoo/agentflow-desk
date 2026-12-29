@@ -9,8 +9,10 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -53,6 +55,7 @@ import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.CreateRoomSheet
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
+import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.viewmodel.BotCatalogUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
@@ -92,14 +95,13 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
             "/api/sessions",
             """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${workDir.absolutePath}","projectId":"$projectId","title":"Nara session 3567"}""",
         ).text("sessionId")
-        call("POST", "/api/bots", """{"botId":"bot-alpha","slug":"bot-alpha","displayName":"편집 봇","role":"ops","agentHarness":"claude"}""")
-        call("POST", "/api/bots", """{"botId":"bot-beta","slug":"bot-beta","displayName":"검토 봇","role":"ops","agentHarness":"claude"}""")
+        val (alphaId, betaId) = seedEditAndReviewBots()
 
         val device = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
         val createdRoom = runBlocking {
             device.rooms.createRoom(
                 name = "영상 편집 방",
-                botIds = listOf("bot-alpha", "bot-beta"),
+                botIds = listOf(alphaId, betaId),
                 mode = "pipeline",
                 maxHops = 4,
                 coordinatorBotId = null,
@@ -113,8 +115,8 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
             project.sessions.any { it.sessionId == sessionId }
         }
         assertNotNull(owningProject)
-        assertTrue(baseSnapshot.bots.any { it.botId == "bot-alpha" })
-        assertTrue(baseSnapshot.bots.any { it.botId == "bot-beta" })
+        assertTrue(baseSnapshot.bots.any { it.botId == alphaId })
+        assertTrue(baseSnapshot.bots.any { it.botId == betaId })
         assertEquals("영상 편집 방", createdRoom.name)
 
         val nowMs = System.currentTimeMillis()
@@ -158,6 +160,17 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
                         onAllWork = {},
                         lastReadEpochMs = lastReadEpochMs,
                     )
+                    "search" -> TranscriptSearchScreen(
+                        host = device.host,
+                        projects = snapshot.projects,
+                        workspace = workspaceVm,
+                        onBack = {},
+                        onSession = { _, _ -> },
+                        notifications = snapshot.notifications,
+                        approvals = snapshot.approvals,
+                        lastReadEpochMs = lastReadEpochMs,
+                        nowMs = nowMs,
+                    )
                     else -> RoomThreadScreen(
                         state = RoomThreadUiState(roomId = createdRoom.roomId, room = createdRoom),
                         installedBots = snapshot.bots.toImmutableList(),
@@ -181,17 +194,33 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
 
         compose.onNodeWithTag("project-drawer-button").assertIsDisplayed()
         compose.onNodeWithTag("project-group-needs-you").assertIsDisplayed()
-        compose.onNodeWithTag("project-filter-waiting").performClick()
-        compose.onNodeWithText("Nara session 3567").assertIsDisplayed()
-        compose.onNodeWithTag("project-filter-unread").performClick()
-        compose.onNodeWithText("Nara session 3567").assertIsDisplayed()
-        compose.runOnIdle { lastReadEpochMs = nowMs + 10_000L }
-        compose.onNodeWithText("맞는 대화가 없어요.").assertIsDisplayed()
-        compose.onNodeWithText("전체 보기").performClick()
+        compose.onNodeWithTag("priority-need-$sessionId").assertIsDisplayed()
+        compose.onNodeWithText("실서버 승인 요청", substring = true).assertIsDisplayed()
+        listOf("capsules", "all", "running", "waiting", "unread").forEach { suffix ->
+            compose.onNodeWithTag("project-filter-$suffix").assertDoesNotExist()
+        }
         compose.onNodeWithTag("project-${checkNotNull(owningProject).projectId}").performClick()
         compose.onAllNodesWithText(owningProject.name).assertCountEquals(1)
         compose.onNodeWithContentDescription("프로젝트 목록").assertIsDisplayed()
         compose.onNodeWithContentDescription("뒤로").assertDoesNotExist()
+
+        compose.runOnIdle { screenMode = "search" }
+        compose.onNodeWithTag("mobile-search-bar").assertIsDisplayed()
+        selectSearchFilter("답 기다림")
+        compose.onNodeWithTag("mobile-search-filter-dot", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("Nara session 3567").assertIsDisplayed()
+
+        selectSearchFilter("안 읽음")
+        compose.onNodeWithTag("mobile-search-filter-dot", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("Nara session 3567").assertIsDisplayed()
+
+        compose.runOnIdle { lastReadEpochMs = nowMs + 10_000L }
+        compose.onNodeWithText("검색 결과가 없습니다").assertIsDisplayed()
+        compose.onAllNodesWithText("Nara session 3567").assertCountEquals(0)
+
+        selectSearchFilter("초기화")
+        compose.onNodeWithTag("mobile-search-filter-dot", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithText("Nara session 3567").assertIsDisplayed()
 
         compose.runOnIdle { screenMode = "room" }
         compose.onAllNodesWithText("영상 편집 방").assertCountEquals(1)
@@ -204,12 +233,11 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
 
     @Test
     fun realServerBotCatalogListsInstalledStatusOnlyWithoutPauseAction() {
-        call("POST", "/api/bots", """{"botId":"bot-catalog-a","slug":"bot-catalog-a","displayName":"편집 봇","role":"ops","agentHarness":"claude"}""")
-        call("POST", "/api/bots", """{"botId":"bot-catalog-b","slug":"bot-catalog-b","displayName":"검토 봇","role":"ops","agentHarness":"claude"}""")
+        val (alphaId, betaId) = seedEditAndReviewBots()
         val device = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
         val snapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
-        assertTrue(snapshot.bots.any { it.botId == "bot-catalog-a" })
-        assertTrue(snapshot.bots.any { it.botId == "bot-catalog-b" })
+        assertTrue(snapshot.bots.any { it.botId == alphaId })
+        assertTrue(snapshot.bots.any { it.botId == betaId })
         val openedBots = mutableListOf<String>()
 
         compose.setContent {
@@ -238,7 +266,24 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         compose.onNodeWithText("다시 켜기").assertDoesNotExist()
         compose.onNodeWithText("삭제").assertDoesNotExist()
         compose.onNodeWithText("편집 봇").performClick()
-        compose.runOnIdle { assertEquals(listOf("bot-catalog-a"), openedBots) }
+        compose.runOnIdle { assertEquals(listOf(alphaId), openedBots) }
+    }
+
+    private fun seedEditAndReviewBots(): Pair<String, String> {
+        call("POST", "/api/bots", """{"botId":"bot-alpha","slug":"bot-alpha","displayName":"편집 봇","role":"ops","agentHarness":"claude"}""")
+        call("POST", "/api/bots", """{"botId":"bot-beta","slug":"bot-beta","displayName":"검토 봇","role":"ops","agentHarness":"claude"}""")
+        return "bot-alpha" to "bot-beta"
+    }
+
+    private fun selectSearchFilter(label: String) {
+        compose.onNodeWithTag("mobile-search-filter-button").performClick()
+        compose.onNodeWithTag("nara-part-sheet").assertIsDisplayed()
+        compose.onNode(hasAnyAncestor(hasTestTag("nara-part-sheet")) and hasText(label))
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithContentDescription("닫기")
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        compose.onNodeWithTag("nara-part-sheet").assertDoesNotExist()
     }
 
     @Test
