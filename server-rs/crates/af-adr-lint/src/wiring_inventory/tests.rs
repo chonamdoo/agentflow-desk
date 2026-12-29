@@ -271,6 +271,19 @@ impl DeskClient {
         let _ = self.post_url_json_with_timeout(ext_abs_join, &req, timeout).await;
         let dyn_origin = Url::parse(&format!("{origin}/api/dyn-origin"))?;
         let _ = self.post_url_json_with_timeout(dyn_origin, &req, timeout).await;
+        let dyn_base = Url::parse(&format!("{origin}/v1/"))?;
+        let dyn_joined = dyn_base.join("api/dyn-joined")?;
+        let _ = self.post_url_json_with_timeout(dyn_joined, &req, timeout).await;
+        let dyn_root_joined = dyn_base.join("/api/dyn-root-joined")?;
+        let _ = self.post_url_json_with_timeout(dyn_root_joined, &req, timeout).await;
+        let dyn_port_ip = Url::parse(&format!("http://127.0.0.1:{port}/api/local-dyn-port"))?;
+        let _ = self.post_url_json_with_timeout(dyn_port_ip, &req, timeout).await;
+        let dyn_port_v6 = Url::parse(&format!("http://[::1]:{port}/api/local-dyn-port-v6"))?;
+        let _ = self.post_url_json_with_timeout(dyn_port_v6, &req, timeout).await;
+        let ext_dyn_port = Url::parse(&format!("http://external.example.com:{port}/api/ext-dyn-port"))?;
+        let _ = self.post_url_json_with_timeout(ext_dyn_port, &req, timeout).await;
+        let bad_port = Url::parse("http://127.0.0.1:notaport/api/bad-port")?;
+        let _ = self.post_url_json_with_timeout(bad_port, &req, timeout).await;
         Ok(())
     }
 }
@@ -299,6 +312,8 @@ impl DeskClient {
         ("POST", "/api/local-host"),
         ("POST", "/api/local-v6"),
         ("POST", "/api/local-joined"),
+        ("POST", "/api/local-dyn-port"),
+        ("POST", "/api/local-dyn-port-v6"),
     ] {
         assert!(
             pairs.contains(&expected),
@@ -319,6 +334,10 @@ impl DeskClient {
         "/api/ext-joined",
         "/api/ext-abs-join",
         "/api/dyn-origin",
+        "/api/dyn-joined",
+        "/api/dyn-root-joined",
+        "/api/ext-dyn-port",
+        "/api/bad-port",
     ] {
         assert!(
             !pairs.iter().any(|(_, p)| *p == forbidden),

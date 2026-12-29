@@ -548,16 +548,12 @@ impl RustFnVisitor {
                 if joined_args.is_empty() {
                     return Vec::new();
                 }
-                let bases: Vec<String> = self
-                    .resolve_paths(&mc.receiver)
-                    .into_iter()
-                    .filter(|b| has_url_scheme_or_protocol_relative(b))
-                    .collect();
-                if bases.is_empty() {
+                let raw_bases = self.resolve_paths(&mc.receiver);
+                if raw_bases.is_empty() {
                     return joined_args;
                 }
-                let mut out = Vec::with_capacity(bases.len() * joined_args.len());
-                for base in &bases {
+                let mut out = Vec::with_capacity(raw_bases.len() * joined_args.len());
+                for base in &raw_bases {
                     for rel in &joined_args {
                         out.push(join_url_strings(base, rel));
                     }
@@ -1320,7 +1316,7 @@ fn join_url_strings(base: &str, rel: &str) -> String {
         if let Some(origin) = url_origin_prefix(base_clean) {
             return format!("{origin}{rel_trimmed}");
         }
-        return rel_trimmed.to_string();
+        return format!("{}{rel_trimmed}", base_clean.trim_end_matches('/'));
     }
     if base_clean.ends_with('/') {
         return format!("{base_clean}{rel_trimmed}");
@@ -1357,7 +1353,7 @@ fn strip_loopback_http_origin(raw: &str) -> Option<&str> {
         }
         ipv6
     } else if let Some((h, port)) = authority.rsplit_once(':') {
-        if !port.parse::<u16>().is_ok_and(|p| p > 0) {
+        if !is_valid_port(port) {
             return None;
         }
         h
@@ -1374,9 +1370,12 @@ fn strip_loopback_http_origin(raw: &str) -> Option<&str> {
     }
 }
 
+fn is_valid_port(port: &str) -> bool {
+    port == "{param}" || port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
 fn is_valid_port_suffix(tail: &str) -> bool {
-    tail.strip_prefix(':')
-        .is_some_and(|port| port.parse::<u16>().is_ok_and(|p| p > 0))
+    tail.strip_prefix(':').is_some_and(is_valid_port)
 }
 
 fn append_to_all(target: &mut [String], suffix: &str) {
