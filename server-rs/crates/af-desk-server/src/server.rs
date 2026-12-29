@@ -770,6 +770,15 @@ impl ServerState {
         }
         let batch2_state = Arc::new(batch2_inner);
         let batch4_state = Arc::new(Batch4State::default());
+        if config.legacy_upstream.is_none()
+            && let Some(opened_db) = &db
+        {
+            crate::event_hub::seed_db_event_cursor(opened_db, &batch4_state)
+                .await
+                .map_err(|err| {
+                    std::io::Error::other(format!("Failed to seed DB event cursor: {err}"))
+                })?;
+        }
         #[cfg(any(test, feature = "test-support"))]
         if let Some(interval) = test_hooks.delegation_poll_interval {
             batch4_state.set_delegation_poll_interval(Some(interval));
@@ -1379,7 +1388,10 @@ impl ServerState {
                 Arc::clone(&state.batch4_state),
                 state.shutdown_tx.subscribe(),
             )
-            .await;
+            .await
+            .map_err(|err| {
+                std::io::Error::other(format!("Failed to start DB event watcher: {err}"))
+            })?;
         }
         Self::spawn_tailscale_desired_restore(state);
         state.remote_relay_egress.start(state);

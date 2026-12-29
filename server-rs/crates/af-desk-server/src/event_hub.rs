@@ -85,6 +85,7 @@ pub struct Batch4State {
     pub db_notify_tx: broadcast::Sender<()>,
     pub personal_capability_tx: broadcast::Sender<()>,
     pub last_broadcast_seq: AtomicI64,
+    db_event_seed_token: std::sync::Mutex<Option<(u64, i64)>>,
     last_event_window: std::sync::Mutex<Option<(i64, Option<i64>)>>,
     pub snapshot_revision: AtomicU64,
     pub snapshot_etag_cache: Arc<SnapshotEtagCache>,
@@ -118,6 +119,7 @@ impl Default for Batch4State {
             db_notify_tx,
             personal_capability_tx,
             last_broadcast_seq: AtomicI64::new(0),
+            db_event_seed_token: std::sync::Mutex::new(None),
             last_event_window: std::sync::Mutex::new(None),
             snapshot_revision: AtomicU64::new(1),
             snapshot_etag_cache: Arc::new(SnapshotEtagCache::default()),
@@ -194,6 +196,28 @@ impl Batch4State {
 
     pub fn snapshot_revision(&self) -> u64 {
         self.snapshot_revision.load(Ordering::Acquire)
+    }
+
+    fn record_initial_db_event_cursor(&self, token: (u64, i64), head: i64) {
+        if head > 0 {
+            let _ = self.last_broadcast_seq.compare_exchange(
+                0,
+                head,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        *self
+            .db_event_seed_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token);
+    }
+
+    fn take_initial_db_event_token(&self) -> Option<(u64, i64)> {
+        self.db_event_seed_token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     pub fn last_event_window(&self) -> Option<(i64, Option<i64>)> {
@@ -391,44 +415,31 @@ fn read_db_change_token(db: &DeskDb) -> Option<(u64, i64)> {
     try_read_db_change_token(db).ok().flatten()
 }
 
+fn read_change_token_and_head_on_conn(
+    conn: &af_desk_db::rusqlite::Connection,
+) -> Result<((u64, i64), i64), af_desk_db::DbError> {
+    let total = conn.total_changes();
+    let data_version: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
+    let head: i64 = conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+    Ok(((total, data_version), head))
+}
+
 fn read_db_change_token_and_head(db: &DeskDb) -> Option<((u64, i64), i64)> {
-    db.try_with_conn_maintenance(|conn| {
-        let total = conn.total_changes();
-        let data_version: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
-        let head: i64 =
-            conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
-        Ok(((total, data_version), head))
-    })
-    .ok()
-    .flatten()
+    db.try_with_conn_maintenance(read_change_token_and_head_on_conn)
+        .ok()
+        .flatten()
 }
 
-fn read_db_change_token_and_head_blocking(db: &DeskDb) -> Option<((u64, i64), i64)> {
-    db.with_conn(|conn| {
-        let total = conn.total_changes();
-        let data_version: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
-        let head: i64 =
-            conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
-        Ok(((total, data_version), head))
-    })
-    .ok()
-}
-
-fn seed_initial_db_event_state(
+pub async fn seed_db_event_cursor(
+    db: &Arc<DeskDb>,
     realtime: &Batch4State,
-    initial: Option<((u64, i64), i64)>,
-) -> Option<(u64, i64)> {
-    initial.map(|(token, head)| {
-        if head > 0 {
-            let _ = realtime.last_broadcast_seq.compare_exchange(
-                0,
-                head,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        }
-        token
-    })
+) -> Result<(u64, i64), af_desk_db::DbError> {
+    let _guard = realtime.publish_lock.lock().await;
+    let (token, head) = run_db(db, |d| d.with_conn(read_change_token_and_head_on_conn))
+        .await
+        .inspect_err(|err| eprintln!("Failed to seed DB event cursor: {err}"))?;
+    realtime.record_initial_db_event_cursor(token, head);
+    Ok(token)
 }
 
 const DB_WATCHER_MAX_SYNC_RETRIES: usize = 2;
@@ -437,42 +448,18 @@ pub async fn start_db_event_watcher(
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
-) {
-    let initial = run_db(&db, |d| Ok(read_db_change_token_and_head_blocking(d)))
-        .await
-        .ok()
-        .flatten();
-    let last_token = seed_initial_db_event_state(&realtime, initial);
-    spawn_db_event_watcher_loop(db, realtime, shutdown_rx, last_token);
-}
-
-pub fn spawn_db_event_watcher(
-    db: Arc<DeskDb>,
-    realtime: Arc<Batch4State>,
-    shutdown_rx: tokio::sync::watch::Receiver<bool>,
-) {
-    tokio::spawn(async move {
-        let initial = run_db(&db, |d| Ok(read_db_change_token_and_head(d)))
-            .await
-            .ok()
-            .flatten();
-        let last_token = seed_initial_db_event_state(&realtime, initial);
-        run_db_event_watcher_loop(db, realtime, shutdown_rx, last_token).await;
-    });
-}
-
-fn spawn_db_event_watcher_loop(
-    db: Arc<DeskDb>,
-    realtime: Arc<Batch4State>,
-    shutdown_rx: tokio::sync::watch::Receiver<bool>,
-    last_token: Option<(u64, i64)>,
-) {
+) -> Result<(), af_desk_db::DbError> {
+    let token = match realtime.take_initial_db_event_token() {
+        Some(token) => token,
+        None => seed_db_event_cursor(&db, &realtime).await?,
+    };
     tokio::spawn(run_db_event_watcher_loop(
         db,
         realtime,
         shutdown_rx,
-        last_token,
+        Some(token),
     ));
+    Ok(())
 }
 
 async fn run_db_event_watcher_loop(
@@ -556,14 +543,10 @@ mod tests {
         let realtime = Arc::new(Batch4State::default());
         assert_eq!(realtime.last_broadcast_seq.load(Ordering::Acquire), 0);
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        spawn_db_event_watcher(Arc::clone(&db), Arc::clone(&realtime), stop_rx);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while realtime.last_broadcast_seq.load(Ordering::Acquire) != seq {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("watcher should seed last_broadcast_seq to head_seq");
+        start_db_event_watcher(Arc::clone(&db), Arc::clone(&realtime), stop_rx)
+            .await
+            .expect("watcher should seed last_broadcast_seq to head_seq");
+        assert_eq!(realtime.last_broadcast_seq.load(Ordering::Acquire), seq);
         drop(stop_tx);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -591,7 +574,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_watcher_seeds_before_return_so_immediate_append_is_broadcast() {
+    async fn start_watcher_delivers_only_new_event_across_boot_sync_and_watch_loop() {
         let db_path = std::env::temp_dir().join(format!(
             "af-event-hub-start-seed-{}-{}.db",
             std::process::id(),
@@ -603,16 +586,20 @@ mod tests {
         let before = db
             .append_event(
                 None,
-                "inbox.created",
-                &serde_json::json!({ "item": { "id": "before" } }),
+                "bot.approval.created",
+                &serde_json::json!({ "approvalId": "old-approval" }),
             )
             .expect("append before");
         let realtime = Arc::new(Batch4State::default());
-        let mut rx = realtime.subscribe();
-        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
 
-        start_db_event_watcher(Arc::clone(&db), Arc::clone(&realtime), stop_rx).await;
+        seed_db_event_cursor(&db, &realtime)
+            .await
+            .expect("seed cursor");
         assert_eq!(realtime.last_broadcast_seq.load(Ordering::Acquire), before);
+
+        let mut rx = realtime.subscribe();
+        sync_db_events_and_notify(&db, &realtime).await;
+        assert!(rx.try_recv().is_err(), "old approval must not replay");
 
         let after = DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
             .expect("open second conn")
@@ -622,17 +609,44 @@ mod tests {
                 &serde_json::json!({ "item": { "id": "after" } }),
             )
             .expect("append after");
-        sync_db_events_and_notify(&db, &realtime).await;
 
-        let ev = rx.try_recv().expect("after event must be broadcast");
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        start_db_event_watcher(Arc::clone(&db), Arc::clone(&realtime), stop_rx)
+            .await
+            .expect("start watcher");
+        assert_eq!(realtime.last_broadcast_seq.load(Ordering::Acquire), before);
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("watcher loop timed out")
+            .expect("after event must be broadcast");
         assert_eq!(ev.seq, after);
         assert_eq!(ev.payload["item"]["id"], "after");
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_recv().is_err(), "no extra events expected");
 
         let _ = stop_tx.send(true);
         drop(db);
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
         let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[tokio::test]
+    async fn seed_db_event_cursor_propagates_error_without_spawning_watcher() {
+        let db = Arc::new(DeskDb::open_in_memory(None).expect("open db"));
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TABLE events;")?;
+            Ok(())
+        })
+        .expect("drop events table in isolated memory db");
+        let realtime = Arc::new(Batch4State::default());
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        let err = start_db_event_watcher(db, Arc::clone(&realtime), stop_rx)
+            .await
+            .expect_err("missing events table must fail cursor seed");
+        assert!(!err.to_string().is_empty());
+        assert!(realtime.take_initial_db_event_token().is_none());
+        assert_eq!(realtime.last_broadcast_seq.load(Ordering::Acquire), 0);
     }
 }
