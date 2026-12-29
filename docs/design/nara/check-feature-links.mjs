@@ -57,7 +57,7 @@ try {
       assert.equal(label.split(" · ")[1], section, label);
       assert.ok(!seen.has(line) && /^\| [^ |:-].*\|$/.test(source[line - 1]), label);
       assert.ok(!/^\|[ :|-]+$/.test(source[line]), label);
-      if ([56, 58, 65, 67, 221, 229, 580, 583, 645, 691, 704, 832, 893, 894, 916, 942, 949, 950].includes(line)) {
+      if ([56, 58, 59, 65, 67, 221, 229, 580, 583, 645, 691, 704, 832, 893, 894, 916, 942, 949, 950].includes(line)) {
         const cell = source[line - 1].split("|").at(-2).trim().replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
         assert.equal(criteria, cell, label);
       }
@@ -429,6 +429,24 @@ try {
             const original = await input.inputValue();
             if (target === "answerLong") {
               assert.ok(original.split("\n").length >= 5, label);
+              if (phone) {
+                const sizes = await frame.locator(".phone").evaluate(el => {
+                  const control = button => {
+                    const style = el.ownerDocument.defaultView.getComputedStyle(button);
+                    return [button.offsetHeight, button.clientHeight, button.querySelector("svg").clientWidth, style.backgroundClip];
+                  };
+                  return [
+                    control(el.querySelector(".replyContinue")),
+                    control(el.querySelector(".phonewrite .icon:not(.inputTool)")),
+                    ...Array.from(el.querySelectorAll(".phonetabs button"), control),
+                  ];
+                });
+                assert.deepEqual(sizes, [
+                  [label.startsWith("+android-") ? 48 : 44, 40, 14, "padding-box"],
+                  [48, 44, 16, "padding-box"],
+                  ...Array(3).fill([53, 49, 20, "padding-box"]),
+                ], label);
+              }
               await input.fill(original + "\n" + "긴답변".repeat(80));
               assert.ok(await input.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth), label);
               await input.fill(original);
@@ -476,7 +494,15 @@ try {
             await action("다음").click();
             assert.equal(await action("다음").count(), 0, label);
             await card.getByRole("radio").last().click();
-            await action("답변 보내기").click();
+            const submit = action("답변 보내기");
+            if (phone) {
+              assert.ok(await submit.evaluate(el => {
+                const range = el.ownerDocument.createRange();
+                range.selectNodeContents(el);
+                return el.offsetWidth >= Math.round(range.getBoundingClientRect().width + 34);
+              }), label);
+            }
+            await submit.click();
             const sent = frame.locator(".replySent");
             await sent.waitFor();
             assert.match(await sent.innerText(), /대화, 확인, 알림 내역/);
