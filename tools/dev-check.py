@@ -238,7 +238,8 @@ def rust_target_candidates(task, args, env=None, parallel=False, extra_targets=(
         return [primary]
     if not parallel or task != "server-check":
         raise ValueError("--target-fallback is only supported with --parallel server-check")
-    if cargo_target_dir_overridden(args):
+    source = os.environ if env is None else env
+    if source.get("CARGO_BUILD_TARGET_DIR", "").strip() or cargo_target_dir_overridden(args):
         return [primary]
     seen = {primary[0]}
     candidates = [primary]
@@ -818,6 +819,17 @@ def sweep(automatic=False):
             except OSError as exc:
                 note(skipped=str(profile), error=str(exc))
         note(cleaned=cleaned, kept_bytes=total)
+
+
+def touch_target_profiles(target):
+    base = Path(os.path.realpath(target))
+    for profile in ("debug", "release", "dist"):
+        folder = base / profile
+        if os.path.realpath(folder) == str(folder) and (folder / ".cargo-lock").is_file():
+            try:
+                os.utime(folder)
+            except OSError:
+                pass
 
 
 def start_sweep():
@@ -2156,6 +2168,8 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
            wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
            cpu_s=cpu, max_rss_bytes=rss, **extra_report)
     if lane == "rust":
+        if target_fallback_used and selected_target_dir is not None:
+            touch_target_profiles(selected_target_dir)
         start_sweep()
     return code
 

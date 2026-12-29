@@ -314,6 +314,22 @@ class BuildChecks(unittest.TestCase):
                         task, args, {"CARGO_TARGET_DIR": str(primary)},
                         parallel=parallel, extra_targets=[pool_fb],
                     )
+            self.assertEqual(
+                API["rust_target_candidates"](
+                    "server-check", ["-p", "af-policy"],
+                    {"CARGO_TARGET_DIR": str(primary), "CARGO_BUILD_TARGET_DIR": str(cold_fb)},
+                    parallel=True, extra_targets=[pool_fb],
+                ),
+                [(os.path.realpath(primary), "rust-target")],
+            )
+            self.assertEqual(
+                API["rust_target_candidates"](
+                    "server-check", ["-p", "af-policy"],
+                    {"CARGO_BUILD_TARGET_DIR": str(cold_fb)},
+                    parallel=True, extra_targets=[pool_fb],
+                ),
+                [(os.path.realpath(default_target), "rust-target")],
+            )
             for args in [
                 ["-p", "af-policy", "--target-dir", str(primary)],
                 ["-p", "af-policy", f"--target-dir={primary}"],
@@ -351,6 +367,10 @@ class BuildChecks(unittest.TestCase):
             self.assertEqual(out_file.read_text(), str(primary))
             self.assertNotIn("target_fallback", json.loads(err.getvalue()))
             primary_scope = API["rust_target_scope"]("server-check", env_base)
+            fb_debug = pool_fb / "debug"
+            (fb_debug / ".cargo-lock").touch()
+            old_ts = time.time() - 86400
+            os.utime(fb_debug, (old_ts, old_ts))
             with contextlib.ExitStack() as held:
                 API["admit"](held, self.folder, "rust", True, 0, scope=primary_scope)
                 before_fds = len(os.listdir("/dev/fd"))
@@ -359,6 +379,7 @@ class BuildChecks(unittest.TestCase):
                         RUN("server-check", ["-p", "af-policy"], 0, True, self.folder, target_fallbacks=[pool_fb]), 0
                     )
                 self.assertEqual(len(os.listdir("/dev/fd")), before_fds)
+                self.assertGreater(fb_debug.stat().st_mtime, old_ts + 3600)
                 self.assertEqual(out_file.read_text(), os.path.realpath(pool_fb))
                 rec = json.loads(err.getvalue())
                 self.assertTrue(rec["target_fallback"])
