@@ -1,6 +1,9 @@
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 public enum NaraUsageFormatters {
     public static func tokenCount(_ count: Int) -> String {
@@ -1216,6 +1219,7 @@ public struct UsageSheetHostView: View {
                         router.isUsagePresented = false
                     }
                 )
+                .background(ModalAccessibilityScope())
             }
             #else
             .sheet(isPresented: $presentsSheet, onDismiss: handleSheetDismiss) {
@@ -1248,3 +1252,158 @@ public struct UsageSheetHostView: View {
             #endif
     }
 }
+
+#if os(iOS)
+private struct ModalAccessibilityScope: UIViewControllerRepresentable {
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIViewController(context: Context) -> Controller {
+        let controller = Controller()
+        let coordinator = context.coordinator
+        controller.onAppear = { [weak controller] postFocus in
+            guard let controller else { return }
+            coordinator.apply(from: controller, postFocus: postFocus)
+        }
+        controller.onDisappear = { [weak controller] in
+            guard let controller else { return }
+            coordinator.restoreIfDismissing(from: controller)
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: Controller, context: Context) {
+        context.coordinator.apply(from: uiViewController, postFocus: false)
+    }
+
+    static func dismantleUIViewController(_ uiViewController: Controller, coordinator: Coordinator) {
+        coordinator.restore()
+    }
+
+    final class Controller: UIViewController {
+        var onAppear: ((Bool) -> Void)?
+        var onDisappear: (() -> Void)?
+
+        override func loadView() {
+            let emptyView = UIView(frame: .zero)
+            emptyView.backgroundColor = .clear
+            emptyView.isUserInteractionEnabled = false
+            emptyView.isAccessibilityElement = false
+            view = emptyView
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            onAppear?(false)
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            onAppear?(true)
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            onDisappear?()
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            onDisappear?()
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        private struct SavedHiddenView {
+            weak var view: UIView?
+            let previous: Bool
+        }
+
+        private weak var trackedModalController: UIViewController?
+        private weak var modalView: UIView?
+        private var previousModalFlag: Bool?
+        private var savedHiddenViews: [SavedHiddenView] = []
+        private var hasPostedOpenFocus = false
+
+        private func findModalController(from controller: UIViewController) -> UIViewController? {
+            var current: UIViewController? = controller
+            while let candidate = current {
+                if candidate.presentingViewController != nil {
+                    return candidate
+                }
+                current = candidate.parent
+            }
+            return nil
+        }
+
+        func apply(from controller: UIViewController, postFocus: Bool) {
+            guard let modalVC = findModalController(from: controller),
+                  let presentingVC = modalVC.presentingViewController,
+                  let targetModalView = modalVC.view,
+                  let targetPresentingView = presentingVC.view,
+                  !targetModalView.isDescendant(of: targetPresentingView) else {
+                return
+            }
+
+            if trackedModalController !== modalVC {
+                restore()
+                trackedModalController = modalVC
+                modalView = targetModalView
+                previousModalFlag = targetModalView.accessibilityViewIsModal
+            }
+            targetModalView.accessibilityViewIsModal = true
+
+            let window = targetModalView.window ?? targetPresentingView.window
+            var current: UIView? = targetPresentingView
+            while let candidate = current,
+                  candidate !== window,
+                  !targetModalView.isDescendant(of: candidate) {
+                if !savedHiddenViews.contains(where: { $0.view === candidate }) {
+                    savedHiddenViews.append(
+                        SavedHiddenView(view: candidate, previous: candidate.accessibilityElementsHidden)
+                    )
+                }
+                candidate.accessibilityElementsHidden = true
+                current = candidate.superview
+            }
+
+            if postFocus && !hasPostedOpenFocus {
+                hasPostedOpenFocus = true
+                UIAccessibility.post(notification: .screenChanged, argument: targetModalView)
+            }
+        }
+
+        func restoreIfDismissing(from controller: UIViewController) {
+            let modalIsGone = trackedModalController == nil
+                || trackedModalController?.isBeingDismissed == true
+                || trackedModalController?.isMovingFromParent == true
+                || trackedModalController?.presentingViewController == nil
+            if modalIsGone || controller.isBeingDismissed || controller.isMovingFromParent {
+                restore()
+            }
+        }
+
+        func restore() {
+            guard trackedModalController != nil || modalView != nil || !savedHiddenViews.isEmpty else {
+                return
+            }
+            let hiddenToRestore = savedHiddenViews
+            let modalToRestore = modalView
+            let previousModal = previousModalFlag ?? false
+            savedHiddenViews.removeAll()
+            modalView = nil
+            previousModalFlag = nil
+            trackedModalController = nil
+            hasPostedOpenFocus = false
+
+            for entry in hiddenToRestore {
+                entry.view?.accessibilityElementsHidden = entry.previous
+            }
+            modalToRestore?.accessibilityViewIsModal = previousModal
+            UIAccessibility.post(notification: .screenChanged, argument: nil)
+        }
+    }
+}
+#endif
