@@ -477,8 +477,10 @@ fn real_server_c02_3_three_providers_rename_pin_search_archive_409_restore_recon
             match write_err {
                 DeskError::HttpStatus { status, message } => {
                     assert_eq!(status, 409, "{provider} archived write must be 409");
-                    assert!(
-                        message.contains("session_archived"),
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&message)
+                            .expect("archive error response")["error"]["code"],
+                        "session_archived",
                         "{provider} archived agent write must return session_archived: {message}"
                     );
                 }
@@ -605,8 +607,10 @@ fn real_server_c02_3_three_providers_rename_pin_search_archive_409_restore_recon
         match write_err {
             DeskError::HttpStatus { status, message } => {
                 assert_eq!(status, 409, "{provider} archived pm write must be 409");
-                assert!(
-                    message.contains("role_session_archived"),
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&message)
+                        .expect("archive error response")["error"]["code"],
+                    "role_session_archived",
                     "{provider} archived pm write must return role_session_archived: {message}"
                 );
             }
