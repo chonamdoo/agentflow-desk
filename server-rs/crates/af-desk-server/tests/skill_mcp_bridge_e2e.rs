@@ -13,7 +13,8 @@ use af_desk_server::agent_instructions::{
 };
 use af_desk_server::providers::{
     AccountRuntimeEnv, IsolationScope, ReadOnlyMcpAttachment, ResolvedPermission,
-    SessionWorkItemsMcpAttachment, SupportedProvider, TurnInstructions, TurnRequest, TurnTransport,
+    SessionWorkItemsMcpAttachment, SkillTransport, SupportedProvider, TurnInstructions,
+    TurnRequest, TurnTransport,
 };
 use af_desk_server::session_runner::{
     SkillMcpSessionOptions, ToolProfile, TurnPermissionPolicy,
@@ -1100,6 +1101,20 @@ fn assert_bot_skill_transport(
             assert_eq!(entry["name"], json!(SKILL_MCP_SERVER_NAME));
             assert_eq!(entry["command"], json!(attachment.command));
             assert_eq!(entry["args"], json!(attachment.args));
+        }
+        SupportedProvider::Grok => {
+            assert_eq!(provider.skill_transport(), SkillTransport::Host);
+            assert!(attachment.mcp_config_path.is_none());
+            let TurnTransport::OneShotCli { spawn, .. } = transport else {
+                panic!("expected CLI")
+            };
+            assert!(spawn.args.windows(2).any(|w| w == ["--deny", "MCPTool"]));
+            assert!(
+                !spawn
+                    .args
+                    .iter()
+                    .any(|a| a == "--mcp-config" || a.contains("mcp_servers.af_skills"))
+            );
         }
         #[cfg(feature = "synthetic-provider")]
         SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {

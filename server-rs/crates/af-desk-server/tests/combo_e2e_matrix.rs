@@ -348,20 +348,23 @@ fn axis_enums_are_exhaustive_and_pins_are_class_a() {
             SafetyPin::T5FactoryAutonomyIndependence(_, _) => t5 += 1,
             SafetyPin::T6AfRunDoneFailClosed(_, _) => t6 += 1,
             SafetyPin::N1AgyAfDelegationRefused(p) => {
-                assert_eq!(p, SupportedProvider::Agy);
+                assert!(matches!(
+                    p,
+                    SupportedProvider::Agy | SupportedProvider::Grok
+                ));
                 n1 += 1;
             }
         }
     }
     assert_eq!(
         (t1, t1_clamped, t2, t2_agy_ws, t3, t4, t5, t6, n1),
-        (12, 9, 18, 3, 9, 6, 16, 6, 1)
+        (16, 12, 24, 3, 12, 8, 16, 6, 2)
     );
     assert_eq!(
         (pins.len(), TOTAL_PAIRWISE_ROWS + pins.len()),
         (TOTAL_PIN_ROWS, TOTAL_MATRIX_ROWS)
     );
-    assert_eq!(TOTAL_MATRIX_ROWS, 138);
+    assert_eq!(TOTAL_MATRIX_ROWS, 161);
 }
 
 static CHILD_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2078,7 +2081,10 @@ async fn run_safety_pin(harness: &SandboxHarness, af_log: &Path, idx: usize, pin
             ));
         }
         SafetyPin::N1AgyAfDelegationRefused(provider) => {
-            assert_eq!(provider, SupportedProvider::Agy);
+            assert!(matches!(
+                provider,
+                SupportedProvider::Agy | SupportedProvider::Grok
+            ));
             let _ = fs::remove_file(af_log);
             install_fake_af_cli(harness, af_log, FakeCliMode::Ok, "done", None);
             let (_, repo_dir) = setup_git_project_with_autonomy(

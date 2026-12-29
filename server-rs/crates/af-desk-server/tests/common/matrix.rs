@@ -10,8 +10,8 @@ use af_desk_server::room_runner::RoomModeKind;
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
 use af_factory_core::limits::AutonomyMode;
 
-pub const TOTAL_PAIRWISE_ROWS: usize = 70;
-pub const TOTAL_PIN_ROWS: usize = 68;
+pub const TOTAL_PAIRWISE_ROWS: usize = 77;
+pub const TOTAL_PIN_ROWS: usize = 84;
 pub const TOTAL_MATRIX_ROWS: usize = TOTAL_PAIRWISE_ROWS + TOTAL_PIN_ROWS;
 
 macro_rules! axis_enums {
@@ -314,7 +314,7 @@ pub fn verify_production_enum_exhaustiveness() {
     for p in SupportedProvider::ALL {
         let can_delegate = match p {
             SupportedProvider::Claude | SupportedProvider::Codex => true,
-            SupportedProvider::Agy => false,
+            SupportedProvider::Agy | SupportedProvider::Grok => false,
             #[cfg(feature = "synthetic-provider")]
             SupportedProvider::Synthetic => true,
             #[cfg(feature = "synthetic-provider")]
