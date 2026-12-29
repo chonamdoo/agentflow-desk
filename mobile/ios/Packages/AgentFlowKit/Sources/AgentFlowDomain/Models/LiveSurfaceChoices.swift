@@ -187,13 +187,23 @@ public struct LiveSurfaceChoice: Identifiable, Sendable, Equatable {
            targetAvd == surfaceAvd {
             return true
         }
-        if kind == .android,
-           let surfaceAvd = LiveSurfaceDevice.androidAvdName(surface.displayName),
-           !targetId.hasPrefix("avd:"),
-           name == surfaceAvd {
+        return false
+    }
+
+    public func matches(_ surface: LiveSurfaceSummary, in devices: LiveSurfaceDeviceList) -> Bool {
+        if matches(surface) {
             return true
         }
-        return false
+        guard kind == .android,
+              !surface.state.isTerminal,
+              surface.kind == .android,
+              let targetId,
+              !targetId.hasPrefix("avd:"),
+              let surfaceAvd = LiveSurfaceDevice.androidAvdName(surface.displayName),
+              let unique = devices.runningDevice(forAvdName: surfaceAvd) else {
+            return false
+        }
+        return unique.deviceId.caseInsensitiveCompare(targetId) == .orderedSame
     }
 
     public static func all(
@@ -310,6 +320,8 @@ public enum LiveSurfaceOpenCopy {
     public static let deviceNotFound = "Android 가상 기기를 찾지 못했어요. 목록을 새로 고쳐 주세요."
     public static let powerOffFailed = "기기 전원을 끄지 못했어요."
     public static let powerOffSucceeded = "기기의 전원을 껐어요."
+    public static let powerOffForbidden = "이 연결에서는 기기 전원을 끌 수 없어요."
+    public static let scopedBootForbidden = "이 연결에서는 꺼진 기기를 켤 수 없어요. 이미 켜진 기기만 연결할 수 있어요."
 
     public static func noRunningDevice(_ kind: LiveSurfaceKind) -> String {
         "켜진 \(kind.labelKo)가 없어요. 컴퓨터에서 먼저 켜 주세요."

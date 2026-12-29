@@ -44,6 +44,10 @@ private final class CountingLiveSurfaceClient: LiveSurfaceClientProtocol, @unche
         return try await base.issueTicket(surfaceId: surfaceId)
     }
 
+    func shutdownDevice(platform: LiveSurfaceKind, deviceId: String) async throws {
+        try await base.shutdownDevice(platform: platform, deviceId: deviceId)
+    }
+
     func listDevices() async throws -> [LiveSurfaceDevice] {
         try await base.listDevices()
     }
@@ -64,7 +68,7 @@ private struct DeviceTools {
 
     let folder: URL
 
-    init(installed: Bool = true) throws {
+    init(installed: Bool = true, avdState: String = "running", avdBootBehavior: String = "succeed") throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("af-live-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         guard installed else {
@@ -72,20 +76,56 @@ private struct DeviceTools {
             return
         }
         try show("mDreamingLockscreen=false")
+        let runningFile = folder.appendingPathComponent("emu_running")
+        if avdState == "running" {
+            try Data("1\n".utf8).write(to: runningFile)
+        }
+        let emuLog = folder.appendingPathComponent("emu.log")
+        let adbLog = folder.appendingPathComponent("adb.log")
         try Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]
             + [0, 0, 1, 0, 0, 0, 2, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0]).write(to: folder.appendingPathComponent("screen.png"))
         try Data([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x02, 0x00, 0x01, 0x00]
             + [0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xD9])
             .write(to: folder.appendingPathComponent("screen.jpg"))
+        try script("emulator", """
+        if [ "$1" = "-list-avds" ]; then
+          printf 'Pixel_10\\n'
+          exit 0
+        fi
+        printf '%s\\n' "$*" >> "\(emuLog.path)"
+        if [ "\(avdBootBehavior)" = "fail" ]; then
+          echo "emulator failed to start" >&2
+          exit 1
+        fi
+        printf '1\\n' > "\(runningFile.path)"
+        exit 0
+        """)
         try script("adb", """
+        printf '%s\\n' "$*" >> "\(adbLog.path)"
         if [ "$1" = "devices" ]; then
-          printf 'List of devices attached\\n\(Self.emulatorId) device product:sdk model:Pixel_10 device:emu\\n\(Self.personalPhone) device usb:1-1 product:e1s model:SM_S921N device:e1s\\n'
+          printf 'List of devices attached\\n'
+          if [ -f "\(runningFile.path)" ]; then
+            printf '\(Self.emulatorId) device product:sdk model:Pixel_10 device:emu\\n'
+          fi
+          printf '\(Self.personalPhone) device usb:1-1 product:e1s model:SM_S921N device:e1s\\n'
         elif [ "$3" = "exec-out" ]; then
           cat "\(folder.path)/screen.png"
         elif [ "$4" = "dumpsys" ]; then
           cat "\(folder.path)/window.txt"
+        elif [ "$3" = "emu" ] && [ "$4" = "kill" ]; then
+          rm -f "\(runningFile.path)"
         elif [ "$3" = "emu" ]; then
-          printf 'Pixel_10\\nOK\\n'
+          if [ -f "\(runningFile.path)" ]; then
+            printf 'Pixel_10\\nOK\\n'
+          else
+            exit 1
+          fi
+        elif [ "$3" = "shell" ] && [ "$4" = "getprop" ]; then
+          if [ -f "\(runningFile.path)" ]; then
+            printf '1\\n'
+          else
+            printf '0\\n'
+          fi
         fi
         exit 0
         """)
@@ -95,6 +135,8 @@ private struct DeviceTools {
           printf '{"devicetypes":[{"identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17","bundlePath":"\(folder.path)"}]}'
         elif [ "$2" = "list" ]; then
           printf '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18-0":[{"udid":"\(Self.simulatorId)","name":"iPhone 17","state":"Booted","isAvailable":true,"deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17"}]}}'
+        elif [ "$2" = "io" ] && [ "$4" = "screenshot" ] && [ -n "$6" ] && [ "$6" != "-" ]; then
+          cp "\(folder.path)/screen.jpg" "$6"
         else
           cat "\(folder.path)/screen.jpg"
         fi
@@ -102,6 +144,14 @@ private struct DeviceTools {
         """)
         try script("plutil", #"printf '{"capabilities":{"displays":[{"scale":3.0}]}}'"#)
         try script("idb", "exit 0")
+    }
+
+    var emulatorLog: String {
+        (try? String(contentsOf: folder.appendingPathComponent("emu.log"), encoding: .utf8)) ?? ""
+    }
+
+    var adbLog: String {
+        (try? String(contentsOf: folder.appendingPathComponent("adb.log"), encoding: .utf8)) ?? ""
     }
 
     var environment: [String: String] {
@@ -127,9 +177,11 @@ private struct DeviceTools {
 final class LiveSurfaceRealServerTests: XCTestCase {
     private func run(
         installed: Bool = true,
+        avdState: String = "running",
+        avdBootBehavior: String = "succeed",
         _ body: @MainActor (LiveDesk, DeviceTools) async throws -> Void
     ) async throws {
-        let tools = try DeviceTools(installed: installed)
+        let tools = try DeviceTools(installed: installed, avdState: avdState, avdBootBehavior: avdBootBehavior)
         defer { tools.remove() }
         try await LiveDesk.run(extraEnvironment: tools.environment) { try await body($0, tools) }
     }
@@ -282,6 +334,30 @@ final class LiveSurfaceRealServerTests: XCTestCase {
         return try XCTUnwrap(
             (session["session"] as? [String: Any])?["id"] as? String ?? session["id"] as? String
         )
+    }
+
+    private func makeProjectAndSession(on desk: LiveDesk, suffix: String) async throws -> (projectId: String, sessionId: String) {
+        let dir = desk.homeDir.appendingPathComponent("proj-\(suffix)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let project = try await desk.call("POST", "/api/projects", [
+            "name": "라이브 화면 \(suffix)",
+            "path": dir.path
+        ])
+        let projectId = try XCTUnwrap(
+            (project["project"] as? [String: Any])?["id"] as? String ?? project["id"] as? String
+        )
+        let session = try await desk.call("POST", "/api/sessions", [
+            "projectId": projectId,
+            "cwd": dir.path,
+            "title": "라이브 대화 \(suffix)",
+            "provider": "claude",
+            "role": "agent",
+            "autonomy": "supervised"
+        ])
+        let sessionId = try XCTUnwrap(
+            (session["session"] as? [String: Any])?["id"] as? String ?? session["id"] as? String
+        )
+        return (projectId, sessionId)
     }
 
     func testSnapshotCapabilitiesListCreateTicketWebSocketAndDeleteAgainstRealServer() async throws {
@@ -529,6 +605,104 @@ final class LiveSurfaceRealServerTests: XCTestCase {
             }
             await vmB.refreshSurfaces(client: clientB)
             XCTAssertTrue(vmB.surfaces.isEmpty)
+        }
+    }
+
+    func testStoppedAvdBootReuseCloseAndPowerOffAgainstRealServer() async throws {
+        try await run(avdState: "stopped", avdBootBehavior: "succeed") { desk, tools in
+            let sessionId = try await makeSession(on: desk, suffix: "avd-boot")
+            let client = liveClient(try await desk.pair(.standard))
+            try await desk.wait("서버 능력 확인") { try await client.fetchCapabilities().android }
+
+            let model = LiveSurfaceMirrorViewModel()
+            await model.load(sessionId: sessionId, scope: .standard, client: client)
+            await model.openDevices(client: client)
+            let avdChoice = try choice(model, .android)
+            XCTAssertEqual(avdChoice.targetId, "avd:Pixel_10")
+            XCTAssertTrue(avdChoice.requiresBoot)
+            XCTAssertTrue(tools.emulatorLog.isEmpty)
+
+            await model.open(avdChoice, client: client)
+            try await desk.wait("AVD 부팅 후 화면 수신") { model.isShowingOverlay && model.latestFrameData != nil }
+            XCTAssertTrue(tools.emulatorLog.contains("-avd Pixel_10 -no-window -no-audio -no-boot-anim"), tools.emulatorLog)
+            XCTAssertEqual(tools.emulatorLog.split(separator: "\n").count, 1)
+
+            model.textInputDraft = "보존 초안"
+            model.closeOverlay(client: client)
+            XCTAssertEqual(model.presentation, .devices)
+            XCTAssertEqual(model.textInputDraft, "보존 초안")
+            XCTAssertFalse(tools.adbLog.contains("emu kill"))
+
+            try await desk.wait("기기 재조회로 실행 중 시리얼 확인") {
+                model.deviceList.devices.contains { $0.deviceId == DeviceTools.emulatorId && $0.isRunning }
+            }
+            let reusedChoice = try choice(model, .android)
+            XCTAssertEqual(reusedChoice.targetId, DeviceTools.emulatorId)
+            XCTAssertFalse(reusedChoice.requiresBoot)
+
+            await model.open(reusedChoice, client: client)
+            try await desk.wait("재사용 화면 수신") { model.isShowingOverlay && model.latestFrameData != nil }
+            XCTAssertEqual(tools.emulatorLog.split(separator: "\n").count, 1)
+            XCTAssertTrue(model.canPowerOffActiveDevice(client: client))
+
+            model.requestPowerOffConfirmation(client: client)
+            XCTAssertNotNil(model.powerOffAlert)
+            await model.confirmPowerOff(client: client)
+            try await desk.wait("전원 종료 후 adb emu kill 실행") { tools.adbLog.contains("emu kill") }
+            XCTAssertTrue(model.surfaces.isEmpty)
+            model.close()
+        }
+    }
+
+    func testStoppedAvdBootFailurePreservesReasonAgainstRealServer() async throws {
+        try await run(avdState: "stopped", avdBootBehavior: "fail") { desk, tools in
+            let sessionId = try await makeSession(on: desk, suffix: "avd-fail")
+            let client = liveClient(try await desk.pair(.standard))
+            try await desk.wait("서버 능력 확인") { try await client.fetchCapabilities().android }
+
+            let model = LiveSurfaceMirrorViewModel()
+            await model.load(sessionId: sessionId, scope: .standard, client: client)
+            await model.openDevices(client: client)
+            let avdChoice = try choice(model, .android)
+            XCTAssertEqual(avdChoice.targetId, "avd:Pixel_10")
+
+            await model.open(avdChoice, client: client)
+            try await desk.wait("부팅 실패 복귀") { model.presentation == .devices && model.errorMessage != nil }
+            XCTAssertEqual(model.errorMessage, LiveSurfaceOpenCopy.bootFailed)
+            XCTAssertFalse(model.isAuthRevoked)
+            XCTAssertFalse(tools.adbLog.contains("emu kill"))
+            model.close()
+        }
+    }
+
+    func testProjectScopedPhoneShutdownForbiddenPreservesMirrorAndSession() async throws {
+        try await run(avdState: "running") { desk, tools in
+            let (projectId, sessionId) = try await makeProjectAndSession(on: desk, suffix: "scoped-shutdown")
+            let client = liveClient(try await desk.pair(.standard, projectIds: [projectId]))
+            try await desk.wait("서버 능력 확인") { try await client.fetchCapabilities().android }
+
+            let model = LiveSurfaceMirrorViewModel()
+            await model.load(sessionId: sessionId, scope: .standard, client: client)
+            await model.openDevices(client: client)
+            let android = try choice(model, .android)
+            await model.open(android, client: client)
+            try await desk.wait("프로젝트 스코프 미러 수신") { model.isShowingOverlay && model.latestFrameData != nil }
+            model.textInputDraft = "스코프 초안"
+            XCTAssertTrue(model.canPowerOffActiveDevice(client: client))
+
+            model.requestPowerOffConfirmation(client: client)
+            await model.confirmPowerOff(client: client)
+            XCTAssertFalse(model.isAuthRevoked)
+            XCTAssertTrue(model.isShowingOverlay)
+            XCTAssertTrue(model.canOpenDevices)
+            XCTAssertEqual(model.surfaces.count, 1)
+            XCTAssertEqual(model.textInputDraft, "스코프 초안")
+            XCTAssertEqual(model.errorMessage, LiveSurfaceOpenCopy.powerOffForbidden)
+            XCTAssertFalse(tools.adbLog.contains("emu kill"))
+
+            model.closeOverlay(client: client)
+            XCTAssertEqual(model.presentation, .devices)
+            model.close()
         }
     }
 }

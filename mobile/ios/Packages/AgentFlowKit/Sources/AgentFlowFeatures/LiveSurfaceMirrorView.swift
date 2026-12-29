@@ -181,7 +181,7 @@ public final class LiveSurfaceMirrorViewModel {
 
     public func isActive(_ choice: LiveSurfaceChoice) -> Bool {
         guard choice.isOpen, let surface = activeSurface else { return false }
-        return choice.matches(surface)
+        return choice.matches(surface, in: deviceList)
     }
 
     public func statusText(of choice: LiveSurfaceChoice) -> String {
@@ -366,15 +366,20 @@ public final class LiveSurfaceMirrorViewModel {
             try await powerClient.shutdownDevice(platform: surface.kind, deviceId: serial)
         } catch {
             guard activeSessionId == expectedSessionId else { return }
-            if Self.isAuthRevokedError(error) {
+            if Self.isSessionAuthLostError(error) {
                 isAuthRevoked = true
                 disconnect()
                 surfaces = []
                 activeSurfaceId = nil
+                pendingPowerOffSurface = nil
                 resetSurfaceInteractionState()
                 latestGeometry = nil
                 errorMessage = "이 실행 화면을 볼 권한이 없어요."
                 leaveMirror()
+                return
+            }
+            if Self.isPowerOffPolicyDeniedError(error) {
+                errorMessage = LiveSurfaceOpenCopy.powerOffForbidden
                 return
             }
             errorMessage = LiveSurfaceOpenCopy.powerOffFailed
@@ -412,6 +417,9 @@ public final class LiveSurfaceMirrorViewModel {
         client: any LiveSurfaceClientProtocol
     ) {
         guard contextGeneration == expectedGeneration else { return }
+        if pendingPowerOffSurface?.surfaceId == surfaceId {
+            pendingPowerOffSurface = nil
+        }
         rotatedSurfaceIds.remove(surfaceId)
         surfaces.removeAll { $0.surfaceId == surfaceId }
         guard activeSurfaceId == nil || activeSurfaceId == surfaceId else { return }
@@ -513,6 +521,33 @@ public final class LiveSurfaceMirrorViewModel {
         }
         if case DomainError.serverRefused(let code, _) = error {
             return authRevokedErrorCodes.contains(code.lowercased())
+        }
+        return false
+    }
+
+    private static func isSessionAuthLostError(_ error: Error) -> Bool {
+        if case DomainError.unauthorized = error {
+            return true
+        }
+        if case DomainError.serverRefused(let code, _) = error {
+            let lowered = code.lowercased()
+            return lowered == LiveSurfaceContract.errorUnauthorized
+                || lowered == "token_revoked"
+                || lowered == "sign_in_required"
+                || lowered == "http_401"
+                || lowered == "401"
+        }
+        return false
+    }
+
+    private static func isPowerOffPolicyDeniedError(_ error: Error) -> Bool {
+        if case DomainError.serverRefused(let code, _) = error {
+            let lowered = code.lowercased()
+            return lowered == LiveSurfaceContract.errorForbidden
+                || lowered == LiveSurfaceContract.errorMobileReadonly
+                || lowered == "readonly_forbidden"
+                || lowered == "http_403"
+                || lowered == "403"
         }
         return false
     }
@@ -692,6 +727,10 @@ public final class LiveSurfaceMirrorViewModel {
         let streaming = hasLiveFeed ? activeSurface : nil
         surfaces = incoming.map { $0.surfaceId == streaming?.surfaceId ? streaming ?? $0 : $0 }
         let keepsActive = incoming.contains { $0.surfaceId == previousActiveId }
+        if let pendingId = pendingPowerOffSurface?.surfaceId,
+           !incoming.contains(where: { $0.surfaceId == pendingId && !$0.state.isTerminal }) {
+            pendingPowerOffSurface = nil
+        }
         if !keepsActive {
             activeSurfaceId = incoming.first?.surfaceId
             if previousActiveId != activeSurfaceId {
@@ -814,7 +853,7 @@ public final class LiveSurfaceMirrorViewModel {
                 resolvedTargetId = running.deviceId
             }
             if let existing = surfaces.first(where: { candidate in
-                if choice.matches(candidate) {
+                if choice.matches(candidate, in: deviceList) {
                     return true
                 }
                 guard let resolvedTargetId,
@@ -865,6 +904,10 @@ public final class LiveSurfaceMirrorViewModel {
             }
             if case DomainError.unauthorized = error {
                 isAuthRevoked = true
+            }
+            if choice.requiresBoot && !isReadonly && Self.isPowerOffPolicyDeniedError(error) {
+                failOpening(LiveSurfaceOpenCopy.scopedBootForbidden)
+                return
             }
             failOpening(LiveSurfaceOpenCopy.failure(kind: choice.kind, error: error, capabilities: capabilities))
         }
@@ -1047,6 +1090,9 @@ public final class LiveSurfaceMirrorViewModel {
             isAuthRevoked = true
             surfaces = []
             activeSurfaceId = nil
+            pendingPowerOffSurface = nil
+        } else if pendingPowerOffSurface?.surfaceId == surfaceId {
+            pendingPowerOffSurface = nil
         }
         errorMessage = message
         leaveMirror()
@@ -1307,6 +1353,9 @@ public final class LiveSurfaceMirrorViewModel {
             let resolvedReason = reasonCode ?? (pauseReason == .sensitiveScreen ? LiveSurfaceContract.errorSensitiveScreen : (pauseReason == .deviceLocked ? LiveSurfaceContract.errorDeviceLocked : nil))
             if state.isTerminal {
                 clearFrameAndPendingState()
+                if pendingPowerOffSurface?.surfaceId == surfaceId {
+                    pendingPowerOffSurface = nil
+                }
                 if state == .error && surfaceId == activeSurfaceId {
                     errorMessage = LiveSurfaceOpenCopy.reasonMessage(code: resolvedReason)
                         ?? Self.koreanMessage(message, fallback: "연결이 끊겼어요.")
@@ -1419,6 +1468,9 @@ public final class LiveSurfaceMirrorViewModel {
         case .ended(let surfaceId, _, let reasonCode, let message):
             let prevReason = surfaces.first { $0.surfaceId == surfaceId }?.reasonCode
             clearFrameAndPendingState()
+            if pendingPowerOffSurface?.surfaceId == surfaceId {
+                pendingPowerOffSurface = nil
+            }
             updateSurfaceState(surfaceId: surfaceId, state: .ended, reasonCode: reasonCode ?? prevReason, message: message)
             if surfaceId == activeSurfaceId {
                 if let mapped = LiveSurfaceOpenCopy.reasonMessage(code: reasonCode) ?? LiveSurfaceOpenCopy.reasonMessage(code: prevReason) {

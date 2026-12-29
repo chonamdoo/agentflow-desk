@@ -881,6 +881,77 @@ final class LiveSurfaceDevicesTests: XCTestCase {
         model.close()
     }
 
+    func testPowerOffForbiddenPreservesMirrorDraftAndSessionWhileUnauthorizedRevokes() async throws {
+        let android = surface("s-a", .android, name: "emulator-5554")
+        let stub = DeskStub(open: [android], deviceEntries: [
+            LiveSurfaceDevice(platform: .android, deviceId: "emulator-5554", name: "Pixel 10", state: "device"),
+            LiveSurfaceDevice(platform: .android, deviceId: "avd:Tablet", name: "Tablet", state: "stopped")
+        ])
+        let model = await loaded(stub)
+        await model.open(try XCTUnwrap(model.choices.first { $0.targetId == "emulator-5554" }), client: stub)
+        model.textInputDraft = "보존할 미러 초안"
+        stub.setShutdownFailure(.serverRefused(code: LiveSurfaceContract.errorForbidden, message: "Project-scoped mobile sessions cannot boot or shut down shared host devices."))
+        model.requestPowerOffConfirmation(client: stub)
+        await model.confirmPowerOff(client: stub)
+        XCTAssertFalse(model.isAuthRevoked)
+        XCTAssertTrue(model.isShowingOverlay)
+        XCTAssertTrue(model.canOpenDevices)
+        XCTAssertEqual(model.surfaces.map(\.surfaceId), ["s-a"])
+        XCTAssertEqual(model.textInputDraft, "보존할 미러 초안")
+        XCTAssertEqual(model.errorMessage, LiveSurfaceOpenCopy.powerOffForbidden)
+
+        let forbiddenBootStub = DeskStub(
+            open: [android],
+            deviceEntries: [
+                LiveSurfaceDevice(platform: .android, deviceId: "emulator-5554", name: "Pixel 10", state: "device"),
+                LiveSurfaceDevice(platform: .android, deviceId: "avd:Tablet", name: "Tablet", state: "stopped")
+            ],
+            refusal: .serverRefused(code: LiveSurfaceContract.errorForbidden, message: "scoped")
+        )
+        let bootModel = await loaded(forbiddenBootStub)
+        let tablet = try XCTUnwrap(bootModel.choices.first { $0.targetId == "avd:Tablet" })
+        await bootModel.open(tablet, client: forbiddenBootStub)
+        XCTAssertFalse(bootModel.isAuthRevoked)
+        XCTAssertEqual(bootModel.surfaces.map(\.surfaceId), ["s-a"])
+        XCTAssertEqual(bootModel.errorMessage, LiveSurfaceOpenCopy.scopedBootForbidden)
+        bootModel.close()
+
+        stub.setShutdownFailure(.unauthorized)
+        model.requestPowerOffConfirmation(client: stub)
+        await model.confirmPowerOff(client: stub)
+        XCTAssertTrue(model.isAuthRevoked)
+        XCTAssertTrue(model.surfaces.isEmpty)
+        XCTAssertFalse(model.isShowingOverlay)
+        model.close()
+    }
+
+    func testPendingPowerOffClearsOnEndAndMatchesDoesNotHijackDuplicateName() async throws {
+        let a = surface("s-a", .android, name: "emulator-5554")
+        let b = surface("s-b", .android, name: "emulator-5556")
+        let stub = DeskStub(open: [a, b], deviceEntries: [
+            LiveSurfaceDevice(platform: .android, deviceId: "emulator-5554", name: "Pixel_Mirror", state: "device"),
+            LiveSurfaceDevice(platform: .android, deviceId: "emulator-5556", name: "Pixel_Mirror", state: "device")
+        ])
+        let model = await loaded(stub)
+        await model.open(try XCTUnwrap(model.choices.first { $0.targetId == "emulator-5554" }), client: stub)
+        model.requestPowerOffConfirmation(client: stub)
+        XCTAssertEqual(model.pendingPowerOffSurface?.surfaceId, "s-a")
+        model.handleServerEvent(.ended(surfaceId: "s-a", generation: 2, reasonCode: nil, message: "closed"))
+        XCTAssertNil(model.pendingPowerOffSurface)
+        model.selectSurface(b, client: stub)
+        XCTAssertNil(model.powerOffAlert)
+
+        let avdOpen = surface("s-avd", .android, name: "avd:Pixel_Mirror")
+        let duplicateDevices = LiveSurfaceDeviceList.loaded([
+            LiveSurfaceDevice(platform: .android, deviceId: "emulator-5554", name: "Pixel_Mirror", state: "device"),
+            LiveSurfaceDevice(platform: .android, deviceId: "emulator-5556", name: "Pixel_Mirror", state: "device")
+        ])
+        let secondChoice = LiveSurfaceChoice(kind: .android, targetId: "emulator-5556", name: "Pixel_Mirror", availability: .closed)
+        XCTAssertFalse(secondChoice.matches(avdOpen, in: duplicateDevices))
+        XCTAssertFalse(secondChoice.matches(avdOpen))
+        model.close()
+    }
+
     func testPowerOffRequiresSeparateConfirmationAndGuardsUnsupportedTargets() async throws {
         XCTAssertFalse(LiveSurfaceDevice.canShutdown(kind: .android, deviceId: "avd:Tablet"))
         XCTAssertFalse(LiveSurfaceDevice.canShutdown(kind: .android, deviceId: personalPhone))
