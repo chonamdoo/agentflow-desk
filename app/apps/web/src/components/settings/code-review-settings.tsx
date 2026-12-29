@@ -367,6 +367,7 @@ function CodeReviewSettingsContent() {
                 <Link
                   to="/settings/$section"
                   params={{ section: "providers" }}
+                  replace
                   className="t-2xs font-semibold text-[var(--ember)] underline"
                 >
                   프로바이더 계정 연결

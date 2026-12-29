@@ -2009,13 +2009,17 @@
     }
     .set-index-head {
       position: relative;
-      height: var(--nara-mobile-topbar-h);
+      min-height: calc(var(--nara-mobile-topbar-h) + env(safe-area-inset-top));
+      height: auto;
       margin: 0;
-      padding: 0 var(--s2u);
+      padding-top: env(safe-area-inset-top);
+      padding-left: max(var(--s2u), env(safe-area-inset-left));
+      padding-right: max(var(--s2u), env(safe-area-inset-right));
       justify-content: flex-start;
     }
     .set-rail-content .set-index {
-      padding: var(--s3_5u) var(--s3_5u) var(--s8u);
+      padding: var(--s3_5u) max(var(--s3_5u), env(safe-area-inset-right))
+        max(var(--s8u), env(safe-area-inset-bottom)) max(var(--s3_5u), env(safe-area-inset-left));
     }
     .set-index .set-row {
       min-height: calc(var(--sz-control-lg) + var(--s4u));
@@ -2024,16 +2028,24 @@
       margin-block: var(--s0_5u);
     }
     .set-exit {
-      height: var(--nara-mobile-topbar-h);
-      min-height: var(--nara-mobile-topbar-h);
-      padding-inline: var(--s3u);
+      min-height: calc(var(--nara-mobile-topbar-h) + env(safe-area-inset-top));
+      height: auto;
+      padding-top: env(safe-area-inset-top);
+      padding-left: max(var(--s3u), env(safe-area-inset-left));
+      padding-right: max(var(--s3u), env(safe-area-inset-right));
     }
     .set-head {
-      padding: 0 var(--s2u);
+      min-height: calc(var(--nara-mobile-topbar-h) + env(safe-area-inset-top));
+      height: auto;
+      padding-top: env(safe-area-inset-top);
+      padding-bottom: 0;
+      padding-left: max(var(--s2u), env(safe-area-inset-left));
+      padding-right: max(var(--s2u), env(safe-area-inset-right));
       justify-content: flex-start;
     }
     .set-body {
-      padding: calc(var(--s5u) + var(--s0_5u)) var(--s5u) var(--s8u);
+      padding: calc(var(--s5u) + var(--s0_5u)) max(var(--s5u), env(safe-area-inset-right))
+        max(var(--s8u), env(safe-area-inset-bottom)) max(var(--s5u), env(safe-area-inset-left));
     }
     .set-heading {
       font-size: var(--set-compact-title);
@@ -5015,9 +5027,10 @@
 
   .nara-usage-overlay[data-mobile="true"] {
     inset: 0;
-    height: 100%;
+    height: 100dvh;
     border-radius: 0;
-    padding: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+      env(safe-area-inset-left);
   }
 
   @media (max-height: 479.98px) {
@@ -5025,7 +5038,7 @@
       inset: 0;
       transform: none;
       width: 100%;
-      height: 100%;
+      height: 100dvh;
       border-radius: 0;
     }
 
@@ -5470,6 +5483,19 @@
     inset-inline: 0;
     top: var(--app-vvt, 0px);
     height: var(--app-vvh, 100dvh);
+  }
+
+  [data-testid="mobile-nav"][data-keyboard-open="true"] {
+    inset-inline: auto;
+    left: 0;
+    top: var(--app-vvt, 0px);
+    bottom: auto;
+    height: var(--app-vvh, 100dvh);
+    max-height: var(--app-vvh, 100dvh);
+  }
+
+  [data-testid="mobile-nav"][data-keyboard-open="true"] [data-testid="app-sidebar"] {
+    padding-bottom: var(--s2u);
   }
 
   [data-e810-shell="true"][data-keyboard-open="true"] .mobile-bottom-nav,

@@ -157,7 +157,7 @@ class NaraShellAndPartsTest {
                 }
             }
         }
-        val confirmTab = compose.onNodeWithText("확인")
+        val confirmTab = compose.onNodeWithContentDescription("확인")
         confirmTab.requestFocus().performKeyInput { pressKey(Key.Enter) }
         assertEquals(1, selected)
         compose.onNodeWithText("클릭 가능 줄").requestFocus().performKeyInput { pressKey(Key.Enter) }

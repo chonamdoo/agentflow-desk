@@ -6,7 +6,7 @@ import {
   type Snapshot,
   type WorkTaskSummary,
 } from "@codeden/contracts";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -207,16 +207,18 @@ export function ArchiveSessionDialog({
   const targetWorkSessionId = workTaskParentId ?? sessionId;
   const openTasksQuery = useQuery({
     queryKey: ["session-open-work-tasks", sessionId, targetWorkSessionId],
-    queryFn: () =>
-      fetchOpenWorkTasksForSession(
-        client,
-        targetWorkSessionId,
-        Boolean(
-          workTaskParentId &&
-            snapshotSessions.find((item) => item.id === workTaskParentId)?.archivedAt,
-        ),
-      ),
-    enabled: open && workTasksAvailable,
+    queryFn:
+      open && workTasksAvailable
+        ? () =>
+            fetchOpenWorkTasksForSession(
+              client,
+              targetWorkSessionId,
+              Boolean(
+                workTaskParentId &&
+                  snapshotSessions.find((item) => item.id === workTaskParentId)?.archivedAt,
+              ),
+            )
+        : skipToken,
     staleTime: 0,
     retry: false,
   });

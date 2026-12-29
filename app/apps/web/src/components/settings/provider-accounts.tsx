@@ -1033,8 +1033,7 @@ export function ProviderAccountsSettings({
                 data-testid="multi-account-capability-notice"
                 className="px-[var(--s4u)] py-[var(--s2_5u)] text-xs text-muted-foreground"
               >
-                다중 계정 로그인 기능이 켜지기 전에는 기존 계정 관리와 수동 점검 모드로
-                동작합니다.
+                다중 계정 로그인 기능이 켜지기 전에는 기존 계정 관리와 수동 점검 모드로 동작합니다.
               </p>
             )}
             {activeProject && multiAccountLoginAvailable && (
@@ -1514,7 +1513,7 @@ export function ProviderAccountsSettings({
               <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)] border-t border-border pt-[var(--s3u)] text-xs text-muted-foreground">
                 <span>모바일 기기 연결 해제는 기기 · 업데이트에서 따로 관리합니다.</span>
                 <Button asChild variant="outline" size="sm">
-                  <Link to="/settings/$section" params={{ section: "updates" }}>
+                  <Link to="/settings/$section" params={{ section: "updates" }} replace>
                     기기 연결 관리
                   </Link>
                 </Button>

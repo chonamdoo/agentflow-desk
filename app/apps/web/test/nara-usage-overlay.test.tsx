@@ -899,4 +899,33 @@ describe("NaraUsageOverlay rendering contract", () => {
     expect(costPanel.textContent).toContain("지난주 가격 모름");
     expect(costPanel.textContent).not.toContain("$0.00");
   });
+
+  it("suppresses stale banner and disables mobile refresh during socket-only connection loss", () => {
+    render(
+      <NaraUsageOverlay
+        open
+        isMobile
+        offline={false}
+        connectionLost
+        staleErrorTargets={["집 Mac"]}
+        onRefreshLimits={vi.fn()}
+        onClose={vi.fn()}
+        limitsInputs={[]}
+        hosts={[{ id: "mac", name: "집 Mac" }]}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    expect(screen.getByTestId("usage-connection-notice")).toBeTruthy();
+    expect(screen.queryByTestId("usage-stale-banner")).toBeNull();
+    expect((screen.getByTestId("usage-refresh-btn") as HTMLButtonElement).disabled).toBe(true);
+  });
 });

@@ -9,6 +9,7 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -296,19 +297,17 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
                     }
                 }
             } else {
-                waitForText("프로젝트", timeoutMs = 15_000L)
+                composeRule.waitForBottomTab("프로젝트", timeoutMs = 15_000L)
                 waitForTag("home-top-chrome", timeoutMs = 10_000L)
                 val homeBounds = composeRule.onNodeWithTag("home-top-chrome").getUnclippedBoundsInRoot()
                 val homeHeight = (homeBounds.bottom - homeBounds.top).value
 
-                composeRule.onAllNodesWithText("확인").onFirst().performClick()
-                composeRule.waitForIdle()
+                composeRule.clickBottomTab("확인")
                 waitForTag("agentflow-top-bar", timeoutMs = 10_000L)
                 val boardBounds = composeRule.onAllNodesWithTag("agentflow-top-bar").onFirst().getUnclippedBoundsInRoot()
                 val boardHeight = (boardBounds.bottom - boardBounds.top).value
 
-                composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
-                composeRule.waitForIdle()
+                composeRule.clickBottomTab("프로젝트")
                 waitForTag("agentflow-top-bar", timeoutMs = 10_000L)
                 val projectsBounds = composeRule.onAllNodesWithTag("agentflow-top-bar").onFirst().getUnclippedBoundsInRoot()
                 val projectsHeight = (projectsBounds.bottom - projectsBounds.top).value
@@ -330,7 +329,7 @@ class NaraWave3QuestionAndResponsiveRealServerE2eTest {
                     pinnedRowTag = "projects-pinned-row-$probeSessionId",
                     pinnedHeaderTag = "projects-pinned-section-header",
                 )
-                composeRule.onAllNodesWithText("확인").onFirst().assertIsDisplayed()
+                composeRule.onNode(bottomTabMatcher("확인")).assertIsDisplayed()
             }
 
             if (!liveSurfaceAvailable) {

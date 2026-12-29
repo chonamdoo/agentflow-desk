@@ -554,6 +554,7 @@ public struct RootView: View {
             qaPendingCount: stores.qa.state.awaitingApprovalCount,
             estopActive: stores.halt.state.estop.active,
             unreadCount: stores.notifications.state.unreadCount,
+            hasShellConnectionBanner: stores.connection.state.requiresRepair || isHostLinkLineVisible,
             onOpen: open,
             onOpenSession: { session, project in
                 router.recordLastProjectSession(
@@ -1006,6 +1007,7 @@ public struct RootView: View {
                     unreadCount: stores.notifications.state.unreadCount,
                     qaPendingCount: stores.qa.state.awaitingApprovalCount,
                     estopActive: stores.halt.state.estop.active,
+                    hasShellConnectionBanner: stores.connection.state.requiresRepair || isHostLinkLineVisible,
                     onOpenCard: open,
                     onOpenConfirmations: { router.selectedTab = .confirmations },
                     onOpenProjects: openProjects,
@@ -1046,6 +1048,7 @@ public struct RootView: View {
                     connection: stores.connection,
                     unreadCount: stores.notifications.state.unreadCount,
                     estopActive: stores.halt.state.estop.active,
+                    hasShellConnectionBanner: stores.connection.state.requiresRepair || isHostLinkLineVisible,
                     onOpenCard: open,
                     onOpenNotifications: { router.push(.notifications) },
                     onOpenHalt: { router.push(.halt) },
@@ -1477,7 +1480,8 @@ public struct RootView: View {
             router: router,
             store: stores.usage,
             connection: stores.connection,
-            isOnline: stores.networkReachability.isOnline
+            isOnline: stores.networkReachability.isOnline,
+            onRetryConnection: retryHostLink
         )
     }
 
@@ -2039,7 +2043,15 @@ public struct RootView: View {
             case .tokens: TokensReferenceView()
             }
         case .usage:
-            UsageView(store: stores.usage, connection: stores.connection).onAppear { stores.usage.send(.load) }
+            UsageView(
+                store: stores.usage,
+                connection: stores.connection,
+                isOnline: stores.networkReachability.isOnline,
+                hasShellConnectionBanner: stores.connection.state.requiresRepair || isHostLinkLineVisible,
+                onPair: { router.isPairingPresented = true },
+                onRetryConnection: retryHostLink
+            )
+            .onAppear { stores.usage.send(.load) }
         case .incidents:
             IncidentsView(store: stores.incidents).onAppear { stores.incidents.send(.load) }
         case .halt:

@@ -16,6 +16,7 @@ import {
   Settings,
   Square,
   Users,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
@@ -386,78 +387,145 @@ export function Sidebar({
   const answering = useAnsweringBotIds();
   const compact = others.length > 5 && !term;
   const folded = compact && !showProjects;
+  const isDrawer = Boolean(onClose);
   const selectedSession = sessionId
     ? data?.sessions.find((session) => session.id === sessionId)
     : undefined;
   const selectedProjectId = projectId ?? selectedSession?.projectId;
+
+  const settingsRow = (
+    <NavRow
+      href="/settings"
+      exact={false}
+      className={cn(isDrawer ? "min-h-12" : "min-h-9", "gap-3 px-2 py-1 text-[var(--fg2)]")}
+      link={{
+        to: "/settings",
+        state: { settingsSessionId: selectedSession?.id },
+      }}
+    >
+      <span className="grid size-5 shrink-0 place-items-center">
+        <Settings className="size-4" data-testid="sidebar-settings-link" />
+      </span>
+      <span className="min-w-0 flex-1 truncate">{t("footer.settings")}</span>
+    </NavRow>
+  );
+
+  const usageButton = (
+    <button
+      type="button"
+      data-sidebar-row=""
+      data-testid="sidebar-usage-btn"
+      onClick={() => {
+        onClose?.();
+        setUsageOverlayOpen(true);
+      }}
+      className={cn(
+        rowBase,
+        isDrawer ? "min-h-12" : "min-h-9",
+        "gap-3 px-2 py-1 text-[var(--fg2)]",
+      )}
+    >
+      <span className="grid size-5 shrink-0 place-items-center">
+        <BarChart2 className="size-4" aria-hidden="true" />
+      </span>
+      <span className="min-w-0 flex-1 truncate text-left">{t("nav.usage")}</span>
+      {remainingPct !== null && (
+        <span
+          data-testid="sidebar-usage-remaining"
+          className="shrink-0 text-[length:var(--t-ui)] font-normal text-[var(--fg3)] tabular-nums"
+        >
+          {t("nav.remainingPct", { pct: remainingPct })}
+        </span>
+      )}
+    </button>
+  );
 
   return (
     <aside
       ref={bindFilterEvent}
       style={{ ...sidebarPalette, width }}
       data-testid="app-sidebar"
+      data-drawer={isDrawer ? "true" : undefined}
       className={cn(
-        "flex h-full shrink-0 flex-col overflow-hidden bg-[var(--bg)] text-sidebar-foreground scroll-thin [@media(max-height:479.98px)]:overflow-y-auto",
-        onClose
-          ? "px-3 pt-[max(8px,env(safe-area-inset-top))] pb-[max(24px,env(safe-area-inset-bottom))]"
-          : "px-2 py-2",
+        "flex h-full min-h-0 shrink-0 flex-col overflow-hidden bg-[var(--bg)] text-sidebar-foreground scroll-thin",
+        isDrawer
+          ? "overscroll-none pt-[max(8px,env(safe-area-inset-top))] pr-3 pb-[max(12px,env(safe-area-inset-bottom))] pl-[max(12px,env(safe-area-inset-left))]"
+          : "px-2 py-2 [@media(max-height:479.98px)]:overflow-y-auto",
       )}
     >
-      <SidebarBrand>
-        {!onClose && (
-          <button
-            type="button"
-            aria-label={t("nav.filterProjects")}
-            aria-expanded={filterOpen || filter.length > 0}
-            data-testid="sidebar-filter-toggle"
-            onMouseDown={(e) => {
-              if (filterOpen && !filter.trim()) e.preventDefault();
-            }}
-            onClick={() => {
-              setFilterOpen((prev) => {
-                const next = !prev;
-                if (next) {
-                  requestAnimationFrame(() => {
-                    const input = document.querySelector<HTMLInputElement>(
-                      '[data-testid="sidebar-filter-input"]',
-                    );
-                    input?.focus();
-                    input?.select();
-                  });
-                }
-                return next;
-              });
-            }}
-            className="grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] outline-none transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11"
-          >
-            <Search className="size-4" aria-hidden="true" />
-          </button>
-        )}
-      </SidebarBrand>
+      <div data-testid="sidebar-pinned-header" className="shrink-0">
+        <SidebarBrand isDrawer={isDrawer}>
+          {isDrawer ? (
+            <button
+              type="button"
+              aria-label={t("common.close")}
+              data-testid="mobile-nav-close"
+              onClick={onClose}
+              className="grid size-11 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] outline-none transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
+            >
+              <X className="size-4" aria-hidden="true" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              aria-label={t("nav.filterProjects")}
+              aria-expanded={filterOpen || filter.length > 0}
+              data-testid="sidebar-filter-toggle"
+              onMouseDown={(e) => {
+                if (filterOpen && !filter.trim()) e.preventDefault();
+              }}
+              onClick={() => {
+                setFilterOpen((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    requestAnimationFrame(() => {
+                      const input = document.querySelector<HTMLInputElement>(
+                        '[data-testid="sidebar-filter-input"]',
+                      );
+                      input?.focus();
+                      input?.select();
+                    });
+                  }
+                  return next;
+                });
+              }}
+              className="grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] outline-none transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11"
+            >
+              <Search className="size-4" aria-hidden="true" />
+            </button>
+          )}
+        </SidebarBrand>
+      </div>
 
-      <nav className="flex flex-col gap-0.5" data-testid="sidebar-tree-root">
-        <WorkspaceLinks totalConfirmCount={totalConfirmCount} isDrawer={Boolean(onClose)} />
-      </nav>
+      {!isDrawer && (
+        <>
+          <nav className="flex flex-col gap-0.5" data-testid="sidebar-tree-root">
+            <WorkspaceLinks totalConfirmCount={totalConfirmCount} />
+          </nav>
 
-      {(filterOpen || filter.length > 0) && (
-        <SidebarFilter
-          filter={filter}
-          setFilter={setFilter}
-          hideShortcut={Boolean(onClose)}
-          onBlurEmpty={() => setFilterOpen(false)}
-        />
+          {(filterOpen || filter.length > 0) && (
+            <SidebarFilter
+              filter={filter}
+              setFilter={setFilter}
+              onBlurEmpty={() => setFilterOpen(false)}
+            />
+          )}
+
+          <StatusFilterCapsules
+            value={statusFilter}
+            counts={statusCounts}
+            onChange={setStatusFilter}
+          />
+        </>
       )}
-
-      <StatusFilterCapsules
-        value={statusFilter}
-        counts={statusCounts}
-        singleRow={Boolean(onClose)}
-        onChange={setStatusFilter}
-      />
 
       <div
         ref={bindListScrollFade}
-        className="mt-3 flex min-h-0 flex-1 flex-col [@media(max-height:479.98px)]:min-h-[180px] [@media(max-height:479.98px)]:flex-none"
+        className={cn(
+          "flex min-h-0 flex-1 flex-col overflow-hidden",
+          !isDrawer &&
+            "mt-3 [@media(max-height:479.98px)]:min-h-[180px] [@media(max-height:479.98px)]:flex-none",
+        )}
       >
         <ScrollArea
           data-testid="sidebar-projects"
@@ -465,6 +533,8 @@ export function Sidebar({
           data-fade-down={listFades.down ? "true" : "false"}
           className={cn(
             "min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]]:scroll-pb-[calc(var(--s8u)+var(--s2u))] [&_[data-slot=scroll-area-viewport]>div]:block!",
+            isDrawer &&
+              "[&_[data-slot=scroll-area-viewport]]:overflow-x-hidden [&_[data-slot=scroll-area-viewport]]:overscroll-contain",
             listFades.up &&
               !listFades.down &&
               "[&_[data-slot=scroll-area-viewport]]:[mask-image:linear-gradient(transparent,black_16px,black_100%)]",
@@ -476,7 +546,75 @@ export function Sidebar({
               "[&_[data-slot=scroll-area-viewport]]:[mask-image:linear-gradient(transparent,black_16px,black_calc(100%-28px),transparent)]",
           )}
         >
-          <div className="flex min-w-0 flex-col gap-5 pb-6">
+          <div className={cn("flex min-w-0 flex-col gap-5", isDrawer ? "pt-1 pb-4" : "pb-6")}>
+            {isDrawer && (
+              <div className="flex min-w-0 flex-col gap-0.5">
+                <nav className="flex flex-col gap-0.5" data-testid="sidebar-tree-root">
+                  <WorkspaceLinks totalConfirmCount={totalConfirmCount} />
+                </nav>
+
+                {usageButton}
+
+                <button
+                  type="button"
+                  data-sidebar-row=""
+                  data-testid="sidebar-tools-btn"
+                  aria-expanded={toolsOpen}
+                  onClick={() => setToolsOpen((prev) => !prev)}
+                  className={cn(rowBase, "min-h-12 gap-3 px-2 py-1 text-[var(--fg2)]")}
+                >
+                  <span className="grid size-5 shrink-0 place-items-center">
+                    <LayoutGrid className="size-4" aria-hidden="true" />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-left">{t("nav.tools")}</span>
+                  <ChevronDown
+                    className={cn(
+                      "size-4 shrink-0 text-[var(--fg3)] transition-transform",
+                      toolsOpen && "rotate-180",
+                    )}
+                    aria-hidden="true"
+                  />
+                </button>
+
+                {toolsOpen && (
+                  <div
+                    data-testid="sidebar-tools-panel"
+                    className="ml-2 flex min-w-0 flex-col gap-1 border-l border-[var(--line)] pl-2"
+                  >
+                    <WorkToolLinks
+                      onNavigate={() => {
+                        setToolsOpen(false);
+                        onClose?.();
+                      }}
+                    />
+                    <SidebarHistory
+                      inDrawer
+                      onNavigate={() => {
+                        setToolsOpen(false);
+                        onClose?.();
+                      }}
+                    />
+                    <div className="border-t border-[var(--line)] pt-1">
+                      <SidebarFooter
+                        desktop
+                        inDrawer
+                        onAction={() => setToolsOpen(false)}
+                        onCloseDrawer={onClose}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {(filterOpen || filter.length > 0) && (
+                  <SidebarFilter
+                    filter={filter}
+                    setFilter={setFilter}
+                    hideShortcut
+                    onBlurEmpty={() => setFilterOpen(false)}
+                  />
+                )}
+              </div>
+            )}
             {pinnedConversationTasks.length > 0 &&
               (() => {
                 const canCollapsePinned = pinnedConversationTasks.length >= 5;
@@ -574,7 +712,14 @@ export function Sidebar({
                             />
                           )}
                         </span>
-                        <span className="w-full truncate text-[length:var(--t-2xs)] leading-tight font-medium text-[var(--fg2)]">
+                        <span
+                          className={cn(
+                            "w-full text-[length:var(--t-2xs)] leading-tight font-medium text-[var(--fg2)]",
+                            isDrawer
+                              ? "min-w-0 line-clamp-2 break-words [overflow-wrap:anywhere]"
+                              : "truncate",
+                          )}
+                        >
                           {bot.displayName}
                         </span>
                       </Link>
@@ -699,6 +844,7 @@ export function Sidebar({
                   label={t("nav.pinnedProjects")}
                   fixedOrder={Boolean(term) || statusFilter !== "all"}
                   forceExpand={statusFilter !== "all"}
+                  inDrawer={isDrawer}
                 />
               </section>
             )}
@@ -749,6 +895,7 @@ export function Sidebar({
                 label={t("nav.projects")}
                 fixedOrder={fixedOrder || Boolean(term) || folded || statusFilter !== "all"}
                 forceExpand={statusFilter !== "all"}
+                inDrawer={isDrawer}
                 visible={
                   folded
                     ? (project, index) => index < 4 || project.id === selectedProjectId
@@ -820,145 +967,93 @@ export function Sidebar({
                   </section>
                 );
               })()}
+            {isDrawer && <SidebarUpdateNotice />}
           </div>
         </ScrollArea>
       </div>
 
-      <SidebarUpdateNotice />
-
-      <div className="mt-1 flex shrink-0 flex-col gap-0.5 border-t border-[var(--line)] pt-2">
-        <button
-          type="button"
-          data-sidebar-row=""
-          data-opens-stop-all=""
-          data-testid="statusbar-stop-trigger"
-          onClick={() => {
-            onClose?.();
-            setStopAllOpen(true);
-          }}
-          className={cn(
-            rowBase,
-            onClose ? "min-h-12" : "min-h-9",
-            "gap-3 px-2 py-1",
-            estopActive ? "text-[var(--failed)]" : "text-[var(--fg2)]",
-          )}
+      {isDrawer ? (
+        <div
+          data-testid="sidebar-pinned-footer"
+          className="mt-1 flex shrink-0 flex-col border-t border-[var(--line)] pt-2"
         >
-          <span className="grid size-5 shrink-0 place-items-center">
-            <Square className="size-4" aria-hidden="true" />
-          </span>
-          <span className="min-w-0 flex-1 truncate text-left">
-            {estopActive ? t("ambient.releaseEstop") : t("nav.stopAll")}
-          </span>
-        </button>
+          {settingsRow}
+        </div>
+      ) : (
+        <>
+          <SidebarUpdateNotice />
 
-        <Popover open={toolsOpen} onOpenChange={setToolsOpen}>
-          <PopoverTrigger asChild>
+          <div
+            data-testid="sidebar-pinned-footer"
+            className="mt-1 flex shrink-0 flex-col gap-0.5 border-t border-[var(--line)] pt-2"
+          >
             <button
               type="button"
               data-sidebar-row=""
-              data-testid="sidebar-tools-btn"
+              data-opens-stop-all=""
+              data-testid="statusbar-stop-trigger"
+              onClick={() => setStopAllOpen(true)}
               className={cn(
                 rowBase,
-                onClose ? "min-h-12" : "min-h-9",
-                "gap-3 px-2 py-1 text-[var(--fg2)]",
+                "min-h-9 gap-3 px-2 py-1",
+                estopActive ? "text-[var(--failed)]" : "text-[var(--fg2)]",
               )}
             >
               <span className="grid size-5 shrink-0 place-items-center">
-                <LayoutGrid className="size-4" aria-hidden="true" />
+                <Square className="size-4" aria-hidden="true" />
               </span>
-              <span className="min-w-0 flex-1 truncate text-left">{t("nav.tools")}</span>
+              <span className="min-w-0 flex-1 truncate text-left">
+                {estopActive ? t("ambient.releaseEstop") : t("nav.stopAll")}
+              </span>
             </button>
-          </PopoverTrigger>
-          <PopoverContent
-            side={onClose ? "top" : "right"}
-            align="end"
-            sideOffset={8}
-            className="w-60 gap-1 rounded-[var(--r-xl)] border-0 bg-[var(--s1)] p-2 shadow-[var(--lift-2)]"
-          >
-            <WorkToolLinks
-              onNavigate={() => {
-                setToolsOpen(false);
-                onClose?.();
-              }}
-            />
-            <div className="my-1 border-t border-[var(--line)] pt-1 flex items-center justify-between px-1">
-              <div className="flex items-center gap-1">
-                <SidebarHistory />
-                <SidebarFooter desktop />
-              </div>
-              {!onClose && (
-                <Button
+
+            <Popover open={toolsOpen} onOpenChange={setToolsOpen}>
+              <PopoverTrigger asChild>
+                <button
                   type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setToolsOpen(false);
-                    toggleSidebar();
-                  }}
+                  data-sidebar-row=""
+                  data-testid="sidebar-tools-btn"
+                  className={cn(rowBase, "min-h-9 gap-3 px-2 py-1 text-[var(--fg2)]")}
                 >
-                  {t("nav.collapseSidebar")}
-                </Button>
-              )}
-            </div>
-          </PopoverContent>
-        </Popover>
+                  <span className="grid size-5 shrink-0 place-items-center">
+                    <LayoutGrid className="size-4" aria-hidden="true" />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-left">{t("nav.tools")}</span>
+                </button>
+              </PopoverTrigger>
+              <PopoverContent
+                side="right"
+                align="end"
+                sideOffset={8}
+                className="w-60 gap-1 rounded-[var(--r-xl)] border-0 bg-[var(--s1)] p-2 shadow-[var(--lift-2)]"
+              >
+                <WorkToolLinks onNavigate={() => setToolsOpen(false)} />
+                <div className="my-1 border-t border-[var(--line)] pt-1 flex items-center justify-between px-1">
+                  <div className="flex items-center gap-1">
+                    <SidebarHistory />
+                    <SidebarFooter desktop />
+                  </div>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setToolsOpen(false);
+                      toggleSidebar();
+                    }}
+                  >
+                    {t("nav.collapseSidebar")}
+                  </Button>
+                </div>
+              </PopoverContent>
+            </Popover>
 
-        <button
-          type="button"
-          data-sidebar-row=""
-          data-testid="sidebar-usage-btn"
-          onClick={() => {
-            onClose?.();
-            setUsageOverlayOpen(true);
-          }}
-          className={cn(
-            rowBase,
-            onClose ? "min-h-12" : "min-h-9",
-            "gap-3 px-2 py-1 text-[var(--fg2)]",
-          )}
-        >
-          <span className="grid size-5 shrink-0 place-items-center">
-            <BarChart2 className="size-4" aria-hidden="true" />
-          </span>
-          <span className="min-w-0 flex-1 truncate text-left">{t("nav.usage")}</span>
-          {remainingPct !== null && (
-            <span
-              data-testid="sidebar-usage-remaining"
-              className="shrink-0 text-[length:var(--t-ui)] font-normal text-[var(--fg3)] tabular-nums"
-            >
-              {t("nav.remainingPct", { pct: remainingPct })}
-            </span>
-          )}
-        </button>
+            {usageButton}
 
-        <NavRow
-          href="/settings"
-          exact={false}
-          className={cn(onClose ? "min-h-12" : "min-h-9", "gap-3 px-2 py-1 text-[var(--fg2)]")}
-          link={{
-            to: "/settings",
-            state: { settingsSessionId: selectedSession?.id },
-          }}
-        >
-          <span className="grid size-5 shrink-0 place-items-center">
-            <Settings className="size-4" data-testid="sidebar-settings-link" />
-          </span>
-          <span className="min-w-0 flex-1 truncate">{t("footer.settings")}</span>
-        </NavRow>
-
-        {onClose && (
-          <NavRow
-            href="/search"
-            className="min-h-12 gap-3 px-2 py-1 text-[var(--fg2)]"
-            link={{ to: "/search" }}
-          >
-            <span className="grid size-5 shrink-0 place-items-center">
-              <Search className="size-4" data-testid="sidebar-search-btn" />
-            </span>
-            <span className="min-w-0 flex-1 truncate">{t("nav.search")}</span>
-          </NavRow>
-        )}
-      </div>
+            {settingsRow}
+          </div>
+        </>
+      )}
       {pauseDialog}
       {botCtxMenu && (
         <DsContextMenu

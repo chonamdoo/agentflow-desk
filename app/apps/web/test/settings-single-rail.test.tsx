@@ -219,6 +219,11 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
         );
       },
     });
+    const settingsIndexRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/settings",
+      component: () => <SettingsPage section="" isIndexRoute />,
+    });
     const settingsRoute = createRoute({
       getParentRoute: () => root,
       path: "/settings/$section",
@@ -228,7 +233,7 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
       },
     });
     const router = createRouter({
-      routeTree: root.addChildren([inboxRoute, settingsRoute]),
+      routeTree: root.addChildren([inboxRoute, settingsIndexRoute, settingsRoute]),
       history: createMemoryHistory({ initialEntries: ["/inbox"], initialIndex: 0 }),
     });
     render(
@@ -252,6 +257,146 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     await waitFor(() => {
       const nextOpener = screen.getByTestId("opener-btn");
       expect(document.activeElement).toBe(nextOpener);
+    });
+  });
+
+  it("restores focus when opening settings by clicking an SVG icon child", async () => {
+    mockDesktopViewport(1280);
+    const client = createMockClient();
+    await client.updateSettings({ appearance: { language: "ko" } });
+    const root = createRootRoute({ component: AppShell });
+    const inboxRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/inbox",
+      component: function InboxWithSvgOpener() {
+        const router = useRouter();
+        return (
+          <button
+            type="button"
+            data-testid="svg-opener-btn"
+            onClick={() => void router.navigate({ to: "/settings/general" })}
+          >
+            <svg aria-hidden="true" data-testid="svg-opener-icon" viewBox="0 0 16 16">
+              <path d="M2 2h12v12H2z" />
+            </svg>
+          </button>
+        );
+      },
+    });
+    const settingsIndexRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/settings",
+      component: () => <SettingsPage section="" isIndexRoute />,
+    });
+    const settingsRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/settings/$section",
+      component: function SettingsRoute() {
+        const { section } = settingsRoute.useParams();
+        return <SettingsPage section={section} />;
+      },
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([inboxRoute, settingsIndexRoute, settingsRoute]),
+      history: createMemoryHistory({ initialEntries: ["/inbox"], initialIndex: 0 }),
+    });
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        >
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    const icon = await screen.findByTestId("svg-opener-icon");
+    fireEvent.pointerDown(icon);
+    fireEvent.click(icon);
+    await screen.findByTestId("settings-shell");
+
+    fireEvent.click(screen.getByTestId("settings-exit-btn"));
+    await waitFor(() => {
+      const nextOpener = screen.getByTestId("svg-opener-btn");
+      expect(document.activeElement).toBe(nextOpener);
+    });
+  });
+
+  it("closes settings in one step after following an internal updates-to-providers link", async () => {
+    mockDesktopViewport(1280);
+    await renderSettingsInShell(["/inbox", "/settings/updates"]);
+
+    fireEvent.click(await screen.findByTestId("updates-to-cli-updates-link"));
+    await waitFor(() =>
+      expect(screen.getByTestId("settings-section-heading").textContent).toBe("모델 · 계정"),
+    );
+
+    fireEvent.click(screen.getByTestId("settings-exit-btn"));
+    await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
+  });
+
+  it("keeps settings-overlay sheet guard ownership after mobile drawer unmounts", async () => {
+    mockDesktopViewport(360);
+    const client = createMockClient();
+    await client.updateSettings({ appearance: { language: "ko" } });
+    act(() => {
+      useUiStore.getState().setNavOpen(true);
+    });
+    const root = createRootRoute({ component: AppShell });
+    const inboxRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/inbox",
+      component: () => <div data-testid="workspace-surface">Inbox</div>,
+    });
+    const settingsIndexRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/settings",
+      component: () => <SettingsPage section="" isIndexRoute />,
+    });
+    const settingsRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/settings/$section",
+      component: function SettingsRoute() {
+        const { section } = settingsRoute.useParams();
+        return <SettingsPage section={section} />;
+      },
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([inboxRoute, settingsIndexRoute, settingsRoute]),
+      history: createMemoryHistory({ initialEntries: ["/inbox"], initialIndex: 0 }),
+    });
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        >
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    await screen.findByTestId("workspace-surface");
+    act(() => {
+      useUiStore.getState().setNavOpen(true);
+    });
+    const drawer = await screen.findByTestId("mobile-nav");
+    const settingsLink = within(drawer).getByRole("link", { name: "설정" });
+    fireEvent.click(settingsLink);
+    await screen.findByTestId("settings-shell");
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("mobile-nav")).toBeNull();
+    });
+    expect(screen.getByTestId("settings-shell").getAttribute("data-mode")).toBe("fullscreen");
+    act(() => {
+      useUiStore.getState().setUsageOverlayOpen(true);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("usage-overlay")).toBeNull();
     });
   });
 

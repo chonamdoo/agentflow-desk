@@ -65,6 +65,7 @@ import { SkillEvaluationSettings } from "@/components/settings/skill-evaluation"
 import { UpdateCheck } from "@/components/settings/update-check";
 import { UsageSettings } from "@/components/settings/usage-settings";
 import { WebUpdateSection } from "@/components/settings/web-update-card";
+import { HostDisconnectBanner } from "@/components/shell/host-mode-banner";
 import { Logo } from "@/components/shell/logo";
 import { LIVE_BOTS, useSidebarBots } from "@/components/shell/sidebar/sidebar-bots";
 import { Button } from "@/components/ui/button";
@@ -390,6 +391,7 @@ const SECTIONS: SettingsSectionDef[] = [
                 to="/settings/$section"
                 params={{ section: "providers" }}
                 search={{ tab: "cli-updates" }}
+                replace
               >
                 도구별 버전 보기
               </Link>
@@ -521,6 +523,8 @@ function useCompactNav(): boolean {
   return useSyncExternalStore(subscribeCompactNav, readCompactNav, () => false);
 }
 
+const SETTINGS_TAKEOVER_SOURCES = ["shell-mobile-nav"] as const;
+
 export function SettingsPage({
   section,
   providerTab,
@@ -577,7 +581,9 @@ export function SettingsPage({
   const { t } = useI18n();
   const { viewportRef, innerRef, selectedRef } = useVisibleSelection<HTMLAnchorElement>();
   const dialogRef = useRef<HTMLDivElement | null>(null);
-  const { blocked, bindRef: bindSheetGuard } = useNaraSheetGuard(true, "settings-overlay");
+  const { blocked, bindRef: bindSheetGuard } = useNaraSheetGuard(true, "settings-overlay", false, {
+    takeoverFrom: SETTINGS_TAKEOVER_SOURCES,
+  });
   const [indexFor, setIndexFor] = useState<string | null>(isIndexRoute ? section : null);
   const indexOpen = indexFor === section;
   const backRef = useRef<HTMLButtonElement>(null);
@@ -885,6 +891,7 @@ export function SettingsPage({
               </Button>
             )}
           </header>
+          <HostDisconnectBanner />
           <div className="set-body scroll-thin" key={active?.id}>
             <div className={cn("set-detail", active?.id === "connections" && "max-w-5xl")}>
               {active?.render(

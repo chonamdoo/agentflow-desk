@@ -294,18 +294,19 @@ function Workspace() {
       if (!node) return;
       const releaseFold = bindResponsiveFold(node);
       const recordTarget = (raw: EventTarget | null) => {
-        if (isSettingsRouteRef.current || !(raw instanceof HTMLElement)) return;
+        if (isSettingsRouteRef.current || !(raw instanceof Element)) return;
         if (raw === document.body || raw === document.documentElement) return;
         if (raw.closest('[data-testid="settings-shell"]')) return;
-        const interactive =
-          raw.closest<HTMLElement>(
-            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-          ) ?? raw;
+        const interactive = raw.closest<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        const target = interactive ?? (raw instanceof HTMLElement ? raw : null);
+        if (!target) return;
         lastWorkspaceFocusRef.current = {
-          el: interactive,
-          id: interactive.id || null,
-          testId: interactive.getAttribute("data-testid"),
-          href: interactive.getAttribute("href"),
+          el: target,
+          id: target.id || null,
+          testId: target.getAttribute("data-testid"),
+          href: target.getAttribute("href"),
         };
       };
       const onFocusIn = (event: FocusEvent) => recordTarget(event.target);
@@ -347,6 +348,9 @@ function Workspace() {
 
   const [unifiedHeaderCount, setUnifiedHeaderCount] = useState(0);
   const mobileSubpageOpen = useUiStore((s) => s.mobileSubpageOpen);
+  const usageOverlayOpen = useUiStore((s) => s.usageOverlayOpen);
+  const onUsageRoute = pathname === "/usage" || pathname.startsWith("/usage/");
+  const mobileUsageOpen = viewport.phone && (usageOverlayOpen || onUsageRoute);
   const handleUnifiedHeaderCount = useCallback((delta: 1 | -1) => {
     setUnifiedHeaderCount((prev) => Math.max(0, prev + delta));
   }, []);
@@ -453,12 +457,12 @@ function Workspace() {
               isAuditedCleanRoute ? null : (
               <AmbientTopBar key="shell-top-bar" />
             )}
+            {isSettingsRoute || mobileUsageOpen ? null : <HostDisconnectBanner />}
             <div
               className="contents"
               inert={isSettingsRoute || undefined}
               aria-hidden={isSettingsRoute || undefined}
             >
-              <HostDisconnectBanner />
               <HostModeBanner />
               <HostResourcesBar
                 rightOverviewVisible={rightOverviewVisible}
@@ -498,7 +502,9 @@ function Workspace() {
                   sessionActive={Boolean(sessionId)}
                 />
               )
-            ) : effectiveBottomChrome === "mobile-tabs" && !mobileSubpageOpen ? (
+            ) : effectiveBottomChrome === "mobile-tabs" &&
+              !mobileSubpageOpen &&
+              !mobileUsageOpen ? (
               <MobileBottomNav
                 key="shell-mobile-bottom-nav"
                 activeTab={shellChrome.route.mobileTab}

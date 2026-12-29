@@ -650,8 +650,9 @@ impl DiffPane {
                 })
         });
         let af_run_id = self.af_run_id.clone();
+        let af_caps = self.capabilities.clone();
         self.workbench_git.update(cx, |wb, cx| {
-            wb.set_af_gc_capability(af_gc_available, af_gc_reason, af_run_id, cx);
+            wb.set_af_gc_capability(af_caps, af_gc_reason, af_run_id, cx);
         });
     }
 
@@ -1638,10 +1639,11 @@ impl DiffPane {
                 })
         });
         let af_run_id = self.af_run_id.clone();
+        let af_caps = self.capabilities.clone();
         self.workbench_git.update(cx, |wb, cx| {
             wb.set_theme(theme, cx);
             wb.set_context(client, project, session, git_status, cx);
-            wb.set_af_gc_capability(af_gc_available, af_gc_reason, af_run_id, cx);
+            wb.set_af_gc_capability(af_caps, af_gc_reason, af_run_id, cx);
         });
     }
 
