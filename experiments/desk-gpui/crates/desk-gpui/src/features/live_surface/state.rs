@@ -267,6 +267,7 @@ impl LiveSurfaceViewState {
             .collect();
         let mut preserved_active = false;
         if let Some(preserve_id) = preserve_surface_id
+            && self.active_surface_id.as_deref() == Some(preserve_id)
             && !raw_contains_preserve_id
             && let Some(pos) = self
                 .surfaces
@@ -277,7 +278,7 @@ impl LiveSurfaceViewState {
             if is_surface_supported_by_capabilities(caps, existing.kind) {
                 let insert_at = pos.min(filtered.len());
                 filtered.insert(insert_at, existing);
-                preserved_active = self.active_surface_id.as_deref() == Some(preserve_id);
+                preserved_active = true;
             }
         }
         let prev_active = self.active_surface_id.clone();
