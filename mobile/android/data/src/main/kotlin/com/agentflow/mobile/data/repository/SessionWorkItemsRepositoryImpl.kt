@@ -1,6 +1,7 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.CreateSessionWorkItemRequest
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.SessionWorkItem
 import com.agentflow.mobile.core.model.SessionWorkItemConflictException
@@ -19,8 +20,11 @@ import com.agentflow.mobile.core.network.api.SessionWorkItemHistoryEntryDto
 import com.agentflow.mobile.core.network.api.SessionWorkItemsApi
 import com.agentflow.mobile.core.network.api.SessionWorkItemsResponseDto
 import com.agentflow.mobile.core.network.api.TransitionSessionWorkItemBodyDto
+import com.agentflow.mobile.core.network.interceptor.ActiveHostEndpoint
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.SessionWorkItemsRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import javax.inject.Inject
@@ -30,16 +34,52 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import retrofit2.Response
 
+private fun HostProfile.sameHostIdentity(other: HostProfile?): Boolean =
+    other != null &&
+        id == other.id &&
+        baseUrl == other.baseUrl &&
+        pairedAtEpochMs == other.pairedAtEpochMs
+
 @Singleton
-class SessionWorkItemsRepositoryImpl @Inject constructor(
+class SessionWorkItemsRepositoryImpl private constructor(
     private val hostRepository: HostConnectionRepository,
     private val api: SessionWorkItemsApi,
+    private val registry: ActiveHostRegistry?,
+    private val sessionExpiry: SessionExpiry?,
+    private val strictHostBinding: Boolean,
 ) : SessionWorkItemsRepository {
 
+    @Inject
+    constructor(
+        hostRepository: HostConnectionRepository,
+        api: SessionWorkItemsApi,
+        registry: ActiveHostRegistry,
+        sessionExpiry: SessionExpiry,
+    ) : this(
+        hostRepository = hostRepository,
+        api = api,
+        registry = registry,
+        sessionExpiry = sessionExpiry,
+        strictHostBinding = true,
+    )
+
+    constructor(
+        hostRepository: HostConnectionRepository,
+        api: SessionWorkItemsApi,
+    ) : this(
+        hostRepository = hostRepository,
+        api = api,
+        registry = null,
+        sessionExpiry = null,
+        strictHostBinding = false,
+    )
+
     override suspend fun listWorkItems(sessionId: String): Result<SessionWorkItemsSnapshot> = runCatchingSuspend {
-        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        val guard = requireActiveSession(requireWrite = false)
         val response = api.listWorkItems(sessionId)
+        ensureSessionUnchanged(guard)
         val body = unwrapResponse(response, fallbackMessage = "작업 체크리스트를 불러오지 못했습니다")
+        ensureResponseSessionMatches(body.sessionId, sessionId)
         mapSnapshot(body, sessionId)
     }
 
@@ -47,13 +87,7 @@ class SessionWorkItemsRepositoryImpl @Inject constructor(
         sessionId: String,
         request: CreateSessionWorkItemRequest,
     ): Result<SessionWorkItemsSnapshot> = runCatchingSuspend {
-        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
-        if (!MobileScope.isMobileOwner(active.scope)) {
-            throw SessionWorkItemForbiddenException(
-                errorCode = "mobile_readonly_forbidden",
-                message = "보기만 권한에서는 작업 항목을 추가할 수 없습니다",
-            )
-        }
+        val guard = requireActiveSession(requireWrite = true)
         val trimmedTitle = request.title.trim()
         if (trimmedTitle.isEmpty()) {
             throw IllegalArgumentException("작업 제목을 입력해 주세요")
@@ -68,7 +102,9 @@ class SessionWorkItemsRepositoryImpl @Inject constructor(
                 idempotencyKey = request.idempotencyKey?.trim()?.takeIf { it.isNotEmpty() },
             ),
         )
+        ensureSessionUnchanged(guard)
         val body = unwrapResponse(response, fallbackMessage = "작업 항목을 저장하지 못했습니다")
+        ensureResponseSessionMatches(body.sessionId, sessionId)
         mapSnapshot(body, sessionId)
     }
 
@@ -77,13 +113,7 @@ class SessionWorkItemsRepositoryImpl @Inject constructor(
         itemId: String,
         request: TransitionSessionWorkItemRequest,
     ): Result<SessionWorkItemsSnapshot> = runCatchingSuspend {
-        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
-        if (!MobileScope.isMobileOwner(active.scope)) {
-            throw SessionWorkItemForbiddenException(
-                errorCode = "mobile_readonly_forbidden",
-                message = "보기만 권한에서는 작업 상태를 변경할 수 없습니다",
-            )
-        }
+        val guard = requireActiveSession(requireWrite = true)
         val trimmedEvidence = request.evidenceRef?.trim()?.takeIf { it.isNotEmpty() }
         if (request.status == SessionWorkItemStatus.VERIFIED_DONE && trimmedEvidence == null) {
             throw IllegalArgumentException("완료 확인에는 종결 근거를 입력해 주세요")
@@ -99,7 +129,9 @@ class SessionWorkItemsRepositoryImpl @Inject constructor(
                 allowReopen = request.allowReopen,
             ),
         )
+        ensureSessionUnchanged(guard)
         val body = unwrapResponse(response, fallbackMessage = "작업 상태를 변경하지 못했습니다")
+        ensureResponseSessionMatches(body.sessionId, sessionId)
         mapSnapshot(body, sessionId)
     }
 
@@ -107,13 +139,15 @@ class SessionWorkItemsRepositoryImpl @Inject constructor(
         sessionId: String,
         itemId: String?,
     ): Result<SessionWorkItemHistorySnapshot> = runCatchingSuspend {
-        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        val guard = requireActiveSession(requireWrite = false)
         val response = if (itemId.isNullOrBlank()) {
             api.listSessionHistory(sessionId)
         } else {
             api.listItemHistory(sessionId, itemId)
         }
+        ensureSessionUnchanged(guard)
         val body = unwrapResponse(response, fallbackMessage = "작업 변경 이력을 불러오지 못했습니다")
+        ensureResponseSessionMatches(body.sessionId, sessionId)
         SessionWorkItemHistorySnapshot(
             sessionId = body.sessionId.ifBlank { sessionId },
             workItemId = body.workItemId ?: itemId,
@@ -121,6 +155,80 @@ class SessionWorkItemsRepositoryImpl @Inject constructor(
             completionAuthority = body.completionAuthority.ifBlank { SessionWorkItemsSnapshot.DEFAULT_COMPLETION_AUTHORITY },
             isRunDoneTruth = body.isRunDoneTruth,
         )
+    }
+
+    private data class RequestGuard(
+        val host: HostProfile,
+        val endpoint: ActiveHostEndpoint?,
+        val requireWrite: Boolean,
+    )
+
+    private fun requireActiveSession(requireWrite: Boolean): RequestGuard {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (sessionExpiry?.isExpired(active) == true) {
+            throw UnauthorizedSessionException()
+        }
+        if (requireWrite && !MobileScope.isMobileOwner(active.scope)) {
+            throw SessionWorkItemForbiddenException(
+                errorCode = "mobile_readonly_forbidden",
+                message = "보기만 권한에서는 작업 항목을 수정할 수 없습니다",
+            )
+        }
+        val endpoint = if (strictHostBinding && registry != null) {
+            val snap = registry.snapshot()
+                ?: throw IllegalStateException("연결된 실행 컴퓨터가 바뀌었어요.")
+            if (snap.isRevoked) {
+                throw UnauthorizedSessionException()
+            }
+            if (snap.baseUrl != active.baseUrl ||
+                (snap.hostId != null && snap.hostId != active.id) ||
+                (snap.pairedAtEpochMs != 0L && snap.pairedAtEpochMs != active.pairedAtEpochMs)
+            ) {
+                throw IllegalStateException("연결된 실행 컴퓨터가 바뀌었어요.")
+            }
+            snap
+        } else {
+            null
+        }
+        return RequestGuard(host = active, endpoint = endpoint, requireWrite = requireWrite)
+    }
+
+    private fun ensureSessionUnchanged(guard: RequestGuard) {
+        val current = hostRepository.activeProfile.value
+        if (!guard.host.sameHostIdentity(current)) {
+            throw IllegalStateException("연결된 실행 컴퓨터가 바뀌었어요.")
+        }
+        if (sessionExpiry?.isExpired(guard.host) == true) {
+            throw UnauthorizedSessionException()
+        }
+        if (guard.requireWrite && current != null && !MobileScope.isMobileOwner(current.scope)) {
+            throw SessionWorkItemForbiddenException(
+                errorCode = "mobile_readonly_forbidden",
+                message = "보기만 권한에서는 작업 항목을 수정할 수 없습니다",
+            )
+        }
+        if (strictHostBinding && registry != null) {
+            val snap = registry.snapshot()
+            if (snap !== guard.endpoint) {
+                throw IllegalStateException("연결된 실행 컴퓨터가 바뀌었어요.")
+            }
+            if (snap != null && snap.isRevoked) {
+                throw UnauthorizedSessionException()
+            }
+            if (snap != null && current != null &&
+                ((snap.hostId != null && snap.hostId != current.id) ||
+                    (snap.pairedAtEpochMs != 0L && snap.pairedAtEpochMs != current.pairedAtEpochMs))
+            ) {
+                throw IllegalStateException("연결된 실행 컴퓨터가 바뀌었어요.")
+            }
+        }
+    }
+
+    private fun ensureResponseSessionMatches(responseSessionId: String, requestedSessionId: String) {
+        val trimmed = responseSessionId.trim()
+        if (trimmed.isNotEmpty() && trimmed != requestedSessionId.trim()) {
+            throw IllegalStateException("요청한 대화와 다른 서버 응답이 반환되었습니다.")
+        }
     }
 
     private fun <T> unwrapResponse(response: Response<T>, fallbackMessage: String): T {

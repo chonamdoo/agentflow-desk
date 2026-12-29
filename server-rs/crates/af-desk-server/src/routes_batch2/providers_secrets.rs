@@ -1860,13 +1860,13 @@ pub async fn handle(
                                                     .await
                                                     {
                                                         eprintln!(
-                                                            "[af-desk] failed to mark codex quota windows stale for {acc_id}: {err}"
+                                                            "[af-desk] failed to mark {stale_provider_id} quota windows stale for {acc_id}: {err}"
                                                         );
                                                     }
                                                 }
                                                 Err(err) => {
                                                     eprintln!(
-                                                        "[af-desk] failed to begin codex quota probe for {acc_id}: {err}"
+                                                        "[af-desk] failed to begin {stale_provider_id} quota probe for {acc_id}: {err}"
                                                     );
                                                 }
                                             }
@@ -9616,5 +9616,171 @@ exit 1
 
         let _ = db.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_rate_limit_header_and_codex_official_cli_usage_origins_stay_distinct() {
+        let now = chrono::Utc::now();
+        let observed = (now - chrono::TimeDelta::minutes(1)).to_rfc3339();
+        let reset = (now + chrono::TimeDelta::hours(4)).to_rfc3339();
+        let empty_ctx = || super::AccountStatusContext {
+            secrets_map: std::collections::BTreeMap::new(),
+            direct_ready: std::collections::HashSet::new(),
+            probes_map: std::collections::BTreeMap::new(),
+            windows_by_account: std::collections::HashMap::new(),
+            window_meta: std::collections::HashMap::new(),
+            usage_snapshots: std::collections::HashMap::new(),
+            account_generations: std::collections::HashMap::new(),
+        };
+
+        let claude_acc = serde_json::json!({
+            "id": "acc-claude-1",
+            "providerKind": "claude",
+            "label": "Claude Example 1",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "enabled": true,
+            "archivedAt": null,
+            "authGeneration": 2,
+        });
+        let mut claude_empty_ctx = empty_ctx();
+        claude_empty_ctx
+            .account_generations
+            .insert("acc-claude-1".to_string(), ("claude".to_string(), 2));
+        let claude_empty =
+            super::wrap_provider_account_with_status(claude_acc.clone(), &claude_empty_ctx);
+        assert_eq!(
+            claude_empty["accountCapabilities"]["perAccountUsageSource"],
+            false
+        );
+        assert_eq!(claude_empty["status"]["usage"]["dataSource"], "unavailable");
+        assert_eq!(
+            claude_empty["status"]["usage"]["unavailableReason"],
+            "not_supported"
+        );
+
+        let mut claude_hdr_ctx = empty_ctx();
+        claude_hdr_ctx
+            .account_generations
+            .insert("acc-claude-1".to_string(), ("claude".to_string(), 2));
+        claude_hdr_ctx.windows_by_account.insert(
+            "acc-claude-1".to_string(),
+            vec![af_desk_db::RateLimitWindowRecord {
+                account_id: "acc-claude-1".to_string(),
+                account_label: None,
+                provider: "claude".to_string(),
+                window_id: "5h".to_string(),
+                label: "5h".to_string(),
+                status: "ok".to_string(),
+                used_percent: Some(25.0),
+                used_percent_at: Some(observed.clone()),
+                resets_at: Some(reset.clone()),
+                window_minutes: Some(300),
+                observed_at: observed.clone(),
+                stale: false,
+                session_id: None,
+            }],
+        );
+        claude_hdr_ctx.window_meta.insert(
+            (
+                "claude".to_string(),
+                "acc-claude-1".to_string(),
+                "5h".to_string(),
+            ),
+            crate::quota_summary::WindowScopeMeta {
+                auth_generation: 2,
+                observation_source: af_protocol::RateLimitObservationSource::RateLimitHeader,
+                observed_at: observed.clone(),
+            },
+        );
+        let claude_hdr = super::wrap_provider_account_with_status(claude_acc, &claude_hdr_ctx);
+        assert_eq!(
+            claude_hdr["accountCapabilities"]["perAccountUsageSource"],
+            false
+        );
+        assert_eq!(
+            claude_hdr["status"]["usage"]["dataSource"],
+            "rate_limit_header"
+        );
+        assert_eq!(claude_hdr["status"]["usage"]["validity"], "fresh");
+        assert_eq!(
+            claude_hdr["status"]["usage"]["limitingRemainingPercent"],
+            75.0
+        );
+
+        let codex_acc = serde_json::json!({
+            "id": "acc-codex-1",
+            "providerKind": "codex",
+            "label": "Codex Example 1",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "enabled": true,
+            "archivedAt": null,
+            "authGeneration": 2,
+        });
+        let mut codex_ctx = empty_ctx();
+        codex_ctx
+            .account_generations
+            .insert("acc-codex-1".to_string(), ("codex".to_string(), 2));
+        codex_ctx.windows_by_account.insert(
+            "acc-codex-1".to_string(),
+            vec![af_desk_db::RateLimitWindowRecord {
+                account_id: "acc-codex-1".to_string(),
+                account_label: None,
+                provider: "codex".to_string(),
+                window_id: "5h".to_string(),
+                label: "5h".to_string(),
+                status: "ok".to_string(),
+                used_percent: Some(40.0),
+                used_percent_at: Some(observed.clone()),
+                resets_at: Some(reset),
+                window_minutes: Some(300),
+                observed_at: observed.clone(),
+                stale: false,
+                session_id: None,
+            }],
+        );
+        codex_ctx.window_meta.insert(
+            (
+                "codex".to_string(),
+                "acc-codex-1".to_string(),
+                "5h".to_string(),
+            ),
+            crate::quota_summary::WindowScopeMeta {
+                auth_generation: 2,
+                observation_source: af_protocol::RateLimitObservationSource::OfficialCli,
+                observed_at: observed.clone(),
+            },
+        );
+        let codex_ok = super::wrap_provider_account_with_status(codex_acc.clone(), &codex_ctx);
+        assert_eq!(
+            codex_ok["accountCapabilities"]["perAccountUsageSource"],
+            true
+        );
+        assert_eq!(codex_ok["status"]["usage"]["dataSource"], "official_cli");
+        assert_eq!(codex_ok["status"]["usage"]["validity"], "fresh");
+        assert_eq!(
+            codex_ok["status"]["usage"]["limitingRemainingPercent"],
+            60.0
+        );
+
+        codex_ctx.window_meta.insert(
+            (
+                "codex".to_string(),
+                "acc-codex-1".to_string(),
+                "5h".to_string(),
+            ),
+            crate::quota_summary::WindowScopeMeta {
+                auth_generation: 1,
+                observation_source: af_protocol::RateLimitObservationSource::OfficialCli,
+                observed_at: observed,
+            },
+        );
+        let codex_stale_gen = super::wrap_provider_account_with_status(codex_acc, &codex_ctx);
+        assert_eq!(
+            codex_stale_gen["status"]["usage"]["dataSource"],
+            "unavailable"
+        );
+        assert!(codex_stale_gen["status"]["usage"]["limitingRemainingPercent"].is_null());
     }
 }

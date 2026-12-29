@@ -1345,7 +1345,7 @@ pub fn run() {
                 eprintln!("C58_STEP2C_GLOBAL_50_INHERITED_VERIFIED");
                 app_entity
                     .update(cx, |app, cx| {
-                        assert_eq!(app.center_mode, crate::CenterMode::Settings);
+                        assert!(app.settings_open);
                         app.thread_pane.update(cx, |pane, _| {
                             pane.compaction_threshold_draft_percent = Some(25);
                         });

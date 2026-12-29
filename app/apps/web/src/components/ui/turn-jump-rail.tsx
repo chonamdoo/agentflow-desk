@@ -932,12 +932,16 @@ function TurnJumpRailInner({
       data-mode={renderedMode}
       aria-hidden={!hostVisible || undefined}
       className={hostClassName}
-      style={{
-        left: mobileVisible ? "0px" : `${geometry.railX}px`,
-        top: `${metrics.topInset}px`,
-        bottom: `${metrics.bottomInset}px`,
-        display: hostVisible ? undefined : "none",
-      }}
+      style={
+        mobileVisible
+          ? undefined
+          : {
+              left: `${geometry.railX}px`,
+              top: `${metrics.topInset}px`,
+              bottom: `${metrics.bottomInset}px`,
+              display: hostVisible ? undefined : "none",
+            }
+      }
     >
       {hostVisible && (
         <>

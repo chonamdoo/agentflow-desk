@@ -19,7 +19,12 @@ import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
@@ -359,6 +364,196 @@ class SessionWorkItemsRepositoryImplTest {
                     assertEquals(code.messageKo, err.message)
                 }
             assertEquals("세션 작업 항목 최대 개수(200건)를 초과했습니다 (HTTP 400)", WorkItemConflictCode.LIMIT_EXCEEDED.messageKo)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    private class SwitchableHostRepo(initial: HostProfile?) : HostConnectionRepository {
+        override val profiles = MutableStateFlow(listOfNotNull(initial))
+        override val activeProfile = MutableStateFlow(initial)
+        override val vpnState = MutableStateFlow(VpnTransportState())
+        override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
+        override suspend fun switchActiveHost(profileId: String): HostProfile = activeProfile.value!!
+        override suspend fun removeProfile(profileId: String) = Unit
+        override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String) =
+            Result.success(activeProfile.value!!)
+        override suspend fun probeHost(baseUrl: String, bearerToken: String?) = HostProbeResult(reachable = true)
+        override suspend fun activeBearerToken() = "tok-switch"
+        override suspend fun signOutActiveDevice() = Result.success(Unit)
+        override suspend fun previewHost(baseUrl: String) = HostPreview()
+    }
+
+    private fun hostProfile(id: String, baseUrl: String, pairedAt: Long): HostProfile = HostProfile(
+        id = id,
+        displayName = id,
+        baseUrl = baseUrl,
+        transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+        environmentId = "env-$id",
+        scope = MobileScope.MOBILE_STANDARD.wire,
+        isActive = true,
+        pairedAtEpochMs = pairedAt,
+    )
+
+    @Test
+    fun blocksExpiredSessionAndEndpointMismatchAndMismatchedSessionIdResponse() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val hostA = hostProfile("host-a", baseUrl, 100L)
+            val hostRepo = SwitchableHostRepo(hostA)
+            val registry = ActiveHostRegistry().apply { update(baseUrl, "tok-a") }
+            val expiry = SessionExpiry().apply { expire(hostA) }
+            val okHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val retrofit = NetworkModule.provideRetrofit(okHttp, NetworkModule.provideJson())
+            val api = NetworkModule.provideSessionWorkItemsApi(retrofit)
+            val repo = SessionWorkItemsRepositoryImpl(hostRepo, api, registry, expiry)
+
+            val expiredList = repo.listWorkItems("sess-shared").exceptionOrNull()
+            assertTrue(expiredList is UnauthorizedSessionException)
+            val expiredHistory = repo.listHistory("sess-shared", null).exceptionOrNull()
+            assertTrue(expiredHistory is UnauthorizedSessionException)
+            assertEquals(0, server.requestCount)
+
+            val hostARepaired = hostProfile("host-a", baseUrl, 200L)
+            hostRepo.activeProfile.value = hostARepaired
+            registry.update("http://127.0.0.1:19999", "tok-b")
+            val mismatchErr = repo.listWorkItems("sess-shared").exceptionOrNull()
+            assertTrue(mismatchErr is IllegalStateException)
+            assertEquals(0, server.requestCount)
+
+            registry.update(baseUrl, "tok-a")
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"sessionId":"sess-other","workItems":[],"isRunDoneTruth":false}""",
+                ),
+            )
+            val wrongSessionErr = repo.listWorkItems("sess-shared").exceptionOrNull()
+            assertTrue(wrongSessionErr is IllegalStateException)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun rejectsInFlightResponseWhenHostSwitchesAcrossTwoServersAndValidatesRetryIdempotency() = runTest {
+        val serverA = MockWebServer()
+        val serverB = MockWebServer()
+        serverA.start()
+        serverB.start()
+        try {
+            val urlA = serverA.url("/").toString().trimEnd('/')
+            val urlB = serverB.url("/").toString().trimEnd('/')
+            val hostA = hostProfile("host-a", urlA, 100L)
+            val hostB = hostProfile("host-b", urlB, 200L)
+            val hostRepo = SwitchableHostRepo(hostA)
+            val registry = ActiveHostRegistry().apply { update(urlA, "tok-a") }
+            val expiry = SessionExpiry()
+            val okHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val retrofit = NetworkModule.provideRetrofit(okHttp, NetworkModule.provideJson())
+            val api = NetworkModule.provideSessionWorkItemsApi(retrofit)
+            val repo = SessionWorkItemsRepositoryImpl(hostRepo, api, registry, expiry)
+
+            serverA.enqueue(
+                MockResponse()
+                    .setBodyDelay(200, TimeUnit.MILLISECONDS)
+                    .setResponseCode(200)
+                    .setBody(
+                        """{"sessionId":"sess-shared","workItems":[{"id":"wi-a","sessionId":"sess-shared","title":"서버 A 항목","status":"open","revision":1}],"isRunDoneTruth":false}""",
+                    ),
+            )
+            val inFlight = async(Dispatchers.IO) { repo.listWorkItems("sess-shared") }
+            val reqA = withContext(Dispatchers.IO) { serverA.takeRequest(5, TimeUnit.SECONDS) }
+            assertTrue(reqA != null)
+            hostRepo.activeProfile.value = hostB
+            registry.update(urlB, "tok-b")
+
+            val resultAfterSwitch = inFlight.await()
+            assertTrue(resultAfterSwitch.isFailure)
+
+            serverB.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"sessionId":"sess-shared","workItems":[{"id":"wi-b","sessionId":"sess-shared","title":"서버 B 항목","status":"open","revision":1}],"isRunDoneTruth":false}""",
+                ),
+            )
+            val serverBItems = repo.listWorkItems("sess-shared").getOrThrow()
+            assertEquals(listOf("wi-b"), serverBItems.workItems.map { it.id })
+
+            serverB.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"sessionId":"sess-shared","workItems":[{"id":"wi-b","sessionId":"sess-shared","title":"서버 B 항목","status":"open","revision":1}],"deduplicated":true,"isRunDoneTruth":false}""",
+                ),
+            )
+            val retried = repo.createWorkItem(
+                "sess-shared",
+                CreateSessionWorkItemRequest(title = "서버 B 항목", idempotencyKey = "idem-lost-ack"),
+            ).getOrThrow()
+            assertTrue(retried.deduplicated)
+
+            serverB.enqueue(
+                MockResponse().setResponseCode(409).setBody(
+                    """{"error":{"code":"work_item_idempotency_conflict","message":"conflict"}}""",
+                ),
+            )
+            val conflict = repo.createWorkItem(
+                "sess-shared",
+                CreateSessionWorkItemRequest(title = "다른 내용", idempotencyKey = "idem-lost-ack"),
+            ).exceptionOrNull() as SessionWorkItemConflictException
+            assertEquals("work_item_idempotency_conflict", conflict.errorCode)
+        } finally {
+            serverA.shutdown()
+            serverB.shutdown()
+        }
+    }
+
+    @Test
+    fun blocksRevokedEndpointHostIdentityMismatchAndInFlightScopeDowngrade() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val hostA = hostProfile("host-a", baseUrl, 100L)
+            val hostRepo = SwitchableHostRepo(hostA)
+            val registry = ActiveHostRegistry().apply {
+                update(baseUrl, "tok-a", hostId = "host-a", pairedAtEpochMs = 100L, initiallyRevoked = true)
+            }
+            val expiry = SessionExpiry()
+            val okHttp = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val retrofit = NetworkModule.provideRetrofit(okHttp, NetworkModule.provideJson())
+            val api = NetworkModule.provideSessionWorkItemsApi(retrofit)
+            val repo = SessionWorkItemsRepositoryImpl(hostRepo, api, registry, expiry)
+
+            assertTrue(repo.listWorkItems("sess-1").exceptionOrNull() is UnauthorizedSessionException)
+            assertTrue(repo.listHistory("sess-1", null).exceptionOrNull() is UnauthorizedSessionException)
+            assertEquals(0, server.requestCount)
+
+            registry.update(baseUrl, "tok-b", hostId = "host-other", pairedAtEpochMs = 100L)
+            assertTrue(repo.listWorkItems("sess-1").exceptionOrNull() is IllegalStateException)
+            assertEquals(0, server.requestCount)
+
+            registry.update(baseUrl, "tok-b", hostId = "host-a", pairedAtEpochMs = 999L)
+            assertTrue(repo.listWorkItems("sess-1").exceptionOrNull() is IllegalStateException)
+            assertEquals(0, server.requestCount)
+
+            registry.update(baseUrl, "tok-a", hostId = "host-a", pairedAtEpochMs = 100L)
+            server.enqueue(
+                MockResponse()
+                    .setBodyDelay(200, TimeUnit.MILLISECONDS)
+                    .setResponseCode(200)
+                    .setBody(
+                        """{"sessionId":"sess-1","workItems":[{"id":"wi-1","sessionId":"sess-1","title":"새 항목","status":"open","revision":1}],"isRunDoneTruth":false}""",
+                    ),
+            )
+            val inFlightWrite = async(Dispatchers.IO) {
+                repo.createWorkItem("sess-1", CreateSessionWorkItemRequest(title = "새 항목"))
+            }
+            val writeReq = withContext(Dispatchers.IO) { server.takeRequest(5, TimeUnit.SECONDS) }
+            assertTrue(writeReq != null)
+            hostRepo.activeProfile.value = hostA.copy(scope = MobileScope.MOBILE_READONLY.wire)
+
+            val downgradedResult = inFlightWrite.await()
+            assertTrue(downgradedResult.exceptionOrNull() is SessionWorkItemForbiddenException)
         } finally {
             server.shutdown()
         }

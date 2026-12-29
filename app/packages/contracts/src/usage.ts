@@ -817,6 +817,7 @@ export const RateLimitSummaryEntry = z
     validity: z.string().nullable().optional(),
     unavailableReason: z.string().nullable().optional(),
     manualRefreshAllowed: z.boolean().optional(),
+    sharedPoolId: z.string().min(1).nullable().optional(),
     ...OptionalLimitingWindowSummaryShape,
   })
   .superRefine((value, ctx) => {

@@ -5933,16 +5933,23 @@
 }
 
 .turn-rail-mobile-host {
-  position: absolute;
-  inset-inline: 0;
-  pointer-events: none;
+  position: relative;
+  order: -1;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 100%;
+  min-height: var(--sz-control-lg);
+  padding: var(--s1u) var(--turn-rail-safe-x);
+  background: var(--paper, var(--bg));
+  border-bottom: var(--border-hairline) solid var(--line);
+  z-index: var(--z-turn-rail);
+  pointer-events: auto;
 }
 
 .turn-rail-mobile-trigger {
-  position: absolute;
-  right: var(--turn-rail-safe-x);
-  bottom: var(--turn-rail-mobile-bottom);
-  z-index: var(--z-turn-rail);
+  position: static;
   display: inline-flex;
   align-items: center;
   justify-content: center;

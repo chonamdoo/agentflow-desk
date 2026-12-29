@@ -295,7 +295,8 @@ fun AgentFlowAppShell(
                     available = state.available,
                     activeDeviceName = state.activeSurface?.displayName
                         ?.takeIf { it.isNotBlank() }
-                        ?.takeIf { state.available && state.surfaces.isNotEmpty() },
+                        ?.takeIf { state.available && state.surfaces.isNotEmpty() }
+                        ?.let { com.agentflow.mobile.core.model.formatLiveSurfaceDisplayName(it) },
                 )
             }
             .distinctUntilChanged()
@@ -2101,6 +2102,7 @@ fun AgentFlowAppShell(
                                         onOpenKind = { liveSurfaceViewModel.openKind(it) },
                                         onOpenPicker = liveSurfaceViewModel::switchToPicker,
                                         onStopSurface = liveSurfaceViewModel::stopSurface,
+                                        onShutdownDevice = liveSurfaceViewModel::shutdownDevice,
                                     )
                                     if (liveSurfaceCapabilities.isReported && liveSurfaceState.pickerOpen) {
                                         com.agentflow.mobile.ui.components.LiveSurfacePickerSheet(

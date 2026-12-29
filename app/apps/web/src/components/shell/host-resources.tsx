@@ -3,6 +3,7 @@ import { AlertTriangle, ChevronDown, Copy, Folder, Globe, Monitor, Sparkles } fr
 import { useState } from "react";
 import { toast } from "sonner";
 import { NaraNote, NaraRow, NaraSheet } from "@/components/nara";
+import { ExecutionComputerPanel } from "@/components/shell/execution-computer-panel";
 import { HostLocationRow } from "@/components/shell/host-location-row";
 import type {
   HostLocalServer,
@@ -10,6 +11,7 @@ import type {
   HostServerSource,
 } from "@/generated/contracts";
 import { useClient } from "@/lib/api";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import {
   formatHostPressureAlert,
   formatHostServerAddress,
@@ -357,6 +359,7 @@ export function HostResourcesBar({
   const { t } = useI18n();
   const navigate = useNavigate();
   const viewport = useViewport();
+  const remoteEncryptedAvailable = isCapabilityAvailable(useCapabilities(), "remote.encrypted");
   const viewportWidth = useWindowWidth();
   const offline = useClientDisconnected();
   const hostResources = useShownHostResources();
@@ -364,6 +367,7 @@ export function HostResourcesBar({
   const hostServersLoaded = useConnectionStore((s) => s.hostServersLoaded);
   const toggleRight = useLayoutStore((s) => s.toggleRight);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [executionComputerOpen, setExecutionComputerOpen] = useState(false);
 
   const pressureKind = offline ? null : resolveHostPressureKind(hostResources);
   const mobileProjectServers = viewport.phone
@@ -425,8 +429,14 @@ export function HostResourcesBar({
           className="flex flex-col gap-[var(--s2u)] px-[var(--s2u)] pb-[var(--s2u)]"
         >
           <HostLocationRow
+            projectId={currentProjectId}
+            sessionId={sessionId ?? undefined}
             onSelect={() => {
               setSheetOpen(false);
+              if (remoteEncryptedAvailable) {
+                setExecutionComputerOpen(true);
+                return;
+              }
               void navigate({ to: "/channels" });
             }}
           />
@@ -440,6 +450,14 @@ export function HostResourcesBar({
           />
         </div>
       </NaraSheet>
+      {(remoteEncryptedAvailable || executionComputerOpen) && (
+        <ExecutionComputerPanel
+          open={executionComputerOpen}
+          onClose={() => setExecutionComputerOpen(false)}
+          projectId={currentProjectId}
+          sessionId={sessionId ?? undefined}
+        />
+      )}
     </>
   );
 }
