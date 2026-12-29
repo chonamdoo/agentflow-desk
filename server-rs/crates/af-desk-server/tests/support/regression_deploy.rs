@@ -669,9 +669,11 @@ async fn regression_deploy_behaves_the_same_for_every_provider() {
     let mut seen: Vec<(&str, String)> = Vec::new();
     let providers = SupportedProvider::ALL.map(SupportedProvider::id);
     for (num, provider) in (2_201..).zip(providers.into_iter().chain(["first-seen"])) {
-        env.db()
-            .update_project(&env.pid, &json!({ "defaultProvider": provider }))
-            .expect("provider");
+        if provider == "first-seen" {
+            seed_legacy_default_provider(&env, provider);
+        } else {
+            set_default_provider(&env, Some(provider));
+        }
         env.clock.advance(60);
         merge_with_green_ci(&env, num).await;
         set_production(&env, &merge_sha(num), num, "failure");
