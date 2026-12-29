@@ -4,16 +4,22 @@ import { MessageCircleQuestion } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
+  beginQuestionOutcomeCheck,
   classifyRespondError,
+  clearQuestionOutcome,
+  endQuestionOutcomeCheck,
   fromUserQuestionItem,
   isUncertainQuestionOutcomeError,
+  markQuestionOutcomeUncertain,
   NaraQuestionAnsweredSummary,
   NaraQuestionClosedNotice,
   NaraQuestionDock,
   patchInboxRequestStatus,
   QUESTION_STILL_OPEN_NOTICE,
-  type QuestionCheckFirstState,
+  questionOutcomeKey,
   recheckRespondQuestionOutcome,
+  updateQuestionOutcomeEntry,
+  useQuestionOutcomeEntry,
 } from "@/components/nara";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
@@ -41,118 +47,161 @@ export function QuestionCard({
   const queryClient = useQueryClient();
   const readOnlyReason = useReadOnlyReason();
   const offline = useClientDisconnected();
-  const inFlightRef = useRef(false);
-  const checkInFlightRef = useRef(false);
-  const [syncedRequestId, setSyncedRequestId] = useState(item.requestId);
+  const questionScopeKey = questionOutcomeKey(sessionId, `respond:${item.requestId}`);
+  const outcomeEntry = useQuestionOutcomeEntry(questionScopeKey);
+  const inFlightSubmitKeysRef = useRef<Set<string>>(new Set());
+  const currentScopeKeyRef = useRef(questionScopeKey);
+  currentScopeKeyRef.current = questionScopeKey;
+  const [syncedScopeKey, setSyncedScopeKey] = useState(questionScopeKey);
   const [closed, setClosed] = useState(false);
-  const [unknownOutcome, setUnknownOutcome] = useState(false);
-  const [checkFirstState, setCheckFirstState] = useState<QuestionCheckFirstState>("idle");
-  const [checkFirstMessage, setCheckFirstMessage] = useState<string | null>(null);
+  const [openNotice, setOpenNotice] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
-  const [checkedItem, setCheckedItem] = useState<ItemOf<"user_question"> | null>(null);
+  const [checkedItem, setCheckedItem] = useState<{
+    readonly scopeKey: string;
+    readonly item: ItemOf<"user_question">;
+  } | null>(null);
+  const [settledScopeKey, setSettledScopeKey] = useState<string | null>(null);
+  const [pendingScopeKey, setPendingScopeKey] = useState<string | null>(null);
 
-  if (syncedRequestId !== item.requestId) {
-    setSyncedRequestId(item.requestId);
+  if (syncedScopeKey !== questionScopeKey) {
+    setSyncedScopeKey(questionScopeKey);
     setClosed(false);
-    setUnknownOutcome(false);
-    setCheckFirstState("idle");
-    setCheckFirstMessage(null);
+    setOpenNotice(null);
     setErrorText(null);
     setCheckedItem(null);
+    setPendingScopeKey(null);
+    setSettledScopeKey(null);
   }
 
   const effectiveItem =
     item.status !== "in_progress"
       ? item
-      : checkedItem && checkedItem.requestId === item.requestId
-        ? checkedItem
+      : checkedItem && checkedItem.scopeKey === questionScopeKey
+        ? checkedItem.item
         : item;
   const payload = useMemo(() => fromUserQuestionItem(effectiveItem), [effectiveItem]);
   const pending = effectiveItem.status === "in_progress";
   const isClosed = closedProp || closed;
+  const unknownOutcome = outcomeEntry !== null;
+  const checkFirstState = outcomeEntry?.state ?? "idle";
+  const checkFirstMessage = unknownOutcome ? outcomeEntry.message : openNotice;
 
   const submit = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: (response: RuntimeResponse) => {
+    mutationFn: ({
+      targetSessionId,
+      targetRequestId,
+      response,
+    }: {
+      targetScopeKey: string;
+      targetSessionId: string;
+      targetRequestId: string;
+      response: RuntimeResponse;
+    }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return client.respond(sessionId, item.requestId, response);
+      return client.respond(targetSessionId, targetRequestId, response);
     },
-    onMutate: () => {
+    onMutate: ({ targetScopeKey }) => {
+      if (currentScopeKeyRef.current !== targetScopeKey) return;
+      setPendingScopeKey(targetScopeKey);
       setErrorText(null);
-      setCheckFirstMessage(null);
+      setOpenNotice(null);
     },
-    onSuccess: () => {
-      patchInboxRequestStatus(queryClient, sessionId, item.requestId, "resolved");
+    onSuccess: (_data, { targetScopeKey, targetSessionId, targetRequestId }) => {
+      clearQuestionOutcome(targetScopeKey);
+      patchInboxRequestStatus(queryClient, targetSessionId, targetRequestId, "resolved");
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
-      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ["session", targetSessionId] });
+      if (currentScopeKeyRef.current === targetScopeKey) {
+        setSettledScopeKey(targetScopeKey);
+      }
     },
-    onError: (e) => {
+    onError: (e, { targetScopeKey, targetSessionId }) => {
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
-      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ["session", targetSessionId] });
       const kind = classifyRespondError(e);
       if (kind === "already_settled" || kind === "turn_not_active") {
-        setClosed(true);
-        setUnknownOutcome(false);
-        setCheckFirstState("idle");
-        setCheckFirstMessage(null);
+        clearQuestionOutcome(targetScopeKey);
+        if (currentScopeKeyRef.current === targetScopeKey) {
+          setClosed(true);
+          setOpenNotice(null);
+        }
         return;
       }
       if (isUncertainQuestionOutcomeError(e)) {
-        setUnknownOutcome(true);
-        setCheckFirstState("idle");
-        setCheckFirstMessage(null);
-        setErrorText(null);
+        markQuestionOutcomeUncertain(targetScopeKey);
+        if (currentScopeKeyRef.current === targetScopeKey) {
+          setErrorText(null);
+          setOpenNotice(null);
+        }
         return;
       }
-      setErrorText(e.message);
+      if (currentScopeKeyRef.current === targetScopeKey) {
+        setErrorText(e.message);
+      }
       toast.error("Couldn't send your answer", { description: e.message });
     },
-    onSettled: () => {
-      inFlightRef.current = false;
+    onSettled: (_data, _error, { targetScopeKey }) => {
+      inFlightSubmitKeysRef.current.delete(targetScopeKey);
+      if (currentScopeKeyRef.current === targetScopeKey) {
+        setPendingScopeKey((prev) => (prev === targetScopeKey ? null : prev));
+      }
     },
   });
 
   const handleCheckFirst = async () => {
-    if (checkInFlightRef.current) return;
-    checkInFlightRef.current = true;
-    setCheckFirstState("checking");
-    setCheckFirstMessage(null);
+    const targetScopeKey = questionScopeKey;
+    const targetSessionId = sessionId;
+    const targetItemId = item.id;
+    const targetRequestId = item.requestId;
+    const generation = beginQuestionOutcomeCheck(targetScopeKey);
+    if (generation === null) return;
+    if (currentScopeKeyRef.current === targetScopeKey) {
+      setOpenNotice(null);
+    }
     try {
       const result = await recheckRespondQuestionOutcome({
         client,
         queryClient,
-        sessionId,
-        itemId: item.id,
-        requestId: item.requestId,
+        sessionId: targetSessionId,
+        itemId: targetItemId,
+        requestId: targetRequestId,
         lang,
       });
       if (result.kind === "settled") {
-        if (result.item) setCheckedItem(result.item);
-        setUnknownOutcome(false);
-        setCheckFirstState("idle");
-        setCheckFirstMessage(null);
+        const cleared = clearQuestionOutcome(targetScopeKey, generation);
+        if (cleared && currentScopeKeyRef.current === targetScopeKey) {
+          if (result.item) {
+            setCheckedItem({ scopeKey: targetScopeKey, item: result.item });
+          }
+          setOpenNotice(null);
+        }
         return;
       }
       if (result.kind === "missing") {
-        setClosed(true);
-        setUnknownOutcome(false);
-        setCheckFirstState("idle");
-        setCheckFirstMessage(null);
+        const cleared = clearQuestionOutcome(targetScopeKey, generation);
+        if (cleared && currentScopeKeyRef.current === targetScopeKey) {
+          setClosed(true);
+          setOpenNotice(null);
+        }
         return;
       }
       if (result.kind === "open") {
-        setUnknownOutcome(false);
-        setCheckFirstState("idle");
-        setCheckFirstMessage(QUESTION_STILL_OPEN_NOTICE);
+        const cleared = clearQuestionOutcome(targetScopeKey, generation);
+        if (cleared && currentScopeKeyRef.current === targetScopeKey) {
+          setOpenNotice(QUESTION_STILL_OPEN_NOTICE);
+        }
         return;
       }
-      setCheckFirstState("error");
-      setCheckFirstMessage(result.message);
+      updateQuestionOutcomeEntry(targetScopeKey, generation, {
+        state: "error",
+        message: result.message,
+      });
     } finally {
-      checkInFlightRef.current = false;
+      endQuestionOutcomeCheck(targetScopeKey);
     }
   };
 
@@ -191,26 +240,29 @@ export function QuestionCard({
     );
   }
 
+  const isBusyForCurrent =
+    pendingScopeKey === questionScopeKey ||
+    settledScopeKey === questionScopeKey ||
+    inFlightSubmitKeysRef.current.has(questionScopeKey);
+
   const sendResponse = (response: RuntimeResponse) => {
-    if (
-      inFlightRef.current ||
-      submit.isPending ||
-      submit.isSuccess ||
-      unknownOutcome ||
-      readOnlyReason ||
-      offline
-    ) {
+    if (isBusyForCurrent || unknownOutcome || readOnlyReason || offline) {
       return;
     }
-    inFlightRef.current = true;
-    submit.mutate(response);
+    inFlightSubmitKeysRef.current.add(questionScopeKey);
+    submit.mutate({
+      targetScopeKey: questionScopeKey,
+      targetSessionId: sessionId,
+      targetRequestId: item.requestId,
+      response,
+    });
   };
 
   return (
     <NaraQuestionDock
       payload={payload}
       mode="standalone"
-      pending={submit.isPending || submit.isSuccess}
+      pending={pendingScopeKey === questionScopeKey || settledScopeKey === questionScopeKey}
       offline={offline}
       disabledReason={readOnlyReason}
       errorText={errorText}

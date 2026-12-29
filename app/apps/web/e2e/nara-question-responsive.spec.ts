@@ -616,6 +616,97 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     expect(pageErrors).toEqual([]);
   });
 
+  test("lost /respond response after real server commit recovers via check-first without resending POST", async ({
+    page,
+  }) => {
+    const isolated = await startE2eServer({
+      env: (base, e2eEnv) => ({
+        ...e2eEnv,
+        AFDESK_TEST: "1",
+        AFDESK_TEST_PROVIDER_BIN: writeCombinedProviderBin(base),
+      }),
+    });
+    try {
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+      const api = makeApi(page, isolated);
+
+      await page.goto(isolated.launchUrl);
+      await api("POST", "/setup/complete", {});
+      const { project } = await api<{ project: { id: string } }>("POST", "/projects", {
+        source: { type: "local", path: isolated.repo },
+      });
+
+      const session = await api<{ status: string; sessionId: string }>("POST", "/sessions", {
+        projectId: project.id,
+        provider: "claude",
+        role: "agent",
+        autonomy: "supervised",
+        purpose: "Docked respond lost-response check-first e2e",
+        input: { text: "ASK_USER_Q_MARKER" },
+      });
+      expect(session.status).toBe("started");
+
+      let respondPostCount = 0;
+      let dropAfterCommit = false;
+      let snapshotRequeryCount = 0;
+
+      await page.routeWebSocket("**/ws", (ws) => {
+        const upstream = ws.connectToServer();
+        ws.onMessage((msg) => {
+          if (!dropAfterCommit) upstream.send(msg);
+        });
+        upstream.onMessage((msg) => {
+          if (!dropAfterCommit) ws.send(msg);
+        });
+        ws.onClose(() => upstream.close());
+        upstream.onClose(() => ws.close());
+      });
+
+      await page.route(`**/api/sessions/${session.sessionId}/snapshot*`, async (route) => {
+        if (dropAfterCommit) {
+          await route.abort("failed");
+          return;
+        }
+        snapshotRequeryCount += 1;
+        await route.continue();
+      });
+
+      await page.route(`**/api/sessions/${session.sessionId}/respond`, async (route) => {
+        respondPostCount += 1;
+        const upstream = await route.fetch();
+        expect(upstream.status()).toBe(200);
+        dropAfterCommit = true;
+        await route.abort("failed");
+      });
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(`${isolated.url}/sessions/${session.sessionId}`);
+
+      await expect(page.getByTestId("nara-question-dock")).toBeVisible({ timeout: 30_000 });
+      await page.getByTestId("question-dock-option-0").click();
+      await page.getByTestId("question-dock-submit").click();
+
+      await expect(page.getByTestId("nara-ask-check-first")).toHaveCount(1, { timeout: 10_000 });
+      await expect(page.getByTestId("question-dock-submit")).toHaveCount(0);
+      await expect(page.getByTestId("question-dock-cancel")).toHaveCount(0);
+      await expect(page.getByTestId("question-dock-stop")).toHaveCount(0);
+      expect(respondPostCount).toBe(1);
+
+      const readsBeforeCheck = snapshotRequeryCount;
+      dropAfterCommit = false;
+      await page.getByTestId("nara-ask-check-first").click();
+
+      await expect(page.getByTestId("nara-question-dock")).toHaveCount(0, { timeout: 30_000 });
+      await expect(page.getByTestId("answered-question-card")).toBeVisible({ timeout: 30_000 });
+      expect(snapshotRequeryCount).toBeGreaterThan(readsBeforeCheck);
+      expect(respondPostCount).toBe(1);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await isolated.stop();
+    }
+  });
+
   test("/new omits home label, phone landscape compacts composer, and mobile search uses 1-row bar", async ({
     page,
   }) => {

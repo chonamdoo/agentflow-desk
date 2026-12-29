@@ -67,9 +67,19 @@ export {
   stripRecommendedLabel,
 } from "./question-dock-model";
 export {
+  beginQuestionOutcomeCheck,
+  clearQuestionOutcome,
+  endQuestionOutcomeCheck,
+  getQuestionOutcomeEntry,
+  markQuestionOutcomeUncertain,
   patchInboxRequestStatus,
+  type QuestionOutcomeEntry,
+  questionOutcomeKey,
   recheckExpressQuestionOutcome,
   recheckRespondQuestionOutcome,
+  resetQuestionOutcomeStoreForTests,
+  updateQuestionOutcomeEntry,
+  useQuestionOutcomeEntry,
 } from "./question-outcome-check";
 export { NaraRow, type NaraRowState } from "./nara-row";
 export { NaraRun, type NaraRunState, type NaraRunSubtask } from "./nara-run";

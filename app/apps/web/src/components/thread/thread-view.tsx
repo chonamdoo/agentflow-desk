@@ -10,13 +10,17 @@ import { SessionComposer } from "@/components/composer/composer";
 import { useLiveSurfaceSession } from "@/components/live-surface/live-surface-mirror";
 import {
   AgentsSheet,
+  beginQuestionOutcomeCheck,
   classifyRespondError,
+  clearQuestionOutcome,
   decisionBlockKey,
+  endQuestionOutcomeCheck,
   formatA2UiMessagesReply,
   fromUserQuestionItem,
   initialSelectionsFromA2Ui,
   isUncertainQuestionOutcomeError,
   LiveActivityPill,
+  markQuestionOutcomeUncertain,
   matchesA2UiExpressReply,
   NaraQuestionClosedNotice,
   NaraQuestionDock,
@@ -25,8 +29,11 @@ import {
   QUESTION_STILL_OPEN_NOTICE,
   type QuestionCheckFirstState,
   type QuestionDockPayload,
+  questionOutcomeKey,
   recheckExpressQuestionOutcome,
   recheckRespondQuestionOutcome,
+  updateQuestionOutcomeEntry,
+  useQuestionOutcomeEntry,
 } from "@/components/nara";
 import type { HomeProjectInterceptDecision } from "@/components/orchestration/home-project-request-controller";
 import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/start-fresh";
@@ -370,26 +377,39 @@ export function ThreadView({
   const awayFromEnd = awayState.sessionId === sessionId && awayState.away;
   const scrollToEndRef = useRef<(() => void) | null>(null);
   const liveSurfaces = useLiveSurfaceSession(sessionId);
+  const [syncedSessionId, setSyncedSessionId] = useState(sessionId);
   const [closedRequestIds, setClosedRequestIds] = useState<ReadonlySet<string>>(new Set());
   const [submittedExpressEntries, setSubmittedExpressEntries] = useState<
     ReadonlyMap<string, { readonly messageId: string; readonly blockId: string }>
   >(() => new Map());
   const [collapsedDockKey, setCollapsedDockKey] = useState<string | null>(null);
-  const [questionError, setQuestionError] = useState<string | null>(null);
-  const [uncertainDock, setUncertainDock] = useState<{
-    readonly dockKey: string;
-    readonly checkState: QuestionCheckFirstState;
-    readonly message: string | null;
-  } | null>(null);
-  const [checkedOpenNotice, setCheckedOpenNotice] = useState<{
-    readonly dockKey: string;
+  const [questionError, setQuestionError] = useState<{
+    readonly scopeKey: string;
     readonly message: string;
   } | null>(null);
-  const questionInFlightRef = useRef(false);
-  const questionCheckInFlightRef = useRef(false);
+  const [checkedOpenNotice, setCheckedOpenNotice] = useState<{
+    readonly scopeKey: string;
+    readonly message: string;
+  } | null>(null);
+  const [pendingQuestionKeys, setPendingQuestionKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const questionInFlightKeysRef = useRef<Set<string>>(new Set());
   const questionFailedIdsRef = useRef<Map<string, { text: string; clientMessageId: string }>>(
     new Map(),
   );
+  const currentSessionIdRef = useRef(sessionId);
+  currentSessionIdRef.current = sessionId;
+
+  if (syncedSessionId !== sessionId) {
+    setSyncedSessionId(sessionId);
+    setClosedRequestIds(new Set());
+    setSubmittedExpressEntries(new Map());
+    setCollapsedDockKey(null);
+    setQuestionError(null);
+    setCheckedOpenNotice(null);
+    setPendingQuestionKeys(new Set());
+  }
   const [scrollSignal, setScrollSignal] = useState(0);
   const followupSender = useFollowupSender({
     sessionId,
@@ -424,6 +444,10 @@ export function ThreadView({
     : activeExpressQuestion
       ? `messages:${activeExpressQuestion.dockKey}`
       : null;
+  const activeScopeKey = activeDockKey ? questionOutcomeKey(sessionId, activeDockKey) : null;
+  const currentScopeKeyRef = useRef(activeScopeKey);
+  currentScopeKeyRef.current = activeScopeKey;
+  const activeOutcomeEntry = useQuestionOutcomeEntry(activeScopeKey);
   const questionExpanded = activeDockKey !== null && collapsedDockKey !== activeDockKey;
   const hiddenDecisionBlocksByMessage = useMemo(() => {
     const map = new Map<string, Set<string>>();
@@ -456,59 +480,85 @@ export function ThreadView({
     !dockedPayload &&
     !pendingQuestionInTimeline;
 
-  const isDockUncertain = activeDockKey !== null && uncertainDock?.dockKey === activeDockKey;
-  const activeCheckFirstState: QuestionCheckFirstState = isDockUncertain
-    ? (uncertainDock?.checkState ?? "idle")
-    : "idle";
+  const isDockUncertain = activeOutcomeEntry !== null;
+  const activeCheckFirstState: QuestionCheckFirstState = activeOutcomeEntry?.state ?? "idle";
   const activeCheckFirstMessage = isDockUncertain
-    ? (uncertainDock?.message ?? null)
-    : activeDockKey !== null && checkedOpenNotice?.dockKey === activeDockKey
+    ? activeOutcomeEntry.message
+    : activeScopeKey !== null && checkedOpenNotice?.scopeKey === activeScopeKey
       ? checkedOpenNotice.message
       : null;
+  const activeQuestionError =
+    !isDockUncertain && activeScopeKey !== null && questionError?.scopeKey === activeScopeKey
+      ? questionError.message
+      : null;
+
+  const setScopePending = (scopeKey: string, pending: boolean) => {
+    setPendingQuestionKeys((prev) => {
+      if (pending && prev.has(scopeKey)) return prev;
+      if (!pending && !prev.has(scopeKey)) return prev;
+      const next = new Set(prev);
+      if (pending) next.add(scopeKey);
+      else next.delete(scopeKey);
+      return next;
+    });
+  };
 
   const respondMutation = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: ({ requestId, response }: { requestId: string; response: RuntimeResponse }) => {
+    mutationFn: ({
+      targetSessionId,
+      requestId,
+      response,
+    }: {
+      targetSessionId: string;
+      targetScopeKey: string;
+      requestId: string;
+      response: RuntimeResponse;
+    }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return client.respond(sessionId, requestId, response);
+      return client.respond(targetSessionId, requestId, response);
     },
-    onMutate: () => {
-      setQuestionError(null);
-      setCheckedOpenNotice(null);
+    onMutate: ({ targetScopeKey }) => {
+      setScopePending(targetScopeKey, true);
+      setQuestionError((prev) => (prev?.scopeKey === targetScopeKey ? null : prev));
+      setCheckedOpenNotice((prev) => (prev?.scopeKey === targetScopeKey ? null : prev));
     },
-    onSuccess: (_data, { requestId }) => {
-      setUncertainDock((prev) => (prev?.dockKey === `respond:${requestId}` ? null : prev));
-      patchInboxRequestStatus(queryClient, sessionId, requestId, "resolved");
+    onSuccess: (_data, { targetSessionId, targetScopeKey, requestId }) => {
+      clearQuestionOutcome(targetScopeKey);
+      patchInboxRequestStatus(queryClient, targetSessionId, requestId, "resolved");
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
-      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
-      setScrollSignal((n) => n + 1);
+      void queryClient.invalidateQueries({ queryKey: ["session", targetSessionId] });
+      if (currentSessionIdRef.current === targetSessionId) {
+        setScrollSignal((n) => n + 1);
+      }
     },
-    onError: (e, { requestId }) => {
+    onError: (e, { targetSessionId, targetScopeKey, requestId }) => {
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
-      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ["session", targetSessionId] });
       const kind = classifyRespondError(e);
       if (kind === "already_settled" || kind === "turn_not_active") {
-        setClosedRequestIds((prev) => new Set(prev).add(requestId));
-        setUncertainDock((prev) => (prev?.dockKey === `respond:${requestId}` ? null : prev));
+        clearQuestionOutcome(targetScopeKey);
+        if (currentSessionIdRef.current === targetSessionId) {
+          setClosedRequestIds((prev) => new Set(prev).add(requestId));
+        }
         return;
       }
       if (isUncertainQuestionOutcomeError(e)) {
-        setUncertainDock({
-          dockKey: `respond:${requestId}`,
-          checkState: "idle",
-          message: null,
-        });
-        setQuestionError(null);
+        markQuestionOutcomeUncertain(targetScopeKey);
+        setQuestionError((prev) => (prev?.scopeKey === targetScopeKey ? null : prev));
         return;
       }
-      setQuestionError(e.message);
+      if (currentScopeKeyRef.current === targetScopeKey) {
+        setQuestionError({ scopeKey: targetScopeKey, message: e.message });
+      }
       toast.error("Couldn't send your answer", { description: e.message });
     },
-    onSettled: () => {
-      questionInFlightRef.current = false;
+    onSettled: (_data, _error, { targetScopeKey }) => {
+      questionInFlightKeysRef.current.delete(targetScopeKey);
+      setScopePending(targetScopeKey, false);
     },
   });
 
@@ -516,9 +566,12 @@ export function ThreadView({
     networkMode: "always",
     retry: false,
     mutationFn: ({
+      targetSessionId,
       text,
       clientMessageId,
     }: {
+      targetSessionId: string;
+      targetScopeKey: string;
       dockKey: string;
       messageId: string;
       blockId: string;
@@ -528,136 +581,171 @@ export function ThreadView({
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return client.sendMessage(sessionId, { text }, "send", { clientMessageId });
+      return client.sendMessage(targetSessionId, { text }, "send", { clientMessageId });
     },
-    onMutate: () => {
-      setQuestionError(null);
-      setCheckedOpenNotice(null);
+    onMutate: ({ targetScopeKey }) => {
+      setScopePending(targetScopeKey, true);
+      setQuestionError((prev) => (prev?.scopeKey === targetScopeKey ? null : prev));
+      setCheckedOpenNotice((prev) => (prev?.scopeKey === targetScopeKey ? null : prev));
     },
-    onSuccess: (_data, { dockKey, messageId, blockId }) => {
-      questionFailedIdsRef.current.delete(dockKey);
-      setUncertainDock((prev) => (prev?.dockKey === `messages:${dockKey}` ? null : prev));
-      useUiStore.getState().setAccountBlocked(sessionId, undefined);
-      setSubmittedExpressEntries((prev) => {
-        const next = new Map(prev);
-        next.set(dockKey, { messageId, blockId });
-        return next;
-      });
-      setScrollSignal((n) => n + 1);
-    },
-    onError: (e, { dockKey, text, clientMessageId }) => {
-      if (shouldPreserveClientMessageIdOnError(e)) {
-        questionFailedIdsRef.current.set(dockKey, { text, clientMessageId });
-      } else {
-        questionFailedIdsRef.current.delete(dockKey);
-      }
-      if (reportAccountUnavailable(queryClient, sessionId, session?.accountId ?? null, e)) return;
-      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
-      if (isUncertainQuestionOutcomeError(e)) {
-        setUncertainDock({
-          dockKey: `messages:${dockKey}`,
-          checkState: "idle",
-          message: null,
+    onSuccess: (_data, { targetSessionId, targetScopeKey, dockKey, messageId, blockId }) => {
+      questionFailedIdsRef.current.delete(targetScopeKey);
+      clearQuestionOutcome(targetScopeKey);
+      useUiStore.getState().setAccountBlocked(targetSessionId, undefined);
+      if (currentSessionIdRef.current === targetSessionId) {
+        setSubmittedExpressEntries((prev) => {
+          const next = new Map(prev);
+          next.set(dockKey, { messageId, blockId });
+          return next;
         });
-        setQuestionError(null);
+        setScrollSignal((n) => n + 1);
+      }
+    },
+    onError: (e, { targetSessionId, targetScopeKey, text, clientMessageId }) => {
+      if (shouldPreserveClientMessageIdOnError(e)) {
+        questionFailedIdsRef.current.set(targetScopeKey, { text, clientMessageId });
+      } else {
+        questionFailedIdsRef.current.delete(targetScopeKey);
+      }
+      if (
+        reportAccountUnavailable(
+          queryClient,
+          targetSessionId,
+          currentSessionIdRef.current === targetSessionId ? (session?.accountId ?? null) : null,
+          e,
+        )
+      ) {
         return;
       }
-      setQuestionError(e.message);
+      void queryClient.invalidateQueries({ queryKey: ["session", targetSessionId] });
+      if (isUncertainQuestionOutcomeError(e)) {
+        markQuestionOutcomeUncertain(targetScopeKey);
+        setQuestionError((prev) => (prev?.scopeKey === targetScopeKey ? null : prev));
+        return;
+      }
+      if (currentScopeKeyRef.current === targetScopeKey) {
+        setQuestionError({ scopeKey: targetScopeKey, message: e.message });
+      }
       toast.error(t("role.sendError"), { description: e.message });
     },
-    onSettled: () => {
-      questionInFlightRef.current = false;
+    onSettled: (_data, _error, { targetScopeKey }) => {
+      questionInFlightKeysRef.current.delete(targetScopeKey);
+      setScopePending(targetScopeKey, false);
     },
   });
 
   const handleCheckFirstQuestion = async () => {
-    if (!activeDockKey || questionCheckInFlightRef.current) return;
-    const targetDockKey = activeDockKey;
-    questionCheckInFlightRef.current = true;
-    setUncertainDock({ dockKey: targetDockKey, checkState: "checking", message: null });
+    if (!activeDockKey || !activeScopeKey) return;
+    const targetSessionId = sessionId;
+    const targetScopeKey = activeScopeKey;
+    const respondTarget = activeRespondQuestion;
+    const expressTarget = activeExpressQuestion;
+    const generation = beginQuestionOutcomeCheck(targetScopeKey);
+    if (generation === null) return;
     try {
-      if (activeRespondQuestion) {
+      if (respondTarget) {
         const result = await recheckRespondQuestionOutcome({
           client,
           queryClient,
-          sessionId,
-          itemId: activeRespondQuestion.id,
-          requestId: activeRespondQuestion.requestId,
+          sessionId: targetSessionId,
+          itemId: respondTarget.id,
+          requestId: respondTarget.requestId,
           lang,
         });
         if (result.kind === "settled") {
-          setUncertainDock((prev) => (prev?.dockKey === targetDockKey ? null : prev));
+          clearQuestionOutcome(targetScopeKey, generation);
           return;
         }
         if (result.kind === "missing") {
-          setClosedRequestIds((prev) => new Set(prev).add(activeRespondQuestion.requestId));
-          setUncertainDock((prev) => (prev?.dockKey === targetDockKey ? null : prev));
+          const cleared = clearQuestionOutcome(targetScopeKey, generation);
+          if (cleared && currentSessionIdRef.current === targetSessionId) {
+            setClosedRequestIds((prev) => new Set(prev).add(respondTarget.requestId));
+          }
           return;
         }
         if (result.kind === "open") {
-          setUncertainDock((prev) => (prev?.dockKey === targetDockKey ? null : prev));
-          setCheckedOpenNotice({ dockKey: targetDockKey, message: QUESTION_STILL_OPEN_NOTICE });
+          const cleared = clearQuestionOutcome(targetScopeKey, generation);
+          if (cleared && currentScopeKeyRef.current === targetScopeKey) {
+            setCheckedOpenNotice({ scopeKey: targetScopeKey, message: QUESTION_STILL_OPEN_NOTICE });
+          }
           return;
         }
-        setUncertainDock({ dockKey: targetDockKey, checkState: "error", message: result.message });
+        updateQuestionOutcomeEntry(targetScopeKey, generation, {
+          state: "error",
+          message: result.message,
+        });
         return;
       }
-      if (activeExpressQuestion) {
+      if (expressTarget) {
         const result = await recheckExpressQuestionOutcome({
           client,
           queryClient,
-          sessionId,
-          messageId: activeExpressQuestion.messageId,
-          payload: activeExpressQuestion.payload,
+          sessionId: targetSessionId,
+          messageId: expressTarget.messageId,
+          payload: expressTarget.payload,
           lang,
         });
         if (result.kind === "settled") {
-          questionFailedIdsRef.current.delete(activeExpressQuestion.dockKey);
-          setUncertainDock((prev) => (prev?.dockKey === targetDockKey ? null : prev));
-          setSubmittedExpressEntries((prev) => {
-            const next = new Map(prev);
-            next.set(activeExpressQuestion.dockKey, {
-              messageId: activeExpressQuestion.messageId,
-              blockId: activeExpressQuestion.blockId,
+          questionFailedIdsRef.current.delete(targetScopeKey);
+          const cleared = clearQuestionOutcome(targetScopeKey, generation);
+          if (cleared && currentSessionIdRef.current === targetSessionId) {
+            setSubmittedExpressEntries((prev) => {
+              const next = new Map(prev);
+              next.set(expressTarget.dockKey, {
+                messageId: expressTarget.messageId,
+                blockId: expressTarget.blockId,
+              });
+              return next;
             });
-            return next;
-          });
-          setScrollSignal((n) => n + 1);
+            setScrollSignal((n) => n + 1);
+          }
           return;
         }
         if (result.kind === "missing") {
-          setUncertainDock({
-            dockKey: targetDockKey,
-            checkState: "error",
+          updateQuestionOutcomeEntry(targetScopeKey, generation, {
+            state: "error",
             message: "대화에서 원래 질문을 찾지 못했어요. 대화 내역을 확인해 주세요.",
           });
           return;
         }
         if (result.kind === "open") {
-          setUncertainDock((prev) => (prev?.dockKey === targetDockKey ? null : prev));
-          setCheckedOpenNotice({ dockKey: targetDockKey, message: QUESTION_STILL_OPEN_NOTICE });
+          const cleared = clearQuestionOutcome(targetScopeKey, generation);
+          if (cleared && currentScopeKeyRef.current === targetScopeKey) {
+            setCheckedOpenNotice({ scopeKey: targetScopeKey, message: QUESTION_STILL_OPEN_NOTICE });
+          }
           return;
         }
-        setUncertainDock({ dockKey: targetDockKey, checkState: "error", message: result.message });
+        updateQuestionOutcomeEntry(targetScopeKey, generation, {
+          state: "error",
+          message: result.message,
+        });
       }
     } finally {
-      questionCheckInFlightRef.current = false;
+      endQuestionOutcomeCheck(targetScopeKey);
     }
   };
 
   const stopMutation = useMutation({
     networkMode: "always",
     retry: false,
-    mutationFn: (requestId: string) => {
+    mutationFn: ({
+      targetSessionId,
+      requestId,
+    }: {
+      targetSessionId: string;
+      requestId: string;
+    }) => {
       if (isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return client.interrupt(sessionId).then(() => requestId);
+      return client.interrupt(targetSessionId).then(() => ({ targetSessionId, requestId }));
     },
-    onSuccess: (requestId) => {
-      setClosedRequestIds((prev) => new Set(prev).add(requestId));
-      setUncertainDock((prev) => (prev?.dockKey === `respond:${requestId}` ? null : prev));
-      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+    onSuccess: ({ targetSessionId, requestId }) => {
+      clearQuestionOutcome(questionOutcomeKey(targetSessionId, `respond:${requestId}`));
+      if (currentSessionIdRef.current === targetSessionId) {
+        setClosedRequestIds((prev) => new Set(prev).add(requestId));
+      }
+      void queryClient.invalidateQueries({ queryKey: ["session", targetSessionId] });
     },
     onError: (e) => {
       toast.error(t("composer.stopError"), { description: e.message });
@@ -864,17 +952,18 @@ export function ThreadView({
               {dockedPayload ? (
                 <div className="nara-question-foot">
                   <NaraQuestionDock
-                    key={activeDockKey ?? `${dockedPayload.via}:${dockedPayload.id}`}
+                    key={activeScopeKey ?? `${dockedPayload.via}:${dockedPayload.id}`}
                     payload={dockedPayload}
                     initialSelections={activeExpressQuestion?.initialSelections}
                     pending={
-                      respondMutation.isPending ||
-                      expressReplyMutation.isPending ||
-                      stopMutation.isPending
+                      (activeScopeKey !== null && pendingQuestionKeys.has(activeScopeKey)) ||
+                      (stopMutation.isPending &&
+                        stopMutation.variables?.targetSessionId === sessionId &&
+                        stopMutation.variables?.requestId === activeRespondQuestion?.requestId)
                     }
                     offline={offline}
                     disabledReason={readOnlyReason}
-                    errorText={questionError}
+                    errorText={activeQuestionError}
                     unknownOutcome={isDockUncertain}
                     checkFirstState={activeCheckFirstState}
                     checkFirstMessage={activeCheckFirstMessage}
@@ -883,11 +972,14 @@ export function ThreadView({
                       setCollapsedDockKey(expanded ? null : activeDockKey)
                     }
                     onCancel={
-                      activeRespondQuestion?.mcpServer
+                      activeRespondQuestion?.mcpServer && activeScopeKey
                         ? () => {
-                            if (questionInFlightRef.current || isDockUncertain) return;
-                            questionInFlightRef.current = true;
+                            if (questionInFlightKeysRef.current.has(activeScopeKey) || isDockUncertain)
+                              return;
+                            questionInFlightKeysRef.current.add(activeScopeKey);
                             respondMutation.mutate({
+                              targetSessionId: sessionId,
+                              targetScopeKey: activeScopeKey,
                               requestId: activeRespondQuestion.requestId,
                               response: { kind: "cancel" },
                             });
@@ -898,15 +990,21 @@ export function ThreadView({
                       activeRespondQuestion
                         ? () => {
                             if (isDockUncertain) return;
-                            stopMutation.mutate(activeRespondQuestion.requestId);
+                            stopMutation.mutate({
+                              targetSessionId: sessionId,
+                              requestId: activeRespondQuestion.requestId,
+                            });
                           }
                         : undefined
                     }
                     onSubmit={(answers) => {
-                      if (questionInFlightRef.current || isDockUncertain) return;
+                      if (!activeScopeKey || questionInFlightKeysRef.current.has(activeScopeKey) || isDockUncertain)
+                        return;
                       if (activeRespondQuestion) {
-                        questionInFlightRef.current = true;
+                        questionInFlightKeysRef.current.add(activeScopeKey);
                         respondMutation.mutate({
+                          targetSessionId: sessionId,
+                          targetScopeKey: activeScopeKey,
                           requestId: activeRespondQuestion.requestId,
                           response: { kind: "answer", answers },
                         });
@@ -918,15 +1016,15 @@ export function ThreadView({
                           answers,
                         );
                         if (!text.trim()) return;
-                        const prev = questionFailedIdsRef.current.get(
-                          activeExpressQuestion.dockKey,
-                        );
+                        const prev = questionFailedIdsRef.current.get(activeScopeKey);
                         const clientMessageId =
                           prev && prev.text === text
                             ? prev.clientMessageId
                             : createClientMessageId();
-                        questionInFlightRef.current = true;
+                        questionInFlightKeysRef.current.add(activeScopeKey);
                         expressReplyMutation.mutate({
+                          targetSessionId: sessionId,
+                          targetScopeKey: activeScopeKey,
                           dockKey: activeExpressQuestion.dockKey,
                           messageId: activeExpressQuestion.messageId,
                           blockId: activeExpressQuestion.blockId,

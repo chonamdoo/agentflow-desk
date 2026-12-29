@@ -5,7 +5,9 @@ import type {
   SessionSnapshot,
   Snapshot,
 } from "@codeden/contracts";
+import { QueryObserver } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   evaluateExpressReplyInSnapshots,
@@ -16,6 +18,9 @@ import {
   QUESTION_CHECKING_NOTICE,
   QUESTION_STILL_OPEN_NOTICE,
   QUESTION_UNKNOWN_OUTCOME_NOTICE,
+  recheckExpressQuestionOutcome,
+  recheckRespondQuestionOutcome,
+  resetQuestionOutcomeStoreForTests,
 } from "@/components/nara";
 import { QuestionCard } from "@/components/thread/cards/question-card";
 import { ThreadView } from "@/components/thread/thread-view";
@@ -173,6 +178,7 @@ function stubViewportObservers() {
 
 afterEach(() => {
   cleanup();
+  resetQuestionOutcomeStoreForTests();
   useConnectionStore.setState({ viewOnly: false, disconnected: false });
   useLayoutStore.setState({ childThread: null });
   useTranscriptsStore.setState({ byId: {} });
@@ -374,9 +380,243 @@ describe("QuestionCard uncertain outcome check-first flow", () => {
     expect(screen.queryByTestId("nara-ask-check-first")).toBeNull();
     expect(screen.getByTestId("question-dock-submit")).toBeTruthy();
   });
+
+  it("resets submit success lock across requestId changes and ignores stale check errors", async () => {
+    const first = makeQuestionItem({ id: "q-1", requestId: "req-1" });
+    const second = makeQuestionItem({ id: "q-2", requestId: "req-2" });
+    const third = makeQuestionItem({ id: "q-3", requestId: "req-3" });
+    const client = createMockClient();
+    const respond = vi.spyOn(client, "respond").mockResolvedValueOnce(undefined);
+    let setCurrentItem: (next: ItemOf<"user_question">) => void = () => {};
+    function Harness() {
+      const [current, setCurrent] = useState(first);
+      setCurrentItem = setCurrent;
+      return <QuestionCard item={current} sessionId="s-reuse" />;
+    }
+    renderWithClient(<Harness />, client);
+
+    fireEvent.click(screen.getByTestId("question-dock-option-0"));
+    fireEvent.click(screen.getByTestId("question-dock-submit"));
+    await waitFor(() => {
+      expect(respond).toHaveBeenCalledTimes(1);
+    });
+
+    act(() => setCurrentItem(second));
+    const submitSecond = screen.getByTestId("question-dock-submit") as HTMLButtonElement;
+    fireEvent.click(screen.getByTestId("question-dock-option-0"));
+    expect(submitSecond.disabled).toBe(false);
+
+    respond.mockRejectedValueOnce(new ApiRequestError(0, "network", "Drop 2"));
+    fireEvent.click(submitSecond);
+    await waitFor(() => {
+      expect(screen.getByTestId("nara-ask-check-first")).toBeTruthy();
+    });
+
+    const gateSecond = Promise.withResolvers<SessionSnapshot>();
+    const getSnap = vi
+      .spyOn(client, "getSessionSnapshot")
+      .mockImplementationOnce(() => gateSecond.promise);
+    fireEvent.click(screen.getByTestId("nara-ask-check-first"));
+    await waitFor(() => {
+      expect(getSnap).toHaveBeenCalledTimes(1);
+    });
+
+    act(() => setCurrentItem(third));
+    expect(screen.getByTestId("question-dock-submit")).toBeTruthy();
+    expect(screen.queryByTestId("nara-ask-check-first")).toBeNull();
+
+    await act(async () => {
+      gateSecond.reject(new ApiRequestError(503, "http_error", "Late error for req-2"));
+    });
+    expect(screen.getByTestId("question-dock-submit")).toBeTruthy();
+    expect(screen.queryByTestId("nara-ask-check-first")).toBeNull();
+    expect(screen.queryByTestId("question-dock-closed")).toBeNull();
+  });
+
+  it("falls back to targeted item snapshot lookup when active cache misses an off-window question", async () => {
+    const targetItem = makeQuestionItem({ id: "q-old", requestId: "req-old" });
+    const activeOnlySnap = makeSessionSnapshot("s-window", "th-w", []);
+    const targetedSnap = makeSessionSnapshot("s-window", "th-w", [targetItem]);
+    const client = createMockClient();
+    const getSnap = vi.spyOn(client, "getSessionSnapshot").mockResolvedValueOnce(targetedSnap);
+
+    useTranscriptsStore.getState().load(activeOnlySnap);
+    const { queryClient } = renderWithClient(<div />, client);
+    queryClient.setQueryData(["session", "s-window", 20, null], activeOnlySnap);
+    const obs = new QueryObserver(queryClient, {
+      queryKey: ["session", "s-window", 20, null],
+      queryFn: async () => activeOnlySnap,
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const unsubscribe = obs.subscribe(() => {});
+    try {
+      const res = await recheckRespondQuestionOutcome({
+        client,
+        queryClient,
+        sessionId: "s-window",
+        itemId: "q-old",
+        requestId: "req-old",
+        lang: "ko",
+      });
+      expect(res.kind).toBe("open");
+      expect(getSnap).toHaveBeenCalledWith("s-window", {
+        turns: 20,
+        countEarlier: false,
+        item: "q-old",
+      });
+      expect(useTranscriptsStore.getState().byId["s-window"]?.items["q-old"]).toBeTruthy();
+    } finally {
+      unsubscribe();
+    }
+
+    const cardItem: Item = {
+      id: "a-old-express",
+      kind: "assistant_message",
+      status: "completed",
+      text: "이전 턴 질문",
+      genuiBlocks: [
+        {
+          blockId: "b-old",
+          fenceIndex: 0,
+          block: { kind: "choice_list", title: "배포 확인", options: [] },
+          a2ui: EXPRESS_CARD as unknown as AssistantGenuiBlock["a2ui"],
+        },
+      ],
+    };
+    const activeWithReply = makeSessionSnapshot("s-exp-win", "th-ew", [
+      {
+        id: "u-late-reply",
+        kind: "user_message",
+        status: "completed",
+        input: { text: "배포 확인\n어떻게 진행할까요?: 배포 진행", attachments: [] },
+      },
+    ]);
+    const targetedExpress = {
+      ...makeSessionSnapshot("s-exp-win", "th-ew", []),
+      focused: {
+        threads: activeWithReply.threads,
+        turns: activeWithReply.turns,
+        items: [
+          {
+            sessionId: "s-exp-win",
+            threadId: "th-ew",
+            turnId: "t-1",
+            position: 0,
+            createdAt: "2026-12-29T05:00:00.000Z",
+            updatedAt: "2026-12-29T05:00:00.000Z",
+            item: cardItem,
+          },
+        ],
+      },
+    };
+    getSnap.mockResolvedValueOnce(targetedExpress);
+    queryClient.setQueryData(["session", "s-exp-win", 20, null], activeWithReply);
+    const expObs = new QueryObserver(queryClient, {
+      queryKey: ["session", "s-exp-win", 20, null],
+      queryFn: async () => activeWithReply,
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const unsubExp = expObs.subscribe(() => {});
+    try {
+      const parsed = parseA2UiExpressQuestionCard(EXPRESS_CARD);
+      if (!parsed) throw new Error("Expected parsed Express card");
+      const expressRes = await recheckExpressQuestionOutcome({
+        client,
+        queryClient,
+        sessionId: "s-exp-win",
+        messageId: "a-old-express",
+        payload: parsed,
+        lang: "ko",
+      });
+      expect(expressRes.kind).toBe("settled");
+    } finally {
+      unsubExp();
+    }
+  });
 });
 
 describe("ThreadView docked question uncertain outcome check-first flow", () => {
+  it("preserves uncertain outcome when navigating away to another session and back", async () => {
+    const restoreObservers = stubViewportObservers();
+    try {
+      const baseClient = createMockClient();
+      const baseSnap = await baseClient.getSnapshot();
+      const sA = makeSession({
+        id: "s-nav-a",
+        projectId: baseSnap.projects[0]?.id ?? "p-storefront",
+        role: "agent",
+        status: "waiting",
+        provider: "codex",
+        purpose: "Session A uncertain",
+        workKey: "issue:s-nav-a",
+        rootThreadId: "th-nav-a",
+      });
+      const sB = makeSession({
+        id: "s-nav-b",
+        projectId: baseSnap.projects[0]?.id ?? "p-storefront",
+        role: "agent",
+        status: "waiting",
+        provider: "codex",
+        purpose: "Session B clean",
+        workKey: "issue:s-nav-b",
+        rootThreadId: "th-nav-b",
+      });
+      const qA = makeQuestionItem({ id: "qa", requestId: "req-nav-a" });
+      const qB = makeQuestionItem({ id: "qb", requestId: "req-nav-b" });
+      const snapA = makeSessionSnapshot("s-nav-a", "th-nav-a", [qA], sA);
+      const snapB = makeSessionSnapshot("s-nav-b", "th-nav-b", [qB], sB);
+      let failAReads = false;
+
+      const client = {
+        ...baseClient,
+        getSnapshot: async (): Promise<Snapshot> => ({
+          ...baseSnap,
+          sessions: [sA, sB, ...baseSnap.sessions],
+        }),
+        getSessionSnapshot: vi.fn(async (sid: string) => {
+          if (sid === "s-nav-a") {
+            if (failAReads) throw new ApiRequestError(0, "network", "Still down");
+            return snapA;
+          }
+          return snapB;
+        }),
+        respond: vi.fn(async () => {
+          failAReads = true;
+          throw new ApiRequestError(0, "network", "Drop A");
+        }),
+      };
+
+      let setSid: (next: string) => void = () => {};
+      function NavHarness() {
+        const [sid, setSessionId] = useState("s-nav-a");
+        setSid = setSessionId;
+        return <ThreadView sessionId={sid} />;
+      }
+      renderWithClient(<NavHarness />, client);
+      await waitFor(() => {
+        expect(screen.getByTestId("nara-question-dock")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByTestId("question-dock-option-0"));
+      fireEvent.click(screen.getByTestId("question-dock-submit"));
+      await waitFor(() => {
+        expect(screen.getByTestId("nara-ask-check-first")).toBeTruthy();
+      });
+
+      act(() => setSid("s-nav-b"));
+      await waitFor(() => {
+        expect(screen.getByTestId("question-dock-submit")).toBeTruthy();
+      });
+      expect(screen.queryByTestId("nara-ask-check-first")).toBeNull();
+
+      act(() => setSid("s-nav-a"));
+      await waitFor(() => {
+        expect(screen.getByTestId("nara-ask-check-first")).toBeTruthy();
+      });
+      expect(screen.queryByTestId("question-dock-submit")).toBeNull();
+    } finally {
+      restoreObservers();
+    }
+  });
   it("requeries real docked /respond question at 390px phone viewport without resending mutation", async () => {
     const restoreObservers = stubViewportObservers();
     try {
