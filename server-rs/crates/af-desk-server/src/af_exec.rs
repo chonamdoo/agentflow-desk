@@ -428,7 +428,7 @@ async fn read_state_root_stdout_bounded<R: tokio::io::AsyncRead + Unpin>(
 }
 
 async fn probe_state_root_once(
-    home_dir: &Path,
+    #[cfg(any(test, feature = "test-support"))] home_dir: &Path,
     af_exe: &Path,
     cwd: &Path,
     isolation_active: bool,
@@ -543,6 +543,7 @@ async fn probe_state_root_from_af(
     isolation_active: bool,
 ) -> Result<PathBuf, AfInvokeError> {
     if let Ok(path) = probe_state_root_once(
+        #[cfg(any(test, feature = "test-support"))]
         home_dir,
         first_exe,
         cwd,
@@ -555,6 +556,7 @@ async fn probe_state_root_from_af(
     }
     let retry_exe = resolve_af_executable_with_env(home_dir, None, af_bin_env, state_root_env)?;
     probe_state_root_once(
+        #[cfg(any(test, feature = "test-support"))]
         home_dir,
         &retry_exe,
         cwd,
@@ -822,6 +824,17 @@ pub fn resolve_af_executable_with_default_xdg(
         af_bin_env.as_deref(),
         effective_state_root_env.as_deref(),
     )
+}
+
+pub fn read_effective_af_state_root(_home_dir: &Path) -> Option<String> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(test_root) = test_af_state_root_env(_home_dir) {
+        return Some(test_root);
+    }
+    std::env::var("AGENT_FLOW_STATE_ROOT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 pub fn read_effective_af_env(

@@ -265,5 +265,31 @@ async fn desk_records_a_queued_start_again_when_the_cap_was_lowered() {
         }),
         "expected at least one af start call: {calls:?}"
     );
+    let forbidden_root = env::var_os("AGENT_FLOW_STATE_ROOT")
+        .map(PathBuf::from)
+        .map(|p| p.display().to_string());
+    assert!(
+        calls.iter().all(|call| {
+            let Some(argv) = call["argv"].as_array() else {
+                return false;
+            };
+            let has_forbidden_root = forbidden_root.as_deref().is_some_and(|root| {
+                argv.iter()
+                    .filter_map(Value::as_str)
+                    .any(|arg| arg.contains(root))
+            });
+            let is_external_scope_exec = argv.windows(2).any(|w| w[0] == "scope" && w[1] == "exec")
+                && argv
+                    .iter()
+                    .position(|a| a == "--")
+                    .and_then(|idx| argv.get(idx + 1))
+                    .and_then(Value::as_str)
+                    .is_some_and(|cmd| {
+                        Path::new(cmd).is_absolute() && !Path::new(cmd).starts_with(&repo.h.root)
+                    });
+            !has_forbidden_root && !is_external_scope_exec
+        }),
+        "af argv leaked external state root or provider path: {calls:?}"
+    );
     repo.h.shutdown().await;
 }

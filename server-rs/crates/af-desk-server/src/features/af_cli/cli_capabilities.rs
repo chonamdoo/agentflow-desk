@@ -130,6 +130,7 @@ pub(crate) trait AfProbeRunner: Send + Sync {
 
 #[derive(Default)]
 pub(crate) struct ProcessAfProbeRunner {
+    #[cfg(any(test, feature = "test-support"))]
     data_dir: Option<PathBuf>,
 }
 
@@ -320,6 +321,7 @@ pub(crate) struct ProbeRequest<'a> {
 impl AfCliCapabilityProbe {
     pub fn new(data_dir: Option<PathBuf>) -> Self {
         let runner = Arc::new(ProcessAfProbeRunner {
+            #[cfg(any(test, feature = "test-support"))]
             data_dir: data_dir.clone(),
         });
         Self::with_runner(data_dir, runner)

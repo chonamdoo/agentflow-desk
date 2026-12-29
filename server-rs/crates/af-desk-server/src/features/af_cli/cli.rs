@@ -39,7 +39,7 @@ pub use crate::af_exec::{
 };
 use crate::af_exec::{
     AfLaunch, append_af_call_audit, default_xdg_af_state_root_if_locked, is_secret_start_refusal,
-    read_effective_af_env, read_env_var_opt, redact_error_message, resolve_af_launch,
+    read_effective_af_env, redact_error_message, resolve_af_launch,
     resolve_explicit_state_root_with_env, run_af_with_launch, verify_locked_executable,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -1480,9 +1480,7 @@ async fn handle_af_act(ctx: &AfHttpContext<'_>, body: &Value) -> Response<Full<B
             ctx.skip_csp,
         );
     };
-    let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let machine_state_root = crate::af_exec::read_effective_af_state_root(ctx.data_dir);
     let reader = ProjectionReader::for_data_dir(ctx.data_dir);
     let Some(run_json) =
         reader.lookup_run_board_json(project, run_id, machine_state_root.as_deref())
@@ -2677,8 +2675,7 @@ pub async fn resolve_locked_provider_executable_for_cwd(
     publish_credential: Option<&PublishCredentialHandle>,
     provider: SupportedProvider,
 ) -> Result<PathBuf, AfInvokeError> {
-    let af_bin_env = read_env_var_opt("AF_BIN", "tools_lock_invalid")?;
-    let state_root_env = read_env_var_opt("AGENT_FLOW_STATE_ROOT", "state_root_resolution_failed")?;
+    let (af_bin_env, state_root_env) = read_effective_af_env(home_dir, state_root_hint)?;
     resolve_locked_provider_executable_with_env(
         home_dir,
         cwd,
