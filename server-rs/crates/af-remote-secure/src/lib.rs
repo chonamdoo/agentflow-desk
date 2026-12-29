@@ -5,6 +5,7 @@ pub mod enrollment;
 pub mod error;
 pub mod handshake;
 pub mod identity;
+pub mod paired_bot;
 pub mod resume;
 pub mod transport;
 
@@ -27,6 +28,10 @@ pub use handshake::{
 pub use identity::{
     DeviceAllowlist, HostPin, IdentityKeypair, IdentityPublicKey, NoiseStaticKeypair,
     PairedDeviceRecord, auth_signing_transcript, resume_signing_transcript,
+};
+pub use paired_bot::{
+    IssuedPairingCode, PairedBotConfig, PairedBotError, PairedBotRegistry, PairedBotSecret,
+    PairedBotTokenPair, PairedBotTransport,
 };
 pub use resume::{
     CursorState, HandoverCoordinator, MAX_CONSUMED_TICKETS, ResumptionTicketIssuer,
