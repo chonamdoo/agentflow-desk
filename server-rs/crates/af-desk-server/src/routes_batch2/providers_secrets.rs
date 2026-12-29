@@ -4362,9 +4362,9 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
     } else {
         raw_isolation_status
     };
-    let (identity_source, identity_subject, identity_org) =
+    let (identity_source, identity_subject, identity_org, account_email) =
         if is_subscription_cli && !account_caps.identity_verification {
-            ("none", None, None)
+            ("none", None, None, None)
         } else {
             (
                 stored
@@ -4372,6 +4372,7 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
                     .unwrap_or("none"),
                 stored.and_then(|s| s.identity_subject.as_deref()),
                 stored.and_then(|s| s.identity_org.as_deref()),
+                account_email,
             )
         };
     let failure_class = stored.and_then(|s| s.failure_class.as_deref());
@@ -9662,6 +9663,7 @@ exit 1
             "agy-stale".to_string(),
             super::AccountProbeSnapshot {
                 auth_state: "unknown".to_string(),
+                account_email: Some("stale@example.test".to_string()),
                 verification_state: Some("verified".to_string()),
                 isolation_status: Some("isolated_verified".to_string()),
                 identity_source: Some("cli_status".to_string()),
@@ -9675,6 +9677,7 @@ exit 1
             "agy-host-stale".to_string(),
             super::AccountProbeSnapshot {
                 auth_state: "ready".to_string(),
+                account_email: Some("host@example.test".to_string()),
                 verification_state: Some("verified".to_string()),
                 isolation_status: Some("host_shared".to_string()),
                 identity_source: Some("cli_status".to_string()),
@@ -9716,6 +9719,7 @@ exit 1
         assert_eq!(wrapped["status"]["identitySource"], "none");
         assert!(wrapped["status"]["identitySubject"].is_null());
         assert!(wrapped["status"]["identityOrg"].is_null());
+        assert!(wrapped["status"]["accountEmail"].is_null());
         assert_eq!(
             wrapped["accountCapabilities"]["isolatedMultiProfile"],
             false
@@ -9744,6 +9748,7 @@ exit 1
         assert_eq!(wrapped_host["status"]["identitySource"], "none");
         assert!(wrapped_host["status"]["identitySubject"].is_null());
         assert!(wrapped_host["status"]["identityOrg"].is_null());
+        assert!(wrapped_host["status"]["accountEmail"].is_null());
 
         let unprobed = json!({
             "id": "agy-unprobed",
