@@ -1077,7 +1077,12 @@ impl TurnLauncher for GrokAdapter {
         {
             let _ = append_leader_socket(&mut args, Some(Path::new(grok_home)));
         }
-        let prompt = frame_prompt(request.prompt, None, handoff_context);
+        let effective_prompt = crate::chat_attachments::append_attachments_prompt_block(
+            request.prompt,
+            handoff_context,
+            request.attachments,
+        );
+        let prompt = frame_prompt(&effective_prompt, None, handoff_context);
         args.push("-p".to_string());
         TurnTransport::OneShotCli {
             spawn: ProcessSpec {
@@ -1772,6 +1777,7 @@ mod tests {
             extra: std::collections::BTreeMap::new(),
             remove: Vec::new(),
             subscription_only: false,
+            clear_env: false,
         };
         let models = GrokAdapter
             .discover(&DiscoveryContext {
@@ -2275,6 +2281,7 @@ esac
             extra: env_long,
             remove: Vec::new(),
             subscription_only: true,
+            clear_env: false,
         };
         let models_long = GrokAdapter
             .discover(&DiscoveryContext {

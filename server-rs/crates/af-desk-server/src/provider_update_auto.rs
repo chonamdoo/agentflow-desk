@@ -1140,6 +1140,8 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
                     extra: BTreeMap::new(),
                     remove: Vec::new(),
                     subscription_only: false,
+                    #[cfg(any(test, feature = "test-support"))]
+                    clear_env: false,
                 };
                 let ctx = DiscoveryContext {
                     bin_path: &bin_path,

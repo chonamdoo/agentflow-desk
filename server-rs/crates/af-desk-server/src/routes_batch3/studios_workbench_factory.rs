@@ -11301,7 +11301,6 @@ mod workbench_conflict_commit_tests {
         use af_desk_db::{DeskDb, UsageInitiatorKind};
         use http::Method;
         use http_body_util::BodyExt;
-        use std::process::Command;
 
         let base = std::env::temp_dir().join(format!(
             "af-risk-briefing-diff-{}",
@@ -11311,7 +11310,7 @@ mod workbench_conflict_commit_tests {
         fs::create_dir_all(repo.join("migrations")).expect("mkdir migrations");
         fs::create_dir_all(repo.join(".agentflow")).expect("mkdir .agentflow");
         let run_git = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = crate::git_env::git_std_command()
                 .args(args)
                 .current_dir(&repo)
                 .env("GIT_AUTHOR_NAME", "t")
@@ -11918,7 +11917,6 @@ mod workbench_conflict_commit_tests {
         use http::Method;
         use http_body_util::BodyExt;
         use std::os::unix::fs::symlink;
-        use std::process::Command;
 
         let base = std::env::temp_dir().join(format!(
             "af-risk-briefing-symlink-{}",
@@ -11927,7 +11925,7 @@ mod workbench_conflict_commit_tests {
         let repo = base.join("repo");
         fs::create_dir_all(&repo).expect("mkdir repo");
         let run_git = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = crate::git_env::git_std_command()
                 .args(args)
                 .current_dir(&repo)
                 .env("GIT_AUTHOR_NAME", "t")
@@ -12024,7 +12022,6 @@ mod workbench_conflict_commit_tests {
         use af_desk_db::{DeskDb, UsageInitiatorKind};
         use http::Method;
         use http_body_util::BodyExt;
-        use std::process::Command;
 
         let base = std::env::temp_dir().join(format!(
             "af-risk-briefing-hist-{}",
@@ -12034,7 +12031,7 @@ mod workbench_conflict_commit_tests {
         let app = mono.join("app");
         fs::create_dir_all(&app).expect("mkdir app");
         let run_git = |args: &[&str]| {
-            let out = Command::new("git")
+            let out = crate::git_env::git_std_command()
                 .args(args)
                 .current_dir(&mono)
                 .env("GIT_AUTHOR_NAME", "t")

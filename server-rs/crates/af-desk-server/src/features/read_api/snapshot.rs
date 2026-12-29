@@ -737,16 +737,15 @@ mod tests {
         std::fs::set_permissions(&claude_bin, perms).expect("chmod");
 
         let cache = Arc::new(
-            crate::model_discovery::ModelDiscoveryCache::new_with_isolation(
-                Some(&data_dir),
-                Some(home),
-                Some(bin_dir.display().to_string()),
-                false,
+            crate::model_discovery::ModelDiscoveryCache::new_with_isolated_live_enabled(
+                &data_dir, home, &bin_dir,
             ),
         );
         let (_, first_hit) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
         assert!(!first_hit);
         assert!(!log_path.exists());
+        let (_, warm_hit) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
+        assert!(warm_hit);
 
         let matched = fast_304_cli_matches(Some(&cache), &data_dir, &[], "stale-expected-fp");
         assert!(!matched);

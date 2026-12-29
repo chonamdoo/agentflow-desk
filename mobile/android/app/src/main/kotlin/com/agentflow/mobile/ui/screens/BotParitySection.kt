@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -37,10 +38,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -60,6 +64,10 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.components.nara.clampScrollContentWidthDp
+import com.agentflow.mobile.core.designsystem.components.nara.computeTableColumnLayout
+import com.agentflow.mobile.core.designsystem.components.nara.computeTotalTableWidth
+import com.agentflow.mobile.core.designsystem.components.nara.resolveTableColumnCount
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -511,69 +519,155 @@ private fun HtmlPreviewNodeView(node: HtmlPreviewNode) {
                 )
             }
         }
-        is HtmlPreviewNode.Table -> Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
-            val caption = node.caption
-            if (!caption.isNullOrBlank()) {
-                Text(
-                    text = caption,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = tokens.fg3,
-                )
-            }
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .border(AgentFlowBorder.hairline, tokens.line, RoundedCornerShape(AgentFlowRadius.sm))
-                    .testTag("html-result-table-scroll"),
-            ) {
-                if (node.headers.isNotEmpty()) {
-                    Row(modifier = Modifier.background(tokens.s2)) {
-                        node.headers.forEach { header ->
-                            Text(
-                                text = header,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = tokens.fg3,
-                                modifier = Modifier
-                                    .widthIn(min = 88.dp)
-                                    .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
-                            )
-                        }
-                    }
-                    HorizontalDivider(color = tokens.line)
-                }
-                node.rows.forEachIndexed { rowIdx, row ->
-                    Row {
-                        row.forEachIndexed { colIdx, cell ->
-                            Text(
-                                text = cell,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = if (colIdx == 0 && node.headers.isNotEmpty()) {
-                                    FontWeight.Medium
-                                } else {
-                                    FontWeight.Normal
-                                },
-                                color = if (colIdx == 0 && node.headers.isNotEmpty()) {
-                                    tokens.fg
-                                } else {
-                                    tokens.fg2
-                                },
-                                modifier = Modifier
-                                    .widthIn(min = 88.dp)
-                                    .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
-                            )
-                        }
-                    }
-                    if (rowIdx < node.rows.lastIndex) {
-                        HorizontalDivider(color = tokens.line)
-                    }
-                }
-            }
-        }
+        is HtmlPreviewNode.Table -> HtmlPreviewTable(node = node)
         HtmlPreviewNode.Divider -> {
             Spacer(modifier = Modifier.height(AgentFlowSpacing.s1u))
             HorizontalDivider(color = tokens.line)
+        }
+    }
+}
+
+@Composable
+private fun HtmlPreviewTable(node: HtmlPreviewNode.Table) {
+    val tokens = AgentFlowTokens.colors
+    val tableShape = RoundedCornerShape(AgentFlowRadius.md)
+    val headerStyle = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+    val firstColStyle = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium)
+    val cellStyle = MaterialTheme.typography.bodySmall
+    val cellHorizontalPadding = AgentFlowSpacing.s2u
+    val minColWidth = AgentFlowSpacing.s9u
+    val maxColWidth = AgentFlowSpacing.s9u * 3
+    val colCount = resolveTableColumnCount(node.headers.size, 0, node.rows)
+
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+        val caption = node.caption
+        if (!caption.isNullOrBlank()) {
+            Text(
+                text = caption,
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.fg3,
+            )
+        }
+        if (colCount == 0) return@Column
+        val density = LocalDensity.current
+        val cellPaddingTotal = remember(density, cellHorizontalPadding) {
+            with(density) { (cellHorizontalPadding.roundToPx() * 2).toDp() }
+        }
+        val textMeasurer = rememberTextMeasurer()
+        val columnWidths = remember(
+            node.headers,
+            node.rows,
+            colCount,
+            density,
+            textMeasurer,
+            headerStyle,
+            firstColStyle,
+        ) {
+            computeTableColumnLayout(
+                headers = node.headers,
+                rows = node.rows,
+                columnCount = colCount,
+                minColWidth = minColWidth,
+                trailingPadding = cellPaddingTotal,
+                maxColWidth = maxColWidth,
+                measureHeaderWidth = { text ->
+                    with(density) {
+                        textMeasurer.measure(text, style = headerStyle, softWrap = false).size.width.toDp()
+                    }
+                },
+                measureCellWidth = { text ->
+                    with(density) {
+                        textMeasurer.measure(text, style = firstColStyle, softWrap = false).size.width.toDp()
+                    }
+                },
+            ).widths.map { width ->
+                with(density) { width.roundToPx().toDp() }
+            }
+        }
+        val naturalTableWidth = remember(columnWidths) {
+            computeTotalTableWidth(
+                columnWidths = columnWidths,
+                columnGap = AgentFlowSpacing.zero,
+                horizontalPadding = AgentFlowSpacing.zero,
+            )
+        }
+        val scrollState = rememberScrollState()
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(tableShape)
+                .border(AgentFlowBorder.hairline, tokens.line, tableShape),
+        ) {
+            val tableWidth = clampScrollContentWidthDp(
+                desiredWidth = naturalTableWidth,
+                minWidth = maxWidth,
+                density = density,
+            )
+            val displayColumnWidths = remember(columnWidths, tableWidth, density) {
+                with(density) {
+                    val naturalPx = columnWidths.map { it.roundToPx() }
+                    val targetPx = tableWidth.roundToPx()
+                    val extraPx = targetPx - naturalPx.sum()
+                    if (extraPx <= 0 || naturalPx.isEmpty()) {
+                        columnWidths
+                    } else {
+                        val baseShare = extraPx / naturalPx.size
+                        val remainder = extraPx % naturalPx.size
+                        naturalPx.mapIndexed { idx, basePx ->
+                            (basePx + baseShare + if (idx < remainder) 1 else 0).toDp()
+                        }
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(scrollState)
+                    .testTag("html-result-table-scroll"),
+            ) {
+                Column(modifier = Modifier.width(tableWidth)) {
+                    if (node.headers.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(tokens.s2)
+                                .testTag("html-result-table-header"),
+                        ) {
+                            (0 until colCount).forEach { colIdx ->
+                                Text(
+                                    text = node.headers.getOrNull(colIdx).orEmpty(),
+                                    style = headerStyle,
+                                    color = tokens.fg3,
+                                    modifier = Modifier
+                                        .width(displayColumnWidths[colIdx])
+                                        .padding(horizontal = cellHorizontalPadding, vertical = AgentFlowSpacing.s1u),
+                                )
+                            }
+                        }
+                        if (node.rows.isNotEmpty()) {
+                            HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+                        }
+                    }
+                    node.rows.forEachIndexed { rowIdx, row ->
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            (0 until colCount).forEach { colIdx ->
+                                val isRowHeader = colIdx == 0 && node.headers.isNotEmpty()
+                                Text(
+                                    text = row.getOrNull(colIdx).orEmpty(),
+                                    style = if (isRowHeader) firstColStyle else cellStyle,
+                                    color = if (isRowHeader) tokens.fg else tokens.fg2,
+                                    modifier = Modifier
+                                        .width(displayColumnWidths[colIdx])
+                                        .padding(horizontal = cellHorizontalPadding, vertical = AgentFlowSpacing.s1u),
+                                )
+                            }
+                        }
+                        if (rowIdx < node.rows.lastIndex) {
+                            HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+                        }
+                    }
+                }
+            }
         }
     }
 }
