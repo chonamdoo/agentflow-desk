@@ -906,7 +906,7 @@ impl RouteController {
         Ok(candidate.generation)
     }
 
-    pub fn check_write_allowed(&self, generation: u64) -> Result<(), RemoteContinuityError> {
+    fn check_write_allowed(&self, generation: u64) -> Result<(), RemoteContinuityError> {
         match self.active_generation {
             Some(active) if active == generation => Ok(()),
             active => Err(RemoteContinuityError::StaleGeneration {
@@ -1267,7 +1267,13 @@ impl ResumeTicketStore {
                 next_order.push_back(*id);
             }
         }
+        let max_consumed_expires_at = now_ms.saturating_add(self.max_ttl_ms);
         for entry in state.consumed {
+            if entry.expires_at_ms > max_consumed_expires_at {
+                return Err(RemoteContinuityError::TicketInvalid(
+                    "persisted_consumed_ttl",
+                ));
+            }
             if entry.expires_at_ms > now_ms {
                 if let Some(existing) = next_consumed.get_mut(&entry.ticket_id) {
                     *existing = (*existing).max(entry.expires_at_ms);
@@ -1862,14 +1868,12 @@ impl RemoteContinuityAdapter {
             .map_err(|_| RemoteContinuityError::InvalidIdentifier("hostId"))?;
         validate_remote_identifier(network_id, "networkId")
             .map_err(|_| RemoteContinuityError::InvalidIdentifier("networkId"))?;
-        if on_lan
-            && let Err(err) = self.pin_store.verify_host(
-                &presented_host.host_id,
-                presented_host.host_key_epoch,
-                &presented_host.identity_key,
-                &presented_host.noise_key,
-            )
-        {
+        if let Err(err) = self.pin_store.verify_host(
+            &presented_host.host_id,
+            presented_host.host_key_epoch,
+            &presented_host.identity_key,
+            &presented_host.noise_key,
+        ) {
             self.routes
                 .reset_lan_dwell_for_host(&presented_host.host_id);
             return Err(err);
@@ -2021,11 +2025,24 @@ impl RemoteContinuityAdapter {
 
     pub fn restore_resume_tickets(
         &mut self,
-        state: PersistedResumeTicketState,
+        mut state: PersistedResumeTicketState,
         now_ms: u64,
     ) -> Result<(), RemoteContinuityError> {
         self.ensure_operational()?;
         self.check_clock(now_ms)?;
+        if state.pending.len() > self.tickets.max_pending {
+            return Err(RemoteContinuityError::TicketStoreFull);
+        }
+        let pin_store = &self.pin_store;
+        let device_key_epoch = self.device_key_epoch;
+        let permission_epoch = self.permission_epoch;
+        state.pending.retain(|ticket| {
+            pin_store
+                .get(&ticket.host_id)
+                .is_some_and(|pin| pin.host_key_epoch == ticket.host_key_epoch)
+                && ticket.device_key_epoch == device_key_epoch
+                && ticket.permission_epoch == permission_epoch
+        });
         self.tickets
             .restore(state, self.high_water_now_ms, now_ms)?;
         self.commit_clock(now_ms);
@@ -3265,5 +3282,159 @@ mod tests {
         ] {
             assert!(!can_auto_retry(&disallowed));
         }
+    }
+
+    #[test]
+    fn observe_lan_stability_off_lan_verifies_host_without_advancing_clock() {
+        let mut adapter = RemoteContinuityAdapter::new(enabled_config(), 1).unwrap();
+        let id_k = key_g();
+        let n_k = noise_key(0x10);
+        let pin1 = make_pin("host-1", 1, id_k, n_k);
+        let wrong_pin = make_pin("host-1", 1, key_2g(), n_k);
+        adapter.pin_initial_host(pin1.clone()).unwrap();
+
+        assert_eq!(
+            adapter.observe_lan_stability(&wrong_pin, "net-a", false, 999_999),
+            Err(RemoteContinuityError::HostKeyMismatch)
+        );
+        assert_eq!(adapter.high_water_now_ms(), 0);
+        assert_eq!(adapter.routes().high_water_now_ms(), 0);
+        assert_eq!(adapter.tickets().high_water_now_ms(), 0);
+
+        let unpinned = make_pin("host-2", 1, key_2g(), n_k);
+        assert_eq!(
+            adapter.observe_lan_stability(&unpinned, "net-a", false, 888_888),
+            Err(RemoteContinuityError::HostNotPinned)
+        );
+        assert_eq!(adapter.high_water_now_ms(), 0);
+
+        assert_eq!(
+            adapter
+                .observe_lan_stability(&pin1, "net-a", false, 1_000)
+                .unwrap(),
+            0
+        );
+        assert_eq!(adapter.high_water_now_ms(), 1_000);
+    }
+
+    #[test]
+    fn restore_rejects_consumed_tickets_exceeding_max_ttl() {
+        let mut cfg = enabled_config();
+        cfg.max_consumed_tickets = 2;
+        let mut adapter = RemoteContinuityAdapter::new(cfg, 1).unwrap();
+        let pin1 = make_pin("host-1", 1, key_g(), noise_key(0x10));
+        adapter.pin_initial_host(pin1).unwrap();
+
+        let t1 = make_ticket(0x31, 10_000, 10_000, 1);
+        adapter.store_resume_ticket(t1.clone(), 10_100).unwrap();
+        let expect_ok = ResumeExpectation {
+            host_id: "host-1",
+            host_key_epoch: 1,
+            device_id: "dev-1",
+            device_key_epoch: 1,
+            permission_epoch: 1,
+            new_noise_handshake_completed: true,
+            is_write_request: false,
+        };
+        adapter
+            .consume_resume_ticket(&t1.ticket_id, &expect_ok, 10_200)
+            .unwrap();
+
+        let mut immortal = adapter.snapshot_resume_tickets();
+        immortal.high_water_now_ms = 10_200;
+        immortal.consumed.push(ConsumedResumeTicket {
+            ticket_id: [0x32; REMOTE_TICKET_ID_LEN],
+            expires_at_ms: u64::MAX,
+        });
+        assert_eq!(
+            adapter.restore_resume_tickets(immortal, 10_300),
+            Err(RemoteContinuityError::TicketInvalid(
+                "persisted_consumed_ttl"
+            ))
+        );
+        assert_eq!(adapter.high_water_now_ms(), 10_200);
+        assert_eq!(adapter.tickets().consumed_count(), 1);
+
+        let mut over_by_one = adapter.snapshot_resume_tickets();
+        over_by_one.high_water_now_ms = 10_200;
+        over_by_one.consumed.push(ConsumedResumeTicket {
+            ticket_id: [0x33; REMOTE_TICKET_ID_LEN],
+            expires_at_ms: 10_300 + DEFAULT_RESUME_TICKET_TTL_MS + 1,
+        });
+        assert_eq!(
+            adapter.restore_resume_tickets(over_by_one, 10_300),
+            Err(RemoteContinuityError::TicketInvalid(
+                "persisted_consumed_ttl"
+            ))
+        );
+        assert_eq!(adapter.high_water_now_ms(), 10_200);
+        assert_eq!(adapter.tickets().consumed_count(), 1);
+    }
+
+    #[test]
+    fn restore_filters_stale_epoch_pending_tickets_and_frees_slots() {
+        let mut cfg = enabled_config();
+        cfg.max_pending_tickets = 2;
+        let mut adapter = RemoteContinuityAdapter::new(cfg, 1).unwrap();
+        let old_id = key_g();
+        let new_id = key_2g();
+        let old_noise = noise_key(0x10);
+        let new_noise = noise_key(0x20);
+        adapter
+            .pin_initial_host(make_pin("host-1", 1, old_id, old_noise))
+            .unwrap();
+
+        let old_host_ticket = make_ticket(0x81, 10_000, 60_000, 2);
+        let mut old_perm_ticket = make_ticket(0x82, 10_000, 60_000, 1);
+        old_perm_ticket.host_key_epoch = 2;
+        let mut wrong_dev_ticket = make_ticket(0x83, 10_000, 60_000, 2);
+        wrong_dev_ticket.host_key_epoch = 2;
+        wrong_dev_ticket.device_key_epoch = 99;
+        let mut unpinned_ticket = make_ticket(0x84, 10_000, 60_000, 2);
+        unpinned_ticket.host_id = "host-unknown".to_owned();
+        unpinned_ticket.host_key_epoch = 1;
+        let mut live_ticket = make_ticket(0x85, 10_000, 60_000, 2);
+        live_ticket.host_key_epoch = 2;
+
+        let cert = sample_rotation_cert(1, 2, &new_id, &new_noise);
+        let verifier = StubVerifier {
+            accept_old: true,
+            accept_new: true,
+            old_key_expected: old_id,
+            new_key_expected: new_id,
+            expected_old_sig: [0x11; REMOTE_P256_SIG_LEN],
+            expected_new_sig: [0x22; REMOTE_P256_SIG_LEN],
+        };
+        adapter.rotate_host_key(&cert, &verifier).unwrap();
+        adapter.on_permission_changed(2).unwrap();
+
+        let mixed_one = PersistedResumeTicketState {
+            high_water_now_ms: 10_000,
+            pending: vec![old_host_ticket, live_ticket.clone()],
+            consumed: Vec::new(),
+        };
+        adapter.restore_resume_tickets(mixed_one, 10_100).unwrap();
+        assert_eq!(adapter.tickets().pending_count(), 1);
+
+        let mixed_two = PersistedResumeTicketState {
+            high_water_now_ms: 10_100,
+            pending: vec![old_perm_ticket, wrong_dev_ticket],
+            consumed: Vec::new(),
+        };
+        adapter.restore_resume_tickets(mixed_two, 10_200).unwrap();
+        assert_eq!(adapter.tickets().pending_count(), 0);
+
+        let mixed_three = PersistedResumeTicketState {
+            high_water_now_ms: 10_200,
+            pending: vec![unpinned_ticket, live_ticket],
+            consumed: Vec::new(),
+        };
+        adapter.restore_resume_tickets(mixed_three, 10_300).unwrap();
+        assert_eq!(adapter.tickets().pending_count(), 1);
+
+        let mut extra_live = make_ticket(0x86, 10_000, 60_000, 2);
+        extra_live.host_key_epoch = 2;
+        adapter.store_resume_ticket(extra_live, 10_400).unwrap();
+        assert_eq!(adapter.tickets().pending_count(), 2);
     }
 }
