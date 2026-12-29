@@ -160,15 +160,17 @@ export function UsageLimitCard({
   const providers = useEnabledProviders(session?.provider);
   const active = Boolean(latestTurnId && session && !archived && !session.archivedAt);
   const accounts = useProviderAccountsList({ enabled: active }).data?.accounts ?? [];
-  const usageLimits = useQuery({
+  const hasUsageLimitsApi = typeof client.providerAccounts?.getUsageLimits === "function";
+  const usageLimitsQuery = useQuery({
     queryKey: providerUsageLimitsKey,
     queryFn: () => client.providerAccounts.getUsageLimits(),
-    enabled: active && typeof client.providerAccounts?.getUsageLimits === "function",
+    enabled: active && hasUsageLimitsApi,
     staleTime: (q) => (q.state.data?.summary?.refreshAfterSeconds ?? 60) * 1000,
     retry: false,
-  }).data;
+  });
+  const usageLimitsReady = !hasUsageLimitsApi || usageLimitsQuery.isSuccess;
   const sharedPoolByAccount = new Map<string, string>();
-  for (const entry of usageLimits?.summary?.entries ?? []) {
+  for (const entry of usageLimitsQuery.data?.summary?.entries ?? []) {
     const trimmedPoolId = entry.sharedPoolId?.trim();
     if (trimmedPoolId) {
       sharedPoolByAccount.set(poolKey(entry.provider, entry.accountId), trimmedPoolId);
@@ -219,8 +221,9 @@ export function UsageLimitCard({
   const chosenId = session?.accountId ?? null;
   const moved = live?.sessionAccountId !== undefined && chosenId !== live.sessionAccountId;
   const marked = Boolean(latestTurnId) && switchedTurn === latestTurnId;
-  const currentId = chosenId ?? `default:${provider}`;
-  const limitedId = live ? (live.accountId ?? `default:${provider}`) : currentId;
+  const defaultAccountKey = `default:${normProvider || provider}`;
+  const currentId = chosenId ?? defaultAccountKey;
+  const limitedId = live ? (live.accountId ?? defaultAccountKey) : currentId;
   const switched = (moved || marked) && !(live && currentId === limitedId);
   const known =
     active && own && (live || !switched)
@@ -264,7 +267,13 @@ export function UsageLimitCard({
     autoRetry: limitResume !== undefined ? true : autoRetry,
   });
   const targets =
-    active && own && session && !switched && !unconfirmed && (!opensNew || session.role === "agent")
+    active &&
+    own &&
+    session &&
+    !switched &&
+    !unconfirmed &&
+    usageLimitsReady &&
+    (!opensNew || session.role === "agent")
       ? switchTargets(accounts, session, limitedId, sharedPoolByAccount)
       : [];
   const target = targets.find((entry) => entry.account.id === picked) ?? targets[0];

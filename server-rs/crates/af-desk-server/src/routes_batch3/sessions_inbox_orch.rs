@@ -3609,10 +3609,13 @@ pub async fn handle(
                     });
                 }
             }
-            let project_default_account =
+            let raw_project_default_account = project_id
+                .and_then(|pid| db.get_project(pid).ok())
+                .and_then(|proj| proj.default_accounts.get(&norm_prov).cloned());
+            let valid_project_default_account =
                 resolve_valid_project_default_account(db, project_id, &norm_prov);
             if explicit_req_account.is_none()
-                && let Some(ref default_acc_id) = project_default_account
+                && let Some(ref default_acc_id) = valid_project_default_account
                 && let Some(obj) = resolved.as_object_mut()
             {
                 obj.insert(
@@ -3630,13 +3633,27 @@ pub async fn handle(
                         &data_dir, &norm_prov, true,
                     );
                 let chosen_explicit_is_default = explicit_req_account.is_none();
-                let chosen_explicit = explicit_req_account.or(project_default_account);
+                let chosen_explicit = explicit_req_account.or(raw_project_default_account);
                 let mut all_accounts = db.list_provider_accounts().unwrap_or_default();
                 let probes_for_create = crate::provider_secrets_store::read_probes_map(&data_dir);
                 crate::account_failover::merge_probe_snapshots_into_accounts(
                     &mut all_accounts,
                     &probes_for_create,
                 );
+                let default_provider_mismatch = chosen_explicit_is_default
+                    && chosen_explicit.as_deref().is_some_and(|specified| {
+                        all_accounts.iter().any(|acc| {
+                            acc.get("id").and_then(Value::as_str) == Some(specified)
+                                && acc
+                                    .get("providerKind")
+                                    .and_then(Value::as_str)
+                                    .is_none_or(|k| {
+                                        af_desk_db::normalize_provider_id(
+                                            &k.trim().to_ascii_lowercase(),
+                                        ) != norm_prov
+                                    })
+                        })
+                    });
                 let active_provider_accounts: Vec<&Value> = all_accounts
                     .iter()
                     .filter(|acc| {
@@ -3670,6 +3687,7 @@ pub async fn handle(
                             )
                         } else if owner_rotate_on_create
                             && chosen_explicit_is_default
+                            && !default_provider_mismatch
                             && let crate::account_failover::BackupSelectionOutcome::Selected(
                                 fallback,
                             ) = crate::account_failover::select_next_backup_account(
@@ -3717,6 +3735,14 @@ pub async fn handle(
                         )
                     };
                 if let Some(ref resolved_acc_id) = target_account_id {
+                    if explicit_account_missing && (!has_initial_turn || default_provider_mismatch) {
+                        return Err(DbError::Conflict {
+                            code: "account_unavailable",
+                            message: format!(
+                                "Selected account '{resolved_acc_id}' is unavailable for '{norm_prov}'"
+                            ),
+                        });
+                    }
                     if let Some(obj) = resolved.as_object_mut() {
                         obj.insert(
                             "accountId".to_string(),

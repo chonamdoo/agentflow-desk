@@ -32,6 +32,7 @@ const live = vi.hoisted(() => ({
   multiAccount: true,
   accounts: [] as unknown[],
   usageLimits: undefined as unknown,
+  usageLimitsMode: "seeded" as "seeded" | "pending" | "error",
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -42,13 +43,18 @@ vi.mock("@/lib/api", () => ({
     sendMessage: live.send,
     providerAccounts: {
       list: async () => ({ accounts: live.accounts }),
-      getUsageLimits: async () =>
-        live.usageLimits ?? {
-          windows: [],
-          warnPercent: 80,
-          billing: {},
-          summary: { refreshAfterSeconds: 60, entries: [] },
-        },
+      getUsageLimits: async () => {
+        if (live.usageLimitsMode === "error") throw new Error("usage limits unavailable");
+        if (live.usageLimitsMode === "pending") return new Promise(() => {});
+        return (
+          live.usageLimits ?? {
+            windows: [],
+            warnPercent: 80,
+            billing: {},
+            summary: { refreshAfterSeconds: 60, entries: [] },
+          }
+        );
+      },
     },
   }),
 }));
@@ -165,8 +171,16 @@ let queries: QueryClient;
 function show(latest: boolean | string = true, errorItem: ItemOf<"error"> = item) {
   queries = new QueryClient();
   queries.setQueryData(providerAccountsKey, { accounts: live.accounts });
-  if (live.usageLimits !== undefined) {
-    queries.setQueryData(providerUsageLimitsKey, live.usageLimits);
+  if (live.usageLimitsMode === "seeded") {
+    queries.setQueryData(
+      providerUsageLimitsKey,
+      live.usageLimits ?? {
+        windows: [],
+        warnPercent: 80,
+        billing: {},
+        summary: { refreshAfterSeconds: 60, entries: [] },
+      },
+    );
   }
   queries.setQueryData(snapshotKey, {
     sessions: [{ id: "s1", title: "earlier", updatedAt: "2026-12-23T00:00:00Z" }],
@@ -194,6 +208,7 @@ beforeEach(() => {
   live.accountId = "a1";
   live.multiAccount = true;
   live.usageLimits = undefined;
+  live.usageLimitsMode = "seeded";
   live.accounts = [
     account("a1", "계정 1", limited()),
     account("a2", "계정 2", { limitingWindowId: "weekly", limitingRemainingPercent: 41 }),
@@ -773,5 +788,124 @@ describe("usage limit card", () => {
     expect([...idChoices.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
       "Claude · 다른 신원한도 정보 없음",
     ]);
+  });
+
+  it("normalizes aliased host default limitedId and fails closed while usage limits are pending or failing", async () => {
+    const isoSamePool = {
+      account: {
+        id: "acc-iso-same-pool",
+        label: "같은 풀 격리",
+        providerKind: "claude",
+        authMode: "subscription_cli",
+        profileIsolation: "isolated_dir",
+        enabled: true,
+        archivedAt: null,
+        priority: 0,
+      },
+      status: {
+        authState: "ready",
+        verificationState: "verified",
+        isolationStatus: "isolated_verified",
+        identitySource: "cli_status",
+        quotaSnapshot: { status: "ok", resetsAt: null, worstRemainingPercent: null },
+      },
+    } as unknown as ProviderAccountWithStatus;
+    const hostShared = {
+      account: {
+        ...isoSamePool.account,
+        id: "acc-host-shared",
+        label: "호스트 공유",
+        profileIsolation: "host_default",
+      },
+      status: { ...isoSamePool.status, isolationStatus: "host_shared" },
+    } as unknown as ProviderAccountWithStatus;
+    const distinct = {
+      account: { ...isoSamePool.account, id: "acc-distinct", label: "독립 계정" },
+      status: {
+        ...isoSamePool.status,
+        quotaSnapshot: {
+          status: "ok",
+          resetsAt: inHours(3),
+          worstRemainingPercent: 70,
+          limitingWindowId: "5h",
+          limitingRemainingPercent: 70,
+          limitingResetsAt: inHours(3),
+        },
+      },
+    } as unknown as ProviderAccountWithStatus;
+
+    live.provider = "claude-code";
+    live.accountId = null;
+    live.multiAccount = true;
+    live.accounts = [isoSamePool, hostShared, distinct];
+    live.usageLimits = {
+      windows: [],
+      warnPercent: 80,
+      billing: {},
+      summary: {
+        refreshAfterSeconds: 60,
+        entries: [
+          {
+            provider: "claude",
+            accountId: "default:claude",
+            displayName: "Claude Host",
+            accountLabel: null,
+            source: "host",
+            state: "limited",
+            remainingPercent: 0,
+            observedAt: null,
+            resetsAt: inHours(2),
+            windowId: "5h",
+            sharedPoolId: "pool-host-alias",
+          },
+          {
+            provider: "claude",
+            accountId: "acc-iso-same-pool",
+            displayName: "Same Pool",
+            accountLabel: null,
+            source: "account",
+            state: "unknown",
+            remainingPercent: null,
+            observedAt: null,
+            resetsAt: null,
+            windowId: null,
+            sharedPoolId: "pool-host-alias",
+          },
+          {
+            provider: "claude",
+            accountId: "acc-distinct",
+            displayName: "Distinct",
+            accountLabel: null,
+            source: "account",
+            state: "ok",
+            remainingPercent: 70,
+            observedAt: null,
+            resetsAt: inHours(3),
+            windowId: "5h",
+            sharedPoolId: "pool-distinct",
+          },
+        ],
+      },
+    };
+    show();
+    const aliasChoices = screen.getByRole("group", { name: "새 대화에 쓸 계정" });
+    expect([...aliasChoices.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
+      "claude-code · 독립 계정5시간 70% 남음",
+    ]);
+
+    cleanup();
+    live.usageLimitsMode = "pending";
+    show();
+    expect(screen.queryByRole("group", { name: "새 대화에 쓸 계정" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "새 대화 시작하기" })).toBeNull();
+
+    cleanup();
+    live.usageLimitsMode = "error";
+    show();
+    await waitFor(() =>
+      expect(queries.getQueryState(providerUsageLimitsKey)?.status).toBe("error"),
+    );
+    expect(screen.queryByRole("group", { name: "새 대화에 쓸 계정" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "새 대화 시작하기" })).toBeNull();
   });
 });
