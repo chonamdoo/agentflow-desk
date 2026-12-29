@@ -1209,6 +1209,10 @@ async fn real_server_agy_accounts_preserve_isolation_across_restart_and_disconne
             .unwrap()
             .contains("agy acp --login")
     );
+    assert_eq!(
+        cmd_a["envKeys"],
+        json!(["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_HOME", "HOME"])
+    );
     assert!(!cmd_a["command"].as_str().unwrap().contains("acc-agy-b"));
     assert!(!cmd_b["command"].as_str().unwrap().contains("acc-agy-a"));
 
@@ -1227,6 +1231,9 @@ async fn real_server_agy_accounts_preserve_isolation_across_restart_and_disconne
     .await;
     assert_eq!(st_pa, StatusCode::OK);
     assert_eq!(probe_a["status"]["authState"], "unknown");
+    assert_eq!(probe_a["status"]["isolationStatus"], "unsupported");
+    assert_eq!(probe_a["status"]["verificationState"], "unsupported");
+    assert_eq!(probe_a["status"]["identitySource"], "none");
     assert_eq!(probe_a["status"]["quotaSnapshot"]["status"], "manual_only");
 
     let (st_pb, probe_b) = http_req(
@@ -1238,6 +1245,9 @@ async fn real_server_agy_accounts_preserve_isolation_across_restart_and_disconne
     .await;
     assert_eq!(st_pb, StatusCode::OK);
     assert_eq!(probe_b["status"]["authState"], "needs_login");
+    assert_eq!(probe_b["status"]["isolationStatus"], "unsupported");
+    assert_eq!(probe_b["status"]["verificationState"], "unsupported");
+    assert_eq!(probe_b["status"]["identitySource"], "none");
     assert_eq!(probe_b["status"]["quotaSnapshot"]["status"], "manual_only");
     assert!(!spawn_marker.exists());
 
