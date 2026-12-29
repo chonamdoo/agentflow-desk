@@ -402,6 +402,13 @@ pub async fn handle(
                 {
                     return Some(profile_dir_error_response(err, ctx));
                 }
+                let _mutation_guard = if body.get("profileIsolation").and_then(Value::as_str)
+                    == Some("isolated_dir")
+                {
+                    Some(runtime_settings::mutation_lock().lock().await)
+                } else {
+                    None
+                };
                 if body.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir") {
                     let candidate_raw = body
                         .get("profileDir")
@@ -428,9 +435,21 @@ pub async fn handle(
                         crate::providers::runtime_settings::snapshot_accounts_from_values(
                             &accounts_raw,
                         );
-                    let rt_file = crate::providers::runtime_settings::load_runtime_settings_file(
-                        ctx.data_dir,
-                    );
+                    let rt_file =
+                        match crate::providers::runtime_settings::load_runtime_settings_file_strict(
+                            ctx.data_dir,
+                        ) {
+                            Ok(file) => file,
+                            Err(err) => {
+                                return Some(json_error_opts(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "read_failed",
+                                    &err,
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                ));
+                            }
+                        };
                     let mut extra_cfg = BTreeMap::new();
                     for (pid, cfg) in &rt_file.global {
                         if let Some(ref dir) = cfg.config_dir {
@@ -1095,6 +1114,11 @@ pub async fn handle(
                     if is_direct_api_account(&existing) {
                         return Some(direct_api::patch(ctx, serial, id, existing, body).await);
                     }
+                    let _mutation_guard = if body.get("profileDir").is_some() {
+                        Some(runtime_settings::mutation_lock().lock().await)
+                    } else {
+                        None
+                    };
                     let mut profile_dir_updated = false;
                     let prev_profile_dir = existing
                         .get("profileDir")
@@ -1198,9 +1222,20 @@ pub async fn handle(
                                 &accounts_raw,
                             );
                         let rt_file =
-                            crate::providers::runtime_settings::load_runtime_settings_file(
+                            match crate::providers::runtime_settings::load_runtime_settings_file_strict(
                                 ctx.data_dir,
-                            );
+                            ) {
+                                Ok(file) => file,
+                                Err(err) => {
+                                    return Some(json_error_opts(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "read_failed",
+                                        &err,
+                                        ctx.csp_host,
+                                        ctx.skip_csp,
+                                    ));
+                                }
+                            };
                         let mut extra_cfg = BTreeMap::new();
                         for (pid, cfg) in &rt_file.global {
                             if let Some(ref dir) = cfg.config_dir {

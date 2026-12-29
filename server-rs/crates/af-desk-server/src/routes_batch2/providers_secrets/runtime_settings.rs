@@ -93,6 +93,11 @@ fn current_host_info(
     })
 }
 
+pub(super) fn mutation_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 pub(super) fn account_has_running_turn(state: &Batch2State, account_id: &str) -> bool {
     state.active_account_turns.lock().ok().is_some_and(|guard| {
         guard
@@ -477,6 +482,7 @@ async fn handle_put(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Err(resp) => return resp,
     };
     let project_id = project.as_ref().map(|(id, _)| id.as_str());
+    let _mutation_guard = mutation_lock().lock().await;
     let accounts_raw = match run_db(ctx.db, |db| db.list_provider_accounts()).await {
         Ok(list) => list,
         Err(err) => return db_error_response(err, &b1),
@@ -701,6 +707,7 @@ async fn handle_delete(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let project_id = project.as_ref().map(|(id, _)| id.as_str());
     let pid_owned = project_id.map(ToString::to_string);
     let provider_id_owned = provider.id().to_string();
+    let _mutation_guard = mutation_lock().lock().await;
     let updated_file =
         match modify_runtime_settings_file(ctx.data_dir, host.host_kind, &host.host_id, |file| {
             let mut changed = false;
@@ -1156,6 +1163,90 @@ mod tests {
                     None,
                 )
                 .is_err()
+            );
+            let _ = std::fs::remove_file(runtime_settings_path(&tmp));
+
+            let shared_cross_dir = tmp.join("shared-cross-provider-home");
+            std::fs::create_dir_all(&shared_cross_dir).unwrap();
+            let proj_claude_body = Box::leak(
+                serde_json::to_vec(&json!({
+                    "providerId": "claude",
+                    "projectId": "proj-rt-1",
+                    "hostKind": host.host_kind,
+                    "hostId": host.host_id,
+                    "configDir": shared_cross_dir.display().to_string()
+                }))
+                .unwrap()
+                .into_boxed_slice(),
+            );
+            let proj_claude_resp = providers_secrets::handle(
+                &Method::PUT,
+                "/providers/runtime-settings",
+                &make_ctx(owner, None, proj_claude_body),
+            )
+            .await
+            .unwrap();
+            assert_eq!(proj_claude_resp.status(), StatusCode::OK);
+
+            let global_codex_body = Box::leak(
+                serde_json::to_vec(&json!({
+                    "providerId": "codex",
+                    "hostKind": host.host_kind,
+                    "hostId": host.host_id,
+                    "configDir": shared_cross_dir.display().to_string()
+                }))
+                .unwrap()
+                .into_boxed_slice(),
+            );
+            let global_codex_resp = providers_secrets::handle(
+                &Method::PUT,
+                "/providers/runtime-settings",
+                &make_ctx(owner, None, global_codex_body),
+            )
+            .await
+            .unwrap();
+            assert_eq!(global_codex_resp.status(), StatusCode::CONFLICT);
+            let cross_json = body_json(global_codex_resp).await;
+            assert_eq!(
+                cross_json["error"]["code"].as_str(),
+                Some("config_dir_conflict")
+            );
+
+            let shared_acc_dir = "profiles/shared-race";
+            let put_a_body = Box::leak(
+                serde_json::to_vec(&json!({
+                    "providerId": "codex",
+                    "hostKind": host.host_kind,
+                    "hostId": host.host_id,
+                    "accountDirs": { "codex-a": shared_acc_dir }
+                }))
+                .unwrap()
+                .into_boxed_slice(),
+            );
+            let put_b_body = Box::leak(
+                serde_json::to_vec(&json!({
+                    "providerId": "codex",
+                    "hostKind": host.host_kind,
+                    "hostId": host.host_id,
+                    "accountDirs": { "codex-b": shared_acc_dir }
+                }))
+                .unwrap()
+                .into_boxed_slice(),
+            );
+            let ctx_a = make_ctx(owner, None, put_a_body);
+            let ctx_b = make_ctx(owner, None, put_b_body);
+            let (resp_a, resp_b) = tokio::join!(
+                providers_secrets::handle(&Method::PUT, "/providers/runtime-settings", &ctx_a),
+                providers_secrets::handle(&Method::PUT, "/providers/runtime-settings", &ctx_b),
+            );
+            let mut statuses = [resp_a.unwrap().status(), resp_b.unwrap().status()];
+            statuses.sort_by_key(|s| s.as_u16());
+            assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+            let final_a = db.get_provider_account("codex-a").unwrap();
+            let final_b = db.get_provider_account("codex-b").unwrap();
+            assert_ne!(
+                final_a["profileDir"].as_str(),
+                final_b["profileDir"].as_str()
             );
         }
 

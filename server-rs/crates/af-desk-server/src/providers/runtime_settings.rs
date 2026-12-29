@@ -324,7 +324,7 @@ pub struct RuntimeValidationContext<'a> {
     pub home_dir: &'a Path,
     pub host_kind: &'a str,
     pub inherited_config_dir: Option<&'a str>,
-    pub all_config_dirs: &'a [String],
+    pub all_config_dirs: &'a [(String, String)],
     pub accounts: &'a [AccountDirSnapshot],
     pub account_dir_overrides: &'a BTreeMap<String, String>,
     pub other_provider_config_dirs: &'a BTreeMap<String, String>,
@@ -1272,13 +1272,30 @@ pub fn validate_runtime_config(
     }
 
     let mut check_config_dirs: Vec<PathBuf> = Vec::new();
+    let mut flagged_conflict_dirs: Vec<PathBuf> = Vec::new();
     if let Some(ref cfg_path) = effective_config_dir {
         check_config_dirs.push(cfg_path.clone());
     }
-    for raw in ctx.all_config_dirs {
+    for (other_pid, raw) in ctx.all_config_dirs {
         let dir = normalize_comparable_dir(raw, ctx.data_dir, ctx.home_dir, false);
         if !check_config_dirs.contains(&dir) {
-            check_config_dirs.push(dir);
+            check_config_dirs.push(dir.clone());
+        }
+        if other_pid != ctx.provider.id()
+            && normalized.config_dir.is_some()
+            && let Some(ref cfg_path) = effective_config_dir
+            && paths_overlap(cfg_path, &dir)
+            && !flagged_conflict_dirs.contains(&dir)
+        {
+            let label = SupportedProvider::from_id(other_pid)
+                .map(|p| p.descriptor().display_name)
+                .unwrap_or(other_pid.as_str());
+            flagged_conflict_dirs.push(dir);
+            issues.push(RuntimeValidationIssue::new(
+                "configDir",
+                "config_dir_conflict",
+                format!("{label} 설정 폴더와 겹칩니다. 다른 경로를 지정하세요."),
+            ));
         }
     }
     for desc in registered_descriptors() {
@@ -1287,11 +1304,15 @@ pub fn validate_runtime_config(
         }
         if let Some(other_raw) = ctx.other_provider_config_dirs.get(desc.id) {
             let other = normalize_comparable_dir(other_raw, ctx.data_dir, ctx.home_dir, false);
-            check_config_dirs.push(other.clone());
+            if !check_config_dirs.contains(&other) {
+                check_config_dirs.push(other.clone());
+            }
             if normalized.config_dir.is_some()
                 && let Some(ref cfg_path) = effective_config_dir
                 && paths_overlap(cfg_path, &other)
+                && !flagged_conflict_dirs.contains(&other)
             {
+                flagged_conflict_dirs.push(other);
                 issues.push(RuntimeValidationIssue::new(
                     "configDir",
                     "config_dir_conflict",
@@ -1514,7 +1535,7 @@ pub fn config_dirs_excluding_slot(
     file: &RuntimeSettingsFile,
     provider_id: &str,
     project_id: Option<&str>,
-) -> Vec<String> {
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (pid, cfg) in &file.global {
         if project_id.is_none() && pid == provider_id {
@@ -1523,7 +1544,7 @@ pub fn config_dirs_excluding_slot(
         if let Some(ref dir) = cfg.config_dir
             && !dir.trim().is_empty()
         {
-            out.push(dir.trim().to_string());
+            out.push((pid.clone(), dir.trim().to_string()));
         }
     }
     for (proj_id, proj_map) in &file.projects {
@@ -1534,7 +1555,7 @@ pub fn config_dirs_excluding_slot(
             if let Some(ref dir) = cfg.config_dir
                 && !dir.trim().is_empty()
             {
-                out.push(dir.trim().to_string());
+                out.push((pid.clone(), dir.trim().to_string()));
             }
         }
     }
@@ -2144,6 +2165,7 @@ mod tests {
         )];
         let mut ov = BTreeMap::new();
         ov.insert("codex-a".to_string(), "codex-global".to_string());
+        let all_dirs = vec![("codex".to_string(), inherited.clone())];
         let proj_issues = validate_runtime_config(
             &ProviderRuntimeConfig::default(),
             &RuntimeValidationContext {
@@ -2152,7 +2174,7 @@ mod tests {
                 home_dir: &home,
                 host_kind: "local_mac",
                 inherited_config_dir: Some(&inherited),
-                all_config_dirs: std::slice::from_ref(&inherited),
+                all_config_dirs: &all_dirs,
                 accounts: &acc,
                 account_dir_overrides: &ov,
                 other_provider_config_dirs: &BTreeMap::new(),
@@ -2162,6 +2184,31 @@ mod tests {
             proj_issues
                 .iter()
                 .any(|i| i.code == "config_account_dir_conflict")
+        );
+
+        let shared_dir = format!("{}/shared-provider-home", tmp.display());
+        let cross_dirs = vec![("claude".to_string(), shared_dir.clone())];
+        let cross_scope_issues = validate_runtime_config(
+            &ProviderRuntimeConfig {
+                config_dir: Some(shared_dir),
+                ..ProviderRuntimeConfig::default()
+            },
+            &RuntimeValidationContext {
+                provider: SupportedProvider::Codex,
+                data_dir: &tmp,
+                home_dir: &home,
+                host_kind: "local_mac",
+                inherited_config_dir: None,
+                all_config_dirs: &cross_dirs,
+                accounts: &[],
+                account_dir_overrides: &BTreeMap::new(),
+                other_provider_config_dirs: &BTreeMap::new(),
+            },
+        );
+        assert!(
+            cross_scope_issues
+                .iter()
+                .any(|i| i.code == "config_dir_conflict")
         );
 
         fs::write(runtime_settings_path(&tmp), b"{not valid json").unwrap();

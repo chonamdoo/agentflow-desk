@@ -11712,6 +11712,53 @@ pub fn spawn_session_turn_with_provenance(
             env: account_env,
             env_remove: account_env_remove,
         };
+        let runtime_launch_override =
+            match crate::providers::runtime_settings::resolve_runtime_launch(
+                &data_dir,
+                &crate::agy_account::resolve_user_home_dir(&data_dir),
+                provider,
+                session.project_id.as_deref(),
+            ) {
+                Ok(rt) => rt,
+                Err(err) => {
+                    reseed_guard.revert_now().await;
+                    let should_drain = {
+                        let session_lock = state.session_lock(&session.id);
+                        let _session_guard = session_lock.lock().await;
+                        if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx)
+                        {
+                            fail_turn_and_notify(
+                                &db,
+                                &realtime,
+                                &turn,
+                                "runtime_settings_invalid",
+                                &err,
+                                None,
+                                None,
+                            )
+                            .await;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_drain {
+                        let session_lock = state.session_lock(&session.id);
+                        let _drain_guard = session_lock.lock().await;
+                        if !has_active_turn(&state, &session.id) {
+                            drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
+                                .await;
+                        }
+                    }
+                    return;
+                }
+            };
+        if let Some(ref rt) = runtime_launch_override {
+            crate::providers::runtime_settings::apply_config_dir_to_env(
+                &mut runtime_account_env.env,
+                rt,
+            );
+        }
         let mut claude_turn_auth_generation = {
             let default_aid = format!("default:{}", provider.id());
             let target_aid = resolved_account_id
@@ -11734,7 +11781,16 @@ pub fn spawn_session_turn_with_provenance(
                 if let Some(acc) = maybe_acc
                     && acc.get("authMode").and_then(Value::as_str) != Some("api_key")
                 {
-                    let probe_env = claude_preflight_probe_env(&state.env, &data_dir);
+                    let claude_override = (acc.get("profileIsolation").and_then(Value::as_str)
+                        != Some("isolated_dir"))
+                    .then(|| {
+                        runtime_launch_override
+                            .as_ref()
+                            .and_then(|rt| rt.config_dir.clone())
+                    })
+                    .flatten();
+                    let probe_env = claude_preflight_probe_env(&state.env, &data_dir)
+                        .with_claude_config_dir_override(claude_override);
                     let preflight_res = tokio::select! {
                         _ = &mut cancel_rx => {
                             reseed_guard.revert_now().await;
@@ -12136,59 +12192,6 @@ pub fn spawn_session_turn_with_provenance(
         })
         .await;
         stage_timing.mark_spawn_started();
-        let runtime_launch_override =
-            match crate::providers::runtime_settings::resolve_runtime_launch(
-                &data_dir,
-                &crate::agy_account::resolve_user_home_dir(&data_dir),
-                provider,
-                session.project_id.as_deref(),
-            ) {
-                Ok(rt) => rt,
-                Err(err) => {
-                    if let Some(active_mcp) = session_work_items_mcp {
-                        active_mcp.close().await;
-                    }
-                    if let Some(active_fb) = session_fallback_todo_mcp {
-                        active_fb.close().await;
-                    }
-                    if let Some(active_sr) = session_secret_request_mcp {
-                        active_sr.close().await;
-                    }
-                    let _ = state
-                        .secret_requests
-                        .cancel_pending_for_turn(
-                            &db,
-                            &realtime,
-                            &session.id,
-                            &turn_id,
-                            "agent_stopped",
-                        )
-                        .await;
-                    let session_lock = state.session_lock(&session.id);
-                    let _session_guard = session_lock.lock().await;
-                    if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                        fail_turn_and_notify(
-                            &db,
-                            &realtime,
-                            &turn,
-                            "runtime_settings_invalid",
-                            &err,
-                            None,
-                            None,
-                        )
-                        .await;
-                    }
-                    turn_results.finish().await;
-                    drop(_write_lease);
-                    return;
-                }
-            };
-        if let Some(ref rt) = runtime_launch_override {
-            crate::providers::runtime_settings::apply_config_dir_to_env(
-                &mut runtime_account_env.env,
-                rt,
-            );
-        }
         let apply_runtime_launch = |transport: crate::providers::TurnTransport| {
             let traced = transport.with_trace(&trace);
             match runtime_launch_override.as_ref() {
@@ -13470,8 +13473,18 @@ pub fn spawn_session_turn_with_provenance(
                                         &b_target_aid,
                                         &b_env,
                                     ) {
+                                        let b_claude_override =
+                                            (b_acc.get("profileIsolation").and_then(Value::as_str)
+                                                != Some("isolated_dir"))
+                                            .then(|| {
+                                                runtime_launch_override
+                                                    .as_ref()
+                                                    .and_then(|rt| rt.config_dir.clone())
+                                            })
+                                            .flatten();
                                         let probe_env =
-                                            claude_preflight_probe_env(&state.env, &data_dir);
+                                            claude_preflight_probe_env(&state.env, &data_dir)
+                                                .with_claude_config_dir_override(b_claude_override);
                                         match provider
                                             .preflight_subscription_turn(
                                                 &b_acc, &data_dir, &probe_env,

@@ -78,6 +78,7 @@ pub struct LoginDirs {
     account_roots: Vec<PathBuf>,
     custom_config_dirs: Vec<PathBuf>,
     own: Vec<PathBuf>,
+    load_error: Option<String>,
 }
 
 impl LoginDirs {
@@ -94,6 +95,7 @@ impl LoginDirs {
         }
         let home_dir = crate::agy_account::resolve_user_home_dir(data_dir);
         let mut custom_config_dirs = Vec::new();
+        let mut load_error = None;
         match crate::providers::runtime_settings::configured_config_dirs(data_dir, &home_dir) {
             Ok(dirs) => {
                 for cfg_dir in dirs {
@@ -105,6 +107,7 @@ impl LoginDirs {
             }
             Err(err) => {
                 eprintln!("warning: failed to load configured runtime config_dirs: {err}");
+                load_error = Some(err);
             }
         }
         Self {
@@ -115,6 +118,7 @@ impl LoginDirs {
             account_roots,
             custom_config_dirs,
             own: Vec::new(),
+            load_error,
         }
     }
 
@@ -156,6 +160,10 @@ impl LoginDirs {
 
     pub fn closed(&self) -> Vec<PathBuf> {
         let mut closed = self.key_stores.clone();
+        if self.load_error.is_some() {
+            closed.push(PathBuf::from("/"));
+            return closed;
+        }
         for cfg in &self.custom_config_dirs {
             if !self.own.iter().any(|own| same_dir(own, cfg)) {
                 closed.push(cfg.clone());
@@ -184,6 +192,9 @@ impl LoginDirs {
     }
 
     pub fn blocks(&self, path: &Path) -> bool {
+        if self.load_error.is_some() {
+            return true;
+        }
         let is_closed = |path: &Path| {
             let key = login_name_key(path);
             let under = |dir: &Path| path_equals_or_under_folded(&key, &login_name_key(dir));
@@ -265,6 +276,7 @@ pub fn login_name_key(path: &Path) -> String {
 pub struct LoginGuard {
     pub resolved_dirs: Vec<String>,
     login_store_names: Vec<String>,
+    load_error: Option<String>,
 }
 
 impl LoginGuard {
@@ -301,7 +313,9 @@ impl LoginGuard {
                 resolved_dirs.push(dir);
             }
         }
-        for root in LoginDirs::for_data_dir(data_dir).roots() {
+        let login_dirs = LoginDirs::for_data_dir(data_dir);
+        let mut load_error = login_dirs.load_error.clone();
+        for root in login_dirs.roots() {
             let dir = normalize_slash_path(&root.to_string_lossy());
             if !resolved_dirs.contains(&dir) {
                 resolved_dirs.push(dir);
@@ -323,6 +337,9 @@ impl LoginGuard {
             }
             Err(err) => {
                 eprintln!("warning: failed to load configured runtime config_dirs: {err}");
+                if load_error.is_none() {
+                    load_error = Some(err);
+                }
             }
         }
         let base_home_keys: Vec<String> = base_home_dirs
@@ -404,6 +421,7 @@ impl LoginGuard {
         Self {
             resolved_dirs,
             login_store_names,
+            load_error,
         }
     }
 
@@ -416,10 +434,15 @@ impl LoginGuard {
     }
 
     pub fn blocks_by_name(&self, path: &Path) -> bool {
-        usual_path_spelling(path).is_none() || self.login_store_name_over(path).is_some()
+        self.load_error.is_some()
+            || usual_path_spelling(path).is_none()
+            || self.login_store_name_over(path).is_some()
     }
 
     pub fn into_dirs(self) -> Vec<String> {
+        if self.load_error.is_some() {
+            return vec!["/".to_string()];
+        }
         let mut dirs = self.resolved_dirs;
         for name in self.login_store_names {
             let key = login_name_key(Path::new(&name));
@@ -1302,5 +1325,23 @@ done
                 );
             }
         }
+    }
+
+    #[test]
+    fn corrupt_runtime_settings_fails_closed_in_login_dirs_and_guard() {
+        let tmp = std::env::temp_dir().join(format!("af-ld-corrupt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            crate::providers::runtime_settings::runtime_settings_path(&tmp),
+            b"{invalid json",
+        )
+        .unwrap();
+        let dirs = LoginDirs::for_data_dir(&tmp);
+        assert!(dirs.blocks(&tmp.join("project/readme.md")));
+        assert!(dirs.closed().contains(&PathBuf::from("/")));
+        let guard = LoginGuard::for_home(&tmp, None);
+        assert!(guard.blocks_by_name(&tmp.join("project/readme.md")));
+        assert_eq!(guard.into_dirs(), vec!["/".to_string()]);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
