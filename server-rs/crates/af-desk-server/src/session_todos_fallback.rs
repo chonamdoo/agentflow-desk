@@ -621,25 +621,7 @@ pub async fn tools_list_payload_for_fallback_caller(
     }
 }
 
-const HYPHEN_BOUNDARY_SECRET_PREFIXES: &[&str] = &[
-    "sk-ant-",
-    "sk-proj-",
-    "sk-live-",
-    "sk-test-",
-    "sk_live_",
-    "sk_test_",
-    "sk-",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "xoxb-",
-    "xoxp-",
-    "AIza",
-    "cds_",
-];
+const EXTRA_HYPHEN_BOUNDARY_SECRET_PREFIXES: &[&str] = &["cds_"];
 
 fn redact_text_including_hyphen_joined_secrets(raw: &str) -> String {
     let text = af_redact::redact_sensitive_text_untruncated(raw);
@@ -649,9 +631,11 @@ fn redact_text_including_hyphen_joined_secrets(raw: &str) -> String {
     while i < bytes.len() {
         let prev_is_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
         if !prev_is_alnum
-            && let Some(prefix) = HYPHEN_BOUNDARY_SECRET_PREFIXES
+            && let Some(prefix) = af_redact::KNOWN_PLAINTEXT_SECRET_PREFIXES
                 .iter()
-                .find(|p| text[i..].starts_with(**p))
+                .chain(EXTRA_HYPHEN_BOUNDARY_SECRET_PREFIXES.iter())
+                .copied()
+                .find(|p| text[i..].starts_with(p))
         {
             let rest = &bytes[i + prefix.len()..];
             let run_after_prefix = rest
@@ -660,7 +644,7 @@ fn redact_text_including_hyphen_joined_secrets(raw: &str) -> String {
                     b.is_ascii_alphanumeric() || matches!(**b, b'-' | b'_' | b'.' | b'+' | b'/')
                 })
                 .count();
-            let min_secret_tail = if *prefix == "sk-" { 12 } else { 6 };
+            let min_secret_tail = if prefix.len() < 4 { 12 } else { 6 };
             if run_after_prefix >= min_secret_tail {
                 out.push_str("[REDACTED]");
                 i += prefix.len() + run_after_prefix;
@@ -2294,6 +2278,22 @@ mod tests {
             assert_eq!(
                 redact_text_including_hyphen_joined_secrets(&format!("Run {benign}")),
                 format!("Run {benign}")
+            );
+        }
+        for prefix in af_redact::KNOWN_PLAINTEXT_SECRET_PREFIXES
+            .iter()
+            .chain(EXTRA_HYPHEN_BOUNDARY_SECRET_PREFIXES.iter())
+        {
+            let min_tail = if prefix.len() < 4 { 12 } else { 6 };
+            let secret_val = format!("id-{prefix}{}", "x".repeat(min_tail));
+            assert_eq!(
+                redact_text_including_hyphen_joined_secrets(&secret_val),
+                "id-[REDACTED]"
+            );
+            let short_val = format!("id-{prefix}{}", "x".repeat(min_tail - 1));
+            assert_eq!(
+                redact_text_including_hyphen_joined_secrets(&short_val),
+                short_val
             );
         }
 

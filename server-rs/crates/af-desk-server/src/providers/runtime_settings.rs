@@ -70,18 +70,28 @@ const SECRET_ENV_SUBSTRINGS: &[&str] = &[
     "WEBHOOK",
 ];
 
-const SECRET_VALUE_PREFIXES_LOWER: &[&str] = &[
-    "-----begin ",
-    "aiza",
-    "bearer ",
-    "gho_",
-    "ghp_",
-    "github_pat_",
-    "sk-",
-    "xai-",
-    "xoxb-",
-    "xoxp-",
-];
+const EXTRA_SECRET_VALUE_PREFIXES_LOWER: &[&str] = &["-----begin ", "bearer ", "xai-"];
+
+fn starts_with_prefix_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn has_value_prefix_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    if starts_with_prefix_ignore_ascii_case(text, prefix) {
+        return true;
+    }
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find(' ') {
+        let after_space = offset + rel + 1;
+        if starts_with_prefix_ignore_ascii_case(&text[after_space..], prefix) {
+            return true;
+        }
+        offset = after_space;
+    }
+    false
+}
 
 const FORBIDDEN_COMMAND_CHARS: &[char] = &[';', '|', '&', '`', '$', '<', '>'];
 
@@ -447,10 +457,10 @@ pub fn is_secret_env_value(key: &str, value: &str) -> bool {
     if af_redact::spans::is_sensitive_key_value(key, trimmed) {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    SECRET_VALUE_PREFIXES_LOWER
+    EXTRA_SECRET_VALUE_PREFIXES_LOWER
         .iter()
-        .any(|prefix| lower.starts_with(prefix) || lower.contains(&format!(" {prefix}")))
+        .chain(af_redact::KNOWN_PLAINTEXT_SECRET_PREFIXES.iter())
+        .any(|prefix| has_value_prefix_ignore_ascii_case(trimmed, prefix))
         || af_redact::redact_sensitive_text(trimmed) != trimmed
 }
 
@@ -1936,6 +1946,23 @@ mod tests {
             i.key.as_deref() == Some("MY_NOTE") && i.code == "secret_env_value_forbidden"
         }));
         assert!(!issues.iter().any(|i| i.key.as_deref() == Some("SAFE_FLAG")));
+        for prefix in af_redact::KNOWN_PLAINTEXT_SECRET_PREFIXES {
+            assert!(is_secret_env_value("", &format!("{prefix}abc123")));
+            assert!(is_secret_env_value(
+                "",
+                &format!("note {}abc123", prefix.to_ascii_lowercase())
+            ));
+            assert!(is_secret_env_value(
+                "",
+                &format!("note {}abc123", prefix.to_ascii_uppercase())
+            ));
+        }
+        for sample in ["-----BEGIN key", "bearer tok", "note xai-abc123"] {
+            assert!(is_secret_env_value("", sample), "sample={sample:?}");
+        }
+        for benign in ["enabled", "never", "disk-cleanup"] {
+            assert!(!is_secret_env_value("SAFE_FLAG", benign));
+        }
         let serialized = serde_json::to_string(&issues).unwrap();
         assert!(!serialized.contains("super-secret-value-123"));
         assert!(!serialized.contains("verysecret"));
