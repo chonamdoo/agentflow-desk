@@ -118,6 +118,153 @@ class SchedulesViewModelAndReducerTest {
         assertEquals(2, parsedTexts.size)
         assertEquals("매일 밤 10시 딥드릴로 수정된 점검", submittedSpec?.title)
         assertEquals(false, submittedSpec?.deepDrill)
+        assertEquals(true, submittedSpec?.paused)
+    }
+
+    @Test
+    fun createForcesPausedAndFailuresPreserveDraftAndOtherRoutines() = runTest {
+        var createdSpec: RoutineWriteSpec? = null
+        var shouldFailSave = true
+        val first = BotRoutineSummary(
+            routineId = "rt-1",
+            botId = "b1",
+            botName = "요약 봇",
+            title = "아침 요약",
+            promptMd = "요약해 주세요",
+            cron = "0 9 * * *",
+            timezone = "Asia/Seoul",
+            paused = false,
+            state = "enabled",
+        )
+        val second = BotRoutineSummary(
+            routineId = "rt-2",
+            botId = "b2",
+            botName = "점검 봇",
+            title = "저녁 점검",
+            promptMd = "점검해 주세요",
+            cron = "0 18 * * *",
+            timezone = "UTC",
+            paused = false,
+            state = "enabled",
+        )
+        val repo = object : TestBotOperationsRepository {
+            override suspend fun loadBotDetail(botId: String) = error("unused")
+            override suspend fun toggleBotPaused(botId: String, paused: Boolean) = error("unused")
+            override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, approved: Boolean, reason: String?) = error("unused")
+            override suspend fun loadTemplates() = error("unused")
+            override suspend fun loadConnectors() = error("unused")
+            override suspend fun loadScheduleCalendar(tzOffsetMinutes: Int) =
+                Result.success(
+                    ScheduleCalendarSnapshot(
+                        timezone = "Asia/Seoul",
+                        routines = persistentListOf(first, second),
+                    ),
+                )
+            override suspend fun parseNaturalLanguageSchedule(text: String, tzOffsetMinutes: Int) =
+                Result.failure<ParsedScheduleDraft>(IllegalStateException("해석 실패"))
+            override suspend fun createRoutine(botId: String, spec: RoutineWriteSpec): Result<BotRoutineSummary> {
+                createdSpec = spec
+                if (shouldFailSave) return Result.failure(IllegalStateException("권한 없음"))
+                return Result.success(BotRoutineSummary(routineId = "rt-new", botId = botId, title = spec.title, paused = spec.paused))
+            }
+            override suspend fun updateRoutine(botId: String, routineId: String, spec: RoutineWriteSpec): Result<BotRoutineSummary> =
+                Result.failure(IllegalStateException("수정 권한 없음"))
+            override suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean): Result<BotRoutineSummary> =
+                Result.success(
+                    BotRoutineSummary(
+                        routineId = routineId,
+                        botId = botId,
+                        title = routineId,
+                        paused = paused,
+                        state = if (paused) "paused" else "enabled",
+                    ),
+                )
+        }
+
+        val vm = SchedulesViewModel(repo)
+        vm.refresh()
+        advanceUntilIdle()
+
+        vm.updateQuickInput("매일 9시 점검")
+        vm.parseQuickInput()
+        advanceUntilIdle()
+        assertEquals("매일 9시 점검", vm.state.value.quickInput)
+        assertEquals("해석 실패", vm.state.value.parseErrorMessage)
+
+        var doneCalled = false
+        vm.createRoutine(
+            "b1",
+            RoutineWriteSpec(title = "초안", promptMd = "지침", paused = false),
+            onDone = { doneCalled = true },
+        )
+        advanceUntilIdle()
+        assertEquals(true, createdSpec?.paused)
+        assertFalse(doneCalled)
+        assertEquals("권한 없음", vm.state.value.editorErrorMessage)
+        assertEquals(1, vm.state.value.editorErrorSeq)
+
+        shouldFailSave = false
+        vm.createRoutine(
+            "b1",
+            RoutineWriteSpec(title = "초안", promptMd = "지침", paused = false),
+            onDone = { doneCalled = true },
+        )
+        advanceUntilIdle()
+        assertTrue(doneCalled)
+        assertNull(vm.state.value.editorErrorMessage)
+        assertEquals("", vm.state.value.quickInput)
+
+        vm.updateRoutine(
+            "b1",
+            "rt-1",
+            RoutineWriteSpec(title = "변경", promptMd = "지침", paused = false),
+            onDone = { doneCalled = false },
+        )
+        advanceUntilIdle()
+        assertTrue(doneCalled)
+        assertEquals("수정 권한 없음", vm.state.value.editorErrorMessage)
+        assertEquals(2, vm.state.value.editorErrorSeq)
+
+        val toggleRepo = object : TestBotOperationsRepository {
+            override suspend fun loadBotDetail(botId: String) = error("unused")
+            override suspend fun toggleBotPaused(botId: String, paused: Boolean) = error("unused")
+            override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, approved: Boolean, reason: String?) = error("unused")
+            override suspend fun loadTemplates() = error("unused")
+            override suspend fun loadConnectors() = error("unused")
+            override suspend fun loadScheduleCalendar(tzOffsetMinutes: Int) =
+                Result.success(
+                    ScheduleCalendarSnapshot(
+                        timezone = "Asia/Seoul",
+                        routines = persistentListOf(
+                            first.copy(paused = true, state = "paused"),
+                            second,
+                        ),
+                    ),
+                )
+            override suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean): Result<BotRoutineSummary> =
+                Result.success(
+                    BotRoutineSummary(
+                        routineId = routineId,
+                        botId = botId,
+                        title = routineId,
+                        paused = paused,
+                        state = if (paused) "paused" else "enabled",
+                    ),
+                )
+        }
+        val toggleVm = SchedulesViewModel(toggleRepo)
+        toggleVm.refresh()
+        advanceUntilIdle()
+        toggleVm.toggleRoutinePaused("b1", "rt-1", true)
+        advanceUntilIdle()
+        val updatedFirst = toggleVm.state.value.routines.first { it.routineId == "rt-1" }
+        val untouchedSecond = toggleVm.state.value.routines.first { it.routineId == "rt-2" }
+        assertEquals("아침 요약", updatedFirst.title)
+        assertEquals("요약해 주세요", updatedFirst.promptMd)
+        assertEquals("Asia/Seoul", updatedFirst.timezone)
+        assertTrue(updatedFirst.paused)
+        assertFalse(untouchedSecond.paused)
+        assertEquals("저녁 점검", untouchedSecond.title)
     }
 
     @Test

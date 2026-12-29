@@ -20,9 +20,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,11 +32,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
-import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
-import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
-import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
@@ -48,7 +43,6 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
-import com.agentflow.mobile.core.model.BotControlPolicy
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
@@ -77,7 +71,6 @@ fun BotCatalogScreen(
     onCloseSettings: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    var pendingDeleteBot by remember { mutableStateOf<BotSummary?>(null) }
     val categories = remember(state.categories) {
         if (state.categories.isNotEmpty()) {
             state.categories
@@ -113,23 +106,17 @@ fun BotCatalogScreen(
             item(key = "installed-header", contentType = "section") {
                 SectionLabel("설치된 봇 (${installedBots.size})")
             }
+            item(key = "installed-control-note", contentType = "notice") {
+                NaraNote(
+                    title = "목록에서는 상태만 표시합니다",
+                    reason = "일시정지·다시 켜기·삭제는 각 봇을 눌러 해당 봇 설정에서 제어하세요.",
+                )
+            }
             items(
                 items = installedBots,
                 key = { "installed-" + it.botId },
                 contentType = { "installed-bot" },
             ) { bot ->
-                val canToggle = BotControlPolicy.canToggleBotState(
-                    scope = scope,
-                    estopActive = estopActive,
-                    hostMode = hostMode,
-                    currentlyPaused = bot.isPaused,
-                )
-                val canDelete = BotControlPolicy.canDeleteBot(
-                    scope = scope,
-                    estopActive = estopActive,
-                    hostMode = hostMode,
-                )
-                val busy = bot.botId in state.busyBotIds
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
@@ -137,6 +124,7 @@ fun BotCatalogScreen(
                     NaraRow(
                         title = bot.displayName,
                         subtitle = PrimaryUiLabels.botRoleLabelKo(bot.role),
+                        trailing = "설정 열기",
                         leading = {
                             NaraBotFace(
                                 seed = bot.identitySeed,
@@ -153,26 +141,6 @@ fun BotCatalogScreen(
                         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                     ) {
                         CardStateBadge(bot.cardState)
-                    }
-                    if (MobileScope.isMobileOwner(scope)) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = AgentFlowSpacing.s2u),
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                        ) {
-                            BotPauseButton(
-                                bot = bot,
-                                enabled = canToggle && !busy,
-                                modifier = Modifier.weight(1f),
-                                onToggle = { paused -> onToggleBotPaused(bot.botId, paused) },
-                            )
-                            SecondaryActionButton(
-                                label = "삭제",
-                                onClick = { pendingDeleteBot = bot },
-                                enabled = canDelete && !busy,
-                            )
-                        }
                     }
                     if (!MobileScope.isMobileOwner(scope)) {
                         Text(
@@ -269,27 +237,6 @@ fun BotCatalogScreen(
                 BotTemplateRow(template = template)
             }
         }
-    }
-
-    pendingDeleteBot?.let { target ->
-        NaraAlert(
-            spec = NaraAlertSpec(
-                title = "봇을 삭제할까요?",
-                body = "${target.displayName} 봇을 목록에서 삭제합니다. 진행 중인 작업이 있으면 함께 정리됩니다.",
-                confirmLabel = "삭제",
-                cancelLabel = "취소",
-                onConfirm = {
-                    pendingDeleteBot = null
-                    onDeleteBot(target.botId)
-                },
-                onDismiss = { pendingDeleteBot = null },
-            ),
-            onConfirm = {
-                pendingDeleteBot = null
-                onDeleteBot(target.botId)
-            },
-            onDismiss = { pendingDeleteBot = null },
-        )
     }
 }
 

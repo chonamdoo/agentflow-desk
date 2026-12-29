@@ -43,6 +43,12 @@ data class SchedulesUiState(
     val isParsingQuickInput: Boolean = false,
     val parsedDraft: ParsedScheduleDraft? = null,
     val parsedSourceText: String? = null,
+    val parsedDraftVersion: Int = 0,
+    val parseErrorMessage: String? = null,
+    val editorErrorMessage: String? = null,
+    val editorErrorSeq: Int = 0,
+    val detailErrorRoutineId: String? = null,
+    val detailErrorMessage: String? = null,
     val isSubmittingQuickCreate: Boolean = false,
     val isSavingEditor: Boolean = false,
 )
@@ -124,6 +130,7 @@ class SchedulesViewModel @Inject constructor(
             userToggledDeepDrill = if (resetToggle) false else cur.userToggledDeepDrill,
             parsedDraft = null,
             parsedSourceText = null,
+            parseErrorMessage = null,
         )
     }
 
@@ -141,7 +148,10 @@ class SchedulesViewModel @Inject constructor(
     fun parseQuickInput() {
         val text = mutableState.value.quickInput.trim()
         if (text.isEmpty() || mutableState.value.isParsingQuickInput) return
-        mutableState.value = mutableState.value.copy(isParsingQuickInput = true)
+        mutableState.value = mutableState.value.copy(
+            isParsingQuickInput = true,
+            parseErrorMessage = null,
+        )
         viewModelScope.launch {
             botOperations.parseNaturalLanguageSchedule(text, localTzOffsetMinutes())
                 .onSuccess { draft ->
@@ -155,12 +165,19 @@ class SchedulesViewModel @Inject constructor(
                         isParsingQuickInput = false,
                         parsedDraft = draft,
                         parsedSourceText = text,
+                        parsedDraftVersion = latest.parsedDraftVersion + 1,
+                        parseErrorMessage = null,
                         quickDeepDrill = nextDeepDrill,
                     )
                 }
                 .onFailure { err ->
-                    mutableState.value = mutableState.value.copy(isParsingQuickInput = false)
-                    effectChannel.trySend(err.message ?: "스케줄 문장을 해석하지 못했습니다")
+                    if (err is CancellationException) throw err
+                    val message = err.message ?: "스케줄 문장을 해석하지 못했습니다"
+                    mutableState.value = mutableState.value.copy(
+                        isParsingQuickInput = false,
+                        parseErrorMessage = message,
+                    )
+                    effectChannel.trySend(message)
                 }
         }
     }
@@ -196,7 +213,7 @@ class SchedulesViewModel @Inject constructor(
                 cron = parsed.cron,
                 timezone = parsed.timezone ?: latest.timezone,
                 deepDrill = effectiveDeepDrill,
-                paused = false,
+                paused = true,
             )
             botOperations.createRoutine(targetBotId, spec)
                 .onSuccess {
@@ -205,33 +222,58 @@ class SchedulesViewModel @Inject constructor(
                         quickInput = "",
                         parsedDraft = null,
                         parsedSourceText = null,
+                        parseErrorMessage = null,
                         quickDeepDrill = false,
                         userToggledDeepDrill = false,
                     )
-                    effectChannel.trySend("새 스케줄을 등록했습니다")
+                    effectChannel.trySend("새 스케줄을 일시 멈춤 상태로 등록했습니다")
                     refresh()
                 }
                 .onFailure { err ->
-                    mutableState.value = mutableState.value.copy(isSubmittingQuickCreate = false)
-                    effectChannel.trySend(err.message ?: "스케줄을 만들지 못했습니다")
+                    if (err is CancellationException) throw err
+                    val message = err.message ?: "스케줄을 만들지 못했습니다"
+                    mutableState.value = mutableState.value.copy(
+                        isSubmittingQuickCreate = false,
+                        parseErrorMessage = message,
+                    )
+                    effectChannel.trySend(message)
                 }
         }
     }
 
     fun createRoutine(botId: String, spec: RoutineWriteSpec, onDone: () -> Unit = {}) {
         if (mutableState.value.isSavingEditor) return
-        mutableState.value = mutableState.value.copy(isSavingEditor = true)
+        val pausedSpec = spec.copy(paused = true)
+        mutableState.value = mutableState.value.copy(
+            isSavingEditor = true,
+            editorErrorMessage = null,
+        )
         viewModelScope.launch {
-            botOperations.createRoutine(botId, spec)
+            botOperations.createRoutine(botId, pausedSpec)
                 .onSuccess {
-                    mutableState.value = mutableState.value.copy(isSavingEditor = false)
-                    effectChannel.trySend("스케줄을 추가했습니다")
+                    mutableState.value = mutableState.value.copy(
+                        isSavingEditor = false,
+                        editorErrorMessage = null,
+                        quickInput = "",
+                        parsedDraft = null,
+                        parsedSourceText = null,
+                        parseErrorMessage = null,
+                        quickDeepDrill = false,
+                        userToggledDeepDrill = false,
+                    )
+                    effectChannel.trySend("새 일정을 일시 멈춤 상태로 추가했습니다")
                     onDone()
                     refresh()
                 }
                 .onFailure { err ->
-                    mutableState.value = mutableState.value.copy(isSavingEditor = false)
-                    effectChannel.trySend(err.message ?: "스케줄을 만들지 못했습니다")
+                    if (err is CancellationException) throw err
+                    val message = err.message ?: "스케줄을 만들지 못했습니다"
+                    mutableState.value = mutableState.value.copy(
+                        isSavingEditor = false,
+                        editorErrorMessage = message,
+                        editorErrorSeq = mutableState.value.editorErrorSeq + 1,
+                    )
+                    effectChannel.trySend(message)
                 }
         }
     }
@@ -243,18 +285,30 @@ class SchedulesViewModel @Inject constructor(
         onDone: () -> Unit = {},
     ) {
         if (mutableState.value.isSavingEditor) return
-        mutableState.value = mutableState.value.copy(isSavingEditor = true)
+        mutableState.value = mutableState.value.copy(
+            isSavingEditor = true,
+            editorErrorMessage = null,
+        )
         viewModelScope.launch {
             botOperations.updateRoutine(botId, routineId, spec)
                 .onSuccess {
-                    mutableState.value = mutableState.value.copy(isSavingEditor = false)
+                    mutableState.value = mutableState.value.copy(
+                        isSavingEditor = false,
+                        editorErrorMessage = null,
+                    )
                     effectChannel.trySend("스케줄을 수정했습니다")
                     onDone()
                     refresh()
                 }
                 .onFailure { err ->
-                    mutableState.value = mutableState.value.copy(isSavingEditor = false)
-                    effectChannel.trySend(err.message ?: "스케줄을 수정하지 못했습니다")
+                    if (err is CancellationException) throw err
+                    val message = err.message ?: "스케줄을 수정하지 못했습니다"
+                    mutableState.value = mutableState.value.copy(
+                        isSavingEditor = false,
+                        editorErrorMessage = message,
+                        editorErrorSeq = mutableState.value.editorErrorSeq + 1,
+                    )
+                    effectChannel.trySend(message)
                 }
         }
     }
@@ -263,15 +317,20 @@ class SchedulesViewModel @Inject constructor(
         if (routineId in mutableState.value.busyRoutineIds) return
         mutableState.value = mutableState.value.copy(
             busyRoutineIds = (mutableState.value.busyRoutineIds + routineId).toImmutableSet(),
+            detailErrorRoutineId = if (mutableState.value.detailErrorRoutineId == routineId) null else mutableState.value.detailErrorRoutineId,
+            detailErrorMessage = if (mutableState.value.detailErrorRoutineId == routineId) null else mutableState.value.detailErrorMessage,
         )
         viewModelScope.launch {
             botOperations.toggleRoutinePaused(botId, routineId, paused)
                 .onSuccess { updated ->
                     val nextList = mutableState.value.routines.map {
-                        if (it.routineId == routineId) {
-                            updated.copy(
+                        if (it.routineId == routineId && it.botId == botId) {
+                            it.copy(
                                 botName = updated.botName.ifBlank { it.botName },
+                                paused = updated.paused,
+                                state = updated.state.ifBlank { if (updated.paused) "paused" else "enabled" },
                                 scheduleSummary = updated.scheduleSummary ?: it.scheduleSummary,
+                                nextRunAtEpochMs = updated.nextRunAtEpochMs ?: it.nextRunAtEpochMs,
                                 deepDrill = updated.deepDrill || it.deepDrill,
                             )
                         } else {
@@ -286,10 +345,14 @@ class SchedulesViewModel @Inject constructor(
                     refresh()
                 }
                 .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    val message = err.message ?: "스케줄 상태를 변경하지 못했습니다"
                     mutableState.value = mutableState.value.copy(
                         busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),
+                        detailErrorRoutineId = routineId,
+                        detailErrorMessage = message,
                     )
-                    effectChannel.trySend(err.message ?: "스케줄 상태를 변경하지 못했습니다")
+                    effectChannel.trySend(message)
                 }
         }
     }
@@ -298,22 +361,28 @@ class SchedulesViewModel @Inject constructor(
         if (routineId in mutableState.value.busyRoutineIds) return
         mutableState.value = mutableState.value.copy(
             busyRoutineIds = (mutableState.value.busyRoutineIds + routineId).toImmutableSet(),
+            detailErrorRoutineId = if (mutableState.value.detailErrorRoutineId == routineId) null else mutableState.value.detailErrorRoutineId,
+            detailErrorMessage = if (mutableState.value.detailErrorRoutineId == routineId) null else mutableState.value.detailErrorMessage,
         )
         viewModelScope.launch {
             botOperations.deleteRoutine(botId, routineId)
                 .onSuccess {
                     mutableState.value = mutableState.value.copy(
-                        routines = mutableState.value.routines.filterNot { it.routineId == routineId }.toImmutableList(),
+                        routines = mutableState.value.routines.filterNot { it.routineId == routineId && it.botId == botId }.toImmutableList(),
                         busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),
                     )
                     effectChannel.trySend("스케줄을 삭제했습니다")
                     refresh()
                 }
                 .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    val message = err.message ?: "스케줄을 삭제하지 못했습니다"
                     mutableState.value = mutableState.value.copy(
                         busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),
+                        detailErrorRoutineId = routineId,
+                        detailErrorMessage = message,
                     )
-                    effectChannel.trySend(err.message ?: "스케줄을 삭제하지 못했습니다")
+                    effectChannel.trySend(message)
                 }
         }
     }
@@ -322,6 +391,8 @@ class SchedulesViewModel @Inject constructor(
         if (routineId in mutableState.value.busyRoutineIds) return
         mutableState.value = mutableState.value.copy(
             busyRoutineIds = (mutableState.value.busyRoutineIds + routineId).toImmutableSet(),
+            detailErrorRoutineId = if (mutableState.value.detailErrorRoutineId == routineId) null else mutableState.value.detailErrorRoutineId,
+            detailErrorMessage = if (mutableState.value.detailErrorRoutineId == routineId) null else mutableState.value.detailErrorMessage,
         )
         viewModelScope.launch {
             botOperations.runRoutineNow(botId, routineId)
@@ -333,10 +404,14 @@ class SchedulesViewModel @Inject constructor(
                     refresh()
                 }
                 .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    val message = err.message ?: "스케줄을 지금 실행하지 못했습니다"
                     mutableState.value = mutableState.value.copy(
                         busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),
+                        detailErrorRoutineId = routineId,
+                        detailErrorMessage = message,
                     )
-                    effectChannel.trySend(err.message ?: "스케줄을 지금 실행하지 못했습니다")
+                    effectChannel.trySend(message)
                 }
         }
     }

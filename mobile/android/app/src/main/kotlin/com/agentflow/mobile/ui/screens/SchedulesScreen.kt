@@ -7,6 +7,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -26,7 +29,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -35,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -62,10 +68,11 @@ import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ParsedScheduleDraft
 import com.agentflow.mobile.core.model.RoutineWriteSpec
 import com.agentflow.mobile.core.model.StatusTone
-import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.ui.UiFormat
+import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.SchedulesUiState
 import kotlinx.collections.immutable.ImmutableList
 
@@ -75,6 +82,24 @@ private const val FEATURE_COMPARE_DEEP_DRILL_PROMPT =
         "2. 현재 Nara 구현과 비교한 기능·UX 격차\n" +
         "3. Nara에 반영해야 할 구체적 개선 제안 TOP 3 (도입 이유 · 예상 변경 파일/모듈 · 구현 단계 · 검증 기준)\n" +
         "4. 주의할 회귀·보안·운영 교훈"
+
+private val supportedModes = listOf(
+    "daily" to "매일",
+    "weekdays" to "평일",
+    "weekly" to "매주",
+    "monthly" to "매월",
+    "custom" to "직접 cron",
+)
+
+private val weekdayChoices = listOf(
+    1 to "월",
+    2 to "화",
+    3 to "수",
+    4 to "목",
+    5 to "금",
+    6 to "토",
+    0 to "일",
+)
 
 @Composable
 fun SchedulesScreen(
@@ -102,13 +127,51 @@ fun SchedulesScreen(
     val tokens = AgentFlowTokens.colors
     val canManage = BotControlPolicy.canManageRoutines(scope, estopActive, hostMode)
     val canRunNow = BotControlPolicy.canRunRoutineNow(scope, estopActive, hostMode)
-    val showControls = MobileScope.isMobileOwner(scope)
+    val isOwner = MobileScope.isMobileOwner(scope)
     val defaultBotId = state.quickSelectedBotId.ifBlank { bots.firstOrNull()?.botId.orEmpty() }
+    val manageBlockedReason = scheduleManageBlockedReason(scope, estopActive, hostMode)
 
     var showCreateSheet by remember { mutableStateOf(false) }
-    var editingRoutine by remember { mutableStateOf<BotRoutineSummary?>(null) }
-    var pendingDelete by remember { mutableStateOf<BotRoutineSummary?>(null) }
-    var pendingRun by remember { mutableStateOf<BotRoutineSummary?>(null) }
+    var selectedRoutineKey by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var editingRoutineKey by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var editorErrorBaseline by remember { mutableIntStateOf(0) }
+    var pendingDeleteKey by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingRunKey by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingPauseKey by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    val selectedRoutine = selectedRoutineKey?.let { (botId, routineId) ->
+        state.routines.firstOrNull { it.botId == botId && it.routineId == routineId }
+    }
+    val editingRoutine = editingRoutineKey?.let { (botId, routineId) ->
+        state.routines.firstOrNull { it.botId == botId && it.routineId == routineId }
+    }
+    val pendingDelete = pendingDeleteKey?.let { (botId, routineId) ->
+        state.routines.firstOrNull { it.botId == botId && it.routineId == routineId }
+    }
+    val pendingRun = pendingRunKey?.let { (botId, routineId) ->
+        state.routines.firstOrNull { it.botId == botId && it.routineId == routineId }
+    }
+    val pendingPause = pendingPauseKey?.let { (botId, routineId) ->
+        state.routines.firstOrNull { it.botId == botId && it.routineId == routineId }
+    }
+
+    LaunchedEffect(state.routines, selectedRoutineKey) {
+        if (selectedRoutineKey != null && selectedRoutine == null && !state.isLoading) {
+            selectedRoutineKey = null
+        }
+    }
+
+    LaunchedEffect(estopActive, hostMode, scope) {
+        if (pendingPause != null && !BotControlPolicy.canToggleRoutine(scope, estopActive, hostMode, pendingPause.paused)) {
+            pendingPauseKey = null
+        }
+        if (pendingRun != null && !canRunNow) {
+            pendingRunKey = null
+        }
+        if (pendingDelete != null && !canManage) {
+            pendingDeleteKey = null
+        }
+    }
 
     ScreenList(modifier = modifier.testTag("schedules-screen"), horizontalPadding = AgentFlowSpacing.s2u) {
         item(key = "back", contentType = "header") {
@@ -119,8 +182,11 @@ fun SchedulesScreen(
                         TextAction(label = "새로고침", onClick = onRefresh)
                         if (canManage && bots.isNotEmpty()) {
                             TextAction(
-                                label = "+ 추가",
-                                onClick = { showCreateSheet = true },
+                                label = "+ 새 일정",
+                                onClick = {
+                                    editorErrorBaseline = state.editorErrorSeq
+                                    showCreateSheet = true
+                                },
                                 modifier = Modifier.testTag("schedules-add-button"),
                             )
                         }
@@ -135,11 +201,37 @@ fun SchedulesScreen(
                 subtitle = "활성 ${activeCount}건 · 전체 ${state.routines.size}건",
             )
         }
+        if (!isOwner) {
+            item(key = "readonly-permission", contentType = "notice") {
+                NoticeBox(
+                    title = "보기만 권한입니다",
+                    body = "일정을 추가하거나 켜기·일시정지·편집·삭제할 수 없습니다. 상태만 확인할 수 있습니다.",
+                    tone = NoticeTone.INFO,
+                )
+            }
+        }
+        if (estopActive) {
+            item(key = "estop-banner", contentType = "notice") {
+                NoticeBox(
+                    title = "전체 봇 멈춤이 켜져 있습니다",
+                    body = "전체 멈춤을 해제하기 전에는 일정을 추가하거나 상태를 변경할 수 없습니다.",
+                    tone = NoticeTone.WARN,
+                )
+            }
+        }
         if (hostMode == HostMode.BOOT_HOLD) {
             item(key = "boot-hold", contentType = "notice") {
                 NoticeBox(
                     title = "재개 대기 중 예약 실행 보류",
                     body = "호스트를 재개하기 전에는 예약된 작업이 자동으로 실행되지 않습니다.",
+                    tone = NoticeTone.WARN,
+                )
+            }
+        } else if (hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING) {
+            item(key = "host-locked", contentType = "notice") {
+                NoticeBox(
+                    title = "현재 호스트 상태에서 일정을 바꿀 수 없습니다",
+                    body = "호스트 점검이 끝난 뒤 다시 시도해 주세요.",
                     tone = NoticeTone.WARN,
                 )
             }
@@ -158,113 +250,6 @@ fun SchedulesScreen(
                 ScheduleCalendar(nowMs, state.timezone, state.upcoming)
             }
         }
-        if (showControls && bots.isNotEmpty()) {
-            item(key = "quick-add", contentType = "quick-add") {
-                DsCard {
-                    Text(
-                        "말로 빠르게 스케줄 만들기",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = tokens.fg,
-                    )
-                    OutlinedTextField(
-                        value = state.quickInput,
-                        onValueChange = onQuickInputChange,
-                        placeholder = {
-                            Text(
-                                "예: 매일 밤 10시 딥드릴로 업스트림 기능 비교 분석",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = tokens.fg3,
-                            )
-                        },
-                        singleLine = false,
-                        minLines = 2,
-                        maxLines = 4,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("schedules-quick-input"),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = tokens.fg,
-                            unfocusedTextColor = tokens.fg,
-                            focusedBorderColor = tokens.fg2,
-                            unfocusedBorderColor = tokens.line,
-                        ),
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                    ) {
-                        bots.forEach { bot ->
-                            val selected = bot.botId == defaultBotId
-                            ScheduleChoiceChip(
-                                label = bot.displayName,
-                                selected = selected,
-                                onClick = { onSelectQuickBot(bot.botId) },
-                            )
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "딥 드릴 (2단계 심화 분석)",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = tokens.fg,
-                            )
-                            Text(
-                                "1단계 전문가 재작성 뒤 2단계 심층 실행",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = tokens.fg3,
-                            )
-                        }
-                        DsSwitch(
-                            checked = state.quickDeepDrill,
-                            onCheckedChange = onSetQuickDeepDrill,
-                            enabled = canManage,
-                        )
-                    }
-                    state.parsedDraft?.let { draft ->
-                        val summaryLine = draft.scheduleSummary.ifBlank { draft.cron ?: draft.scheduleMode }
-                        val previewDeepDrill = if (state.userToggledDeepDrill) {
-                            state.quickDeepDrill
-                        } else {
-                            draft.deepDrill || state.quickDeepDrill
-                        }
-                        NoticeBox(
-                            title = "해석된 일정 · $summaryLine" + if (previewDeepDrill) " · 딥 드릴" else "",
-                            body = draft.title,
-                            tone = NoticeTone.INFO,
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                    ) {
-                        SecondaryActionButton(
-                            label = if (state.isParsingQuickInput) "해석 중…" else "미리보기",
-                            onClick = onParseQuickInput,
-                            enabled = canManage && state.quickInput.isNotBlank() && !state.isParsingQuickInput,
-                            modifier = Modifier.weight(1f),
-                        )
-                        PrimaryActionButton(
-                            label = if (state.isSubmittingQuickCreate) "등록 중…" else "바로 등록",
-                            onClick = { onSubmitQuickCreate(defaultBotId) },
-                            enabled = canManage &&
-                                state.quickInput.isNotBlank() &&
-                                defaultBotId.isNotBlank() &&
-                                !state.isSubmittingQuickCreate,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("schedules-quick-submit"),
-                        )
-                    }
-                }
-            }
-        }
         if (state.upcoming.isNotEmpty()) {
             item(key = "upcoming-label", contentType = "section") { SectionLabel("예정된 실행") }
             items(
@@ -273,7 +258,18 @@ fun SchedulesScreen(
                 contentType = { "upcoming-row" },
             ) { item ->
                 val isRunning = item.status.equals("running", ignoreCase = true)
-                DsCard(onClick = { onOpenBot(item.botId) }) {
+                DsCard(
+                    onClick = {
+                        val matched = state.routines.firstOrNull {
+                            it.botId == item.botId && it.routineId == item.routineId
+                        }
+                        if (matched != null) {
+                            selectedRoutineKey = matched.botId to matched.routineId
+                        } else {
+                            onOpenBot(item.botId)
+                        }
+                    },
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -301,14 +297,22 @@ fun SchedulesScreen(
             }
         }
         item(key = "all-routines-label", contentType = "section") { SectionLabel("전체 봇 스케줄") }
+        item(key = "all-routines-hint", contentType = "notice") {
+            Text(
+                text = "목록은 상태만 표시합니다. 일정을 눌러 상세에서 켜기·일시정지·재개를 제어하세요.",
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.fg3,
+            )
+        }
         if (state.routines.isEmpty() && !state.isLoading) {
             item(key = "empty-routines", contentType = "empty") {
                 EmptyStateCard(
                     title = "등록된 스케줄이 없습니다",
-                    body = "위 입력창에 자연어로 입력하거나 '+ 추가'를 눌러 봇 스케줄을 만들어 보세요.",
-                    actionLabel = if (canManage && bots.isNotEmpty()) "새 스케줄 만들기" else "새로고침",
+                    body = "'+ 새 일정'을 눌러 제목, 담당 봇, 작업 지침, 반복 시각·시간대를 설정해 보세요.",
+                    actionLabel = if (canManage && bots.isNotEmpty()) "새 일정 만들기" else "새로고침",
                     onAction = {
                         if (canManage && bots.isNotEmpty()) {
+                            editorErrorBaseline = state.editorErrorSeq
                             showCreateSheet = true
                         } else {
                             onRefresh()
@@ -323,71 +327,152 @@ fun SchedulesScreen(
                 contentType = { "routine-card" },
             ) { routine ->
                 val isBusy = routine.routineId in state.busyRoutineIds
-                val canToggle = BotControlPolicy.canToggleRoutine(
-                    scope = scope,
-                    estopActive = estopActive,
-                    hostMode = hostMode,
-                    currentlyPaused = routine.paused,
-                )
                 ScheduleRoutineCard(
                     routine = routine,
                     nowMs = nowMs,
-                    showControls = showControls,
-                    canToggle = canToggle,
-                    canManage = canManage,
-                    canRunNow = canRunNow,
+                    showControls = false,
+                    canToggle = false,
+                    canManage = false,
+                    canRunNow = false,
                     isBusy = isBusy,
-                    onOpenBot = { onOpenBot(routine.botId) },
-                    onToggle = { onToggleRoutinePaused(routine.botId, routine.routineId, !routine.paused) },
-                    onRunNow = { pendingRun = routine },
-                    onEdit = { editingRoutine = routine },
-                    onDelete = { pendingDelete = routine },
+                    onOpenBot = { selectedRoutineKey = routine.botId to routine.routineId },
+                    onToggle = {},
+                    onRunNow = {},
+                    onEdit = {},
+                    onDelete = {},
                 )
             }
         }
     }
 
+    selectedRoutine?.takeIf {
+        editingRoutine == null && pendingRun == null && pendingPause == null && pendingDelete == null
+    }?.let { routine ->
+        val isBusy = routine.routineId in state.busyRoutineIds
+        val canToggle = BotControlPolicy.canToggleRoutine(
+            scope = scope,
+            estopActive = estopActive,
+            hostMode = hostMode,
+            currentlyPaused = routine.paused,
+        )
+        val toggleBlockedReason = routineToggleBlockedReason(
+            scope = scope,
+            estopActive = estopActive,
+            hostMode = hostMode,
+            currentlyPaused = routine.paused,
+        )
+        RoutineDetailSheet(
+            routine = routine,
+            defaultTimezone = state.timezone,
+            nowMs = nowMs,
+            canToggle = canToggle,
+            canManage = canManage,
+            canRunNow = canRunNow,
+            isBusy = isBusy,
+            blockedReason = toggleBlockedReason,
+            errorMessage = state.detailErrorMessage?.takeIf { state.detailErrorRoutineId == routine.routineId },
+            onOpenBot = {
+                selectedRoutineKey = null
+                onOpenBot(routine.botId)
+            },
+            onToggle = {
+                if (routine.paused) {
+                    onToggleRoutinePaused(routine.botId, routine.routineId, false)
+                } else {
+                    pendingPauseKey = routine.botId to routine.routineId
+                }
+            },
+            onEdit = {
+                editorErrorBaseline = state.editorErrorSeq
+                editingRoutineKey = routine.botId to routine.routineId
+            },
+            onRunNow = { pendingRunKey = routine.botId to routine.routineId },
+            onDelete = { pendingDeleteKey = routine.botId to routine.routineId },
+            onDismiss = { selectedRoutineKey = null },
+        )
+    }
+
     if (showCreateSheet) {
+        val visibleEditorError = state.editorErrorMessage?.takeIf { state.editorErrorSeq > editorErrorBaseline }
         RoutineEditorSheet(
-            titleLabel = "새 스케줄 만들기",
+            titleLabel = "새 일정 만들기",
             bots = bots,
             initialBotId = defaultBotId,
             lockBot = false,
             initialRoutine = null,
             isSaving = state.isSavingEditor,
+            defaultTimezone = state.timezone,
+            nowMs = nowMs,
+            canManage = canManage,
+            permissionMessage = manageBlockedReason,
+            errorMessage = visibleEditorError,
+            quickInput = state.quickInput,
+            isParsingQuickInput = state.isParsingQuickInput,
+            parseErrorMessage = state.parseErrorMessage,
+            parsedDraft = state.parsedDraft,
+            parsedDraftVersion = state.parsedDraftVersion,
+            onQuickInputChange = onQuickInputChange,
+            onParseQuickInput = onParseQuickInput,
             onDismiss = { showCreateSheet = false },
             onSubmit = { botId, spec ->
-                onCreateRoutine(botId, spec) { showCreateSheet = false }
+                onSelectQuickBot(botId)
+                onCreateRoutine(botId, spec.copy(paused = true)) { showCreateSheet = false }
             },
         )
     }
 
     editingRoutine?.let { routine ->
+        val visibleEditorError = state.editorErrorMessage?.takeIf { state.editorErrorSeq > editorErrorBaseline }
         RoutineEditorSheet(
-            titleLabel = "스케줄 편집",
+            titleLabel = "일정 편집",
             bots = bots,
             initialBotId = routine.botId,
             lockBot = true,
             initialRoutine = routine,
             isSaving = state.isSavingEditor,
-            onDismiss = { editingRoutine = null },
+            defaultTimezone = state.timezone,
+            nowMs = nowMs,
+            canManage = canManage,
+            permissionMessage = manageBlockedReason,
+            errorMessage = visibleEditorError,
+            onDismiss = { editingRoutineKey = null },
             onSubmit = { botId, spec ->
-                onUpdateRoutine(botId, routine.routineId, spec) { editingRoutine = null }
+                onUpdateRoutine(botId, routine.routineId, spec.copy(paused = routine.paused)) {
+                    editingRoutineKey = null
+                }
             },
         )
+    }
+
+    pendingPause?.let { target ->
+        val spec = NaraAlertSpec(
+            title = "이 일정 일시정지",
+            body = "'${target.title}' 일정에만 적용합니다. 이미 시작한 실행과 다른 봇·일정의 상태는 바뀌지 않습니다.",
+            confirmLabel = "일시정지",
+            cancelLabel = "취소",
+            onConfirm = {
+                onToggleRoutinePaused(target.botId, target.routineId, true)
+                pendingPauseKey = null
+            },
+            onDismiss = { pendingPauseKey = null },
+        )
+        NaraAlert(spec = spec, onConfirm = spec.onConfirm, onDismiss = spec.onDismiss)
     }
 
     pendingDelete?.let { target ->
         val spec = NaraAlertSpec(
             title = "스케줄 삭제",
-            body = "'${target.title}' 스케줄을 삭제할까요?",
+            body = "'${target.title}' 스케줄을 삭제할까요? 다른 봇과 일정에는 영향을 주지 않습니다.",
             confirmLabel = "삭제",
             cancelLabel = "취소",
             onConfirm = {
                 onDeleteRoutine(target.botId, target.routineId)
-                pendingDelete = null
+                pendingDeleteKey = null
+                if (selectedRoutineKey == (target.botId to target.routineId)) {
+                    selectedRoutineKey = null
+                }
             },
-            onDismiss = { pendingDelete = null },
+            onDismiss = { pendingDeleteKey = null },
         )
         NaraAlert(spec = spec, onConfirm = spec.onConfirm, onDismiss = spec.onDismiss)
     }
@@ -397,10 +482,247 @@ fun SchedulesScreen(
             routine = target,
             onConfirm = {
                 onRunRoutineNow(target.botId, target.routineId)
-                pendingRun = null
+                pendingRunKey = null
             },
-            onDismiss = { pendingRun = null },
+            onDismiss = { pendingRunKey = null },
         )
+    }
+}
+
+private fun scheduleManageBlockedReason(
+    scope: String,
+    estopActive: Boolean,
+    hostMode: HostMode,
+): String? = when {
+    !MobileScope.isMobileOwner(scope) -> "보기만 권한에서는 일정을 추가하거나 수정할 수 없습니다."
+    estopActive -> "전체 봇 멈춤이 켜져 있어 일정을 변경할 수 없습니다. 입력한 초안은 유지됩니다."
+    hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
+        "호스트 점검 중에는 일정을 변경할 수 없습니다. 입력한 초안은 유지됩니다."
+    else -> null
+}
+
+private fun routineToggleBlockedReason(
+    scope: String,
+    estopActive: Boolean,
+    hostMode: HostMode,
+    currentlyPaused: Boolean,
+): String? = when {
+    !MobileScope.isMobileOwner(scope) -> "보기만 권한에서는 일정 상태를 바꿀 수 없습니다."
+    estopActive -> "전체 봇 멈춤 중에는 일정 상태를 바꿀 수 없습니다."
+    hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
+        "호스트 점검 중에는 일정 상태를 바꿀 수 없습니다."
+    currentlyPaused && hostMode == HostMode.BOOT_HOLD ->
+        "재개 대기 중에는 일시정지된 일정을 다시 켤 수 없습니다."
+    else -> null
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RoutineDetailSheet(
+    routine: BotRoutineSummary,
+    defaultTimezone: String,
+    nowMs: Long,
+    canToggle: Boolean,
+    canManage: Boolean,
+    canRunNow: Boolean,
+    isBusy: Boolean,
+    blockedReason: String?,
+    errorMessage: String?,
+    onOpenBot: () -> Unit,
+    onToggle: () -> Unit,
+    onEdit: () -> Unit,
+    onRunNow: () -> Unit,
+    onDelete: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val effectiveTimezone = routine.timezone?.takeIf { SchedulePreview.isValidTimezone(it) }
+        ?: defaultTimezone.takeIf { SchedulePreview.isValidTimezone(it) }
+        ?: "Asia/Seoul"
+    val effectiveCron = routine.cron?.takeIf { it.isNotBlank() }
+        ?: SchedulePreview.buildCronFromPreset(
+            mode = routine.scheduleMode.orEmpty().ifBlank { "daily" },
+            timeOfDay = routine.timeOfDay.orEmpty(),
+            daysOfWeek = routine.daysOfWeek,
+            dayOfMonth = routine.dayOfMonth,
+        )
+    val previewRuns = remember(effectiveCron, effectiveTimezone, nowMs) {
+        effectiveCron?.let { SchedulePreview.nextOccurrences(it, effectiveTimezone, 3, nowMs) }.orEmpty()
+    }
+    val scheduleText = routine.scheduleSummary?.takeIf { it.isNotBlank() }
+        ?: effectiveCron?.let { "일정 · $it" }
+        ?: "수동 · 대기"
+
+    AgentFlowModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        sheetGesturesEnabled = false,
+        dragHandle = null,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("routine-detail-sheet")
+                .sheetScrollBarrier()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = AgentFlowSpacing.s5u, vertical = AgentFlowSpacing.s4u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("일정 상세", style = MaterialTheme.typography.titleLarge, color = tokens.fg)
+                TextAction(label = "닫기", onClick = onDismiss)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+                ) {
+                    Text(routine.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    if (routine.botName.isNotBlank()) {
+                        Text(routine.botName, style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
+                    StatusPill(routine.statusLabelKo, routine.statusTone)
+                    if (routine.deepDrill) {
+                        StatusPill("딥 드릴", StatusTone.RUNNING)
+                    }
+                }
+            }
+            DsCard {
+                Text("반복 일정", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
+                Text(scheduleText, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
+                Text(
+                    "시간대 · $effectiveTimezone",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg3,
+                )
+                if (effectiveCron != null) {
+                    Text(
+                        "Cron: $effectiveCron",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = tokens.fg3,
+                    )
+                }
+            }
+            Box(modifier = Modifier.testTag("routine-detail-next-runs")) {
+                NoticeBox(
+                    title = if (routine.paused) "일시정지 상태 · 다음 3회 예정" else "다음 3회 예정",
+                    body = when {
+                        previewRuns.isNotEmpty() -> {
+                            val formatted = SchedulePreview.formatNextRuns(previewRuns, effectiveTimezone)
+                            if (routine.paused) {
+                                "다시 켜면 실행될 시각: $formatted"
+                            } else {
+                                formatted
+                            }
+                        }
+                        else -> "자동 실행 예정 시각을 계산할 수 없습니다. 편집에서 일정 형식을 확인해 주세요."
+                    },
+                    tone = if (routine.paused) NoticeTone.WARN else NoticeTone.INFO,
+                )
+            }
+            if (!routine.promptMd.isNullOrBlank()) {
+                DsCard {
+                    Text("작업 지침", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
+                    Text(
+                        routine.promptMd.orEmpty(),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg,
+                    )
+                }
+            }
+            if (routine.consecutiveErrors > 0 || !routine.lastTickResult.isNullOrBlank()) {
+                NoticeBox(
+                    title = if (routine.consecutiveErrors > 0) "최근 실행 오류 (${routine.consecutiveErrors}회)" else "최근 실행 결과",
+                    body = routine.lastTickResult.orEmpty().ifBlank { "오류 상세가 없습니다." },
+                    tone = if (routine.consecutiveErrors > 0) NoticeTone.WARN else NoticeTone.INFO,
+                )
+            }
+            if (blockedReason != null) {
+                NoticeBox(
+                    title = "상태 변경 제한",
+                    body = blockedReason,
+                    tone = NoticeTone.WARN,
+                )
+            }
+            if (errorMessage != null) {
+                NoticeBox(
+                    title = "요청을 처리하지 못했습니다",
+                    body = errorMessage,
+                    tone = NoticeTone.WARN,
+                )
+            }
+            Text(
+                text = "켜기·일시정지·재개는 이 일정에만 적용됩니다. 이미 시작한 실행과 다른 봇·일정의 상태는 바뀌지 않습니다.",
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.fg3,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
+                PrimaryActionButton(
+                    label = when {
+                        isBusy -> "처리 중…"
+                        routine.paused -> "다시 켜기"
+                        else -> "일시정지"
+                    },
+                    onClick = onToggle,
+                    enabled = canToggle && !isBusy,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("routine-detail-toggle"),
+                )
+                SecondaryActionButton(
+                    label = "지금 실행",
+                    onClick = onRunNow,
+                    enabled = canRunNow && !isBusy,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("routine-detail-run-now"),
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
+                SecondaryActionButton(
+                    label = "편집",
+                    onClick = onEdit,
+                    enabled = canManage && !isBusy,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("routine-detail-edit"),
+                )
+                SecondaryActionButton(
+                    label = "삭제",
+                    onClick = onDelete,
+                    enabled = canManage && !isBusy,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("routine-detail-delete"),
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = AgentFlowSpacing.s4u),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                TextAction(label = "담당 봇 열기", onClick = onOpenBot)
+            }
+        }
     }
 }
 
@@ -486,16 +808,16 @@ fun RoutinePreRunNoticeDialog(
 fun ScheduleRoutineCard(
     routine: BotRoutineSummary,
     nowMs: Long,
-    showControls: Boolean,
-    canToggle: Boolean,
-    canManage: Boolean,
-    canRunNow: Boolean,
-    isBusy: Boolean,
+    showControls: Boolean = false,
+    canToggle: Boolean = false,
+    canManage: Boolean = false,
+    canRunNow: Boolean = false,
+    isBusy: Boolean = false,
     onOpenBot: (() -> Unit)? = null,
-    onToggle: () -> Unit,
-    onRunNow: () -> Unit,
-    onEdit: () -> Unit,
-    onDelete: () -> Unit,
+    onToggle: () -> Unit = {},
+    onRunNow: () -> Unit = {},
+    onEdit: () -> Unit = {},
+    onDelete: () -> Unit = {},
 ) {
     val tokens = AgentFlowTokens.colors
     DsCard(onClick = onOpenBot) {
@@ -583,7 +905,7 @@ fun ScheduleRoutineCard(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun RoutineEditorSheet(
     titleLabel: String,
@@ -594,42 +916,118 @@ fun RoutineEditorSheet(
     isSaving: Boolean,
     onDismiss: () -> Unit,
     onSubmit: (String, RoutineWriteSpec) -> Unit,
+    defaultTimezone: String = "Asia/Seoul",
+    nowMs: Long = System.currentTimeMillis(),
+    canManage: Boolean = true,
+    permissionMessage: String? = null,
+    errorMessage: String? = null,
+    quickInput: String = "",
+    isParsingQuickInput: Boolean = false,
+    parseErrorMessage: String? = null,
+    parsedDraft: ParsedScheduleDraft? = null,
+    parsedDraftVersion: Int = 0,
+    onQuickInputChange: ((String) -> Unit)? = null,
+    onParseQuickInput: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val initialMode = remember(initialRoutine) {
+        val raw = initialRoutine?.scheduleMode.orEmpty()
+        when {
+            supportedModes.any { it.first == raw } -> raw
+            !initialRoutine?.cron.isNullOrBlank() -> "custom"
+            else -> "daily"
+        }
+    }
+    val initialTz = remember(initialRoutine, defaultTimezone) {
+        initialRoutine?.timezone?.takeIf { SchedulePreview.isValidTimezone(it) }
+            ?: defaultTimezone.takeIf { SchedulePreview.isValidTimezone(it) }
+            ?: "Asia/Seoul"
+    }
+    val timezoneChoices = remember(initialRoutine?.timezone, defaultTimezone) {
+        SchedulePreview.availableTimezones(initialRoutine?.timezone, defaultTimezone)
+    }
+
     var selectedBotId by remember(initialBotId) { mutableStateOf(initialBotId) }
     var title by remember(initialRoutine) { mutableStateOf(initialRoutine?.title.orEmpty()) }
-    var scheduleMode by remember(initialRoutine) {
-        mutableStateOf(initialRoutine?.scheduleMode?.ifBlank { "daily" } ?: "daily")
-    }
+    var scheduleMode by remember(initialRoutine) { mutableStateOf(initialMode) }
     var timeOfDay by remember(initialRoutine) {
-        mutableStateOf(initialRoutine?.timeOfDay?.ifBlank { "22:00" } ?: "22:00")
+        mutableStateOf(initialRoutine?.timeOfDay?.ifBlank { "09:00" } ?: "09:00")
     }
     var cron by remember(initialRoutine) { mutableStateOf(initialRoutine?.cron.orEmpty()) }
     var selectedWeekdays by remember(initialRoutine) {
         val initial = initialRoutine?.daysOfWeek?.filter { it in 0..6 }?.toSet().orEmpty()
         mutableStateOf(initial.ifEmpty { setOf(1) })
     }
-    val preservedDayOfMonth = remember(initialRoutine) { initialRoutine?.dayOfMonth }
-    var deepDrill by remember(initialRoutine) { mutableStateOf(initialRoutine?.deepDrill ?: true) }
+    var dayOfMonthText by remember(initialRoutine) {
+        mutableStateOf((initialRoutine?.dayOfMonth ?: 1).coerceIn(1, 31).toString())
+    }
+    var timezone by remember(initialRoutine, defaultTimezone) { mutableStateOf(initialTz) }
+    var deepDrill by remember(initialRoutine) { mutableStateOf(initialRoutine?.deepDrill ?: false) }
     var promptMd by remember(initialRoutine) { mutableStateOf(initialRoutine?.promptMd.orEmpty()) }
+    var lastAppliedDraftVersion by remember(initialRoutine) { mutableIntStateOf(parsedDraftVersion) }
+    var draftFilledNotice by remember(initialRoutine) { mutableStateOf(false) }
 
-    val modes = listOf(
-        "daily" to "매일",
-        "weekdays" to "평일",
-        "weekly" to "매주",
-        "monthly" to "매월",
-        "custom" to "직접 cron",
-    )
-    val weekdayChoices = listOf(
-        1 to "월",
-        2 to "화",
-        3 to "수",
-        4 to "목",
-        5 to "금",
-        6 to "토",
-        0 to "일",
-    )
+    LaunchedEffect(parsedDraftVersion, parsedDraft) {
+        if (initialRoutine == null && parsedDraft != null && parsedDraftVersion > lastAppliedDraftVersion) {
+            if (parsedDraft.title.isNotBlank()) title = parsedDraft.title
+            if (parsedDraft.promptMd.isNotBlank()) promptMd = parsedDraft.promptMd
+            val draftMode = parsedDraft.scheduleMode
+            scheduleMode = when {
+                supportedModes.any { it.first == draftMode } -> draftMode
+                !parsedDraft.cron.isNullOrBlank() -> "custom"
+                else -> scheduleMode
+            }
+            parsedDraft.timeOfDay?.takeIf { it.isNotBlank() }?.let { timeOfDay = it }
+            val draftDays = parsedDraft.daysOfWeek.filter { it in 0..6 }.toSet()
+            if (draftDays.isNotEmpty()) selectedWeekdays = draftDays
+            parsedDraft.dayOfMonth?.takeIf { it in 1..31 }?.let { dayOfMonthText = it.toString() }
+            parsedDraft.cron?.takeIf { it.isNotBlank() }?.let { cron = it }
+            parsedDraft.timezone
+                ?.takeIf { it.isNotBlank() && SchedulePreview.isValidTimezone(it) }
+                ?.let { timezone = it }
+            deepDrill = parsedDraft.deepDrill
+            lastAppliedDraftVersion = parsedDraftVersion
+            draftFilledNotice = true
+        }
+    }
+
+    val effectiveDays = when (scheduleMode) {
+        "weekly" -> selectedWeekdays.sorted()
+        "weekdays" -> listOf(1, 2, 3, 4, 5)
+        else -> null
+    }
+    val parsedDayOfMonth = SchedulePreview.parseDayOfMonth(dayOfMonthText)
+    val effectiveDom = if (scheduleMode == "monthly") parsedDayOfMonth else null
+    val effectiveCron = if (scheduleMode == "custom") {
+        cron.trim().ifBlank { null }
+    } else {
+        SchedulePreview.buildCronFromPreset(scheduleMode, timeOfDay, effectiveDays, effectiveDom)
+    }
+    val scheduleValidationError = when {
+        !SchedulePreview.isValidTimezone(timezone) -> "시간대를 확인해 주세요."
+        scheduleMode == "monthly" && parsedDayOfMonth == null -> "매월 실행 일자는 1부터 31 사이 숫자로 입력해 주세요."
+        scheduleMode == "weekly" && selectedWeekdays.isEmpty() -> "실행 요일을 하나 이상 선택해 주세요."
+        scheduleMode == "custom" && (effectiveCron == null || SchedulePreview.parseCron(effectiveCron) == null) ->
+            "5필드 Cron 식을 확인해 주세요 (예: 0 9 * * *)."
+        scheduleMode != "custom" && !SchedulePreview.isValidTimeOfDay(timeOfDay) ->
+            "실행 시각은 HH:MM(00:00~23:59) 형식으로 입력해 주세요."
+        else -> null
+    }
+    val previewOccurrences = remember(effectiveCron, timezone, nowMs, scheduleValidationError) {
+        if (scheduleValidationError != null || effectiveCron == null) {
+            emptyList()
+        } else {
+            SchedulePreview.nextOccurrences(effectiveCron, timezone, 3, nowMs)
+        }
+    }
+    val allTimezones = remember(timezoneChoices, timezone) {
+        if (timezone in timezoneChoices || !SchedulePreview.isValidTimezone(timezone)) {
+            timezoneChoices
+        } else {
+            listOf(timezone) + timezoneChoices
+        }
+    }
 
     AgentFlowModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -640,6 +1038,7 @@ fun RoutineEditorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .testTag("routine-editor-sheet")
                 .sheetScrollBarrier()
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
@@ -655,8 +1054,94 @@ fun RoutineEditorSheet(
                 Text(titleLabel, style = MaterialTheme.typography.titleLarge, color = tokens.fg)
                 TextAction(label = "닫기", onClick = onDismiss)
             }
+            NoticeBox(
+                title = if (initialRoutine == null) "기본 일시정지 상태로 등록됩니다" else "현재 상태가 유지됩니다",
+                body = if (initialRoutine == null) {
+                    "저장해도 바로 실행되지 않습니다. 일정 상세에서 직접 켜 주세요."
+                } else {
+                    "현재 상태(${if (initialRoutine.paused) "일시정지" else "켜짐"})는 바뀌지 않습니다. 켜기·일시정지·재개는 일정 상세에서만 바꿀 수 있습니다."
+                },
+                tone = NoticeTone.INFO,
+            )
+            if (!canManage && !permissionMessage.isNullOrBlank()) {
+                NoticeBox(
+                    title = "저장 제한",
+                    body = permissionMessage,
+                    tone = NoticeTone.WARN,
+                )
+            }
+            if (errorMessage != null) {
+                NoticeBox(
+                    title = "저장하지 못했습니다",
+                    body = errorMessage,
+                    tone = NoticeTone.WARN,
+                )
+            }
+            if (initialRoutine == null && onQuickInputChange != null && onParseQuickInput != null) {
+                DsCard {
+                    Text(
+                        "말로 초안 채우기",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = tokens.fg,
+                    )
+                    Text(
+                        "아래 입력 칸만 채우며 자동으로 등록되지 않습니다.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
+                    )
+                    OutlinedTextField(
+                        value = quickInput,
+                        onValueChange = {
+                            draftFilledNotice = false
+                            onQuickInputChange(it)
+                        },
+                        placeholder = {
+                            Text(
+                                "예: 매일 오전 9시 지난밤 변경 사항 요약",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg3,
+                            )
+                        },
+                        singleLine = false,
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("routine-say-input"),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = tokens.fg,
+                            unfocusedTextColor = tokens.fg,
+                            focusedBorderColor = tokens.fg2,
+                            unfocusedBorderColor = tokens.line,
+                        ),
+                    )
+                    if (parseErrorMessage != null) {
+                        NoticeBox(
+                            title = "초안을 채우지 못했습니다",
+                            body = parseErrorMessage,
+                            tone = NoticeTone.WARN,
+                        )
+                    } else if (draftFilledNotice) {
+                        Box(modifier = Modifier.testTag("routine-say-filled-notice")) {
+                            NoticeBox(
+                                title = "초안을 채웠습니다",
+                                body = "아래 칸을 확인한 뒤 저장하세요. 아직 등록되지 않았습니다.",
+                                tone = NoticeTone.INFO,
+                            )
+                        }
+                    }
+                    SecondaryActionButton(
+                        label = if (isParsingQuickInput) "해석 중…" else "초안 채우기",
+                        onClick = onParseQuickInput,
+                        enabled = canManage && quickInput.isNotBlank() && !isParsingQuickInput,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("routine-say-fill"),
+                    )
+                }
+            }
             if (!lockBot && bots.isNotEmpty()) {
-                Text("대상 봇", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
+                Text("담당 봇", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -675,9 +1160,11 @@ fun RoutineEditorSheet(
             OutlinedTextField(
                 value = title,
                 onValueChange = { title = it },
-                label = { Text("스케줄 이름") },
+                label = { Text("일정 제목") },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("routine-title-input"),
             )
             Text("반복 주기", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
             Row(
@@ -686,7 +1173,7 @@ fun RoutineEditorSheet(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
-                modes.forEach { (modeKey, modeLabel) ->
+                supportedModes.forEach { (modeKey, modeLabel) ->
                     ScheduleChoiceChip(
                         label = modeLabel,
                         selected = scheduleMode == modeKey,
@@ -718,14 +1205,28 @@ fun RoutineEditorSheet(
                     }
                 }
             }
+            if (scheduleMode == "monthly") {
+                OutlinedTextField(
+                    value = dayOfMonthText,
+                    onValueChange = { dayOfMonthText = it.filter(Char::isDigit).take(2) },
+                    label = { Text("매월 실행 일자 (1~31)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("routine-day-of-month-input"),
+                )
+            }
             if (scheduleMode == "custom") {
                 OutlinedTextField(
                     value = cron,
                     onValueChange = { cron = it },
-                    label = { Text("Cron 식 (예: 0 22 * * *)") },
+                    label = { Text("Cron 식 (예: 0 9 * * *)") },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("routine-cron-input"),
                 )
             } else {
                 OutlinedTextField(
@@ -734,7 +1235,36 @@ fun RoutineEditorSheet(
                     label = { Text("실행 시각 (HH:MM, 24시간)") },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("routine-time-input"),
+                )
+            }
+            Text("시간대", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            ) {
+                allTimezones.forEach { tz ->
+                    ScheduleChoiceChip(
+                        label = tz,
+                        selected = timezone == tz,
+                        onClick = { timezone = tz },
+                        modifier = Modifier.testTag("routine-tz-$tz"),
+                    )
+                }
+            }
+            Box(modifier = Modifier.testTag("routine-next-runs-preview")) {
+                NoticeBox(
+                    title = if (effectiveCron != null) "다음 3회 미리보기 · $effectiveCron" else "다음 3회 미리보기",
+                    body = when {
+                        scheduleValidationError != null -> scheduleValidationError
+                        previewOccurrences.isNotEmpty() ->
+                            "${SchedulePreview.formatNextRuns(previewOccurrences, timezone)} ($timezone)"
+                        else -> "예정 시각을 계산할 수 없습니다. 일정 표현식을 확인해 주세요."
+                    },
+                    tone = if (scheduleValidationError != null || previewOccurrences.isEmpty()) NoticeTone.WARN else NoticeTone.INFO,
                 )
             }
             Row(
@@ -757,7 +1287,7 @@ fun RoutineEditorSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("실행 지시", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
+                Text("작업 지침", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
                 TextAction(
                     label = "기능 비교 딥드릴 프리셋",
                     onClick = {
@@ -775,7 +1305,9 @@ fun RoutineEditorSheet(
                 placeholder = { Text("예약 시각에 봇에게 보낼 지시 내용을 입력하세요") },
                 minLines = 4,
                 maxLines = 8,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("routine-prompt-input"),
             )
             Row(
                 modifier = Modifier
@@ -791,21 +1323,6 @@ fun RoutineEditorSheet(
                 PrimaryActionButton(
                     label = if (isSaving) "저장 중…" else "저장",
                     onClick = {
-                        val effectiveDays = when (scheduleMode) {
-                            "weekly" -> selectedWeekdays.sorted().ifEmpty { listOf(1) }
-                            "weekdays" -> listOf(1, 2, 3, 4, 5)
-                            else -> null
-                        }
-                        val effectiveDom = if (scheduleMode == "monthly") {
-                            preservedDayOfMonth ?: 1
-                        } else {
-                            null
-                        }
-                        val effectiveCron = if (scheduleMode == "custom") {
-                            cron.trim().ifBlank { null }
-                        } else {
-                            buildCronFromPreset(scheduleMode, timeOfDay, effectiveDays, effectiveDom)
-                        }
                         onSubmit(
                             selectedBotId,
                             RoutineWriteSpec(
@@ -816,40 +1333,23 @@ fun RoutineEditorSheet(
                                 daysOfWeek = effectiveDays,
                                 dayOfMonth = effectiveDom,
                                 cron = effectiveCron,
-                                timezone = initialRoutine?.timezone ?: "Asia/Seoul",
+                                timezone = timezone,
                                 deepDrill = deepDrill,
-                                paused = initialRoutine?.paused ?: false,
+                                paused = initialRoutine?.paused ?: true,
                             ),
                         )
                     },
-                    enabled = !isSaving &&
+                    enabled = canManage &&
+                        !isSaving &&
                         selectedBotId.isNotBlank() &&
-                        (title.isNotBlank() || promptMd.isNotBlank()),
-                    modifier = Modifier.weight(1f),
+                        (title.isNotBlank() || promptMd.isNotBlank()) &&
+                        scheduleValidationError == null,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("routine-editor-save"),
                 )
             }
         }
-    }
-}
-
-private fun buildCronFromPreset(
-    mode: String,
-    timeOfDay: String,
-    daysOfWeek: List<Int>?,
-    dayOfMonth: Int?,
-): String? {
-    val parts = timeOfDay.trim().split(":")
-    val hour = parts.getOrNull(0)?.toIntOrNull()?.coerceIn(0, 23) ?: return null
-    val minute = parts.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 59) ?: 0
-    return when (mode) {
-        "weekdays" -> "$minute $hour * * 1-5"
-        "weekly" -> {
-            val csv = daysOfWeek?.filter { it in 0..6 }?.distinct()?.sorted()?.takeIf { it.isNotEmpty() }
-                ?.joinToString(",") ?: "1"
-            "$minute $hour * * $csv"
-        }
-        "monthly" -> "$minute $hour ${(dayOfMonth ?: 1).coerceIn(1, 31)} * *"
-        else -> "$minute $hour * * *"
     }
 }
 
@@ -858,11 +1358,12 @@ private fun ScheduleChoiceChip(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.pill)
     Box(
-        modifier = Modifier
+        modifier = modifier
             .heightIn(min = AgentFlowComponentSize.pillSm)
             .clip(shape)
             .background(if (selected) tokens.fg else tokens.s2, shape)
