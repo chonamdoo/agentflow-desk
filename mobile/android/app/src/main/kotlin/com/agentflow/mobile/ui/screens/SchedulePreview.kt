@@ -31,14 +31,42 @@ internal data class ParsedCronSchedule(
 internal object SchedulePreview {
     private val timeRegex = Regex("""^([01]?\d|2[0-3]):([0-5]\d)$""")
     private val nextRunFormatter = DateTimeFormatter.ofPattern("M월 d일 HH:mm", Locale.KOREAN)
+    private val monthAliases = mapOf(
+        "jan" to 1,
+        "feb" to 2,
+        "mar" to 3,
+        "apr" to 4,
+        "may" to 5,
+        "jun" to 6,
+        "jul" to 7,
+        "aug" to 8,
+        "sep" to 9,
+        "oct" to 10,
+        "nov" to 11,
+        "dec" to 12,
+    )
     private val dayAliases = mapOf(
         "sun" to 0,
+        "sunday" to 0,
+        "일" to 0,
         "mon" to 1,
+        "monday" to 1,
+        "월" to 1,
         "tue" to 2,
+        "tuesday" to 2,
+        "화" to 2,
         "wed" to 3,
+        "wednesday" to 3,
+        "수" to 3,
         "thu" to 4,
+        "thursday" to 4,
+        "목" to 4,
         "fri" to 5,
+        "friday" to 5,
+        "금" to 5,
         "sat" to 6,
+        "saturday" to 6,
+        "토" to 6,
     )
 
     val commonTimezones: List<String> = listOf(
@@ -81,7 +109,8 @@ internal object SchedulePreview {
             "weekdays" -> "$minute $hour * * 1-5"
             "weekly" -> {
                 val csv = daysOfWeek
-                    ?.filter { it in 0..6 }
+                    ?.filter { it in 0..7 }
+                    ?.map { if (it == 7) 0 else it }
                     ?.distinct()
                     ?.sorted()
                     ?.takeIf { it.isNotEmpty() }
@@ -101,19 +130,31 @@ internal object SchedulePreview {
     fun parseCron(expression: String): ParsedCronSchedule? {
         val fields = expression.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (fields.size != 5) return null
-        val minutes = parseField(fields[0], 0, 59, isDow = false) ?: return null
-        val hours = parseField(fields[1], 0, 23, isDow = false) ?: return null
-        val daysOfMonth = parseField(fields[2], 1, 31, isDow = false) ?: return null
-        val months = parseField(fields[3], 1, 12, isDow = false) ?: return null
-        val daysOfWeek = parseField(fields[4], 0, 6, isDow = true) ?: return null
+        val minutes = parseField(fields[0], 0, 59, FieldKind.NUMBER) ?: return null
+        val hours = parseField(fields[1], 0, 23, FieldKind.NUMBER) ?: return null
+        val daysOfMonth = parseField(fields[2], 1, 31, FieldKind.NUMBER) ?: return null
+        val months = parseField(fields[3], 1, 12, FieldKind.MONTH) ?: return null
+        val dowWide = parseField(fields[4], 0, 7, FieldKind.DOW) ?: return null
+        val daysOfWeek = BooleanArray(7) { idx -> dowWide[idx] }
+        if (dowWide[7]) {
+            daysOfWeek[0] = true
+        }
+        val domRestricted = fields[2] != "*"
+        val dowRestricted = fields[4] != "*"
+        if (domRestricted && !dowRestricted) {
+            val hasValidDate = (1..12).any { m ->
+                months[m] && (1..maxDaysInMonth(m)).any { d -> daysOfMonth[d] }
+            }
+            if (!hasValidDate) return null
+        }
         return ParsedCronSchedule(
             minutes = minutes,
             hours = hours,
             daysOfMonth = daysOfMonth,
             months = months,
             daysOfWeek = daysOfWeek,
-            domRestricted = fields[2] != "*",
-            dowRestricted = fields[4] != "*",
+            domRestricted = domRestricted,
+            dowRestricted = dowRestricted,
         )
     }
 
@@ -132,7 +173,7 @@ internal object SchedulePreview {
             .withSecond(0)
             .withNano(0)
             .plusMinutes(1)
-        val limitYear = cursor.year + 3
+        val limitYear = cursor.year + 12
         while (results.size < count && cursor.year <= limitYear) {
             if (!parsed.months[cursor.monthValue]) {
                 cursor = cursor.plusMonths(1).withDayOfMonth(1).withHour(0).withMinute(0)
@@ -172,6 +213,14 @@ internal object SchedulePreview {
         }
     }
 
+    private enum class FieldKind { NUMBER, MONTH, DOW }
+
+    private fun maxDaysInMonth(month: Int): Int = when (month) {
+        2 -> 29
+        4, 6, 9, 11 -> 30
+        else -> 31
+    }
+
     private fun nextMinuteInHour(cursor: ZonedDateTime, minutes: BooleanArray): ZonedDateTime {
         for (m in cursor.minute + 1..59) {
             if (minutes[m]) return cursor.withMinute(m)
@@ -179,38 +228,40 @@ internal object SchedulePreview {
         return cursor.plusHours(1).withMinute(0)
     }
 
-    private fun parseField(field: String, min: Int, max: Int, isDow: Boolean): BooleanArray? {
+    private fun parseField(field: String, min: Int, max: Int, kind: FieldKind): BooleanArray? {
         val allowed = BooleanArray(max + 1)
         val trimmed = field.trim()
         if (trimmed.isEmpty()) return null
         val parts = trimmed.split(",")
-        if (parts.isEmpty()) return null
         for (rawPart in parts) {
             val part = rawPart.trim()
             if (part.isEmpty()) return null
-            val stepSplit = part.split("/")
-            if (stepSplit.size > 2) return null
-            val step = if (stepSplit.size == 2) {
-                stepSplit[1].toIntOrNull()?.takeIf { it > 0 } ?: return null
+            val stepIndex = part.indexOf('/')
+            val hasStep = stepIndex >= 0
+            val rangePart: String
+            val step: Int
+            if (hasStep) {
+                if (part.indexOf('/', stepIndex + 1) >= 0) return null
+                rangePart = part.substring(0, stepIndex).trim()
+                val stepRaw = part.substring(stepIndex + 1).trim()
+                step = stepRaw.toIntOrNull()?.takeIf { it > 0 } ?: return null
             } else {
-                1
+                rangePart = part
+                step = 1
             }
-            val base = stepSplit[0]
-            val range = if (base == "*") {
+            val range = if (rangePart == "*") {
                 min..max
-            } else if (base.contains("-")) {
-                val bounds = base.split("-")
-                if (bounds.size != 2) return null
-                val startRaw = parseToken(bounds[0], isDow) ?: return null
-                val endRaw = parseToken(bounds[1], isDow) ?: return null
-                val start = normalizeValue(startRaw, min, max, isDow) ?: return null
-                val end = normalizeValue(endRaw, min, max, isDow) ?: return null
-                if (start > end) return null
+            } else if (rangePart.contains("-")) {
+                val dashIndex = rangePart.indexOf('-')
+                if (rangePart.indexOf('-', dashIndex + 1) >= 0) return null
+                val start = parseToken(rangePart.substring(0, dashIndex), kind) ?: return null
+                val end = parseToken(rangePart.substring(dashIndex + 1), kind) ?: return null
+                if (start < min || end > max || start > end) return null
                 start..end
             } else {
-                val valueRaw = parseToken(base, isDow) ?: return null
-                val value = normalizeValue(valueRaw, min, max, isDow) ?: return null
-                value..value
+                val single = parseToken(rangePart, kind) ?: return null
+                if (single < min || single > max) return null
+                if (hasStep) single..max else single..single
             }
             var v = range.first
             while (v <= range.last) {
@@ -221,16 +272,13 @@ internal object SchedulePreview {
         return if (allowed.any { it }) allowed else null
     }
 
-    private fun parseToken(token: String, isDow: Boolean): Int? {
+    private fun parseToken(token: String, kind: FieldKind): Int? {
         val clean = token.trim().lowercase(Locale.ROOT)
-        if (isDow) {
-            dayAliases[clean]?.let { return it }
+        if (clean.isEmpty()) return null
+        return when (kind) {
+            FieldKind.MONTH -> monthAliases[clean] ?: clean.toIntOrNull()
+            FieldKind.DOW -> dayAliases[clean] ?: clean.toIntOrNull()
+            FieldKind.NUMBER -> clean.toIntOrNull()
         }
-        return clean.toIntOrNull()
-    }
-
-    private fun normalizeValue(value: Int, min: Int, max: Int, isDow: Boolean): Int? {
-        if (isDow && value == 7) return 0
-        return value.takeIf { it in min..max }
     }
 }

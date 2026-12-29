@@ -472,7 +472,6 @@ class NaraProjectsAndBotsTest {
                     hostMode = HostMode.NORMAL,
                     onSelectCategory = {},
                     onRetry = {},
-                    onToggleBotPaused = { _, _ -> },
                     onOpenBot = {},
                     onBack = {},
                 )

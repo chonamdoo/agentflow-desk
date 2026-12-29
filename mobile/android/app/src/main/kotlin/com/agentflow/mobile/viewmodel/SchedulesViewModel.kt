@@ -65,6 +65,7 @@ class SchedulesViewModel @Inject constructor(
 
     private var refreshJob: Job? = null
     private var refreshGeneration: Long = 0L
+    private var parseGeneration: Long = 0L
     private var hasLoadedOnce: Boolean = false
 
     private fun localTzOffsetMinutes(): Int =
@@ -114,6 +115,7 @@ class SchedulesViewModel @Inject constructor(
     }
 
     fun updateQuickInput(text: String) {
+        parseGeneration += 1
         val cur = mutableState.value
         val autoDeepDrill = text.contains("딥드릴") ||
             text.contains("딥 드릴") ||
@@ -121,6 +123,7 @@ class SchedulesViewModel @Inject constructor(
         val resetToggle = text.isBlank()
         mutableState.value = cur.copy(
             quickInput = text,
+            isParsingQuickInput = false,
             quickDeepDrill = when {
                 resetToggle -> false
                 cur.userToggledDeepDrill -> cur.quickDeepDrill
@@ -148,6 +151,7 @@ class SchedulesViewModel @Inject constructor(
     fun parseQuickInput() {
         val text = mutableState.value.quickInput.trim()
         if (text.isEmpty() || mutableState.value.isParsingQuickInput) return
+        val generation = ++parseGeneration
         mutableState.value = mutableState.value.copy(
             isParsingQuickInput = true,
             parseErrorMessage = null,
@@ -155,7 +159,9 @@ class SchedulesViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.parseNaturalLanguageSchedule(text, localTzOffsetMinutes())
                 .onSuccess { draft ->
+                    if (generation != parseGeneration) return@onSuccess
                     val latest = mutableState.value
+                    if (latest.quickInput.trim() != text) return@onSuccess
                     val nextDeepDrill = if (latest.userToggledDeepDrill) {
                         latest.quickDeepDrill
                     } else {
@@ -172,6 +178,7 @@ class SchedulesViewModel @Inject constructor(
                 }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
+                    if (generation != parseGeneration) return@onFailure
                     val message = err.message ?: "스케줄 문장을 해석하지 못했습니다"
                     mutableState.value = mutableState.value.copy(
                         isParsingQuickInput = false,
@@ -251,10 +258,12 @@ class SchedulesViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.createRoutine(botId, pausedSpec)
                 .onSuccess {
+                    parseGeneration += 1
                     mutableState.value = mutableState.value.copy(
                         isSavingEditor = false,
                         editorErrorMessage = null,
                         quickInput = "",
+                        isParsingQuickInput = false,
                         parsedDraft = null,
                         parsedSourceText = null,
                         parseErrorMessage = null,
@@ -357,7 +366,7 @@ class SchedulesViewModel @Inject constructor(
         }
     }
 
-    fun deleteRoutine(botId: String, routineId: String) {
+    fun deleteRoutine(botId: String, routineId: String, onDone: () -> Unit = {}) {
         if (routineId in mutableState.value.busyRoutineIds) return
         mutableState.value = mutableState.value.copy(
             busyRoutineIds = (mutableState.value.busyRoutineIds + routineId).toImmutableSet(),
@@ -372,6 +381,7 @@ class SchedulesViewModel @Inject constructor(
                         busyRoutineIds = (mutableState.value.busyRoutineIds - routineId).toImmutableSet(),
                     )
                     effectChannel.trySend("스케줄을 삭제했습니다")
+                    onDone()
                     refresh()
                 }
                 .onFailure { err ->

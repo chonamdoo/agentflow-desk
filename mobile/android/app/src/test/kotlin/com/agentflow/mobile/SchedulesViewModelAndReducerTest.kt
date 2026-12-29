@@ -268,6 +268,69 @@ class SchedulesViewModelAndReducerTest {
     }
 
     @Test
+    fun staleParseIsDiscardedAndDeleteFailureKeepsDetailOpenWithError() = runTest {
+        val firstParseGate = CompletableDeferred<Result<ParsedScheduleDraft>>()
+        var failDelete = true
+        val repo = object : TestBotOperationsRepository {
+            override suspend fun loadBotDetail(botId: String) = error("unused")
+            override suspend fun toggleBotPaused(botId: String, paused: Boolean) = error("unused")
+            override suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean) = error("unused")
+            override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, approved: Boolean, reason: String?) = error("unused")
+            override suspend fun loadTemplates() = error("unused")
+            override suspend fun loadConnectors() = error("unused")
+            override suspend fun loadScheduleCalendar(tzOffsetMinutes: Int) =
+                Result.success(
+                    ScheduleCalendarSnapshot(
+                        timezone = "Asia/Seoul",
+                        routines = persistentListOf(
+                            BotRoutineSummary(routineId = "rt-1", botId = "b1", title = "일정 하나"),
+                        ),
+                    ),
+                )
+            override suspend fun parseNaturalLanguageSchedule(text: String, tzOffsetMinutes: Int): Result<ParsedScheduleDraft> =
+                firstParseGate.await()
+            override suspend fun deleteRoutine(botId: String, routineId: String): Result<Unit> =
+                if (failDelete) Result.failure(IllegalStateException("삭제 권한 없음")) else Result.success(Unit)
+        }
+
+        val vm = SchedulesViewModel(repo)
+        vm.refresh()
+        advanceUntilIdle()
+
+        vm.updateQuickInput("오래된 요청")
+        vm.parseQuickInput()
+        runCurrent()
+        vm.updateQuickInput("새 문장")
+        firstParseGate.complete(
+            Result.success(
+                ParsedScheduleDraft(
+                    title = "오래된 초안",
+                    promptMd = "덮어쓰면 안 됨",
+                    scheduleMode = "daily",
+                    timeOfDay = "08:00",
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertNull(vm.state.value.parsedDraft)
+        assertEquals(0, vm.state.value.parsedDraftVersion)
+        assertEquals("새 문장", vm.state.value.quickInput)
+
+        var closed = false
+        vm.deleteRoutine("b1", "rt-1") { closed = true }
+        advanceUntilIdle()
+        assertFalse(closed)
+        assertEquals("rt-1", vm.state.value.detailErrorRoutineId)
+        assertEquals("삭제 권한 없음", vm.state.value.detailErrorMessage)
+
+        failDelete = false
+        vm.deleteRoutine("b1", "rt-1") { closed = true }
+        advanceUntilIdle()
+        assertTrue(closed)
+        assertNull(vm.state.value.detailErrorMessage)
+    }
+
+    @Test
     fun overlappingRefreshDiscardsStaleResponseAndRealtimeRefreshesAfterInitialLoad() = runTest {
         val firstGate = CompletableDeferred<Result<ScheduleCalendarSnapshot>>()
         var calls = 0

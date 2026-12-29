@@ -2249,10 +2249,8 @@ fun AgentFlowAppShell(
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         onSelectCategory = botCatalogViewModel::selectCategory,
                         onRetry = botCatalogViewModel::load,
-                        onToggleBotPaused = botCatalogViewModel::toggleBotPaused,
                         onOpenBot = { botId -> push(AppDestination.BotThread(botId)) },
                         onBack = ::pop,
-                        onDeleteBot = botCatalogViewModel::deleteBot,
                         onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.BotCatalog),
                     )
                 }
@@ -2281,10 +2279,11 @@ fun AgentFlowAppShell(
                         onCreateRoutine = schedulesViewModel::createRoutine,
                         onUpdateRoutine = schedulesViewModel::updateRoutine,
                         onToggleRoutinePaused = schedulesViewModel::toggleRoutinePaused,
-                        onDeleteRoutine = schedulesViewModel::deleteRoutine,
+                        onDeleteRoutine = { botId, routineId -> schedulesViewModel.deleteRoutine(botId, routineId) },
                         onRunRoutineNow = schedulesViewModel::runRoutineNow,
                         onOpenBot = { botId -> push(AppDestination.BotThread(botId)) },
                         onBack = ::pop,
+                        onDeleteRoutineWithDone = schedulesViewModel::deleteRoutine,
                     )
                 }
                 entry<AppDestination.HealthStudio> {
@@ -2591,6 +2590,11 @@ fun AgentFlowAppShell(
                     val onDeleteRoutine = remember(botLiveViewModel, key.botId) {
                         { routineId: String -> botLiveViewModel.deleteRoutine(key.botId, routineId) }
                     }
+                    val onDeleteRoutineWithDone = remember(botLiveViewModel, key.botId) {
+                        { routineId: String, onDone: () -> Unit ->
+                            botLiveViewModel.deleteRoutine(key.botId, routineId, onDone)
+                        }
+                    }
                     val onRunRoutineNow = remember(botLiveViewModel, key.botId) {
                         { routineId: String -> botLiveViewModel.runRoutineNow(key.botId, routineId) }
                     }
@@ -2682,6 +2686,7 @@ fun AgentFlowAppShell(
                         onCreateRoutine = onCreateRoutine,
                         onUpdateRoutine = onUpdateRoutine,
                         onDeleteRoutine = onDeleteRoutine,
+                        onDeleteRoutineWithDone = onDeleteRoutineWithDone,
                         onRunRoutineNow = onRunRoutineNow,
                         onResolveWorkflowHandoff = onResolveWorkflowHandoff,
                         qaRequests = botQaRequests,

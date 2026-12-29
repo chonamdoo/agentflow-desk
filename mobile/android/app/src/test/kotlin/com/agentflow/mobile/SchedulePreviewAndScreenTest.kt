@@ -23,9 +23,13 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ParsedScheduleDraft
 import com.agentflow.mobile.core.model.RoutineWriteSpec
+import com.agentflow.mobile.domain.mvi.BotLiveUiState
+import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.SchedulePreview
 import com.agentflow.mobile.ui.screens.SchedulesScreen
 import com.agentflow.mobile.viewmodel.SchedulesUiState
+import kotlinx.collections.immutable.persistentMapOf
 import java.time.Instant
 import java.time.ZoneId
 import kotlinx.collections.immutable.persistentListOf
@@ -89,6 +93,188 @@ class SchedulePreviewAndScreenTest {
         val formattedSeoul = SchedulePreview.formatNextRuns(seoulRuns, "Asia/Seoul")
         assertTrue(formattedSeoul.contains("09:00"))
         assertEquals(9, Instant.ofEpochMilli(seoulRuns[0]).atZone(ZoneId.of("Asia/Seoul")).hour)
+
+        val rangeDow = SchedulePreview.nextOccurrences("0 9 * * 5-7", "UTC", 3, fixedNowMs)
+        assertEquals(3, rangeDow.size)
+        val stepped = SchedulePreview.nextOccurrences("5/15 * * * *", "UTC", 3, fixedNowMs)
+        assertEquals(listOf(5, 20, 35), stepped.map { Instant.ofEpochMilli(it).atZone(ZoneId.of("UTC")).minute })
+        val monthAlias = SchedulePreview.nextOccurrences("0 9 1 JAN *", "UTC", 3, fixedNowMs)
+        assertEquals(3, monthAlias.size)
+        val leapDay = SchedulePreview.nextOccurrences("0 9 29 FEB *", "UTC", 3, fixedNowMs)
+        assertEquals(3, leapDay.size)
+    }
+
+    @Test
+    fun editKeepsDraftAcrossRefreshPreservesIntervalModeAndShowsDeleteFailureInDetail() {
+        val initialInterval = BotRoutineSummary(
+            routineId = "rt-int",
+            botId = "bot-a",
+            botName = "요약 봇",
+            title = "90분 간격 점검",
+            promptMd = "원래 지침",
+            scheduleMode = "interval",
+            timeOfDay = null,
+            cron = null,
+            timezone = "Asia/Seoul",
+            paused = true,
+            state = "paused",
+        )
+        val updatedSpecs = mutableListOf<RoutineWriteSpec>()
+        var triggerRefresh by mutableStateOf(false)
+        composeRule.setContent {
+            var uiState by remember {
+                mutableStateOf(
+                    SchedulesUiState(
+                        timezone = "Asia/Seoul",
+                        routines = persistentListOf(initialInterval),
+                    ),
+                )
+            }
+            androidx.compose.runtime.LaunchedEffect(triggerRefresh) {
+                if (triggerRefresh) {
+                    uiState = uiState.copy(
+                        timezone = "UTC",
+                        routines = persistentListOf(
+                            initialInterval.copy(
+                                title = "서버에서 갱신된 제목",
+                                lastTickResult = "ok",
+                                nextRunAtEpochMs = fixedNowMs + 60_000L,
+                            ),
+                        ),
+                    )
+                }
+            }
+            AgentFlowTheme(darkTheme = true) {
+                SchedulesScreen(
+                    state = uiState,
+                    bots = persistentListOf(botA),
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    nowMs = fixedNowMs,
+                    onRefresh = {},
+                    onQuickInputChange = {},
+                    onSelectQuickBot = {},
+                    onSetQuickDeepDrill = {},
+                    onParseQuickInput = {},
+                    onSubmitQuickCreate = {},
+                    onCreateRoutine = { _, _, _ -> },
+                    onUpdateRoutine = { _, _, spec, done ->
+                        updatedSpecs += spec
+                        done()
+                    },
+                    onToggleRoutinePaused = { _, _, _ -> },
+                    onDeleteRoutine = { _, _ -> },
+                    onDeleteRoutineWithDone = { _, routineId, _ ->
+                        uiState = uiState.copy(
+                            detailErrorRoutineId = routineId,
+                            detailErrorMessage = "삭제 거부 (403)",
+                        )
+                    },
+                    onRunRoutineNow = { _, _ -> },
+                    onOpenBot = {},
+                    onBack = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("90분 간격 점검").performClick()
+        settleSheet()
+        composeRule.onNodeWithTag("routine-detail-next-runs").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("반복 간격 일정입니다.", substring = true).assertIsDisplayed()
+
+        composeRule.onNodeWithTag("routine-detail-delete").performScrollTo().performClick()
+        settleSheet()
+        composeRule.onNodeWithText("삭제").performClick()
+        settleSheet()
+        composeRule.onNodeWithTag("routine-detail-sheet").assertIsDisplayed()
+        composeRule.onNodeWithText("삭제 거부 (403)").performScrollTo().assertIsDisplayed()
+
+        composeRule.onNodeWithTag("routine-detail-edit").performScrollTo().performClick()
+        settleSheet()
+        composeRule.onNodeWithTag("routine-preserve-schedule-notice").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("routine-title-input").performScrollTo().performTextClearance()
+        composeRule.onNodeWithTag("routine-title-input").performTextInput("수정된 제목 유지")
+        composeRule.runOnIdle { triggerRefresh = true }
+        settleSheet()
+
+        composeRule.onNodeWithTag("routine-editor-save").performScrollTo().performClick()
+        settleSheet()
+
+        assertEquals(1, updatedSpecs.size)
+        val spec = updatedSpecs.first()
+        assertEquals("수정된 제목 유지", spec.title)
+        assertEquals(false, spec.includePaused)
+        assertEquals(false, spec.includeSchedule)
+        assertEquals("interval", spec.scheduleMode)
+    }
+
+    @Test
+    fun botThreadUsesStatusOnlyRoutineRowsAndOpensDetailSheet() {
+        val routine = BotRoutineSummary(
+            routineId = "rt-bot-1",
+            botId = "bot-a",
+            botName = "요약 봇",
+            title = "수동 브리핑",
+            scheduleMode = "off",
+            paused = true,
+            state = "paused",
+        )
+        val created = mutableListOf<RoutineWriteSpec>()
+        var errorSeq by mutableStateOf(0)
+        var errorMsg by mutableStateOf<String?>(null)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                BotThreadScreen(
+                    bot = botA,
+                    live = BotLiveUiState(
+                        bot = botA,
+                        routines = persistentListOf(routine),
+                        routineErrorMessage = errorMsg,
+                        routineErrorSeq = errorSeq,
+                    ),
+                    inbox = InboxUiState(),
+                    nowMs = fixedNowMs,
+                    dispatchInbox = {},
+                    formStates = persistentMapOf(),
+                    onSubmitForm = { _, _ -> },
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onOpenApproval = {},
+                    onBack = {},
+                    onCreateRoutine = { spec, done ->
+                        created += spec
+                        if (created.size == 1) {
+                            errorMsg = "서버 저장 실패"
+                            errorSeq += 1
+                        } else {
+                            done()
+                        }
+                    },
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("수동 브리핑").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("다시 켜기").assertDoesNotExist()
+        composeRule.onNodeWithText("일시정지").assertDoesNotExist()
+        composeRule.onNodeWithText("수동 브리핑").performClick()
+        settleSheet()
+        composeRule.onNodeWithTag("routine-detail-sheet").assertIsDisplayed()
+        composeRule.onNodeWithText("수동 실행 전용 일정입니다.").assertIsDisplayed()
+        composeRule.onNodeWithText("닫기").performClick()
+        settleSheet()
+
+        composeRule.onNodeWithTag("bot-add-routine-button").performScrollTo().performClick()
+        settleSheet()
+        composeRule.onNodeWithTag("routine-title-input").performScrollTo().performTextInput("봇 새 일정")
+        composeRule.onNodeWithTag("routine-editor-save").performScrollTo().performClick()
+        settleSheet()
+        composeRule.onNodeWithText("서버 저장 실패").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("routine-editor-save").performScrollTo().performClick()
+        settleSheet()
+        assertEquals(2, created.size)
+        assertEquals(true, created.last().paused)
     }
 
     @Test

@@ -123,6 +123,7 @@ fun SchedulesScreen(
     onOpenBot: (String) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onDeleteRoutineWithDone: ((String, String, () -> Unit) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val canManage = BotControlPolicy.canManageRoutines(scope, estopActive, hostMode)
@@ -132,8 +133,12 @@ fun SchedulesScreen(
     val manageBlockedReason = scheduleManageBlockedReason(scope, estopActive, hostMode)
 
     var showCreateSheet by remember { mutableStateOf(false) }
+    var createSessionSeq by remember { mutableIntStateOf(0) }
+    var createBotSnapshot by remember { mutableStateOf("") }
+    var createTimezoneSnapshot by remember { mutableStateOf("Asia/Seoul") }
     var selectedRoutineKey by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var editingRoutineKey by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var editingRoutineSnapshot by remember { mutableStateOf<BotRoutineSummary?>(null) }
+    var editSessionSeq by remember { mutableIntStateOf(0) }
     var editorErrorBaseline by remember { mutableIntStateOf(0) }
     var pendingDeleteKey by remember { mutableStateOf<Pair<String, String>?>(null) }
     var pendingRunKey by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -142,9 +147,7 @@ fun SchedulesScreen(
     val selectedRoutine = selectedRoutineKey?.let { (botId, routineId) ->
         state.routines.firstOrNull { it.botId == botId && it.routineId == routineId }
     }
-    val editingRoutine = editingRoutineKey?.let { (botId, routineId) ->
-        state.routines.firstOrNull { it.botId == botId && it.routineId == routineId }
-    }
+    val editingRoutine = editingRoutineSnapshot
     val pendingDelete = pendingDeleteKey?.let { (botId, routineId) ->
         state.routines.firstOrNull { it.botId == botId && it.routineId == routineId }
     }
@@ -185,6 +188,9 @@ fun SchedulesScreen(
                                 label = "+ 새 일정",
                                 onClick = {
                                     editorErrorBaseline = state.editorErrorSeq
+                                    createSessionSeq += 1
+                                    createBotSnapshot = defaultBotId
+                                    createTimezoneSnapshot = state.timezone
                                     showCreateSheet = true
                                 },
                                 modifier = Modifier.testTag("schedules-add-button"),
@@ -313,6 +319,9 @@ fun SchedulesScreen(
                     onAction = {
                         if (canManage && bots.isNotEmpty()) {
                             editorErrorBaseline = state.editorErrorSeq
+                            createSessionSeq += 1
+                            createBotSnapshot = defaultBotId
+                            createTimezoneSnapshot = state.timezone
                             showCreateSheet = true
                         } else {
                             onRefresh()
@@ -384,7 +393,8 @@ fun SchedulesScreen(
             },
             onEdit = {
                 editorErrorBaseline = state.editorErrorSeq
-                editingRoutineKey = routine.botId to routine.routineId
+                editSessionSeq += 1
+                editingRoutineSnapshot = routine
             },
             onRunNow = { pendingRunKey = routine.botId to routine.routineId },
             onDelete = { pendingDeleteKey = routine.botId to routine.routineId },
@@ -397,11 +407,11 @@ fun SchedulesScreen(
         RoutineEditorSheet(
             titleLabel = "새 일정 만들기",
             bots = bots,
-            initialBotId = defaultBotId,
+            initialBotId = createBotSnapshot,
             lockBot = false,
             initialRoutine = null,
             isSaving = state.isSavingEditor,
-            defaultTimezone = state.timezone,
+            defaultTimezone = createTimezoneSnapshot,
             nowMs = nowMs,
             canManage = canManage,
             permissionMessage = manageBlockedReason,
@@ -413,6 +423,7 @@ fun SchedulesScreen(
             parsedDraftVersion = state.parsedDraftVersion,
             onQuickInputChange = onQuickInputChange,
             onParseQuickInput = onParseQuickInput,
+            sessionKey = "create-$createSessionSeq",
             onDismiss = { showCreateSheet = false },
             onSubmit = { botId, spec ->
                 onSelectQuickBot(botId)
@@ -435,10 +446,11 @@ fun SchedulesScreen(
             canManage = canManage,
             permissionMessage = manageBlockedReason,
             errorMessage = visibleEditorError,
-            onDismiss = { editingRoutineKey = null },
+            sessionKey = "edit-$editSessionSeq-${routine.botId}-${routine.routineId}",
+            onDismiss = { editingRoutineSnapshot = null },
             onSubmit = { botId, spec ->
-                onUpdateRoutine(botId, routine.routineId, spec.copy(paused = routine.paused)) {
-                    editingRoutineKey = null
+                onUpdateRoutine(botId, routine.routineId, spec.copy(includePaused = false)) {
+                    editingRoutineSnapshot = null
                 }
             },
         )
@@ -466,10 +478,17 @@ fun SchedulesScreen(
             confirmLabel = "삭제",
             cancelLabel = "취소",
             onConfirm = {
-                onDeleteRoutine(target.botId, target.routineId)
+                val closeDetail = {
+                    if (selectedRoutineKey == (target.botId to target.routineId)) {
+                        selectedRoutineKey = null
+                    }
+                }
                 pendingDeleteKey = null
-                if (selectedRoutineKey == (target.botId to target.routineId)) {
-                    selectedRoutineKey = null
+                if (onDeleteRoutineWithDone != null) {
+                    onDeleteRoutineWithDone(target.botId, target.routineId, closeDetail)
+                } else {
+                    onDeleteRoutine(target.botId, target.routineId)
+                    closeDetail()
                 }
             },
             onDismiss = { pendingDeleteKey = null },
@@ -489,7 +508,7 @@ fun SchedulesScreen(
     }
 }
 
-private fun scheduleManageBlockedReason(
+internal fun scheduleManageBlockedReason(
     scope: String,
     estopActive: Boolean,
     hostMode: HostMode,
@@ -501,7 +520,7 @@ private fun scheduleManageBlockedReason(
     else -> null
 }
 
-private fun routineToggleBlockedReason(
+internal fun routineToggleBlockedReason(
     scope: String,
     estopActive: Boolean,
     hostMode: HostMode,
@@ -518,7 +537,7 @@ private fun routineToggleBlockedReason(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun RoutineDetailSheet(
+internal fun RoutineDetailSheet(
     routine: BotRoutineSummary,
     defaultTimezone: String,
     nowMs: Long,
@@ -616,9 +635,14 @@ private fun RoutineDetailSheet(
                 }
             }
             Box(modifier = Modifier.testTag("routine-detail-next-runs")) {
+                val modeKey = routine.scheduleMode?.trim().orEmpty()
                 NoticeBox(
                     title = if (routine.paused) "일시정지 상태 · 다음 3회 예정" else "다음 3회 예정",
                     body = when {
+                        modeKey == "off" -> "수동 실행 전용 일정입니다."
+                        modeKey == "first_chat" -> "첫 대화 시 실행되는 일정입니다."
+                        modeKey == "interval" && previewRuns.isEmpty() ->
+                            "반복 간격 일정입니다. 서버에서 계산한 다음 예정 시각을 확인하세요."
                         previewRuns.isNotEmpty() -> {
                             val formatted = SchedulePreview.formatNextRuns(previewRuns, effectiveTimezone)
                             if (routine.paused) {
@@ -928,45 +952,58 @@ fun RoutineEditorSheet(
     parsedDraftVersion: Int = 0,
     onQuickInputChange: ((String) -> Unit)? = null,
     onParseQuickInput: (() -> Unit)? = null,
+    sessionKey: Any? = initialRoutine?.routineId ?: "new",
 ) {
     val tokens = AgentFlowTokens.colors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val initialMode = remember(initialRoutine) {
-        val raw = initialRoutine?.scheduleMode.orEmpty()
+    val initialModeRaw = remember(sessionKey) { initialRoutine?.scheduleMode?.trim().orEmpty() }
+    val isUnsupportedInitialMode = remember(sessionKey) {
+        initialRoutine != null &&
+            initialModeRaw.isNotEmpty() &&
+            supportedModes.none { it.first == initialModeRaw }
+    }
+    val isEmptyWeeklyInitial = remember(sessionKey) {
+        initialRoutine != null &&
+            initialModeRaw == "weekly" &&
+            initialRoutine.daysOfWeek.none { it in 0..7 }
+    }
+    val initialMode = remember(sessionKey) {
         when {
-            supportedModes.any { it.first == raw } -> raw
+            supportedModes.any { it.first == initialModeRaw } -> initialModeRaw
+            isUnsupportedInitialMode -> initialModeRaw
             !initialRoutine?.cron.isNullOrBlank() -> "custom"
             else -> "daily"
         }
     }
-    val initialTz = remember(initialRoutine, defaultTimezone) {
+    val initialTz = remember(sessionKey) {
         initialRoutine?.timezone?.takeIf { SchedulePreview.isValidTimezone(it) }
             ?: defaultTimezone.takeIf { SchedulePreview.isValidTimezone(it) }
             ?: "Asia/Seoul"
     }
-    val timezoneChoices = remember(initialRoutine?.timezone, defaultTimezone) {
+    val timezoneChoices = remember(sessionKey) {
         SchedulePreview.availableTimezones(initialRoutine?.timezone, defaultTimezone)
     }
 
-    var selectedBotId by remember(initialBotId) { mutableStateOf(initialBotId) }
-    var title by remember(initialRoutine) { mutableStateOf(initialRoutine?.title.orEmpty()) }
-    var scheduleMode by remember(initialRoutine) { mutableStateOf(initialMode) }
-    var timeOfDay by remember(initialRoutine) {
+    var selectedBotId by remember(sessionKey) { mutableStateOf(initialBotId) }
+    var title by remember(sessionKey) { mutableStateOf(initialRoutine?.title.orEmpty()) }
+    var scheduleMode by remember(sessionKey) { mutableStateOf(initialMode) }
+    var scheduleModified by remember(sessionKey) { mutableStateOf(false) }
+    var timeOfDay by remember(sessionKey) {
         mutableStateOf(initialRoutine?.timeOfDay?.ifBlank { "09:00" } ?: "09:00")
     }
-    var cron by remember(initialRoutine) { mutableStateOf(initialRoutine?.cron.orEmpty()) }
-    var selectedWeekdays by remember(initialRoutine) {
-        val initial = initialRoutine?.daysOfWeek?.filter { it in 0..6 }?.toSet().orEmpty()
-        mutableStateOf(initial.ifEmpty { setOf(1) })
+    var cron by remember(sessionKey) { mutableStateOf(initialRoutine?.cron.orEmpty()) }
+    var selectedWeekdays by remember(sessionKey) {
+        val initial = initialRoutine?.daysOfWeek?.filter { it in 0..7 }?.map { if (it == 7) 0 else it }?.toSet().orEmpty()
+        mutableStateOf(initial)
     }
-    var dayOfMonthText by remember(initialRoutine) {
+    var dayOfMonthText by remember(sessionKey) {
         mutableStateOf((initialRoutine?.dayOfMonth ?: 1).coerceIn(1, 31).toString())
     }
-    var timezone by remember(initialRoutine, defaultTimezone) { mutableStateOf(initialTz) }
-    var deepDrill by remember(initialRoutine) { mutableStateOf(initialRoutine?.deepDrill ?: false) }
-    var promptMd by remember(initialRoutine) { mutableStateOf(initialRoutine?.promptMd.orEmpty()) }
-    var lastAppliedDraftVersion by remember(initialRoutine) { mutableIntStateOf(parsedDraftVersion) }
-    var draftFilledNotice by remember(initialRoutine) { mutableStateOf(false) }
+    var timezone by remember(sessionKey) { mutableStateOf(initialTz) }
+    var deepDrill by remember(sessionKey) { mutableStateOf(initialRoutine?.deepDrill ?: false) }
+    var promptMd by remember(sessionKey) { mutableStateOf(initialRoutine?.promptMd.orEmpty()) }
+    var lastAppliedDraftVersion by remember(sessionKey) { mutableIntStateOf(parsedDraftVersion) }
+    var draftFilledNotice by remember(sessionKey) { mutableStateOf(false) }
 
     LaunchedEffect(parsedDraftVersion, parsedDraft) {
         if (initialRoutine == null && parsedDraft != null && parsedDraftVersion > lastAppliedDraftVersion) {
@@ -979,7 +1016,7 @@ fun RoutineEditorSheet(
                 else -> scheduleMode
             }
             parsedDraft.timeOfDay?.takeIf { it.isNotBlank() }?.let { timeOfDay = it }
-            val draftDays = parsedDraft.daysOfWeek.filter { it in 0..6 }.toSet()
+            val draftDays = parsedDraft.daysOfWeek.filter { it in 0..7 }.map { if (it == 7) 0 else it }.toSet()
             if (draftDays.isNotEmpty()) selectedWeekdays = draftDays
             parsedDraft.dayOfMonth?.takeIf { it in 1..31 }?.let { dayOfMonthText = it.toString() }
             parsedDraft.cron?.takeIf { it.isNotBlank() }?.let { cron = it }
@@ -987,11 +1024,13 @@ fun RoutineEditorSheet(
                 ?.takeIf { it.isNotBlank() && SchedulePreview.isValidTimezone(it) }
                 ?.let { timezone = it }
             deepDrill = parsedDraft.deepDrill
+            scheduleModified = true
             lastAppliedDraftVersion = parsedDraftVersion
             draftFilledNotice = true
         }
     }
 
+    val preserveExistingSchedule = (isUnsupportedInitialMode || isEmptyWeeklyInitial) && !scheduleModified
     val effectiveDays = when (scheduleMode) {
         "weekly" -> selectedWeekdays.sorted()
         "weekdays" -> listOf(1, 2, 3, 4, 5)
@@ -1001,10 +1040,13 @@ fun RoutineEditorSheet(
     val effectiveDom = if (scheduleMode == "monthly") parsedDayOfMonth else null
     val effectiveCron = if (scheduleMode == "custom") {
         cron.trim().ifBlank { null }
+    } else if (preserveExistingSchedule) {
+        initialRoutine?.cron?.takeIf { it.isNotBlank() }
     } else {
         SchedulePreview.buildCronFromPreset(scheduleMode, timeOfDay, effectiveDays, effectiveDom)
     }
     val scheduleValidationError = when {
+        preserveExistingSchedule -> null
         !SchedulePreview.isValidTimezone(timezone) -> "시간대를 확인해 주세요."
         scheduleMode == "monthly" && parsedDayOfMonth == null -> "매월 실행 일자는 1부터 31 사이 숫자로 입력해 주세요."
         scheduleMode == "weekly" && selectedWeekdays.isEmpty() -> "실행 요일을 하나 이상 선택해 주세요."
@@ -1167,6 +1209,18 @@ fun RoutineEditorSheet(
                     .testTag("routine-title-input"),
             )
             Text("반복 주기", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
+            if (preserveExistingSchedule) {
+                NoticeBox(
+                    title = if (isEmptyWeeklyInitial) "기존 요일 설정을 유지합니다" else "기존 반복 방식을 유지합니다",
+                    body = if (isEmptyWeeklyInitial) {
+                        "요일이 비어 있는 매주 일정입니다. 아래 주기를 직접 바꾸지 않으면 기존 설정을 덮어쓰지 않습니다."
+                    } else {
+                        "현재 반복 방식($initialModeRaw)은 이 화면에서 직접 편집할 수 없어 기존 주기를 그대로 유지합니다."
+                    },
+                    tone = NoticeTone.INFO,
+                    modifier = Modifier.testTag("routine-preserve-schedule-notice"),
+                )
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1177,11 +1231,15 @@ fun RoutineEditorSheet(
                     ScheduleChoiceChip(
                         label = modeLabel,
                         selected = scheduleMode == modeKey,
-                        onClick = { scheduleMode = modeKey },
+                        onClick = {
+                            scheduleMode = modeKey
+                            scheduleModified = true
+                        },
+                        modifier = Modifier.testTag("routine-mode-$modeKey"),
                     )
                 }
             }
-            if (scheduleMode == "weekly") {
+            if (!preserveExistingSchedule && scheduleMode == "weekly") {
                 Text("실행 요일", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
                 Row(
                     modifier = Modifier
@@ -1195,6 +1253,7 @@ fun RoutineEditorSheet(
                             label = dayLabel,
                             selected = active,
                             onClick = {
+                                scheduleModified = true
                                 selectedWeekdays = if (active) {
                                     if (selectedWeekdays.size > 1) selectedWeekdays - dayNum else selectedWeekdays
                                 } else {
@@ -1205,10 +1264,13 @@ fun RoutineEditorSheet(
                     }
                 }
             }
-            if (scheduleMode == "monthly") {
+            if (!preserveExistingSchedule && scheduleMode == "monthly") {
                 OutlinedTextField(
                     value = dayOfMonthText,
-                    onValueChange = { dayOfMonthText = it.filter(Char::isDigit).take(2) },
+                    onValueChange = {
+                        scheduleModified = true
+                        dayOfMonthText = it.filter(Char::isDigit).take(2)
+                    },
                     label = { Text("매월 실행 일자 (1~31)") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -1217,10 +1279,13 @@ fun RoutineEditorSheet(
                         .testTag("routine-day-of-month-input"),
                 )
             }
-            if (scheduleMode == "custom") {
+            if (!preserveExistingSchedule && scheduleMode == "custom") {
                 OutlinedTextField(
                     value = cron,
-                    onValueChange = { cron = it },
+                    onValueChange = {
+                        scheduleModified = true
+                        cron = it
+                    },
                     label = { Text("Cron 식 (예: 0 9 * * *)") },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
@@ -1228,10 +1293,13 @@ fun RoutineEditorSheet(
                         .fillMaxWidth()
                         .testTag("routine-cron-input"),
                 )
-            } else {
+            } else if (!preserveExistingSchedule) {
                 OutlinedTextField(
                     value = timeOfDay,
-                    onValueChange = { timeOfDay = it },
+                    onValueChange = {
+                        scheduleModified = true
+                        timeOfDay = it
+                    },
                     label = { Text("실행 시각 (HH:MM, 24시간)") },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
@@ -1259,12 +1327,20 @@ fun RoutineEditorSheet(
                 NoticeBox(
                     title = if (effectiveCron != null) "다음 3회 미리보기 · $effectiveCron" else "다음 3회 미리보기",
                     body = when {
+                        preserveExistingSchedule && initialModeRaw == "off" -> "수동 실행 전용 일정입니다."
+                        preserveExistingSchedule && initialModeRaw == "first_chat" -> "첫 대화 시 실행되는 일정입니다."
+                        preserveExistingSchedule && previewOccurrences.isEmpty() ->
+                            "기존 반복 설정을 유지합니다. 저장 후 일정 상세에서 확인할 수 있습니다."
                         scheduleValidationError != null -> scheduleValidationError
                         previewOccurrences.isNotEmpty() ->
                             "${SchedulePreview.formatNextRuns(previewOccurrences, timezone)} ($timezone)"
                         else -> "예정 시각을 계산할 수 없습니다. 일정 표현식을 확인해 주세요."
                     },
-                    tone = if (scheduleValidationError != null || previewOccurrences.isEmpty()) NoticeTone.WARN else NoticeTone.INFO,
+                    tone = when {
+                        preserveExistingSchedule -> NoticeTone.INFO
+                        scheduleValidationError != null || previewOccurrences.isEmpty() -> NoticeTone.WARN
+                        else -> NoticeTone.INFO
+                    },
                 )
             }
             Row(
@@ -1323,19 +1399,23 @@ fun RoutineEditorSheet(
                 PrimaryActionButton(
                     label = if (isSaving) "저장 중…" else "저장",
                     onClick = {
+                        val isCreate = initialRoutine == null
+                        val includeSchedule = isCreate || !preserveExistingSchedule
                         onSubmit(
                             selectedBotId,
                             RoutineWriteSpec(
                                 title = title.trim().ifBlank { promptMd.trim().take(48).ifBlank { "예약 스케줄" } },
                                 promptMd = promptMd.trim().ifBlank { title.trim() },
-                                scheduleMode = scheduleMode,
-                                timeOfDay = if (scheduleMode == "custom") null else timeOfDay.trim(),
-                                daysOfWeek = effectiveDays,
-                                dayOfMonth = effectiveDom,
-                                cron = effectiveCron,
+                                scheduleMode = if (includeSchedule) scheduleMode else initialModeRaw,
+                                timeOfDay = if (includeSchedule && scheduleMode != "custom") timeOfDay.trim() else null,
+                                daysOfWeek = if (includeSchedule) effectiveDays else null,
+                                dayOfMonth = if (includeSchedule) effectiveDom else null,
+                                cron = if (includeSchedule) effectiveCron else initialRoutine?.cron,
                                 timezone = timezone,
                                 deepDrill = deepDrill,
-                                paused = initialRoutine?.paused ?: true,
+                                paused = if (isCreate) true else initialRoutine.paused,
+                                includePaused = isCreate,
+                                includeSchedule = includeSchedule,
                             ),
                         )
                     },

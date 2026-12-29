@@ -89,8 +89,6 @@ class BotPauseConfirmationTest {
     @Test
     fun catalogShowsStatusOnlyAndOpensBotDetailInsteadOfInlineControls() {
         val opened = mutableListOf<String>()
-        val toggleCalls = mutableListOf<Pair<String, Boolean>>()
-        val deleteCalls = mutableListOf<String>()
         compose.setContent {
             AgentFlowTheme(darkTheme = true) {
                 BotCatalogScreen(
@@ -101,10 +99,8 @@ class BotPauseConfirmationTest {
                     hostMode = HostMode.NORMAL,
                     onSelectCategory = {},
                     onRetry = {},
-                    onToggleBotPaused = { target, pause -> toggleCalls.add(target to pause) },
                     onOpenBot = { opened.add(it) },
                     onBack = {},
-                    onDeleteBot = { deleteCalls.add(it) },
                 )
             }
         }
@@ -114,8 +110,6 @@ class BotPauseConfirmationTest {
         compose.onNodeWithText("작업 봇").performClick()
         compose.runOnIdle {
             assertEquals(listOf("first"), opened)
-            assertEquals(emptyList<Pair<String, Boolean>>(), toggleCalls)
-            assertEquals(emptyList<String>(), deleteCalls)
         }
     }
 }

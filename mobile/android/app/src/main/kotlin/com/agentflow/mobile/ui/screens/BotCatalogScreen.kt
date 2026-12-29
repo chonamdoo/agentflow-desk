@@ -63,11 +63,9 @@ fun BotCatalogScreen(
     hostMode: HostMode,
     onSelectCategory: (String) -> Unit,
     onRetry: () -> Unit,
-    onToggleBotPaused: (String, Boolean) -> Unit,
     onOpenBot: (String) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    onDeleteBot: (String) -> Unit = {},
     onCloseSettings: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
