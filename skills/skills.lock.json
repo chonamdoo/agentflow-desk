@@ -1467,6 +1467,41 @@
             "upstream": null
           },
           "revoked": false
+        },
+        {
+          "version": "1.0.6",
+          "source": {
+            "path": "skills/desk/control-desk/1.0.6",
+            "baseCommit": "d05f31138bf1395632c7ce3f6c2dc94b49c332a2"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "a07658616caa7920b06db48aeb570772aabe42160caee74e54b853e56b3b179f",
+              "bytes": 7362
+            },
+            {
+              "relPath": "references/desk-feature-map.md",
+              "sha256": "16f786f9f3ddc1f8071fa36fcc23dd679b54e38e0b39e950065cdbefafbbc999",
+              "bytes": 6164
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "6ed5fbb86cc2adf50bd9f0953f0c1321e79b9c7249b52660b8292eddf66ef26b"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "2210a92e230196978e978d7563583197763946635788846974297f09757286a4",
+            "bytes": 7102
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
         }
       ]
     },
