@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -35,6 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -62,7 +64,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
-import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
@@ -288,15 +289,43 @@ internal fun LiveSurfaceMirrorContent(
         (active.reasonCode == "boot_timeout" || active.reasonCode == "boot_failed")
     val canInteract = !state.controlBlocked && active.canControl &&
         !isStarting && !state.isDisconnected && !state.isReconnecting
-    val showHome = canInteract && active.actions.home
-    val showBack = canInteract && active.actions.back && active.kind != LiveSurfaceKind.IOS
+    val showHome = canInteract && active.actions.home && active.kind != LiveSurfaceKind.CHROME
+    val showBack = canInteract && active.actions.back && active.kind == LiveSurfaceKind.ANDROID
+    val showRotate = canInteract &&
+        (active.kind == LiveSurfaceKind.ANDROID || active.kind == LiveSurfaceKind.IOS)
     val showRecents = canInteract && active.actions.swipe &&
         (active.kind == LiveSurfaceKind.ANDROID || active.kind == LiveSurfaceKind.IOS)
+    val showTextToggle = canInteract && active.actions.unicodeText
     val viewportInteractive = canInteract && !switcherOpen && !moreOpen && !state.pickerOpen
     val currentOnTap by rememberUpdatedState(onTap)
     val currentOnSwipe by rememberUpdatedState(onSwipe)
     val canCapture = frameBytes != null && frameBytes.isNotEmpty() &&
         !sensitiveRedacted && !deviceLocked && !state.isDisconnected && !state.isReconnecting
+    val showCapture = !state.isReadOnly && canCapture
+    val hasNavGroup = showBack || showHome
+    val hasToolGroup = showTextToggle || showCapture
+    val isLocalOwner = active.controlOwner == LiveSurfaceControlOwner.USER &&
+        state.holdsLocalControlLease
+    val statusText = when {
+        state.isReconnecting -> "다시 연결 중"
+        state.isDisconnected -> "연결 끊김"
+        sensitiveRedacted -> "민감한 화면"
+        deviceLocked -> "잠김"
+        isStarting -> "여는 중"
+        state.controlBlocked || !active.canControl -> "보기 전용"
+        isLocalOwner -> "내가 다루는 중"
+        active.controlOwner == LiveSurfaceControlOwner.USER -> "다른 기기"
+        active.controlOwner == LiveSurfaceControlOwner.AGENT ->
+            "${active.controlOwnerLabel?.takeIf { it.isNotBlank() } ?: "에이전트"}가 다루는 중"
+        else -> "대기 중"
+    }
+    val statusDotColor = when {
+        state.isDisconnected -> tokens.failed
+        state.isReconnecting || sensitiveRedacted || deviceLocked -> tokens.running
+        state.controlBlocked || !active.canControl -> tokens.fg3
+        isLocalOwner -> tokens.done
+        else -> tokens.running
+    }
     val header = state.latestFrameHeader
     val frameGen = header?.generation
     val frameSeq = header?.frameSeq
@@ -355,18 +384,12 @@ internal fun LiveSurfaceMirrorContent(
                             .clip(barShape)
                             .background(tokens.s1, barShape)
                             .border(AgentFlowBorder.hairline, tokens.line, barShape)
-                            .padding(horizontal = AgentFlowSpacing.s1u)
+                            .padding(horizontal = AgentFlowSpacing.s1_5u)
                             .testTag("live-surface-floating-bar"),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                     ) {
-                        NaraHeadIconButton(
-                            icon = DsIcons.Close,
-                            contentDescription = "닫기",
-                            onClick = onClose,
-                            modifier = Modifier.testTag("live-surface-close"),
-                        )
-                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        Box(modifier = Modifier.weight(1f, fill = false)) {
                             Row(
                                 modifier = Modifier
                                     .clip(barShape)
@@ -381,7 +404,6 @@ internal fun LiveSurfaceMirrorContent(
                                     text = displayLabel,
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = tokens.fg,
-                                    textAlign = TextAlign.Center,
                                     maxLines = 1,
                                     softWrap = false,
                                     overflow = TextOverflow.Ellipsis,
@@ -446,174 +468,34 @@ internal fun LiveSurfaceMirrorContent(
                                 }
                             }
                         }
-                        if (showHome) {
-                            NaraHeadIconButton(
-                                icon = DsIcons.TabHome,
-                                contentDescription = "홈",
-                                enabled = canInteract,
-                                onClick = { onKey(LiveSurfaceKey.HOME) },
-                                modifier = Modifier.testTag("live-surface-home"),
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = AgentFlowSpacing.s1u)
+                                .testTag("live-surface-status"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u, Alignment.End),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(AgentFlowSpacing.s2u)
+                                    .background(statusDotColor, CircleShape),
+                            )
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg2,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Box {
-                            NaraHeadIconButton(
-                                icon = DsIcons.Dots,
-                                contentDescription = "기기 옵션",
-                                onClick = { moreOpen = true },
-                                modifier = Modifier.testTag("live-surface-more"),
-                            )
-                            DropdownMenu(
-                                expanded = moreOpen,
-                                onDismissRequest = { moreOpen = false },
-                                containerColor = tokens.sheetBg,
-                                modifier = Modifier.testTag("live-surface-more-menu"),
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("화면 새로고침", color = tokens.fg) },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = DsIcons.Retry,
-                                            contentDescription = null,
-                                            tint = tokens.fg2,
-                                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                                        )
-                                    },
-                                    onClick = {
-                                        moreOpen = false
-                                        onReconnect()
-                                    },
-                                    modifier = Modifier.testTag("live-surface-action-reload"),
-                                )
-                                if (showRecents) {
-                                    DropdownMenuItem(
-                                        text = { Text("앱 전환", color = tokens.fg) },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = DsIcons.Layers,
-                                                contentDescription = null,
-                                                tint = tokens.fg2,
-                                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                                            )
-                                        },
-                                        onClick = {
-                                            moreOpen = false
-                                            onRecents()
-                                        },
-                                        modifier = Modifier.testTag("live-surface-action-recents"),
-                                    )
-                                }
-                                if (showBack) {
-                                    DropdownMenuItem(
-                                        text = { Text("뒤로", color = tokens.fg) },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = DsIcons.Back,
-                                                contentDescription = null,
-                                                tint = tokens.fg2,
-                                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                                            )
-                                        },
-                                        onClick = {
-                                            moreOpen = false
-                                            onKey(LiveSurfaceKey.BACK)
-                                        },
-                                        modifier = Modifier.testTag("live-surface-back"),
-                                    )
-                                }
-                                DropdownMenuItem(
-                                    text = { Text("화면 회전", color = tokens.fg) },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = DsIcons.Rotate,
-                                            contentDescription = null,
-                                            tint = tokens.fg2,
-                                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                                        )
-                                    },
-                                    onClick = {
-                                        moreOpen = false
-                                        isRotated = !isRotated
-                                    },
-                                    modifier = Modifier.testTag("live-surface-action-rotate"),
-                                )
-                                if (canSwitch) {
-                                    DropdownMenuItem(
-                                        text = { Text("기기 전환", color = tokens.fg) },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = DsIcons.Device,
-                                                contentDescription = null,
-                                                tint = tokens.fg2,
-                                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                                            )
-                                        },
-                                        onClick = {
-                                            moreOpen = false
-                                            if (state.surfaces.size > 1) {
-                                                switcherOpen = true
-                                            } else if (onOpenPicker != null) {
-                                                onOpenPicker()
-                                            } else {
-                                                switcherOpen = true
-                                            }
-                                        },
-                                        modifier = Modifier.testTag("live-surface-action-switch"),
-                                    )
-                                }
-                                if (canInteract && active.actions.unicodeText) {
-                                    DropdownMenuItem(
-                                        text = { Text("글자 입력", color = tokens.fg) },
-                                        onClick = {
-                                            moreOpen = false
-                                            onToggleTextInput(true)
-                                        },
-                                    )
-                                }
-                                if (!state.isReadOnly) {
-                                    DropdownMenuItem(
-                                        text = { Text("화면 캡처", color = tokens.fg) },
-                                        enabled = canCapture,
-                                        onClick = {
-                                            moreOpen = false
-                                            onCaptureScreenshot()
-                                        },
-                                    )
-                                }
-                                if (!state.isReadOnly && onStopSurface != null) {
-                                    HorizontalDivider(color = tokens.line)
-                                    DropdownMenuItem(
-                                        text = { Text("미러링 종료", color = tokens.failed) },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = DsIcons.Close,
-                                                contentDescription = null,
-                                                tint = tokens.failed,
-                                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                                            )
-                                        },
-                                        onClick = {
-                                            moreOpen = false
-                                            onStopSurface(active.surfaceId)
-                                        },
-                                        modifier = Modifier.testTag("live-surface-action-stop"),
-                                    )
-                                }
-                                if (!state.isReadOnly &&
-                                    !isStarting &&
-                                    active.shutdownTargetId != null &&
-                                    onShutdownDevice != null
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("기기 전원 끄기", color = tokens.failed) },
-                                        onClick = {
-                                            moreOpen = false
-                                            confirmPowerOff = true
-                                        },
-                                        modifier = Modifier.testTag("live-surface-action-power-off"),
-                                    )
-                                }
-                            }
-                        }
+                        NaraHeadIconButton(
+                            icon = DsIcons.Close,
+                            contentDescription = "미러링 닫기",
+                            onClick = onClose,
+                            modifier = Modifier.testTag("live-surface-close"),
+                        )
                     }
                 }
 
@@ -877,7 +759,7 @@ internal fun LiveSurfaceMirrorContent(
                         title = "기기가 잠겨 있어요",
                         reason = "컴퓨터에서 기기 잠금을 풀어 주세요.",
                         modifier = Modifier
-                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
+                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u)
                             .testTag("live-surface-locked-notice"),
                     )
                 } else if (state.controlBlocked || !active.canControl) {
@@ -889,38 +771,220 @@ internal fun LiveSurfaceMirrorContent(
                             "조작은 허용한 컴퓨터에서 해요."
                         },
                         modifier = Modifier
-                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
+                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u)
                             .testTag("live-surface-readonly-note"),
                     )
-                } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(tokens.s1)
-                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                    ) {
-                        val isLocalOwner = active.controlOwner == LiveSurfaceControlOwner.USER &&
-                            state.holdsLocalControlLease
-                        Text(
-                            text = when {
-                                isLocalOwner -> "내가 다루는 중"
-                                active.controlOwner == LiveSurfaceControlOwner.USER -> "다른 기기에서 다루는 중"
-                                active.controlOwner == LiveSurfaceControlOwner.AGENT ->
-                                    "${active.controlOwnerLabel?.takeIf { it.isNotBlank() } ?: "에이전트"}가 다루는 중"
-                                else -> "대기 중"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg,
-                            modifier = Modifier.weight(1f),
+                }
+
+                HorizontalDivider(color = tokens.line)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(tokens.bg)
+                        .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u)
+                        .testTag("live-surface-toolbar"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
+                ) {
+                    if (showBack) {
+                        NaraHeadIconButton(
+                            icon = DsIcons.Back,
+                            contentDescription = "뒤로",
+                            enabled = canInteract,
+                            onClick = { onKey(LiveSurfaceKey.BACK) },
+                            modifier = Modifier.testTag("live-surface-back"),
                         )
-                        SecondaryActionButton(
-                            label = if (isLocalOwner) "돌려주기" else "넘겨받기",
-                            onClick = if (isLocalOwner) onReleaseControl else onClaimControl,
-                            enabled = !isStarting && !state.isDisconnected && !state.isReconnecting,
-                            modifier = Modifier.testTag("live-surface-control-toggle"),
+                    }
+                    if (showHome) {
+                        NaraHeadIconButton(
+                            icon = DsIcons.TabHome,
+                            contentDescription = "기기 홈",
+                            enabled = canInteract,
+                            onClick = { onKey(LiveSurfaceKey.HOME) },
+                            modifier = Modifier.testTag("live-surface-home"),
                         )
+                    }
+                    if (hasNavGroup && hasToolGroup) {
+                        VerticalDivider(
+                            modifier = Modifier
+                                .heightIn(min = AgentFlowSpacing.s5u, max = AgentFlowSpacing.s5u)
+                                .padding(horizontal = AgentFlowSpacing.s1u),
+                            color = tokens.line,
+                        )
+                    }
+                    if (showTextToggle) {
+                        NaraHeadIconButton(
+                            icon = DsIcons.Keyboard,
+                            contentDescription = "글 입력",
+                            enabled = canInteract,
+                            onClick = { onToggleTextInput(!state.textInputOpen) },
+                            modifier = Modifier.testTag("live-surface-text-toggle"),
+                        )
+                    }
+                    if (showCapture) {
+                        NaraHeadIconButton(
+                            icon = DsIcons.Camera,
+                            contentDescription = "화면 캡처",
+                            enabled = canCapture,
+                            onClick = onCaptureScreenshot,
+                            modifier = Modifier.testTag("live-surface-capture"),
+                        )
+                    }
+                    if (hasNavGroup || hasToolGroup) {
+                        VerticalDivider(
+                            modifier = Modifier
+                                .heightIn(min = AgentFlowSpacing.s5u, max = AgentFlowSpacing.s5u)
+                                .padding(horizontal = AgentFlowSpacing.s1u),
+                            color = tokens.line,
+                        )
+                    }
+                    Box {
+                        NaraHeadIconButton(
+                            icon = DsIcons.Dots,
+                            contentDescription = "더보기",
+                            onClick = { moreOpen = true },
+                            modifier = Modifier.testTag("live-surface-more"),
+                        )
+                        DropdownMenu(
+                            expanded = moreOpen,
+                            onDismissRequest = { moreOpen = false },
+                            containerColor = tokens.sheetBg,
+                            modifier = Modifier.testTag("live-surface-more-menu"),
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (active.kind == LiveSurfaceKind.CHROME) "페이지 새로고침" else "스트림 새로고침",
+                                        color = tokens.fg,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = DsIcons.Retry,
+                                        contentDescription = null,
+                                        tint = tokens.fg2,
+                                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                    )
+                                },
+                                onClick = {
+                                    moreOpen = false
+                                    onReconnect()
+                                },
+                                modifier = Modifier.testTag("live-surface-action-reload"),
+                            )
+                            if (showRotate) {
+                                DropdownMenuItem(
+                                    text = { Text("화면 회전", color = tokens.fg) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = DsIcons.Rotate,
+                                            contentDescription = null,
+                                            tint = tokens.fg2,
+                                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                        )
+                                    },
+                                    onClick = {
+                                        moreOpen = false
+                                        isRotated = !isRotated
+                                    },
+                                    modifier = Modifier.testTag("live-surface-action-rotate"),
+                                )
+                            }
+                            if (showRecents) {
+                                DropdownMenuItem(
+                                    text = { Text("최근 앱", color = tokens.fg) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = DsIcons.Layers,
+                                            contentDescription = null,
+                                            tint = tokens.fg2,
+                                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                        )
+                                    },
+                                    onClick = {
+                                        moreOpen = false
+                                        onRecents()
+                                    },
+                                    modifier = Modifier.testTag("live-surface-action-recents"),
+                                )
+                            }
+                            if (canInteract) {
+                                DropdownMenuItem(
+                                    text = { Text(if (isLocalOwner) "돌려주기" else "넘겨받기", color = tokens.fg) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = DsIcons.Controller,
+                                            contentDescription = null,
+                                            tint = tokens.fg2,
+                                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                        )
+                                    },
+                                    enabled = !isStarting && !state.isDisconnected && !state.isReconnecting,
+                                    onClick = {
+                                        moreOpen = false
+                                        if (isLocalOwner) onReleaseControl() else onClaimControl()
+                                    },
+                                    modifier = Modifier.testTag("live-surface-control-toggle"),
+                                )
+                            }
+                            if (canSwitch) {
+                                DropdownMenuItem(
+                                    text = { Text("기기 전환", color = tokens.fg) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = DsIcons.Device,
+                                            contentDescription = null,
+                                            tint = tokens.fg2,
+                                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                        )
+                                    },
+                                    onClick = {
+                                        moreOpen = false
+                                        if (state.surfaces.size > 1) {
+                                            switcherOpen = true
+                                        } else if (onOpenPicker != null) {
+                                            onOpenPicker()
+                                        } else {
+                                            switcherOpen = true
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("live-surface-action-switch"),
+                                )
+                            }
+                            if (!state.isReadOnly && onStopSurface != null) {
+                                HorizontalDivider(color = tokens.line)
+                                DropdownMenuItem(
+                                    text = { Text("미러링 종료", color = tokens.failed) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = DsIcons.Close,
+                                            contentDescription = null,
+                                            tint = tokens.failed,
+                                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                        )
+                                    },
+                                    onClick = {
+                                        moreOpen = false
+                                        onStopSurface(active.surfaceId)
+                                    },
+                                    modifier = Modifier.testTag("live-surface-action-stop"),
+                                )
+                            }
+                            if (!state.isReadOnly &&
+                                !isStarting &&
+                                active.shutdownTargetId != null &&
+                                onShutdownDevice != null
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("기기 전원 끄기", color = tokens.failed) },
+                                    onClick = {
+                                        moreOpen = false
+                                        confirmPowerOff = true
+                                    },
+                                    modifier = Modifier.testTag("live-surface-action-power-off"),
+                                )
+                            }
+                        }
                     }
                 }
             }

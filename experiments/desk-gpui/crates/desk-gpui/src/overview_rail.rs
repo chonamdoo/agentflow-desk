@@ -656,12 +656,14 @@ impl DeskApp {
         &self,
         viewport_width: f32,
         viewport_height: f32,
+        cx: &App,
     ) -> bool {
         self.active_right_panel() == ActiveRightPanel::LiveSurface
-            && crate::ui_components::nara::NaraDesktopTier::from_viewport(
+            && (crate::ui_components::nara::NaraDesktopTier::from_viewport(
                 viewport_width,
                 viewport_height,
             ) != crate::ui_components::nara::NaraDesktopTier::Wide
+                || self.live_surface_panel.read(cx).state.expanded)
     }
 
     pub(super) fn toggle_overview(
@@ -670,7 +672,7 @@ impl DeskApp {
         viewport_height: f32,
         cx: &mut Context<Self>,
     ) {
-        if self.overview_toggle_blocked_by_narrow_mirror(viewport_width, viewport_height) {
+        if self.overview_toggle_blocked_by_narrow_mirror(viewport_width, viewport_height, cx) {
             return;
         }
         let next = !self.overview_open(viewport_width, viewport_height);
@@ -845,8 +847,11 @@ impl DeskApp {
             }
         }
         let overview_open = self.overview_open(viewport_width, self.last_viewport_height);
-        let overview_toggle_blocked = self
-            .overview_toggle_blocked_by_narrow_mirror(viewport_width, self.last_viewport_height);
+        let overview_toggle_blocked = self.overview_toggle_blocked_by_narrow_mirror(
+            viewport_width,
+            self.last_viewport_height,
+            cx,
+        );
         div()
             .flex()
             .flex_shrink_0()

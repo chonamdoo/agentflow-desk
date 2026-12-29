@@ -434,26 +434,25 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
     await page.setViewportSize({ width: 667, height: 375 });
     await expect(dialog).toHaveAttribute("data-mode", "fullscreen");
     await page.getByTestId("live-surface-more").click();
-    await page.getByTestId("live-surface-rotate").click();
-    await expect(canvas).toHaveAttribute("data-rotated", "true");
-    await page.getByTestId("live-surface-more").click();
+    await expect(page.getByTestId("live-surface-rotate")).toBeHidden();
+    await page.keyboard.press("Escape");
     await page.getByTestId("live-surface-text-toggle").click();
     const textBar = page.getByTestId("live-surface-text-bar");
     await expect(textBar).toBeVisible();
 
-    const rotatedLandscapeCanvasBox = await canvas.boundingBox();
+    const landscapeCanvasBox = await canvas.boundingBox();
     const textBarBox = await textBar.boundingBox();
-    const chromeFooterBox = await page.getByTestId("live-surface-control-owner").boundingBox();
-    expect(rotatedLandscapeCanvasBox).not.toBeNull();
+    const chromeToolbarBox = await page.getByTestId("live-surface-toolbar").boundingBox();
+    expect(landscapeCanvasBox).not.toBeNull();
     expect(textBarBox).not.toBeNull();
-    expect(chromeFooterBox).not.toBeNull();
-    expect(rotatedLandscapeCanvasBox!.width).toBeGreaterThan(100);
-    expect(rotatedLandscapeCanvasBox!.height).toBeGreaterThan(100);
-    expect(rotatedLandscapeCanvasBox!.y + rotatedLandscapeCanvasBox!.height).toBeLessThanOrEqual(
+    expect(chromeToolbarBox).not.toBeNull();
+    expect(landscapeCanvasBox!.width).toBeGreaterThan(100);
+    expect(landscapeCanvasBox!.height).toBeGreaterThan(100);
+    expect(landscapeCanvasBox!.y + landscapeCanvasBox!.height).toBeLessThanOrEqual(
       textBarBox!.y + 1,
     );
     expect(textBarBox!.y + textBarBox!.height).toBeLessThanOrEqual(375);
-    expect(chromeFooterBox!.y + chromeFooterBox!.height).toBeLessThanOrEqual(375);
+    expect(chromeToolbarBox!.y + chromeToolbarBox!.height).toBeLessThanOrEqual(375);
 
     await page.getByTestId("live-surface-more").click();
     await page.getByTestId("live-surface-power-off").click();

@@ -275,12 +275,12 @@ class NaraLiveActivityMirroringPolishTest {
         assertTrue(initialBounds.height > initialBounds.width)
 
         compose.onNodeWithTag("live-surface-more").performClick()
-        compose.onNodeWithText("화면 새로고침").assertIsDisplayed()
+        compose.onNodeWithText("스트림 새로고침").assertIsDisplayed()
         compose.onNodeWithTag("live-surface-action-reload").assertIsDisplayed().performClick()
         assertEquals(1, reloaded)
 
         compose.onNodeWithTag("live-surface-more").performClick()
-        compose.onNodeWithText("앱 전환").assertIsDisplayed()
+        compose.onNodeWithText("최근 앱").assertIsDisplayed()
         compose.onNodeWithTag("live-surface-action-recents").assertIsDisplayed().performClick()
         assertEquals(1, swiped)
 

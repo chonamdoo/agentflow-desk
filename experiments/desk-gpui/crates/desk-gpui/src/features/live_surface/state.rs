@@ -52,6 +52,8 @@ pub struct LiveSurfaceViewState {
     pub dropped_frames: u32,
     pub rotated_surface_ids: std::collections::HashSet<String>,
     pub confirm_delete_surface_id: Option<String>,
+    pub previous_surface_id: Option<String>,
+    pub expanded: bool,
 }
 
 impl Default for LiveSurfaceViewState {
@@ -82,6 +84,8 @@ impl Default for LiveSurfaceViewState {
             dropped_frames: 0,
             rotated_surface_ids: std::collections::HashSet::new(),
             confirm_delete_surface_id: None,
+            previous_surface_id: None,
+            expanded: false,
         }
     }
 }
@@ -346,6 +350,7 @@ impl LiveSurfaceViewState {
         if !self.surfaces.iter().any(|s| s.surface_id == surface_id) {
             return false;
         }
+        self.previous_surface_id = self.active_surface_id.clone();
         self.active_surface_id = Some(surface_id.to_owned());
         self.error_message = None;
         self.seed_from_active_summary();
@@ -368,6 +373,7 @@ impl LiveSurfaceViewState {
 
     pub fn collapse_to_pip(&mut self) {
         self.confirm_delete_surface_id = None;
+        self.expanded = false;
         if self.active_surface_id.is_some() && self.has_live_surface_capability() {
             self.mode = LiveSurfacePanelMode::Pip;
         } else {
@@ -377,6 +383,7 @@ impl LiveSurfaceViewState {
 
     pub fn dismiss(&mut self) {
         self.dismissed = true;
+        self.expanded = false;
         self.mode = LiveSurfacePanelMode::Hidden;
         self.holds_local_control_lease = false;
         self.pending_claim_request = false;
@@ -601,7 +608,34 @@ impl LiveSurfaceViewState {
     }
 
     pub fn supports_back_button(&self) -> bool {
-        self.actions.back && self.kind.supports_back_button()
+        self.actions.back
+            && self.kind == LiveSurfaceKind::Android
+            && self.kind.supports_back_button()
+    }
+
+    pub fn supports_home_button(&self) -> bool {
+        self.actions.home && self.kind != LiveSurfaceKind::Chrome
+    }
+
+    pub fn supports_rotate(&self) -> bool {
+        matches!(self.kind, LiveSurfaceKind::Android | LiveSurfaceKind::Ios)
+    }
+
+    pub fn supports_recents(&self) -> bool {
+        self.actions.swipe && matches!(self.kind, LiveSurfaceKind::Android | LiveSurfaceKind::Ios)
+    }
+
+    pub fn toggle_expanded(&mut self) -> bool {
+        self.expanded = !self.expanded;
+        self.expanded
+    }
+
+    pub fn previous_surface(&self) -> Option<&LiveSurfaceSummary> {
+        let prev_id = self.previous_surface_id.as_deref()?;
+        if Some(prev_id) == self.active_surface_id.as_deref() {
+            return None;
+        }
+        self.surfaces.iter().find(|s| s.surface_id == prev_id)
     }
 
     pub fn build_tap_input(

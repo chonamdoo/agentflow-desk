@@ -197,6 +197,7 @@ export function ThreadHeader({
   const { t } = useI18n();
   const liveMirrorOpen = useLiveSurfaceStore((s) => s.open);
   const liveMirrorSessionId = useLiveSurfaceStore((s) => s.sessionId);
+  const liveMirrorExpanded = useLiveSurfaceStore((s) => s.expanded);
   const liveMirrorWidth = useLiveSurfaceStore((s) => s.panelWidth);
   const sidebarForceExpanded = useLiveSurfaceStore((s) => s.sidebarForceExpanded);
   const keepRightInlineAfterMirror = useLiveSurfaceStore((s) => s.keepRightInlineAfterMirror);
@@ -205,7 +206,7 @@ export function ThreadHeader({
   );
   const hasDetailsPanel = hasRightPanel(session) || (!hideProjectMenu && hasSessionPanel(session));
   const canTogglePanel = hasDetailsPanel || layout.sideChat?.parentSessionId === session.id;
-  const { rightPanelLayout } = resolveWorkspacePaneLayout({
+  const { rightPanelLayout, liveMirrorLayout } = resolveWorkspacePaneLayout({
     viewportWidth,
     isPhone: viewport.phone,
     inlineSidebar: !viewport.drawerNav,
@@ -221,6 +222,8 @@ export function ThreadHeader({
     requestedMirrorWidth: liveMirrorWidth,
     keepRightInlineAfterMirror,
   });
+  const liveMirrorCoversThread =
+    liveMirrorActive && (liveMirrorLayout.mode === "fullscreen" || liveMirrorExpanded);
   const panelOpen = rightPanelLayout.mode === "sheet" ? layout.rightSheetOpen : layout.rightOpen;
   const togglePanel = useToggleRightPanel();
   const actions = useSessionActions(session);
@@ -391,13 +394,14 @@ export function ThreadHeader({
               <Button
                 variant="ghost"
                 size="icon"
+                disabled={liveMirrorCoversThread}
                 className={cn(
                   "size-11 text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]",
-                  panelOpen && "bg-[var(--s2)] text-[var(--fg)]",
+                  panelOpen && !liveMirrorCoversThread && "bg-[var(--s2)] text-[var(--fg)]",
                 )}
                 onClick={() => togglePanel(!panelOpen, session.id)}
                 aria-label={t("thread.toggleRightPanel")}
-                aria-expanded={panelOpen}
+                aria-expanded={panelOpen && !liveMirrorCoversThread}
               >
                 <PanelRight />
               </Button>

@@ -14,6 +14,9 @@ import {
   Globe,
   Home,
   Keyboard,
+  Layers,
+  Maximize2,
+  Minimize2,
   MoreHorizontal,
   Power,
   RefreshCw,
@@ -182,6 +185,9 @@ function getFocusableElements(root: HTMLElement): HTMLElement[] {
 
 export function LiveSurfaceMirrorPanel({
   mode = "docked",
+  expanded = false,
+  canExpand = false,
+  onToggleExpand,
   surfaces,
   activeSurface,
   snapshot,
@@ -194,6 +200,7 @@ export function LiveSurfaceMirrorPanel({
   onSwipe,
   onScroll,
   onKey,
+  onRecents,
   onSendText,
   onReconnect,
   onPowerOff,
@@ -207,6 +214,9 @@ export function LiveSurfaceMirrorPanel({
   onTextValueChange,
 }: {
   readonly mode?: "docked" | "fullscreen";
+  readonly expanded?: boolean;
+  readonly canExpand?: boolean;
+  readonly onToggleExpand?: () => void;
   readonly surfaces: readonly LiveSurfaceSummary[];
   readonly activeSurface: LiveSurfaceSummary;
   readonly snapshot: LiveSurfaceSnapshot;
@@ -219,6 +229,7 @@ export function LiveSurfaceMirrorPanel({
   readonly onSwipe: (start: { x: number; y: number }, end: { x: number; y: number }) => void;
   readonly onScroll: (point: { x: number; y: number }, deltaX: number, deltaY: number) => void;
   readonly onKey: (key: "home" | "back" | "enter") => void;
+  readonly onRecents?: () => void;
   readonly onSendText: (text: string, isComposing: boolean) => string | null;
   readonly onReconnect: () => void;
   readonly onPowerOff?: () => Promise<void> | void;
@@ -233,6 +244,7 @@ export function LiveSurfaceMirrorPanel({
 }) {
   const [menuMode, setMenuMode] = useState<"none" | "switch" | "more">("none");
   const [menuOpenedFrom, setMenuOpenedFrom] = useState<"more" | "switch">("more");
+  const [previousSurfaceId, setPreviousSurfaceId] = useState<string | null>(null);
   const [rotatedSurfaceIdState, setRotatedSurfaceIdState] = useState<string | null>(
     initialRotatedSurfaceId ?? null,
   );
@@ -324,6 +336,7 @@ export function LiveSurfaceMirrorPanel({
       setPowerOffError(null);
     }
     if (surfaceChanged) {
+      setPreviousSurfaceId(prevSurfaceId);
       setTextValueState("");
       setRotatedSurfaceIdState(null);
     }
@@ -341,20 +354,62 @@ export function LiveSurfaceMirrorPanel({
     }
   }
 
-  const homeSupported = effectiveActions.home;
-  const backSupported = effectiveActions.back;
+  const homeSupported = effectiveActions.home && effectiveKind !== "chrome";
+  const backSupported = effectiveActions.back && effectiveKind === "android";
   const textSupported = effectiveActions.unicodeText;
+  const isMobileSurface = effectiveKind === "android" || effectiveKind === "ios";
+  const rotateSupported = isMobileSurface;
+  const recentsSupported = effectiveActions.swipe && isMobileSurface;
   const canClaimOrOperate =
     effectiveCanControl && !disconnected && !sensitiveRedacted && !deviceLocked;
   const isOtherDeviceControlling =
     effectiveCanControl && effectiveOwner === "user" && !snapshot.holdsLocalControlLease;
   const canOperateKeys = isUserControlling && !disconnected && !sensitiveRedacted && !deviceLocked;
   const canCapture = Boolean(
-    snapshot.frameUrl && onCapture && !sensitiveRedacted && !deviceLocked && !disconnected,
+    snapshot.frameUrl &&
+      onCapture &&
+      !readOnly &&
+      !sensitiveRedacted &&
+      !deviceLocked &&
+      !disconnected,
   );
+  const canToggleExpand = canExpand && Boolean(onToggleExpand);
+  const showBackButton = canClaimOrOperate && backSupported;
+  const showHomeButton = canClaimOrOperate && homeSupported;
+  const showTextButton = canClaimOrOperate && textSupported;
+  const hasNavGroup = showBackButton || showHomeButton;
+  const hasToolGroup = showTextButton || canCapture;
+  const previousSurface =
+    previousSurfaceId && previousSurfaceId !== activeSurface.surfaceId
+      ? (surfaces.find((s) => s.surfaceId === previousSurfaceId) ?? null)
+      : null;
   const lastFrameTimeText = formatLiveSurfaceTime(
     snapshot.lastFrameAt ?? activeSurface.lastFrameAt,
   );
+  const statusText = disconnected
+    ? effectiveState === "reconnecting"
+      ? "다시 연결 중"
+      : "연결 끊김"
+    : deviceLocked
+      ? "잠김"
+      : sensitiveRedacted
+        ? "민감한 화면"
+        : !effectiveCanControl
+          ? "보기 전용"
+          : isUserControlling
+            ? "내가 다루는 중"
+            : isOtherDeviceControlling
+              ? "다른 기기에서 다루는 중"
+              : `${snapshot.controlOwnerLabel ?? activeSurface.controlOwnerLabel ?? "에이전트"}가 다루는 중`;
+  const statusDotColor = disconnected
+    ? "var(--failed)"
+    : deviceLocked || sensitiveRedacted
+      ? "var(--needs)"
+      : !effectiveCanControl
+        ? "var(--fg3)"
+        : isUserControlling
+          ? "var(--done)"
+          : "var(--running)";
   const geometry = snapshot.geometry ??
     activeSurface.geometry ?? { width: 1080, height: 2400, rotationDeg: 0 };
   const isRotated = rotatedSurfaceId === activeSurface.surfaceId;
@@ -368,8 +423,6 @@ export function LiveSurfaceMirrorPanel({
     ? snapshot.canControl
     : activeSurface.canControl;
   const canPowerOff = Boolean(onPowerOff) && !readOnly && powerOffCanControl && !poweringOff;
-  const showBackInMenu =
-    !readOnly && backSupported && !disconnected && !sensitiveRedacted && !deviceLocked;
 
   const resetTransientInputState = () => {
     setMenuMode("none");
@@ -470,6 +523,13 @@ export function LiveSurfaceMirrorPanel({
       setMenuMode("none");
       return;
     }
+    if (textBarOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      setTextBarOpen(false);
+      setTextNotice(null);
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
     handleClose();
@@ -547,102 +607,72 @@ export function LiveSurfaceMirrorPanel({
         data-testid="live-surface-shell"
         className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
       >
-        <div
+        <header
           data-testid="live-surface-mirror-bar"
           className={cn(
-            "nara-mirror-bar relative flex shrink-0 items-center gap-1 px-2 py-2",
-            isFullscreen
-              ? "mx-auto my-2 min-h-11 w-[min(360px,calc(100%-24px))] rounded-[var(--r-pill)] bg-[var(--lift)] px-1 py-0 shadow-[var(--lift-1)]"
-              : "min-h-12 border-b border-[var(--line)] bg-[var(--s1)]",
+            "nara-mirror-bar relative flex shrink-0 items-center gap-2 border-b border-[var(--line)] px-2.5",
+            isFullscreen ? "min-h-12 bg-[var(--bg)]" : "min-h-12 bg-[var(--s1)]",
           )}
         >
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            data-testid="live-surface-close"
-            aria-label="닫기"
-            className={cn(isFullscreen && "size-11 rounded-full text-[var(--fg)]")}
-            onClick={handleClose}
-          >
-            <X className={cn("size-4", isFullscreen && "size-5")} />
-          </Button>
-          {showSwitcher && !isFullscreen ? (
+          {showSwitcher ? (
             <button
               ref={switchBtnRef}
               type="button"
               data-testid="live-surface-switcher"
-              aria-expanded={menuMode === "switch"}
+              aria-expanded={menuMode === "switch" && menuOpenedFrom === "switch"}
               aria-label={`기기 바꾸기, 지금 ${activeSurface.displayName}`}
               onClick={() => {
                 setMenuOpenedFrom("switch");
-                setMenuMode((m) => (m === "switch" ? "none" : "switch"));
+                setMenuMode((m) => (m === "switch" && menuOpenedFrom === "switch" ? "none" : "switch"));
               }}
-              className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[var(--r-md)] px-2 py-1 text-left hover:bg-[var(--hov)]"
+              className="flex min-h-11 min-w-0 max-w-[55%] items-center gap-1.5 rounded-[var(--r-md)] px-2 py-1 text-left hover:bg-[var(--hov)] md:min-h-9"
             >
               {surfaceKindIcon(effectiveKind)}
-              <span className="min-w-0 flex-1 truncate">
-                <span
-                  data-testid="live-surface-device-name"
-                  className="block truncate text-sm font-semibold text-[var(--fg)]"
-                >
-                  {activeSurface.displayName}
-                </span>
-                {activeSurface.subtitle && (
-                  <span className="block truncate text-2xs text-[var(--fg3)]">
-                    {activeSurface.subtitle}
-                  </span>
-                )}
+              <span
+                data-testid="live-surface-device-name"
+                className="min-w-0 truncate text-sm font-semibold text-[var(--fg)]"
+              >
+                {activeSurface.displayName}
               </span>
               <ChevronDown className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
             </button>
           ) : (
-            <div className="flex min-w-0 flex-1 items-center justify-center gap-1.5 px-1">
-              {!isFullscreen && surfaceKindIcon(effectiveKind)}
+            <div className="flex min-w-0 max-w-[55%] items-center gap-1.5 px-2">
+              {surfaceKindIcon(effectiveKind)}
               <span
                 data-testid="live-surface-device-name"
-                className={cn(
-                  "min-w-0 truncate font-semibold text-[var(--fg)]",
-                  isFullscreen ? "text-center text-[length:var(--t-body)]" : "text-sm",
-                )}
+                className="min-w-0 truncate text-sm font-semibold text-[var(--fg)]"
               >
                 {activeSurface.displayName}
               </span>
             </div>
           )}
-          {!readOnly && homeSupported && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              data-testid="live-surface-key-home"
-              aria-label="홈"
-              title={isUserControlling ? "홈" : "넘겨받은 뒤 조작할 수 있어요"}
-              disabled={!canOperateKeys}
-              className={cn(isFullscreen && "size-11 rounded-full text-[var(--fg)]")}
-              onClick={() => onKey("home")}
+          <div className="flex min-w-0 flex-1 items-center justify-end gap-1.5 px-1">
+            <span
+              aria-hidden="true"
+              className="size-2 shrink-0 rounded-full"
+              style={{ backgroundColor: statusDotColor }}
+            />
+            <span
+              data-testid="live-surface-control-owner"
+              role="status"
+              className="min-w-0 truncate text-xs text-[var(--fg2)]"
             >
-              <Home className={cn("size-4", isFullscreen && "size-5")} />
-            </Button>
-          )}
+              {statusText}
+            </span>
+          </div>
           <Button
-            ref={moreBtnRef}
             type="button"
             variant="ghost"
             size="icon"
-            data-testid="live-surface-more"
-            aria-label="기기 옵션"
-            aria-expanded={menuMode !== "none"}
-            className={cn(isFullscreen && "size-11 rounded-full text-[var(--fg)]")}
-            onClick={() => {
-              setPowerOffConfirmOpen(false);
-              setMenuOpenedFrom("more");
-              setMenuMode((m) => (m === "none" ? "more" : "none"));
-            }}
+            data-testid="live-surface-close"
+            aria-label="미러링 닫기"
+            className="size-11 shrink-0 rounded-[var(--r-md)] text-[var(--fg2)] hover:text-[var(--fg)] md:size-9"
+            onClick={handleClose}
           >
-            <MoreHorizontal className={cn("size-4", isFullscreen && "size-5")} />
+            <X className="size-4 max-md:size-5" />
           </Button>
-        </div>
+        </header>
 
         <div
           className={cn(
@@ -738,16 +768,42 @@ export function LiveSurfaceMirrorPanel({
                     : "h-full w-full",
                 )}
               />
+            ) : disconnected ? (
+              <div
+                data-testid="live-surface-disconnected-notice"
+                role="status"
+                className="flex h-full w-full flex-col items-center justify-center gap-3 p-4 text-center text-xs text-[var(--fg2)]"
+              >
+                <CloudOff className="size-6 text-[var(--fg3)]" aria-hidden="true" />
+                <p className="font-medium text-[var(--fg)]">
+                  {effectiveState === "reconnecting" ? "다시 연결하는 중" : "연결이 끊겼어요"}
+                </p>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-testid="live-surface-reconnect"
+                  onClick={handleReconnect}
+                >
+                  다시 연결
+                </Button>
+              </div>
+            ) : deviceLocked ? (
+              <div
+                data-testid="live-surface-device-locked-notice"
+                role="status"
+                className="flex h-full w-full flex-col items-center justify-center gap-2 p-4 text-center text-xs text-[var(--fg2)]"
+              >
+                <ShieldAlert className="size-6 text-[var(--fg3)]" aria-hidden="true" />
+                <p className="font-medium text-[var(--fg)]">기기가 잠겨 있어요</p>
+                <p>잠금을 푼 뒤 다룰 수 있어요.</p>
+              </div>
             ) : (
               <div
                 data-testid="live-surface-empty-stage"
                 className="flex h-full w-full items-center justify-center p-4 text-xs text-[var(--fg3)]"
               >
-                {disconnected
-                  ? "실행 화면 연결 대기 중"
-                  : deviceLocked
-                    ? "기기 잠금 해제 대기 중"
-                    : "첫 화면을 기다리는 중"}
+                첫 화면을 기다리는 중
               </div>
             )}
           </div>
@@ -861,99 +917,168 @@ export function LiveSurfaceMirrorPanel({
           </div>
         )}
 
-        <div
+        {displayedErrorMessage && (
+          <p
+            data-testid="live-surface-error-notice"
+            role="alert"
+            className="shrink-0 truncate border-t border-[var(--line)] bg-[var(--card)] px-3 py-1.5 text-2xs text-[var(--bad)]"
+          >
+            {displayedErrorMessage}
+          </p>
+        )}
+
+        {!disconnected && !deviceLocked && !sensitiveRedacted && !effectiveCanControl && (
+          <div
+            role="status"
+            data-testid="live-surface-readonly-notice"
+            className="flex shrink-0 items-center justify-center gap-1.5 border-t border-[var(--line)] bg-[var(--card)] px-3 py-1.5 text-2xs text-[var(--fg2)]"
+          >
+            <ShieldAlert className="size-3.5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+            <span>보기만 할 수 있어요 · 조작은 허용한 컴퓨터에서 해요</span>
+          </div>
+        )}
+
+        <footer
+          data-testid="live-surface-toolbar"
+          role="group"
+          aria-label="실행 화면 조작"
           className={cn(
-            "flex shrink-0 flex-col gap-1 border-t border-[var(--line)] bg-[var(--card)] px-3 py-2 text-xs",
-            isFullscreen && "pb-[max(0.5rem,env(safe-area-inset-bottom))]",
+            "flex shrink-0 flex-nowrap items-center justify-center gap-1 overflow-x-auto border-t border-[var(--line)] bg-[var(--s1)] px-2 py-1.5",
+            isFullscreen && "bg-[var(--bg)] pb-[max(0.5rem,env(safe-area-inset-bottom))]",
           )}
         >
-          {displayedErrorMessage && (
-            <p
-              data-testid="live-surface-error-notice"
-              role="alert"
-              className="truncate text-2xs text-[var(--bad)]"
+          {showBackButton && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              data-testid="live-surface-key-back"
+              aria-label="뒤로"
+              title={isUserControlling ? "뒤로" : "넘겨받은 뒤 조작할 수 있어요"}
+              disabled={!canOperateKeys}
+              className="size-11 shrink-0 rounded-[var(--r-md)] text-[var(--fg2)] hover:text-[var(--fg)] md:size-9"
+              onClick={() => {
+                setMenuMode("none");
+                onKey("back");
+              }}
             >
-              {displayedErrorMessage}
-            </p>
+              <ArrowLeft className="size-[18px]" />
+            </Button>
           )}
-          {disconnected ? (
-            <div
-              role="status"
-              data-testid="live-surface-disconnected-notice"
-              className="flex w-full items-center justify-between gap-2 text-[var(--fg2)]"
+          {showHomeButton && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              data-testid="live-surface-key-home"
+              aria-label="기기 홈"
+              title={isUserControlling ? "기기 홈" : "넘겨받은 뒤 조작할 수 있어요"}
+              disabled={!canOperateKeys}
+              className="size-11 shrink-0 rounded-[var(--r-md)] text-[var(--fg2)] hover:text-[var(--fg)] md:size-9"
+              onClick={() => {
+                setMenuMode("none");
+                onKey("home");
+              }}
             >
-              <span className="inline-flex items-center gap-1.5">
-                <CloudOff className="size-4 text-[var(--fg3)]" aria-hidden="true" />
-                {effectiveState === "reconnecting" ? "다시 연결하는 중" : "연결이 끊겼어요"}
-              </span>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                data-testid="live-surface-reconnect"
-                onClick={handleReconnect}
-              >
-                다시 연결
-              </Button>
-            </div>
-          ) : deviceLocked ? (
-            <div
-              role="status"
-              data-testid="live-surface-device-locked-notice"
-              className="flex items-center gap-1.5 text-[var(--fg2)]"
-            >
-              <ShieldAlert className="size-4 text-[var(--fg3)]" aria-hidden="true" />
-              <span>기기가 잠겨 있어요 · 잠금을 푼 뒤 다룰 수 있어요</span>
-            </div>
-          ) : !effectiveCanControl ? (
-            <div
-              role="status"
-              data-testid="live-surface-readonly-notice"
-              className="flex items-center gap-1.5 text-[var(--fg2)]"
-            >
-              <ShieldAlert className="size-4 text-[var(--fg3)]" aria-hidden="true" />
-              <span>보기만 할 수 있어요 · 조작은 허용한 컴퓨터에서 해요</span>
-            </div>
-          ) : sensitiveRedacted ? (
-            <div
-              role="status"
-              data-testid="live-surface-sensitive-footer"
-              className="flex items-center gap-1.5 text-[var(--fg2)]"
-            >
-              <ShieldAlert className="size-4 text-[var(--fg3)]" aria-hidden="true" />
-              <span>민감한 화면 보호 중 · 조작할 수 없어요</span>
-            </div>
-          ) : (
-            <div className="flex w-full items-center justify-between gap-2 text-[var(--fg2)]">
-              <span data-testid="live-surface-control-owner" className="min-w-0 truncate">
-                {isUserControlling
-                  ? "내가 다루는 중"
-                  : isOtherDeviceControlling
-                    ? "다른 기기에서 다루는 중"
-                    : `${snapshot.controlOwnerLabel ?? activeSurface.controlOwnerLabel ?? "에이전트"}가 다루는 중`}
-              </span>
-              <div className="flex shrink-0 items-center gap-2">
-                {lastFrameTimeText && (
-                  <span
-                    data-testid="live-surface-last-frame-at"
-                    className="font-mono text-2xs text-[var(--fg3)]"
-                  >
-                    {lastFrameTimeText}
-                  </span>
-                )}
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  data-testid="live-surface-control-toggle"
-                  onClick={() => (isUserControlling ? onReleaseControl() : onClaimControl())}
-                >
-                  {isUserControlling ? "돌려주기" : "넘겨받기"}
-                </Button>
-              </div>
-            </div>
+              <Home className="size-[18px]" />
+            </Button>
           )}
-        </div>
+          {hasNavGroup && hasToolGroup && (
+            <span aria-hidden="true" className="mx-1 h-5 w-px shrink-0 bg-[var(--line)]" />
+          )}
+          {showTextButton && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              data-testid="live-surface-text-toggle"
+              aria-label="글 입력"
+              aria-pressed={textBarOpen}
+              title="글 입력"
+              className={cn(
+                "size-11 shrink-0 rounded-[var(--r-md)] text-[var(--fg2)] hover:text-[var(--fg)] md:size-9",
+                textBarOpen && "bg-[var(--sel)] text-[var(--fg)]",
+              )}
+              onClick={() => {
+                const nextOpen = !textBarOpen;
+                setTextBarOpen(nextOpen);
+                setTextNotice(null);
+                setMenuMode("none");
+                if (nextOpen && !isUserControlling) onClaimControl();
+              }}
+            >
+              <Keyboard className="size-[18px]" />
+            </Button>
+          )}
+          {canCapture && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              data-testid="live-surface-capture"
+              aria-label="화면 캡처"
+              title="화면 캡처"
+              className="size-11 shrink-0 rounded-[var(--r-md)] text-[var(--fg2)] hover:text-[var(--fg)] md:size-9"
+              onClick={() => {
+                if (snapshot.frameUrl && onCapture) {
+                  onCapture(snapshot.frameUrl);
+                }
+                setMenuMode("none");
+              }}
+            >
+              <Camera className="size-[18px]" />
+            </Button>
+          )}
+          {(hasNavGroup || hasToolGroup) && (
+            <span aria-hidden="true" className="mx-1 h-5 w-px shrink-0 bg-[var(--line)]" />
+          )}
+          {canToggleExpand && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              data-testid="live-surface-expand"
+              aria-label={expanded ? "옆에 붙이기" : "크게 보기"}
+              aria-pressed={expanded}
+              title={expanded ? "옆에 붙이기" : "크게 보기"}
+              className={cn(
+                "size-11 shrink-0 rounded-[var(--r-md)] text-[var(--fg2)] hover:text-[var(--fg)] md:size-9",
+                expanded && "bg-[var(--sel)] text-[var(--fg)]",
+              )}
+              onClick={() => {
+                setMenuMode("none");
+                onToggleExpand?.();
+              }}
+            >
+              {expanded ? (
+                <Minimize2 className="size-[18px]" />
+              ) : (
+                <Maximize2 className="size-[18px]" />
+              )}
+            </Button>
+          )}
+          <Button
+            ref={moreBtnRef}
+            type="button"
+            variant="ghost"
+            size="icon"
+            data-testid="live-surface-more"
+            aria-label="더보기"
+            aria-expanded={menuMode !== "none" && menuOpenedFrom === "more"}
+            title="더보기"
+            className={cn(
+              "size-11 shrink-0 rounded-[var(--r-md)] text-[var(--fg2)] hover:text-[var(--fg)] md:size-9",
+              menuMode !== "none" && menuOpenedFrom === "more" && "bg-[var(--sel)] text-[var(--fg)]",
+            )}
+            onClick={() => {
+              setPowerOffConfirmOpen(false);
+              setMenuOpenedFrom("more");
+              setMenuMode((m) => (m !== "none" && menuOpenedFrom === "more" ? "none" : "more"));
+            }}
+          >
+            <MoreHorizontal className="size-[18px]" />
+          </Button>
+        </footer>
       </div>
 
       {menuMode !== "none" && (
@@ -974,17 +1099,103 @@ export function LiveSurfaceMirrorPanel({
             data-mode={menuMode}
             aria-label={menuMode === "more" ? "기기 옵션" : "기기 목록"}
             className={cn(
-              "nara-mirror-menu absolute z-50 max-h-[calc(100%-64px)] w-[min(248px,calc(100%-24px))] overflow-y-auto rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--card)] p-1.5 shadow-[var(--lift-2)]",
-              isFullscreen ? "right-3 top-[calc(env(safe-area-inset-top)+56px)]" : "top-[52px]",
-              !isFullscreen && menuMode === "switch" && menuOpenedFrom === "switch"
-                ? "left-2"
-                : !isFullscreen
-                  ? "right-2"
-                  : "",
+              "nara-mirror-menu absolute z-50 max-h-[calc(100%-112px)] w-[min(248px,calc(100%-24px))] overflow-y-auto rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--card)] p-1.5 shadow-[var(--lift-2)]",
+              menuOpenedFrom === "switch" && menuMode === "switch"
+                ? "left-2 top-[52px]"
+                : isFullscreen
+                  ? "bottom-[calc(env(safe-area-inset-bottom)+56px)] right-3"
+                  : "bottom-[56px] right-2",
             )}
           >
             {menuMode === "more" ? (
               <>
+                {previousSurface && (
+                  <button
+                    type="button"
+                    data-testid="live-surface-switch-back"
+                    onClick={() => {
+                      resetTransientInputState();
+                      onSelectSurface(previousSurface.surfaceId);
+                    }}
+                    className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
+                  >
+                    <ArrowLeft className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">
+                      {previousSurface.displayName}로 돌아가기
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="live-surface-reload"
+                  onClick={() => {
+                    setMenuMode("none");
+                    handleReconnect();
+                  }}
+                  className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
+                >
+                  <RefreshCw className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate">
+                    {effectiveKind === "chrome" ? "페이지 새로고침" : "스트림 새로고침"}
+                  </span>
+                </button>
+                {!readOnly && !disconnected && !sensitiveRedacted && !deviceLocked && rotateSupported && (
+                  <button
+                    type="button"
+                    data-testid="live-surface-rotate"
+                    aria-pressed={isRotated}
+                    onClick={() => {
+                      setRotatedSurfaceId((prev) =>
+                        prev === activeSurface.surfaceId ? null : activeSurface.surfaceId,
+                      );
+                      setMenuMode("none");
+                    }}
+                    className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
+                  >
+                    <RotateCw className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">화면 회전</span>
+                  </button>
+                )}
+                {!readOnly && !disconnected && !sensitiveRedacted && !deviceLocked && recentsSupported && (
+                  <button
+                    type="button"
+                    data-testid="live-surface-recents"
+                    disabled={!canOperateKeys}
+                    onClick={() => {
+                      if (!canOperateKeys) return;
+                      setMenuMode("none");
+                      if (onRecents) {
+                        onRecents();
+                      } else {
+                        onSwipe({ x: 0.5, y: 0.97 }, { x: 0.5, y: 0.55 });
+                      }
+                    }}
+                    className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)] disabled:cursor-default disabled:text-[var(--fg4)]"
+                  >
+                    <Layers className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">최근 앱</span>
+                  </button>
+                )}
+                {canClaimOrOperate && (
+                  <button
+                    type="button"
+                    data-testid="live-surface-control-toggle"
+                    onClick={() => {
+                      setMenuMode("none");
+                      if (isUserControlling) {
+                        onReleaseControl();
+                      } else {
+                        onClaimControl();
+                      }
+                    }}
+                    className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
+                  >
+                    <ShieldAlert className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">
+                      {isUserControlling ? "돌려주기" : "넘겨받기"}
+                    </span>
+                  </button>
+                )}
                 {showSwitcher && (
                   <button
                     type="button"
@@ -1000,80 +1211,13 @@ export function LiveSurfaceMirrorPanel({
                     <ChevronRight className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
                   </button>
                 )}
-                <button
-                  type="button"
-                  data-testid="live-surface-reload"
-                  onClick={() => {
-                    setMenuMode("none");
-                    handleReconnect();
-                  }}
-                  className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
-                >
-                  <RefreshCw className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
-                  <span className="min-w-0 flex-1 truncate">다시 연결</span>
-                </button>
-                {showBackInMenu && (
-                  <button
-                    type="button"
-                    data-testid="live-surface-menu-back"
-                    disabled={!canOperateKeys}
-                    onClick={() => {
-                      if (!canOperateKeys) return;
-                      setMenuMode("none");
-                      onKey("back");
-                    }}
-                    className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)] disabled:cursor-default disabled:text-[var(--fg4)]"
-                  >
-                    <ArrowLeft className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
-                    <span className="min-w-0 flex-1 truncate">뒤로가기</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  data-testid="live-surface-rotate"
-                  aria-pressed={isRotated}
-                  onClick={() => {
-                    setRotatedSurfaceId((prev) =>
-                      prev === activeSurface.surfaceId ? null : activeSurface.surfaceId,
-                    );
-                    setMenuMode("none");
-                  }}
-                  className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
-                >
-                  <RotateCw className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
-                  <span className="min-w-0 flex-1 truncate">화면 회전</span>
-                </button>
-                {canCapture && (
-                  <button
-                    type="button"
-                    data-testid="live-surface-capture"
-                    onClick={() => {
-                      if (snapshot.frameUrl && onCapture) {
-                        onCapture(snapshot.frameUrl);
-                      }
-                      setMenuMode("none");
-                    }}
-                    className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
-                  >
-                    <Camera className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
-                    <span className="min-w-0 flex-1 truncate">화면 캡처</span>
-                  </button>
-                )}
-                {canClaimOrOperate && textSupported && (
-                  <button
-                    type="button"
-                    data-testid="live-surface-text-toggle"
-                    onClick={() => {
-                      setTextBarOpen(true);
-                      setTextNotice(null);
-                      setMenuMode("none");
-                      if (!isUserControlling) onClaimControl();
-                    }}
-                    className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
-                  >
-                    <Keyboard className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
-                    <span className="min-w-0 flex-1 truncate">글자 입력</span>
-                  </button>
+                {lastFrameTimeText && (
+                  <div className="flex items-center justify-between px-3 py-1.5 text-2xs text-[var(--fg3)]">
+                    <span>마지막 화면</span>
+                    <span data-testid="live-surface-last-frame-at" className="font-mono">
+                      {lastFrameTimeText}
+                    </span>
+                  </div>
                 )}
                 {canPowerOff && (
                   <button
@@ -1083,9 +1227,9 @@ export function LiveSurfaceMirrorPanel({
                       setMenuMode("none");
                       setPowerOffConfirmOpen(true);
                     }}
-                    className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
+                    className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--bad)] hover:bg-[var(--hov)]"
                   >
-                    <Power className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
+                    <Power className="size-4 shrink-0 text-[var(--bad)]" aria-hidden="true" />
                     <span className="min-w-0 flex-1 truncate">실행 화면 종료</span>
                   </button>
                 )}
@@ -1179,6 +1323,9 @@ export function LiveSurfaceMirrorPanel({
 
 function LiveSurfaceActivePanel({
   mode,
+  expanded,
+  canExpand,
+  onToggleExpand,
   surfaces,
   activeSurface,
   connection,
@@ -1189,6 +1336,9 @@ function LiveSurfaceActivePanel({
   onPowerOff,
 }: {
   readonly mode: "docked" | "fullscreen";
+  readonly expanded?: boolean;
+  readonly canExpand?: boolean;
+  readonly onToggleExpand?: () => void;
   readonly surfaces: readonly LiveSurfaceSummary[];
   readonly activeSurface: LiveSurfaceSummary;
   readonly connection: LiveSurfaceConnection;
@@ -1222,6 +1372,9 @@ function LiveSurfaceActivePanel({
   return (
     <LiveSurfaceMirrorPanel
       mode={mode}
+      expanded={expanded}
+      canExpand={canExpand}
+      onToggleExpand={onToggleExpand}
       surfaces={surfaces}
       activeSurface={activeSurface}
       snapshot={snapshot}
@@ -1567,6 +1720,9 @@ export function useLiveSurfaceSession(
 export function LiveSurfaceMirrorHost({
   sessionId,
   mode,
+  expanded = false,
+  canExpand = false,
+  onToggleExpand,
   width,
   minWidth,
   maxWidth,
@@ -1575,6 +1731,9 @@ export function LiveSurfaceMirrorHost({
 }: {
   readonly sessionId: string | undefined;
   readonly mode: "docked" | "fullscreen";
+  readonly expanded?: boolean;
+  readonly canExpand?: boolean;
+  readonly onToggleExpand?: () => void;
   readonly width?: number;
   readonly minWidth?: number;
   readonly maxWidth?: number;
@@ -1804,6 +1963,9 @@ export function LiveSurfaceMirrorHost({
     <LiveSurfaceActivePanel
       key={selectedSurface.surfaceId}
       mode={mode}
+      expanded={expanded}
+      canExpand={canExpand}
+      onToggleExpand={onToggleExpand}
       surfaces={surfaces}
       activeSurface={selectedSurface}
       connection={storeConnection}
