@@ -3675,7 +3675,8 @@ mod tests {
                 .bearer_auth(TEST_TOKEN)
                 .json(&json!({
                     "name": name,
-                    "path": path.display().to_string()
+                    "path": path.display().to_string(),
+                    "projectMode": "coding"
                 }))
                 .send()
                 .await
