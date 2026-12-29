@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -109,10 +110,24 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
     srv.set_test_provider_bin(Some(fake_cli));
     let base = srv.port();
 
+    let mut expected_ids = vec!["claude", "codex", "agy", "grok"];
+    if cfg!(feature = "synthetic-provider") {
+        expected_ids.extend(["synthetic", "synthetic-local"]);
+    }
+    expected_ids.extend(["cursor", "gemini"]);
+    let expected_set: BTreeSet<&str> = expected_ids.iter().copied().collect();
+    assert_eq!(expected_set.len(), expected_ids.len());
+
     let (st, list) = http_req(base, token, Method::GET, "/api/providers", None).await;
     assert_eq!(st, StatusCode::OK);
     let providers = list["providers"].as_array().expect("providers array");
-    assert_eq!(providers.len(), 5);
+    let mut actual_set = BTreeSet::new();
+    for provider in providers {
+        let id = provider["id"].as_str().expect("provider id");
+        assert!(actual_set.insert(id), "duplicate provider id: {id}");
+    }
+    assert_eq!(providers.len(), expected_ids.len());
+    assert_eq!(actual_set, expected_set);
     assert!(
         providers
             .iter()
@@ -307,16 +322,13 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
         "/api/settings",
         Some(json!({
             "providers": {
-                "disabled": ["claude", "codex", "agy", "cursor", "gemini"]
+                "disabled": expected_ids
             }
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(
-        all_off["providers"]["disabled"],
-        json!(["claude", "codex", "agy", "cursor", "gemini"])
-    );
+    assert_eq!(all_off["providers"]["disabled"], json!(expected_ids));
 
     let (st, all_blocked) = http_req(
         base,
