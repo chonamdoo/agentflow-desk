@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { useRef, useState } from "react";
+import { useIsCoarsePointer } from "@/components/nara/nara-question-dock";
 import { Badge, Button } from "@/components/ui/design-system";
 import {
   Dialog,
@@ -29,6 +30,7 @@ import { useLiveConnectionLost } from "@/lib/live-connection";
 import { snapshotKey, useOptionalSnapshotData } from "@/lib/queries";
 import { updatesKey } from "@/lib/updates";
 import { cn } from "@/lib/utils";
+import { useViewport } from "@/lib/viewport";
 import { useBrowserOnline, useUpdateNoticeStore } from "@/lib/web-update-policy";
 import { useConnectionStore } from "@/stores/connection";
 import {
@@ -160,6 +162,12 @@ function useReinstallAfRoot() {
   });
 }
 
+export function useCliUpdateSummaryOnly() {
+  const { phone } = useViewport();
+  const touch = useIsCoarsePointer();
+  return phone || touch;
+}
+
 export function ProviderCliUpdateRow({
   providerId,
   providerLabel,
@@ -217,9 +225,23 @@ export function ProviderCliUpdateRow({
   const triggerLockRef = useRef(false);
   const toggleLockRef = useRef(false);
 
+  const summaryOnly = useCliUpdateSummaryOnly();
+  const isSameHost = activeHostKey === null || activeHostKey === hostKey;
+  if (
+    (confirmInstallOpen || consentOpen) &&
+    (summaryOnly ||
+      !hostAvailable ||
+      !isSameHost ||
+      viewOnly ||
+      !enabled ||
+      data?.installed === false)
+  ) {
+    setConfirmInstallOpen(false);
+    setConsentOpen(false);
+  }
+
   if (!enabled || data?.installed === false) return null;
 
-  const isSameHost = activeHostKey === null || activeHostKey === hostKey;
   const itemKey = `${hostKey}|cli:${providerId.trim().toLowerCase()}`;
   const isUpdating = data?.state === "updating" || triggerMutation.isPending;
   const lastUpdate = data?.lastUpdate ?? null;
@@ -346,6 +368,75 @@ export function ProviderCliUpdateRow({
   };
 
   const displayName = providerLabel ?? providerId;
+  const summary = (
+    <div className="t-2xs flex flex-wrap items-center gap-[var(--s2u)] text-foreground">
+      <span className="font-medium">{showHeaderTitle ? `${displayName} CLI` : "CLI 업데이트"}</span>
+      {data?.currentVersion ? (
+        <span
+          className="font-mono text-muted-foreground"
+          data-testid={`provider-cli-current-version-${providerId}`}
+        >
+          {data.currentVersion}
+        </span>
+      ) : null}
+      {data ? (
+        !serverLookupSupported ? (
+          <span className="ink3" data-testid={`provider-cli-lookup-unsupported-${providerId}`}>
+            최신 버전 조회 미지원
+          </span>
+        ) : checkStatus === "unavailable" ? (
+          <span className="ink3" data-testid={`provider-cli-latest-unknown-${providerId}`}>
+            {checkStatusLabel(checkStatus, data.latestVersion)}
+          </span>
+        ) : (
+          <Badge
+            tone={checkStatusTone(checkStatus)}
+            data-testid={`provider-cli-check-status-${providerId}`}
+          >
+            {checkStatusLabel(checkStatus, data.latestVersion)}
+          </Badge>
+        )
+      ) : null}
+      {isUpdating ? (
+        <Badge tone="idle" data-testid={`provider-cli-updating-badge-${providerId}`}>
+          업데이트 중…
+        </Badge>
+      ) : lastUpdate ? (
+        <Badge
+          tone={outcomeTone(lastUpdate.outcome)}
+          data-testid={`provider-cli-outcome-badge-${providerId}`}
+        >
+          {outcomeLabel(lastUpdate.outcome)}
+        </Badge>
+      ) : null}
+    </div>
+  );
+
+  if (summaryOnly) {
+    return (
+      <div
+        className="min-w-0 space-y-[var(--s1_5u)] py-[var(--s3u)]"
+        data-check={`${providerId}-cli-update`}
+        data-testid={`provider-cli-update-row-${providerId}`}
+      >
+        {!hostAvailable || !isSameHost || loadError || !data ? (
+          <span className="t-2xs text-muted-foreground">
+            {displayName} CLI ·{" "}
+            {hostAvailable && isSameHost && !loadError ? "확인 중…" : "연결 후 다시 확인하세요"}
+          </span>
+        ) : (
+          <>
+            {summary}
+            {autoUpdateAvailable && (
+              <span className="t-2xs text-muted-foreground">
+                자동 업데이트 {autoEnabled ? "켜짐" : "꺼짐"}
+              </span>
+            )}
+          </>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -369,49 +460,7 @@ export function ProviderCliUpdateRow({
         )}
       </span>
       <div className="min-w-0 flex-1 space-y-[var(--s1_5u)]">
-        <div className="t-2xs flex flex-wrap items-center gap-[var(--s2u)] text-foreground">
-          <span className="font-medium">
-            {showHeaderTitle ? `${displayName} CLI` : "CLI 업데이트"}
-          </span>
-          {data?.currentVersion ? (
-            <span
-              className="font-mono text-muted-foreground"
-              data-testid={`provider-cli-current-version-${providerId}`}
-            >
-              {data.currentVersion}
-            </span>
-          ) : null}
-          {data ? (
-            !serverLookupSupported ? (
-              <span className="ink3" data-testid={`provider-cli-lookup-unsupported-${providerId}`}>
-                최신 버전 조회 미지원
-              </span>
-            ) : checkStatus === "unavailable" ? (
-              <span className="ink3" data-testid={`provider-cli-latest-unknown-${providerId}`}>
-                {checkStatusLabel(checkStatus, data.latestVersion)}
-              </span>
-            ) : (
-              <Badge
-                tone={checkStatusTone(checkStatus)}
-                data-testid={`provider-cli-check-status-${providerId}`}
-              >
-                {checkStatusLabel(checkStatus, data.latestVersion)}
-              </Badge>
-            )
-          ) : null}
-          {isUpdating ? (
-            <Badge tone="idle" data-testid={`provider-cli-updating-badge-${providerId}`}>
-              업데이트 중…
-            </Badge>
-          ) : lastUpdate ? (
-            <Badge
-              tone={outcomeTone(lastUpdate.outcome)}
-              data-testid={`provider-cli-outcome-badge-${providerId}`}
-            >
-              {outcomeLabel(lastUpdate.outcome)}
-            </Badge>
-          ) : null}
-        </div>
+        {summary}
 
         {methodText || checkedAtText || data?.executablePath ? (
           <div

@@ -153,6 +153,21 @@ describe("ProviderCliUpdateRow", () => {
     fireEvent.click(btn);
     expect(triggerProviderCliUpdate).not.toHaveBeenCalled();
 
+    const dialog = "provider-cli-confirm-install-dialog-claude";
+    expect(await screen.findByTestId(dialog)).toBeTruthy();
+    try {
+      vi.stubGlobal("innerWidth", 344);
+      fireEvent(window, new Event("resize"));
+      expect(screen.queryByTestId(dialog)).toBeNull();
+      expect(screen.queryByTestId("provider-cli-update-btn-claude")).toBeNull();
+      expect(screen.getByTestId("provider-cli-current-version-claude").textContent).toBe("1.0.0");
+    } finally {
+      vi.unstubAllGlobals();
+      fireEvent(window, new Event("resize"));
+    }
+    expect(screen.queryByTestId(dialog)).toBeNull();
+    expect(triggerProviderCliUpdate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("provider-cli-update-btn-claude"));
     const confirmBtn = await screen.findByTestId("provider-cli-confirm-install-confirm-claude");
     fireEvent.click(confirmBtn);
     fireEvent.click(confirmBtn);

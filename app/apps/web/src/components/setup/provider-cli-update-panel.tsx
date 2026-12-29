@@ -4,11 +4,15 @@ import {
   AUTO_UPDATE_CONSENT_SUMMARY,
   deduplicateCliUpdateProviders,
 } from "@/components/setup/provider-cli-update-model";
-import { ProviderCliUpdateRow } from "@/components/setup/provider-cli-update-row";
+import {
+  ProviderCliUpdateRow,
+  useCliUpdateSummaryOnly,
+} from "@/components/setup/provider-cli-update-row";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useOptionalSnapshotData, useSetupStatus, useSnapshotData } from "@/lib/queries";
 
 export function ProviderCliUpdatePanel() {
+  const summaryOnly = useCliUpdateSummaryOnly();
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const registered = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
@@ -48,14 +52,20 @@ export function ProviderCliUpdatePanel() {
     <div data-testid="provider-cli-updates-panel" className="space-y-[var(--s4u)]">
       <SettingsSection
         title="제공자 CLI 업데이트"
-        description="Nara 앱 자체 업데이트와 별도로, 이 컴퓨터에 설치된 제공자 CLI 버전을 확인하고 갱신합니다. 같은 설치 경로에 계정이 여럿 있어도 설정은 하나만 적용됩니다."
+        description={
+          summaryOnly
+            ? "연결한 컴퓨터에 설치된 CLI 버전과 상태를 확인하세요."
+            : "Nara 앱 자체 업데이트와 별도로, 이 컴퓨터에 설치된 제공자 CLI 버전을 확인하고 갱신합니다. 같은 설치 경로에 계정이 여럿 있어도 설정은 하나만 적용됩니다."
+        }
         testId="provider-cli-updates-section"
       >
         <div className="space-y-[var(--s2u)] px-[var(--s4u)] py-[var(--s3u)]">
           <div className="t-2xs text-muted-foreground">
-            {autoUpdateAvailable
-              ? `${AUTO_UPDATE_CONSENT_SUMMARY} ${AUTO_UPDATE_CONSENT_RETRY_NOTE}`
-              : "자동 업데이트 기능이 열리기 전에는 수동 업데이트만 사용할 수 있습니다. 상태 조회만으로는 설치를 실행하지 않습니다."}
+            {summaryOnly
+              ? "설치와 자동 업데이트 설정은 연결한 컴퓨터에서 관리하세요."
+              : autoUpdateAvailable
+                ? `${AUTO_UPDATE_CONSENT_SUMMARY} ${AUTO_UPDATE_CONSENT_RETRY_NOTE}`
+                : "자동 업데이트 기능이 열리기 전에는 수동 업데이트만 사용할 수 있습니다. 상태 조회만으로는 설치를 실행하지 않습니다."}
           </div>
           {!cliUpdateAvailable ? (
             <div
