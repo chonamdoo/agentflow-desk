@@ -153,12 +153,15 @@ export async function updateSessionFlow(
 export async function listSessionArtifacts(
   sessionId: string,
   origin: string = serverOrigin,
+  signal?: AbortSignal,
 ): Promise<Artifact[]> {
   const params = new URLSearchParams({ sessionId, origin: "turn" });
   const res = await fetch(`${origin}/api/artifacts?${params.toString()}`, {
     credentials: "include",
+    signal,
+    cache: "no-store",
   });
-  if (res.status === 401) {
+  if (res.status === 401 && !signal?.aborted) {
     useConnectionStore.getState().setAuth("unauthorized");
   }
   if (!res.ok) {

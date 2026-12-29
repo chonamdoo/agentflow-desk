@@ -57,6 +57,16 @@ export function groupHtmlArtifactsByItem(
   return grouped.size === 0 ? EMPTY_HTML_ARTIFACTS : grouped;
 }
 
+class ArtifactHtmlPreviewError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ArtifactHtmlPreviewError";
+  }
+}
+
 export async function fetchArtifactHtmlPreview(
   artifactId: string,
   sessionId: string,
@@ -81,10 +91,10 @@ export async function fetchArtifactHtmlPreview(
     if (!signal?.aborted) {
       useConnectionStore.getState().setAuth("unauthorized");
     }
-    throw new Error("unauthorized");
+    throw new ArtifactHtmlPreviewError(401, "unauthorized");
   }
   if (!res.ok) {
-    throw new Error(`html_preview_http_${res.status}`);
+    throw new ArtifactHtmlPreviewError(res.status, `html_preview_http_${res.status}`);
   }
   const raw: unknown = await res.json().catch(() => null);
   const parsed = ArtifactHtmlPreviewSchema.safeParse(raw);
@@ -112,20 +122,88 @@ function useActiveQueryClient(): QueryClient {
 function useHtmlPreviewScope(origin: string) {
   const auth = useConnectionStore((s) => s.auth);
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
-  const accountScope = useConnectionStore((s) => s.draftScope?.accountScope ?? s.accountScope);
-  const deviceId = useConnectionStore((s) => s.draftScope?.deviceId ?? null);
-  const [authState, setAuthState] = useState({
+  const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
+  const draftScope = useConnectionStore((s) => s.draftScope);
+  const storeAccountScope = useConnectionStore((s) => s.accountScope);
+
+  const liveAccountScope = draftScope?.accountScope ?? storeAccountScope;
+  const liveDeviceId = draftScope?.deviceId ?? null;
+  const liveHostEnvironmentId = draftScope?.hostEnvironmentId ?? null;
+
+  const [scopeState, setScopeState] = useState(() => ({
     wasUnauthorized: auth === "unauthorized",
     epoch: 0,
-  });
-  if (auth === "unauthorized" && !authState.wasUnauthorized) {
-    setAuthState({ wasUnauthorized: true, epoch: authState.epoch + 1 });
-  } else if (auth !== "unauthorized" && authState.wasUnauthorized) {
-    setAuthState({ wasUnauthorized: false, epoch: authState.epoch });
+    confirmedOrigin: origin,
+    confirmedHostInstanceId: hostInstanceId,
+    confirmedAccountScope: liveAccountScope,
+    confirmedDeviceId: liveDeviceId,
+    confirmedHostEnvironmentId: liveHostEnvironmentId,
+  }));
+
+  const holdConfirmedScope =
+    auth === "ok" &&
+    checkingDrafts &&
+    scopeState.confirmedOrigin === origin &&
+    scopeState.confirmedHostInstanceId === hostInstanceId;
+
+  const effectiveAccountScope = holdConfirmedScope
+    ? scopeState.confirmedAccountScope
+    : liveAccountScope;
+  const effectiveDeviceId = holdConfirmedScope ? scopeState.confirmedDeviceId : liveDeviceId;
+  const effectiveHostEnvironmentId = holdConfirmedScope
+    ? scopeState.confirmedHostEnvironmentId
+    : liveHostEnvironmentId;
+
+  if (auth === "unauthorized" && !scopeState.wasUnauthorized) {
+    setScopeState({
+      wasUnauthorized: true,
+      epoch: scopeState.epoch + 1,
+      confirmedOrigin: origin,
+      confirmedHostInstanceId: hostInstanceId,
+      confirmedAccountScope: liveAccountScope,
+      confirmedDeviceId: liveDeviceId,
+      confirmedHostEnvironmentId: liveHostEnvironmentId,
+    });
+  } else if (auth !== "unauthorized") {
+    const needsUpdate =
+      scopeState.wasUnauthorized ||
+      (!holdConfirmedScope &&
+        (scopeState.confirmedOrigin !== origin ||
+          scopeState.confirmedHostInstanceId !== hostInstanceId ||
+          scopeState.confirmedAccountScope !== liveAccountScope ||
+          scopeState.confirmedDeviceId !== liveDeviceId ||
+          scopeState.confirmedHostEnvironmentId !== liveHostEnvironmentId));
+    if (needsUpdate) {
+      setScopeState({
+        wasUnauthorized: false,
+        epoch: scopeState.epoch,
+        confirmedOrigin: origin,
+        confirmedHostInstanceId: hostInstanceId,
+        confirmedAccountScope: liveAccountScope,
+        confirmedDeviceId: liveDeviceId,
+        confirmedHostEnvironmentId: liveHostEnvironmentId,
+      });
+    }
   }
+
   const hostScopeKey = useMemo(
-    () => JSON.stringify([origin, hostInstanceId, accountScope, deviceId, authState.epoch]),
-    [origin, hostInstanceId, accountScope, deviceId, authState.epoch],
+    () =>
+      JSON.stringify([
+        origin,
+        hostInstanceId,
+        effectiveHostEnvironmentId,
+        effectiveAccountScope,
+        effectiveDeviceId,
+        scopeState.epoch,
+      ]),
+    [
+      origin,
+      hostInstanceId,
+      effectiveHostEnvironmentId,
+      effectiveAccountScope,
+      effectiveDeviceId,
+      scopeState.epoch,
+    ],
   );
   return { auth, hostScopeKey };
 }
@@ -143,7 +221,7 @@ export function useSessionHtmlArtifacts(
   const query = useQuery(
     {
       queryKey: [...sessionArtifactsKey(sessionId), hostScopeKey] as const,
-      queryFn: () => listSessionArtifacts(sessionId, origin),
+      queryFn: ({ signal }) => listSessionArtifacts(sessionId, origin, signal),
       enabled,
       staleTime: 10_000,
       gcTime: 0,
@@ -199,13 +277,20 @@ function SessionArtifactHtmlCard({
 
   if (!enabled) return null;
   if (query.isError) {
+    const tooLarge = query.error instanceof ArtifactHtmlPreviewError && query.error.status === 413;
     return (
       <p
         data-testid="session-html-artifact-error"
         role="status"
         className="mt-(--s3u) max-w-[540px] rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s2)] px-(--s3u) py-(--s2u) text-[length:var(--t-2xs)] text-[var(--fg3)]"
       >
-        {ko ? "HTML 결과를 불러오지 못했어요." : "Could not load the HTML result."}
+        {tooLarge
+          ? ko
+            ? "파일이 커서 미리 볼 수 없어요. 결과 탭에서 원문을 받으세요."
+            : "This HTML file is too large to preview. Download the original from the Results tab."
+          : ko
+            ? "HTML 결과를 불러오지 못했어요."
+            : "Could not load the HTML result."}
       </p>
     );
   }

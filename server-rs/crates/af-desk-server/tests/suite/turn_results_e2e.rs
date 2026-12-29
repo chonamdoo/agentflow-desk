@@ -615,15 +615,21 @@ async fn turn_results_end_to_end() {
         );
     }
 
-    let (st_again, alpha_again) = harness
-        .call_as(
-            TEST_TOKEN,
-            Method::GET,
-            &format!("/api/artifacts?sessionId={alpha_sid}&origin=turn"),
-            None,
-        )
-        .await;
+    let (st_again, headers_again, raw_again) = http_bytes_with_headers(
+        harness.port(),
+        TEST_TOKEN,
+        Method::GET,
+        &format!("/api/artifacts?sessionId={alpha_sid}&origin=turn"),
+    )
+    .await;
     assert_eq!(st_again, StatusCode::OK);
+    assert_eq!(
+        headers_again
+            .get(http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let alpha_again: Value = serde_json::from_slice(&raw_again).expect("list json");
     assert_eq!(alpha_again, Value::Array(alpha_list.clone()));
 
     for bad_query in ["origin=bogus", "origin=", "origin=%20"] {

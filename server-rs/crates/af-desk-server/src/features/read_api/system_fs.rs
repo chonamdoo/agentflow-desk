@@ -545,12 +545,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 .collect::<Vec<_>>())
         })
         .await;
-        return Some(match res {
+        return Some(with_no_store(match res {
             Ok(enriched) => {
                 json_response_opts(StatusCode::OK, &enriched, ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, ctx),
-        });
+        }));
     }
 
     if let Some(rest) = path.strip_prefix("/artifacts/") {

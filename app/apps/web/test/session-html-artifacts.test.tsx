@@ -8,7 +8,7 @@ import {
   isAttributedHtmlTurnArtifact,
 } from "@/components/thread/session-html-artifacts";
 import { Transcript } from "@/components/thread/transcript";
-import { sessionArtifactsKey } from "@/components/workbench/overview-api";
+import { listSessionArtifacts, sessionArtifactsKey } from "@/components/workbench/overview-api";
 import { ClientProvider } from "@/lib/api";
 import { createHttpClient } from "@/lib/api/http-client";
 import type { TranscriptState } from "@/lib/transcript/reducer";
@@ -155,6 +155,7 @@ beforeEach(() => {
     hostInstanceId: "host-a",
     accountScope: "acct-a",
     draftScope: null,
+    checkingDrafts: false,
   });
 });
 
@@ -174,6 +175,7 @@ afterEach(() => {
     hostInstanceId: initialConn.hostInstanceId,
     accountScope: initialConn.accountScope,
     draftScope: initialConn.draftScope,
+    checkingDrafts: initialConn.checkingDrafts,
   });
 });
 
@@ -455,5 +457,185 @@ describe("session HTML result attribution and preview cards", () => {
       expect(screen.getByTestId("html-result-card")).toBeTruthy();
       expect(screen.getByText("live.html")).toBeTruthy();
     });
+  });
+
+  it("renders HTML result card for cancelled empty assistant_message items", async () => {
+    const artifacts = [
+      makeArtifact({ id: ART_1, itemId: "interrupted-files:turn-1", name: "partial.html" }),
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes("/api/artifacts?")) return jsonRes(artifacts);
+        if (url.includes("view=html-preview")) {
+          return jsonRes(PREVIEW_PAYLOAD(ART_1, "s1", "interrupted-files:turn-1", "partial.html"));
+        }
+        return jsonRes({}, 404);
+      }),
+    );
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createHttpClient("http://127.0.0.1:4318");
+    const transcript = makeTranscript("s1", "t1", [
+      {
+        id: "interrupted-files:turn-1",
+        kind: "assistant_message",
+        status: "cancelled",
+        text: "",
+      },
+    ]);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <Transcript transcript={transcript} sessionId="s1" threadId="t1" />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("html-result-card")).toBeTruthy();
+      expect(screen.getByText("partial.html")).toBeTruthy();
+    });
+  });
+
+  it("keeps expanded card and raw view during reconnect draft check, then clears on hostEnvironmentId change", async () => {
+    const artifacts = [makeArtifact({ id: ART_1, itemId: "m1", name: "one.html" })];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/api/artifacts?")) return jsonRes(artifacts);
+      if (url.includes("view=html-preview")) {
+        return jsonRes(PREVIEW_PAYLOAD(ART_1, "s1", "m1", "one.html"));
+      }
+      return jsonRes({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    act(() => {
+      useConnectionStore.setState({
+        auth: "ok",
+        hostInstanceId: "host-a",
+        checkingDrafts: false,
+        draftScope: {
+          origin: "http://127.0.0.1:4318",
+          hostEnvironmentId: "env-a",
+          accountScope: "acct-a",
+          deviceId: "dev-a",
+        },
+      });
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createHttpClient("http://127.0.0.1:4318");
+    const transcript = makeTranscript("s1", "t1", [
+      { id: "m1", kind: "assistant_message", status: "completed", text: "첫 결과" },
+    ]);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <Transcript transcript={transcript} sessionId="s1" threadId="t1" />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("html-result-card")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("html-result-mode-raw"));
+    fireEvent.click(screen.getByTestId("html-result-expand-btn"));
+    expect(screen.getByTestId("html-result-dialog")).toBeTruthy();
+    expect(screen.getByTestId("html-result-raw-expanded")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
+    });
+    expect(screen.getByTestId("html-result-dialog")).toBeTruthy();
+    expect(screen.getByTestId("html-result-raw-expanded")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.setState({
+        checkingDrafts: false,
+        draftScope: {
+          origin: "http://127.0.0.1:4318",
+          hostEnvironmentId: "env-a",
+          accountScope: "acct-a",
+          deviceId: "dev-a",
+        },
+      });
+    });
+    expect(screen.getByTestId("html-result-dialog")).toBeTruthy();
+    expect(screen.getByTestId("html-result-raw-expanded")).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.setState({
+        draftScope: {
+          origin: "http://127.0.0.1:4318",
+          hostEnvironmentId: "env-b",
+          accountScope: "acct-a",
+          deviceId: "dev-a",
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("html-result-dialog")).toBeNull();
+    });
+  });
+
+  it("ignores late 401 from aborted listSessionArtifacts and uses no-store", async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      expect(init?.cache).toBe("no-store");
+      expect(init?.signal).toBe(controller.signal);
+      controller.abort();
+      return jsonRes({ error: { code: "unauthorized", message: "expired" } }, 401);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      listSessionArtifacts("s1", "http://127.0.0.1:4318", controller.signal),
+    ).rejects.toThrow();
+    expect(useConnectionStore.getState().auth).toBe("ok");
+  });
+
+  it("shows a dedicated message for 413 preview_too_large without leaking rawSource", async () => {
+    const artifacts = [makeArtifact({ id: ART_1, itemId: "m1", name: "huge.html" })];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes("/api/artifacts?")) return jsonRes(artifacts);
+        if (url.includes("view=html-preview")) {
+          return jsonRes(
+            { error: { code: "preview_too_large", message: "too large" }, rawSource: RAW_HTML },
+            413,
+          );
+        }
+        return jsonRes({}, 404);
+      }),
+    );
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createHttpClient("http://127.0.0.1:4318");
+    const transcript = makeTranscript("s1", "t1", [
+      { id: "m1", kind: "assistant_message", status: "completed", text: "큰 파일" },
+    ]);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <Transcript transcript={transcript} sessionId="s1" threadId="t1" />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("session-html-artifact-error").textContent).toBe(
+        "파일이 커서 미리 볼 수 없어요. 결과 탭에서 원문을 받으세요.",
+      );
+    });
+    expect(screen.queryByTestId("html-result-card")).toBeNull();
+    expect(document.body.textContent).not.toContain("<script>alert(1)</script>");
   });
 });

@@ -78,7 +78,11 @@ function isWork(item: Item): item is WorkStep {
  * - follow-ups are not rows (they render as chips above the composer);
  * - a finished turn gets a slim footer, the running turn a "working" row.
  */
-export function buildTimeline(state: TranscriptState, threadId: string): TimelineRow[] {
+export function buildTimeline(
+  state: TranscriptState,
+  threadId: string,
+  keepEmptyAssistantIds?: ReadonlySet<string>,
+): TimelineRow[] {
   const entries = threadItems(state, threadId);
   const rows: TimelineRow[] = [];
   let group: { turnId: string; entries: WorkStep[]; firstId: string } | null = null;
@@ -181,7 +185,8 @@ export function buildTimeline(state: TranscriptState, threadId: string): Timelin
     if (
       item.kind === "assistant_message" &&
       item.status !== "in_progress" &&
-      item.text.trim().length === 0
+      item.text.trim().length === 0 &&
+      !keepEmptyAssistantIds?.has(item.id)
     ) {
       continue;
     }
