@@ -35648,12 +35648,12 @@ mod tests {
         assert_eq!(normalize_session_title("결제 오류 수정"), "결제 오류 수정");
         assert_eq!(SIDEBAR_WIDTH_PX, 260.0);
         let metrics = &crate::theme::SHELL_METRICS;
-        assert_eq!(metrics.top_bar_height(640.), 64.);
-        assert_eq!(metrics.top_bar_height(900.), 58.);
+        assert_eq!(metrics.top_bar_height(640.), 48.);
+        assert_eq!(metrics.top_bar_height(900.), 52.);
         assert_eq!(metrics.home_logo_size(640.), 46.);
         assert_eq!(metrics.home_logo_size(900.), 52.);
-        assert_eq!(metrics.header_height, 60.);
-        assert_eq!(metrics.sidebar.logo, 30.);
+        assert_eq!(metrics.header_height, 52.);
+        assert_eq!(metrics.sidebar.logo, 24.);
         assert_eq!(STATUS_BAR_HEIGHT_PX, 30.0);
     }
 

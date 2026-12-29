@@ -452,11 +452,7 @@ internal fun WorkspaceScreen(
                                         .ifBlank { null }
                                     else -> entry.projectName
                                 }
-                                val trailing = when {
-                                    entry.needsYou -> "확인 필요"
-                                    entry.isRunning -> entry.session.statusLabelKo
-                                    else -> null
-                                }
+                                val trailing = if (entry.needsYou) "확인 필요" else null
                                 val rowState = when {
                                     entry.needsYou -> NaraLoadState.WAITING
                                     entry.isRunning -> NaraLoadState.RUNNING
@@ -536,7 +532,7 @@ internal fun WorkspaceScreen(
                                 pinned = item.session.isPinned,
                                 pinEnabled = writable && !busy && isPinEligible(item.session),
                                 showPinButton = isPinEligible(item.session),
-                                trailing = item.session.statusLabelKo,
+                                trailing = null,
                                 state = NaraLoadState.RUNNING,
                                 onOpen = { onSession(item.session.sessionId, item.project.name) },
                                 onTogglePin = { togglePin(item.session) },
@@ -826,7 +822,7 @@ internal fun WorkspaceScreen(
                                         DsCard {
                                             PinnedSessionListRow(
                                                 title = session.displayTitle,
-                                                subtitle = listOfNotNull(session.provider, session.model, session.statusLabelKo).joinToString(" · "),
+                                                subtitle = listOfNotNull(session.provider, session.model).joinToString(" · ").ifBlank { null },
                                                 pinned = session.isPinned,
                                                 pinEnabled = writable && !busy && isPinEligible(session),
                                                 showPinButton = isPinEligible(session),
@@ -860,7 +856,7 @@ internal fun WorkspaceScreen(
                                     DsCard {
                                         PinnedSessionListRow(
                                             title = session.displayTitle,
-                                            subtitle = listOfNotNull(session.provider, session.model, session.statusLabelKo).joinToString(" · "),
+                                            subtitle = listOfNotNull(session.provider, session.model).joinToString(" · ").ifBlank { null },
                                             pinned = session.isPinned,
                                             pinEnabled = writable && !busy && isPinEligible(session),
                                             showPinButton = isPinEligible(session),

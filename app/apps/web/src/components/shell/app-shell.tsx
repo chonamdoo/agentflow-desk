@@ -38,7 +38,7 @@ import { visitedConversation } from "@/lib/last-conversation";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSession, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { resolveResponsiveSnapshot } from "@/lib/responsive-tier";
-import { hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
+import { hasOverviewPanel, hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import {
   focusParentAfterSheet,
@@ -382,8 +382,11 @@ function Workspace() {
   const hasChild = Boolean(sideChatParentId && layout.childThread?.sessionId === sideChatParentId);
   const hasSessionDock =
     hasWorkbench || (Boolean(params.sessionId) && hasSessionPanel(currentSession));
+  const hasDockPanel = Boolean(sideChatParentId && (hasSessionDock || hasSideChat || hasChild));
   const panel =
-    sideChatParentId && (hasSessionDock || hasSideChat || hasChild) ? sideChatParentId : null;
+    sideChatParentId && (hasDockPanel || hasOverviewPanel(currentSession ?? projectChat))
+      ? sideChatParentId
+      : null;
   const {
     sidebarWidth,
     autoCollapseSidebarForMirror,
@@ -424,9 +427,13 @@ function Workspace() {
   const effectiveBottomChrome =
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
   const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
-  const inlineDockOpen = Boolean(panel && rightPanelLayout.mode === "inline" && layout.rightOpen);
+  const inlineDockOpen = Boolean(
+    hasDockPanel && rightPanelLayout.mode === "inline" && layout.rightOpen,
+  );
   const fullscreenLiveMirrorOpen = liveMirrorActive && liveMirrorLayout.mode === "fullscreen";
-  const showRightStack = Boolean(panel && !inlineDockOpen && !viewport.phone);
+  const showRightStack = Boolean(
+    panel && !inlineDockOpen && !viewport.phone && (hasDockPanel || layout.rightOpen),
+  );
   const rightOverviewVisible = Boolean(showRightStack && responsive.showRightOverview);
   const syncAutoCollapsedRef = useCallback(
     (node: HTMLDivElement | null) => {
@@ -653,7 +660,7 @@ function Workspace() {
             liveMirrorLayout.mode === "docked" ? () => setLiveMirrorWidth(null) : undefined
           }
         />
-        {panel && rightPanelLayout.mode === "inline" && layout.rightOpen && (
+        {hasDockPanel && rightPanelLayout.mode === "inline" && layout.rightOpen && (
           <>
             <ResizeHandle
               label="Resize panel"

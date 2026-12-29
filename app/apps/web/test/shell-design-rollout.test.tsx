@@ -472,7 +472,8 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(screen.queryByTestId("sidebar-channels")).toBeNull();
     expect(screen.queryByTestId("sidebar-toggle-orchestrator")).toBeNull();
     expect(screen.queryByTestId("af-global-hold-button")).toBeNull();
-    expect(screen.getByTestId("statusbar-stop-trigger")).toBeTruthy();
+    expect(screen.queryByTestId("statusbar-stop-trigger")).toBeNull();
+    expect(screen.queryByTestId("sidebar-status-filter")).toBeNull();
     expect(screen.getByTestId("sidebar-tools-btn")).toBeTruthy();
     expect(screen.getByTestId("sidebar-usage-btn")).toBeTruthy();
   });
