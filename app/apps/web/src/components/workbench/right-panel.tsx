@@ -1,8 +1,9 @@
-import type { DiffScope, SessionWorkItemStatus } from "@codeden/contracts";
+import type { DiffScope } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import {
   Bot,
   FileDiff,
+  FileOutput,
   Files,
   GitPullRequest,
   Globe,
@@ -13,12 +14,16 @@ import {
   PictureInPicture2,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useLiveSurfaceSession } from "@/components/live-surface/live-surface-mirror";
 import {
   NaraDock,
+  NaraFlow,
   NaraOverviewCard,
+  type NaraOverviewRow,
   type NaraOverviewSection,
   NaraPip,
   NaraPipStrip,
+  NaraProviderMark,
   NaraRightStack,
   useNaraPipStore,
 } from "@/components/nara";
@@ -32,7 +37,7 @@ import { resolveHostPressureKind } from "@/lib/host-resources";
 import { useI18n } from "@/lib/i18n";
 import { useLivePollInterval } from "@/lib/live-poll";
 import { useClientDisconnected } from "@/lib/offline-guard";
-import { useSession, useSessionLookup } from "@/lib/queries";
+import { useProject, useSession, useSessionLookup } from "@/lib/queries";
 import { NARA_TIER_BREAKPOINTS } from "@/lib/responsive-tier";
 import { hasRightPanel, hasSessionPanel, isNotGitRepo } from "@/lib/session-workspace";
 import { useSideChatClosedNote, useToggleRightPanel } from "@/lib/side-chat";
@@ -41,10 +46,20 @@ import { useWindowWidth } from "@/lib/viewport";
 import { useConnectionStore } from "@/stores/connection";
 import { useShownHostResources } from "@/stores/host-alert-mute";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
+import { ArtifactsPanel } from "./artifacts-panel";
 import { BrowserPanel } from "./browser-panel";
 import { ChildThreadPanel } from "./child-thread-panel";
 import { DetailsPanel } from "./details-panel";
+import { FlowDetailDialog } from "./flow-detail-dialog";
 import { GitHubPanel } from "./github-panel";
+import {
+  getSessionFlow,
+  isDefaultHumanFlowName,
+  listSessionArtifacts,
+  mapFlowStatusToState,
+  sessionArtifactsKey,
+  sessionFlowKey,
+} from "./overview-api";
 import { SideChatPanel } from "./side-chat-panel";
 import { listSessionWorkItems, sessionWorkItemsKey } from "./work-items-api";
 import { WorkItemsPanel } from "./work-items-panel";
@@ -144,25 +159,6 @@ function formatOverviewGitStatus(status: string, lang: "ko" | "en"): string {
   return mapped ? mapped[lang] : status;
 }
 
-function workItemStatusLabel(
-  status: SessionWorkItemStatus,
-  lang: "ko" | "en",
-  openLabel: string,
-): string {
-  switch (status) {
-    case "open":
-      return openLabel;
-    case "in_progress":
-      return lang === "ko" ? "진행 중" : "In progress";
-    case "blocked":
-      return lang === "ko" ? "차단됨" : "Blocked";
-    case "verified_done":
-      return lang === "ko" ? "검증 완료" : "Verified done";
-    case "dropped_by_user":
-      return lang === "ko" ? "사용자 철회" : "Dropped by user";
-  }
-}
-
 function splitFileLabel(path: string): { label: string; meta?: string } {
   const parts = path.split(/[\\/]/);
   const label = parts.at(-1) ?? path;
@@ -179,13 +175,15 @@ export function SessionRightStack({
   showOverview?: boolean;
   className?: string;
 }) {
-  const { t, lang } = useI18n();
+  const { lang } = useI18n();
   const locale = lang === "ko" ? "ko" : "en";
   const client = useClient();
   const session = useSession(sessionId);
+  const project = useProject(session?.projectId);
   const hasWorkbench = hasRightPanel(session);
   const openRightTab = useLayoutStore((s) => s.openRightTab);
   const offline = useClientDisconnected();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
   const hostResources = useShownHostResources();
   const hostServers = useConnectionStore((s) => s.hostServers);
   const hostServersLoaded = useConnectionStore((s) => s.hostServersLoaded);
@@ -195,12 +193,40 @@ export function SessionRightStack({
   const togglePipCollapsed = useNaraPipStore((s) => s.toggleCollapsed);
   const togglePipWide = useNaraPipStore((s) => s.toggleWide);
   const clearPip = useNaraPipStore((s) => s.clearPip);
+  const [flowDialogOpen, setFlowDialogOpen] = useState(false);
+  const [prevSessionId, setPrevSessionId] = useState(sessionId);
+  if (prevSessionId !== sessionId) {
+    setPrevSessionId(sessionId);
+    if (flowDialogOpen) setFlowDialogOpen(false);
+  }
+  const liveSurfaces = useLiveSurfaceSession(sessionId, { enabled: showOverview });
 
   const enabled = Boolean(showOverview && sessionId && hasWorkbench);
   const git = useQuery({
     queryKey: ["git-status", sessionId],
     queryFn: () => client.gitStatus(sessionId),
     enabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+  const diff = useQuery({
+    queryKey: ["diff", sessionId, "auto-open"],
+    queryFn: async () => {
+      try {
+        return await client.getDiff(sessionId, SESSION_DIFF_SCOPE);
+      } catch (error) {
+        if (
+          error instanceof ApiRequestError &&
+          (error.code === "session_file_evidence_unavailable" ||
+            error.code === "turn_file_evidence_unavailable" ||
+            error.code === "no_checkpoints")
+        ) {
+          return null;
+        }
+        throw error;
+      }
+    },
+    enabled: Boolean(enabled && session?.rootThreadId),
     staleTime: 10_000,
     retry: false,
   });
@@ -211,10 +237,192 @@ export function SessionRightStack({
     staleTime: 10_000,
     retry: false,
   });
+  const flowQuery = useQuery({
+    queryKey: sessionFlowKey(sessionId),
+    queryFn: () => getSessionFlow(sessionId),
+    enabled: Boolean(enabled && client.kind === "http"),
+    staleTime: 10_000,
+    retry: false,
+  });
+  const artifactsQuery = useQuery({
+    queryKey: sessionArtifactsKey(sessionId),
+    queryFn: () => listSessionArtifacts(sessionId),
+    enabled: Boolean(enabled && client.kind === "http"),
+    staleTime: 10_000,
+    retry: false,
+  });
+  const githubEnabled = Boolean(
+    enabled &&
+      session?.role === "agent" &&
+      (project?.kind === "github" || session.issue || session.pr),
+  );
+  const githubQuery = useQuery({
+    queryKey: ["github", "session", sessionId],
+    queryFn: () => client.github.session(sessionId),
+    enabled: githubEnabled,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const flowSteps = flowQuery.data?.steps ?? [];
+  const artifactsCount = artifactsQuery.data?.length ?? 0;
+  const activeWorkItems = useMemo(
+    () =>
+      (workItemsQuery.data?.workItems ?? []).filter((item) => item.status !== "dropped_by_user"),
+    [workItemsQuery.data?.workItems],
+  );
+  const workItemsDone = useMemo(
+    () => activeWorkItems.filter((item) => item.status === "verified_done").length,
+    [activeWorkItems],
+  );
+  const workItemsTotal = activeWorkItems.length;
+  const hasMeasuredDiff = diff.data != null && !diff.isError;
+  const diffFiles = diff.data?.files ?? [];
+  const totalAdditions = useMemo(
+    () => diffFiles.reduce((sum, file) => sum + file.additions, 0),
+    [diffFiles],
+  );
+  const totalDeletions = useMemo(
+    () => diffFiles.reduce((sum, file) => sum + file.deletions, 0),
+    [diffFiles],
+  );
+  const githubIssue = githubQuery.data?.issue ?? session?.issue ?? null;
+  const githubPr = githubQuery.data?.pr ?? session?.pr ?? null;
+  const githubCount = (githubIssue ? 1 : 0) + (githubPr ? 1 : 0);
+  const activeLiveSurface =
+    liveSurfaces.enabled && liveSurfaces.surfaces.length > 0 ? liveSurfaces.chipSurface : null;
 
   const sections = useMemo<NaraOverviewSection[]>(() => {
     const out: NaraOverviewSection[] = [];
+    if (flowSteps.length >= 2) {
+      out.push({
+        id: "flow",
+        title: locale === "ko" ? "진행" : "Progress",
+        hideCount: true,
+        items: [],
+        headerAction: (
+          <button
+            type="button"
+            data-testid="overview-flow-details"
+            onClick={() => setFlowDialogOpen(true)}
+            className="nara-focus-inset rounded-[var(--r-sm)] px-1.5 py-0.5 text-[length:var(--t-2xs)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+          >
+            {locale === "ko" ? "자세히" : "Details"}
+          </button>
+        ),
+        body: (
+          <NaraFlow
+            steps={flowSteps.map((step) => {
+              const isHuman = step.ownerKind === "human";
+              const ownerLabel =
+                isHuman && isDefaultHumanFlowName(step.ownerName)
+                  ? locale === "ko"
+                    ? "나"
+                    : "Me"
+                  : step.ownerName;
+              return {
+                id: step.id,
+                label: step.label,
+                owner: ownerLabel,
+                state: mapFlowStatusToState(step.status),
+                statusLabel:
+                  step.status === "waiting_human"
+                    ? locale === "ko"
+                      ? "사람 확인 대기"
+                      : "Waiting for you"
+                    : undefined,
+                ownerBadge: isHuman ? (
+                  <span className="inline-flex h-4 items-center rounded-[var(--r-sm)] bg-[var(--hov)] px-1.5 text-[length:var(--t-3xs)] font-medium text-[var(--fg2)]">
+                    {ownerLabel}
+                  </span>
+                ) : (
+                  <>
+                    <NaraProviderMark
+                      name={step.providerId || step.ownerName}
+                      className="size-4 text-[length:var(--t-3xs)]"
+                    />
+                    <span>{ownerLabel}</span>
+                  </>
+                ),
+              };
+            })}
+          />
+        ),
+      });
+    }
+
+    const summaryItems: NaraOverviewRow[] = [];
+    if (artifactsCount > 0) {
+      summaryItems.push({
+        id: "results",
+        testId: "overview-row-results",
+        label: locale === "ko" ? "결과" : "Results",
+        statusLabel: String(artifactsCount),
+        onSelect: () => openRightTab("artifacts"),
+      });
+    }
+    if (workItemsTotal > 0) {
+      summaryItems.push({
+        id: "work-items",
+        testId: "overview-row-work-items",
+        label: locale === "ko" ? "할 일" : "To-do",
+        statusLabel: `${workItemsDone}/${workItemsTotal}`,
+        onSelect: () => openRightTab("work-items"),
+      });
+    }
     const files = git.data?.files ?? [];
+    if (hasMeasuredDiff && (diffFiles.length > 0 || files.length > 0 || totalAdditions > 0 || totalDeletions > 0)) {
+      summaryItems.push({
+        id: "diff",
+        testId: "overview-row-diff",
+        label: "Diff",
+        statusContent: (
+          <span className="inline-flex items-center gap-1 font-mono text-[length:var(--t-2xs)] tabular-nums">
+            <span className="text-[var(--diff-add)]">+{totalAdditions}</span>
+            <span className="text-[var(--diff-del)]">−{totalDeletions}</span>
+          </span>
+        ),
+        onSelect: () => openRightTab("diff"),
+      });
+    } else if (files.length > 0) {
+      summaryItems.push({
+        id: "diff",
+        testId: "overview-row-diff",
+        label: "Diff",
+        statusLabel:
+          locale === "ko"
+            ? `${files.length}개 파일`
+            : `${files.length} ${files.length === 1 ? "file" : "files"}`,
+        onSelect: () => openRightTab("diff"),
+      });
+    }
+    if (githubCount > 0) {
+      summaryItems.push({
+        id: "github",
+        testId: "overview-row-github",
+        label: locale === "ko" ? "이슈 · PR" : "Issue / PR",
+        statusLabel: String(githubCount),
+        onSelect: () => openRightTab("github"),
+      });
+    }
+    if (activeLiveSurface) {
+      summaryItems.push({
+        id: "live-surface",
+        testId: "overview-row-live-surface",
+        label: locale === "ko" ? "실행 화면" : "Live screen",
+        statusLabel: activeLiveSurface.displayName,
+        onSelect: liveSurfaces.openDefault,
+      });
+    }
+    if (summaryItems.length > 0) {
+      out.push({
+        id: "summary",
+        hideCount: true,
+        initialCount: summaryItems.length,
+        items: summaryItems,
+      });
+    }
+
     if (files.length > 0) {
       out.push({
         id: "changes",
@@ -233,35 +441,33 @@ export function SessionRightStack({
         }),
       });
     }
-    const openWorkItems = (workItemsQuery.data?.workItems ?? []).filter(
-      (item) => item.status !== "verified_done" && item.status !== "dropped_by_user",
-    );
-    if (openWorkItems.length > 0) {
-      const openLabel = t("status.issue.open");
-      out.push({
-        id: "work-items",
-        title: locale === "ko" ? "할 일" : "To-do",
-        initialCount: 3,
-        items: openWorkItems.map((item) => ({
-          id: item.id,
-          label: item.title,
-          statusLabel: workItemStatusLabel(item.status, locale, openLabel),
-          statusTone: item.status === "blocked" ? "warn" : "default",
-          onSelect: () => openRightTab("work-items"),
-        })),
-      });
-    }
     return out;
-  }, [git.data?.files, workItemsQuery.data?.workItems, openRightTab, locale, t]);
+  }, [
+    flowSteps,
+    artifactsCount,
+    workItemsDone,
+    workItemsTotal,
+    hasMeasuredDiff,
+    diffFiles.length,
+    totalAdditions,
+    totalDeletions,
+    githubCount,
+    activeLiveSurface,
+    liveSurfaces.openDefault,
+    git.data?.files,
+    openRightTab,
+    locale,
+  ]);
 
   const pressureKind = offline ? null : resolveHostPressureKind(hostResources);
   const showHostSection = showOverview && !offline && (pressureKind !== null || hostServersLoaded);
   const activePip = pip && pip.sessionId === sessionId ? pip : null;
-  if (!showOverview && !activePip) return null;
+  const showStack = showOverview || Boolean(activePip);
+  if (!showStack && !liveSurfaces.dialog) return null;
 
   const hostHeaderContent = (
     <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
-      <HostLocationRow />
+      <HostLocationRow projectId={session?.projectId ?? undefined} />
       {pressureKind !== null && <HostResourceNote resources={hostResources} variant="stack" />}
       {showHostSection && (
         <HostServersSection
@@ -275,31 +481,48 @@ export function SessionRightStack({
   );
 
   return (
-    <NaraRightStack className={className}>
-      {showOverview && (
-        <NaraOverviewCard
-          headerContent={hostHeaderContent}
-          sections={sections}
-          expandLabel={(count) => (locale === "ko" ? `더 보기 (${count})` : `Show more (${count})`)}
-          collapseLabel={locale === "ko" ? "접기" : "Collapse"}
+    <>
+      {showStack && (
+        <NaraRightStack className={className}>
+          {showOverview && (
+            <NaraOverviewCard
+              headerContent={hostHeaderContent}
+              sections={sections}
+              expandLabel={(count) =>
+                locale === "ko" ? `더 보기 (${count})` : `Show more (${count})`
+              }
+              collapseLabel={locale === "ko" ? "접기" : "Collapse"}
+            />
+          )}
+          {activePip && (
+            <NaraPip
+              item={activePip}
+              lang={locale}
+              collapsed={pipCollapsed}
+              wide={pipWide}
+              onToggleCollapse={togglePipCollapsed}
+              onToggleWide={togglePipWide}
+              onExpand={() => {
+                clearPip();
+                openRightTab("browser");
+              }}
+              onClose={clearPip}
+            />
+          )}
+        </NaraRightStack>
+      )}
+      {showOverview && flowDialogOpen && flowSteps.length >= 2 && (
+        <FlowDetailDialog
+          key={sessionId}
+          open
+          sessionId={sessionId}
+          steps={flowSteps}
+          editable={!viewOnly && !offline && flowQuery.data?.editable !== false}
+          onOpenChange={setFlowDialogOpen}
         />
       )}
-      {activePip && (
-        <NaraPip
-          item={activePip}
-          lang={locale}
-          collapsed={pipCollapsed}
-          wide={pipWide}
-          onToggleCollapse={togglePipCollapsed}
-          onToggleWide={togglePipWide}
-          onExpand={() => {
-            clearPip();
-            openRightTab("browser");
-          }}
-          onClose={clearPip}
-        />
-      )}
-    </NaraRightStack>
+      {liveSurfaces.dialog}
+    </>
   );
 }
 
@@ -381,6 +604,14 @@ export function RightPanel({
     staleTime: 10_000,
     retry: false,
   });
+  const artifactsQuery = useQuery({
+    queryKey: sessionArtifactsKey(sessionId),
+    queryFn: () => listSessionArtifacts(sessionId),
+    enabled: Boolean(sessionId && hasWorkbench && client.kind === "http"),
+    staleTime: 10_000,
+    retry: false,
+  });
+  const artifactsCount = artifactsQuery.data?.length ?? 0;
   const openWorkItemsCount = useMemo(
     () =>
       (workItemsQuery.data?.workItems ?? []).filter(
@@ -397,6 +628,12 @@ export function RightPanel({
       ...(modifiedCount > 0 ? { count: formatTabCount(modifiedCount) } : {}),
     },
     { id: "files", label: locale === "ko" ? "폴더" : "Files", icon: Files },
+    {
+      id: "artifacts",
+      label: locale === "ko" ? "결과" : "Results",
+      icon: FileOutput,
+      ...(artifactsCount > 0 ? { count: formatTabCount(artifactsCount) } : {}),
+    },
     {
       id: "work-items",
       label: locale === "ko" ? "할 일" : "To-do",
@@ -527,10 +764,16 @@ export function RightPanel({
       }
     >
       <div className="flex h-full min-h-0 flex-col">
-        <HostLocationRow className="px-[var(--s3u)] pt-[var(--s2u)]" />
+        <HostLocationRow
+          projectId={session?.projectId ?? undefined}
+          className="px-[var(--s3u)] pt-[var(--s2u)]"
+        />
         <div ref={observeBrowser} className="relative flex min-h-0 flex-1 flex-col">
           {active === "diff" && hasDiffAndDetails && <DiffPanel sessionId={sessionId} />}
           {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
+          {active === "artifacts" && hasWorkbench && (
+            <ArtifactsPanel key={sessionId} sessionId={sessionId} />
+          )}
           {active === "work-items" && hasWorkbench && (
             <WorkItemsPanel key={sessionId} sessionId={sessionId} />
           )}

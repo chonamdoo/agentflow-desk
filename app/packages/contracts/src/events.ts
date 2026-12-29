@@ -47,6 +47,7 @@ import {
   SessionToolApprovalRequestedPayload,
   SessionToolApprovalResolvedPayload,
 } from "./tool-approvals";
+import { SessionFlowUpdatedPayload } from "./session-flow";
 import { SessionWorkItemsUpdatedPayload } from "./work-items";
 import { Checkpoint, QueuedMessage, SetupStep } from "./workbench";
 
@@ -1250,6 +1251,7 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
   globalEvent("qa.result", QaResultEvent),
   globalEvent("provider.failover", ProviderFailoverPayload),
   globalEvent("provider.limit_reached", ProviderLimitReachedPayload),
+  globalEvent("session.flow.updated", SessionFlowUpdatedPayload),
   globalEvent("session.work_items.updated", SessionWorkItemsUpdatedPayload),
   globalEvent("session.tool_approval.requested", SessionToolApprovalRequestedPayload),
   globalEvent("session.tool_approval.resolved", SessionToolApprovalResolvedPayload),

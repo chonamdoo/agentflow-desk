@@ -3,6 +3,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { providerCliUpdateKey } from "@/components/setup/provider-cli-update-row";
 import { usageKeys } from "@/components/usage/api";
+import { sessionArtifactsKey, sessionFlowKey } from "@/components/workbench/overview-api";
 import { archivedSessionsKey } from "@/lib/archived-sessions";
 import { automationKeys } from "@/lib/automations";
 import { setupKey, snapshotKey } from "@/lib/queries";
@@ -1368,5 +1369,67 @@ describe("realtime runner status", () => {
       connectionId: "conn-2",
     });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["pm-work-tasks"] });
+  });
+
+  it("invalidates session artifacts and flow queries on artifact.created and session.flow.updated", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const targetSessionId = snapshot.sessions[0]?.id ?? "session-1";
+
+    stop = startRealtime(client, queryClient);
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq);
+
+    invalidateSpy.mockClear();
+    push({
+      type: "events",
+      events: [
+        {
+          seq: snapshot.seq + 1,
+          sessionId: targetSessionId,
+          ts: snapshot.generatedAt,
+          type: "artifact.created",
+          payload: {
+            artifact: {
+              id: "art-live-1",
+              kind: "file",
+              name: "out.txt",
+              mediaType: "text/plain",
+              path: "artifacts/out.txt",
+              sizeBytes: 128,
+              sha256: null,
+              projectId: "p-1",
+              sessionId: targetSessionId,
+              threadId: null,
+              itemId: null,
+              createdAt: snapshot.generatedAt,
+              isExecutable: false,
+            },
+          },
+        },
+        {
+          seq: snapshot.seq + 2,
+          sessionId: targetSessionId,
+          ts: snapshot.generatedAt,
+          type: "session.flow.updated",
+          payload: { sessionId: targetSessionId },
+        },
+      ],
+    });
+
+    await expect
+      .poll(() =>
+        invalidateSpy.mock.calls.some(
+          (call) =>
+            JSON.stringify(call[0]) ===
+            JSON.stringify({ queryKey: sessionArtifactsKey(targetSessionId) }),
+        ),
+      )
+      .toBe(true);
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: sessionFlowKey(targetSessionId),
+    });
   });
 });
