@@ -34,7 +34,7 @@ try {
       coverage: audit,
     }));
     assert.equal(rows.length, 548);
-    assert.equal(requestsCount, 35);
+    assert.equal(requestsCount, 37);
     const tabs = index.locator("#tabs button");
     assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈", "동작 대조"]);
     for (const button of await tabs.all()) {
@@ -185,7 +185,7 @@ try {
         await index.frameLocator("iframe").locator(".replyDock").waitFor();
       }
     }
-    for (const size of ["320x568", "568x320"]) {
+    for (const size of ["320x480", "320x568", "344x882", "512x768", "568x320", "667x375", "720x840", "844x390", "884x852"]) {
       for (const theme of themes) {
         const url = new URL("Nara-설정-비교.html", catalog);
         url.search = new URLSearchParams({ screen: "answerTask", platform: "phone", device: "web", layout: "b", size, theme }).toString();
@@ -198,7 +198,93 @@ try {
         assert.ok(await options.last().evaluate(el => el.ownerDocument.activeElement === el), size);
         await options.last().press("ArrowDown");
         assert.ok(await options.first().evaluate(el => el.ownerDocument.activeElement === el), size);
+        url.searchParams.set("screen", "answerLong");
+        await index.goto(url.href);
+        assert.equal(await index.locator("#size").inputValue(), size);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        const layout = await frame.locator("body").evaluate(async body => {
+          await body.ownerDocument.fonts.ready;
+          const rect = selector => body.querySelector(selector).getBoundingClientRect();
+          const card = rect(".replyCard");
+          const head = rect(".replyHead");
+          const options = rect(".replyScroll");
+          const answer = rect(".replyWrite textarea");
+          const next = rect(".replyActions .replyContinue");
+          const chat = rect(".phonewrite textarea");
+          const { innerWidth, innerHeight } = body.ownerDocument.defaultView;
+          return {
+            fits: [options, answer, next, chat].every(r => r.left >= 0 && r.right <= innerWidth + 1
+              && r.height > 0 && r.top >= 0 && r.bottom <= innerHeight + 1),
+            distinct: head.bottom <= options.top + 1 && options.height > 40
+              && options.bottom <= card.bottom + 1
+              && (options.right <= answer.left + 1 || options.bottom <= answer.top + 1)
+              && answer.bottom <= next.top + 1
+              && next.bottom <= card.bottom + 1 && card.bottom <= chat.top + 1,
+            split: options.right <= answer.left + 1,
+          };
+        });
+        assert.deepEqual(layout, {
+          fits: true, distinct: true, split: ["568x320", "667x375", "844x390"].includes(size),
+        }, [size, theme].join(" "));
+        if (size === "344x882") {
+          const answer = frame.locator(".replyWrite textarea");
+          const message = frame.locator(".phonewrite textarea");
+          await frame.locator(".replyContinue").click();
+          const choice = frame.getByRole("checkbox").first();
+          if (await choice.getAttribute("aria-checked") !== "true") await choice.click();
+          await answer.fill("여러 줄로\n직접 답합니다.");
+          await message.fill("이 작업이 얼마나 걸릴까요?");
+          for (const nextSize of ["884x852", "568x320", "344x882"]) {
+            await index.locator("#size").selectOption(nextSize);
+            assert.equal(await frame.locator("body").evaluate(el => el.ownerDocument.defaultView.innerWidth), Number(nextSize.split("x")[0]));
+            assert.match(await frame.locator(".replyHead").innerText(), /질문 2/);
+            assert.equal(await choice.getAttribute("aria-checked"), "true");
+            assert.equal(await answer.inputValue(), "여러 줄로\n직접 답합니다.");
+            assert.equal(await message.inputValue(), "이 작업이 얼마나 걸릴까요?");
+          }
+        }
       }
+    }
+    for (const platform of ["mac", "web"]) {
+      const url = new URL("Nara-설정-비교.html", catalog);
+      url.search = new URLSearchParams({ screen: "answerLong", platform, layout: "b", size: "auto" });
+      await index.goto(url.href);
+      const frame = index.frameLocator("iframe");
+      await frame.getByRole("radio").first().click();
+      await frame.locator(".replyCard > [role=status]").waitFor();
+      for (const [width, height] of [[680, 313], [920, 450], [901, 313]]) {
+        if (width === 901) {
+          await frame.locator("body").evaluate(el => el.ownerDocument.defaultView.dispatchEvent(new Event("nara-drop")));
+          await frame.locator(".netline").waitFor();
+        }
+        await index.locator("iframe").evaluate((el, [w, h]) => {
+          el.style.width = w + "px";
+          el.style.height = h + "px";
+        }, [width, height]);
+        assert.ok(await frame.locator(".replyCard").evaluate(el => {
+          const rect = sel => el.querySelector(sel).getBoundingClientRect();
+          const input = rect(".replyWrite textarea");
+          return rect("[role=status]").bottom <= input.top + 1
+            && input.bottom <= rect(".replyActions").top + 1
+            && rect(".replyContinue").bottom <= el.getBoundingClientRect().bottom + 1;
+        }), platform + width);
+      }
+      await frame.locator(".replyContinue").click();
+      await frame.locator(".replyWrite textarea").fill("추가 조건");
+      await frame.locator(".replyContinue").click();
+      await frame.locator(".replyWrite textarea").fill("마지막 답");
+      await frame.getByRole("radio").first().click();
+      await frame.getByRole("button", { name: "답변 보내기" }).waitFor();
+      assert.ok(await frame.locator(".replyActions").evaluate(el => {
+        const [previous, next] = Array.from(el.querySelectorAll("button"), button => button.getBoundingClientRect());
+        const box = el.getBoundingClientRect();
+        const card = el.closest(".replyCard");
+        const compose = card.closest(".chat").querySelector(".compose");
+        return previous.left >= box.left - 1 && previous.right <= next.left && next.right <= box.right + 1
+          && next.bottom <= card.getBoundingClientRect().bottom + 1
+          && card.getBoundingClientRect().bottom <= compose.getBoundingClientRect().top + 1;
+      }), platform);
     }
     await index.goto(legacy("st_pair", "Mac"));
     await index.waitForURL(url => url.searchParams.get("platform") === "phone");
@@ -280,7 +366,25 @@ try {
             const expected = { updateQuiet: 0, updateUnknown: 0, updateTools: 1, updateApp: 1 }[target] ?? 2;
             assert.equal(await frame.locator(".releaseNew").count(), expected, label);
             if (target === "updateUnknown") assert.equal(await frame.getByText("최신", { exact: true }).count(), 0, label);
-            if (target === "updateConfirm") await press("취소");
+            if (target === "updateConfirm") {
+              await press("취소");
+              await press("지금 업데이트");
+              await frame.locator(".releaseAsk").waitFor();
+              if (label === "+browser-updateConfirm") {
+                await page.locator("#size").selectOption("390x844");
+                await frame.locator(".releaseAsk").waitFor({ state: "detached" });
+                assert.equal(await frame.getByRole("button", { name: "지금 업데이트" }).count(), 0);
+                await page.locator("#size").selectOption("auto");
+                await press("지금 업데이트");
+              }
+              await drop();
+              await frame.locator(".releaseAsk").waitFor({ state: "detached" });
+              assert.ok(await frame.getByRole("button", { name: "지금 업데이트" }).isDisabled());
+              await press("다시 연결");
+              await frame.locator(".netline").waitFor({ state: "detached" });
+              assert.equal(await frame.locator(".releaseAsk").count(), 0);
+              assert.ok(await frame.getByRole("button", { name: "지금 업데이트" }).isEnabled());
+            }
             if (target === "updates") {
               await press(/^Codex/);
               assert.equal(await frame.getByRole("button", { name: "지금 업데이트" }).count(), phone ? 0 : 1, label);
