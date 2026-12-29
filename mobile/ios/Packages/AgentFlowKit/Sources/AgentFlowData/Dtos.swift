@@ -1518,6 +1518,7 @@ extension DtoMapper {
             state: dto.state,
             hasCredentials: dto.hasCredentials ?? false,
             accountLabel: dto.accountLabel,
+            scopes: dto.scopes ?? [],
             boundBotCount: dto.boundBotCount ?? 0,
             lastInboundAt: dto.lastInboundAt,
             lastOutboundAt: dto.lastOutboundAt,
@@ -1776,6 +1777,7 @@ public struct ExternalConnectorStatusDTO: Decodable, Sendable {
     public let state: String
     public let hasCredentials: Bool?
     public let accountLabel: String?
+    public let scopes: [String]?
     public let boundBotCount: Int?
     public let lastInboundAt: String?
     public let lastOutboundAt: String?

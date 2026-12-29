@@ -97,10 +97,15 @@ final class UnifiedConnectionsTests: XCTestCase {
                 state: "connected",
                 hasCredentials: true,
                 accountLabel: "owner@example.com",
+                scopes: ["https://www.googleapis.com/auth/gmail.send"],
                 boundBotCount: 1
             )
         )
-        XCTAssertTrue(connectedGmail.requiresSendApprovalNote)
+        XCTAssertFalse(connectedGmail.isCapabilityConfirmed)
+        XCTAssertFalse(connectedGmail.capability.canSend)
+        XCTAssertTrue(connectedGmail.capability.readOnlyMode)
+        XCTAssertEqual(connectedGmail.capability.summaryKo, UnifiedConnectionsCopy.capabilityUnknownSummary)
+        XCTAssertFalse(connectedGmail.requiresSendApprovalNote)
 
         let connectedImap = UnifiedChannelRowModel(
             summary: ConnectorHealthSummary(
@@ -115,7 +120,7 @@ final class UnifiedConnectionsTests: XCTestCase {
             )
         )
         XCTAssertFalse(connectedImap.requiresSendApprovalNote)
-        XCTAssertEqual(connectedImap.capability.summaryKo, "읽기 전용 · SMTP 발송 미지원")
+        XCTAssertEqual(connectedImap.capability.summaryKo, UnifiedConnectionsCopy.capabilityUnknownSummary)
         XCTAssertEqual(UserFacingCopy.channelName("imap_smtp"), "IMAP")
 
         let connectedThreads = UnifiedChannelRowModel(
@@ -130,7 +135,7 @@ final class UnifiedConnectionsTests: XCTestCase {
             )
         )
         XCTAssertFalse(connectedThreads.requiresSendApprovalNote)
-        XCTAssertEqual(connectedThreads.capability.summaryKo, "초안 전용")
+        XCTAssertEqual(connectedThreads.capability.summaryKo, UnifiedConnectionsCopy.capabilityUnknownSummary)
     }
 
     func testExpiredChannelPreservesSettingsNoteAndHidesSendApprovalNote() {
@@ -201,9 +206,12 @@ final class UnifiedConnectionsTests: XCTestCase {
         XCTAssertNil(state.revokeErrorMessage)
     }
 
-    func testExternalBotEmptyCopyIsHonestAboutMacManagement() {
-        XCTAssertTrue(UnifiedConnectionsCopy.externalBotEmptyDetail.contains("Mac에서 관리"))
-        XCTAssertFalse(UnifiedConnectionsCopy.externalBotEmptyDetail.contains("연결되면 여기서 상태 확인과 연결 해제를 할 수 있어요"))
+    func testExternalBotDesktopCheckCopyAvoidsContradictoryEmptyClaim() {
+        XCTAssertEqual(
+            UnifiedConnectionsCopy.externalBotMobileListUnavailableNote,
+            "연결된 외부 봇 목록과 연결·해제는 데스크톱(웹·Mac)에서 확인할 수 있어요."
+        )
+        XCTAssertFalse(UnifiedConnectionsCopy.externalBotMobileListUnavailableNote.contains("연결된 외부 봇이 없어요"))
         XCTAssertEqual(UnifiedConnectionsCopy.sendApprovalRequiredNote, "보내기 전 승인 필요")
         XCTAssertEqual(UnifiedConnectionsCopy.channelTicketsEntryTitle, "승인 티켓")
         XCTAssertEqual(UnifiedConnectionsCopy.channelInboundEntryTitle, "외부 수신")
@@ -363,8 +371,8 @@ final class UnifiedConnectionsTests: XCTestCase {
                 UnifiedConnectionsCopy.expiredLoginLabel,
                 UnifiedConnectionsCopy.expiredSettingsPreservedNote,
                 UnifiedConnectionsCopy.externalBotPermissionBadge,
-                UnifiedConnectionsCopy.externalBotEmptyTitle,
-                UnifiedConnectionsCopy.externalBotEmptyDetail,
+                UnifiedConnectionsCopy.externalBotDesktopCheckTitle,
+                UnifiedConnectionsCopy.externalBotMobileListUnavailableNote,
                 bot.permissionLabelKo,
                 bot.scopeSummaryKo
             ]
@@ -396,7 +404,182 @@ final class UnifiedConnectionsTests: XCTestCase {
         let merged = UnifiedConnectionsCatalog.mergeChannels([existing])
         let imapEntries = merged.filter { $0.kind.lowercased().contains("imap") }
         XCTAssertEqual(imapEntries.count, 1)
-        XCTAssertEqual(imapEntries.first?.capability.summaryKo, "읽기 전용 · SMTP 발송 미지원")
+        XCTAssertEqual(imapEntries.first?.capability.summaryKo, UnifiedConnectionsCopy.capabilityUnknownSummary)
         XCTAssertFalse(merged.contains { $0.title.contains("SMTP") })
+    }
+
+    func testCapabilitiesLoadCancellationRestoresPreviousStateAndIgnoresStaleResponses() async {
+        let caps = ConnectionsCapabilities(
+            channels: [
+                ServerChannelCapability(
+                    id: "gmail",
+                    canReceive: true,
+                    canDraft: true,
+                    canSendAfterApproval: true,
+                    supportsSmtp: false,
+                    readOnlyMode: false,
+                    requiresDesktopSetup: true,
+                    supportsAutoIngest: false
+                )
+            ],
+            mcp: McpConnectionsCapability(scopeModes: ["all_allowed_bots"], desktopOnlyInstall: true),
+            externalBots: ExternalBotsCapability(
+                pairingSupported: false,
+                optInDefaultOff: true,
+                fixedSecurityLocks: ["read_only"],
+                oneClickRevoke: true,
+                catalog: [ExternalBotCatalogEntry(id: "muse_ai", status: "planned")]
+            )
+        )
+        let transportCancelled = DomainError.transportFailure(.other, "cancelled")
+
+        let previousStates: [(UnifiedConnectionsCapabilitiesState, UnifiedConnectionsCapabilitiesState)] = [
+            (.idle, .idle),
+            (.loading, .idle),
+            (.failed("이전 오류"), .failed("이전 오류")),
+            (.loaded(caps), .loaded(caps))
+        ]
+        for (previous, expected) in previousStates {
+            XCTAssertEqual(
+                UnifiedConnectionsCapabilitiesState.resolveAfterLoad(
+                    previous: previous,
+                    result: .failure(transportCancelled),
+                    isCurrent: true,
+                    isTaskCancelled: true
+                ),
+                expected
+            )
+            XCTAssertEqual(
+                UnifiedConnectionsCapabilitiesState.resolveAfterLoad(
+                    previous: previous,
+                    result: .success(caps),
+                    isCurrent: true,
+                    isTaskCancelled: true
+                ),
+                expected
+            )
+        }
+
+        XCTAssertNil(
+            UnifiedConnectionsCapabilitiesState.resolveAfterLoad(
+                previous: .idle,
+                result: .failure(transportCancelled),
+                isCurrent: false,
+                isTaskCancelled: true
+            )
+        )
+        XCTAssertNil(
+            UnifiedConnectionsCapabilitiesState.resolveAfterLoad(
+                previous: .failed("이전 오류"),
+                result: .success(caps),
+                isCurrent: false,
+                isTaskCancelled: true
+            )
+        )
+
+        let cancelledTask = Task { () -> (UnifiedConnectionsCapabilitiesState?, UnifiedConnectionsCapabilitiesState?) in
+            withUnsafeCurrentTask { task in
+                task?.cancel()
+            }
+            let failureNext = UnifiedConnectionsCapabilitiesState.resolveAfterLoad(
+                previous: .idle,
+                result: .failure(transportCancelled),
+                isCurrent: true,
+                isTaskCancelled: Task.isCancelled
+            )
+            let successNext = UnifiedConnectionsCapabilitiesState.resolveAfterLoad(
+                previous: .failed("이전 오류"),
+                result: .success(caps),
+                isCurrent: true,
+                isTaskCancelled: Task.isCancelled
+            )
+            return (failureNext, successNext)
+        }
+        let (taskFailureNext, taskSuccessNext) = await cancelledTask.value
+        XCTAssertEqual(taskFailureNext, .idle)
+        XCTAssertEqual(taskSuccessNext, .failed("이전 오류"))
+
+        XCTAssertEqual(
+            UnifiedConnectionsCapabilitiesState.resolveAfterLoad(
+                previous: .idle,
+                result: .failure(DomainError.transportFailure(.timedOut, "timed out")),
+                isCurrent: true,
+                isTaskCancelled: false,
+                errorMessage: { _ in "시간 초과" }
+            ),
+            .failed("시간 초과")
+        )
+        XCTAssertEqual(
+            UnifiedConnectionsCapabilitiesState.resolveAfterLoad(
+                previous: .idle,
+                result: .success(caps),
+                isCurrent: true,
+                isTaskCancelled: false
+            ),
+            .loaded(caps)
+        )
+    }
+
+    func testGmailSendScopesIncludeApexMailAndCompose() {
+        let caps = ConnectionsCapabilities(
+            channels: [
+                ServerChannelCapability(
+                    id: "gmail",
+                    canReceive: true,
+                    canDraft: true,
+                    canSendAfterApproval: true,
+                    supportsSmtp: false,
+                    readOnlyMode: false,
+                    requiresDesktopSetup: true,
+                    supportsAutoIngest: false
+                )
+            ],
+            mcp: McpConnectionsCapability(scopeModes: ["all_allowed_bots"], desktopOnlyInstall: true),
+            externalBots: ExternalBotsCapability(
+                pairingSupported: false,
+                optInDefaultOff: true,
+                fixedSecurityLocks: ["read_only"],
+                oneClickRevoke: true,
+                catalog: [ExternalBotCatalogEntry(id: "muse_ai", status: "planned")]
+            )
+        )
+
+        for scope in [
+            "https://mail.google.com",
+            "https://www.googleapis.com/auth/gmail.compose",
+            " HTTPS://WWW.GOOGLEAPIS.COM/AUTH/GMAIL.COMPOSE "
+        ] {
+            let row = UnifiedChannelRowModel(
+                summary: ConnectorHealthSummary(
+                    id: "g-send",
+                    kind: "gmail",
+                    label: "업무 Gmail",
+                    transportMode: "oauth_polling",
+                    state: "connected",
+                    hasCredentials: true,
+                    scopes: ["https://www.googleapis.com/auth/gmail.readonly", scope]
+                ),
+                serverCapabilities: caps
+            )
+            XCTAssertTrue(row.capability.canSend, "Expected send capability for \(scope)")
+            XCTAssertFalse(row.capability.readOnlyMode, "Expected non-read-only for \(scope)")
+            XCTAssertTrue(row.requiresSendApprovalNote, "Expected approval note for \(scope)")
+        }
+
+        let readOnlyRow = UnifiedChannelRowModel(
+            summary: ConnectorHealthSummary(
+                id: "g-ro",
+                kind: "gmail",
+                label: "읽기 Gmail",
+                transportMode: "oauth_polling",
+                state: "connected",
+                hasCredentials: true,
+                scopes: ["https://www.googleapis.com/auth/gmail.readonly"]
+            ),
+            serverCapabilities: caps
+        )
+        XCTAssertFalse(readOnlyRow.capability.canSend)
+        XCTAssertTrue(readOnlyRow.capability.readOnlyMode)
+        XCTAssertFalse(readOnlyRow.requiresSendApprovalNote)
     }
 }

@@ -39,9 +39,28 @@ public enum UnifiedConnectionsCopy {
     public static let expiredLoginLabel = "다시 로그인 필요"
     public static let expiredSettingsPreservedNote = "기존 봇·대화방 설정은 그대로 유지돼요"
     public static let externalBotPermissionBadge = "읽기 전용 · 도구 실행 꺼짐"
-    public static let externalBotEmptyTitle = "연결된 외부 봇이 없어요"
-    public static let externalBotEmptyDetail = "외부 봇 연결과 해제는 Mac에서 관리해요. 모바일에서는 아직 목록 조회와 연결 해제를 지원하지 않아요."
+    public static let externalBotDesktopCheckTitle = "데스크톱에서 확인"
+    public static let externalBotReadOnlyNotice = "외부 봇 연결·해제는 데스크톱(웹·Mac)에서 할 수 있어요."
     public static let externalBotDesktopManagedLabel = "Mac에서 관리"
+    public static let externalBotStatusTitle = "외부 봇 상태 요약"
+    public static let externalBotCatalogTitle = "연동 예정 외부 봇"
+    public static let externalBotMobileListUnavailableNote = "연결된 외부 봇 목록과 연결·해제는 데스크톱(웹·Mac)에서 확인할 수 있어요."
+    public static let externalBotPairingEnabledLabel = "연결 지원 켜짐"
+    public static let externalBotPairingDisabledLabel = "연결 지원 꺼짐"
+    public static let externalBotDefaultOffLabel = "기본값 꺼짐"
+    public static let externalBotDefaultOnLabel = "기본값 켜짐"
+    public static let externalBotOneClickRevokeLabel = "한 번에 연결 해제 지원"
+    public static let externalBotDesktopRevokeLabel = "데스크톱에서 연결 해제"
+    public static let capabilityUnknownSummary = "권한 정보 확인 필요"
+    public static let gmailCatalogCapability = "읽기 · 검색 · 발송 권한 허용 시 승인 후 발송"
+    public static let threadsCatalogCapability = "읽기 · 게시 권한 허용 시 승인 후 발송"
+    public static let capabilitiesIdleTitle = "연결 권한 정보를 확인해야 해요"
+    public static let capabilitiesMissingChannelTitle = "일부 채널의 권한 정보를 확인하지 못했어요"
+    public static let capabilitiesLoadingLabel = "연결 권한 정보를 불러오는 중이에요"
+    public static let capabilitiesLoadErrorTitle = "연결 권한 정보를 불러오지 못했어요"
+    public static let capabilitiesRetryLabel = "다시 시도"
+    public static let mcpPolicyTitle = "도구 권한 정책"
+    public static let mcpDesktopOnlyInstallNote = "도구 설치는 데스크톱(웹·Mac)에서만 할 수 있어요."
     public static let toolEmptyTitle = "설치된 도구가 없어요"
     public static let toolEmptyDetail = "새 연결과 자격 증명 설정은 Mac에서 할 수 있어요."
     public static let toolLoadErrorTitle = "도구 목록을 불러오지 못했어요"
@@ -112,51 +131,238 @@ public enum McpBotScope: Equatable, Sendable {
 public struct ChannelCapability: Equatable, Sendable {
     public let canRead: Bool
     public let canSearch: Bool
+    public let canDraft: Bool
     public let canSend: Bool
     public let requiresApprovalForSend: Bool
     public let isDraftOnly: Bool
+    public let supportsSmtp: Bool
+    public let readOnlyMode: Bool
+    public let requiresDesktopSetup: Bool
+    public let supportsAutoIngest: Bool
     public let summaryKo: String
 
     public init(
         canRead: Bool,
         canSearch: Bool,
+        canDraft: Bool = false,
         canSend: Bool,
         requiresApprovalForSend: Bool,
         isDraftOnly: Bool,
+        supportsSmtp: Bool = false,
+        readOnlyMode: Bool = false,
+        requiresDesktopSetup: Bool = true,
+        supportsAutoIngest: Bool = false,
         summaryKo: String
     ) {
         self.canRead = canRead
         self.canSearch = canSearch
+        self.canDraft = canDraft
         self.canSend = canSend
         self.requiresApprovalForSend = requiresApprovalForSend
         self.isDraftOnly = isDraftOnly
+        self.supportsSmtp = supportsSmtp
+        self.readOnlyMode = readOnlyMode
+        self.requiresDesktopSetup = requiresDesktopSetup
+        self.supportsAutoIngest = supportsAutoIngest
         self.summaryKo = summaryKo
     }
 
+    public static let gmailSendScopes: Set<String> = [
+        "https://mail.google.com/",
+        "https://mail.google.com",
+        "https://www.googleapis.com/auth/gmail.send",
+        "https://www.googleapis.com/auth/gmail.compose",
+        "https://www.googleapis.com/auth/gmail.modify"
+    ]
+
+    public static let threadsPublishScopes: Set<String> = [
+        "threads_content_publish"
+    ]
+
+    public static func isScopeGatedSendChannel(kind: String) -> Bool {
+        let normalized = ServerChannelCapability.normalizeChannelId(kind)
+        return normalized == "gmail" || normalized == "threads"
+    }
+
+    public static func hasSendScope(kind: String, accountScopes: [String]) -> Bool {
+        let normalizedKind = ServerChannelCapability.normalizeChannelId(kind)
+        let normalizedScopes = Set(
+            accountScopes
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        switch normalizedKind {
+        case "gmail":
+            return !normalizedScopes.isDisjoint(with: gmailSendScopes)
+        case "threads":
+            return !normalizedScopes.isDisjoint(with: threadsPublishScopes)
+        default:
+            return true
+        }
+    }
+
+    public static func unavailable(
+        summaryKo: String = UnifiedConnectionsCopy.capabilityUnknownSummary
+    ) -> ChannelCapability {
+        ChannelCapability(
+            canRead: false,
+            canSearch: false,
+            canDraft: false,
+            canSend: false,
+            requiresApprovalForSend: false,
+            isDraftOnly: false,
+            supportsSmtp: false,
+            readOnlyMode: true,
+            requiresDesktopSetup: true,
+            supportsAutoIngest: false,
+            summaryKo: summaryKo
+        )
+    }
+
+    public func applyingAccountScopes(kind: String, accountScopes: [String]) -> ChannelCapability {
+        guard canSend, !Self.hasSendScope(kind: kind, accountScopes: accountScopes) else {
+            return self
+        }
+        return ChannelCapability(
+            canRead: canRead,
+            canSearch: canSearch,
+            canDraft: false,
+            canSend: false,
+            requiresApprovalForSend: false,
+            isDraftOnly: false,
+            supportsSmtp: supportsSmtp,
+            readOnlyMode: true,
+            requiresDesktopSetup: requiresDesktopSetup,
+            supportsAutoIngest: supportsAutoIngest,
+            summaryKo: canRead ? "읽기 전용" : "사용 불가"
+        )
+    }
+
+    public func forUnconnectedCatalog(kind: String) -> ChannelCapability {
+        let normalized = ServerChannelCapability.normalizeChannelId(kind)
+        guard canSend, Self.isScopeGatedSendChannel(kind: normalized) else {
+            return self
+        }
+        return ChannelCapability(
+            canRead: canRead,
+            canSearch: canSearch,
+            canDraft: false,
+            canSend: false,
+            requiresApprovalForSend: false,
+            isDraftOnly: false,
+            supportsSmtp: supportsSmtp,
+            readOnlyMode: readOnlyMode,
+            requiresDesktopSetup: requiresDesktopSetup,
+            supportsAutoIngest: supportsAutoIngest,
+            summaryKo: normalized == "gmail"
+                ? UnifiedConnectionsCopy.gmailCatalogCapability
+                : UnifiedConnectionsCopy.threadsCatalogCapability
+        )
+    }
+
+    public static func resolve(
+        kind: String,
+        serverCapabilities: ConnectionsCapabilities?
+    ) -> ChannelCapability {
+        if let entry = serverCapabilities?.channel(for: kind) {
+            return fromServer(entry)
+        }
+        return unavailable()
+    }
+
+    public static func fromServer(_ entry: ServerChannelCapability) -> ChannelCapability {
+        let normalized = ServerChannelCapability.normalizeChannelId(entry.id)
+        let isReadOnly = entry.readOnlyMode || (entry.canReceive && !entry.canDraft && !entry.canSendAfterApproval)
+        let canSend = !isReadOnly && entry.canSendAfterApproval
+        let canDraft = !isReadOnly && entry.canDraft
+        let isDraftOnly = canDraft && !canSend
+        let summaryKo = serverSummaryKo(
+            normalizedKind: normalized,
+            entry: entry,
+            isReadOnly: isReadOnly,
+            isDraftOnly: isDraftOnly
+        )
+        return ChannelCapability(
+            canRead: entry.canReceive,
+            canSearch: normalized == "gmail" && entry.canReceive,
+            canDraft: canDraft,
+            canSend: canSend,
+            requiresApprovalForSend: canSend,
+            isDraftOnly: isDraftOnly,
+            supportsSmtp: entry.supportsSmtp,
+            readOnlyMode: isReadOnly,
+            requiresDesktopSetup: entry.requiresDesktopSetup,
+            supportsAutoIngest: entry.supportsAutoIngest,
+            summaryKo: summaryKo
+        )
+    }
+
+    private static func serverSummaryKo(
+        normalizedKind: String,
+        entry: ServerChannelCapability,
+        isReadOnly: Bool,
+        isDraftOnly: Bool
+    ) -> String {
+        if isReadOnly {
+            if normalizedKind == "imap" {
+                return entry.supportsSmtp ? "읽기 전용 · SMTP 지원" : UnifiedConnectionsCopy.imapCapability
+            }
+            if normalizedKind == "webhook" {
+                return "수신 전용"
+            }
+            return "읽기 전용"
+        }
+        if !entry.canReceive && entry.canSendAfterApproval {
+            return entry.canDraft ? "수신 미지원 · 초안 · 승인 후 발송" : "수신 미지원 · 승인 후 발송"
+        }
+        if isDraftOnly {
+            return entry.canReceive ? UnifiedConnectionsCopy.threadsCapability : "수신 미지원 · 초안 전용"
+        }
+        if entry.canReceive && entry.canDraft && entry.canSendAfterApproval {
+            if normalizedKind == "gmail" {
+                return UnifiedConnectionsCopy.gmailCapability
+            }
+            return "수신 · 초안 · 승인 후 발송"
+        }
+        if entry.canReceive && entry.canSendAfterApproval {
+            var base = entry.supportsAutoIngest ? "자동 수신 · 승인 후 발송" : "수신 · 승인 후 발송"
+            if normalizedKind == "imap" && entry.supportsSmtp {
+                base += " · SMTP 지원"
+            }
+            return base
+        }
+        return "사용 불가"
+    }
+
     public static func resolve(kind: String) -> ChannelCapability {
-        switch kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        switch ServerChannelCapability.normalizeChannelId(kind) {
         case "gmail":
             return ChannelCapability(
                 canRead: true,
                 canSearch: true,
+                canDraft: true,
                 canSend: true,
                 requiresApprovalForSend: true,
                 isDraftOnly: false,
                 summaryKo: UnifiedConnectionsCopy.gmailCapability
             )
-        case "imap", "imap_smtp", "imap / smtp", "smtp":
+        case "imap":
             return ChannelCapability(
                 canRead: true,
                 canSearch: false,
+                canDraft: false,
                 canSend: false,
                 requiresApprovalForSend: false,
                 isDraftOnly: false,
+                supportsSmtp: false,
+                readOnlyMode: true,
                 summaryKo: UnifiedConnectionsCopy.imapCapability
             )
         case "threads":
             return ChannelCapability(
                 canRead: true,
                 canSearch: false,
+                canDraft: true,
                 canSend: false,
                 requiresApprovalForSend: false,
                 isDraftOnly: true,
@@ -166,15 +372,18 @@ public struct ChannelCapability: Equatable, Sendable {
             return ChannelCapability(
                 canRead: true,
                 canSearch: false,
+                canDraft: false,
                 canSend: true,
                 requiresApprovalForSend: true,
                 isDraftOnly: false,
+                supportsAutoIngest: true,
                 summaryKo: "자동 수신 · 승인 후 발송"
             )
         case "slack", "discord", "whatsapp":
             return ChannelCapability(
                 canRead: true,
                 canSearch: false,
+                canDraft: false,
                 canSend: true,
                 requiresApprovalForSend: true,
                 isDraftOnly: false,
@@ -182,22 +391,168 @@ public struct ChannelCapability: Equatable, Sendable {
             )
         case "x", "linkedin":
             return ChannelCapability(
-                canRead: true,
+                canRead: false,
                 canSearch: false,
+                canDraft: false,
                 canSend: true,
                 requiresApprovalForSend: true,
                 isDraftOnly: false,
-                summaryKo: "초안 · 승인 후 게시"
+                summaryKo: "수신 미지원 · 승인 후 발송"
             )
         default:
             return ChannelCapability(
                 canRead: true,
                 canSearch: false,
+                canDraft: false,
                 canSend: false,
                 requiresApprovalForSend: false,
                 isDraftOnly: false,
                 summaryKo: "상태 조회"
             )
+        }
+    }
+}
+
+public enum UnifiedConnectionsCapabilitiesState: Equatable, Sendable {
+    case idle
+    case loading
+    case loaded(ConnectionsCapabilities)
+    case failed(String)
+
+    public var loadedValue: ConnectionsCapabilities? {
+        if case .loaded(let value) = self { return value }
+        return nil
+    }
+
+    public var isLoading: Bool {
+        if case .loading = self { return true }
+        return false
+    }
+
+    public var errorMessage: String? {
+        if case .failed(let message) = self { return message }
+        return nil
+    }
+
+    public static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return true
+        }
+        return false
+    }
+
+    public func stateForLoadStart() -> UnifiedConnectionsCapabilitiesState {
+        loadedValue == nil ? .loading : self
+    }
+
+    public func stateAfterCancellation() -> UnifiedConnectionsCapabilitiesState {
+        if case .loading = self {
+            return .idle
+        }
+        return self
+    }
+
+    public static func resolveAfterLoad(
+        previous: UnifiedConnectionsCapabilitiesState,
+        result: Result<ConnectionsCapabilities, Error>,
+        isCurrent: Bool,
+        isTaskCancelled: Bool,
+        errorMessage: (Error) -> String = { UserFacingCopy.errorMessageKo($0) }
+    ) -> UnifiedConnectionsCapabilitiesState? {
+        guard isCurrent else {
+            return nil
+        }
+        switch result {
+        case .success(let value):
+            return isTaskCancelled ? previous.stateAfterCancellation() : .loaded(value)
+        case .failure(let error):
+            if isTaskCancelled || isCancellation(error) {
+                return previous.stateAfterCancellation()
+            }
+            return .failed(errorMessage(error))
+        }
+    }
+}
+
+public struct ExternalBotCatalogRowModel: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let displayName: String
+    public let statusLabelKo: String
+    public let isPlanned: Bool
+
+    public init(entry: ExternalBotCatalogEntry) {
+        self.id = entry.id
+        self.displayName = Self.displayNameKo(entry.id)
+        let normalizedStatus = entry.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.isPlanned = normalizedStatus == "planned"
+        self.statusLabelKo = Self.statusLabel(normalizedStatus)
+    }
+
+    private static func displayNameKo(_ id: String) -> String {
+        switch id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "muse_ai": return "Muse AI"
+        case "pickle": return "Pickle"
+        default: return ExternalBotFaultKind.sanitizeCopy(id)
+        }
+    }
+
+    private static func statusLabel(_ status: String) -> String {
+        switch status {
+        case "planned": return "준비 중"
+        case "enabled", "active", "available": return "사용 가능"
+        case "disabled", "off": return "꺼짐"
+        case "beta": return "시험 운영"
+        default: return "확인 필요"
+        }
+    }
+}
+
+public struct ConnectionsCapabilitiesSummaryModel: Equatable, Sendable {
+    public let mcpScopeSummaryKo: String?
+    public let mcpDesktopOnlyInstall: Bool
+    public let externalBotPairingLabelKo: String
+    public let externalBotDefaultLabelKo: String
+    public let externalBotRevokeLabelKo: String
+    public let externalBotSecurityLocksLabelKo: String
+    public let externalBotCatalogRows: [ExternalBotCatalogRowModel]
+
+    public init(capabilities: ConnectionsCapabilities) {
+        let scopeLabels = capabilities.mcp.scopeModes.compactMap(Self.mcpScopeLabel)
+        self.mcpScopeSummaryKo = scopeLabels.isEmpty ? nil : scopeLabels.joined(separator: " · ")
+        self.mcpDesktopOnlyInstall = capabilities.mcp.desktopOnlyInstall
+        self.externalBotPairingLabelKo = capabilities.externalBots.pairingSupported
+            ? UnifiedConnectionsCopy.externalBotPairingEnabledLabel
+            : UnifiedConnectionsCopy.externalBotPairingDisabledLabel
+        self.externalBotDefaultLabelKo = capabilities.externalBots.optInDefaultOff
+            ? UnifiedConnectionsCopy.externalBotDefaultOffLabel
+            : UnifiedConnectionsCopy.externalBotDefaultOnLabel
+        self.externalBotRevokeLabelKo = capabilities.externalBots.oneClickRevoke
+            ? UnifiedConnectionsCopy.externalBotOneClickRevokeLabel
+            : UnifiedConnectionsCopy.externalBotDesktopRevokeLabel
+        let lockLabels = capabilities.externalBots.fixedSecurityLocks.compactMap(Self.securityLockLabel)
+        self.externalBotSecurityLocksLabelKo = lockLabels.isEmpty
+            ? UnifiedConnectionsCopy.externalBotPermissionBadge
+            : lockLabels.joined(separator: " · ")
+        self.externalBotCatalogRows = capabilities.externalBots.catalog.map(ExternalBotCatalogRowModel.init)
+    }
+
+    private static func mcpScopeLabel(_ raw: String) -> String? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "all_allowed_bots": return UnifiedConnectionsCopy.toolAllAllowedBots
+        case "selected_bots_only": return UnifiedConnectionsCopy.toolSelectedBotsPrefix
+        default: return nil
+        }
+    }
+
+    private static func securityLockLabel(_ raw: String) -> String? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "read_only": return "읽기 전용"
+        case "no_tools": return "도구 실행 꺼짐"
+        case "no_host_access": return "기기 접근 차단"
+        default: return nil
         }
     }
 }
@@ -215,12 +570,16 @@ public struct UnifiedChannelRowModel: Identifiable, Equatable, Sendable {
     public let faultLabelKo: String?
     public let boundBotCount: Int
     public let isCatalogPlaceholder: Bool
+    public let isCapabilityConfirmed: Bool
 
     public var requiresSendApprovalNote: Bool {
-        !isCatalogPlaceholder && isConnected && !isExpired && capability.canSend && capability.requiresApprovalForSend
+        !isCatalogPlaceholder && isCapabilityConfirmed && isConnected && !isExpired && capability.canSend && capability.requiresApprovalForSend
     }
 
-    public init(summary: ConnectorHealthSummary) {
+    public init(
+        summary: ConnectorHealthSummary,
+        serverCapabilities: ConnectionsCapabilities? = nil
+    ) {
         let lowerState = summary.state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lowerError = (summary.lastError ?? "").lowercased()
         let expired = lowerState == "expired"
@@ -239,7 +598,13 @@ public struct UnifiedChannelRowModel: Identifiable, Equatable, Sendable {
             return value
         }
         self.accountSubtitle = parts.isEmpty ? nil : parts.joined(separator: " · ")
-        self.capability = ChannelCapability.resolve(kind: summary.kind)
+        let confirmed = serverCapabilities?.channel(for: summary.kind) != nil
+        self.isCapabilityConfirmed = confirmed
+        self.capability = ChannelCapability.resolve(
+            kind: summary.kind,
+            serverCapabilities: serverCapabilities
+        )
+        .applyingAccountScopes(kind: summary.kind, accountScopes: summary.scopes)
         self.isConnected = lowerState == "connected" && !expired
         self.isExpired = expired
         if expired {
@@ -257,12 +622,22 @@ public struct UnifiedChannelRowModel: Identifiable, Equatable, Sendable {
         self.isCatalogPlaceholder = false
     }
 
-    public init(catalogKind: String, title: String) {
+    public init(
+        catalogKind: String,
+        title: String,
+        serverCapabilities: ConnectionsCapabilities? = nil
+    ) {
         self.id = "catalog-\(catalogKind.lowercased())"
         self.kind = catalogKind
         self.title = title
         self.accountSubtitle = nil
-        self.capability = ChannelCapability.resolve(kind: catalogKind)
+        let confirmed = serverCapabilities?.channel(for: catalogKind) != nil
+        self.isCapabilityConfirmed = confirmed
+        self.capability = ChannelCapability.resolve(
+            kind: catalogKind,
+            serverCapabilities: serverCapabilities
+        )
+        .forUnconnectedCatalog(kind: catalogKind)
         self.isConnected = false
         self.isExpired = false
         self.statusLabelKo = "미연결"
@@ -536,21 +911,28 @@ public struct UnifiedConnectionsCatalog {
         ("x", "X")
     ]
 
-    public static func mergeChannels(_ accounts: [ConnectorHealthSummary]) -> [UnifiedChannelRowModel] {
-        var rows = accounts.map(UnifiedChannelRowModel.init)
+    public static func mergeChannels(
+        _ accounts: [ConnectorHealthSummary],
+        serverCapabilities: ConnectionsCapabilities? = nil
+    ) -> [UnifiedChannelRowModel] {
+        var rows = accounts.map {
+            UnifiedChannelRowModel(summary: $0, serverCapabilities: serverCapabilities)
+        }
         let presentKinds = Set(accounts.map { normalizedKind($0.kind) })
         for entry in supportedChannels where !presentKinds.contains(normalizedKind(entry.kind)) {
-            rows.append(UnifiedChannelRowModel(catalogKind: entry.kind, title: entry.title))
+            rows.append(
+                UnifiedChannelRowModel(
+                    catalogKind: entry.kind,
+                    title: entry.title,
+                    serverCapabilities: serverCapabilities
+                )
+            )
         }
         return rows
     }
 
     private static func normalizedKind(_ raw: String) -> String {
-        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower == "imap_smtp" || lower == "imap / smtp" || lower == "smtp" {
-            return "imap"
-        }
-        return lower
+        ServerChannelCapability.normalizeChannelId(raw)
     }
 }
 
@@ -569,6 +951,8 @@ public struct UnifiedConnectionsView: View {
     @State private var viewState: UnifiedConnectionsState
     @State private var catalogTools: [WorkspaceClient.ToolCatalog.Entry] = []
     @State private var catalogError: String?
+    @State private var capabilitiesState: UnifiedConnectionsCapabilitiesState = .idle
+    @State private var loadGeneration: Int = 0
     @State private var activeChannelSheet: UnifiedChannelSheet?
 
     private enum UnifiedChannelSheet: String, Identifiable {
@@ -614,7 +998,12 @@ public struct UnifiedConnectionsView: View {
             fallbackError: fallbackError
         )
         let toolRows = snapshot.installs.map(UnifiedToolRowModel.init)
-        let channelRows = UnifiedConnectionsCatalog.mergeChannels(snapshot.connectors)
+        let capabilities = capabilitiesState.loadedValue
+        let capabilitiesSummary = capabilities.map(ConnectionsCapabilitiesSummaryModel.init)
+        let channelRows = UnifiedConnectionsCatalog.mergeChannels(
+            snapshot.connectors,
+            serverCapabilities: capabilities
+        )
 
         VStack(spacing: 0) {
             header(palette: palette)
@@ -637,7 +1026,12 @@ public struct UnifiedConnectionsView: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     switch viewState.selectedTab {
                     case .tools:
-                        toolsSection(toolRows, snapshot: snapshot, palette: palette)
+                        toolsSection(
+                            toolRows,
+                            snapshot: snapshot,
+                            capabilitiesSummary: capabilitiesSummary,
+                            palette: palette
+                        )
                     case .channels:
                         channelsSection(
                             channelRows,
@@ -646,12 +1040,18 @@ public struct UnifiedConnectionsView: View {
                             palette: palette
                         )
                     case .externalBots:
-                        externalBotsSection(palette: palette)
+                        externalBotsSection(
+                            capabilitiesSummary: capabilitiesSummary,
+                            palette: palette
+                        )
                     }
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
                 .padding(.top, AgentFlowSpace.u2)
                 .padding(.bottom, AgentFlowSpace.u6)
+            }
+            .refreshable {
+                await loadConnections(scope: DirectoryScope(connection.state), refreshBots: true)
             }
         }
         .background(palette.bg.ignoresSafeArea())
@@ -662,8 +1062,12 @@ public struct UnifiedConnectionsView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("unified-connections-screen")
         .onChange(of: scope) { _, _ in
+            loadGeneration &+= 1
             activeChannelSheet = nil
             viewState.resetTransientRevokeState()
+            catalogTools = []
+            catalogError = nil
+            capabilitiesState = .idle
         }
         .sheet(item: $activeChannelSheet) { sheet in
             NavigationStack {
@@ -697,7 +1101,7 @@ public struct UnifiedConnectionsView: View {
             }
         }
         .task(id: scope) {
-            await loadCatalogIfAvailable()
+            await loadConnections(scope: scope, refreshBots: true)
         }
     }
 
@@ -762,8 +1166,13 @@ public struct UnifiedConnectionsView: View {
     private func toolsSection(
         _ rows: [UnifiedToolRowModel],
         snapshot: UnifiedConnectionsSnapshot,
+        capabilitiesSummary: ConnectionsCapabilitiesSummaryModel?,
         palette: AgentFlowPalette
     ) -> some View {
+        capabilitiesFeedbackBanner(palette: palette)
+        if let capabilitiesSummary {
+            mcpPolicyCard(capabilitiesSummary, palette: palette)
+        }
         if let loadError = snapshot.mcpLoadErrorMessage {
             monochromeEmptyCard(
                 title: UnifiedConnectionsCopy.toolLoadErrorTitle,
@@ -868,6 +1277,10 @@ public struct UnifiedConnectionsView: View {
         error: String?,
         palette: AgentFlowPalette
     ) -> some View {
+        capabilitiesFeedbackBanner(
+            palette: palette,
+            hasUnconfirmedChannels: rows.contains(where: { !$0.isCapabilityConfirmed })
+        )
         if let error, !error.isEmpty {
             Text(ExternalBotFaultKind.sanitizeCopy(error))
                 .font(AgentFlowFont.xxs)
@@ -1045,16 +1458,37 @@ public struct UnifiedConnectionsView: View {
     }
 
     @ViewBuilder
-    private func externalBotsSection(palette: AgentFlowPalette) -> some View {
+    private func externalBotsSection(
+        capabilitiesSummary: ConnectionsCapabilitiesSummaryModel?,
+        palette: AgentFlowPalette
+    ) -> some View {
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+        HStack(spacing: AgentFlowSpace.u2_5) {
+            Image(systemName: "desktopcomputer")
+                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                .foregroundStyle(palette.fg3)
+                .accessibilityHidden(true)
+            Text(UnifiedConnectionsCopy.externalBotReadOnlyNotice)
+                .font(AgentFlowFont.xxs.weight(.medium))
+                .foregroundStyle(palette.fg2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, AgentFlowSpace.u3)
+        .padding(.vertical, AgentFlowSpace.u2_5)
+        .background(shape.fill(palette.s1))
+        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+        .accessibilityIdentifier("connections-external-bot-readonly-banner")
+
         HStack(spacing: AgentFlowSpace.u2) {
             Image(systemName: "lock")
                 .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
                 .foregroundStyle(palette.fg3)
                 .accessibilityHidden(true)
-            Text(UnifiedConnectionsCopy.externalBotPermissionBadge)
+            Text(capabilitiesSummary?.externalBotSecurityLocksLabelKo ?? UnifiedConnectionsCopy.externalBotPermissionBadge)
                 .font(AgentFlowFont.xxs.weight(.medium))
                 .foregroundStyle(palette.fg2)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, AgentFlowSpace.u3)
@@ -1062,6 +1496,12 @@ public struct UnifiedConnectionsView: View {
         .background(shape.fill(palette.s1))
         .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         .accessibilityIdentifier("connections-external-bot-permission-note")
+
+        capabilitiesFeedbackBanner(palette: palette)
+
+        if let capabilitiesSummary {
+            externalBotSummaryCard(capabilitiesSummary, palette: palette)
+        }
 
         if let revokeError = viewState.revokeErrorMessage, !revokeError.isEmpty {
             Text(ExternalBotFaultKind.sanitizeCopy(revokeError))
@@ -1071,11 +1511,14 @@ public struct UnifiedConnectionsView: View {
         }
 
         if externalBots.isEmpty {
-            monochromeEmptyCard(
-                title: UnifiedConnectionsCopy.externalBotEmptyTitle,
-                detail: UnifiedConnectionsCopy.externalBotEmptyDetail,
-                palette: palette
-            )
+            if capabilitiesSummary == nil {
+                monochromeEmptyCard(
+                    title: UnifiedConnectionsCopy.externalBotDesktopCheckTitle,
+                    detail: UnifiedConnectionsCopy.externalBotMobileListUnavailableNote,
+                    palette: palette
+                )
+                .accessibilityIdentifier("connections-external-bot-desktop-check")
+            }
         } else {
             VStack(spacing: 0) {
                 ForEach(Array(externalBots.enumerated()), id: \.element.id) { index, bot in
@@ -1208,24 +1651,252 @@ public struct UnifiedConnectionsView: View {
         .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
     }
 
+    @ViewBuilder
+    private func capabilitiesFeedbackBanner(
+        palette: AgentFlowPalette,
+        hasUnconfirmedChannels: Bool = false
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+        switch capabilitiesState {
+        case .loaded:
+            if hasUnconfirmedChannels {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Text(UnifiedConnectionsCopy.capabilitiesMissingChannelTitle)
+                        .font(AgentFlowFont.ui.weight(.medium))
+                        .foregroundStyle(palette.fg)
+                    monochromeActionButton(UnifiedConnectionsCopy.capabilitiesRetryLabel, palette: palette) {
+                        Task { @MainActor in
+                            await loadConnections(scope: DirectoryScope(connection.state), refreshBots: false)
+                        }
+                    }
+                    .accessibilityIdentifier("connections-capabilities-retry")
+                }
+                .padding(AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(shape.fill(palette.s1))
+                .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                .accessibilityIdentifier("connections-capabilities-incomplete")
+            }
+        case .idle:
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                Text(UnifiedConnectionsCopy.capabilitiesIdleTitle)
+                    .font(AgentFlowFont.ui.weight(.medium))
+                    .foregroundStyle(palette.fg)
+                monochromeActionButton(UnifiedConnectionsCopy.capabilitiesRetryLabel, palette: palette) {
+                    Task { @MainActor in
+                        await loadConnections(scope: DirectoryScope(connection.state), refreshBots: false)
+                    }
+                }
+                .accessibilityIdentifier("connections-capabilities-retry")
+            }
+            .padding(AgentFlowSpace.u3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(shape.fill(palette.s1))
+            .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .accessibilityIdentifier("connections-capabilities-idle")
+        case .loading:
+            HStack(spacing: AgentFlowSpace.u2) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(palette.fg3)
+                Text(UnifiedConnectionsCopy.capabilitiesLoadingLabel)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u2_5)
+            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
+            .background(shape.fill(palette.s1))
+            .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .accessibilityIdentifier("connections-capabilities-loading")
+        case .failed(let message):
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                Text(UnifiedConnectionsCopy.capabilitiesLoadErrorTitle)
+                    .font(AgentFlowFont.ui.weight(.medium))
+                    .foregroundStyle(palette.fg)
+                Text(ExternalBotFaultKind.sanitizeCopy(message))
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                monochromeActionButton(UnifiedConnectionsCopy.capabilitiesRetryLabel, palette: palette) {
+                    Task { @MainActor in
+                        await loadConnections(scope: DirectoryScope(connection.state), refreshBots: false)
+                    }
+                }
+                .accessibilityIdentifier("connections-capabilities-retry")
+            }
+            .padding(AgentFlowSpace.u3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(shape.fill(palette.s1))
+            .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .accessibilityIdentifier("connections-capabilities-error")
+        }
+    }
+
+    private func mcpPolicyCard(
+        _ summary: ConnectionsCapabilitiesSummaryModel,
+        palette: AgentFlowPalette
+    ) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            Text(UnifiedConnectionsCopy.mcpPolicyTitle)
+                .font(AgentFlowFont.xxs.weight(.semibold))
+                .foregroundStyle(palette.fg3)
+            if let scopeSummary = summary.mcpScopeSummaryKo {
+                Text(scopeSummary)
+                    .font(AgentFlowFont.ui.weight(.medium))
+                    .foregroundStyle(palette.fg)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if summary.mcpDesktopOnlyInstall {
+                Text(UnifiedConnectionsCopy.mcpDesktopOnlyInstallNote)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, AgentFlowSpace.u3)
+        .padding(.vertical, AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+        .agentFlowCard()
+        .accessibilityIdentifier("connections-mcp-policy-card")
+    }
+
+    private func externalBotSummaryCard(
+        _ summary: ConnectionsCapabilitiesSummaryModel,
+        palette: AgentFlowPalette
+    ) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                Text(UnifiedConnectionsCopy.externalBotStatusTitle)
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg3)
+                Text("\(summary.externalBotPairingLabelKo) · \(summary.externalBotDefaultLabelKo)")
+                    .font(AgentFlowFont.ui.weight(.medium))
+                    .foregroundStyle(palette.fg)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(summary.externalBotRevokeLabelKo)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(UnifiedConnectionsCopy.externalBotMobileListUnavailableNote)
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u3)
+            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+            .agentFlowCard()
+            .accessibilityIdentifier("connections-external-bot-summary-card")
+
+            if !summary.externalBotCatalogRows.isEmpty {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Text(UnifiedConnectionsCopy.externalBotCatalogTitle)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                        .padding(.top, AgentFlowSpace.u1)
+                    VStack(spacing: 0) {
+                        ForEach(Array(summary.externalBotCatalogRows.enumerated()), id: \.element.id) { index, row in
+                            HStack(spacing: AgentFlowSpace.u2) {
+                                Text(row.displayName)
+                                    .font(AgentFlowFont.ui.weight(.medium))
+                                    .foregroundStyle(palette.fg)
+                                    .lineLimit(1)
+                                Spacer(minLength: AgentFlowSpace.u2)
+                                monochromeStateLabel(row.statusLabelKo, emphasized: false, palette: palette)
+                            }
+                            .padding(.horizontal, AgentFlowSpace.u3)
+                            .padding(.vertical, AgentFlowSpace.u3)
+                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+                            .accessibilityIdentifier("connections-external-bot-catalog-\(row.id)")
+                            if index < summary.externalBotCatalogRows.count - 1 {
+                                Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
+                            }
+                        }
+                    }
+                    .agentFlowCard()
+                }
+            }
+        }
+    }
+
     @MainActor
-    private func loadCatalogIfAvailable() async {
-        let scope = DirectoryScope(connection.state)
+    private func loadConnections(scope: DirectoryScope, refreshBots: Bool) async {
+        guard scope == DirectoryScope(connection.state) else {
+            return
+        }
+        loadGeneration &+= 1
+        let generation = loadGeneration
         guard scope.profile != nil, let client = connection.state.workspace else {
             catalogTools = []
             catalogError = nil
+            capabilitiesState = .idle
             return
         }
+        if refreshBots, let bots {
+            bots.send(.loadConnectors)
+            bots.send(.loadMcpInstalls)
+        }
         let request = WorkspaceRequest(connection.state)
-        do {
-            let catalog = try await client.toolCatalog()
-            guard scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
-            var ids = Set<String>()
-            catalogTools = catalog.entries.filter { ids.insert($0.id).inserted }
-            catalogError = nil
-        } catch {
-            guard scope == DirectoryScope(connection.state), request.accepts(connection, error: error) else { return }
-            catalogError = "추가 가능한 도구 목록을 불러오지 못했어요."
+        let previousCapabilitiesState = capabilitiesState
+        capabilitiesState = previousCapabilitiesState.stateForLoadStart()
+        async let capabilitiesResult: Result<ConnectionsCapabilities, Error> = {
+            do {
+                return .success(try await client.connectionsCapabilities())
+            } catch {
+                return .failure(error)
+            }
+        }()
+        async let catalogResult: Result<WorkspaceClient.ToolCatalog, Error> = {
+            do {
+                return .success(try await client.toolCatalog())
+            } catch {
+                return .failure(error)
+            }
+        }()
+
+        let resolvedCapabilities = await capabilitiesResult
+        let isCurrent = generation == loadGeneration
+            && scope == DirectoryScope(connection.state)
+            && request == WorkspaceRequest(connection.state)
+        if isCurrent {
+            let cancelled = Task.isCancelled
+            if case .failure(let error) = resolvedCapabilities,
+               !cancelled,
+               !UnifiedConnectionsCapabilitiesState.isCancellation(error) {
+                guard request.accepts(connection, error: error) else {
+                    if Task.isCancelled {
+                        capabilitiesState = previousCapabilitiesState.stateAfterCancellation()
+                    }
+                    return
+                }
+            }
+            if let nextCapabilitiesState = UnifiedConnectionsCapabilitiesState.resolveAfterLoad(
+                previous: previousCapabilitiesState,
+                result: resolvedCapabilities,
+                isCurrent: isCurrent,
+                isTaskCancelled: cancelled
+            ) {
+                capabilitiesState = nextCapabilitiesState
+            }
+        }
+
+        let resolvedCatalog = await catalogResult
+        switch resolvedCatalog {
+        case .success(let catalog):
+            if generation == loadGeneration, scope == DirectoryScope(connection.state), request.accepts(connection) {
+                var ids = Set<String>()
+                catalogTools = catalog.entries.filter { ids.insert($0.id).inserted }
+                catalogError = nil
+            }
+        case .failure(let error):
+            if !UnifiedConnectionsCapabilitiesState.isCancellation(error),
+               generation == loadGeneration,
+               scope == DirectoryScope(connection.state),
+               request.accepts(connection, error: error) {
+                catalogError = "추가 가능한 도구 목록을 불러오지 못했어요."
+            }
         }
     }
 }

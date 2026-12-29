@@ -1363,10 +1363,26 @@ public struct ConnectorHealthSummary: Identifiable, Codable, Sendable, Equatable
     public let state: String
     public let hasCredentials: Bool
     public let accountLabel: String?
+    public let scopes: [String]
     public let boundBotCount: Int
     public let lastInboundAt: String?
     public let lastOutboundAt: String?
     public let lastError: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case kind
+        case label
+        case transportMode
+        case state
+        case hasCredentials
+        case accountLabel
+        case scopes
+        case boundBotCount
+        case lastInboundAt
+        case lastOutboundAt
+        case lastError
+    }
 
     public init(
         id: String,
@@ -1376,6 +1392,7 @@ public struct ConnectorHealthSummary: Identifiable, Codable, Sendable, Equatable
         state: String,
         hasCredentials: Bool = false,
         accountLabel: String? = nil,
+        scopes: [String] = [],
         boundBotCount: Int = 0,
         lastInboundAt: String? = nil,
         lastOutboundAt: String? = nil,
@@ -1388,10 +1405,27 @@ public struct ConnectorHealthSummary: Identifiable, Codable, Sendable, Equatable
         self.state = state
         self.hasCredentials = hasCredentials
         self.accountLabel = accountLabel
+        self.scopes = scopes
         self.boundBotCount = boundBotCount
         self.lastInboundAt = lastInboundAt
         self.lastOutboundAt = lastOutboundAt
         self.lastError = lastError
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        kind = try container.decode(String.self, forKey: .kind)
+        label = try container.decode(String.self, forKey: .label)
+        transportMode = try container.decode(String.self, forKey: .transportMode)
+        state = try container.decode(String.self, forKey: .state)
+        hasCredentials = try container.decode(Bool.self, forKey: .hasCredentials)
+        accountLabel = try container.decodeIfPresent(String.self, forKey: .accountLabel)
+        scopes = try container.decodeIfPresent([String].self, forKey: .scopes) ?? []
+        boundBotCount = try container.decode(Int.self, forKey: .boundBotCount)
+        lastInboundAt = try container.decodeIfPresent(String.self, forKey: .lastInboundAt)
+        lastOutboundAt = try container.decodeIfPresent(String.self, forKey: .lastOutboundAt)
+        lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
     }
 
     public var kindDisplayKo: String {
