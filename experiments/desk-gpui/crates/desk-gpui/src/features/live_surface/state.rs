@@ -236,22 +236,50 @@ impl LiveSurfaceViewState {
         false
     }
 
+    #[cfg(test)]
     pub fn apply_surface_list(
         &mut self,
         session_id: &str,
         conn_gen: u64,
         list: LiveSurfaceListResponse,
     ) -> bool {
+        self.apply_surface_list_preserving(session_id, conn_gen, list, None)
+    }
+
+    pub fn apply_surface_list_preserving(
+        &mut self,
+        session_id: &str,
+        conn_gen: u64,
+        list: LiveSurfaceListResponse,
+        preserve_surface_id: Option<&str>,
+    ) -> bool {
         if self.session_id.as_deref() != Some(session_id) || self.connection_generation != conn_gen
         {
             return false;
         }
         let caps = self.capabilities.as_ref();
-        let filtered: Vec<LiveSurfaceSummary> = list
+        let raw_contains_preserve_id =
+            preserve_surface_id.is_some_and(|id| list.surfaces.iter().any(|s| s.surface_id == id));
+        let mut filtered: Vec<LiveSurfaceSummary> = list
             .surfaces
             .into_iter()
             .filter(|s| is_surface_supported_by_capabilities(caps, s.kind))
             .collect();
+        let mut preserved_active = false;
+        if let Some(preserve_id) = preserve_surface_id
+            && !raw_contains_preserve_id
+            && let Some(pos) = self
+                .surfaces
+                .iter()
+                .position(|s| s.surface_id == preserve_id)
+        {
+            let existing = self.surfaces[pos].clone();
+            if is_surface_supported_by_capabilities(caps, existing.kind) {
+                let insert_at = pos.min(filtered.len());
+                filtered.insert(insert_at, existing);
+                preserved_active = self.active_surface_id.as_deref() == Some(preserve_id);
+            }
+        }
         let prev_active = self.active_surface_id.clone();
         self.surfaces = filtered;
         if self.surfaces.is_empty() {
@@ -266,7 +294,7 @@ impl LiveSurfaceViewState {
         if !still_exists {
             self.active_surface_id = Some(self.surfaces[0].surface_id.clone());
             self.seed_from_active_summary();
-        } else {
+        } else if !preserved_active {
             self.merge_active_summary();
         }
         if self.mode == LiveSurfacePanelMode::Hidden && !self.dismissed {

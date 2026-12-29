@@ -498,10 +498,12 @@ impl LiveSurfacePanel {
                 if let Ok(result) = outcome {
                     match result {
                         Ok(list) => {
-                            let active_changed =
-                                panel
-                                    .state
-                                    .apply_surface_list(&session_id, req_conn_gen, list);
+                            let active_changed = panel.state.apply_surface_list_preserving(
+                                &session_id,
+                                req_conn_gen,
+                                list,
+                                panel.deleting_surface_id.as_deref(),
+                            );
                             if panel.state.active_surface_id.is_none() {
                                 panel.teardown_stream(cx);
                                 if let Some(callback) = panel.on_collapse.clone() {
@@ -2437,6 +2439,256 @@ mod tests {
         );
         assert!(state.surfaces.is_empty());
         assert!(state.active_surface_id.is_none());
+    }
+
+    #[test]
+    fn fast_empty_list_during_in_flight_delete_preserves_active_for_403_and_control() {
+        let mut state = LiveSurfaceViewState {
+            capabilities: Some(sample_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        state.reset_for_session(Some("sess-1".to_owned()), 7);
+        state.apply_surface_list(
+            "sess-1",
+            7,
+            LiveSurfaceListResponse {
+                surfaces: vec![sample_surface("s1")],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        state.expand_to_right_panel();
+        state.connected = true;
+        state.control_owner = LiveSurfaceControlOwnerKind::User;
+        state.holds_local_control_lease = true;
+
+        let mut list_gen = 3_u64;
+        let in_flight_req_gen = list_gen;
+        let deleting_surface_id = Some("s1");
+        assert!(should_accept_list_response(
+            list_gen,
+            in_flight_req_gen,
+            state.session_id.as_deref(),
+            "sess-1",
+            state.connection_generation,
+            7,
+        ));
+        let active_changed = state.apply_surface_list_preserving(
+            "sess-1",
+            7,
+            LiveSurfaceListResponse {
+                surfaces: vec![],
+                mobile_single_surface_enforced: true,
+            },
+            deleting_surface_id,
+        );
+        assert!(!active_changed);
+        assert_eq!(state.active_surface_id.as_deref(), Some("s1"));
+        assert_eq!(state.mode, LiveSurfacePanelMode::RightPanel);
+        assert!(state.connected);
+        assert_eq!(state.control_owner, LiveSurfaceControlOwnerKind::User);
+        assert!(state.holds_local_control_lease);
+
+        let forbidden = DeskError::HttpStatus {
+            status: 403,
+            message: r#"{"error":{"code":"forbidden","message":"forbidden"}}"#.to_owned(),
+        };
+        finish_surface_delete_outcome(&mut state, &mut list_gen, "s1", Err(&forbidden));
+        assert_eq!(state.active_surface_id.as_deref(), Some("s1"));
+        assert_eq!(state.mode, LiveSurfacePanelMode::RightPanel);
+        assert!(state.connected);
+        assert!(state.holds_local_control_lease);
+        assert!(state.error_message.is_some());
+    }
+
+    #[test]
+    fn in_flight_delete_preserves_target_while_applying_other_updates_and_revocations() {
+        use desk_protocol::live_surface::{
+            ErrorEvent, LIVE_SURFACE_ERROR_FORBIDDEN, LiveSurfaceServerMessage,
+        };
+
+        let mut state = LiveSurfaceViewState {
+            capabilities: Some(sample_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        state.reset_for_session(Some("sess-1".to_owned()), 7);
+        state.apply_surface_list(
+            "sess-1",
+            7,
+            LiveSurfaceListResponse {
+                surfaces: vec![sample_surface("s1"), sample_surface("s2")],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        state.expand_to_right_panel();
+        state.connected = true;
+        state.control_owner = LiveSurfaceControlOwnerKind::User;
+        state.holds_local_control_lease = true;
+
+        let mut updated_s2 = sample_surface("s2");
+        updated_s2.display_name = "Device s2 updated".to_owned();
+        let active_changed = state.apply_surface_list_preserving(
+            "sess-1",
+            7,
+            LiveSurfaceListResponse {
+                surfaces: vec![updated_s2.clone()],
+                mobile_single_surface_enforced: true,
+            },
+            Some("s1"),
+        );
+        assert!(!active_changed);
+        assert_eq!(state.active_surface_id.as_deref(), Some("s1"));
+        assert!(state.holds_local_control_lease);
+        assert_eq!(state.surfaces[0].surface_id, "s1");
+        assert_eq!(state.surfaces[1].display_name, "Device s2 updated");
+
+        let mut revoked_s1 = sample_surface("s1");
+        revoked_s1.can_control = false;
+        state.apply_surface_list_preserving(
+            "sess-1",
+            7,
+            LiveSurfaceListResponse {
+                surfaces: vec![revoked_s1, updated_s2.clone()],
+                mobile_single_surface_enforced: true,
+            },
+            Some("s1"),
+        );
+        assert!(!state.can_control);
+        assert!(!state.holds_local_control_lease);
+
+        let mut unknown_s1 = sample_surface("s1");
+        unknown_s1.kind = LiveSurfaceKind::Unknown;
+        assert!(state.apply_surface_list_preserving(
+            "sess-1",
+            7,
+            LiveSurfaceListResponse {
+                surfaces: vec![unknown_s1, updated_s2],
+                mobile_single_surface_enforced: true,
+            },
+            Some("s1"),
+        ));
+        assert_eq!(state.active_surface_id.as_deref(), Some("s2"));
+        assert_eq!(state.surfaces.len(), 1);
+
+        let mut state_cap = LiveSurfaceViewState {
+            capabilities: Some(sample_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        state_cap.reset_for_session(Some("sess-1".to_owned()), 7);
+        state_cap.apply_surface_list(
+            "sess-1",
+            7,
+            LiveSurfaceListResponse {
+                surfaces: vec![sample_surface("s1")],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        state_cap.connected = true;
+        state_cap.holds_local_control_lease = true;
+        let mut caps_no_android = BTreeMap::new();
+        caps_no_android.insert(CAP_LIVE_SURFACE.to_owned(), CapabilityState::Available);
+        state_cap.capabilities = Some(Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: caps_no_android,
+            os: None,
+            arch: None,
+            ssh_attach_enabled: None,
+        });
+        assert!(state_cap.apply_surface_list_preserving(
+            "sess-1",
+            7,
+            LiveSurfaceListResponse {
+                surfaces: vec![],
+                mobile_single_surface_enforced: true,
+            },
+            Some("s1"),
+        ));
+        assert!(state_cap.active_surface_id.is_none());
+        assert_eq!(state_cap.mode, LiveSurfacePanelMode::Hidden);
+
+        let mut state_ws = LiveSurfaceViewState {
+            capabilities: Some(sample_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        state_ws.reset_for_session(Some("sess-1".to_owned()), 7);
+        state_ws.apply_surface_list(
+            "sess-1",
+            7,
+            LiveSurfaceListResponse {
+                surfaces: vec![sample_surface("s1")],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        state_ws.connected = true;
+        state_ws.holds_local_control_lease = true;
+        let effect = state_ws.apply_server_event(LiveSurfaceServerMessage::Error(ErrorEvent {
+            code: LIVE_SURFACE_ERROR_FORBIDDEN.to_owned(),
+            message: "forbidden".to_owned(),
+            retryable: Some(false),
+            control_epoch: None,
+            input_id: None,
+        }));
+        assert!(effect.disconnect);
+        assert!(effect.discard_frame);
+        assert!(!state_ws.connected);
+        assert!(!state_ws.can_control);
+        assert!(!state_ws.holds_local_control_lease);
+    }
+
+    #[test]
+    fn switching_device_during_in_flight_delete_keeps_other_device_intact() {
+        let mut state = LiveSurfaceViewState {
+            capabilities: Some(sample_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        state.reset_for_session(Some("sess-1".to_owned()), 7);
+        state.apply_surface_list(
+            "sess-1",
+            7,
+            LiveSurfaceListResponse {
+                surfaces: vec![sample_surface("s1"), sample_surface("s2")],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        state.expand_to_right_panel();
+        assert!(state.select_surface("s2"));
+        state.connected = true;
+        state.control_owner = LiveSurfaceControlOwnerKind::User;
+        state.holds_local_control_lease = true;
+
+        let mut list_gen = 5_u64;
+        let req_gen = list_gen;
+        let mut s2 = sample_surface("s2");
+        s2.control_owner = LiveSurfaceControlOwnerKind::User;
+        assert!(!state.apply_surface_list_preserving(
+            "sess-1",
+            7,
+            LiveSurfaceListResponse {
+                surfaces: vec![s2],
+                mobile_single_surface_enforced: true,
+            },
+            Some("s1"),
+        ));
+        assert_eq!(state.active_surface_id.as_deref(), Some("s2"));
+        assert!(state.connected);
+        assert!(state.holds_local_control_lease);
+        assert_eq!(state.surfaces.len(), 2);
+
+        let (was_active, selected_next) =
+            finish_surface_delete_outcome(&mut state, &mut list_gen, "s1", Ok(()));
+        assert!(!was_active);
+        assert!(!selected_next);
+        assert_eq!(state.active_surface_id.as_deref(), Some("s2"));
+        assert!(state.connected);
+        assert!(state.holds_local_control_lease);
+        assert_eq!(state.surfaces.len(), 1);
+        assert!(!should_accept_list_response(
+            list_gen,
+            req_gen,
+            state.session_id.as_deref(),
+            "sess-1",
+            state.connection_generation,
+            7,
+        ));
     }
 
     #[test]
