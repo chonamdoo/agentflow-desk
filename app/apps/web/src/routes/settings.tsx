@@ -76,6 +76,8 @@ import { useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { sidebarPalette } from "@/lib/shell-metrics";
 import { useVisibleSelection } from "@/lib/use-visible-selection";
 import { cn } from "@/lib/utils";
+import { useViewport } from "@/lib/viewport";
+import { useUiStore } from "@/stores/ui";
 
 function CodingWorkflowSettingsCard() {
   const { lang } = useI18n();
@@ -589,6 +591,9 @@ export function SettingsPage({
   const backRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
   const compactNav = useCompactNav();
+  const viewport = useViewport();
+  const usageOverlayOpen = useUiStore((s) => s.usageOverlayOpen);
+  const mobileUsageOpen = viewport.phone && usageOverlayOpen;
   const handleBack = useCallback(() => {
     if (router?.history?.canGoBack()) {
       router.history.back();
@@ -891,7 +896,7 @@ export function SettingsPage({
               </Button>
             )}
           </header>
-          <HostDisconnectBanner />
+          {mobileUsageOpen ? null : <HostDisconnectBanner />}
           <div className="set-body scroll-thin" key={active?.id}>
             <div className={cn("set-detail", active?.id === "connections" && "max-w-5xl")}>
               {active?.render(

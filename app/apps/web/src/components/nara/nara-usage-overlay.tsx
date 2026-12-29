@@ -654,6 +654,7 @@ export interface NaraUsageOverlayProps {
   activeAccountId?: string | null;
   offline?: boolean;
   connectionLost?: boolean;
+  hasShellConnectionBanner?: boolean;
   lastSyncedAt?: string | null;
   isMobile?: boolean;
   isLandscape?: boolean;
@@ -688,6 +689,7 @@ export function NaraUsageOverlay({
   activeAccountId,
   offline = false,
   connectionLost = false,
+  hasShellConnectionBanner = false,
   lastSyncedAt = null,
   isMobile = false,
   isLandscape = false,
@@ -766,10 +768,14 @@ export function NaraUsageOverlay({
     [limitsInputs, report, providerDescriptors],
   );
 
-  const showConnectionNotice = offline || (isMobile && connectionLost);
+  const showConnectionNotice = hasShellConnectionBanner
+    ? false
+    : offline || (isMobile && connectionLost);
+  const suppressStaleForConnection =
+    offline || showConnectionNotice || (hasShellConnectionBanner && connectionLost);
   const staleTargets = useMemo(
-    () => collectStaleUsageTargets(groups, showConnectionNotice, staleErrorTargets),
-    [groups, showConnectionNotice, staleErrorTargets],
+    () => collectStaleUsageTargets(groups, suppressStaleForConnection, staleErrorTargets),
+    [groups, suppressStaleForConnection, staleErrorTargets],
   );
 
   const hasPaceTick = useMemo(
@@ -1466,7 +1472,10 @@ export function NaraUsageOverlayHost() {
   const [range, setRange] = useState<UsageOverlayRange>("week");
   const [hostFilter, setHostFilter] = useState("");
   const [providerFilter, setProviderFilter] = useState("");
-  const [refreshNotice, setRefreshNotice] = useState<string | null>(null);
+  const [refreshNotice, setRefreshNotice] = useState<{
+    kind: "cooldown" | "error";
+    text: string;
+  } | null>(null);
   const nowMs = useNow();
 
   const limitsQuery = useRateLimits(open);
@@ -1547,21 +1556,25 @@ export function NaraUsageOverlayHost() {
     if (offline || (viewport.phone && connectionLost) || refreshMutation.isPending) return;
     const waitSeconds = computeEarliestCooldownSeconds(groups, Date.now());
     if (waitSeconds !== null && waitSeconds > 0) {
-      setRefreshNotice(
-        lang === "ko"
-          ? `${waitSeconds}초 뒤에 다시 잴 수 있어요.`
-          : `Try refreshing again in ${waitSeconds}s.`,
-      );
+      setRefreshNotice({
+        kind: "cooldown",
+        text:
+          lang === "ko"
+            ? `${waitSeconds}초 뒤에 다시 잴 수 있어요.`
+            : `Try refreshing again in ${waitSeconds}s.`,
+      });
       return;
     }
     setRefreshNotice(null);
     refreshMutation.mutate(undefined, {
       onError: () => {
-        setRefreshNotice(
-          lang === "ko"
-            ? `${localHostName} 한도를 새로고침하지 못했어요.`
-            : `Could not refresh limits for ${localHostName}.`,
-        );
+        setRefreshNotice({
+          kind: "error",
+          text:
+            lang === "ko"
+              ? `${localHostName} 한도를 새로고침하지 못했어요.`
+              : `Could not refresh limits for ${localHostName}.`,
+        });
       },
     });
   }, [offline, viewport.phone, connectionLost, refreshMutation, groups, lang, localHostName]);
@@ -1576,6 +1589,14 @@ export function NaraUsageOverlayHost() {
     [navigate, resetRefresh, setStoreOpen],
   );
 
+  const visibleRefreshNotice =
+    refreshNotice === null
+      ? null
+      : refreshNotice.kind === "error" &&
+          (offline || connectionLost || (tab === "limits" && staleErrorTargets.length > 0))
+        ? null
+        : refreshNotice.text;
+
   return (
     <NaraUsageOverlay
       open={open}
@@ -1586,7 +1607,7 @@ export function NaraUsageOverlayHost() {
       staleErrorTargets={staleErrorTargets}
       onRefreshLimits={handleRefresh}
       refreshing={refreshMutation.isPending}
-      refreshNotice={refreshNotice}
+      refreshNotice={visibleRefreshNotice}
       hosts={hosts}
       providerDescriptors={providers}
       report={reportQuery.data}
@@ -1602,6 +1623,7 @@ export function NaraUsageOverlayHost() {
       onProviderFilterChange={setProviderFilter}
       offline={offline}
       connectionLost={connectionLost}
+      hasShellConnectionBanner={!viewport.phone}
       isMobile={viewport.phone}
       isLandscape={isLandscape}
       lang={lang}

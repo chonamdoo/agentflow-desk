@@ -250,6 +250,23 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
         })
         .map_err(|err| err.to_string())?;
     same("new work while disconnected", started_new_work, false)?;
+    let duplicate_server_error = screen
+        .app
+        .read_with(screen.cx, |app, _| {
+            app.server_error.as_deref().is_some_and(|err| {
+                crate::should_render_server_error_banner(
+                    !app.surface_state.connection.connected,
+                    err,
+                    app.cloud_hosts_load_error.as_deref(),
+                )
+            })
+        })
+        .map_err(|err| err.to_string())?;
+    same(
+        "duplicate server error banner while disconnected",
+        duplicate_server_error,
+        false,
+    )?;
     let stopped = screen.with_app(|app| std::mem::replace(&mut app.bots_estop, true))?;
     let during_stop = screen.shown()?.header;
     screen.with_app(|app| app.bots_estop = stopped)?;

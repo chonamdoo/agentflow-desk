@@ -1531,8 +1531,11 @@ impl DeskApp {
         };
 
         let stale_banner = self
-            .usage_overlay
-            .stale_banner_message(lang)
+            .surface_state
+            .connection
+            .connected
+            .then(|| self.usage_overlay.stale_banner_message(lang))
+            .flatten()
             .map(|msg| render_usage_stale_banner(msg, palette).id("usage-overlay-stale-banner"));
 
         div()

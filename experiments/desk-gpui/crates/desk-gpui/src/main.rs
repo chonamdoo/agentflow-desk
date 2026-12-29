@@ -30593,6 +30593,17 @@ fn status_bar_connection_copy(has_error: bool) -> &'static str {
     }
 }
 
+fn should_render_server_error_banner(
+    disconnect_banner_shown: bool,
+    server_error: &str,
+    cloud_hosts_load_error: Option<&str>,
+) -> bool {
+    if !disconnect_banner_shown {
+        return true;
+    }
+    cloud_hosts_load_error.is_some_and(|reg_err| reg_err == server_error)
+}
+
 fn status_bar_height(
     has_notice: bool,
     confirm_count: usize,
@@ -31328,14 +31339,18 @@ impl Render for DeskApp {
                 column.child(self.render_top_header(viewport_width, palette, confirm_count, cx))
             });
 
-        if let Some(banner) = render_disconnect_banner(&self.surface_state.connection, palette, {
-            let ui_tx = self.backend.ui_tx.clone();
-            move || {
-                let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
-            }
-        }) {
+        let disconnect_banner_shown = if let Some(banner) =
+            render_disconnect_banner(&self.surface_state.connection, palette, {
+                let ui_tx = self.backend.ui_tx.clone();
+                move || {
+                    let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
+                }
+            }) {
             workspace_col = workspace_col.child(banner);
-        }
+            true
+        } else {
+            false
+        };
 
         if let Some(host_banner) = render_host_mode_banner(
             &self.surface_state.host_mode,
@@ -31550,7 +31565,13 @@ impl Render for DeskApp {
             workspace_col = workspace_col.child(cap_banner);
         }
 
-        if let Some(err) = self.server_error.clone() {
+        if let Some(err) = self.server_error.clone()
+            && should_render_server_error_banner(
+                disconnect_banner_shown,
+                &err,
+                self.cloud_hosts_load_error.as_deref(),
+            )
+        {
             workspace_col = workspace_col.child(self.render_server_error_banner(&err, palette, cx));
         }
 
@@ -34550,6 +34571,18 @@ mod tests {
     fn status_bar_releases_idle_space_and_preserves_actionable_states() {
         assert_eq!(status_bar_connection_copy(false), "");
         assert_eq!(status_bar_connection_copy(true), "다시 연결 중…");
+        assert!(should_render_server_error_banner(false, "err", None));
+        assert!(!should_render_server_error_banner(true, "err", None));
+        assert!(!should_render_server_error_banner(
+            true,
+            "conn-err",
+            Some("other-err")
+        ));
+        assert!(should_render_server_error_banner(
+            true,
+            "registry-err",
+            Some("registry-err")
+        ));
         assert_eq!(status_bar_height(false, 0, 0, false), 0.);
         for (notice, inbox, working, meters) in [
             (true, 0, 0, false),

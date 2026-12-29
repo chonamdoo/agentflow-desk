@@ -550,10 +550,11 @@ public struct NaraUsageContentView: View {
                             .foregroundStyle(palette.fg3)
                     }
 
-                    if let staleMessage = NaraUsageStaleCopy.bannerMessage(
-                        failedHostNames: staleHostNames,
-                        isOffline: !isOnline
-                    ) {
+                    if !hasShellConnectionBanner,
+                       let staleMessage = NaraUsageStaleCopy.bannerMessage(
+                           failedHostNames: staleHostNames,
+                           isOffline: !isOnline
+                       ) {
                         NaraUsageStaleBanner(message: staleMessage)
                     }
                 }
