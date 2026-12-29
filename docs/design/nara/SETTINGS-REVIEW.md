@@ -79,9 +79,9 @@
 
 [Mac](Nara-설정-비교.html?platform=mac&layout=b&screen=answerOne) · [웹](Nara-설정-비교.html?platform=web&layout=b&screen=answerMany) · [모바일 웹](Nara-설정-비교.html?platform=phone&device=web&layout=b&screen=answerMany) · [iPhone](Nara-설정-비교.html?platform=phone&layout=b&screen=answerWrite) · [Android](Nara-설정-비교.html?platform=phone&layout=a&screen=answerOne)
 
-- 머리줄에는 질문 번호, 선택 방법, 접기만 둔다. 카드 안에서 선택지를 고르거나 ‘기타 답변’에 직접 쓴다. 빈 입력칸 안에만 힌트를 둔다. [여러 줄 답변](Nara-설정-비교.html?platform=phone&device=web&layout=b&screen=answerLong)은 높이 상한에서 내부 스크롤로 전환한다. 이동 버튼과 메시지 초안을 유지한다. ‘이전’과 ‘다음’으로 답을 보존하며 이동한다. 마지막 ‘보내기’로만 전송한다.
-- [한 문항](Nara-설정-비교.html?platform=web&screen=answerSolo)은 ‘보내기’를 눌러야만 전송한다. [긴 선택지](Nara-설정-비교.html?platform=mac&screen=answerChoices)와 입력칸은 따로 스크롤한다. [전송 완료](Nara-설정-비교.html?platform=web&screen=answerDone)와 [답변 전 종료](Nara-설정-비교.html?platform=web&screen=answerClosed)를 구분한다. 두 경우 모두 답변 버튼을 제거한다.
-- 접은 질문은 바로가기에서 ‘답변 대기’인 항목을 선택해 다시 펼칠 수 있다. 보낸 답은 기록으로 남고 일반 메시지 초안을 복원한다. 전송 결과가 불확실할 때는 783행의 ‘먼저 확인하기’를 따른다.
+- 머리줄에는 질문 번호, 선택 방법, 접기만 둔다. 카드 안에서 선택지를 고르거나 ‘기타 답변’에 직접 쓴다. 빈 입력칸 안에만 힌트를 둔다. [여러 줄 답변](Nara-설정-비교.html?platform=phone&device=web&layout=b&screen=answerLong)은 높이 상한에서 내부 스크롤로 전환한다. 이동 버튼과 메시지 초안을 유지한다. ‘이전’과 ‘다음’으로 답을 보존하며 이동한다. 마지막 ‘답변 보내기’로만 답변을 전송한다.
+- [한 문항](Nara-설정-비교.html?platform=web&screen=answerSolo)은 ‘답변 보내기’를 눌러야만 전송한다. [긴 선택지](Nara-설정-비교.html?platform=mac&screen=answerChoices)와 입력칸은 따로 스크롤한다. [전송 완료](Nara-설정-비교.html?platform=web&screen=answerDone)와 [답변 전 종료](Nara-설정-비교.html?platform=web&screen=answerClosed)를 구분한다. 두 경우 모두 답변 버튼을 제거한다.
+- 접은 질문은 바로가기에서 ‘답변 대기’인 항목을 선택해 다시 펼칠 수 있다. 카드 아래에 일반 입력창을 항상 둔다. 일반 입력창으로 추가 질문을 전송해도 선택과 직접 입력을 보존한다. 답변을 보내도 일반 메시지 초안은 남는다. 시안에서 전송 순서를 확인하고, 제품에서 즉시 응답과 미지원 안내를 따로 확인한다. 전송 결과가 불확실할 때는 783행의 ‘먼저 확인하기’를 따른다.
 - 웹 제품 `865f667f7c`에서 시험용 A2UI Express 질문을 Rust 서버로 확인했다. 단일 선택 대체, 복수 선택 추가, 뒤로 이동 후 입력 유지와 전송 한 번을 확인했다. 이 제품은 아직 질문 바깥에 다음이 있다.
 
 ## 설정의 업데이트 알림
