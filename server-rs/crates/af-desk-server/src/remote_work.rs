@@ -194,6 +194,8 @@ fn classify_handshake_error(msg: &str) -> (StatusCode, &'static str) {
         (StatusCode::FORBIDDEN, "estop_epoch_mismatch")
     } else if msg.contains("self_approval_forbidden") {
         (StatusCode::FORBIDDEN, "self_approval_forbidden")
+    } else if msg.contains("owner_scope_not_allowed") {
+        (StatusCode::FORBIDDEN, "owner_scope_not_allowed")
     } else if msg.contains("owner_equals_host_forbidden") || msg.contains("OwnerEqualsPm") {
         (StatusCode::FORBIDDEN, "forbidden")
     } else if msg.contains("project_scope_denied")
@@ -1691,8 +1693,6 @@ async fn handle_worker_lane(
                     })?;
                     hub.config().host_id.clone()
                 };
-                db.sweep_expired_remote_work_leases(&host_id, now_ms)
-                    .map_err(db_err_to_triple)?;
                 let (lease, _plan) = verify_worker_lease_access(
                     &db,
                     &host_id,
