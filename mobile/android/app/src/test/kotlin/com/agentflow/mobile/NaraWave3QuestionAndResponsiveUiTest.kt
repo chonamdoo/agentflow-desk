@@ -21,6 +21,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -230,15 +231,15 @@ class NaraWave3QuestionAndResponsiveUiTest {
                 }
             }
         }
-        compose.onAllNodesWithText("대화").assertCountEquals(0)
-        compose.onAllNodesWithText("확인").assertCountEquals(0)
-        compose.onAllNodesWithText("프로젝트").assertCountEquals(0)
+        compose.onAllNodesWithContentDescription("대화").assertCountEquals(0)
+        compose.onAllNodesWithContentDescription("확인").assertCountEquals(0)
+        compose.onAllNodesWithContentDescription("프로젝트").assertCountEquals(0)
         compose.onAllNodesWithTag("nara-question-title-compact-1").assertCountEquals(0)
         compose.onNodeWithText("보내기").assertIsDisplayed()
         compose.runOnIdle { expanded = false }
-        compose.onAllNodesWithText("대화").assertCountEquals(1)
-        compose.onAllNodesWithText("확인").assertCountEquals(1)
-        compose.onAllNodesWithText("프로젝트").assertCountEquals(1)
+        compose.onAllNodesWithContentDescription("대화").assertCountEquals(1)
+        compose.onAllNodesWithContentDescription("확인").assertCountEquals(1)
+        compose.onAllNodesWithContentDescription("프로젝트").assertCountEquals(1)
     }
 
     @Test

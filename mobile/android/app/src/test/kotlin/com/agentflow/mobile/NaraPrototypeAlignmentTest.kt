@@ -3,23 +3,37 @@ package com.agentflow.mobile
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.semantics.SemanticsActions
+import com.agentflow.mobile.ui.components.LocalMobileMenu
+import com.agentflow.mobile.ui.components.MobileMenuActions
+import com.agentflow.mobile.ui.components.MobileMenuDrawer
+import com.agentflow.mobile.ui.components.NaraResponsiveNavPane
+import kotlinx.collections.immutable.toPersistentList
+import kotlinx.coroutines.flow.emptyFlow
 import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRadioCircle
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
@@ -83,6 +97,12 @@ class NaraPrototypeAlignmentTest {
         assertEquals(AgentFlowDockMetrics.capsulePadding.value, (capsule.bottom - selected.bottom).value, 1f)
         assertEquals(52f, (selected.bottom - selected.top).value, 1f)
         compose.onNodeWithText("2", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithContentDescription("대화").assertIsDisplayed()
+        compose.onNodeWithContentDescription("확인").assertIsDisplayed()
+        compose.onNodeWithContentDescription("프로젝트").assertIsDisplayed()
+        compose.onAllNodesWithText("대화", useUnmergedTree = true).assertCountEquals(0)
+        compose.onAllNodesWithText("확인", useUnmergedTree = true).assertCountEquals(0)
+        compose.onAllNodesWithText("프로젝트", useUnmergedTree = true).assertCountEquals(0)
     }
 
     @Test
@@ -250,7 +270,6 @@ class NaraPrototypeAlignmentTest {
             AgentFlowTheme(darkTheme = true) {
                 ActivityDrawerHost(blocked = false) {
                     MobileQuickMenuSheet(
-                        statusPill = null,
                         projects = emptyList(),
                         bots = bots,
                         onSelectBot = { openedBot = it },
@@ -379,5 +398,225 @@ class NaraPrototypeAlignmentTest {
             }
         }
         compose.onNodeWithTag("nara-radio-circle-selected").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w568dp-h320dp-xhdpi")
+    fun drawerFixesHeaderAndSettingsWithSingleScrollInCompactLandscapeAndLargeFont() {
+        val longProjects = (1..20).map { idx ->
+            RegisteredProject(
+                projectId = "p-$idx",
+                name = "아주 긴 한글 프로젝트 이름 테스트 항목 번호 $idx",
+            )
+        }
+        compose.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, fontScale = 1.5f)) {
+                AgentFlowTheme(darkTheme = true) {
+                    ActivityDrawerHost(blocked = false) {
+                        CompositionLocalProvider(
+                            LocalMobileMenu provides MobileMenuActions(
+                                host = null,
+                                onUsage = {},
+                                onScope = {},
+                                onBots = {},
+                                onSchedule = {},
+                                onOperations = {},
+                                onProjectTool = {},
+                                onSettingsTool = {},
+                                readLimits = { emptyFlow() },
+                            ),
+                        ) {
+                            MobileQuickMenuSheet(
+                                projects = longProjects,
+                                bots = emptyList(),
+                                onOpenApprovals = {},
+                                onSearch = {},
+                                onSession = { _, _ -> },
+                                onOpenBots = {},
+                                onSelect = {},
+                                disabled = false,
+                                unreadCount = 0,
+                                pendingQaCount = 0,
+                                estopActive = false,
+                                onDismiss = {},
+                                onOpenProjects = {},
+                                onOpenQaList = {},
+                                onOpenNotifications = {},
+                                onOpenHalt = {},
+                                onOpenSettings = {},
+                                onOpenPairing = {},
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        val headerBefore = compose.onNodeWithTag("drawer-fixed-header").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val scrollBefore = compose.onNodeWithTag("drawer-scroll-content").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val footerBefore = compose.onNodeWithTag("drawer-fixed-settings-footer").assertIsDisplayed().getUnclippedBoundsInRoot()
+        compose.onAllNodesWithText("설정").assertCountEquals(1)
+        compose.onAllNodesWithText("모두 멈추기").assertCountEquals(0)
+        compose.onAllNodesWithTag("drawer-filter-capsules").assertCountEquals(0)
+        listOf("정지 중", "연결 끊김", "재연결 필요", "연결됨").forEach { label ->
+            compose.onAllNodesWithText(label).assertCountEquals(0)
+        }
+        assertTrue("scroll area must sit below fixed header", scrollBefore.top >= headerBefore.bottom - 0.5.dp)
+        assertTrue("scroll area must sit above fixed settings footer", scrollBefore.bottom <= footerBefore.top + 0.5.dp)
+
+        compose.onNodeWithTag("drawer-scroll-content").performScrollToNode(hasTestTag("drawer-usage-row"))
+        compose.onNodeWithTag("drawer-usage-row").assertIsDisplayed()
+        compose.waitForIdle()
+
+        val headerAfter = compose.onNodeWithTag("drawer-fixed-header").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val footerAfter = compose.onNodeWithTag("drawer-fixed-settings-footer").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertEquals(headerBefore.top.value, headerAfter.top.value, 0.5f)
+        assertEquals(headerBefore.bottom.value, headerAfter.bottom.value, 0.5f)
+        assertEquals(footerBefore.top.value, footerAfter.top.value, 0.5f)
+        assertEquals(footerBefore.bottom.value, footerAfter.bottom.value, 0.5f)
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w320dp-h568dp-xhdpi")
+    fun drawerFixesHeaderAndSettingsAt320x568WithEmptyList() {
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ActivityDrawerHost(blocked = false) {
+                    MobileQuickMenuSheet(
+                        projects = emptyList(),
+                        bots = emptyList(),
+                        onOpenApprovals = {},
+                        onSearch = {},
+                        onSession = { _, _ -> },
+                        onOpenBots = {},
+                        onSelect = {},
+                        disabled = false,
+                        unreadCount = 0,
+                        pendingQaCount = 0,
+                        estopActive = false,
+                        onDismiss = {},
+                        onOpenProjects = {},
+                        onOpenQaList = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenSettings = {},
+                        onOpenPairing = {},
+                    )
+                }
+            }
+        }
+        val header = compose.onNodeWithTag("drawer-fixed-header").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val scroll = compose.onNodeWithTag("drawer-scroll-content").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val footer = compose.onNodeWithTag("drawer-fixed-settings-footer").assertIsDisplayed().getUnclippedBoundsInRoot()
+        compose.onAllNodesWithText("설정").assertCountEquals(1)
+        assertTrue(scroll.top >= header.bottom - 0.5.dp)
+        assertTrue(scroll.bottom <= footer.top + 0.5.dp)
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w800dp-h1024dp-xhdpi")
+    fun responsiveNavPaneFixesOnlyHeaderAndSettingsOnTablet() {
+        val longProjects = (1..25).map { idx ->
+            RegisteredProject(
+                projectId = "tp-$idx",
+                name = "태블릿 프로젝트 $idx",
+                sessions = listOf(
+                    ProjectSessionSummary(
+                        sessionId = "ts-$idx",
+                        projectId = "tp-$idx",
+                        title = "긴 한글 대화 제목 확인용 $idx",
+                        status = "idle",
+                        updatedAtEpochMs = idx.toLong() * 1000L,
+                    ),
+                ).toPersistentList(),
+            )
+        }
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(280.dp).height(420.dp)) {
+                    NaraResponsiveNavPane(
+                        activeKey = AppDestination.Home,
+                        pendingConfirmCount = 0,
+                        unreadCount = 2,
+                        projects = longProjects,
+                        onSelectTab = {},
+                        onOpenDestination = {},
+                        onOpenSession = { _, _ -> },
+                        onOpenUsage = {},
+                        onCloseDrawer = {},
+                    )
+                }
+            }
+        }
+        val headerBefore = compose.onNodeWithTag("nav-pane-fixed-header").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val footerBefore = compose.onNodeWithTag("nav-pane-fixed-settings-footer").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val scrollBefore = compose.onNodeWithTag("nav-pane-scroll-content").assertIsDisplayed().getUnclippedBoundsInRoot()
+        compose.onAllNodesWithText("설정").assertCountEquals(1)
+        assertTrue(scrollBefore.top >= headerBefore.bottom - 0.5.dp)
+        assertTrue(scrollBefore.bottom <= footerBefore.top + 0.5.dp)
+
+        compose.onNodeWithTag("nav-pane-scroll-content").performScrollToNode(hasTestTag("nav-pane-usage-row"))
+        compose.onNodeWithTag("nav-pane-usage-row").assertIsDisplayed()
+        compose.waitForIdle()
+
+        val headerAfter = compose.onNodeWithTag("nav-pane-fixed-header").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val footerAfter = compose.onNodeWithTag("nav-pane-fixed-settings-footer").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertEquals(headerBefore.top.value, headerAfter.top.value, 0.5f)
+        assertEquals(headerBefore.bottom.value, headerAfter.bottom.value, 0.5f)
+        assertEquals(footerBefore.top.value, footerAfter.top.value, 0.5f)
+        assertEquals(footerBefore.bottom.value, footerAfter.bottom.value, 0.5f)
+    }
+
+    @Test
+    fun boardScreenShowsSingleConnectionLossLineWhenSnapshotIsStale() {
+        val host = HostProfile(
+            id = "h1",
+            displayName = "Studio Mac",
+            baseUrl = "https://desk.tail.ts.net",
+            transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+            isActive = true,
+        )
+        val snapshot = DeskSnapshot(
+            serverVersion = "1",
+            generatedAt = "2026-12-28T00:00:00Z",
+            estop = EstopState(active = false),
+            bots = emptyList(),
+            approvals = emptyList(),
+            rooms = emptyList(),
+            boardCards = emptyList(),
+            notifications = emptyList(),
+            evidence = emptyList(),
+            orchestratorSessionId = null,
+            approvalFeedState = ApprovalFeedState.Loaded(emptyList()),
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).height(740.dp)) {
+                    BoardScreen(
+                        state = HomeUiState(
+                            activeHost = host,
+                            snapshot = snapshot,
+                            connectionLost = true,
+                            failedLoads = 2,
+                            errorMessage = "failed to connect",
+                        ),
+                        unreadCount = 0,
+                        estopActive = false,
+                        nowMs = 1_765_000_000_000L,
+                        onSelectFilter = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenCard = {},
+                        onRetry = {},
+                        onOpenPairing = {},
+                    )
+                }
+            }
+        }
+        compose.onAllNodesWithTag("host-connection-line").assertCountEquals(1)
+        compose.onNodeWithText("연결이 끊겼어요").assertIsDisplayed()
+        compose.onAllNodesWithText("최신 상태를 받지 못했습니다").assertCountEquals(0)
+        compose.onAllNodesWithTag("nara-reconnection-note").assertCountEquals(0)
     }
 }

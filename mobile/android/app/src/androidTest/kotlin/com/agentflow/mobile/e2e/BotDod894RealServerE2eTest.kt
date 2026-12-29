@@ -36,6 +36,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.espresso.Espresso
 import androidx.test.platform.app.InstrumentationRegistry
 import com.agentflow.mobile.MainActivity
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.model.MobileScope
 import java.net.HttpURLConnection
 import java.net.URL
@@ -285,13 +286,12 @@ class BotDod894RealServerE2eTest {
             assertEquals("Revoking paired device on real server must succeed", 200, revokeOutcome.status)
             composeRule.onRoot().performTouchInput { click(sendPosition) }
 
-            waitForText("다시 연결이 필요합니다", 25_000L)
-            composeRule.onNodeWithText("다시 연결이 필요합니다").assertIsDisplayed()
-            composeRule.onNodeWithText("기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요.").assertIsDisplayed()
-            composeRule.onNodeWithText("기기 다시 연결").assertIsDisplayed()
+            waitForText(NaraReconnectionCopy.COMPOSER_CLEARED, 25_000L)
+            composeRule.onNodeWithText(NaraReconnectionCopy.COMPOSER_CLEARED).assertIsDisplayed()
+            composeRule.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).assertIsDisplayed()
             composeRule.onAllNodes(hasSetTextAction()).assertCountEquals(0)
 
-            composeRule.onNodeWithText("기기 다시 연결").performClick()
+            composeRule.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()
             waitForText("기기 연결", 15_000L)
             composeRule.onNodeWithText("기기 연결").assertIsDisplayed()
 

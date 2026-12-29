@@ -12,6 +12,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -81,7 +82,7 @@ class FourTabShellRealServerE2eTest {
             )
             val deadlineMs = System.currentTimeMillis() + 45_000L
             while (System.currentTimeMillis() < deadlineMs) {
-                if (hasAnyText("확인") && hasAnyText("프로젝트") && hasAnyText("홈") && !hasAnyText("코드가 같습니다") && !hasAnyText("대화로")) {
+                if (composeRule.hasAllBottomTabs() && !hasAnyText("코드가 같습니다") && !hasAnyText("대화로")) {
                     break
                 }
                 var clicked = false
@@ -98,9 +99,7 @@ class FourTabShellRealServerE2eTest {
                 if (!clicked) Thread.sleep(300L)
             }
 
-            waitForText("확인", 20_000L)
-            composeRule.onAllNodesWithText("확인").onFirst().performClick()
-            composeRule.waitForIdle()
+            composeRule.clickBottomTab("확인", timeoutMs = 20_000L)
             val confirmTopBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
             composeRule.onAllNodesWithContentDescription("설정").assertCountEquals(1)
             composeRule.onAllNodesWithText("모바일 QA").assertCountEquals(0)
@@ -110,8 +109,7 @@ class FourTabShellRealServerE2eTest {
             verifyChannelJourney()
             verifyWorkflowJourney()
             verifySettingsLayer()
-            composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
-            composeRule.waitForIdle()
+            composeRule.clickBottomTab("프로젝트")
             val projectsTopBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
             val searchBounds = composeRule.onNodeWithContentDescription("프로젝트 검색")
                 .assertIsDisplayed()
@@ -161,7 +159,7 @@ class FourTabShellRealServerE2eTest {
             val botsTopBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
             waitForText("개인 봇", 15_000L)
             val personalBounds = composeRule.onNodeWithText("개인 봇").assertIsDisplayed().getUnclippedBoundsInRoot()
-            composeRule.onAllNodesWithText("봇").assertCountEquals(0)
+            composeRule.onAllNodes(bottomTabMatcher("봇")).assertCountEquals(0)
             Log.i("FourTabShellE2E", "BOTS_TOPBAR h=${(botsTopBar.bottom - botsTopBar.top).value} personalTop=${personalBounds.top.value}")
             assertTrue("Bots top bar height >= 62dp", (botsTopBar.bottom - botsTopBar.top).value >= 61.5f)
             assertTrue("Personal bots section follows the title", personalBounds.top >= botsTopBar.bottom)
@@ -241,7 +239,7 @@ class FourTabShellRealServerE2eTest {
     private fun verifySettingsLayer() {
         fun assertLayer() {
             composeRule.onNodeWithContentDescription("설정 닫기").assertIsDisplayed().assertHasClickAction()
-            composeRule.onAllNodesWithText("프로젝트").assertCountEquals(0)
+            composeRule.onAllNodes(bottomTabMatcher("프로젝트")).assertCountEquals(0)
         }
         fun verifyIndex() {
             assertLayer()

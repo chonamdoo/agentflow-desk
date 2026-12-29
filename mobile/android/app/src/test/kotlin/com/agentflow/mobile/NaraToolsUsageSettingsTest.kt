@@ -244,6 +244,7 @@ class NaraToolsUsageSettingsTest {
         }
         compose.onNodeWithText("작업 도구 정리").performClick()
         compose.onNodeWithText("Diff 확인 작업").performClick()
+        compose.onAllNodesWithText("등록된 프로젝트와 대화 · 작업 결과를 봅니다.").assertCountEquals(0)
         compose.runOnIdle {
             assertEquals("s-1", openedSessionId)
             assertEquals("r-1", openedRunId)

@@ -82,6 +82,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -812,6 +813,7 @@ private fun FloatingDockTabItem(
             .background(pillBackground, itemShape)
             .then(focusRing)
             .semantics {
+                contentDescription = tab.label
                 this.selected = selected
                 if (tab.badgeCount > 0) stateDescription = tab.badgeDescription ?: "${tab.badgeCount}건"
             }
@@ -824,21 +826,9 @@ private fun FloatingDockTabItem(
             .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1u)
             .testTag(if (selected) "agentflow-tab-item-selected" else "agentflow-tab-item"),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(AgentFlowDockMetrics.tabGap, Alignment.CenterVertically),
+        verticalArrangement = Arrangement.Center,
     ) {
-        AgentFlowTabIcon(tab, contentColor = contentColor)
-        Text(
-            text = tab.label,
-            style = MaterialTheme.typography.labelMedium.copy(
-                fontSize = AgentFlowDockMetrics.labelSize,
-                lineHeight = AgentFlowDockMetrics.labelHeight,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            ),
-            color = contentColor,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
-        )
+        AgentFlowTabIcon(tab, contentColor = contentColor, iconSize = AgentFlowSpacing.s6u)
     }
 }
 
@@ -847,6 +837,7 @@ fun AgentFlowTabIcon(
     tab: TabSpec,
     modifier: Modifier = Modifier,
     contentColor: Color = LocalContentColor.current,
+    iconSize: Dp = AgentFlowComponentSize.iconLg,
 ) {
     val tokens = AgentFlowTokens.colors
     if (tab.badgeCount > 0) {
@@ -855,7 +846,7 @@ fun AgentFlowTabIcon(
                 tab.icon,
                 contentDescription = null,
                 tint = contentColor,
-                modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+                modifier = Modifier.size(iconSize),
             )
             Box(
                 modifier = Modifier
@@ -883,7 +874,7 @@ fun AgentFlowTabIcon(
             }
         }
     } else {
-        Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = modifier.size(AgentFlowComponentSize.iconLg))
+        Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = modifier.size(iconSize))
     }
 }
 
