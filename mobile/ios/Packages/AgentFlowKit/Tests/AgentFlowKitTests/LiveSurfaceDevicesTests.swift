@@ -105,6 +105,7 @@ private final class DeskStub: LiveSurfaceClientProtocol, LiveSurfaceDevicePowerC
     private let ignoresCancel: Bool
     let creating = Gate()
     let ticketing = Gate()
+    let shuttingDown = Gate()
     private var latest: LiveSurfaceCapabilities
     private let canControl: Bool
 
@@ -136,6 +137,8 @@ private final class DeskStub: LiveSurfaceClientProtocol, LiveSurfaceDevicePowerC
     func fetchCapabilities() async throws -> LiveSurfaceCapabilities { lock.withLock { latest } }
 
     func closeAll() { lock.withLock { open = [] } }
+
+    func setOpen(_ next: [LiveSurfaceSummary]) { lock.withLock { open = next } }
 
     func setDevices(_ next: [LiveSurfaceDevice]) { lock.withLock { deviceEntries = next } }
 
@@ -170,6 +173,7 @@ private final class DeskStub: LiveSurfaceClientProtocol, LiveSurfaceDevicePowerC
     }
 
     func shutdownDevice(platform: LiveSurfaceKind, deviceId: String) async throws {
+        await shuttingDown.pass()
         try lock.withLock {
             if let shutdownFailure { throw shutdownFailure }
             shutDown.append((platform, deviceId))
@@ -708,8 +712,9 @@ final class LiveSurfaceDevicesTests: XCTestCase {
         let cases: [(String, String)] = [
             (LiveSurfaceContract.errorDeviceNotFound, LiveSurfaceOpenCopy.deviceNotFound),
             (LiveSurfaceContract.errorBootTimeout, LiveSurfaceOpenCopy.bootTimeout),
+            (LiveSurfaceContract.errorBootFailed, LiveSurfaceOpenCopy.bootFailed),
             (LiveSurfaceContract.errorDeviceBooting, LiveSurfaceOpenCopy.deviceBooting),
-            (LiveSurfaceContract.errorInvalidTargetId, LiveSurfaceOpenCopy.noRunningDevice(.android))
+            (LiveSurfaceContract.errorInvalidTargetId, "선택한 기기를 확인할 수 없어요. 목록을 새로 고쳐 주세요.")
         ]
         for (code, expected) in cases {
             let stub = DeskStub(refusal: .serverRefused(code: code, message: "err"))
@@ -720,24 +725,68 @@ final class LiveSurfaceDevicesTests: XCTestCase {
             model.close()
         }
 
-        let starting = LiveSurfaceSummary(
-            surfaceId: "s-boot", sessionId: "s-1", kind: .android, state: .starting, displayName: "avd:Tablet",
+        for (code, expected) in [(LiveSurfaceContract.errorBootTimeout, LiveSurfaceOpenCopy.bootTimeout),
+                                 (LiveSurfaceContract.errorBootFailed, LiveSurfaceOpenCopy.bootFailed)] {
+            let starting = LiveSurfaceSummary(
+                surfaceId: "s-boot", sessionId: "s-1", kind: .android, state: .starting, displayName: "avd:Tablet",
+                actions: LiveSurfaceActionCapabilities(tap: true, swipe: true, unicodeText: true, home: true, back: true, enter: true),
+                controlEpoch: 1, controlOwner: .agent, canControl: true
+            )
+            let stub = DeskStub(open: [starting], deviceEntries: [
+                LiveSurfaceDevice(platform: .android, deviceId: "avd:Tablet", name: "Tablet", state: "stopped")
+            ])
+            let model = await loaded(stub)
+            await model.open(try choice(model, .android), client: stub)
+            let view = LiveSurfaceMirrorView(viewModel: model, client: stub)
+            XCTAssertTrue(view.headActions(surface: starting, isReadonly: false, isDisconnected: false).isEmpty)
+            let startingMenu = view.overflowActions(surface: starting, isReadonly: false, isDisconnected: false).map(\.label)
+            XCTAssertEqual(startingMenu, ["화면 새로고침", "화면 회전", "기기 전환", "미러링 종료"])
+            XCTAssertEqual(model.statusDot, .reconnecting)
+            await waitForScreen("부팅 WS 연결") { stub.sockets.first?.socket.isReceiving == true }
+            let stateJson = "{\"type\":\"state\",\"surfaceId\":\"s-boot\",\"state\":\"error\",\"generation\":1,\"reasonCode\":\"\(code)\",\"message\":\"boot error\"}"
+            stub.sockets[0].socket.deliver(.success(.string(stateJson)))
+            await waitForScreen("부팅 오류 상태") { model.errorMessage == expected }
+            let endedJson = "{\"type\":\"ended\",\"surfaceId\":\"s-boot\",\"generation\":2,\"reasonCode\":\"\(code)\",\"message\":\"Android emulator did not finish booting in time.\"}"
+            stub.sockets[0].socket.deliver(.success(.string(endedJson)))
+            await waitForScreen("부팅 종료 뒤 오류 보존") { model.presentation == .devices }
+            XCTAssertEqual(model.errorMessage, expected)
+
+            let screenStub = DeskStub(open: [starting], deviceEntries: [
+                LiveSurfaceDevice(platform: .android, deviceId: "avd:Tablet", name: "Tablet", state: "stopped")
+            ])
+            let screenModel = await loaded(screenStub)
+            await screenModel.open(try choice(screenModel, .android), client: screenStub)
+            screenModel.handleServerEvent(.state(
+                surfaceId: "s-boot", state: .error, generation: 1, lastFrameAt: nil,
+                pauseReason: nil, reasonCode: code, message: "boot error"
+            ))
+            let errorScreen = HostedScreen(LiveSurfaceStageView(viewModel: screenModel, client: screenStub), height: 844)
+            defer { errorScreen.close() }
+            XCTAssertNil(errorScreen.element("live-surface-reconnect-button"))
+            XCTAssertNotNil(errorScreen.element("live-surface-back-to-devices"))
+            screenModel.close()
+            model.close()
+        }
+
+        let startingNoCode = LiveSurfaceSummary(
+            surfaceId: "s-boot-2", sessionId: "s-1", kind: .android, state: .starting, displayName: "avd:Tablet",
             actions: LiveSurfaceActionCapabilities(tap: true, swipe: true, unicodeText: true, home: true, back: true, enter: true),
             controlEpoch: 1, controlOwner: .agent, canControl: true
         )
-        let stub = DeskStub(open: [starting], deviceEntries: [
+        let noCodeStub = DeskStub(open: [startingNoCode], deviceEntries: [
             LiveSurfaceDevice(platform: .android, deviceId: "avd:Tablet", name: "Tablet", state: "stopped")
         ])
-        let model = await loaded(stub)
-        await model.open(try choice(model, .android), client: stub)
-        XCTAssertEqual(model.statusDot, .reconnecting)
-        model.handleServerEvent(.state(
-            surfaceId: "s-boot", state: .error, generation: 1, lastFrameAt: nil,
-            pauseReason: nil, reasonCode: LiveSurfaceContract.errorBootTimeout, message: "timeout"
-        ))
-        XCTAssertEqual(model.errorMessage, LiveSurfaceOpenCopy.bootTimeout)
-        XCTAssertEqual(model.statusDot, .disconnected)
-        model.close()
+        let noCodeModel = await loaded(noCodeStub)
+        await noCodeModel.open(try choice(noCodeModel, .android), client: noCodeStub)
+        await waitForScreen("부팅 WS 연결 2") { noCodeStub.sockets.first?.socket.isReceiving == true }
+        let stateJson = "{\"type\":\"state\",\"surfaceId\":\"s-boot-2\",\"state\":\"error\",\"generation\":1,\"reasonCode\":\"boot_timeout\",\"message\":\"timeout\"}"
+        noCodeStub.sockets[0].socket.deliver(.success(.string(stateJson)))
+        await waitForScreen("부팅 오류 상태 2") { noCodeModel.errorMessage == LiveSurfaceOpenCopy.bootTimeout }
+        let endedNoCodeJson = "{\"type\":\"ended\",\"surfaceId\":\"s-boot-2\",\"generation\":2,\"message\":\"Android emulator did not finish booting in time.\"}"
+        noCodeStub.sockets[0].socket.deliver(.success(.string(endedNoCodeJson)))
+        await waitForScreen("코드 없는 종료 뒤 오류 보존") { noCodeModel.presentation == .devices }
+        XCTAssertEqual(noCodeModel.errorMessage, LiveSurfaceOpenCopy.bootTimeout)
+        noCodeModel.close()
 
         let liveAndroid = surface("s-live", .android, name: "emulator-5554")
         let closeStub = DeskStub(open: [liveAndroid])
@@ -759,6 +808,77 @@ final class LiveSurfaceDevicesTests: XCTestCase {
         await waitForScreen("제어권 해제") { closeStub.sockets[0].socket.types().contains("control.release") }
         await waitForScreen("구독 해제") { closeStub.sockets[0].socket.isCancelled }
         closeModel.close()
+    }
+
+    func testAmbiguousAndCaseSensitiveAvdNamesAndStaleSessionReuse() async throws {
+        let duplicates = [
+            LiveSurfaceDevice(platform: .android, deviceId: "emulator-5554", name: "Pixel_Mirror", state: "device"),
+            LiveSurfaceDevice(platform: .android, deviceId: "emulator-5556", name: "Pixel_Mirror", state: "device")
+        ]
+        let dupStub = DeskStub(open: [surface("s-1", .android, name: "emulator-5554")], deviceEntries: duplicates)
+        let dupModel = await loaded(dupStub)
+        let androidChoices = dupModel.choices.filter { $0.kind == .android }
+        XCTAssertEqual(androidChoices.map(\.targetId), ["emulator-5554", "emulator-5556"])
+        XCTAssertNil(LiveSurfaceDeviceList.loaded(duplicates).runningDevice(forAvdName: "Pixel_Mirror"))
+        let avdSurf = LiveSurfaceSummary(surfaceId: "s-amb", sessionId: "s-1", kind: .android, state: .live, displayName: "avd:Pixel_Mirror")
+        XCTAssertNil(LiveSurfaceDeviceList.loaded(duplicates).runningSerial(for: avdSurf))
+        dupModel.close()
+
+        let caseSensitiveDevices = [
+            LiveSurfaceDevice(platform: .android, deviceId: "avd:Pixel", name: "Pixel", state: "stopped"),
+            LiveSurfaceDevice(platform: .android, deviceId: "emulator-5560", name: "pixel", state: "device")
+        ]
+        let caseStub = DeskStub(deviceEntries: caseSensitiveDevices)
+        let caseModel = await loaded(caseStub)
+        XCTAssertEqual(
+            caseModel.choices.filter { $0.kind == .android }.map(\.targetId),
+            ["emulator-5560", "avd:Pixel"]
+        )
+        caseModel.close()
+
+        let staleStub = DeskStub(deviceEntries: [
+            LiveSurfaceDevice(platform: .android, deviceId: "avd:Pixel_Mirror", name: "Pixel_Mirror", state: "stopped")
+        ])
+        let staleModel = await loaded(staleStub)
+        let avdChoice = try choice(staleModel, .android)
+        staleStub.setOpen([surface("web-surf", .android, name: "emulator-5554")])
+        staleStub.setDevices([
+            LiveSurfaceDevice(platform: .android, deviceId: "emulator-5554", name: "Pixel_Mirror", state: "device")
+        ])
+        await staleModel.open(avdChoice, client: staleStub)
+        XCTAssertTrue(staleStub.requests.isEmpty)
+        XCTAssertEqual(staleModel.activeSurface?.surfaceId, "web-surf")
+        staleModel.close()
+    }
+
+    func testPowerOffAfterClosingOverlayClearsFlagAndReportsFailure() async throws {
+        let androidA = surface("s-a", .android, name: "emulator-5554")
+        let androidB = surface("s-b", .android, name: "emulator-5556")
+        let stub = DeskStub(open: [androidA, androidB], deviceEntries: [
+            LiveSurfaceDevice(platform: .android, deviceId: "emulator-5554", name: "Pixel A", state: "device"),
+            LiveSurfaceDevice(platform: .android, deviceId: "emulator-5556", name: "Pixel B", state: "device")
+        ])
+        let model = await loaded(stub)
+        await model.open(try XCTUnwrap(model.choices.first { $0.targetId == "emulator-5554" }), client: stub)
+        XCTAssertTrue(model.canPowerOffActiveDevice(client: stub))
+
+        stub.setShutdownFailure(.serverRefused(code: "http_500", message: "boom"))
+        stub.shuttingDown.hold()
+        model.requestPowerOffConfirmation(client: stub)
+        let powerTask = Task { await model.confirmPowerOff(client: stub) }
+        await waitForScreen("전원 종료 대기") { stub.shuttingDown.waiting == 1 }
+        model.closeOverlay(client: stub)
+        await model.open(try XCTUnwrap(model.choices.first { $0.targetId == "emulator-5556" }), client: stub)
+        XCTAssertFalse(model.canPowerOffActiveDevice(client: stub))
+        await model.stopActiveSurface(client: stub)
+        XCTAssertTrue(stub.deletions.isEmpty)
+
+        stub.shuttingDown.release()
+        await powerTask.value
+        XCTAssertEqual(model.errorMessage, LiveSurfaceOpenCopy.powerOffFailed)
+        XCTAssertNil(model.poweringOffSurfaceId)
+        XCTAssertTrue(model.canPowerOffActiveDevice(client: stub))
+        model.close()
     }
 
     func testPowerOffRequiresSeparateConfirmationAndGuardsUnsupportedTargets() async throws {

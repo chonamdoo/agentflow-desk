@@ -78,12 +78,13 @@ public enum LiveSurfaceDeviceList: Sendable, Equatable {
     }
 
     public func runningDevice(forAvdName avdName: String) -> LiveSurfaceDevice? {
-        devices.first {
+        let matches = devices.filter {
             $0.platform == .android
                 && $0.isRunning
                 && $0.deviceId.hasPrefix("emulator-")
-                && $0.name.caseInsensitiveCompare(avdName) == .orderedSame
+                && $0.name == avdName
         }
+        return matches.count == 1 ? matches[0] : nil
     }
 
     public func device(for surface: LiveSurfaceSummary) -> LiveSurfaceDevice? {
@@ -183,13 +184,13 @@ public struct LiveSurfaceChoice: Identifiable, Sendable, Equatable {
         if kind == .android,
            let targetAvd = LiveSurfaceDevice.androidAvdName(targetId),
            let surfaceAvd = LiveSurfaceDevice.androidAvdName(surface.displayName),
-           targetAvd.caseInsensitiveCompare(surfaceAvd) == .orderedSame {
+           targetAvd == surfaceAvd {
             return true
         }
         if kind == .android,
            let surfaceAvd = LiveSurfaceDevice.androidAvdName(surface.displayName),
            !targetId.hasPrefix("avd:"),
-           name.caseInsensitiveCompare(surfaceAvd) == .orderedSame {
+           name == surfaceAvd {
             return true
         }
         return false
@@ -237,9 +238,17 @@ public struct LiveSurfaceChoice: Identifiable, Sendable, Equatable {
             let running = devices.devices
                 .filter { $0.platform == kind && $0.isRunning && $0.isVirtual }
                 .filter { device in
-                    !opened.contains {
-                        $0.targetId?.caseInsensitiveCompare(device.deviceId) == .orderedSame
-                            || (kind == .android && $0.name.caseInsensitiveCompare(device.name) == .orderedSame)
+                    !opened.contains { openChoice in
+                        if openChoice.targetId?.caseInsensitiveCompare(device.deviceId) == .orderedSame {
+                            return true
+                        }
+                        if kind == .android,
+                           let openSurface = watchable.first(where: { $0.surfaceId == openChoice.surfaceId }),
+                           let avdName = LiveSurfaceDevice.androidAvdName(openSurface.displayName),
+                           let unique = devices.runningDevice(forAvdName: avdName) {
+                            return unique.deviceId.caseInsensitiveCompare(device.deviceId) == .orderedSame
+                        }
+                        return false
                     }
                 }
                 .map {
@@ -250,13 +259,17 @@ public struct LiveSurfaceChoice: Identifiable, Sendable, Equatable {
                     .filter { $0.platform == .android && !$0.isRunning && $0.isAvdTarget }
                     .filter { device in
                         let avdName = LiveSurfaceDevice.androidAvdName(device.deviceId) ?? device.name
-                        let alreadyOpen = opened.contains {
-                            $0.targetId?.caseInsensitiveCompare(device.deviceId) == .orderedSame
-                                || $0.name.caseInsensitiveCompare(avdName) == .orderedSame
+                        let alreadyOpen = opened.contains { openChoice in
+                            if openChoice.targetId?.caseInsensitiveCompare(device.deviceId) == .orderedSame {
+                                return true
+                            }
+                            if let openSurface = watchable.first(where: { $0.surfaceId == openChoice.surfaceId }),
+                               let openAvd = LiveSurfaceDevice.androidAvdName(openSurface.displayName) {
+                                return openAvd == avdName
+                            }
+                            return false
                         }
-                        let alreadyRunning = running.contains {
-                            $0.name.caseInsensitiveCompare(avdName) == .orderedSame
-                        }
+                        let alreadyRunning = running.contains { $0.name == avdName }
                         return !alreadyOpen && !alreadyRunning
                     }
                     .map {
@@ -292,6 +305,7 @@ public enum LiveSurfaceOpenCopy {
     public static let openFailed = "화면을 열지 못했어요. 다시 눌러 주세요."
     public static let replaced = "다른 실행 화면을 열어서 이 화면은 닫았어요."
     public static let bootTimeout = "Android 에뮬레이터 부팅 시간이 초과됐어요. 다시 시도해 주세요."
+    public static let bootFailed = "Android 에뮬레이터를 켜지 못했어요. 다시 시도해 주세요."
     public static let deviceBooting = "Android 에뮬레이터를 켜는 중이에요. 잠시 후 다시 눌러 주세요."
     public static let deviceNotFound = "Android 가상 기기를 찾지 못했어요. 목록을 새로 고쳐 주세요."
     public static let powerOffFailed = "기기 전원을 끄지 못했어요."
@@ -312,6 +326,8 @@ public enum LiveSurfaceOpenCopy {
             return deviceNotFound
         case LiveSurfaceContract.errorBootTimeout:
             return bootTimeout
+        case LiveSurfaceContract.errorBootFailed:
+            return bootFailed
         case LiveSurfaceContract.errorDeviceBooting:
             return deviceBooting
         case LiveSurfaceContract.errorInvalidTargetId:
@@ -357,6 +373,8 @@ public enum LiveSurfaceOpenCopy {
                 return deviceNotFound
             case LiveSurfaceContract.errorBootTimeout:
                 return bootTimeout
+            case LiveSurfaceContract.errorBootFailed:
+                return bootFailed
             case LiveSurfaceContract.errorDeviceBooting:
                 return deviceBooting
             case "live_surface_limit_exceeded":
@@ -367,8 +385,9 @@ public enum LiveSurfaceOpenCopy {
                 return "대화를 찾지 못해서 화면을 열 수 없어요."
             case LiveSurfaceContract.errorForbidden, LiveSurfaceContract.errorMobileReadonly:
                 return readonlyClosed
-            case LiveSurfaceContract.errorInvalidInput where kind != .chrome,
-                 LiveSurfaceContract.errorInvalidTargetId where kind != .chrome:
+            case LiveSurfaceContract.errorInvalidTargetId:
+                return reasonMessage(code: code) ?? openFailed
+            case LiveSurfaceContract.errorInvalidInput where kind != .chrome:
                 return noRunningDevice(kind)
             default:
                 return openFailed
