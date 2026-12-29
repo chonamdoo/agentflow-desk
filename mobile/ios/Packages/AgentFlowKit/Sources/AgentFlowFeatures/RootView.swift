@@ -1481,6 +1481,9 @@ public struct RootView: View {
             store: stores.usage,
             connection: stores.connection,
             isOnline: stores.networkReachability.isOnline,
+            hostLinkPhase: stores.hostLink.phase,
+            hostLinkName: hostLinkName,
+            hostLinkLastConfirmedAt: stores.hostLink.state.lastConfirmedAt,
             onRetryConnection: retryHostLink
         )
     }
@@ -2043,15 +2046,21 @@ public struct RootView: View {
             case .tokens: TokensReferenceView()
             }
         case .usage:
+            let usageShellBanner = stores.connection.state.requiresRepair || isHostLinkLineVisible
             UsageView(
                 store: stores.usage,
                 connection: stores.connection,
                 isOnline: stores.networkReachability.isOnline,
-                hasShellConnectionBanner: stores.connection.state.requiresRepair || isHostLinkLineVisible,
+                hasShellConnectionBanner: usageShellBanner,
                 onPair: { router.isPairingPresented = true },
                 onRetryConnection: retryHostLink
             )
             .onAppear { stores.usage.send(.load) }
+            .onChange(of: usageShellBanner) { wasBanner, isBanner in
+                if wasBanner && !isBanner {
+                    stores.usage.send(.load)
+                }
+            }
         case .incidents:
             IncidentsView(store: stores.incidents).onAppear { stores.incidents.send(.load) }
         case .halt:

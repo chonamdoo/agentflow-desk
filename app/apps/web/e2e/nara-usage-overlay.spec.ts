@@ -218,10 +218,16 @@ test("/usage direct route mounts a single overlay and navigates cleanly without 
     await page.goto(`${server.url}/usage`);
     await expect(page.getByTestId("usage-overlay")).toHaveCount(1);
     await page.context().setOffline(true);
-    await expect(page.getByTestId("host-disconnect-banner")).toHaveCount(1);
-    await expect(page.getByTestId("usage-connection-notice")).toHaveCount(0);
+    await expect(page.getByTestId("host-disconnect-banner")).toHaveCount(0);
+    await expect(page.getByTestId("usage-connection-notice")).toBeVisible();
+    await expect(page.getByTestId("usage-connection-retry")).toBeVisible();
     await expect(page.getByTestId("usage-stale-banner")).toHaveCount(0);
+    await expect(page.getByTestId("usage-refresh-btn")).toBeDisabled();
+    await page.getByTestId("usage-connection-retry").click();
+    await expect(page.getByTestId("usage-connection-notice")).toBeVisible();
     await page.context().setOffline(false);
+    await expect(page.getByTestId("usage-connection-notice")).toHaveCount(0);
+    await expect(page.getByTestId("usage-refresh-btn")).toBeEnabled();
     await page.getByTestId("usage-overlay-close").click();
     await expect(page.getByTestId("usage-overlay")).toHaveCount(0);
     await expect(page).not.toHaveURL(/\/usage/);

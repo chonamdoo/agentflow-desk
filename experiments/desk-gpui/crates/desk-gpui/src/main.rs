@@ -12536,6 +12536,9 @@ impl DeskApp {
                     self.backend.refresh_snapshot();
                 }
                 self.surface_state.on_heartbeat_ok(clock_now());
+                if was_disconnected && self.usage_overlay.open {
+                    self.refresh_usage_overlay(cx);
+                }
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = true;
                     cx.notify();
@@ -12615,6 +12618,9 @@ impl DeskApp {
                             cx.notify();
                         });
                         self.surface_state.on_heartbeat_ok(clock_now());
+                        if was_disconnected && self.usage_overlay.open {
+                            self.refresh_usage_overlay(cx);
+                        }
                         self.sync_factory_stop(cx);
                         self.factory_stop
                             .update(cx, |control, cx| control.refresh(cx));
@@ -26100,6 +26106,7 @@ impl DeskApp {
 
     fn host_came_back(&mut self) {
         let _ = self.surface_state.host_reconnected();
+        self.usage_overlay.clear_transient_errors();
         self.backend.fetch_host_status();
         self.action_notice.take_if(|(text, _)| {
             [true, false]
@@ -29343,14 +29350,6 @@ impl DeskApp {
             .flex()
             .flex_col()
             .gap(px(space::S3_5U))
-            .when(!self.surface_state.connection.connected, |body| {
-                body.child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg2))
-                        .child(lang.text("오프라인 · 다시 연결한 뒤 최신 설정을 확인하세요.", "Offline · Reconnect, then check the latest settings.")),
-                )
-            })
             .children(coding_workflow_card)
             .children(reports_card)
             .when(page == SettingsPage::ReviewOutcomes, |body| {
@@ -30593,15 +30592,25 @@ fn status_bar_connection_copy(has_error: bool) -> &'static str {
     }
 }
 
+const DISCONNECTED_NEW_TASK_ERROR: &str = "연결이 끊겨 새 작업을 시작할 수 없습니다.";
+
 fn should_render_server_error_banner(
     disconnect_banner_shown: bool,
     server_error: &str,
+    disconnect_reason: Option<&str>,
     cloud_hosts_load_error: Option<&str>,
 ) -> bool {
     if !disconnect_banner_shown {
         return true;
     }
-    cloud_hosts_load_error.is_some_and(|reg_err| reg_err == server_error)
+    if cloud_hosts_load_error.is_some_and(|reg_err| reg_err == server_error) {
+        return true;
+    }
+    if disconnect_reason.is_some_and(|reason| reason == server_error) {
+        return false;
+    }
+    server_error != DISCONNECTED_NEW_TASK_ERROR
+        && server_error != crate::banners::format_connection_error_ko("Not connected to Nara server")
 }
 
 fn status_bar_height(
@@ -31569,6 +31578,7 @@ impl Render for DeskApp {
             && should_render_server_error_banner(
                 disconnect_banner_shown,
                 &err,
+                self.surface_state.connection.disconnect_reason.as_deref(),
                 self.cloud_hosts_load_error.as_deref(),
             )
         {
@@ -34571,16 +34581,29 @@ mod tests {
     fn status_bar_releases_idle_space_and_preserves_actionable_states() {
         assert_eq!(status_bar_connection_copy(false), "");
         assert_eq!(status_bar_connection_copy(true), "다시 연결 중…");
-        assert!(should_render_server_error_banner(false, "err", None));
-        assert!(!should_render_server_error_banner(true, "err", None));
+        assert!(should_render_server_error_banner(false, "err", None, None));
+        assert!(should_render_server_error_banner(
+            true,
+            "로컬 브라우저 열기: 원격 VM 모드에서 비활성 (로컬 전용)",
+            Some("realtime disconnected"),
+            None
+        ));
         assert!(!should_render_server_error_banner(
             true,
-            "conn-err",
-            Some("other-err")
+            "realtime disconnected",
+            Some("realtime disconnected"),
+            None
+        ));
+        assert!(!should_render_server_error_banner(
+            true,
+            DISCONNECTED_NEW_TASK_ERROR,
+            None,
+            None
         ));
         assert!(should_render_server_error_banner(
             true,
             "registry-err",
+            Some("registry-err"),
             Some("registry-err")
         ));
         assert_eq!(status_bar_height(false, 0, 0, false), 0.);

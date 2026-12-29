@@ -319,7 +319,7 @@ describe("mobile web drawer layout invariants (#4313)", () => {
     });
   });
 
-  it("does not duplicate connection-lost notice inside desktop usage overlay when offline or socket closes", async () => {
+  it("hides shell disconnect banner and shows single notice inside desktop usage overlay when offline or socket closes", async () => {
     setViewportSize(1440, 900, false);
     const client = await createDrawerClient();
     useConnectionStore.setState({ disconnected: true, socket: "closed" });
@@ -332,10 +332,12 @@ describe("mobile web drawer layout invariants (#4313)", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getAllByTestId("host-disconnect-banner")).toHaveLength(1);
+      expect(screen.queryByTestId("host-disconnect-banner")).toBeNull();
       expect(screen.getByTestId("usage-overlay")).toBeTruthy();
-      expect(screen.queryByTestId("usage-connection-notice")).toBeNull();
+      expect(screen.getByTestId("usage-connection-notice")).toBeTruthy();
+      expect(screen.getByTestId("usage-connection-retry")).toBeTruthy();
       expect(screen.queryByTestId("usage-stale-banner")).toBeNull();
+      expect((screen.getByTestId("usage-refresh-btn") as HTMLButtonElement).disabled).toBe(true);
     });
   });
 

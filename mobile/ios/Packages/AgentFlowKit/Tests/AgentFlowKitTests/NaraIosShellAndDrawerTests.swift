@@ -417,6 +417,7 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
         )
         defer { staleSuppressedScreen.close() }
         XCTAssertNil(staleSuppressedScreen.element("nara-usage-stale-banner"))
+        XCTAssertFalse(staleSuppressedScreen.isEnabled("nara-usage-refresh"))
 
         let staleVisibleScreen = HostedScreen(
             UsageView(
@@ -431,6 +432,43 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
         defer { staleVisibleScreen.close() }
         XCTAssertNotNil(staleVisibleScreen.element("nara-usage-stale-banner"))
         XCTAssertTrue(staleVisibleScreen.shows("집 Mac 한도를 새로고침하지 못했어요. 마지막으로 확인한 값을 보여 줘요."))
+
+        var hostRetryTapped = false
+        let sheetHostReconnecting = HostedScreen(
+            NaraUsageSheetView(
+                store: staleUsage,
+                connection: onlineConnection,
+                isOnline: true,
+                hostLinkPhase: .reconnecting,
+                hostLinkName: "집 Mac",
+                onRetryConnection: { hostRetryTapped = true },
+                onClose: {}
+            )
+            .frame(width: 390, height: 700)
+        )
+        defer { sheetHostReconnecting.close() }
+        XCTAssertNotNil(sheetHostReconnecting.element("connection-offline-note"))
+        XCTAssertNil(sheetHostReconnecting.element("nara-usage-stale-banner"))
+        XCTAssertFalse(sheetHostReconnecting.isEnabled("nara-usage-refresh"))
+
+        let sheetHostFailed = HostedScreen(
+            NaraUsageSheetView(
+                store: staleUsage,
+                connection: onlineConnection,
+                isOnline: true,
+                hostLinkPhase: .failed,
+                hostLinkName: "집 Mac",
+                onRetryConnection: { hostRetryTapped = true },
+                onClose: {}
+            )
+            .frame(width: 390, height: 700)
+        )
+        defer { sheetHostFailed.close() }
+        XCTAssertNotNil(sheetHostFailed.element("connection-offline-note"))
+        XCTAssertTrue(sheetHostFailed.press("connection-offline-retry"))
+        XCTAssertTrue(hostRetryTapped)
+        XCTAssertNil(sheetHostFailed.element("nara-usage-stale-banner"))
+        XCTAssertFalse(sheetHostFailed.isEnabled("nara-usage-refresh"))
 
         let pushedUsageServerError = HostedScreen(
             UsageView(
