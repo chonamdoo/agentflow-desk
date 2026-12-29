@@ -55,6 +55,7 @@ import {
 } from "@/lib/viewport";
 import { RIGHT, useLayoutStore } from "@/stores/layout";
 import {
+  canFitThreePaneWithMirrorCollapsed,
   resolveWorkspacePaneLayout,
   useLiveSurfaceStore,
 } from "@/stores/live-surface";
@@ -235,6 +236,8 @@ function Workspace() {
   const sideChatParentId = sessionId ?? (projectChatId ? projectChat?.id : undefined);
   const liveSurfaceSessionId =
     sideChatParentId ?? (isOrchestratorNewRoute ? orchestratorSession?.id : undefined);
+  const liveSurfaceSessionIdRef = useRef(liveSurfaceSessionId);
+  liveSurfaceSessionIdRef.current = liveSurfaceSessionId;
   const hasSideChat = Boolean(
     sideChatParentId && layout.sideChat?.parentSessionId === sideChatParentId,
   );
@@ -278,7 +281,22 @@ function Workspace() {
           return;
         }
         prevResponsiveRef.current = next;
-        const shouldCloseNav = useLayoutStore.getState().applyResponsiveFold(prev, next, true);
+        const liveState = useLiveSurfaceStore.getState();
+        const liveMirrorActiveNow = Boolean(
+          liveState.open &&
+            liveSurfaceSessionIdRef.current &&
+            liveState.sessionId === liveSurfaceSessionIdRef.current,
+        );
+        const preserveInlineRight =
+          liveMirrorActiveNow &&
+          !next.isPhone &&
+          canFitThreePaneWithMirrorCollapsed({
+            viewportWidth: window.innerWidth,
+            inlineSidebar: !next.drawerNav,
+          });
+        const shouldCloseNav = useLayoutStore
+          .getState()
+          .applyResponsiveFold(prev, next, true, { preserveInlineRight });
         if (shouldCloseNav) {
           setNavOpen(false);
         }

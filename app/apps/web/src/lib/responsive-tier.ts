@@ -76,7 +76,10 @@ export function stepResponsiveShellFold<TPanel extends string>(
   prev: ResponsiveSnapshot,
   next: ResponsiveSnapshot,
   state: ResponsiveFoldState<TPanel>,
-  options: { readonly canRestoreRightPanel?: boolean } = {},
+  options: {
+    readonly canRestoreRightPanel?: boolean;
+    readonly preserveInlineRight?: boolean;
+  } = {},
 ): ResponsiveFoldState<TPanel> {
   if (prev.widthTierIndex === next.widthTierIndex && prev.isShortHeight === next.isShortHeight) {
     return state;
@@ -84,12 +87,17 @@ export function stepResponsiveShellFold<TPanel extends string>(
 
   let { rightOpen, rightSheetOpen, rightTab, savedRightPanel, navOpen } = state;
   const canRestore = options.canRestoreRightPanel ?? true;
+  const preserveInlineRight = Boolean(options.preserveInlineRight && !next.isPhone);
   const tierChanged = prev.widthTierIndex !== next.widthTierIndex;
 
   if (tierChanged) {
     navOpen = false;
     rightSheetOpen = false;
-    if (!(prev.isPhone && next.isPhone) && next.widthTierIndex < prev.widthTierIndex) {
+    if (
+      !preserveInlineRight &&
+      !(prev.isPhone && next.isPhone) &&
+      next.widthTierIndex < prev.widthTierIndex
+    ) {
       if (rightOpen) {
         savedRightPanel = rightTab;
         rightOpen = false;
@@ -100,13 +108,18 @@ export function stepResponsiveShellFold<TPanel extends string>(
   if (next.isShortHeight !== prev.isShortHeight) {
     navOpen = false;
     rightSheetOpen = false;
-    if (next.isShortHeight && rightOpen && savedRightPanel === null) {
+    if (!preserveInlineRight && next.isShortHeight && rightOpen && savedRightPanel === null) {
       savedRightPanel = rightTab;
       rightOpen = false;
     }
   }
 
-  if (!next.isPhone && next.widthTierIndex === 3 && savedRightPanel !== null && canRestore) {
+  if (
+    !next.isPhone &&
+    (next.widthTierIndex === 3 || preserveInlineRight) &&
+    savedRightPanel !== null &&
+    canRestore
+  ) {
     rightTab = savedRightPanel;
     rightOpen = true;
     rightSheetOpen = false;

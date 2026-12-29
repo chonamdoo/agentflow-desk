@@ -17,6 +17,20 @@ export const LIVE_MIRROR_PANEL = {
   step: 24,
 } as const;
 
+export function canFitThreePaneWithMirrorCollapsed({
+  viewportWidth,
+  inlineSidebar,
+}: {
+  readonly viewportWidth: number;
+  readonly inlineSidebar: boolean;
+}): boolean {
+  const railWidth = inlineSidebar ? SIDEBAR.rail : 0;
+  return (
+    viewportWidth >=
+    railWidth + LIVE_MIRROR_PANEL.minChatWidth + LIVE_MIRROR_PANEL.min + RIGHT.min
+  );
+}
+
 export type LiveMirrorPanelLayout =
   | { readonly mode: "fullscreen" }
   | {

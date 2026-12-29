@@ -22,7 +22,9 @@ import * as liveSurfaceApi from "@/lib/live-surface-api";
 import { buildLiveSurfaceWsUrl, LiveSurfaceApiError } from "@/lib/live-surface-api";
 import { LiveSurfaceConnection, type LiveSurfaceSocketLike } from "@/lib/live-surface-ws";
 import { snapshotKey } from "@/lib/queries";
+import { resolveResponsiveSnapshot, stepResponsiveShellFold } from "@/lib/responsive-tier";
 import {
+  canFitThreePaneWithMirrorCollapsed,
   resolveLiveMirrorPanelLayout,
   resolveWorkspacePaneLayout,
   useLiveSurfaceStore,
@@ -1759,5 +1761,67 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
     unmount();
     expect(document.activeElement).toBe(opener);
     opener.remove();
+  });
+
+  it("preserves right panel across 1440->1100->1440->390->1100 with mirror open while keeping user-hidden state hidden", () => {
+    const tier1440 = resolveResponsiveSnapshot({ width: 1440, height: 900, coarse: false });
+    const tier1100 = resolveResponsiveSnapshot({ width: 1100, height: 800, coarse: false });
+    const tier390 = resolveResponsiveSnapshot({ width: 390, height: 844, coarse: true });
+    expect(canFitThreePaneWithMirrorCollapsed({ viewportWidth: 1100, inlineSidebar: true })).toBe(
+      true,
+    );
+    expect(canFitThreePaneWithMirrorCollapsed({ viewportWidth: 960, inlineSidebar: true })).toBe(
+      false,
+    );
+
+    const openState = {
+      rightOpen: true,
+      rightSheetOpen: false,
+      rightTab: "details" as const,
+      savedRightPanel: null,
+      navOpen: false,
+    };
+    const at1100 = stepResponsiveShellFold(tier1440, tier1100, openState, {
+      canRestoreRightPanel: true,
+      preserveInlineRight: true,
+    });
+    expect(at1100.rightOpen).toBe(true);
+    expect(at1100.rightTab).toBe("details");
+    expect(at1100.savedRightPanel).toBeNull();
+
+    const at390 = stepResponsiveShellFold(tier1100, tier390, at1100, {
+      canRestoreRightPanel: true,
+      preserveInlineRight: false,
+    });
+    expect(at390.rightOpen).toBe(false);
+    expect(at390.savedRightPanel).toBe("details");
+
+    const back1100 = stepResponsiveShellFold(tier390, tier1100, at390, {
+      canRestoreRightPanel: true,
+      preserveInlineRight: true,
+    });
+    expect(back1100.rightOpen).toBe(true);
+    expect(back1100.rightTab).toBe("details");
+    expect(back1100.savedRightPanel).toBeNull();
+
+    const userHidden = {
+      rightOpen: false,
+      rightSheetOpen: false,
+      rightTab: "details" as const,
+      savedRightPanel: null,
+      navOpen: false,
+    };
+    expect(
+      stepResponsiveShellFold(tier390, tier1100, userHidden, {
+        canRestoreRightPanel: true,
+        preserveInlineRight: true,
+      }).rightOpen,
+    ).toBe(false);
+    expect(
+      stepResponsiveShellFold(tier1100, tier1440, userHidden, {
+        canRestoreRightPanel: true,
+        preserveInlineRight: true,
+      }).rightOpen,
+    ).toBe(false);
   });
 });

@@ -113,6 +113,7 @@ interface LayoutState {
     prev: ResponsiveSnapshot,
     next: ResponsiveSnapshot,
     canRestore?: boolean,
+    options?: { readonly preserveInlineRight?: boolean },
   ) => boolean;
   autoOpenRightForSession: (sessionId: string) => void;
   openRightTab: (tab: RightTab) => void;
@@ -183,7 +184,7 @@ export const useLayoutStore = create<LayoutState>()(
             },
           };
         }),
-      applyResponsiveFold: (prev, next, canRestore = true) => {
+      applyResponsiveFold: (prev, next, canRestore = true, options) => {
         let shouldCloseNav = false;
         set((s) => {
           const folded = stepResponsiveShellFold(
@@ -196,7 +197,10 @@ export const useLayoutStore = create<LayoutState>()(
               savedRightPanel: s.savedRightPanel,
               navOpen: true,
             },
-            { canRestoreRightPanel: canRestore },
+            {
+              canRestoreRightPanel: canRestore,
+              preserveInlineRight: options?.preserveInlineRight,
+            },
           );
           shouldCloseNav = !folded.navOpen;
           if (
