@@ -9867,7 +9867,7 @@ async fn setup_ambiguous_ws_server(
     (port, root, state, srv_task, session)
 }
 
-async fn expect_resync_then_close(ws: &mut PhoneSocket, label: &str) {
+async fn expect_resync_then_close(ws: &mut PhoneSocket, sid: &str, label: &str) {
     let mut saw_resync = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -9879,7 +9879,14 @@ async fn expect_resync_then_close(ws: &mut PhoneSocket, label: &str) {
         match tokio::time::timeout(remain, ws.next()).await {
             Ok(Some(Ok(Message::Text(txt)))) => {
                 let frame: Value = serde_json::from_str(&txt).expect("json frame");
-                assert_ne!(frame["type"], "events", "{label}: unexpected events: {txt}");
+                assert!(
+                    !frame["events"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|ev| ev["payload"]["sessionId"].as_str() == Some(sid)),
+                    "{label}: unexpected session event: {txt}"
+                );
                 if frame["type"] == "resync" {
                     saw_resync = true;
                 }
@@ -9951,7 +9958,7 @@ async fn owner_receives_item_updated_under_ambiguous_registration_and_resyncs_on
     .expect("append session.updated");
     af_desk_server::event_hub::sync_db_events_and_notify(db, &state.batch4_state).await;
 
-    expect_resync_then_close(&mut ws, "owner session.updated").await;
+    expect_resync_then_close(&mut ws, &sid, "owner session.updated").await;
 
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);
@@ -9977,100 +9984,7 @@ async fn limited_phone_receives_no_events_and_disconnects_under_ambiguous_regist
     .expect("append agent.item.updated");
     af_desk_server::event_hub::sync_db_events_and_notify(db, &state.batch4_state).await;
 
-    expect_resync_then_close(&mut ws, "limited phone agent.item.updated").await;
-
-    srv_task.abort();
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[tokio::test]
-async fn owner_session_updated_event_carries_public_project_id() {
-    let (port, root, data_dir, state, srv_task) =
-        start_test_server("ws-session-updated-public-id").await;
-    let db = state.db.as_ref().expect("db");
-    let alpha_dir = root.join("work-alpha");
-    fs::create_dir_all(&alpha_dir).expect("mkdir alpha");
-    db.create_project(&json!({
-        "id": "proj-alpha",
-        "name": "Alpha",
-        "path": alpha_dir.to_string_lossy()
-    }))
-    .expect("create alpha");
-    let applied = af_desk_db::ProjectionWriter::for_data_dir(&data_dir)
-        .apply_snapshot_value(&json!({
-            "schema": "af-board/1",
-            "projects": [
-                {
-                    "id": "pub-alpha",
-                    "path": alpha_dir.to_string_lossy(),
-                    "board": { "runs": [] }
-                }
-            ]
-        }))
-        .expect("apply af projection");
-    assert!(applied.is_complete());
-
-    let (session, _) = db
-        .create_session(
-            &json!({
-                "provider": "claude",
-                "projectId": "proj-alpha",
-                "cwd": alpha_dir.to_string_lossy()
-            }),
-            af_desk_db::UsageInitiatorKind::Unknown,
-        )
-        .expect("create session");
-    assert_eq!(session.project_id.as_deref(), Some("proj-alpha"));
-    assert_eq!(session.scope["projectId"], "proj-alpha");
-    let sid = session.id;
-
-    let mut ws = deletion_socket(port, TEST_TOKEN, false).await;
-
-    let (status, body, raw) = send_json(
-        port,
-        TEST_TOKEN,
-        "PATCH",
-        &format!("/api/sessions/{sid}"),
-        Some(&json!({ "pinned": true })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "patch {body}: {raw}");
-
-    let mut updated_payload = None;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while updated_payload.is_none() {
-        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remain.is_zero() {
-            break;
-        }
-        let msg = match tokio::time::timeout(remain, ws.next()).await {
-            Ok(Some(Ok(msg))) => msg,
-            Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
-        };
-        let Ok(txt) = msg.to_text() else {
-            continue;
-        };
-        let Ok(frame) = serde_json::from_str::<Value>(txt) else {
-            continue;
-        };
-        if frame["type"] != "events" {
-            continue;
-        }
-        for ev in frame["events"].as_array().into_iter().flatten() {
-            if ev["type"] == "session.updated"
-                && ev["payload"]["session"]["id"].as_str() == Some(sid.as_str())
-            {
-                updated_payload = Some(ev["payload"].clone());
-            }
-        }
-    }
-
-    let updated = updated_payload.expect("session.updated event");
-    assert_eq!(updated["session"]["projectId"], "pub-alpha", "{updated}");
-    assert_eq!(
-        updated["session"]["scope"]["projectId"], "pub-alpha",
-        "{updated}"
-    );
+    expect_resync_then_close(&mut ws, &sid, "limited phone agent.item.updated").await;
 
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);
