@@ -208,6 +208,33 @@ private struct SettingsCloseAction: ToolbarContent {
     }
 }
 
+enum SettingsHubDetailNavigation {
+    static func select(
+        _ destination: DeskPreference,
+        initialPage: DeskPreference?,
+        page: inout DeskPreference?,
+        secondaryPage: inout DeskPreference?
+    ) {
+        if initialPage == .connectors, page == .connectors {
+            secondaryPage = destination
+        } else {
+            page = destination
+        }
+    }
+
+    static func dismiss(
+        initialPage: DeskPreference?,
+        page: inout DeskPreference?,
+        secondaryPage: inout DeskPreference?
+    ) {
+        if initialPage == .connectors, page == .connectors {
+            secondaryPage = nil
+        } else {
+            page = nil
+        }
+    }
+}
+
 struct SettingsHub: View {
     let settings: SettingsView
     let router: AppRouter
@@ -248,7 +275,18 @@ struct SettingsHub: View {
                 fallbackConnectors: settings.connectors,
                 fallbackError: settings.connectorsError,
                 onBack: router.closeSettings,
-                onOpenDevices: { secondaryPage = .device }
+                onOpenDevices: {
+                    SettingsHubDetailNavigation.select(
+                        .device,
+                        initialPage: initialPage,
+                        page: &page,
+                        secondaryPage: &secondaryPage
+                    )
+                },
+                onOpenApprovals: {
+                    router.confirmationsPath.removeAll()
+                    router.selectedTab = .confirmations
+                }
             )
             .navigationDestination(item: $secondaryPage) { detail in
                 destinationView(for: detail, images: images, request: request)
@@ -433,20 +471,42 @@ struct SettingsHub: View {
                         page = nil
                     }
                 },
-                onOpenDevices: { page = .device }
+                onOpenDevices: {
+                    SettingsHubDetailNavigation.select(
+                        .device,
+                        initialPage: initialPage,
+                        page: &page,
+                        secondaryPage: &secondaryPage
+                    )
+                },
+                onOpenApprovals: {
+                    router.confirmationsPath.removeAll()
+                    router.selectedTab = .confirmations
+                }
             )
         } else {
             settings.focused(
                 on: detail,
                 router: router,
                 images: images,
-                onSelectPage: { page = $0 }
+                onSelectPage: { next in
+                    SettingsHubDetailNavigation.select(
+                        next,
+                        initialPage: initialPage,
+                        page: &page,
+                        secondaryPage: &secondaryPage
+                    )
+                }
             )
             .navigationBarBackButtonHidden(false)
             .toolbar { SettingsCloseAction(close: router.closeSettings) }
             .onChange(of: request, initial: true) { _, next in loadModels(for: next) }
             .onKeyPress(.escape) {
-                page = nil
+                SettingsHubDetailNavigation.dismiss(
+                    initialPage: initialPage,
+                    page: &page,
+                    secondaryPage: &secondaryPage
+                )
                 return .handled
             }
         }

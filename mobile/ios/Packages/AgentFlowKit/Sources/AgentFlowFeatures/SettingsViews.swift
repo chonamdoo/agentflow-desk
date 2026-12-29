@@ -216,7 +216,7 @@ public struct SettingsView: View {
     private let onOpenCapabilities: () -> Void
     private let onOpenResultCodes: () -> Void
     private let onOpenDesignReference: (DesignReference) -> Void
-    let onPair: () -> Void
+    private let onPair: () -> Void
     @State private var actionRelay: SettingsActionRelay
     private var controls: PreferenceControls?
 

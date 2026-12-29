@@ -100,7 +100,7 @@ final class UnifiedConnectionsTests: XCTestCase {
                 boundBotCount: 1
             )
         )
-        XCTAssertTrue(connectedGmail.showsSendAction)
+        XCTAssertTrue(connectedGmail.requiresSendApprovalNote)
 
         let connectedImap = UnifiedChannelRowModel(
             summary: ConnectorHealthSummary(
@@ -114,7 +114,7 @@ final class UnifiedConnectionsTests: XCTestCase {
                 boundBotCount: 1
             )
         )
-        XCTAssertFalse(connectedImap.showsSendAction)
+        XCTAssertFalse(connectedImap.requiresSendApprovalNote)
         XCTAssertEqual(connectedImap.capability.summaryKo, "읽기 전용 · SMTP 발송 미지원")
         XCTAssertEqual(UserFacingCopy.channelName("imap_smtp"), "IMAP")
 
@@ -129,11 +129,11 @@ final class UnifiedConnectionsTests: XCTestCase {
                 boundBotCount: 1
             )
         )
-        XCTAssertFalse(connectedThreads.showsSendAction)
+        XCTAssertFalse(connectedThreads.requiresSendApprovalNote)
         XCTAssertEqual(connectedThreads.capability.summaryKo, "초안 전용")
     }
 
-    func testExpiredChannelPreservesSettingsNoteAndHidesSendAction() {
+    func testExpiredChannelPreservesSettingsNoteAndHidesSendApprovalNote() {
         let expiredGmail = UnifiedChannelRowModel(
             summary: ConnectorHealthSummary(
                 id: "ch-gmail-expired",
@@ -150,10 +150,10 @@ final class UnifiedConnectionsTests: XCTestCase {
         XCTAssertTrue(expiredGmail.isExpired)
         XCTAssertEqual(expiredGmail.statusLabelKo, "다시 로그인 필요")
         XCTAssertEqual(expiredGmail.preservedSettingsNoteKo, "기존 봇·대화방 설정은 그대로 유지돼요")
-        XCTAssertFalse(expiredGmail.showsSendAction)
+        XCTAssertFalse(expiredGmail.requiresSendApprovalNote)
     }
 
-    func testDesktopOnlyGuardAndMobilePermittedActions() {
+    func testDesktopOnlyGuardAndHonestExternalBotRevokeBehavior() async {
         XCTAssertEqual(
             UnifiedConnectionsPolicy.desktopOnlyNotice,
             "새 연결과 자격 증명 설정은 Mac에서 할 수 있어요"
@@ -170,17 +170,171 @@ final class UnifiedConnectionsTests: XCTestCase {
         XCTAssertFalse(UnifiedConnectionsPolicy.isPermittedOnMobile(.connectChannelAccount))
         XCTAssertFalse(UnifiedConnectionsPolicy.isPermittedOnMobile(.issueExternalBotKey))
 
+        let bot = ExternalBotRowModel(id: "ext-1", displayName: "외부 도우미")
+        XCTAssertFalse(UnifiedConnectionsState.canShowRevokeButton(for: bot, hasServerCallback: false, isRevoked: false))
+        XCTAssertTrue(UnifiedConnectionsState.canShowRevokeButton(for: bot, hasServerCallback: true, isRevoked: false))
+        XCTAssertFalse(UnifiedConnectionsState.canShowRevokeButton(for: bot, hasServerCallback: true, isRevoked: true))
+
         var state = UnifiedConnectionsState()
-        state.approveOutboundSend(id: "ch-gmail")
-        XCTAssertTrue(state.approvedSendIds.contains("ch-gmail"))
-        XCTAssertFalse(state.heldSendIds.contains("ch-gmail"))
+        let noCallbackResult = await state.performExternalBotRevoke(id: "ext-1", callback: nil)
+        XCTAssertFalse(noCallbackResult)
+        XCTAssertFalse(state.revokedExternalBotIds.contains("ext-1"))
+        XCTAssertTrue(state.revokingExternalBotIds.isEmpty)
 
-        state.holdOutboundSend(id: "ch-gmail")
-        XCTAssertTrue(state.heldSendIds.contains("ch-gmail"))
-        XCTAssertFalse(state.approvedSendIds.contains("ch-gmail"))
+        struct SimulatedRevokeFailure: Error {}
+        let failedResult = await state.performExternalBotRevoke(id: "ext-1") { _ in
+            throw SimulatedRevokeFailure()
+        }
+        XCTAssertFalse(failedResult)
+        XCTAssertFalse(state.revokedExternalBotIds.contains("ext-1"))
+        XCTAssertTrue(state.revokingExternalBotIds.isEmpty)
+        XCTAssertNotNil(state.revokeErrorMessage)
 
-        state.revokeExternalBot(id: "ext-1")
+        var revokedIds: [String] = []
+        let successResult = await state.performExternalBotRevoke(id: "ext-1") { id in
+            revokedIds.append(id)
+        }
+        XCTAssertTrue(successResult)
+        XCTAssertEqual(revokedIds, ["ext-1"])
         XCTAssertTrue(state.revokedExternalBotIds.contains("ext-1"))
+        XCTAssertTrue(state.revokingExternalBotIds.isEmpty)
+        XCTAssertNil(state.revokeErrorMessage)
+    }
+
+    func testExternalBotEmptyCopyIsHonestAboutMacManagement() {
+        XCTAssertTrue(UnifiedConnectionsCopy.externalBotEmptyDetail.contains("Mac에서 관리"))
+        XCTAssertFalse(UnifiedConnectionsCopy.externalBotEmptyDetail.contains("연결되면 여기서 상태 확인과 연결 해제를 할 수 있어요"))
+        XCTAssertEqual(UnifiedConnectionsCopy.sendApprovalRequiredNote, "보내기 전 승인 필요")
+        XCTAssertEqual(UnifiedConnectionsCopy.channelTicketsEntryTitle, "승인 티켓")
+        XCTAssertEqual(UnifiedConnectionsCopy.channelInboundEntryTitle, "외부 수신")
+    }
+
+    @MainActor
+    func testSnapshotPrefersAuthoritativeNilConnectorsErrorOverFallback() {
+        let botsWithNilError = BotsStore(
+            initialState: BotsState(connectors: [], connectorsError: nil),
+            reducer: BotsReducer()
+        ) { _, _ in }
+
+        let authoritative = UnifiedConnectionsSnapshot.resolve(
+            bots: botsWithNilError,
+            fallbackInstalls: [],
+            fallbackConnectors: [],
+            fallbackError: "stale fallback error"
+        )
+        XCTAssertNil(authoritative.connectorsError)
+
+        let fallback = UnifiedConnectionsSnapshot.resolve(
+            bots: nil,
+            fallbackInstalls: [],
+            fallbackConnectors: [],
+            fallbackError: "authoritative fallback error"
+        )
+        XCTAssertEqual(fallback.connectorsError, "authoritative fallback error")
+    }
+
+    @MainActor
+    func testSnapshotDistinguishesMcpLoadErrorFromEmptyListAndToggleError() {
+        let loadFailedBots = BotsStore(
+            initialState: BotsState(
+                mcpInstalls: [],
+                mcpError: "도구 서버 응답 시간 초과",
+                mcpErrorSource: .load
+            ),
+            reducer: BotsReducer()
+        ) { _, _ in }
+        let loadSnapshot = UnifiedConnectionsSnapshot.resolve(
+            bots: loadFailedBots,
+            fallbackInstalls: [],
+            fallbackConnectors: [],
+            fallbackError: nil
+        )
+        XCTAssertTrue(loadSnapshot.isMcpLoadError)
+        XCTAssertEqual(loadSnapshot.mcpLoadErrorMessage, "도구 서버 응답 시간 초과")
+
+        let loadBlankBots = BotsStore(
+            initialState: BotsState(
+                mcpInstalls: [],
+                mcpError: "   ",
+                mcpErrorSource: .load
+            ),
+            reducer: BotsReducer()
+        ) { _, _ in }
+        let blankSnapshot = UnifiedConnectionsSnapshot.resolve(
+            bots: loadBlankBots,
+            fallbackInstalls: [],
+            fallbackConnectors: [],
+            fallbackError: nil
+        )
+        XCTAssertTrue(blankSnapshot.isMcpLoadError)
+        XCTAssertEqual(blankSnapshot.mcpLoadErrorMessage, UnifiedConnectionsCopy.toolLoadErrorFallbackDetail)
+
+        let toggleFailedBots = BotsStore(
+            initialState: BotsState(
+                mcpInstalls: [],
+                mcpError: "전환 실패",
+                mcpErrorSource: .toggle
+            ),
+            reducer: BotsReducer()
+        ) { _, _ in }
+        let toggleSnapshot = UnifiedConnectionsSnapshot.resolve(
+            bots: toggleFailedBots,
+            fallbackInstalls: [],
+            fallbackConnectors: [],
+            fallbackError: nil
+        )
+        XCTAssertFalse(toggleSnapshot.isMcpLoadError)
+        XCTAssertNil(toggleSnapshot.mcpLoadErrorMessage)
+    }
+
+    func testSettingsHubDetailNavigationPreservesConnectorsRootWhenSecondaryStackIsActive() {
+        var page: DeskPreference? = .connectors
+        var secondaryPage: DeskPreference?
+
+        SettingsHubDetailNavigation.select(
+            .device,
+            initialPage: .connectors,
+            page: &page,
+            secondaryPage: &secondaryPage
+        )
+        XCTAssertEqual(page, .connectors)
+        XCTAssertEqual(secondaryPage, .device)
+
+        SettingsHubDetailNavigation.select(
+            .accounts,
+            initialPage: .connectors,
+            page: &page,
+            secondaryPage: &secondaryPage
+        )
+        XCTAssertEqual(page, .connectors)
+        XCTAssertEqual(secondaryPage, .accounts)
+
+        SettingsHubDetailNavigation.dismiss(
+            initialPage: .connectors,
+            page: &page,
+            secondaryPage: &secondaryPage
+        )
+        XCTAssertEqual(page, .connectors)
+        XCTAssertNil(secondaryPage)
+
+        var hubPage: DeskPreference? = .connectors
+        var hubSecondary: DeskPreference?
+        SettingsHubDetailNavigation.select(
+            .device,
+            initialPage: nil,
+            page: &hubPage,
+            secondaryPage: &hubSecondary
+        )
+        XCTAssertEqual(hubPage, .device)
+        XCTAssertNil(hubSecondary)
+
+        SettingsHubDetailNavigation.dismiss(
+            initialPage: nil,
+            page: &hubPage,
+            secondaryPage: &hubSecondary
+        )
+        XCTAssertNil(hubPage)
+        XCTAssertNil(hubSecondary)
     }
 
     func testExternalBotCopyAndFaultLabelsAvoidInternalJargon() {

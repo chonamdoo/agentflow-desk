@@ -40,16 +40,24 @@ public enum UnifiedConnectionsCopy {
     public static let expiredSettingsPreservedNote = "기존 봇·대화방 설정은 그대로 유지돼요"
     public static let externalBotPermissionBadge = "읽기 전용 · 도구 실행 꺼짐"
     public static let externalBotEmptyTitle = "연결된 외부 봇이 없어요"
-    public static let externalBotEmptyDetail = "새 연결과 자격 증명 설정은 Mac에서 할 수 있어요. 연결되면 여기서 상태 확인과 연결 해제를 할 수 있어요."
+    public static let externalBotEmptyDetail = "외부 봇 연결과 해제는 Mac에서 관리해요. 모바일에서는 아직 목록 조회와 연결 해제를 지원하지 않아요."
+    public static let externalBotDesktopManagedLabel = "Mac에서 관리"
     public static let toolEmptyTitle = "설치된 도구가 없어요"
     public static let toolEmptyDetail = "새 연결과 자격 증명 설정은 Mac에서 할 수 있어요."
+    public static let toolLoadErrorTitle = "도구 목록을 불러오지 못했어요"
+    public static let toolLoadErrorFallbackDetail = "연결 상태를 확인한 뒤 다시 시도해 주세요."
     public static let channelEmptyTitle = "연결된 채널이 없어요"
     public static let channelEmptyDetail = "새 연결과 자격 증명 설정은 Mac에서 할 수 있어요."
-    public static let approveSendLabel = "발송 승인"
-    public static let holdSendLabel = "보류"
-    public static let approvedSendBadge = "발송 승인됨"
-    public static let heldSendBadge = "보류됨"
+    public static let sendApprovalRequiredNote = "보내기 전 승인 필요"
+    public static let openApprovalInboxLabel = "승인함에서 확인"
+    public static let channelTicketsEntryTitle = "승인 티켓"
+    public static let channelTicketsEntryDetail = "발급된 채널 작업 승인 티켓 조회"
+    public static let channelInboundEntryTitle = "외부 수신"
+    public static let channelInboundEntryDetail = "웹훅 안내와 수신 메시지 미리보기"
+    public static let approvalInboxEntryTitle = "승인함"
+    public static let approvalInboxEntryDetail = "보내기 전 대기 중인 승인 요청 확인"
     public static let revokeActionLabel = "연결 해제"
+    public static let revokingActionLabel = "해제 중..."
     public static let revokedBadge = "해제됨"
     public static let forbiddenJargonTokens: [String] = ["쿨다운", "바인딩", "executed=false"]
 }
@@ -208,8 +216,8 @@ public struct UnifiedChannelRowModel: Identifiable, Equatable, Sendable {
     public let boundBotCount: Int
     public let isCatalogPlaceholder: Bool
 
-    public var showsSendAction: Bool {
-        !isCatalogPlaceholder && isConnected && !isExpired && capability.canSend
+    public var requiresSendApprovalNote: Bool {
+        !isCatalogPlaceholder && isConnected && !isExpired && capability.canSend && capability.requiresApprovalForSend
     }
 
     public init(summary: ConnectorHealthSummary) {
@@ -384,43 +392,134 @@ public struct ExternalBotRowModel: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct UnifiedConnectionsSnapshot: Equatable, Sendable {
+    public let installs: [McpInstallSummary]
+    public let connectors: [ConnectorHealthSummary]
+    public let connectorsError: String?
+    public let mcpError: String?
+    public let mcpErrorSource: McpFailureSource?
+
+    public init(
+        installs: [McpInstallSummary],
+        connectors: [ConnectorHealthSummary],
+        connectorsError: String?,
+        mcpError: String? = nil,
+        mcpErrorSource: McpFailureSource? = nil
+    ) {
+        self.installs = installs
+        self.connectors = connectors
+        self.connectorsError = connectorsError
+        self.mcpError = mcpError
+        self.mcpErrorSource = mcpErrorSource
+    }
+
+    @MainActor
+    public static func resolve(
+        bots: BotsStore?,
+        fallbackInstalls: [McpInstallSummary],
+        fallbackConnectors: [ConnectorHealthSummary],
+        fallbackError: String?
+    ) -> UnifiedConnectionsSnapshot {
+        if let bots {
+            return UnifiedConnectionsSnapshot(
+                installs: bots.state.mcpInstalls,
+                connectors: bots.state.connectors,
+                connectorsError: bots.state.connectorsError,
+                mcpError: bots.state.mcpError,
+                mcpErrorSource: bots.state.mcpErrorSource
+            )
+        }
+        return UnifiedConnectionsSnapshot(
+            installs: fallbackInstalls,
+            connectors: fallbackConnectors,
+            connectorsError: fallbackError,
+            mcpError: nil,
+            mcpErrorSource: nil
+        )
+    }
+
+    public var isMcpLoadError: Bool {
+        mcpErrorSource == .load
+    }
+
+    public var mcpLoadErrorMessage: String? {
+        guard isMcpLoadError else { return nil }
+        let trimmed = mcpError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? UnifiedConnectionsCopy.toolLoadErrorFallbackDetail : trimmed
+    }
+}
+
 public struct UnifiedConnectionsState: Equatable, Sendable {
     public var selectedTab: UnifiedConnectionsTab
     public var revokedExternalBotIds: Set<String>
-    public var approvedSendIds: Set<String>
-    public var heldSendIds: Set<String>
+    public var revokingExternalBotIds: Set<String>
+    public var revokeErrorMessage: String?
 
     public init(
         selectedTab: UnifiedConnectionsTab = .tools,
         revokedExternalBotIds: Set<String> = [],
-        approvedSendIds: Set<String> = [],
-        heldSendIds: Set<String> = []
+        revokingExternalBotIds: Set<String> = [],
+        revokeErrorMessage: String? = nil
     ) {
         self.selectedTab = selectedTab
         self.revokedExternalBotIds = revokedExternalBotIds
-        self.approvedSendIds = approvedSendIds
-        self.heldSendIds = heldSendIds
+        self.revokingExternalBotIds = revokingExternalBotIds
+        self.revokeErrorMessage = revokeErrorMessage
     }
 
     public mutating func selectTab(_ tab: UnifiedConnectionsTab) {
         selectedTab = tab
     }
 
-    public mutating func revokeExternalBot(id: String) {
-        guard UnifiedConnectionsPolicy.isPermittedOnMobile(.revokeExternalBot) else { return }
+    public static func canShowRevokeButton(
+        for bot: ExternalBotRowModel,
+        hasServerCallback: Bool,
+        isRevoked: Bool
+    ) -> Bool {
+        bot.canRevoke && hasServerCallback && !isRevoked
+    }
+
+    @discardableResult
+    public mutating func beginRevokeExternalBot(id: String) -> Bool {
+        guard UnifiedConnectionsPolicy.isPermittedOnMobile(.revokeExternalBot),
+              !revokingExternalBotIds.contains(id),
+              !revokedExternalBotIds.contains(id) else {
+            return false
+        }
+        revokingExternalBotIds.insert(id)
+        revokeErrorMessage = nil
+        return true
+    }
+
+    public mutating func completeRevokeExternalBot(id: String) {
+        revokingExternalBotIds.remove(id)
         revokedExternalBotIds.insert(id)
+        revokeErrorMessage = nil
     }
 
-    public mutating func approveOutboundSend(id: String) {
-        guard UnifiedConnectionsPolicy.isPermittedOnMobile(.approveOutboundSend) else { return }
-        heldSendIds.remove(id)
-        approvedSendIds.insert(id)
+    public mutating func failRevokeExternalBot(id: String, errorMessage: String) {
+        revokingExternalBotIds.remove(id)
+        revokeErrorMessage = errorMessage
     }
 
-    public mutating func holdOutboundSend(id: String) {
-        guard UnifiedConnectionsPolicy.isPermittedOnMobile(.holdOutboundSend) else { return }
-        approvedSendIds.remove(id)
-        heldSendIds.insert(id)
+    public mutating func resetTransientRevokeState() {
+        revokingExternalBotIds.removeAll()
+        revokeErrorMessage = nil
+    }
+
+    public mutating func performExternalBotRevoke(
+        id: String,
+        callback: ((String) async throws -> Void)?
+    ) async -> Bool {
+        guard let callback, beginRevokeExternalBot(id: id) else { return false }
+        do {
+            try await callback(id)
+            completeRevokeExternalBot(id: id)
+            return true
+        } catch {
+            failRevokeExternalBot(id: id, errorMessage: UserFacingCopy.errorMessageKo(error))
+            return false
+        }
     }
 }
 
@@ -465,9 +564,19 @@ public struct UnifiedConnectionsView: View {
     private let externalBots: [ExternalBotRowModel]
     private let onBack: () -> Void
     private let onOpenDevices: (() -> Void)?
+    private let onOpenApprovals: (() -> Void)?
+    private let onRevokeExternalBot: ((String) async throws -> Void)?
     @State private var viewState: UnifiedConnectionsState
     @State private var catalogTools: [WorkspaceClient.ToolCatalog.Entry] = []
     @State private var catalogError: String?
+    @State private var activeChannelSheet: UnifiedChannelSheet?
+
+    private enum UnifiedChannelSheet: String, Identifiable {
+        case tickets
+        case inbound
+
+        var id: String { rawValue }
+    }
 
     public init(
         connection: ConnectionStore,
@@ -478,7 +587,9 @@ public struct UnifiedConnectionsView: View {
         externalBots: [ExternalBotRowModel] = [],
         initialTab: UnifiedConnectionsTab = .tools,
         onBack: @escaping () -> Void,
-        onOpenDevices: (() -> Void)? = nil
+        onOpenDevices: (() -> Void)? = nil,
+        onOpenApprovals: (() -> Void)? = nil,
+        onRevokeExternalBot: ((String) async throws -> Void)? = nil
     ) {
         self.connection = connection
         self.bots = bots
@@ -488,16 +599,22 @@ public struct UnifiedConnectionsView: View {
         self.externalBots = externalBots
         self.onBack = onBack
         self.onOpenDevices = onOpenDevices
+        self.onOpenApprovals = onOpenApprovals
+        self.onRevokeExternalBot = onRevokeExternalBot
         _viewState = State(initialValue: UnifiedConnectionsState(selectedTab: initialTab))
     }
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let installs = bots?.state.mcpInstalls ?? fallbackInstalls
-        let connectors = bots?.state.connectors ?? fallbackConnectors
-        let connectorsError = bots?.state.connectorsError ?? fallbackError
-        let toolRows = installs.map(UnifiedToolRowModel.init)
-        let channelRows = UnifiedConnectionsCatalog.mergeChannels(connectors)
+        let scope = DirectoryScope(connection.state)
+        let snapshot = UnifiedConnectionsSnapshot.resolve(
+            bots: bots,
+            fallbackInstalls: fallbackInstalls,
+            fallbackConnectors: fallbackConnectors,
+            fallbackError: fallbackError
+        )
+        let toolRows = snapshot.installs.map(UnifiedToolRowModel.init)
+        let channelRows = UnifiedConnectionsCatalog.mergeChannels(snapshot.connectors)
 
         VStack(spacing: 0) {
             header(palette: palette)
@@ -520,9 +637,14 @@ public struct UnifiedConnectionsView: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     switch viewState.selectedTab {
                     case .tools:
-                        toolsSection(toolRows, palette: palette)
+                        toolsSection(toolRows, snapshot: snapshot, palette: palette)
                     case .channels:
-                        channelsSection(channelRows, error: connectorsError, palette: palette)
+                        channelsSection(
+                            channelRows,
+                            connectors: snapshot.connectors,
+                            error: snapshot.connectorsError,
+                            palette: palette
+                        )
                     case .externalBots:
                         externalBotsSection(palette: palette)
                     }
@@ -539,7 +661,42 @@ public struct UnifiedConnectionsView: View {
         #endif
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("unified-connections-screen")
-        .task(id: DirectoryScope(connection.state)) {
+        .onChange(of: scope) { _, _ in
+            activeChannelSheet = nil
+            viewState.resetTransientRevokeState()
+        }
+        .sheet(item: $activeChannelSheet) { sheet in
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                        switch sheet {
+                        case .tickets:
+                            ChannelTicketsSectionView(connection: connection, scope: scope)
+                                .id(scope)
+                        case .inbound:
+                            InboundPreview(
+                                scope: scope,
+                                channels: inboundEntries(from: snapshot.connectors),
+                                find: { _ in activeChannelSheet = nil }
+                            )
+                            .id(scope)
+                        }
+                    }
+                    .padding(AgentFlowSpace.u4)
+                }
+                .screenBackground(palette)
+                .navigationTitle(sheet == .tickets ? UnifiedConnectionsCopy.channelTicketsEntryTitle : UnifiedConnectionsCopy.channelInboundEntryTitle)
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("닫기") { activeChannelSheet = nil }
+                    }
+                }
+            }
+        }
+        .task(id: scope) {
             await loadCatalogIfAvailable()
         }
     }
@@ -602,13 +759,27 @@ public struct UnifiedConnectionsView: View {
     }
 
     @ViewBuilder
-    private func toolsSection(_ rows: [UnifiedToolRowModel], palette: AgentFlowPalette) -> some View {
-        if rows.isEmpty {
+    private func toolsSection(
+        _ rows: [UnifiedToolRowModel],
+        snapshot: UnifiedConnectionsSnapshot,
+        palette: AgentFlowPalette
+    ) -> some View {
+        if let loadError = snapshot.mcpLoadErrorMessage {
             monochromeEmptyCard(
-                title: UnifiedConnectionsCopy.toolEmptyTitle,
-                detail: UnifiedConnectionsCopy.toolEmptyDetail,
+                title: UnifiedConnectionsCopy.toolLoadErrorTitle,
+                detail: ExternalBotFaultKind.sanitizeCopy(loadError),
                 palette: palette
             )
+            .accessibilityIdentifier("connections-tools-load-error")
+        }
+        if rows.isEmpty {
+            if !snapshot.isMcpLoadError {
+                monochromeEmptyCard(
+                    title: UnifiedConnectionsCopy.toolEmptyTitle,
+                    detail: UnifiedConnectionsCopy.toolEmptyDetail,
+                    palette: palette
+                )
+            }
         } else {
             VStack(spacing: 0) {
                 ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
@@ -691,7 +862,12 @@ public struct UnifiedConnectionsView: View {
     }
 
     @ViewBuilder
-    private func channelsSection(_ rows: [UnifiedChannelRowModel], error: String?, palette: AgentFlowPalette) -> some View {
+    private func channelsSection(
+        _ rows: [UnifiedChannelRowModel],
+        connectors: [ConnectorHealthSummary],
+        error: String?,
+        palette: AgentFlowPalette
+    ) -> some View {
         if let error, !error.isEmpty {
             Text(ExternalBotFaultKind.sanitizeCopy(error))
                 .font(AgentFlowFont.xxs)
@@ -733,15 +909,86 @@ public struct UnifiedConnectionsView: View {
                 .agentFlowCard()
             }
         }
+        VStack(spacing: 0) {
+            channelEntryRow(
+                title: UnifiedConnectionsCopy.channelTicketsEntryTitle,
+                detail: UnifiedConnectionsCopy.channelTicketsEntryDetail,
+                identifier: "connections-channel-tickets-link",
+                palette: palette
+            ) {
+                activeChannelSheet = .tickets
+            }
+            Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
+            channelEntryRow(
+                title: UnifiedConnectionsCopy.channelInboundEntryTitle,
+                detail: UnifiedConnectionsCopy.channelInboundEntryDetail,
+                identifier: "connections-channel-inbound-link",
+                palette: palette
+            ) {
+                activeChannelSheet = .inbound
+            }
+            if let onOpenApprovals {
+                Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
+                channelEntryRow(
+                    title: UnifiedConnectionsCopy.approvalInboxEntryTitle,
+                    detail: UnifiedConnectionsCopy.approvalInboxEntryDetail,
+                    identifier: "connections-open-approvals-link",
+                    palette: palette,
+                    action: onOpenApprovals
+                )
+            }
+        }
+        .agentFlowCard()
+        .padding(.top, AgentFlowSpace.u1)
         ChannelPairingsSectionView(connection: connection)
             .id(DirectoryScope(connection.state))
             .padding(.top, AgentFlowSpace.u2)
     }
 
+    private func channelEntryRow(
+        title: String,
+        detail: String,
+        identifier: String,
+        palette: AgentFlowPalette,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                    Text(title)
+                        .font(AgentFlowFont.ui.weight(.medium))
+                        .foregroundStyle(palette.fg)
+                    Text(detail)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: AgentFlowSpace.u2)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                    .foregroundStyle(palette.fg4)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u3)
+            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+    }
+
+    private func inboundEntries(from accounts: [ConnectorHealthSummary]) -> [ChannelIndex.Entry] {
+        var entries = accounts.map(ChannelIndex.Entry.channel)
+        let presentKinds = Set(accounts.map { $0.kindDisplayKo })
+        for item in UnifiedConnectionsCatalog.supportedChannels where !presentKinds.contains(item.title) {
+            entries.append(.service(item.title))
+        }
+        return entries
+    }
+
     private func channelRow(_ row: UnifiedChannelRowModel, palette: AgentFlowPalette) -> some View {
-        let isApproved = viewState.approvedSendIds.contains(row.id)
-        let isHeld = viewState.heldSendIds.contains(row.id)
-        return VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
             HStack(spacing: AgentFlowSpace.u2) {
                 Text(row.title)
                     .font(AgentFlowFont.ui.weight(.medium))
@@ -772,25 +1019,23 @@ public struct UnifiedConnectionsView: View {
                     .foregroundStyle(palette.fg3)
                     .lineLimit(2)
             }
-            if row.showsSendAction {
+            if row.requiresSendApprovalNote {
                 HStack(spacing: AgentFlowSpace.u2) {
-                    if isApproved {
-                        monochromeStateLabel(UnifiedConnectionsCopy.approvedSendBadge, emphasized: true, palette: palette)
-                    } else if isHeld {
-                        monochromeStateLabel(UnifiedConnectionsCopy.heldSendBadge, emphasized: false, palette: palette)
-                    } else {
-                        monochromeActionButton(UnifiedConnectionsCopy.approveSendLabel, palette: palette) {
-                            viewState.approveOutboundSend(id: row.id)
-                        }
-                        .accessibilityIdentifier("connections-send-approve-\(row.id)")
-                        monochromeActionButton(UnifiedConnectionsCopy.holdSendLabel, palette: palette) {
-                            viewState.holdOutboundSend(id: row.id)
-                        }
-                        .accessibilityIdentifier("connections-send-hold-\(row.id)")
+                    Text(UnifiedConnectionsCopy.sendApprovalRequiredNote)
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityIdentifier("connections-send-approval-note-\(row.id)")
+                    Spacer(minLength: AgentFlowSpace.u2)
+                    if let onOpenApprovals {
+                        monochromeActionButton(
+                            UnifiedConnectionsCopy.openApprovalInboxLabel,
+                            palette: palette,
+                            action: onOpenApprovals
+                        )
+                        .accessibilityIdentifier("connections-open-approvals-\(row.id)")
                     }
-                    Spacer(minLength: 0)
                 }
-                .padding(.top, AgentFlowSpace.u1)
+                .padding(.top, AgentFlowSpace.u0_5)
             }
         }
         .padding(.horizontal, AgentFlowSpace.u3)
@@ -818,6 +1063,13 @@ public struct UnifiedConnectionsView: View {
         .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         .accessibilityIdentifier("connections-external-bot-permission-note")
 
+        if let revokeError = viewState.revokeErrorMessage, !revokeError.isEmpty {
+            Text(ExternalBotFaultKind.sanitizeCopy(revokeError))
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
+                .accessibilityIdentifier("connections-external-bot-revoke-error")
+        }
+
         if externalBots.isEmpty {
             monochromeEmptyCard(
                 title: UnifiedConnectionsCopy.externalBotEmptyTitle,
@@ -839,6 +1091,12 @@ public struct UnifiedConnectionsView: View {
 
     private func externalBotRow(_ bot: ExternalBotRowModel, palette: AgentFlowPalette) -> some View {
         let isRevoked = viewState.revokedExternalBotIds.contains(bot.id)
+        let isRevoking = viewState.revokingExternalBotIds.contains(bot.id)
+        let canTriggerRevoke = UnifiedConnectionsState.canShowRevokeButton(
+            for: bot,
+            hasServerCallback: onRevokeExternalBot != nil,
+            isRevoked: isRevoked
+        )
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
             HStack(spacing: AgentFlowSpace.u2) {
                 Text(bot.displayName)
@@ -856,21 +1114,49 @@ public struct UnifiedConnectionsView: View {
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
                 .fixedSize(horizontal: false, vertical: true)
-            if bot.canRevoke && !isRevoked {
+            if canTriggerRevoke {
                 HStack {
-                    monochromeActionButton(UnifiedConnectionsCopy.revokeActionLabel, palette: palette) {
-                        viewState.revokeExternalBot(id: bot.id)
+                    monochromeActionButton(
+                        isRevoking ? UnifiedConnectionsCopy.revokingActionLabel : UnifiedConnectionsCopy.revokeActionLabel,
+                        palette: palette
+                    ) {
+                        requestExternalBotRevoke(id: bot.id)
                     }
+                    .disabled(isRevoking)
                     .accessibilityIdentifier("connections-external-bot-revoke-\(bot.id)")
                     Spacer(minLength: 0)
                 }
                 .padding(.top, AgentFlowSpace.u1)
+            } else if bot.canRevoke && !isRevoked {
+                Text(UnifiedConnectionsCopy.externalBotDesktopManagedLabel)
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg4)
+                    .accessibilityIdentifier("connections-external-bot-desktop-managed-\(bot.id)")
             }
         }
         .padding(.horizontal, AgentFlowSpace.u3)
         .padding(.vertical, AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
         .accessibilityIdentifier("connections-external-bot-row-\(bot.id)")
+    }
+
+    private func requestExternalBotRevoke(id: String) {
+        guard let onRevokeExternalBot,
+              viewState.beginRevokeExternalBot(id: id) else { return }
+        let scope = DirectoryScope(connection.state)
+        Task { @MainActor in
+            do {
+                try await onRevokeExternalBot(id)
+                guard scope == DirectoryScope(connection.state) else { return }
+                viewState.completeRevokeExternalBot(id: id)
+            } catch {
+                guard scope == DirectoryScope(connection.state) else { return }
+                viewState.failRevokeExternalBot(
+                    id: id,
+                    errorMessage: UserFacingCopy.errorMessageKo(error)
+                )
+            }
+        }
     }
 
     private func monochromeStateLabel(_ text: String, emphasized: Bool, palette: AgentFlowPalette) -> some View {

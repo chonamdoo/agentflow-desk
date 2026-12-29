@@ -632,7 +632,7 @@ private struct ChannelBrowser: View {
     }
 }
 
-private struct ChannelTicketsSectionView: View {
+struct ChannelTicketsSectionView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.deskRealtimeSignals) private var realtimeSignals
     let connection: ConnectionStore
