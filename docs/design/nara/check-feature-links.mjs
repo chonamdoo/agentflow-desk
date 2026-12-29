@@ -82,6 +82,8 @@ try {
         const flow = frame.locator('[data-purpose="' + purpose + '"]');
         const press = name => flow.getByText(name, { exact: true }).click();
         await flow.waitFor();
+        const editor = frame.getByLabel("메시지", { exact: true });
+        const tool = name => frame.getByRole("button", { name, exact: true }).first();
         if (purpose === "inbox") {
           for (const [title, decision] of [
             ["기기 연결 승인", "거절"],
@@ -102,11 +104,29 @@ try {
           await press("거부");
           await press("다시 시도");
           await press("허용");
+          await press("취소");
+          await editor.fill("이전 초안");
+          await tool("말하기").click();
+          await press("허용");
+          await flow.getByLabel("받아쓴 내용", { exact: true }).fill("취소할 내용");
+          await press("취소");
+          assert.equal(await editor.inputValue(), "이전 초안");
+          await tool("말하기").click();
+          await press("허용");
           const sample = await flow.getByLabel("받아쓴 내용", { exact: true }).inputValue();
           await press("초안에 추가");
           assert.ok(sample.trim());
-          assert.equal(await frame.getByLabel("메시지", { exact: true }).inputValue(), sample);
+          assert.equal(await editor.inputValue(), "이전 초안 " + sample);
         }
+        await index.reload();
+        await flow.waitFor();
+        if (purpose === "inbox") await press("기기 연결 승인");
+        if (purpose === "listen") await press("허용");
+        await flow.evaluate(el => el.ownerDocument.defaultView.dispatchEvent(new Event("nara-drop")));
+        await flow.locator("button:disabled").first().waitFor();
+        const action = purpose === "attach" ? flow.getByRole("button", { name: /검색 결과.png/ }) :
+          tool(purpose === "listen" ? "초안에 추가" : "승인");
+        assert.ok(await action.isDisabled(), id);
       }
     }
     for (const [path, expected] of [["dev=iPhone&sheet=model", "action694"], ["dev=Android&at=set", "prefs"], ["dev=iPhone&at=ask", "pairedConfirm"]]) {
