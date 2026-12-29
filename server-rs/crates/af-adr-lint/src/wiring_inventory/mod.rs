@@ -341,12 +341,14 @@ pub fn normalize_api_path(raw: &str) -> Option<String> {
     if clean.is_empty() {
         return None;
     }
-    let without_scheme = if let Some(idx) = clean.find("/api/") {
-        &clean[idx..]
-    } else if clean == "/api" || clean == "api" {
+    let without_scheme = if clean == "/api" || clean == "api" {
         "/api"
     } else if clean.starts_with("api/") {
         return normalize_slash_path(&format!("/{clean}"));
+    } else if clean.starts_with("/api/") {
+        return normalize_slash_path(clean);
+    } else if let Some(idx) = clean.find("/api/") {
+        &clean[idx..]
     } else {
         return None;
     };

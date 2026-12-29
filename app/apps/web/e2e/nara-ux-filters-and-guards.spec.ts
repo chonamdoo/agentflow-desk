@@ -207,31 +207,9 @@ test("Nara UX filters, queued 3-buttons & clamp, turn summary/file bundle guard,
     await page.goto(`${server.url}${sessionPath}`);
     await expect.poll(hits, { timeout: 20_000 }).toEqual(["HOLD"]);
 
-    const filterGroup = page.getByTestId("sidebar-status-filter");
-    await expect(filterGroup).toBeVisible();
-    const filterGrid = await filterGroup.evaluate((el) => {
-      const rects = Array.from(el.querySelectorAll("button")).map((b) => b.getBoundingClientRect());
-      const rows = new Set(rects.map((r) => Math.round(r.top)));
-      const cols = new Set(rects.map((r) => Math.round(r.left)));
-      return {
-        buttonCount: rects.length,
-        rows: rows.size,
-        cols: cols.size,
-        overflow: el.scrollWidth - el.clientWidth,
-        computed: getComputedStyle(el).gridTemplateColumns,
-      };
-    });
-    expect(filterGrid.buttonCount).toBe(4);
-    expect(filterGrid.rows, filterGrid.computed).toBe(2);
-    expect(filterGrid.cols, filterGrid.computed).toBe(2);
-    expect(filterGrid.overflow).toBeLessThanOrEqual(0);
-    await expect(page.getByTestId("sidebar-filter-all")).toContainText("1");
-    await expect(page.getByTestId("sidebar-filter-running")).toContainText("1");
-
-    await page.getByTestId("sidebar-filter-waiting").click();
-    await expect(page.getByTestId("sidebar-filter-empty")).toBeVisible();
-    await page.getByTestId("sidebar-filter-reset").click();
-    await expect(page.getByTestId("sidebar-filter-all")).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByTestId("sidebar-status-filter")).toHaveCount(0);
+    await expect(page.getByTestId("sidebar-filter-all")).toHaveCount(0);
+    await expect(page.getByTestId("statusbar-stop-trigger")).toHaveCount(0);
 
     const composer = page.getByLabel("메시지", { exact: true });
     for (const msg of ["첫 대기 말 NUX-FIRST", "둘째 대기 말 NUX-SECOND"]) {

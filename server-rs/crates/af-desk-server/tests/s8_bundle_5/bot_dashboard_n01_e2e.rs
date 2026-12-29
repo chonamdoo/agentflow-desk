@@ -678,6 +678,7 @@ async fn n01_metrics_unknown_vs_zero_dedup_stale_secrets_decisions_delete_restor
     .await;
     assert_eq!(st_b1, StatusCode::OK);
     assert_eq!(b1["bundle"]["sourceKind"], "page_blocks_v1");
+    assert!(b1.get("htmlPreview").is_none());
 
     let (st_b2, b2) = send_request(
         port,
@@ -689,6 +690,22 @@ async fn n01_metrics_unknown_vs_zero_dedup_stale_secrets_decisions_delete_restor
     .await;
     assert_eq!(st_b2, StatusCode::OK);
     assert_eq!(b2["bundle"]["sourceKind"], "html_subset");
+    assert_eq!(b2["htmlPreview"]["schema"], "afdesk.html-preview/1");
+    assert_eq!(b2["htmlPreview"]["supported"], true);
+    assert_eq!(b2["htmlPreview"]["nodes"][0]["kind"], "heading");
+    assert_eq!(b2["htmlPreview"]["nodes"][0]["text"], "요약");
+    assert_eq!(b2["htmlPreview"]["nodes"][1]["kind"], "paragraph");
+    assert_eq!(b2["htmlPreview"]["nodes"][1]["text"], "안전 본문");
+
+    let (st_unauth, _) = send_request(
+        port,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-html/bundle"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
 
     let (st_b_exp, b_exp) = send_request(
         port,

@@ -117,4 +117,46 @@ describe("chooseModel", () => {
       ).serviceTier,
     ).toBeNull();
   });
+
+  it("preserves accountId on same-provider or alias switch and clears it across providers", () => {
+    const agy: ProviderInfo = {
+      id: "agy",
+      displayName: "Antigravity",
+      capabilities: {
+        resume: false,
+        steer: false,
+        interrupt: false,
+        approvals: false,
+        userQuestions: false,
+        subagents: false,
+        rollback: false,
+        fork: false,
+        images: false,
+        planMode: false,
+        reasoningEffort: true,
+        mcp: false,
+        skills: false,
+      },
+      models: [
+        { id: "m1", label: "Model One", efforts: ["medium"], defaultEffort: "medium" },
+        { id: "m2", label: "Model Two", efforts: ["high"], defaultEffort: "high" },
+      ],
+    };
+    const m2 = agy.models[1] as ProviderInfo["models"][number];
+    const sameCase = chooseModel(
+      { provider: " AGY ", accountId: "acc-1", model: "m1", effort: null },
+      agy,
+      m2,
+    );
+    expect(sameCase.accountId).toBe("acc-1");
+    const same = chooseModel(
+      { provider: "antigravity", accountId: "acc-2", model: "m1", effort: null },
+      agy,
+      m2,
+      (id) => (id.trim().toLowerCase() === "antigravity" ? "agy" : id.trim().toLowerCase()),
+    );
+    expect(same.accountId).toBe("acc-2");
+    const switched = chooseModel(same, claude, model(claude, "sonnet"));
+    expect(switched.accountId).toBeUndefined();
+  });
 });

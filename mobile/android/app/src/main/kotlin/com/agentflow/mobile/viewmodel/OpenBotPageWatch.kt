@@ -86,6 +86,8 @@ internal class OpenBotPageWatch(
             if (failure?.isGone == true) {
                 drop(page.pageId, failure.code)
                 reloadList(page)
+            } else if (failure?.httpStatus == 401 || failure?.httpStatus == 403) {
+                drop(page.pageId, if (failure.httpStatus == 401) "unauthorized" else "forbidden")
             }
         }
     }
@@ -125,5 +127,7 @@ internal fun BotPageBundle.markedFrom(asked: AskedAt): BotPageBundle {
 internal fun closedPageReason(code: String) = when (code) {
     "page_revoked" -> "철회된 자료라 화면에서 지웠습니다."
     "page_expired" -> "만료된 자료라 화면에서 지웠습니다."
+    "unauthorized" -> "인증이 만료되어 미리보기를 닫았습니다. 다시 연결해 주세요."
+    "forbidden" -> "접근 권한이 없어 미리보기를 닫았습니다."
     else -> "더 이상 볼 수 없는 자료라 화면에서 지웠습니다."
 }

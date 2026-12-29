@@ -484,26 +484,34 @@ struct NaraPrioritySessionGroupsView<RowFooter: View>: View {
             }
             ForEach(slice.items) { entry in
                 let subtitle = isNeedsYou
-                    ? (entry.requestTitle ?? "\(entry.project.name) · \(entry.session.statusLabelKo)")
-                    : "\(entry.project.name) · \(entry.session.statusLabelKo)"
+                    ? (entry.requestTitle ?? entry.project.name)
+                    : entry.project.name
                 let rowState: NaraRowState = isNeedsYou ? .waiting : .normal
                 NaraRow(
                     title: ProjectSessionProjection.displayTitle(for: entry.session),
                     subtitle: subtitle,
-                    trailingText: entry.isUnread ? "안 읽음" : (isNeedsYou ? nil : entry.session.statusLabelKo),
+                    trailingText: nil,
                     state: rowState,
                     badgeCount: isNeedsYou ? 1 : 0,
                     action: { onOpen(entry.session, entry.project) }
                 ) {
-                    if showsPinBadge && entry.session.isPinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
-                            .foregroundStyle(isNeedsYou ? palette.needs : palette.fg)
-                            .accessibilityLabel("고정됨")
-                    } else {
-                        Image(systemName: "bubble.left")
-                            .font(.system(size: AgentFlowComponentSize.iconLg, weight: .regular))
-                            .foregroundStyle(isNeedsYou ? palette.needs : palette.fg3)
+                    ZStack(alignment: .topTrailing) {
+                        if showsPinBadge && entry.session.isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                                .foregroundStyle(isNeedsYou ? palette.needs : palette.fg)
+                                .accessibilityLabel("고정됨")
+                        } else {
+                            Image(systemName: "bubble.left")
+                                .font(.system(size: AgentFlowComponentSize.iconLg, weight: .regular))
+                                .foregroundStyle(isNeedsYou ? palette.needs : palette.fg3)
+                        }
+                        if entry.isUnread {
+                            Circle()
+                                .fill(palette.needs)
+                                .frame(width: AgentFlowSpace.u2, height: AgentFlowSpace.u2)
+                                .accessibilityLabel("안 읽음")
+                        }
                     }
                 }
                 .accessibilityIdentifier("project-priority-session-\(entry.session.id)")
