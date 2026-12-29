@@ -23,7 +23,118 @@ try {
   await index.goto(new URL("index.html", import.meta.url).href);
   await index.waitForURL(catalog.href);
   let dimensions;
-  if (!mode || mode === "sizes") {
+  if (!mode || mode === "approvals") {
+    const target = new URL("Nara-설정-비교.html", catalog);
+    const draftText = "작성 중인 초안\n둘째 줄 확인";
+    const cases = [
+      ["mac", null, "760x640", "dark", 1],
+      ["mac", null, "760x640", "dark", 4],
+      ["mac", null, "760x640", "light", 1],
+      ["mac", null, "760x640", "light", 4],
+      ["mac", null, "400x380", "dark", 1],
+      ["mac", null, "400x380", "dark", 4],
+      ["mac", null, "400x380", "light", 1],
+      ["mac", null, "400x380", "light", 4],
+      ["mac", null, "1440x900", "dark", 1],
+      ["mac", null, "1440x900", "dark", 4],
+      ["mac", null, "1440x900", "light", 1],
+      ["mac", null, "1440x900", "light", 4],
+      ["web", null, "760x640", "dark", 4],
+      ["web", null, "760x640", "light", 4],
+      ["phone", "web", "400x380", "dark", 1],
+      ["phone", "web", "400x380", "dark", 4],
+      ["phone", "web", "400x380", "light", 1],
+      ["phone", "web", "400x380", "light", 4],
+    ];
+    for (const [platform, device, size, theme, count] of cases) {
+      const url = new URL(target);
+      url.search = new URLSearchParams({ platform, layout: "b", screen: "threadApprovals", size, theme, approvals: String(count) }).toString();
+      if (device) url.searchParams.set("device", device);
+      await index.goto(url.href);
+      const frame = index.frameLocator("iframe");
+      await frame.locator("[data-testid=thread-approvals-dock]").waitFor();
+      await frame.locator("[data-part=input] textarea").fill(draftText);
+      await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const m = await frame.locator("body").evaluate((_, [edgeColor, expectedCount]) => {
+        const dock = document.querySelector("[data-testid=thread-approvals-dock]");
+        const composer = document.querySelector("[data-part=input]");
+        const msg = composer.querySelector("textarea");
+        const phoneMain = document.querySelector(".phoneMain");
+        const pane = phoneMain || document.querySelector(".chat");
+        let paneH = pane.getBoundingClientRect().height;
+        if (phoneMain) {
+          const header = phoneMain.querySelector(":scope > .phoneheader");
+          const tabs = phoneMain.querySelector(":scope > .phonetabs");
+          const netline = phoneMain.querySelector(":scope > .netline");
+          paneH -= (header?.getBoundingClientRect().height || 0)
+            + (tabs && getComputedStyle(tabs).display !== "none" ? tabs.getBoundingClientRect().height : 0)
+            + (netline?.getBoundingClientRect().height || 0);
+        }
+        const fraction = parseFloat(getComputedStyle(dock).getPropertyValue("--thread-actions-fraction"));
+        const expectedMax = paneH * fraction;
+        const winMax = innerHeight * fraction;
+        const dockRect = dock.getBoundingClientRect();
+        const compRect = composer.getBoundingClientRect();
+        const probe = document.createElement("span");
+        probe.style.color = edgeColor;
+        composer.after(probe);
+        const edge = getComputedStyle(probe).color;
+        probe.remove();
+        let outlinesOk = true;
+        for (const focused of [true, false]) {
+          if (focused) msg.focus(); else msg.blur();
+          const cs = getComputedStyle(composer);
+          if (cs.outlineStyle !== "solid" || cs.outlineWidth !== "1px" || cs.outlineOffset !== "-1px"
+            || cs.outlineColor !== edge || cs.boxShadow !== "none" || cs.borderStyle !== "none") {
+            outlinesOk = false;
+          }
+        }
+        dock.scrollTop = dock.scrollHeight;
+        const cards = [...dock.querySelectorAll(".naraApprovalCard")];
+        const lastBtn = cards.at(-1).querySelector("button[data-action=approve]");
+        const dRect = dock.getBoundingClientRect();
+        const bRect = lastBtn.getBoundingClientRect();
+        const hitEl = document.elementFromPoint(bRect.left + bRect.width / 2, bRect.top + bRect.height / 2);
+        return {
+          inner: `${innerWidth}x${innerHeight}`,
+          paneH, expectedMax, winMax,
+          dockH: dockRect.height,
+          scrollH: dock.scrollHeight,
+          maxScrollY: Math.max(0, dock.scrollHeight - dock.clientHeight),
+          horizOverflow: dock.scrollWidth > dock.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth + 1,
+          cardCount: cards.length,
+          expectedCount,
+          outlinesOk,
+          composerVisible: compRect.top >= 0 && compRect.bottom <= innerHeight + 1 && compRect.height > 0,
+          gapToComposer: compRect.top - dockRect.bottom,
+          btnInDock: bRect.top >= dRect.top - 1 && bRect.bottom <= dRect.bottom + 1 && bRect.left >= dRect.left - 1 && bRect.right <= dRect.right + 1,
+          btnHit: Boolean(hitEl && lastBtn.contains(hitEl)),
+        };
+      }, [line[theme].web, count]);
+      const label = `${platform}${device ? "/" + device : ""} ${size} ${theme} n=${count}`;
+      assert.equal(m.inner, size, label);
+      assert.equal(m.cardCount, count, label);
+      assert.ok(Math.abs(m.dockH - Math.min(m.scrollH, m.expectedMax)) <= 1.5, label);
+      assert.ok(m.dockH < m.winMax, label);
+      assert.equal(m.horizOverflow, false, label);
+      assert.equal(m.outlinesOk, true, label);
+      assert.equal(m.composerVisible, true, label);
+      assert.ok(m.gapToComposer >= -1, label);
+      assert.equal(m.btnInDock, true, label);
+      assert.equal(m.btnHit, true, label);
+      if (m.scrollH > m.expectedMax + 1) assert.ok(m.maxScrollY > 1, label);
+      else assert.ok(m.maxScrollY <= 1, label);
+      await frame.locator("[data-testid=thread-approvals-dock] .naraApprovalCard").last().locator("button[data-action=approve]").click();
+      await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      assert.equal(await frame.locator(".naraApprovalCard").count(), count - 1, label);
+      assert.match(await frame.locator(".naraApprovalsStatus").innerText(), /승인함/, label);
+      assert.equal(await frame.locator("[data-part=input] textarea").inputValue(), draftText, label);
+    }
+    assert.deepEqual(errors, []);
+    if (mode === "approvals") console.log(JSON.stringify({ approvalsCases: cases.length, failures: [] }));
+  }
+  if (mode === "approvals") {
+  } else if (!mode || mode === "sizes") {
     const instructions = readFileSync(new URL("REQUESTS.md", import.meta.url), "utf8")
       .split("\n").filter(line => line.startsWith("| ")).slice(2).map(line => {
         const [title, state, description, links] = line.slice(2, -2).split(" | ");
@@ -32,13 +143,13 @@ try {
     const byTitle = (a, b) => a[1].localeCompare(b[1], "ko");
     assert.deepEqual((await index.evaluate(() => requests)).sort(byTitle), instructions.sort(byTitle));
     const sizes = await index.locator("#size option").evaluateAll(options => options.slice(1).map(o => o.value));
-    assert.equal(sizes.length, 30);
+    assert.equal(sizes.length, 31);
     assert.equal(new Set(sizes).size, sizes.length);
     const routes = await index.evaluate(() => [
       ...[...shots, ...steps, ...details].map(row => row[4]),
       ...map.map(row => row[7]).filter(Boolean),
     ]);
-    assert.equal(routes.length, 1711 + 513);
+    assert.equal(routes.length, 1712 + 513);
     const target = new URL("Nara-설정-비교.html", catalog);
     const previews = new Map();
     for (const href of routes) {
@@ -287,7 +398,7 @@ try {
       targetVisible: await entries.filter({ hasText: "894행" }).isVisible(),
       errors: errors.length,
     }));
-  } else if (mode !== "sizes") {
+  } else if (mode !== "sizes" && mode !== "approvals") {
     const { rows, screens, coverage, requestsCount } = await index.evaluate(() => ({
       rows: map,
       screens: [...shots, ...steps, ...details].map(r => [r[3], address(r)]),
@@ -304,7 +415,7 @@ try {
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1711);
+    assert.equal(screens.length, 1712);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);

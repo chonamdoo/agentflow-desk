@@ -1,0 +1,250 @@
+(() => {
+  const THREAD_ACTIONS_FRACTION = 0.45;
+  let params = new URLSearchParams();
+  let initialCount = 4;
+  const sampleItems = [
+    {
+      id: "apr-thread-1",
+      title: "외부 파일 수정 및 명령 실행 승인 #1",
+      meta: "권한 요청 · 작업 폴더 밖 쓰기",
+      reason: [
+        "작업 폴더 밖 파일을 변경하고 명령을 실행하기 전에 사람 확인이 필요합니다.",
+        "대상 경로: /tmp/af-export/summary-01.csv (기존 요약 파일을 덮어씁니다)",
+        "함께 실행할 검사: 원격 작업 폴더의 테스트 결과와 파일 정합성을 확인합니다.",
+        "되돌리기 여부: 외부 경로에 쓴 파일은 자동 복구되지 않으므로 내용을 먼저 확인해 주세요."
+      ].join("\n")
+    },
+    {
+      id: "apr-thread-2",
+      title: "외부 파일 수정 및 명령 실행 승인 #2",
+      meta: "권한 요청 · 원격 테스트 실행",
+      reason: [
+        "공유 시험 환경에서 통합 검사를 실행하고 로그 파일을 저장하기 전에 확인이 필요합니다.",
+        "대상 경로: /tmp/af-export/check-02.log",
+        "예상 영향: 실행 중에는 다른 대기 작업이 같은 임시 폴더를 잠깐 사용할 수 없습니다.",
+        "확인하지 못한 것: 현재 원격 디스크 여유 공간은 실행 직전에 다시 검사합니다."
+      ].join("\n")
+    },
+    {
+      id: "apr-thread-3",
+      title: "외부 파일 수정 및 명령 실행 승인 #3",
+      meta: "권한 요청 · 산출물 내보내기",
+      reason: [
+        "검토 결과를 바깥 폴더로 내보내고 요약 문서를 함께 생성하기 전에 사람 확인이 필요합니다.",
+        "대상 경로: /tmp/af-export/review-03.md",
+        "포함 범위: 변경 파일 목록, 실패 없는 검사 요약, 후속 점검 항목만 담습니다.",
+        "개인 정보나 인증 토큰은 포함하지 않습니다."
+      ].join("\n")
+    },
+    {
+      id: "apr-thread-4",
+      title: "외부 파일 수정 및 명령 실행 승인 #4",
+      meta: "권한 요청 · 마지막 일괄 반영",
+      reason: [
+        "앞선 요청과 같은 규칙으로 마지막 산출물을 외부 경로에 반영하기 전에 확인이 필요합니다.",
+        "대상 경로: /tmp/af-export/final-04.json (자동 반영 대상이 아님)",
+        "함께 바뀌는 것: 이전 시점의 임시 결과 목록이 새 요약 기준으로 교체됩니다.",
+        "되돌리기 여부: 승인한 뒤에는 수동으로 이전 파일을 복원해야 합니다.",
+        "스크롤 맨 아래에서 이 마지막 승인 버튼이 가려지지 않고 눌리는지 확인합니다."
+      ].join("\n")
+    }
+  ];
+
+  let items = [];
+  let statusText = "";
+  let dockEl = null;
+  let observedPane = null;
+  let resizeObserver = null;
+  let lastSavedDraft = null;
+  let draftSeeded = false;
+
+  const updatePhonePaneHeight = () => {
+    if (!dockEl) return;
+    const phoneMain = dockEl.parentElement && dockEl.parentElement.classList.contains("phoneMain")
+      ? dockEl.parentElement
+      : null;
+    if (!phoneMain) {
+      dockEl.style.removeProperty("--nara-thread-pane-h");
+      return;
+    }
+    const header = phoneMain.querySelector(":scope > .phoneheader");
+    const tabs = phoneMain.querySelector(":scope > .phonetabs");
+    const netline = phoneMain.querySelector(":scope > .netline");
+    const headerH = header ? header.getBoundingClientRect().height : 0;
+    const tabsH = tabs && getComputedStyle(tabs).display !== "none" ? tabs.getBoundingClientRect().height : 0;
+    const netH = netline ? netline.getBoundingClientRect().height : 0;
+    const paneH = Math.max(0, phoneMain.clientHeight - headerH - tabsH - netH);
+    dockEl.style.setProperty("--nara-thread-pane-h", `${paneH}px`);
+  };
+
+  const renderDock = () => {
+    if (!dockEl) return;
+    const savedScroll = dockEl.scrollTop;
+    dockEl.dataset.count = String(items.length);
+    dockEl.dataset.initialCount = String(initialCount);
+    dockEl.style.setProperty("--thread-actions-fraction", String(THREAD_ACTIONS_FRACTION));
+
+    const frag = document.createDocumentFragment();
+    const head = document.createElement("div");
+    head.className = "naraApprovalsHead";
+    const heading = document.createElement("h3");
+    heading.textContent = "확인할 요청";
+    const countLabel = document.createElement("small");
+    countLabel.textContent = `${items.length}건`;
+    head.append(heading, countLabel);
+    frag.append(head);
+
+    if (items.length) {
+      const list = document.createElement("div");
+      list.className = "naraApprovalsList";
+      for (const item of items) {
+        const card = document.createElement("section");
+        card.className = "inputProof naraApprovalCard";
+        card.dataset.part = "ask";
+        card.dataset.approvalId = item.id;
+        card.setAttribute("aria-label", item.title);
+
+        const top = document.createElement("div");
+        top.className = "between";
+        const title = document.createElement("b");
+        title.className = "naraApprovalTitle";
+        title.textContent = item.title;
+        const meta = document.createElement("span");
+        meta.className = "naraApprovalMeta";
+        meta.textContent = item.meta;
+        top.append(title, meta);
+
+        const reason = document.createElement("p");
+        reason.className = "naraApprovalReason";
+        reason.textContent = item.reason;
+
+        const actions = document.createElement("div");
+        actions.className = "proofActions";
+        const deny = document.createElement("button");
+        deny.type = "button";
+        deny.textContent = "거절";
+        deny.dataset.action = "deny";
+        deny.addEventListener("click", () => decide(item, "거절함"));
+        const approve = document.createElement("button");
+        approve.type = "button";
+        approve.className = "primary";
+        approve.textContent = "승인";
+        approve.dataset.action = "approve";
+        approve.addEventListener("click", () => decide(item, "승인함"));
+        actions.append(deny, approve);
+
+        card.append(top, reason, actions);
+        list.append(card);
+      }
+      frag.append(list);
+    } else {
+      const empty = document.createElement("div");
+      empty.className = "naraApprovalsEmpty";
+      const bold = document.createElement("b");
+      bold.textContent = "모두 확인했어요";
+      const small = document.createElement("small");
+      small.textContent = "새 요청이 오면 여기에 표시돼요.";
+      empty.append(bold, small);
+      frag.append(empty);
+    }
+
+    if (statusText) {
+      const status = document.createElement("small");
+      status.className = "naraApprovalsStatus";
+      status.setAttribute("role", "status");
+      status.textContent = statusText;
+      frag.append(status);
+    }
+
+    dockEl.replaceChildren(frag);
+    dockEl.scrollTop = savedScroll;
+  };
+
+  const decide = (item, outcome) => {
+    items = items.filter(entry => entry.id !== item.id);
+    statusText = `${item.title} · ${outcome}`;
+    renderDock();
+  };
+
+  const setNativeValue = (textarea, value) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    if (setter) setter.call(textarea, value);
+    else textarea.value = value;
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+
+  const syncDraft = composer => {
+    const textarea = composer.querySelector("textarea");
+    if (!textarea) return;
+    const isFresh = !textarea.dataset.naraDraftBound;
+    if (isFresh) {
+      textarea.dataset.naraDraftBound = "1";
+      textarea.addEventListener("input", () => {
+        lastSavedDraft = textarea.value;
+      });
+    }
+    if (!draftSeeded) {
+      draftSeeded = true;
+      const seedDraft = params.get("draft");
+      if (seedDraft !== null && !textarea.value) {
+        lastSavedDraft = seedDraft;
+        setNativeValue(textarea, seedDraft);
+      }
+    } else if (isFresh && lastSavedDraft !== null && textarea.value !== lastSavedDraft) {
+      setNativeValue(textarea, lastSavedDraft);
+    }
+  };
+
+  const ensureMounted = () => {
+    const desktopComposer = document.querySelector(".chat > .compose");
+    const phoneComposer = document.querySelector(".phoneMain > .phonewrite");
+    const anchor = desktopComposer || phoneComposer;
+    if (!anchor || !anchor.parentElement) return;
+    const pane = anchor.parentElement;
+
+    if (!dockEl) {
+      dockEl = document.createElement("section");
+      dockEl.className = "naraApprovalsDock";
+      dockEl.setAttribute("aria-label", "대화칸 승인 요청 목록");
+      dockEl.dataset.testid = "thread-approvals-dock";
+      renderDock();
+    }
+
+    if (dockEl.parentElement !== pane || dockEl.nextElementSibling !== anchor) {
+      pane.insertBefore(dockEl, anchor);
+    }
+
+    if (observedPane !== pane) {
+      if (resizeObserver) resizeObserver.disconnect();
+      observedPane = pane;
+      if (typeof ResizeObserver !== "undefined") {
+        resizeObserver = new ResizeObserver(() => updatePhonePaneHeight());
+        resizeObserver.observe(pane);
+        const header = pane.querySelector(":scope > .phoneheader");
+        const tabs = pane.querySelector(":scope > .phonetabs");
+        if (header) resizeObserver.observe(header);
+        if (tabs) resizeObserver.observe(tabs);
+      }
+    }
+
+    updatePhonePaneHeight();
+    syncDraft(anchor);
+  };
+
+  const boot = () => {
+    params = new URLSearchParams(window.naraParams || location.search);
+    if (params.get("approvalsView") !== "1") return;
+    initialCount = params.get("approvals") === "1" ? 1 : 4;
+    items = sampleItems.slice(0, initialCount);
+    ensureMounted();
+    const observer = new MutationObserver(() => ensureMounted());
+    observer.observe(document.body, { childList: true, subtree: true });
+    window.addEventListener("resize", () => updatePhonePaneHeight());
+  };
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot, { once: true });
+  } else {
+    boot();
+  }
+})();

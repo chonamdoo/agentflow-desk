@@ -129,6 +129,31 @@
 - 서버 시험의 분기 누락은 #4307에서 수정했다. Mac 식별자 수집은 #4329에서 수정했다. 호출 경로 검사 #4311은 #4337에서 수정하고 G1을 다시 통과했다. 배포용 요약 #4304는 별도로 추적한다.
 - [미확인] 전체 제품의 실제 계정별 측정, 원격 기기 간 복구, 네 플랫폼의 최신 화면 대조와 배포 검증은 남아 있다.
 
+### 대화칸 기준 승인 목록 (최대 45%)
+
+[#4495](https://github.com/chonamdoo/agentflow-desk/issues/4495) · [ADR-0008 §3.5](../../adr/0008-design-system-ssot-and-shared-components.md#35-ui-변경-운영-절차) 소유자 승인에 따라 공용 비율 `THREAD_ACTIONS_FRACTION`(0.45, `experiments/desk-gpui/crates/desk-ui-kit/src/theme.rs:780`)을 창 높이가 아닌 실제 대화칸 높이에 적용한 시안이다. 제품 코드(Rust·기기·웹 앱)는 바꾸지 않았다. GPUI `text_system.rs:484:22` 패닉은 `#4505`에서 별도로 다룬다.
+
+공용 모듈 [thread-approvals.js](thread-approvals.js)와 [thread-approvals.css](thread-approvals.css)가 기존 승인 카드(`.inputProof`·`.proofActions`·`.primary`), 공용 입력창(`NaraComposer`·`composer.css`), 기존 색상·여백 토큰을 재사용한다. `0.45`는 `thread-approvals.js`의 `THREAD_ACTIONS_FRACTION` 상수 한 곳에만 둔다. CSS는 `calc(var(--nara-thread-pane-h, 100%) * var(--thread-actions-fraction))` 단일 식으로만 제한하고 짧으면 내용 높이만큼만 차지한다.
+
+- [Mac 760×640 다크 · 승인 4건](Nara-설정-비교.html?platform=mac&layout=b&screen=threadApprovals&size=760x640&theme=dark&approvals=4) · [라이트 · 승인 1건](Nara-설정-비교.html?platform=mac&layout=b&screen=threadApprovals&size=760x640&theme=light&approvals=1)
+- [Mac 400×380 다크 · 승인 4건](Nara-설정-비교.html?platform=mac&layout=b&screen=threadApprovals&size=400x380&theme=dark&approvals=4) · [모바일 웹 400×380 라이트 · 승인 4건](Nara-설정-비교.html?platform=phone&device=web&layout=b&screen=threadApprovals&size=400x380&theme=light&approvals=4)
+- [Mac 1440×900 다크 · 승인 1건](Nara-설정-비교.html?platform=mac&layout=b&screen=threadApprovals&size=1440x900&theme=dark&approvals=1) · [승인 4건](Nara-설정-비교.html?platform=mac&layout=b&screen=threadApprovals&size=1440x900&theme=dark&approvals=4)
+- [웹 760×640 다크 · 승인 4건](Nara-설정-비교.html?platform=web&layout=b&screen=threadApprovals&size=760x640&theme=dark&approvals=4) · [라이트 · 승인 4건](Nara-설정-비교.html?platform=web&layout=b&screen=threadApprovals&size=760x640&theme=light&approvals=4)
+
+| 플랫폼 | 크기 | 테마 | 건수 | 대화칸 높이 | 대화칸 45% (창 45%) | 승인 영역 높이 | 전체 높이 / 최대 스크롤 | 대화 영역 | 입력창 높이 / 간격 | 카드 패딩(우/하) | 마지막 버튼 | 클릭 후 건수 |
+| --- | --- | --- | ---: | ---: | --- | ---: | --- | ---: | --- | --- | --- | ---: |
+| Mac | 760×640 | 다크·라이트 | 1 | 586.0 | 263.7 (288.0) | 263.7 | 323 / 59 | 190.3 | 56 / 8 | 12 / 12.5 | 33px · 클릭 가능 | 0 |
+| Mac | 760×640 | 다크·라이트 | 4 | 586.0 | 263.7 (288.0) | 263.7 | 1058 / 794 | 190.3 | 56 / 8 | 12 / 12.5 | 33px · 클릭 가능 | 3 |
+| Mac | 400×380 | 다크·라이트 | 1 | 326.0 | 146.7 (171.0) | 146.7 | 323 / 176 | 51.3 | 56 / 8 | 10 / 8.5 | 33px · 클릭 가능 | 0 |
+| Mac | 400×380 | 다크·라이트 | 4 | 326.0 | 146.7 (171.0) | 146.7 | 1169 / 1022 | 51.3 | 56 / 8 | 10 / 8.5 | 33px · 클릭 가능 | 3 |
+| Mac | 1440×900 | 다크·라이트 | 1 | 846.0 | 380.7 (405.0) | 244.7 | 245 / 0 | 413.3 | 112 / 8 | 12 / 12.5 | 33px · 클릭 가능 | 0 |
+| Mac | 1440×900 | 다크·라이트 | 4 | 846.0 | 380.7 (405.0) | 380.7 | 863 / 482 | 277.3 | 112 / 8 | 12 / 12.5 | 33px · 클릭 가능 | 3 |
+| 웹 | 760×640 | 다크·라이트 | 4 | 586.0 | 263.7 (288.0) | 263.7 | 1058 / 794 | 190.3 | 56 / 8 | 12 / 12.5 | 33px · 클릭 가능 | 3 |
+| 모바일 웹 | 400×380 | 다크·라이트 | 1 | 274.0 | 123.3 (171.0) | 123.3 | 307 / 184 | 62.7 | 66 / 5 | 10 / 8 | 44px · 클릭 가능 | 0 |
+| 모바일 웹 | 400×380 | 다크·라이트 | 4 | 274.0 | 123.3 (171.0) | 123.3 | 1102 / 979 | 62.7 | 66 / 5 | 10 / 8 | 44px · 클릭 가능 | 3 |
+
+18개 조합 모두에서 초안 2줄 보존, 공용 입력창 1px 안쪽 선(초점 전·후 동일), 가로 넘침 없음, 맨 아래 스크롤 후 마지막 `승인` 버튼 실제 클릭 및 상태 문구 갱신을 확인했다. 검증 명령은 `node docs/design/nara/check-feature-links.mjs approvals`다.
+
 ### 2026-12-30 크기별 연결 검사
 
 - 지시 39건의 제목, 상태, 설명과 관련 이슈를 [지시 목록](REQUESTS.md)과 대조했다. 이슈 탭에 77건을 연결했다.

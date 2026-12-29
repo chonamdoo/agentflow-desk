@@ -75,7 +75,7 @@ figcaption span{flex:none;white-space:nowrap}
 <span class="grow"></span>
 <select id="size" aria-label="화면 크기"><option value="auto">창에 맞게</option>
 <optgroup label="작은 창"><option value="260x300">260 × 300</option><option value="280x280">280 × 280</option><option value="320x320">320 × 320</option><option value="400x380">400 × 380</option><option value="500x400">500 × 400</option><option value="640x540">640 × 540</option><option value="680x313">680 × 313</option><option value="901x313">901 × 313</option><option value="920x450">920 × 450</option></optgroup>
-<optgroup label="데스크톱"><option value="520x680">520 × 680</option><option value="680x720">680 × 720</option><option value="960x720">960 × 720</option><option value="1100x800">1100 × 800</option><option value="1440x900">1440 × 900</option></optgroup>
+<optgroup label="데스크톱"><option value="520x680">520 × 680</option><option value="680x720">680 × 720</option><option value="760x640">760 × 640</option><option value="960x720">960 × 720</option><option value="1100x800">1100 × 800</option><option value="1440x900">1440 × 900</option></optgroup>
 <optgroup label="태블릿과 폴더블"><option value="344x882">344 × 882</option><option value="512x768">512 × 768</option><option value="720x840">720 × 840</option><option value="768x1024">768 × 1024</option><option value="884x852">884 × 852</option><option value="1024x768">1024 × 768</option></optgroup>
 <optgroup label="휴대폰 세로"><option value="320x480">320 × 480</option><option value="320x568">320 × 568</option><option value="360x640">360 × 640</option><option value="390x844">390 × 844</option></optgroup>
 <optgroup label="휴대폰 가로"><option value="568x320">568 × 320</option><option value="667x375">667 × 375</option><option value="844x390">844 × 390</option></optgroup>
@@ -106,6 +106,8 @@ const desktop={'질문에 답하기':{"answerOne": "질문 · 하나 선택", "a
 '기능별 상세':{"imageEngine": "이미지 생성", "reportClass": "분류 신고", "recipe": "스튜디오", "gallery": "공유 자료","draftIssue": "프로젝트에 질문하기", "approve": "보내기 전 확인", "restore": "처리 결과를 확인할 수 없어요", "browserGate": "브라우저 조작 요청", "group": "출시 준비", "bind": "답장 경로", "recover": "설정 저장 복구", "phoneAsk": "휴대폰에 한 번만 물어보기", "runNew": "코딩 작업 시작", "steps": "검토 단계", "runEdit": "작업 제어", "closeWork": "작업 마무리", "locks": "작업 잠금", "improve": "개선 실험", "reproduce": "문제 재현", "incident": "장애 기록", "release": "수정 추적", "manualQa": "기기 확인 자료", "sendTicket": "전송 승인표", "mail": "메일 연결", "sync": "도구 연결", "externalBot": "외부 봇 연결", "remote": "네트워크 접근", "projectRules": "프로젝트 설정", "panelView": "자동 개발 보드", "watchRun": "배포 상태", "conflict": "기억 충돌", "branchStep": "조건에 따른 다음 작업", "deviceQA": "기기 검사", "evidence": "완료 검사", "sessionJobs": "담당자 작업", "loginTerms": "실행 컴퓨터에서 로그인", "archive": "진행 중인 대화 보관", "removeProject": "프로젝트 제거", "jump": "대화에서 이동", "findDetail": "대화 검색", "resources": "실행 컴퓨터", "reportExample": "검색 결과 요약", "otherScope": "봇과 자동화"},'작업 공간':{search:'대화 찾기',projectAdd:'프로젝트 등록',chat:'대화',chooseAccount:'대화에서 계정 선택',sideChat:'작업 패널 · 별도 질문',panel:'작업 패널 · 검토',file:'작업 패널 · 파일',terminal:'작업 패널 · 터미널'}}
 const handheld={'질문에 답하기':{"answerOne": "질문 · 하나 선택", "answerMany": "질문 · 여러 개 선택", "answerWrite": "질문 · 기타 답변", "answerLong": "질문 · 여러 줄 긴 답변", "answerSolo": "질문 · 한 문항", "answerTask": "질문 · 작업에서 물은 것", "answerFold": "질문 · 접어 둔 답변", "answerChoices": "질문 · 긴 선택지", "answerDone": "질문 · 전송 완료", "answerClosed": "질문 · 답변 전 종료"},'업데이트':{"updateEntry": "설정의 새 버전 표시", "updates": "나라와 개발 도구", "updateApp": "나라만 새 버전", "updateTools": "개발 도구만 새 버전", "updateQuiet": "안내 없음", "updateUnknown": "확인 불가"},'대화 결과':{"rendered": "대화에서 HTML 보기", "packing": "대화 압축 중", "packingError": "압축 실패", "packed": "압축 완료", "reading": "이전 대화 읽기"},'대화와 예약':{jump:'대화 바로가기',schedule:'예약 목록',scheduleNew:'새 일정 등록',scheduleDetail:'예약 상세',schedulePaused:'예약 일시정지'},'입력과 확인':{attach:'파일 첨부',listen:'말하기',inbox:'확인할 요청'},'대화 미러링':{mirrorChat:'대화 · 실행 화면 버튼',mirrorThread:'스레드와 실행 화면',mirrorTodo:'할 일과 미러링',mirrorAndroid:'Android 에뮬레이터',mirrorIos:'iPhone 시뮬레이터',mirrorChrome:'Chrome',mirrorTools:'기기 메뉴',mirrorTargets:'실행 화면 전환',mirrorAgents:'에이전트 진행',mirrorLost:'화면 연결 끊김'},'왼쪽 메뉴':{drawerTop:'고정과 프로젝트',drawerEnd:'대화와 사용량',prefs:'설정',dropDrawer:'연결 끊김 · 메뉴'},'봇과 템플릿':{botLibrary:'내 봇과 그룹',botTemplate:'템플릿 상세',botInstalled:'내 봇 상세',dropCatalog:'연결 끊김 · 내 봇'},'연결 전':{offline:'대화',confirm:'확인',project:'프로젝트'},'연결 과정':{pair:'Mac 연결',manual:'직접 연결',check:'코드 확인',lost:'카메라 권한 없음',reconnect:'연결 끊김 · 대화',retrying:'다시 연결하는 중',dropUsage:'연결 끊김 · 사용량',dropProject:'연결 끊김 · 프로젝트',dropConfirm:'연결 끊김 · 확인'},'연결 후':{paired:'대화',pairedConfirm:'확인',pairedProject:'프로젝트'},'스레드':{thread:'개요 · 진행 중',progressView:'진행 단계',todo:'할 일',todoNew:'할 일 추가',todoLog:'할 일 변경 기록',resultsView:'결과',reportView:'결과 미리보기',diffView:'변경 파일',issuesView:'이슈 · PR',prView:'리뷰 요청',liveView:'실행 화면',hostView:'실행 컴퓨터',serversView:'실행 중인 서버',assignView:'작업 나누기',assignCheck:'배정 확인',fleetView:'기기별 진행',workerLost:'기기 확인 필요',workerDone:'결과 모아보기',resumeView:'다른 기기에서 이어보기',scopeView:'접근 권한 확인',learnView:'배운 것',learnAdd:'배운 것 적기',fileDetail:'결과 파일 보기',threadWait:'답 기다림',threadEmpty:'새 대화',threadDrop:'연결 끊김 · 스레드'},'검색':{filters:'대화 검색',running:'진행 중인 대화 검색'},'사용량':{staleUsage:'갱신 실패',limitSwitch:'한도 소진 · 계정 전환',byProvider:'일별 토큰 · 프로바이더별',byAccount:'일별 토큰 · 계정별',accountDaily:'토큰 · 한 계정',byLimits:'한도 · 계정별',byCost:'비용 · 계정별'}}
 const params=new URLSearchParams(location.search)
+desktop['입력과 확인'].threadApprovals='대화칸 승인 목록 (45%)'
+handheld['입력과 확인'].threadApprovals='대화칸 승인 목록 (45%)'
 if(['action58','action916'].includes(params.get('screen')))params.set('screen','answerOne')
 if(params.get('screen')==='detail552')params.set('screen','answerChoices')
 if(params.get('screen')==='detail165')params.set('screen','answerTask')
@@ -138,6 +140,7 @@ function syncLocation(){
  else url.searchParams.delete('device')
  url.searchParams.set('screen',screenPick.value)
  if(screenPick.value!=='listen')url.searchParams.delete('recording')
+ if(screenPick.value!=='threadApprovals')url.searchParams.delete('approvals')
  url.searchParams.set('layout',mode)
  url.searchParams.set('theme',theme.value)
  if(size.value==='auto')url.searchParams.delete('size')
@@ -174,14 +177,15 @@ function draw(){
  else btn.onclick=()=>draw()
  const frame=fig.querySelector('iframe'),area=fig.querySelector('.area'),shell=frame.parentElement
  if(isPhone)shell.classList.add('phone')
- const options=new URLSearchParams({mode:i?'overlay':'full',screen:current==='voiceSettings'?'voice':current==='projectAdd'?'project':current,theme:theme.value})
+ const options=new URLSearchParams({mode:i?'overlay':'full',screen:current==='threadApprovals'?(isPhone?'paired':'chat'):current==='voiceSettings'?'voice':current==='projectAdd'?'project':current,theme:theme.value})
+ if(current==='threadApprovals'){options.set('approvalsView','1');const count=new URLSearchParams(location.search).get('approvals');if(count==='1'||count==='4')options.set('approvals',count)}
  if(current==='listen'&&new URLSearchParams(location.search).get('recording')==='1')options.set('recording','1')
  if(isPhone)options.set('phone',i?'ios':'android')
  if(platform.value==='web')options.set('web','1');if(mobileWeb)options.set('phone','web')
  frames.push({frame,area,shell,caption:fig.querySelector('figcaption span')})
  stage.append(fig)
  fit()
- frame.srcdoc=source.replace('<script>','<script>window.naraParams='+JSON.stringify(options.toString())+';')
+ frame.srcdoc=source.replace('<link rel="stylesheet" href="composer.css"><script src="composer.js"><\/script>','<link rel="stylesheet" href="composer.css"><link rel="stylesheet" href="thread-approvals.css"><script src="composer.js"><\/script><script src="thread-approvals.js"><\/script>').replace('<script>','<script>window.naraParams='+JSON.stringify(options.toString())+';')
  }
  $('help').innerHTML=offline?'마지막으로 받은 내용을 유지합니다. 복구 후에도 초안은 직접 보내세요.':isPhone?'<a target="_blank" rel="noopener" href="https://developer.android.com/develop/ui/compose/components/navigation-bar">Material 3</a> · <a target="_blank" rel="noopener" href="https://developer.apple.com/design/human-interface-guidelines/tab-bars">Apple HIG</a>':comparable?'A · 앱으로 돌아가기　 B · 닫기　 Esc · 대화로 복귀':current==='tokens'||current==='cost'?'막대를 누르면 해당 날짜의 내역이 보입니다.':'왼쪽 아래에서 사용량과 설정을 열 수 있습니다.'
  fit()

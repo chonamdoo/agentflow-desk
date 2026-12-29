@@ -1,0 +1,183 @@
+.naraApprovalsDock {
+  width: min(var(--sz-composer-max-width), calc(100% - var(--s7u)));
+  margin: var(--s2u) auto 0;
+  flex: 0 0 auto;
+  min-height: 0;
+  max-height: calc(var(--nara-thread-pane-h, 100%) * var(--thread-actions-fraction));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--lift);
+  border-radius: var(--r4);
+  padding: var(--s3u);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2u);
+  color: var(--fg);
+  scrollbar-width: thin;
+  scrollbar-color: var(--fg4) transparent;
+}
+
+.phoneMain > .naraApprovalsDock {
+  width: calc(100% - var(--s6u));
+  margin-inline: auto;
+  margin-bottom: var(--s1u);
+}
+
+.naraApprovalsHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2u);
+  padding-inline: var(--s1u);
+  flex: none;
+}
+
+.naraApprovalsHead h3 {
+  margin: 0;
+  font-size: var(--t3);
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.naraApprovalsHead small {
+  font-size: var(--t2);
+  color: var(--fg3);
+}
+
+.naraApprovalsList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2u);
+  min-width: 0;
+}
+
+.naraApprovalsDock .naraApprovalCard {
+  background: var(--card);
+  outline: var(--border-hairline) solid var(--line);
+  outline-offset: calc(-1 * var(--border-hairline));
+  border-radius: var(--r3);
+  padding: var(--s3u);
+  gap: var(--s2u);
+  flex: none;
+  min-width: 0;
+}
+
+.naraApprovalsDock .naraApprovalCard > .between {
+  padding: 0;
+  gap: var(--s2u);
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.naraApprovalTitle {
+  font-size: var(--t3);
+  font-weight: 600;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.naraApprovalMeta {
+  font-size: var(--t1);
+  color: var(--fg3);
+  white-space: nowrap;
+}
+
+.naraApprovalsDock .naraApprovalReason {
+  margin: 0;
+  padding: var(--s2u) var(--s2_5u);
+  background: var(--well);
+  border-radius: var(--r2);
+  color: var(--fg2);
+  font-size: var(--t2);
+  line-height: 1.5;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.naraApprovalsDock .naraApprovalCard .proofActions {
+  margin-top: var(--s0_5u);
+  gap: var(--s2u);
+}
+
+.naraApprovalsDock .naraApprovalCard .proofActions button {
+  background: var(--s2);
+  color: var(--fg);
+  font-size: var(--t2);
+  font-weight: 500;
+  padding: var(--s1_5u) var(--s3u);
+  border-radius: var(--r-button);
+  justify-content: center;
+}
+
+.naraApprovalsDock .naraApprovalCard .proofActions button:hover:not(:disabled) {
+  background: var(--s3);
+}
+
+.naraApprovalsDock .naraApprovalCard .proofActions button.primary {
+  background: var(--solid);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.naraApprovalsDock .naraApprovalCard .proofActions button.primary:hover:not(:disabled) {
+  background: var(--fg2);
+  color: var(--ink);
+}
+
+.naraApprovalsStatus {
+  font-size: var(--t2);
+  color: var(--fg3);
+  padding-inline: var(--s1u);
+}
+
+.naraApprovalsEmpty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--s1u);
+  padding: var(--s3u) var(--s2u);
+  text-align: center;
+  color: var(--fg2);
+}
+
+.naraApprovalsEmpty b {
+  font-size: var(--t3);
+  color: var(--fg);
+}
+
+.naraApprovalsEmpty small {
+  font-size: var(--t2);
+  color: var(--fg3);
+}
+
+.chat:has(> .naraApprovalsDock) > .compose {
+  padding-top: var(--s2u);
+  padding-bottom: var(--s3u);
+}
+
+@media (max-height: 440px) {
+  .naraApprovalsDock {
+    padding: var(--s2u);
+    gap: var(--s1_5u);
+    margin-top: var(--s1u);
+  }
+
+  .naraApprovalsDock .naraApprovalCard {
+    padding: var(--s2u) var(--s2_5u);
+    gap: var(--s1_5u);
+  }
+
+  .naraApprovalsDock .naraApprovalReason {
+    padding: var(--s1_5u) var(--s2u);
+  }
+}
+
+.phone .naraApprovalsDock .naraApprovalCard .proofActions button {
+  min-height: 44px;
+}
+
+@container (max-width: 460px) {
+  .naraApprovalsDock {
+    width: calc(100% - var(--s4u));
+  }
+}

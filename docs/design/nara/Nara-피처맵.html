@@ -68,7 +68,7 @@ nav{flex-wrap:wrap}
 <div class="row"><span id="count" aria-live="polite"></span><div id="views"><select id="size" aria-label="시안 크기">
 <option value="">화면별 기본 크기</option>
 <optgroup label="작은 창"><option value="260x300">260 × 300</option><option value="280x280">280 × 280</option><option value="320x320">320 × 320</option><option value="400x380">400 × 380</option><option value="500x400">500 × 400</option><option value="640x540">640 × 540</option><option value="680x313">680 × 313</option><option value="901x313">901 × 313</option><option value="920x450">920 × 450</option></optgroup>
-<optgroup label="데스크톱"><option value="520x680">520 × 680</option><option value="680x720">680 × 720</option><option value="960x720">960 × 720</option><option value="1100x800">1100 × 800</option><option value="1440x900">1440 × 900</option></optgroup>
+<optgroup label="데스크톱"><option value="520x680">520 × 680</option><option value="680x720">680 × 720</option><option value="760x640">760 × 640</option><option value="960x720">960 × 720</option><option value="1100x800">1100 × 800</option><option value="1440x900">1440 × 900</option></optgroup>
 <optgroup label="태블릿과 폴더블"><option value="344x882">344 × 882</option><option value="512x768">512 × 768</option><option value="720x840">720 × 840</option><option value="768x1024">768 × 1024</option><option value="884x852">884 × 852</option><option value="1024x768">1024 × 768</option></optgroup>
 <optgroup label="휴대폰 세로"><option value="320x480">320 × 480</option><option value="320x568">320 × 568</option><option value="360x640">360 × 640</option><option value="390x844">390 × 844</option></optgroup>
 <optgroup label="휴대폰 가로"><option value="568x320">568 × 320</option><option value="667x375">667 × 375</option><option value="844x390">844 × 390</option></optgroup>
@@ -87,6 +87,10 @@ const sets=[shots,map,steps,requests,work,audit]
 const descriptions=['화면 크기와 테마를 고르면 모든 시안에 적용됩니다. 데이터는 예시입니다.','552행 중 513행에 시안을 연결했습니다(시안 동작 확인 498행, 일부 확인 15행 · 세부 동작 471행 외 42행). 나머지 39행은 노출 제한 11·서버 10·정책 8·제외 10행입니다. 실제 앱 비교는 별도로 기록합니다.','각 동작을 시작할 화면을 바로 엽니다. 제목과 행 번호로 검색할 수 있습니다.','승인한 시안과 이후 요청을 함께 관리합니다. 완료 여부는 제품 기준입니다.','같은 원인의 작업은 한 이슈에서 관리합니다. 최신 진행 상황은 이슈에서 확인하세요.','홈 제외 589개 · 보완 전 상태로 필터링합니다. 478개는 보완했고, 99개는 기존 연결만 확인했으며, 12개는 정책 제외입니다. 제품 확인은 별도입니다.']
 let tab=0,page=0,current=[]
 const labels=new Map([...shots,...steps,...details].map(r=>[r[3],r]))
+const threadApprovalsShot=["Mac","대화칸 승인 목록 (45%)","입력과 확인","+threadApprovals","Nara-설정-비교.html?screen=threadApprovals&approvals=4&platform=mac&layout=b&theme=THEME","threadApprovals-THEME",false]
+shots.push(threadApprovalsShot)
+labels.set(threadApprovalsShot[3],threadApprovalsShot)
+work.push(["4495","대화칸 기준 승인 목록 최대 45% 시안 검증","§4, §13.23","공용 비율 THREAD_ACTIONS_FRACTION(0.45)을 창 높이가 아닌 실제 대화칸 높이 기준으로 적용한다.|760×640, 400×380, 일반 크기 양 테마에서 한국어 긴 사유 여러 줄, 승인 1건·4건, 초안·1dp 입력창, 마지막 승인 버튼 클릭을 확인한다.|GPUI text_system.rs:484:22 패닉은 #4505에서 별도로 다룬다.","https://github.com/chonamdoo/agentflow-desk/issues/4495"])
 const el=(t,s,c)=>{const n=document.createElement(t);if(s)n.textContent=s;if(c)n.className=c;return n}
 function link(t,url,css='tag'){const a=el('a',t,css);a.href=url;return a}
 function action(t,cb,css='btn'){const n=el('button',t,css);n.type='button';n.onclick=cb;return n}
