@@ -904,6 +904,11 @@ impl UsageOverlayState {
         out
     }
 
+    pub fn clear_transient_errors(&mut self) {
+        self.refresh_error = None;
+        self.report_error = None;
+    }
+
     pub fn stale_banner_message(&self, lang: NaraDisplayLang) -> Option<String> {
         let stale_hosts: Vec<String> = self
             .limits_by_host
@@ -1058,7 +1063,11 @@ impl DeskApp {
         (host_id, host_label)
     }
 
-    fn dispatch_usage_overlay_reports(&mut self, range: UsageOverlayRange) {
+    pub(crate) fn dispatch_usage_overlay_reports(&mut self, range: UsageOverlayRange) {
+        if !self.surface_state.connection.connected {
+            self.usage_overlay.loading_report = false;
+            return;
+        }
         let (host_id, host_label) = self.current_usage_host();
         let connection_gen = self.backend.connection_generation();
         let provider_filter =
@@ -1313,9 +1322,15 @@ impl DeskApp {
                         this.usage_overlay.open_filter_menu = None;
                         this.usage_overlay.active_tab = tab;
                         if matches!(tab, UsageOverlayTab::Cost | UsageOverlayTab::Tokens) {
-                            this.usage_overlay.loading_report =
-                                !this.usage_overlay.has_cached_report_for_active_range();
-                            this.dispatch_usage_overlay_reports(this.usage_overlay.active_range);
+                            if this.surface_state.connection.connected {
+                                this.usage_overlay.loading_report =
+                                    !this.usage_overlay.has_cached_report_for_active_range();
+                                this.dispatch_usage_overlay_reports(
+                                    this.usage_overlay.active_range,
+                                );
+                            } else {
+                                this.usage_overlay.loading_report = false;
+                            }
                         }
                         cx.notify();
                     }))
@@ -1532,8 +1547,11 @@ impl DeskApp {
         };
 
         let stale_banner = self
-            .usage_overlay
-            .stale_banner_message(lang)
+            .surface_state
+            .connection
+            .connected
+            .then(|| self.usage_overlay.stale_banner_message(lang))
+            .flatten()
             .map(|msg| render_usage_stale_banner(msg, palette).id("usage-overlay-stale-banner"));
 
         div()
@@ -1970,9 +1988,13 @@ impl DeskApp {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.usage_overlay.active_range = option;
-                        this.usage_overlay.loading_report =
-                            !this.usage_overlay.has_cached_report_for_active_range();
-                        this.dispatch_usage_overlay_reports(option);
+                        if this.surface_state.connection.connected {
+                            this.usage_overlay.loading_report =
+                                !this.usage_overlay.has_cached_report_for_active_range();
+                            this.dispatch_usage_overlay_reports(option);
+                        } else {
+                            this.usage_overlay.loading_report = false;
+                        }
                         cx.notify();
                     }))
                     .child(option.label(lang)),

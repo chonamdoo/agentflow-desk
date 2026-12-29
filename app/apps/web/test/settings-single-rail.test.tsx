@@ -21,6 +21,7 @@ import { t } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { snapshotKey } from "@/lib/queries";
 import { SettingsPage } from "@/routes/settings";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
@@ -637,5 +638,40 @@ describe("useSettings mutation sequence", () => {
         return next?.settings.appearance.language === "ko";
       }),
     ).toBe(false);
+  });
+
+  it("renders a single disconnect banner inside mobile settings rail when index is open", async () => {
+    mockDesktopViewport(360);
+    useUiStore.getState().setUsageOverlayOpen(false);
+    useConnectionStore.setState({ disconnected: true, socket: "closed" });
+    try {
+      const client = createMockClient();
+      const root = createRootRoute({ component: AppShell });
+      const settingsIndexRoute = createRoute({
+        getParentRoute: () => root,
+        path: "/settings",
+        component: () => <SettingsPage section="" isIndexRoute />,
+      });
+      const router = createRouter({
+        routeTree: root.addChildren([settingsIndexRoute]),
+        history: createMemoryHistory({ initialEntries: ["/settings"], initialIndex: 0 }),
+      });
+      render(
+        <ClientProvider client={client}>
+          <QueryClientProvider
+            client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+          >
+            <TooltipProvider>
+              <RouterProvider router={router} />
+            </TooltipProvider>
+          </QueryClientProvider>
+        </ClientProvider>,
+      );
+      const rail = await screen.findByTestId("settings-rail");
+      expect(screen.getAllByTestId("host-disconnect-banner")).toHaveLength(1);
+      expect(within(rail).getByTestId("host-disconnect-banner")).toBeTruthy();
+    } finally {
+      useConnectionStore.setState({ disconnected: false, socket: "open" });
+    }
   });
 });
