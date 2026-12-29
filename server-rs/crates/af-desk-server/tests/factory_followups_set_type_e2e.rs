@@ -897,15 +897,6 @@ async fn spot_check_handles_definite_vs_ambiguous_gh_failures_across_restart() {
 
 #[tokio::test]
 async fn spot_check_rejects_invalid_requests_and_missing_samples_without_writing() {
-    fn response_without_durations(response: &Value) -> Value {
-        let mut normalized = response.clone();
-        if let Some(obj) = normalized.as_object_mut() {
-            obj.remove("stageDurations");
-            obj.remove("totalDurationMs");
-        }
-        normalized
-    }
-
     fn assert_seeded_item_fields(actual: &Value, seeded: &Value, label: &str) {
         assert_eq!(actual.get("id"), seeded.get("id"), "{label}: id");
         assert_eq!(
@@ -921,11 +912,7 @@ async fn spot_check_rejects_invalid_requests_and_missing_samples_without_writing
     }
 
     fn assert_response_unchanged(before: &Value, after: &Value, label: &str) {
-        assert_eq!(
-            response_without_durations(after),
-            response_without_durations(before),
-            "{label}: response changed"
-        );
+        assert_eq!(after, before, "{label}: response changed");
         assert!(
             before["updatedAt"].is_string(),
             "{label}: updatedAt missing"
