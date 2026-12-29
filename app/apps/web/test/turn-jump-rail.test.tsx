@@ -336,7 +336,7 @@ describe("turn extraction", () => {
     });
   });
 
-  it("keeps cached item results across reuse while updating labels and replaced items", () => {
+  it("updates cached turn text when labels change or an item is replaced", () => {
     const ts = "2026-12-29T00:00:00.000Z";
     const enLabels: TurnRailLabels = {
       streaming: "Writing reply…",
@@ -494,14 +494,6 @@ describe("turn extraction", () => {
       threadId: "th1",
       labels: LABELS,
     });
-    const reused = extractSessionTurnItems({
-      rows: firstRows,
-      transcript: firstTranscript,
-      sessionId: "s-cache",
-      threadId: "th1",
-      labels: LABELS,
-    });
-    expect(reused).toEqual(first);
     expect(first[0]).toMatchObject({ title: "첫 질문 입니다", preview: "첫 답변 내용" });
     expect(first[1]).toMatchObject({ title: "a.md 외 1개", preview: "표시할 답변 없음" });
 

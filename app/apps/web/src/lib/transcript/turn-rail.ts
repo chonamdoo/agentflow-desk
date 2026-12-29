@@ -537,19 +537,25 @@ export function extractSessionTurnItems({
     const isStreaming = draft.streaming || draft.turnStatus === "running";
     const title =
       draft.userTitle ||
-      (draft.assistantPreview ? labels.replyFallbackTitle : labels.toolOnlyTitle);
+      truncateGraphemes(
+        draft.assistantPreview ? labels.replyFallbackTitle : labels.toolOnlyTitle,
+        TITLE_MAX_GRAPHEMES,
+      );
     const preview =
       draft.assistantPreview ||
-      (isStreaming
-        ? isWorking
-          ? labels.working
-          : labels.streaming
-        : draft.toolSummary ||
-          (draft.turnStatus === "failed"
-            ? labels.failed
-            : draft.turnStatus === "interrupted"
-              ? labels.interrupted
-              : labels.noReply));
+      truncateGraphemes(
+        isStreaming
+          ? isWorking
+            ? labels.working
+            : labels.streaming
+          : draft.toolSummary ||
+              (draft.turnStatus === "failed"
+                ? labels.failed
+                : draft.turnStatus === "interrupted"
+                  ? labels.interrupted
+                  : labels.noReply),
+        PREVIEW_MAX_GRAPHEMES,
+      );
     items.push({
       id: `${sessionId}:${threadId}:${draft.turnId}`,
       scope: "session",
@@ -559,8 +565,8 @@ export function extractSessionTurnItems({
       rowKey: draft.anchorRow.rowKey,
       firstRowIndex: draft.firstRowIndex,
       lastRowIndex: draft.lastRowIndex,
-      title: truncateGraphemes(title, TITLE_MAX_GRAPHEMES),
-      preview: truncateGraphemes(preview, PREVIEW_MAX_GRAPHEMES),
+      title,
+      preview,
       streaming: isStreaming || isWorking,
       workingOnly: isWorking,
       bookmarkRef: isConfirmedId(draft.turnId)
