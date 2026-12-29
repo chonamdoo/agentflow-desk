@@ -4,6 +4,7 @@ mod direct_api_harness_binding;
 mod direct_api_owner_only_chat;
 mod factory_tests;
 mod personal_drafts_tests;
+mod remote_trust_tests;
 mod self_improvement_tests;
 mod storage_maintenance_tests;
 mod tool_guardrails_and_computer_scope;

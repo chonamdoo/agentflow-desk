@@ -69,6 +69,7 @@ pub mod qa_oncall_repro;
 pub mod qa_summary_read;
 pub mod read;
 pub mod read_bots;
+pub mod remote_trust;
 mod restart_cut;
 mod role_sessions;
 pub mod room_summary;
