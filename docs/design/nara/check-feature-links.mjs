@@ -27,22 +27,23 @@ try {
       errors: errors.length,
     }));
   } else {
-    const { rows, screens, requestsCount } = await index.evaluate(() => ({
+    const { rows, screens, coverage, requestsCount } = await index.evaluate(() => ({
       rows: map,
-      screens: [...shots, ...steps].map(r => [r[3], address(r)]),
+      screens: [...shots, ...steps, ...details].map(r => [r[3], address(r)]),
       requestsCount: requests.length,
+      coverage: audit,
     }));
     assert.equal(rows.length, 548);
-    assert.equal(requestsCount, 25);
+    assert.equal(requestsCount, 32);
     const tabs = index.locator("#tabs button");
-    assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈"]);
+    assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈", "동작 대조"]);
     for (const button of await tabs.all()) {
       await button.click();
       assert.ok(await index.locator("article").first().isVisible(), await button.innerText());
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1110);
+    assert.equal(screens.length, 1630);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -156,19 +157,60 @@ try {
     await desk.getByTestId("live-surface-close").click();
     await rail.getByText("할 일 추가", { exact: true }).waitFor();
     assert.equal(await mirror.count(), 0);
-    const pending = jobs.slice();
+    const pending = [];
+    assert.equal(coverage.length, 589);
+    assert.equal(new Set(coverage.map(row => row[7])).size, coverage.length);
+    assert.equal(coverage.filter(row => row[5] === "제외").length, 12);
+    assert.equal(coverage.filter(row => row[6].length).length, 478);
+    const byId = new Map(screens);
+    for (const [, label, , refs, number, state, steps] of coverage) {
+      if (state === "제외") {
+        assert.deepEqual(refs, []);
+        continue;
+      }
+      assert.equal(refs.length, 1, label);
+      assert.ok(byId.has(refs[0]), label);
+      const link = new URL(byId.get(refs[0]), catalog);
+      if (steps.length) assert.equal(refs[0], "+detail" + number, label);
+      pending.push({ label, url: link.href, target: link.searchParams.get("screen"), theme: "dark", steps });
+    }
+    pending.push(...jobs);
     async function verify() {
       const page = await context.newPage();
       page.setDefaultTimeout(9000);
       while (pending.length) {
-        const { label, url, target, theme } = pending.shift();
+        const { label, url, target, theme, steps } = pending.shift();
         await page.goto(url, { waitUntil: "domcontentloaded" });
         assert.equal(await page.locator("#screen").inputValue(), target, label);
         assert.equal(await page.locator("iframe").count(), 1, label);
         const frame = page.frameLocator("iframe");
-        const selector = target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : ".stage,.phone";
+        if (steps?.length) {
+          const area = frame.locator('[data-detail="' + target.slice(6) + '"]');
+          const start = await area.innerText();
+          let previous = start;
+          for (const [operation, name, value] of steps) {
+            const control = role => area.getByRole(role, { name, exact: true });
+            if (operation === "click") {
+              previous = await area.innerText();
+              await control("button").click();
+            } else if (operation === "select") {
+              await control("combobox").selectOption({ label: value });
+            } else if (operation === "fill") {
+              await control("textbox").fill(value);
+            } else {
+              assert.equal(operation, "see");
+              await area.filter({ hasText: name }).waitFor();
+            }
+          }
+          assert.notEqual(await area.innerText(), start, label);
+          assert.ok(!previous.includes(steps.at(-1)[1]), label);
+        }
+        const selector = steps?.length ? '[data-detail="' + target.slice(6) + '"]'
+          : target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : ".stage,.phone";
         const content = frame.locator(selector).first();
-        await content.waitFor();
+        await content.waitFor().catch(error => {
+          throw new Error([label, target, theme, error.message].join(" · "), { cause: error });
+        });
         assert.equal(await content.evaluate(() => document.documentElement.classList.contains("light")), theme === "light", label);
         assert.ok((await content.innerText()).trim(), label);
         assert.ok(await content.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), label);
@@ -177,7 +219,7 @@ try {
     }
     await Promise.all(Array.from({ length: 4 }, verify));
     assert.deepEqual(errors, []);
-    const checks = { rows: seen.size, links: jobs.length, screens: ids.size, requests: requestsCount };
+    const checks = { rows: seen.size, links: jobs.length, screens: ids.size, requests: requestsCount, coverage: coverage.length };
     console.log(JSON.stringify(mode === "focused" ? { checks, failures: [] } : checks));
   }
 } finally {
