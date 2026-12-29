@@ -609,23 +609,109 @@ class LiveSurfaceDeviceSwitchTest {
             vm.state.value.openFailure,
         )
 
+        desk.createError = LiveSurfaceHttpException(400, "bad", code = "invalid_input")
+        vm.openKind(LiveSurfaceKind.ANDROID, "avd:Pixel_Mirror")
+        runCurrent()
+        assertEquals(
+            "Android 가상 기기 요청 형식이 올바르지 않아요. 목록을 새로고침한 뒤 다시 눌러 주세요.",
+            vm.state.value.openFailure,
+        )
+
+        desk.createError = LiveSurfaceHttpException(500, "failed", code = "boot_failed")
+        vm.openKind(LiveSurfaceKind.ANDROID, "avd:Pixel_Mirror")
+        runCurrent()
+        assertEquals(
+            "Android 가상 기기를 켜지 못했어요. 컴퓨터에서 에뮬레이터 상태를 확인한 뒤 다시 눌러 주세요.",
+            vm.state.value.openFailure,
+        )
+
         desk.createError = null
         vm.openKind(LiveSurfaceKind.ANDROID, "avd:Pixel_Mirror")
         runCurrent()
         assertEquals(LiveSurfaceKind.ANDROID to "avd:Pixel_Mirror", desk.created.last())
         assertTrue(vm.state.value.isOpen)
 
-        goLive(desk, "s-android")
+        desk.listener.onConnected()
+        desk.listener.onReady("s-android", LiveSurfaceState.STARTING, 1L, 1L, LiveSurfaceControlOwner.NONE, true, null)
+        runCurrent()
+        assertFalse(vm.state.value.canSendControlInput)
+        vm.claimControl()
+        vm.sendTap(0.5, 0.5)
+        vm.sendSwipe(0.2, 0.8, 0.2, 0.2)
+        vm.openRecents()
+        vm.sendKey(LiveSurfaceKey.HOME)
+        vm.setTextInputOpen(true)
+        assertEquals(0, desk.claims)
+        assertTrue(desk.sent.isEmpty())
+        assertFalse(vm.state.value.textInputOpen)
+
+        desk.listener.onStateChanged("s-android", LiveSurfaceState.LIVE, null, null, null)
+        runCurrent()
         desk.listener.onError("device_booting", "still booting", retryable = false)
         runCurrent()
         assertEquals("기기를 켜는 중이에요. 다 켜진 뒤 조작해 주세요.", vm.state.value.errorMessage)
 
-        desk.listener.onStateChanged("s-android", LiveSurfaceState.ERROR, null, "boot_timeout", "timeout")
+        desk.listener.onStateChanged(
+            "s-android",
+            LiveSurfaceState.ERROR,
+            null,
+            "boot_timeout",
+            "Android emulator did not finish booting in time.",
+        )
         runCurrent()
         assertEquals(
             "Android 가상 기기가 제시간에 켜지지 않았어요. 다시 시도하거나 컴퓨터에서 확인해 주세요.",
             vm.state.value.errorMessage,
         )
+        desk.listener.onEnded("boot_timeout", "Android emulator did not finish booting in time.")
+        runCurrent()
+        assertFalse(vm.state.value.isOpen)
+        assertTrue(vm.state.value.pickerOpen)
+        assertEquals(
+            "Android 가상 기기가 제시간에 켜지지 않았어요. 다시 시도하거나 컴퓨터에서 확인해 주세요.",
+            vm.state.value.openFailure,
+        )
+
+        desk.surfaces = listOf(surface(LiveSurfaceKind.ANDROID))
+        vm.openOverlay("s-android")
+        runCurrent()
+        desk.listener.onConnected()
+        desk.listener.onReady("s-android", LiveSurfaceState.STARTING, 1L, 1L, LiveSurfaceControlOwner.NONE, true, null)
+        runCurrent()
+        desk.listener.onStateChanged("s-android", LiveSurfaceState.ERROR, null, "boot_failed", "Emulator exited.")
+        desk.listener.onEnded("boot_failed", "Emulator exited.")
+        runCurrent()
+        assertEquals(
+            "Android 가상 기기를 켜지 못했어요. 컴퓨터에서 에뮬레이터 상태를 확인한 뒤 다시 눌러 주세요.",
+            vm.state.value.openFailure,
+        )
+        vm.detachSession()
+    }
+
+    @Test
+    fun cancelingSingleStoppedAvdSelectionKeepsExistingChromeMirrorOpen() = runVmTest {
+        val desk = Desk(listOf(surface(LiveSurfaceKind.CHROME)))
+        desk.targets = listOf(LiveSurfaceTarget("avd:Pixel_Mirror", "Pixel Mirror", isStopped = true))
+        val vm = attached(desk)
+        vm.openOverlay("s-chrome")
+        runCurrent()
+        goLive(desk, "s-chrome")
+
+        vm.openKind(LiveSurfaceKind.ANDROID)
+        runCurrent()
+        assertTrue(vm.state.value.isOpen)
+        assertTrue(vm.state.value.pickerOpen)
+        assertEquals("s-chrome", vm.state.value.activeSurfaceId)
+        assertTrue(desk.closedStreams.isEmpty())
+        assertTrue(desk.created.isEmpty())
+
+        vm.closePicker()
+        runCurrent()
+        assertTrue(vm.state.value.isOpen)
+        assertFalse(vm.state.value.pickerOpen)
+        assertEquals("s-chrome", vm.state.value.activeSurfaceId)
+        assertTrue(desk.closedStreams.isEmpty())
+        assertTrue(desk.created.isEmpty())
         vm.detachSession()
     }
 
@@ -652,6 +738,11 @@ class LiveSurfaceDeviceSwitchTest {
         assertTrue(desk.deleted.isEmpty())
         assertFalse(vm.state.value.isOpen)
         assertFalse(vm.state.value.holdsLocalControlLease)
+        assertEquals("유지할 초안", vm.state.value.textInputDraft)
+
+        vm.openOverlay("s-android")
+        runCurrent()
+        assertTrue(vm.state.value.isOpen)
         assertEquals("유지할 초안", vm.state.value.textInputDraft)
         vm.detachSession()
     }

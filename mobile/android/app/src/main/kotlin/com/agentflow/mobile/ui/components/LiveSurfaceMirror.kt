@@ -271,7 +271,8 @@ internal fun LiveSurfaceMirrorContent(
         active.reasonCode == LiveSurfaceConstants.ERROR_SENSITIVE_SCREEN
     val canControlNow = state.canSendControlInput
     val isStarting = active.state == LiveSurfaceState.STARTING
-    val isBootFailed = active.state == LiveSurfaceState.ERROR && active.reasonCode == "boot_timeout"
+    val isBootFailed = active.state == LiveSurfaceState.ERROR &&
+        (active.reasonCode == "boot_timeout" || active.reasonCode == "boot_failed")
     val canInteract = !state.controlBlocked && active.canControl &&
         !isStarting && !state.isDisconnected && !state.isReconnecting
     val showHome = canInteract && active.actions.home
@@ -568,7 +569,7 @@ internal fun LiveSurfaceMirrorContent(
                                 if (!state.isReadOnly && onStopSurface != null) {
                                     HorizontalDivider(color = tokens.line)
                                     DropdownMenuItem(
-                                        text = { Text("기기 종료", color = tokens.failed) },
+                                        text = { Text("미러링 종료", color = tokens.failed) },
                                         leadingIcon = {
                                             Icon(
                                                 imageVector = DsIcons.Close,

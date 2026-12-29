@@ -167,6 +167,7 @@ class LiveSurfacePickerUiTest {
                     onEditTextDraft = {},
                     onSubmitText = {},
                     onCaptureScreenshot = {},
+                    onOpenPicker = {},
                 )
             }
         }
@@ -245,8 +246,19 @@ class LiveSurfacePickerUiTest {
             )
         }
         compose.onNodeWithTag("live-surface-reconnect-banner").assertIsDisplayed()
+        compose.onNodeWithText("다시 선택").assertIsDisplayed()
         compose.onNodeWithTag("live-surface-placeholder").assertIsDisplayed()
         compose.onAllNodesWithTag("live-surface-frame-image").assertCountEquals(0)
+
+        val bootExited = booting.copy(state = LiveSurfaceState.ERROR, reasonCode = "boot_failed")
+        compose.runOnIdle {
+            state = state.copy(
+                surfaces = persistentListOf(bootExited),
+                errorMessage = "Android 가상 기기를 켜지 못했어요. 컴퓨터에서 에뮬레이터 상태를 확인한 뒤 다시 눌러 주세요.",
+            )
+        }
+        compose.onNodeWithTag("live-surface-reconnect-banner").assertIsDisplayed()
+        compose.onNodeWithText("다시 선택").assertIsDisplayed()
     }
 
     @Test

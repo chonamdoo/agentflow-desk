@@ -135,6 +135,7 @@ data class LiveSurfaceSummary(
         holdsLocalControlLease: Boolean,
     ): Boolean =
         !isReadOnly &&
+            state == LiveSurfaceState.LIVE &&
             canControl &&
             controlOwner == LiveSurfaceControlOwner.USER &&
             holdsLocalControlLease &&

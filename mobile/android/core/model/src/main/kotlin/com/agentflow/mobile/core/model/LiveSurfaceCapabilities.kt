@@ -88,7 +88,10 @@ fun liveSurfaceOpenErrorText(
         code == "capability_unavailable" -> liveCapabilityReasonText(kind, reason)
         code == "device_not_found" -> "선택한 Android 가상 기기를 찾지 못했어요. 목록을 새로고침한 뒤 다시 눌러 주세요."
         code == "invalid_target_id" -> "Android 가상 기기 이름이 올바르지 않아요. 목록을 새로고침한 뒤 다시 눌러 주세요."
+        code == "invalid_input" && kind == LiveSurfaceKind.ANDROID ->
+            "Android 가상 기기 요청 형식이 올바르지 않아요. 목록을 새로고침한 뒤 다시 눌러 주세요."
         code == "boot_timeout" -> "Android 가상 기기가 제시간에 켜지지 않았어요. 다시 시도하거나 컴퓨터에서 확인해 주세요."
+        code == "boot_failed" -> "Android 가상 기기를 켜지 못했어요. 컴퓨터에서 에뮬레이터 상태를 확인한 뒤 다시 눌러 주세요."
         code == "session_archived" || code == "project_archived" -> "보관한 대화에서는 화면을 열 수 없어요."
         code == "live_surface_limit_exceeded" -> "열린 화면이 너무 많아요. 하나를 닫은 뒤 다시 눌러 주세요."
         statusCode == 401 -> "컴퓨터와 다시 연결해 주세요."
@@ -104,8 +107,10 @@ fun liveSurfaceOpenErrorText(
 
 fun liveSurfaceStateErrorText(reasonCode: String?, message: String?): String? = when (reasonCode?.trim()?.lowercase()) {
     "boot_timeout" -> "Android 가상 기기가 제시간에 켜지지 않았어요. 다시 시도하거나 컴퓨터에서 확인해 주세요."
+    "boot_failed" -> "Android 가상 기기를 켜지 못했어요. 컴퓨터에서 에뮬레이터 상태를 확인한 뒤 다시 눌러 주세요."
     "device_booting" -> "기기를 켜는 중이에요. 다 켜진 뒤 조작해 주세요."
     "device_not_found" -> "선택한 Android 가상 기기를 찾지 못했어요. 목록을 새로고침한 뒤 다시 눌러 주세요."
     "invalid_target_id" -> "Android 가상 기기 이름이 올바르지 않아요. 목록을 새로고침한 뒤 다시 눌러 주세요."
+    "in_use" -> "다른 작업에서 쓰고 있는 기기예요. 그 화면을 닫은 뒤 다시 눌러 주세요."
     else -> message?.takeIf { it.isNotBlank() }
 }

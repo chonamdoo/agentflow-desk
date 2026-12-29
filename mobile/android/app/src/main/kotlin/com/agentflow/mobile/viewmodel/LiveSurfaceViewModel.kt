@@ -380,7 +380,6 @@ class LiveSurfaceViewModel internal constructor(
     }
 
     private fun offerTargets(targets: List<LiveSurfaceTarget>) {
-        if (_state.value.isOpen) closeOverlay()
         _state.update {
             it.copy(
                 pickerOpen = true,
@@ -464,7 +463,8 @@ class LiveSurfaceViewModel internal constructor(
                 activeBefore.controlEpoch == activeAfter.controlEpoch &&
                 activeAfter.controlOwner == LiveSurfaceControlOwner.USER &&
                 activeAfter.canControl
-            val clearDraft = activeChanged || (current.isOpen && !keepLease)
+            val lostHeldLease = current.holdsLocalControlLease && !keepLease
+            val clearDraft = activeChanged || lostHeldLease
             current.copy(
                 surfaces = merged.toImmutableList(),
                 activeSurfaceId = nextActiveId,
@@ -742,6 +742,7 @@ class LiveSurfaceViewModel internal constructor(
     fun claimControl() {
         val active = _state.value.activeSurface ?: return
         if (pendingControlClaim || _state.value.controlBlocked || !active.canControl ||
+            active.state != LiveSurfaceState.LIVE ||
             _state.value.connectionStatus != LiveSurfaceConnectionStatus.CONNECTED
         ) {
             return
@@ -779,6 +780,7 @@ class LiveSurfaceViewModel internal constructor(
     fun sendTap(x: Double, y: Double) {
         val active = _state.value.activeSurface ?: return
         if (_state.value.controlBlocked || !active.canControl || !active.actions.tap ||
+            active.state != LiveSurfaceState.LIVE ||
             _state.value.connectionStatus != LiveSurfaceConnectionStatus.CONNECTED
         ) {
             return
@@ -797,6 +799,7 @@ class LiveSurfaceViewModel internal constructor(
     fun sendSwipe(startX: Double, startY: Double, endX: Double, endY: Double, durationMs: Int = 250) {
         val active = _state.value.activeSurface ?: return
         if (_state.value.controlBlocked || !active.canControl || !active.actions.swipe ||
+            active.state != LiveSurfaceState.LIVE ||
             _state.value.connectionStatus != LiveSurfaceConnectionStatus.CONNECTED
         ) {
             return
@@ -824,6 +827,7 @@ class LiveSurfaceViewModel internal constructor(
         val active = _state.value.activeSurface ?: return
         val isMobileSurface = active.kind == LiveSurfaceKind.ANDROID || active.kind == LiveSurfaceKind.IOS
         if (!isMobileSurface || _state.value.controlBlocked || !active.canControl || !active.actions.swipe ||
+            active.state != LiveSurfaceState.LIVE ||
             _state.value.connectionStatus != LiveSurfaceConnectionStatus.CONNECTED
         ) {
             return
@@ -839,6 +843,7 @@ class LiveSurfaceViewModel internal constructor(
     fun sendKey(key: LiveSurfaceKey) {
         val active = _state.value.activeSurface ?: return
         if (_state.value.controlBlocked || !active.canControl ||
+            active.state != LiveSurfaceState.LIVE ||
             _state.value.connectionStatus != LiveSurfaceConnectionStatus.CONNECTED
         ) {
             return
@@ -867,6 +872,7 @@ class LiveSurfaceViewModel internal constructor(
         }
         val active = _state.value.activeSurface ?: return
         if (_state.value.controlBlocked || !active.canControl || !active.actions.unicodeText ||
+            active.state != LiveSurfaceState.LIVE ||
             _state.value.connectionStatus != LiveSurfaceConnectionStatus.CONNECTED
         ) {
             return
@@ -1271,7 +1277,8 @@ class LiveSurfaceViewModel internal constructor(
                             }
                             handleTerminalStreamFailure(
                                 surfaceId = surfaceId,
-                                message = message ?: "실행 화면이 종료됐어요.",
+                                message = liveSurfaceStateErrorText(normalizedReason, message)
+                                    ?: "실행 화면이 종료됐어요.",
                             )
                         }
                     }

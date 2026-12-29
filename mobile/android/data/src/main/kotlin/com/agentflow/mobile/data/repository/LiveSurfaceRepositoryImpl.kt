@@ -99,7 +99,7 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
                         )
                     device.state == ANDROID_STOPPED_STATE &&
                         id.startsWith(ANDROID_AVD_PREFIX) &&
-                        id.removePrefix(ANDROID_AVD_PREFIX).isNotBlank() ->
+                        isValidAvdName(id.removePrefix(ANDROID_AVD_PREFIX)) ->
                         LiveSurfaceTarget(
                             id = id,
                             name = device.name.ifBlank { id.removePrefix(ANDROID_AVD_PREFIX) },
@@ -268,10 +268,21 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
         Result.failure(t)
     }
 
+    private fun isValidAvdName(name: String): Boolean {
+        if (name.isEmpty() || name.length > MAX_AVD_NAME_LENGTH) return false
+        val first = name[0]
+        if (!isAsciiAlphaNumeric(first)) return false
+        return name.all { isAsciiAlphaNumeric(it) || it == '-' || it == '_' || it == '.' }
+    }
+
+    private fun isAsciiAlphaNumeric(ch: Char): Boolean =
+        ch in '0'..'9' || ch in 'A'..'Z' || ch in 'a'..'z'
+
     private companion object {
         const val ANDROID_READY_STATE = "device"
         const val ANDROID_STOPPED_STATE = "stopped"
         const val ANDROID_EMULATOR_PREFIX = "emulator-"
         const val ANDROID_AVD_PREFIX = "avd:"
+        const val MAX_AVD_NAME_LENGTH = 128
     }
 }

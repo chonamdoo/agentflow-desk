@@ -203,7 +203,7 @@ class LiveSurfaceContractAndRepoTest {
 
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(
-                    """{"devices":[{"platform":"android","deviceId":"avd:Tablet","name":"Tablet","state":"stopped"},{"platform":"android","deviceId":"emulator-5554","name":"Pixel 8","state":"device"},{"platform":"android","deviceId":"R3CN30","name":"내 휴대폰","state":"device"},{"platform":"android","deviceId":"avd:","name":"Bad","state":"stopped"},{"platform":"android","deviceId":"emulator-5556","name":"Old","state":"offline"},{"platform":"ios","deviceId":"emulator-9","name":"iPhone","state":"device"}]}""",
+                    """{"devices":[{"platform":"android","deviceId":"avd:Tablet","name":"Tablet","state":"stopped"},{"platform":"android","deviceId":"emulator-5554","name":"Pixel 8","state":"device"},{"platform":"android","deviceId":"R3CN30","name":"내 휴대폰","state":"device"},{"platform":"android","deviceId":"avd:","name":"Empty","state":"stopped"},{"platform":"android","deviceId":"avd:-flag","name":"Flag","state":"stopped"},{"platform":"android","deviceId":"avd:../x","name":"Traversal","state":"stopped"},{"platform":"android","deviceId":"avd:a b","name":"Space","state":"stopped"},{"platform":"android","deviceId":"emulator-5556","name":"Old","state":"offline"},{"platform":"ios","deviceId":"emulator-9","name":"iPhone","state":"device"}]}""",
                 ),
             )
             val targets = repo.listAndroidTargets().getOrThrow()
