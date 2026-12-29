@@ -848,13 +848,15 @@ pub async fn execute_fallback_todo_tool(
     execute_fallback_todo_tool_inner(args, raw_token, caller, db, data_dir, None).await
 }
 
+type BeforeTxRecheckHook = Arc<dyn Fn(&Connection) + Send + Sync>;
+
 async fn execute_fallback_todo_tool_inner(
     args: &Value,
     raw_token: &str,
     caller: &McpCaller,
     db: &Arc<DeskDb>,
     data_dir: Option<&Path>,
-    before_tx_recheck: Option<Arc<dyn Fn(&Connection) + Send + Sync>>,
+    before_tx_recheck: Option<BeforeTxRecheckHook>,
 ) -> Result<(Value, bool), DbError> {
     if is_class_b_off() {
         return Err(host_harness_disabled_error());

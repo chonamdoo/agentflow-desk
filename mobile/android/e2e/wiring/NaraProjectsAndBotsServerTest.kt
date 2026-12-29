@@ -421,9 +421,9 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
             "/api/projects",
             """{"name":"modes-live-proj","source":{"type":"local","path":"${workDir.absolutePath}"}}""",
         ).getValue("project").jsonObject.text("id")
-        val ownerToken = pairedToken(MobileScope.MOBILE_OWNER)
-        val (ownerHost, ownerRepo) = workspaceFor(ownerToken, MobileScope.MOBILE_OWNER.wire)
-        val ownerDevice = Device(ownerToken, MobileScope.MOBILE_OWNER.wire)
+        val ownerToken = pairedToken(MobileScope.MOBILE_STANDARD)
+        val (ownerHost, ownerRepo) = workspaceFor(ownerToken, MobileScope.MOBILE_STANDARD.wire)
+        val ownerDevice = Device(ownerToken, MobileScope.MOBILE_STANDARD.wire)
         val liveSnapshot = runBlocking { ownerDevice.snapshots.fetchSnapshot().getOrThrow() }
         val liveProject = liveSnapshot.projects.first { it.projectId == projectId }
         assertFalse(liveSnapshot.projectModesAvailable)

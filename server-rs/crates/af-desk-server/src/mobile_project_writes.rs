@@ -83,7 +83,7 @@ pub const MOBILE_WRITE_ROUTE_POLICIES: &[MobileWriteRoutePolicy] = &[
     write_policy(
         "/api/sessions/*/secret-requests/*/answer",
         "/api/sessions/sess-alpha/secret-requests/sr-1/answer",
-        MobileWriteScopePolicy::OwnerOnlyInHandler,
+        MobileWriteScopePolicy::ProjectScopedGuard,
     ),
     write_policy(
         "/api/sessions/**",

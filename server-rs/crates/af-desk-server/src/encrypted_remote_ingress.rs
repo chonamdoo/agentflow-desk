@@ -4631,7 +4631,7 @@ mod tests {
                 RekeyPolicy::default(),
             )
             .unwrap();
-        let (mut bad_client, _bad_hash) = bad_init
+        let (mut bad_client, bad_hash) = bad_init
             .read_msg2(
                 &bad_pending.msg2,
                 bad_sid,
@@ -4640,8 +4640,44 @@ mod tests {
                 RekeyPolicy::default(),
             )
             .unwrap();
+        let bad_ticket = fx
+            .hub
+            .ticket_issuer
+            .issue_ticket(TicketIssueRequest {
+                device_id: "dev-phone-1",
+                host_key_epoch: 1,
+                device_key_epoch: 1,
+                permission_epoch: 1,
+                role: RemoteRole::DesktopAttach,
+                client_seq: 0,
+                server_seq: 0,
+                now_ms,
+            })
+            .unwrap();
+        let mut bad_resume = RemoteResumePayload {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: "host-seoul-1".to_owned(),
+            host_key_epoch: 1,
+            device_id: "dev-phone-1".to_owned(),
+            device_key_epoch: 1,
+            permission_epoch: 1,
+            role: RemoteRole::DesktopAttach,
+            ticket: bad_ticket,
+            last_client_seq: 0,
+            last_server_seq: 0,
+            noise_handshake_hash: RedactedArray(bad_hash),
+            signature: RedactedBytes(Vec::new()),
+        };
+        let bad_resume_transcript = resume_signing_transcript(&bad_resume).unwrap();
+        bad_resume.signature = RedactedBytes(
+            fx.device_identity
+                .sign(&bad_resume_transcript)
+                .unwrap()
+                .to_vec(),
+        );
+        let bad_resume_encoded = bad_resume.encode().unwrap();
         let wrong_kind_frame = bad_client
-            .encrypt_control_frame(RemoteFrameKind::Resume, b"{}", now_ms / 1_000)
+            .encrypt_control_frame(RemoteFrameKind::Resume, &bad_resume_encoded, now_ms / 1_000)
             .unwrap();
         let wrong_err = match fx.hub.finish_encrypted_auth_frame(
             HostMode::Normal,
