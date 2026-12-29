@@ -1,6 +1,6 @@
 import type { SessionToolApprovalRecord, Snapshot } from "@codeden/contracts";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { type CodeDenClient, isMockMode, useClient } from "@/lib/api";
 import { type Attention, createAttention } from "@/lib/attention/attention";
@@ -116,12 +116,25 @@ async function enableBrowserNotifications(client: CodeDenClient): Promise<boolea
  * Wire the attention cues (§11.1) to the app: chime and sticky toast for blocking items that
  * arrive live, favicon badge and background title while any is open.
  */
+function parseActiveSessionId(pathname: string | undefined): string | null {
+  if (!pathname) return null;
+  const match = /^\/sessions\/([^/?#]+)/.exec(pathname);
+  if (!match?.[1]) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
 export function useAttention(): void {
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const navigateRef = useRef(navigate);
   navigateRef.current = navigate;
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const activeSessionId = parseActiveSessionId(pathname);
   const { data } = useSnapshot();
   const focused = useWindowFocused();
   const [scopeTracker] = useState(createAttentionScopeTracker);
@@ -218,6 +231,7 @@ export function useAttention(): void {
     if (!attention || scopeKey === null || scopeTracker.read() !== scopeKey) {
       return;
     }
+    attention.setActiveSession(activeSessionId);
 
     if (sameAttention && (reconnectedSocket || recoveredDisconnect || hostChanged)) {
       attention.reconcilePending();
@@ -243,6 +257,7 @@ export function useAttention(): void {
       pendingToolApprovalsFetchSeq: pendingToolApprovalsResult?.fetchSeq,
     });
   }, [
+    activeSessionId,
     approvalsQuery.data,
     approvalsQuery.dataUpdatedAt,
     approvalsQuery.isSuccess,
