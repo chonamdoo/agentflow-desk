@@ -1178,6 +1178,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
         RealtimeEventScopePolicy::SessionBound,
     ),
     event_policy(
+        "session.flow.updated",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
         "session.pr_feedback",
         RealtimeEventScopePolicy::SessionBound,
     ),

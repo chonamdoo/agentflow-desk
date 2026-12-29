@@ -12,7 +12,7 @@ use af_desk_db_core::DbError;
 use af_desk_db_core::models::SessionRecord;
 use af_desk_db_core::{MAINTENANCE_BATCH_ROWS, append_event_on_conn, now_millis, with_write_tx};
 
-const SESSION_OWNED_TABLES: [&str; 21] = [
+const SESSION_OWNED_TABLES: [&str; 22] = [
     "session_limit_resumes",
     "session_cli_processes",
     "events",
@@ -28,6 +28,7 @@ const SESSION_OWNED_TABLES: [&str; 21] = [
     "session_todos",
     "session_todo_history",
     "session_todo_plans",
+    "session_flows",
     "personal_reply_drafts",
     "session_human_check_results",
     "session_human_checks",
