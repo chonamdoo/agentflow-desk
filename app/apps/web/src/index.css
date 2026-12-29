@@ -5081,28 +5081,48 @@
     flex-direction: column;
     min-width: 0;
     min-height: 0;
-    max-height: min(430px, 50dvh);
-    margin: 0 var(--s5u) calc(-1 * var(--s5u));
-    padding: var(--s1u) var(--s4u) calc(var(--s5u) + var(--s2u));
+    max-height: min(460px, 62dvh);
+    margin: 0;
+    padding: var(--s1u) var(--s4u) var(--s3u);
     border: 0;
-    border-radius: var(--r-composer) var(--r-composer) 0 0;
+    border-radius: var(--r-composer);
     background: var(--lift);
     box-shadow: none;
     outline: none;
+    overflow: hidden;
   }
 
   .nara-qsq-cl {
-    padding-top: 0;
-    padding-bottom: var(--s5u);
+    padding: 0 var(--s3u);
   }
 
   .nara-qsh {
     display: flex;
     flex: none;
     align-items: center;
-    min-height: var(--sz-control-md);
-    margin-right: calc(-1 * var(--s2u));
+    min-width: 0;
     color: var(--fg3);
+  }
+
+  .nara-qsh-toggle {
+    display: flex;
+    width: calc(100% + var(--s4u));
+    min-width: 0;
+    min-height: var(--sz-control-md);
+    align-items: center;
+    gap: var(--s2_5u);
+    margin: 0 calc(-1 * var(--s2u));
+    padding: 0 var(--s2u);
+    border: 0;
+    border-radius: var(--r-md);
+    background: transparent;
+    color: inherit;
+    text-align: left;
+  }
+
+  .nara-qsh-toggle:hover {
+    background: var(--hov);
+    color: var(--fg);
   }
 
   .nara-qsb {
@@ -5147,6 +5167,7 @@
   }
 
   .nara-qso {
+    -webkit-tap-highlight-color: transparent;
     display: flex;
     width: calc(100% + var(--s4u));
     min-width: 0;
@@ -5173,12 +5194,15 @@
   }
 
   .nara-qso[aria-checked="true"] {
+    background: var(--s3);
     color: var(--fg);
   }
 
-  .nara-qso[aria-disabled="true"] {
+  .nara-qso[aria-disabled="true"],
+  .nara-qso[data-dim="true"] {
     background: transparent;
     color: var(--fg3);
+    opacity: 0.5;
   }
 
   .nara-qso-mark {
@@ -5256,9 +5280,10 @@
     flex: none;
     flex-direction: column;
     min-width: 0;
-    padding: var(--s3u) var(--s4u) var(--s2u);
+    margin-top: var(--s2u);
+    padding: var(--s2u) var(--s3u);
     border: 0;
-    border-radius: var(--r-composer);
+    border-radius: var(--r-md);
     background: var(--well);
     box-shadow: none;
     outline: none;
@@ -5269,18 +5294,19 @@
     field-sizing: content;
     width: 100%;
     min-width: 0;
-    min-height: var(--sz-control-lg);
-    max-height: min(200px, 32dvh);
-    padding: 0 var(--s1u);
+    min-height: var(--s6u);
+    max-height: min(120px, 24dvh);
+    padding: 0;
     border: 0;
     background: transparent;
     color: var(--fg);
     font-size: 16px;
-    line-height: var(--s6u);
+    line-height: 1.5;
     resize: none;
     overflow-y: auto;
+    overflow-wrap: anywhere;
+    word-break: break-word;
     caret-color: var(--fg);
-    scrollbar-width: none;
     outline: none;
   }
 
@@ -5291,10 +5317,35 @@
 
   .nara-qsi-bar {
     display: flex;
+    flex: none;
+    flex-wrap: wrap;
     min-width: 0;
     align-items: center;
+    gap: var(--s2u);
+    margin-top: var(--s2_5u);
+    min-height: var(--sz-control-md);
+  }
+
+  .nara-qsp {
+    display: inline-flex;
+    flex: none;
+    min-height: var(--sz-control-md);
+    align-items: center;
+    justify-content: center;
     gap: var(--s1u);
-    margin-top: var(--s2u);
+    padding: 0 var(--s2_5u);
+    border: 0;
+    border-radius: var(--r-md);
+    background: transparent;
+    color: var(--fg2);
+    font-size: var(--t-body);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .nara-qsp:hover {
+    background: var(--hov);
+    color: var(--fg);
   }
 
   .nara-qsn {
@@ -5303,7 +5354,7 @@
     min-height: var(--sz-control-md);
     align-items: center;
     justify-content: center;
-    margin-left: var(--s1u);
+    gap: var(--s1u);
     padding: 0 var(--s4u);
     border: 0;
     border-radius: var(--r-pill);
@@ -5325,11 +5376,16 @@
       display: none;
     }
 
+    .nara-qsh-toggle {
+      min-height: var(--sz-control-lg);
+    }
+
     .nara-qso {
       min-height: var(--sz-control-lg);
       padding-block: var(--s3u);
     }
 
+    .nara-qsp,
     .nara-qsn {
       min-height: var(--sz-control-lg);
     }
@@ -5341,9 +5397,17 @@
     }
 
     .nara-qsq {
-      margin-inline: var(--s3u);
-      padding-inline: var(--s3u);
-      max-height: min(400px, 46dvh);
+      margin-inline: 0;
+      padding: var(--s1u) var(--s3u) var(--s2_5u);
+      max-height: min(460px, 60dvh);
+    }
+
+    .nara-qsq-cl {
+      padding: 0 var(--s2_5u);
+    }
+
+    .nara-qsh-toggle {
+      min-height: var(--sz-control-lg);
     }
 
     .nara-qso {
@@ -5356,14 +5420,15 @@
     }
 
     .nara-qsi {
-      padding: var(--s2_5u) var(--s3u) var(--s1u);
+      padding: var(--s2u) var(--s2_5u);
     }
 
     .nara-qsi-field {
       min-height: var(--s6u);
-      max-height: min(132px, 24dvh);
+      max-height: min(112px, 22dvh);
     }
 
+    .nara-qsp,
     .nara-qsn {
       min-height: var(--sz-control-lg);
     }
@@ -5392,41 +5457,74 @@
     .nara-qdk[data-question-dock-expanded="true"] .nara-qsq {
       flex: 0 1 auto;
       min-height: 0;
-      max-height: min(208px, calc(100dvh - 156px));
-      padding-top: 0;
-      padding-bottom: var(--s5u);
+      max-height: min(300px, calc(100dvh - 88px));
+      padding-top: var(--s0_5u);
+      padding-bottom: var(--s2u);
     }
 
     .nara-qsl {
-      margin-top: 0;
+      margin-top: var(--s1u);
     }
 
     .nara-qsi {
       flex: none;
-      flex-direction: row;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: var(--s2u);
-      padding: var(--s1u) var(--s2u);
-    }
-
-    .nara-qsi > p {
-      flex: 0 0 100%;
-      order: 3;
-      padding-top: 0;
+      margin-top: var(--s1_5u);
+      padding: var(--s1_5u) var(--s2_5u);
     }
 
     .nara-qsi-field {
-      flex: 1 1 0%;
-      width: 0;
-      min-height: var(--sz-control-lg);
-      max-height: var(--s8u);
-      padding: var(--s2_5u) var(--s2u);
+      min-height: var(--s6u);
+      max-height: min(84px, 22dvh);
     }
 
     .nara-qsi-bar {
       flex: none;
-      margin-top: 0;
+      margin-top: var(--s1_5u);
+    }
+  }
+
+  .nara-qs-response {
+    display: contents;
+  }
+
+  @media (max-height: 520px) {
+    [data-e810-shell="true"]:has([data-question-dock-expanded="true"]) .mobile-bottom-nav {
+      display: none;
+    }
+
+    .nara-qdk[data-question-dock-expanded="true"] .nara-qsi-field {
+      max-height: 2lh;
+    }
+  }
+
+  @media (min-width: 540px) and (max-height: 520px) {
+    [data-e810-shell="true"]:not([data-keyboard-open="true"]) .nara-qsq:has(.nara-qsi) {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-rows: auto minmax(0, 1fr);
+      column-gap: var(--s4u);
+      height: min(260px, 58dvh);
+    }
+
+    [data-e810-shell="true"]:not([data-keyboard-open="true"])
+      .nara-qsq:has(.nara-qsi)
+      .nara-qs-response {
+      display: flex;
+      grid-area: 1 / 2 / -1 / 3;
+      flex-direction: column;
+      min-height: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+
+    .nara-qs-response .nara-qsi-bar {
+      margin-top: auto;
+      padding-top: var(--s1u);
+    }
+
+    .nara-qs-response .nara-qsp,
+    .nara-qs-response .nara-qsn {
+      min-height: var(--sz-control-lg);
     }
   }
 
@@ -5436,10 +5534,9 @@
     }
 
     .nara-qdk[data-question-dock-expanded="true"] .nara-qsq {
-      max-height: min(208px, calc(100dvh - 116px));
+      max-height: min(296px, calc(100dvh - 56px));
     }
 
-    [data-e810-shell="true"]:has([data-question-dock-expanded="true"]) .mobile-bottom-nav,
     [data-e810-shell="true"]:has(
         [data-part="ask"][data-state="waiting"]:not([data-collapsed="true"])
       )
@@ -5704,7 +5801,31 @@
     .nara-qsq {
     flex: 0 1 auto;
     min-height: 0;
-    max-height: max(84px, calc(var(--app-vvh, 100dvh) - 180px));
+    max-height: max(120px, calc(var(--app-vvh, 100dvh) - 64px));
+    overflow-y: auto;
+  }
+
+  [data-e810-shell="true"][data-keyboard-open="true"]
+    .nara-qdk[data-question-dock-expanded="true"]
+    .nara-qsb {
+    flex: none;
+    overflow: visible;
+  }
+
+  [data-e810-shell="true"][data-keyboard-open="true"]
+    .nara-qdk[data-question-dock-expanded="true"]
+    .nara-qsi-field {
+    max-height: min(64px, max(28px, calc(var(--app-vvh, 100dvh) - 180px)));
+  }
+
+  [data-e810-shell="true"][data-keyboard-open="true"]
+    .nara-qdk[data-question-dock-expanded="true"]
+    .nara-qsi-bar {
+    position: sticky;
+    bottom: 0;
+    background: var(--lift);
+    padding-top: var(--s1u);
+    padding-bottom: var(--s1u);
   }
 }
 

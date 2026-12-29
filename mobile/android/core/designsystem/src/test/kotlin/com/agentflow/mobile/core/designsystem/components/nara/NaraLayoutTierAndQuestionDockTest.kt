@@ -274,7 +274,7 @@ class NaraLayoutTierAndQuestionDockTest {
         assertEquals("다음", state.primaryActionLabel)
 
         state = state.stepBy(1).toggleOption("chat").toggleOption("ask")
-        assertEquals("보내기", state.primaryActionLabel)
+        assertEquals("답변 보내기", state.primaryActionLabel)
         val (jumped, prematureOutcome) = state.advanceOrSubmit()
         assertNull(prematureOutcome)
         assertEquals(0, jumped.safeIndex)

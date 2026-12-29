@@ -191,7 +191,7 @@ export function useToggleRightPanel() {
   };
 }
 
-const isShowing = (sessionId: string) => (layout: ReturnType<typeof useLayoutStore.getState>) =>
+export const isShowingSideChatParent = (sessionId: string) => (layout: ReturnType<typeof useLayoutStore.getState>) =>
   layout.activeRightSessionId === sessionId ||
   (layout.sideChat?.parentSessionId === sessionId &&
     layout.sideChat.sessionId === layout.activeRightSessionId);
@@ -209,7 +209,7 @@ export function useSideChatEntry(session: Session): SideChatEntry {
   const capable = isCapabilityAvailable(useCapabilities(), "sessions.side_chat");
   const projectArchived = useProjectArchived(session.projectId);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
-  const onScreen = useLayoutStore(isShowing(session.id));
+  const onScreen = useLayoutStore(isShowingSideChatParent(session.id));
   const openSideChat = useOpenSideChat();
   const reason = useSideChatBlock(session);
   const siblings = useSideChats(session.id);
@@ -233,7 +233,7 @@ export function useSideChatEntry(session: Session): SideChatEntry {
         unused?.id ?? (await client.startSideChat(session.id, turnId ? { turnId } : {})).sessionId;
       if (epoch !== getComposerDraftAuthEpoch()) return;
       if (window.location.pathname !== askedFrom) return;
-      if (isShowing(session.id)(useLayoutStore.getState())) openSideChat(session.id, sessionId);
+      if (isShowingSideChatParent(session.id)(useLayoutStore.getState())) openSideChat(session.id, sessionId);
     },
     onError: (error) =>
       toast.error(t("composer.sideChatStartError"), { description: error.message }),

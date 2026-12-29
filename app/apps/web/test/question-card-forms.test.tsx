@@ -36,8 +36,8 @@ describe("QuestionCard for an MCP server's form", () => {
     const client = createMockClient();
     const respond = vi.spyOn(client, "respond").mockResolvedValue();
     renderWithClient(<QuestionCard item={form} sessionId="s1" />, client);
-    const input = screen.getByPlaceholderText(/정수 입력/);
-    const send = screen.getByRole("button", { name: "보내기" }) as HTMLButtonElement;
+    const input = screen.getByPlaceholderText("기타 답변");
+    const send = screen.getByRole("button", { name: "답변 보내기" }) as HTMLButtonElement;
 
     fireEvent.change(input, { target: { value: "five" } });
     expect(screen.getByText(/정수 형식으로 입력하세요/)).toBeTruthy();
@@ -61,9 +61,9 @@ describe("QuestionCard for an MCP server's form", () => {
     const respond = vi.spyOn(client, "respond");
     const { queryClient } = renderWithClient(<QuestionCard item={form} sessionId="s1" />, client);
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
-    const input = screen.getByPlaceholderText(/정수 입력/) as HTMLInputElement;
+    const input = screen.getByPlaceholderText("기타 답변") as HTMLTextAreaElement;
     const dismiss = screen.getByRole("button", { name: "닫기" }) as HTMLButtonElement;
-    const send = screen.getByRole("button", { name: "보내기" }) as HTMLButtonElement;
+    const send = screen.getByRole("button", { name: "답변 보내기" }) as HTMLButtonElement;
     fireEvent.change(input, { target: { value: "42" } });
 
     act(() => useConnectionStore.setState({ viewOnly: true }));

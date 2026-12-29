@@ -184,16 +184,21 @@ async function assertBorderlessLift(page: Page) {
   expect(style.boxShadow).toBe("none");
   expect(style.outlineStyle).toBe("none");
 
-  const composerBg = await page
-    .getByTestId("question-dock-composer")
-    .evaluate((el) => getComputedStyle(el).backgroundColor);
-  expect(composerBg).not.toBe(style.cardBg);
+  const composer = page.getByTestId("question-dock-composer");
+  if ((await composer.count()) > 0) {
+    const composerBg = await composer.evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(composerBg).not.toBe(style.cardBg);
 
-  const cardBox = await page.getByTestId("nara-question-card").boundingBox();
-  const composerBox = await page.getByTestId("question-dock-composer").boundingBox();
-  expect(cardBox).not.toBeNull();
-  expect(composerBox).not.toBeNull();
-  expect(cardBox!.width).toBeLessThan(composerBox!.width);
+    const cardBox = await page.getByTestId("nara-question-card").boundingBox();
+    const composerBox = await composer.boundingBox();
+    expect(cardBox).not.toBeNull();
+    expect(composerBox).not.toBeNull();
+    if (cardBox && composerBox) {
+      expect(composerBox.x).toBeGreaterThanOrEqual(cardBox.x);
+      expect(composerBox.x + composerBox.width).toBeLessThanOrEqual(cardBox.x + cardBox.width);
+      expect(composerBox.y + composerBox.height).toBeLessThanOrEqual(cardBox.y + cardBox.height);
+    }
+  }
 }
 
 test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", () => {
@@ -467,9 +472,42 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await expect(page.getByTestId("question-dock-header")).toHaveText("질문 2 / 3");
     await page.getByTestId("question-dock-option-0").click();
     await page.getByTestId("question-dock-option-1").click();
+    const followUp = page.getByTestId("question-dual-composer").locator("[data-composer-editor]");
+    const extraText = "두 선택지는 어떻게 다른가요?";
+    const longAnswer = "알림을 요청합니다.\n".repeat(14).trim();
+    await followUp.fill(extraText);
+    await input.fill(longAnswer);
+    await input.blur();
+    for (const [width, height] of [
+      [344, 882],
+      [884, 852],
+      [512, 768],
+      [568, 320],
+      [844, 390],
+      [320, 480],
+      [390, 844],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await expect(input).toHaveValue(longAnswer);
+      await expectComposerValue(followUp, extraText);
+      await expect(page.getByTestId("question-dock-option-1")).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+      const body = page.getByTestId("question-dock-body");
+      await expect.poll(() => body.evaluate((el) => el.clientHeight)).toBeGreaterThanOrEqual(88);
+      await expect(page.getByTestId("question-dock-submit")).toBeInViewport({ ratio: 1 });
+      await expect(followUp).toBeInViewport({ ratio: 1 });
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth - innerWidth),
+      ).toBeLessThanOrEqual(0);
+    }
+    await followUp.fill("");
+    await input.fill("");
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByTestId("question-dock-submit").click();
     await expect(page.getByTestId("question-dock-header")).toHaveText("질문 3 / 3");
-    await expect(page.getByTestId("question-dock-submit")).toHaveText("보내기");
+    await expect(page.getByTestId("question-dock-submit")).toHaveText("답변 보내기");
     await page.getByTestId("question-dock-option-1").click();
     await page.getByTestId("question-dock-submit").click();
 
@@ -550,11 +588,10 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await expect(dock).toHaveAttribute("data-question-via", "respond");
     await expect(page.getByTestId("question-dock-header")).toHaveText("질문");
     await expect(page.getByTestId("question-dock-recommended-0")).toHaveText("추천");
-    await expect(page.getByTestId("question-dock-submit")).toHaveText("보내기");
+    await expect(page.getByTestId("question-dock-submit")).toHaveText("답변 보내기");
     await assertBorderlessLift(page);
 
-    const input = page.getByTestId("question-dock-input");
-    await expect(input).toBeDisabled();
+    await expect(page.getByTestId("question-dock-input")).toHaveCount(0);
 
     await page.getByTestId("question-dock-option-0").click();
     await page.getByTestId("question-dock-submit").click();
@@ -1223,6 +1260,53 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     expect(bubbleMetrics!.tr).toBe(16);
     expect(bubbleMetrics!.br).toBe(16);
     expect(bubbleMetrics!.bl).toBe(16);
+
+    const longSpacelessKo = "가".repeat(360);
+    const longInput = `알림 내역\n${longSpacelessKo}`;
+    await page.setViewportSize({ width: 390, height: 844 });
+    const longSession = await api<{ status: string; sessionId: string }>("POST", "/sessions", {
+      projectId: project.id,
+      provider: "claude",
+      role: "agent",
+      autonomy: "supervised",
+      workspace: "repo_root",
+      purpose: "Verify 390px long spaceless Korean wrap",
+      input: { text: longInput },
+    });
+    expect(longSession.status).toBe("started");
+    await page.goto(`${server.url}/sessions/${longSession.sessionId}`);
+    await expect(page.getByTestId("nara-msg-user-box").first()).toBeVisible();
+
+    const wrapMetrics = await page.evaluate(() => {
+      const box = document.querySelector<HTMLElement>('[data-testid="nara-msg-user-box"]');
+      const parent = box?.parentElement;
+      if (!box || !parent) return null;
+      const boxRect = box.getBoundingClientRect();
+      const parentRect = parent.getBoundingClientRect();
+      const st = getComputedStyle(box);
+      return {
+        left: boxRect.left,
+        right: boxRect.right,
+        width: boxRect.width,
+        parentWidth: parentRect.width,
+        overflowWrap: st.overflowWrap,
+        whiteSpace: st.whiteSpace,
+        text: box.innerText,
+        viewportWidth: document.documentElement.clientWidth,
+        scrollWidth: document.documentElement.scrollWidth,
+      };
+    });
+    expect(wrapMetrics).not.toBeNull();
+    if (wrapMetrics) {
+      expect(wrapMetrics.left).toBeGreaterThanOrEqual(-0.5);
+      expect(wrapMetrics.right).toBeLessThanOrEqual(wrapMetrics.viewportWidth + 0.5);
+      expect(wrapMetrics.width).toBeLessThanOrEqual(wrapMetrics.parentWidth + 1);
+      expect(wrapMetrics.scrollWidth).toBeLessThanOrEqual(wrapMetrics.viewportWidth);
+      expect(wrapMetrics.overflowWrap).toBe("anywhere");
+      expect(wrapMetrics.whiteSpace).toBe("pre-wrap");
+      expect(wrapMetrics.text).toContain("알림 내역\n");
+      expect(wrapMetrics.text).toContain(longSpacelessKo);
+    }
 
     expect(pageErrors).toEqual([]);
   });

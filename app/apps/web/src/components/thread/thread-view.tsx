@@ -1,9 +1,10 @@
-import type {
-  ItemOf,
-  MaterialRef,
-  RuntimeResponse,
-  Session,
-  UserInputInit,
+import {
+  isSideChatSession,
+  type ItemOf,
+  type MaterialRef,
+  type RuntimeResponse,
+  type Session,
+  type UserInputInit,
 } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
@@ -26,6 +27,7 @@ import {
   endQuestionOutcomeCheck,
   endQuestionSubmission,
   formatA2UiMessagesReply,
+  formatQuestionSideChatPrompt,
   fromUserQuestionItem,
   getQuestionExpressRetryId,
   initialSelectionsFromA2Ui,
@@ -54,6 +56,7 @@ import { WorktreeConflictNotice } from "@/components/thread/worktree-conflict-no
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import {
   createClientMessageId,
   shouldPreserveClientMessageIdOnError,
@@ -74,6 +77,8 @@ import {
   useSnapshotData,
   useTranscript,
 } from "@/lib/queries";
+import { isShowingSideChatParent, useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { checksRunning } from "@/lib/transcript/checks";
 import { activeTurn, hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { latestFollowups } from "@/lib/transcript/timeline";
@@ -99,6 +104,156 @@ import { SessionToolApprovalsList } from "./session-tool-approvals";
 import { ThreadHeader } from "./thread-header";
 import { Transcript } from "./transcript";
 import { useSessionFailover } from "./use-session-failover";
+
+function QuestionFollowUpComposer({
+  session,
+  payload,
+  activeStepIndex,
+  running,
+  checking,
+  archived,
+  sessionArchived,
+  extraOptions,
+  beforeSend,
+  onSendSuccess,
+  onSendError,
+  materialRef,
+  checkInterceptSend,
+  onInterceptBlocked,
+  onInterceptSend,
+  interceptSending,
+  deferClearOnIntercept,
+  pinnedBanner,
+}: {
+  session: Session;
+  payload: QuestionDockPayload;
+  activeStepIndex: number;
+  running: boolean;
+  checking: boolean;
+  archived: boolean;
+  sessionArchived: boolean;
+  extraOptions?: React.ReactNode;
+  beforeSend?: (input: UserInputInit) => Promise<boolean>;
+  onSendSuccess?: (projectId: string | null) => void;
+  onSendError?: (error: unknown) => void;
+  materialRef?: MaterialRef | null;
+  checkInterceptSend?: (input: UserInputInit) => HomeProjectInterceptDecision;
+  onInterceptBlocked?: (targetLabel: string, content: string, message: string) => void;
+  onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
+  interceptSending?: boolean;
+  deferClearOnIntercept?: boolean;
+  pinnedBanner?: React.ReactNode;
+}) {
+  const client = useClient();
+  const { lang, t } = useI18n();
+  const sideChatCapable = isCapabilityAvailable(useCapabilities(), "sessions.side_chat");
+  const sideChatEntry = useSideChatEntry(session);
+  const openSideChat = useOpenSideChat();
+  const [sendingSideChat, setSendingSideChat] = useState(false);
+
+  const blockedReason = () => {
+    if (archived || sessionArchived) {
+      return "보관한 대화에서는 추가 질문을 보낼 수 없어요. 작성 중인 글은 그대로 남겼어요.";
+    }
+    if (isSideChatSession(session)) {
+      return t("composer.sideChatNested");
+    }
+    if (!sideChatCapable) {
+      return "현재 연결된 서버에서 읽기 전용 보조 대화를 지원하지 않아 추가 질문을 보낼 수 없어요. 작성 중인 글은 그대로 남겼어요.";
+    }
+    if (sideChatEntry.reason) {
+      return `${sideChatEntry.reason} 작성 중인 글은 그대로 남겼어요.`;
+    }
+    if (!sideChatEntry.available) {
+      return "지금 상태에서는 읽기 전용 보조 대화로 추가 질문을 보낼 수 없어요. 작성 중인 글은 그대로 남겼어요.";
+    }
+    return null;
+  };
+
+  return (
+    <div data-testid="question-dual-composer" className="mt-2">
+      <SessionComposer
+        session={session}
+        questionFollowUp
+        running={running}
+        checking={checking}
+        extraOptions={extraOptions}
+        beforeSend={beforeSend}
+        onSendSuccess={onSendSuccess}
+        onSendError={onSendError}
+        materialRef={materialRef}
+        interceptSending={Boolean(interceptSending || sendingSideChat)}
+        deferClearOnIntercept={deferClearOnIntercept ?? true}
+        checkInterceptSend={(input) => {
+          const callerDecision = checkInterceptSend?.(input);
+          if (callerDecision && callerDecision.kind !== "none") {
+            return callerDecision;
+          }
+          if (input.attachments && input.attachments.length > 0) {
+            return {
+              kind: "blocked",
+              targetLabel: "추가 질문",
+              content: input.text ?? "",
+              message: t("composer.sideChatNoAttachments"),
+            };
+          }
+          if (isClientDisconnected()) {
+            return {
+              kind: "blocked",
+              targetLabel: "추가 질문",
+              content: input.text ?? "",
+              message: offlineActionErrorMessage(lang),
+            };
+          }
+          const reason = blockedReason();
+          if (reason) {
+            return {
+              kind: "blocked",
+              targetLabel: "추가 질문",
+              content: input.text ?? "",
+              message: reason,
+            };
+          }
+          return {
+            kind: "send",
+            targetLabel: "추가 질문",
+            content: input.text ?? "",
+          };
+        }}
+        onInterceptBlocked={(targetLabel, content, message) => {
+          if (onInterceptBlocked) {
+            onInterceptBlocked(targetLabel, content, message);
+            return;
+          }
+          toast.error(message);
+        }}
+        onInterceptSend={async (input) => {
+          const callerDecision = checkInterceptSend?.(input);
+          if (callerDecision?.kind === "send" && onInterceptSend) {
+            return onInterceptSend(input);
+          }
+          const text = (input.text ?? "").trim();
+          if (!text) return;
+          const epoch = getComposerDraftAuthEpoch();
+          const askedFrom = window.location.pathname;
+          const prompt = formatQuestionSideChatPrompt(payload, activeStepIndex, text);
+          setSendingSideChat(true);
+          try {
+            const res = await client.startSideChat(session.id, { question: prompt });
+            if (epoch !== getComposerDraftAuthEpoch()) return;
+            if (window.location.pathname !== askedFrom) return;
+            if (!isShowingSideChatParent(session.id)(useLayoutStore.getState())) return;
+            openSideChat(session.id, res.sessionId);
+            toast.success("원래 질문과 실행을 유지한 채 보조 대화에서 추가 질문에 답해요.");
+          } finally {
+            setSendingSideChat(false);
+          }
+        }}
+        pinnedBanner={pinnedBanner}
+      />
+    </div>
+  );
+}
 
 function SessionCompactionStatusDock({
   session,
@@ -467,6 +622,10 @@ export function ThreadView({
     ReadonlyMap<string, { readonly messageId: string; readonly blockId: string }>
   >(() => new Map());
   const [collapsedDockKey, setCollapsedDockKey] = useState<string | null>(null);
+  const [activeQuestionStep, setActiveQuestionStep] = useState<{
+    readonly key: string;
+    readonly index: number;
+  } | null>(null);
   const [questionError, setQuestionError] = useState<{
     readonly scopeKey: string;
     readonly message: string;
@@ -1038,91 +1197,124 @@ export function ThreadView({
                 </div>
               )}
               {dockedPayload ? (
-                <div className="nara-question-foot">
-                  <NaraQuestionDock
-                    key={activeScopeKey ?? `${dockedPayload.via}:${dockedPayload.id}`}
-                    payload={dockedPayload}
-                    initialSelections={activeExpressQuestion?.initialSelections}
-                    pending={
-                      activeSubmissionPending ||
-                      (stopMutation.isPending &&
-                        stopMutation.variables?.targetSessionId === sessionId &&
-                        stopMutation.variables?.requestId === activeRespondQuestion?.requestId)
-                    }
-                    offline={offline}
-                    disabledReason={readOnlyReason}
-                    errorText={activeQuestionError}
-                    unknownOutcome={isDockUncertain}
-                    checkFirstState={activeCheckFirstState}
-                    checkFirstMessage={activeCheckFirstMessage}
-                    onCheckFirst={() => void handleCheckFirstQuestion()}
-                    onExpandedChange={(expanded) =>
-                      setCollapsedDockKey(expanded ? null : activeDockKey)
-                    }
-                    onCancel={
-                      activeRespondQuestion?.mcpServer && activeScopeKey
-                        ? () => {
-                            if (isDockUncertain || !beginQuestionSubmission(activeScopeKey)) {
-                              return;
+                <>
+                  <div className="nara-question-foot">
+                    <NaraQuestionDock
+                      key={activeScopeKey ?? `${dockedPayload.via}:${dockedPayload.id}`}
+                      payload={dockedPayload}
+                      initialSelections={activeExpressQuestion?.initialSelections}
+                      pending={
+                        activeSubmissionPending ||
+                        (stopMutation.isPending &&
+                          stopMutation.variables?.targetSessionId === sessionId &&
+                          stopMutation.variables?.requestId === activeRespondQuestion?.requestId)
+                      }
+                      offline={offline}
+                      disabledReason={readOnlyReason}
+                      errorText={activeQuestionError}
+                      unknownOutcome={isDockUncertain}
+                      checkFirstState={activeCheckFirstState}
+                      checkFirstMessage={activeCheckFirstMessage}
+                      onCheckFirst={() => void handleCheckFirstQuestion()}
+                      onExpandedChange={(expanded) =>
+                        setCollapsedDockKey(expanded ? null : activeDockKey)
+                      }
+                      onStepChange={(index) =>
+                        setActiveQuestionStep({
+                          key: activeScopeKey ?? `${dockedPayload.via}:${dockedPayload.id}`,
+                          index,
+                        })
+                      }
+                      onCancel={
+                        activeRespondQuestion?.mcpServer && activeScopeKey
+                          ? () => {
+                              if (isDockUncertain || !beginQuestionSubmission(activeScopeKey)) {
+                                return;
+                              }
+                              respondMutation.mutate({
+                                targetSessionId: sessionId,
+                                targetScopeKey: activeScopeKey,
+                                requestId: activeRespondQuestion.requestId,
+                                response: { kind: "cancel" },
+                              });
                             }
-                            respondMutation.mutate({
-                              targetSessionId: sessionId,
-                              targetScopeKey: activeScopeKey,
-                              requestId: activeRespondQuestion.requestId,
-                              response: { kind: "cancel" },
-                            });
-                          }
-                        : undefined
-                    }
-                    onStop={
-                      activeRespondQuestion
-                        ? () => {
-                            if (isDockUncertain) return;
-                            stopMutation.mutate({
-                              targetSessionId: sessionId,
-                              requestId: activeRespondQuestion.requestId,
-                            });
-                          }
-                        : undefined
-                    }
-                    onSubmit={(answers) => {
-                      if (!activeScopeKey || isDockUncertain) return;
-                      if (activeRespondQuestion) {
-                        if (!beginQuestionSubmission(activeScopeKey)) return;
-                        respondMutation.mutate({
-                          targetSessionId: sessionId,
-                          targetScopeKey: activeScopeKey,
-                          requestId: activeRespondQuestion.requestId,
-                          response: { kind: "answer", answers },
-                        });
-                        return;
+                          : undefined
                       }
-                      if (activeExpressQuestion) {
-                        const text = formatA2UiMessagesReply(
-                          activeExpressQuestion.payload,
-                          answers,
-                        );
-                        if (!text.trim()) return;
-                        if (!beginQuestionSubmission(activeScopeKey)) return;
-                        const prev = getQuestionExpressRetryId(activeScopeKey);
-                        const clientMessageId =
-                          prev && prev.text === text
-                            ? prev.clientMessageId
-                            : createClientMessageId();
-                        setQuestionExpressRetryId(activeScopeKey, { text, clientMessageId });
-                        expressReplyMutation.mutate({
-                          targetSessionId: sessionId,
-                          targetScopeKey: activeScopeKey,
-                          dockKey: activeExpressQuestion.dockKey,
-                          messageId: activeExpressQuestion.messageId,
-                          blockId: activeExpressQuestion.blockId,
-                          text,
-                          clientMessageId,
-                        });
+                      onStop={
+                        activeRespondQuestion
+                          ? () => {
+                              if (isDockUncertain) return;
+                              stopMutation.mutate({
+                                targetSessionId: sessionId,
+                                requestId: activeRespondQuestion.requestId,
+                              });
+                            }
+                          : undefined
                       }
-                    }}
+                      onSubmit={(answers) => {
+                        if (!activeScopeKey || isDockUncertain) return;
+                        if (activeRespondQuestion) {
+                          if (!beginQuestionSubmission(activeScopeKey)) return;
+                          respondMutation.mutate({
+                            targetSessionId: sessionId,
+                            targetScopeKey: activeScopeKey,
+                            requestId: activeRespondQuestion.requestId,
+                            response: { kind: "answer", answers },
+                          });
+                          return;
+                        }
+                        if (activeExpressQuestion) {
+                          const text = formatA2UiMessagesReply(
+                            activeExpressQuestion.payload,
+                            answers,
+                          );
+                          if (!text.trim()) return;
+                          if (!beginQuestionSubmission(activeScopeKey)) return;
+                          const prev = getQuestionExpressRetryId(activeScopeKey);
+                          const clientMessageId =
+                            prev && prev.text === text
+                              ? prev.clientMessageId
+                              : createClientMessageId();
+                          setQuestionExpressRetryId(activeScopeKey, { text, clientMessageId });
+                          expressReplyMutation.mutate({
+                            targetSessionId: sessionId,
+                            targetScopeKey: activeScopeKey,
+                            dockKey: activeExpressQuestion.dockKey,
+                            messageId: activeExpressQuestion.messageId,
+                            blockId: activeExpressQuestion.blockId,
+                            text,
+                            clientMessageId,
+                          });
+                        }
+                      }}
+                    />
+                  </div>
+                  <QuestionFollowUpComposer
+                    session={session}
+                    payload={dockedPayload}
+                    activeStepIndex={
+                      activeQuestionStep?.key ===
+                      (activeScopeKey ?? `${dockedPayload.via}:${dockedPayload.id}`)
+                        ? activeQuestionStep.index
+                        : 0
+                    }
+                    running={running}
+                    checking={checking}
+                    archived={archived}
+                    sessionArchived={sessionArchived}
+                    extraOptions={composerExtraOptions}
+                    beforeSend={beforeSend}
+                    onSendSuccess={onSendSuccess}
+                    onSendError={onSendError}
+                    materialRef={materialRef}
+                    checkInterceptSend={checkInterceptSend}
+                    onInterceptBlocked={onInterceptBlocked}
+                    onInterceptSend={onInterceptSend}
+                    interceptSending={interceptSending}
+                    deferClearOnIntercept={deferClearOnIntercept}
+                    pinnedBanner={pinnedBanner}
                   />
-                </div>
+                </>
               ) : (
                 <SessionComposer
                   session={session}

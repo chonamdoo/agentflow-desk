@@ -29,6 +29,8 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import com.agentflow.mobile.core.designsystem.components.DsCheckbox
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
@@ -226,11 +228,12 @@ private fun SessionQuestionInput(
         OutlinedTextField(
             value = text,
             onValueChange = onType,
-            label = { Text(if (question.options.isEmpty()) "답변 입력" else "직접 입력") },
+            placeholder = { Text("기타 답변") },
             enabled = enabled,
-            maxLines = 3,
+            maxLines = 4,
             modifier = Modifier
                 .fillMaxWidth()
+                .semantics { contentDescription = "기타 답변" }
                 .onFocusChanged { onTypingChange(it.isFocused) }
                 .testTag("session-question-text-$requestId-${question.id}"),
         )

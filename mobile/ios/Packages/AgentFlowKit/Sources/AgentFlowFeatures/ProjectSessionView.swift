@@ -270,6 +270,7 @@ public struct ProjectSessionView: View {
     @State private var questionDockStates: [NaraQuestionDockKey: NaraQuestionDockState] = [:]
     @State private var lastActiveDockKey: NaraQuestionDockKey?
     @State private var sessionViewportHeight: CGFloat = 0
+    @State private var composerBarHeight: CGFloat = 0
     @State private var workItemsRefreshToken: UInt64 = 0
     @State private var showRecallSearch = false
     @State private var activeRecallSheetId: String?
@@ -279,6 +280,7 @@ public struct ProjectSessionView: View {
     @State private var sideChatQuestionDraft = ""
     @State private var isCreatingSideChat = false
     @State private var sideChatError: String?
+    @State private var questionFollowUpNotice: String?
     @State private var sideChatRequestGeneration: UInt64 = 0
     @State private var isForwardingToPm = false
     @State private var pmForwardGeneration: UInt64 = 0
@@ -865,6 +867,11 @@ public struct ProjectSessionView: View {
                         .accessibilityIdentifier("live-surface-session-notice")
                     }
                 }
+                let dockViewportHeight: CGFloat = {
+                    guard sessionViewportHeight > 0 else { return 0 }
+                    let reserved = composerBarHeight > 0 ? composerBarHeight : AgentFlowComponentSize.composerMinHeight
+                    return max(0, sessionViewportHeight - reserved)
+                }()
                 let dockStopAction: (() -> Void)? = (canCompose && !disconnected && !state.accessState.isUnavailable && !state.isInterrupting && isTurnInFlight) ? {
                     requestStopConfirmation(isTurnInFlight: true)
                 } : nil
@@ -890,7 +897,7 @@ public struct ProjectSessionView: View {
                         ),
                         dockState: questionDockBinding(for: respondKey),
                         isCompactLandscape: isCompactLandscape,
-                        viewportHeight: sessionViewportHeight,
+                        viewportHeight: dockViewportHeight,
                         isStopping: state.isInterrupting,
                         onStop: dockStopAction,
                         send: { store.send($0) }
@@ -931,7 +938,7 @@ public struct ProjectSessionView: View {
                         isStopping: state.isInterrupting,
                         blockedReason: a2uiBlockedReason,
                         isCompactLandscape: isCompactLandscape,
-                        viewportHeight: sessionViewportHeight,
+                        viewportHeight: dockViewportHeight,
                         onSubmit: { result in
                             guard case .submitMessages(let text) = result, !a2uiSendLocked, !a2uiEditLocked else { return }
                             pendingChoiceDockKey = a2uiKey
@@ -943,13 +950,28 @@ public struct ProjectSessionView: View {
                     .frame(maxWidth: layoutTier == .phone ? .infinity : AgentFlowComponentSize.composerMaxWidth)
                     .frame(maxWidth: .infinity)
                     .hidesScrollToEndPill(id: "a2ui-question-\(dockedA2Ui.messageId)-\(dockedA2Ui.payload.id)", while: isDockExpanded)
-                } else {
-                    composerBar(state: state, disconnected: disconnected, palette: palette)
+                }
+                let activeDockPayload: NaraQuestionDockPayload? = dockedRespond.map(NaraQuestionDockPayload.from(userQuestion:))
+                    ?? dockedA2Ui?.payload
+                composerBar(
+                    state: state,
+                    disconnected: disconnected,
+                    palette: palette,
+                    activeDockPayload: activeDockPayload,
+                    activeDockKey: activeDockKey
+                )
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    if abs(composerBarHeight - height) > 0.5 {
+                        composerBarHeight = height
+                    }
                 }
             }
             .preference(key: NaraExpandedQuestionDockPreferenceKey.self, value: activeDockKey != nil && isDockExpanded)
             .onChange(of: activeDockKey, initial: true) { _, nextKey in
-                captureComposerDraft(for: nextKey)
+                if nextKey != lastActiveDockKey {
+                    lastActiveDockKey = nextKey
+                    questionFollowUpNotice = nil
+                }
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sessionViewportHeight = $0 }
@@ -3014,7 +3036,13 @@ public struct ProjectSessionView: View {
     }
 
     @ViewBuilder
-    private func composerBar(state: ProjectSessionState, disconnected: Bool, palette: AgentFlowPalette) -> some View {
+    private func composerBar(
+        state: ProjectSessionState,
+        disconnected: Bool,
+        palette: AgentFlowPalette,
+        activeDockPayload: NaraQuestionDockPayload? = nil,
+        activeDockKey: NaraQuestionDockKey? = nil
+    ) -> some View {
         let disconnected = isDisconnected(state: state)
         let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         let canSend = canCompose && !disconnected && !state.accessState.isUnavailable && !state.isSendBusy && (!trimmed.isEmpty || !state.attachments.isEmpty)
@@ -3155,6 +3183,14 @@ public struct ProjectSessionView: View {
                         }
                     )
                 }
+                if let questionFollowUpNotice, activeDockPayload != nil {
+                    Text(questionFollowUpNotice)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.needs)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .accessibilityIdentifier("project-composer-followup-notice")
+                }
                 if disconnected {
                     Text("글은 남겨 두고, 이어지면 보낼 수 있어요")
                         .font(AgentFlowFont.xxs)
@@ -3166,7 +3202,12 @@ public struct ProjectSessionView: View {
                 UnifiedChatComposer(
                     text: Binding(
                         get: { state.composerText },
-                        set: { store.send(.updateComposer($0)) }
+                        set: {
+                            if questionFollowUpNotice != nil {
+                                questionFollowUpNotice = nil
+                            }
+                            store.send(.updateComposer($0))
+                        }
                     ),
                     voiceContext: [sessionId, state.sessionId, projectId, hostId],
                     placeholder: Self.composerPlaceholder(projectId: sessionProjectId),
@@ -3213,6 +3254,91 @@ public struct ProjectSessionView: View {
                     onSubmit: {
                         guard canSend, !isVerifyingQuotes else { return }
                         composerFocused = false
+                        if let activeDockPayload {
+                            let trimmedFollowUp = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmedFollowUp.isEmpty else {
+                                questionFollowUpNotice = "추가 질문을 입력해 주세요."
+                                return
+                            }
+                            guard state.attachments.isEmpty else {
+                                questionFollowUpNotice = "추가 질문에는 첨부 파일을 붙일 수 없어요. 첨부를 빼고 다시 보내 주세요."
+                                return
+                            }
+                            guard state.attachedQuotes.isEmpty else {
+                                questionFollowUpNotice = "추가 질문에는 인용을 붙일 수 없어요. 인용을 빼고 다시 보내 주세요."
+                                return
+                            }
+                            let liveSession = store.state.session ?? cachedSession
+                            let liveDisconnected = isDisconnected(state: store.state)
+                            let liveWritable = canCompose && !liveDisconnected && liveSession?.isArchived != true
+                            let liveCapabilities = projectsStore?.state.serverCapabilities
+                            guard Self.canOpenSideChat(
+                                writable: liveWritable,
+                                hasProjectRepository: projectRepository != nil,
+                                session: liveSession,
+                                capabilities: liveCapabilities,
+                                providers: providers
+                            ), let projectRepository else {
+                                questionFollowUpNotice = Self.sideChatUnavailableReason(
+                                    writable: liveWritable,
+                                    hasProjectRepository: projectRepository != nil,
+                                    session: liveSession,
+                                    capabilities: liveCapabilities,
+                                    providers: providers
+                                ) ?? "읽기 전용 보조 대화를 시작할 수 없어 글을 그대로 보존했어요."
+                                return
+                            }
+                            guard !isCreatingSideChat else { return }
+                            let stepIndex = activeDockKey.map { questionDockStates[$0]?.clampedStepIndex(in: activeDockPayload) ?? 0 } ?? 0
+                            let prompt = activeDockPayload.formatSideChatFollowUp(questionIndex: stepIndex, followUpText: trimmedFollowUp)
+                            sideChatRequestGeneration &+= 1
+                            let requestContext = SideActionRequestContext(
+                                generation: sideChatRequestGeneration,
+                                sessionId: currentEffectiveSessionId,
+                                hostId: currentEffectiveHostId,
+                                authContextKey: currentEffectiveAuthContextKey,
+                                targetId: nil
+                            )
+                            isCreatingSideChat = true
+                            questionFollowUpNotice = nil
+                            Task {
+                                defer {
+                                    if sideChatRequestGeneration == requestContext.generation {
+                                        isCreatingSideChat = false
+                                    }
+                                }
+                                do {
+                                    let created = try await projectRepository.createSideChat(
+                                        sessionId: requestContext.sessionId,
+                                        turnId: nil,
+                                        question: prompt
+                                    )
+                                    guard requestContext.matches(
+                                        currentGeneration: sideChatRequestGeneration,
+                                        currentSessionId: currentEffectiveSessionId,
+                                        currentHostId: currentEffectiveHostId,
+                                        currentAuthContextKey: currentEffectiveAuthContextKey,
+                                        currentTargetId: nil,
+                                        isDisconnected: isDisconnected(state: store.state),
+                                        requiresRepair: connectionStore?.state.requiresRepair == true
+                                    ) else { return }
+                                    store.send(.updateComposer(""))
+                                    onOpenSideChat?(created)
+                                } catch {
+                                    guard requestContext.matches(
+                                        currentGeneration: sideChatRequestGeneration,
+                                        currentSessionId: currentEffectiveSessionId,
+                                        currentHostId: currentEffectiveHostId,
+                                        currentAuthContextKey: currentEffectiveAuthContextKey,
+                                        currentTargetId: nil,
+                                        isDisconnected: isDisconnected(state: store.state),
+                                        requiresRepair: connectionStore?.state.requiresRepair == true
+                                    ) else { return }
+                                    questionFollowUpNotice = UserFacingCopy.errorMessageKo(error)
+                                }
+                            }
+                            return
+                        }
                         if state.attachedQuotes.isEmpty {
                             store.send(.sendMessage)
                             return

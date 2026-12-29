@@ -81,6 +81,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionClosed
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDock
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDockState
+import com.agentflow.mobile.core.designsystem.components.nara.formatQuestionSideChatPrompt
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
@@ -106,6 +107,7 @@ import com.agentflow.mobile.core.designsystem.components.WorkingElapsedFormatter
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComposerMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -1204,6 +1206,9 @@ fun ProjectSessionScreen(
         if (useLegacyChip) {
             liveSurfaceChipSlot?.invoke()
         }
+        var questionFollowUpNotice by remember(state.sessionId, activeDockState?.source?.key) {
+            mutableStateOf<String?>(null)
+        }
         if (canShowQuestionDock) {
             val dockSource = activeDockState.source
             val dockDisabledReason = resolveQuestionDockDisabledReason(
@@ -1227,6 +1232,26 @@ fun ProjectSessionScreen(
             val dockIsSending = when (dockSource.via) {
                 NaraQuestionVia.RESPOND -> dockSource.requestId?.let { it in parityState.answeringRequestIds } ?: false
                 NaraQuestionVia.MESSAGES -> state.isSending && pendingExpressSubmit?.first == dockSource.expressKey
+            }
+            val showsDualComposer = !state.isDeleted && (lockReason == null || composerStays)
+            val useCompactDualComposerPad = showsDualComposer &&
+                bodyAvailableHeight <= NaraQuestionDockMetrics.compactLandscapeMaxHeight
+            val composerReserve = if (showsDualComposer) {
+                if (useCompactDualComposerPad) {
+                    AgentFlowComposerMetrics.compactMinHeight + AgentFlowSpacing.s1u * 2
+                } else {
+                    AgentFlowComposerMetrics.compactMinHeight +
+                        AgentFlowComposerMetrics.topGap +
+                        AgentFlowComposerMetrics.bottomGap
+                }
+            } else {
+                AgentFlowSpacing.zero
+            }
+            val dockAvailableHeight = if (showsDualComposer) {
+                (bodyAvailableHeight - composerReserve)
+                    .coerceAtLeast(NaraQuestionDockMetrics.collapsedBarMinHeight)
+            } else {
+                bodyAvailableHeight
             }
             NaraQuestionDock(
                 state = activeDockState,
@@ -1255,7 +1280,7 @@ fun ProjectSessionScreen(
                         }
                     }
                 },
-                availableHeight = bodyAvailableHeight,
+                availableHeight = dockAvailableHeight,
                 isPhone = isPhoneFrame,
                 enabled = !state.isDeleted && session?.isArchived != true,
                 offline = effectiveOffline,
@@ -1263,8 +1288,10 @@ fun ProjectSessionScreen(
                 disabledReason = dockDisabledReason,
                 errorMessage = dockErrorMessage,
                 onStop = if (dockSource.via == NaraQuestionVia.RESPOND && canInterrupt) openInterruptAlert else null,
+                applyNavigationBarsPadding = !showsDualComposer,
             )
-        } else if (state.isDeleted) {
+        }
+        if (state.isDeleted) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1347,6 +1374,16 @@ fun ProjectSessionScreen(
                 state.recall.sendBlockReason != null ||
                 state.recall.isVerifyingForSend
             val starterNoticeBanner: (@Composable () -> Unit)? = when {
+                questionFollowUpNotice != null -> {
+                    {
+                        NoticeBox(
+                            title = "추가 질문을 보내지 못했어요",
+                            body = questionFollowUpNotice.orEmpty(),
+                            tone = NoticeTone.WARN,
+                            modifier = Modifier.testTag("question-followup-blocked-notice"),
+                        )
+                    }
+                }
                 state.starter.sendBlockNotice != null -> {
                     {
                         NoticeBox(
@@ -1425,8 +1462,34 @@ fun ProjectSessionScreen(
                 },
                 canSend = lockReason == null && !composerBusy && (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
                 isSending = composerBusy,
-                onEdit = onEditInput,
-                onSend = onSendMessage,
+                onEdit = { next ->
+                    if (questionFollowUpNotice != null) questionFollowUpNotice = null
+                    onEditInput(next)
+                },
+                onSend = {
+                    if (canShowQuestionDock && activeDockState != null) {
+                        val trimmedFollowUp = state.inputText.trim()
+                        val blockReason = when {
+                            trimmedFollowUp.isEmpty() -> "추가 질문을 입력해 주세요."
+                            state.attachments.isNotEmpty() -> "추가 질문에는 첨부 파일을 붙일 수 없어요. 첨부를 빼고 다시 보내 주세요."
+                            effectiveOffline -> "오프라인이라 추가 질문을 보낼 수 없어요. 연결되면 다시 보내 주세요."
+                            session?.isSideChat == true -> "이미 곁가지 대화에서는 다시 곁가지 질문을 시작할 수 없어요."
+                            lockReason == ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 추가 질문을 보낼 수 없어요."
+                            lockReason != null -> projectSessionLockNoticeText(lockReason)
+                            !sideChatAvailable -> "현재 연결된 서버에서 읽기 전용 보조 대화(side_chat)를 지원하지 않아요. 글은 그대로 보존했어요."
+                            !providerSupportsReadOnly -> "이 AI는 읽기 전용 모드를 지원하지 않아 추가 질문을 보낼 수 없어요. 글은 그대로 보존했어요."
+                            else -> null
+                        }
+                        if (blockReason != null) {
+                            questionFollowUpNotice = blockReason
+                        } else {
+                            questionFollowUpNotice = null
+                            onOpenSideChat(formatQuestionSideChatPrompt(activeDockState, trimmedFollowUp))
+                        }
+                    } else {
+                        onSendMessage()
+                    }
+                },
                 isRunning = isTurnActive,
                 isStopping = state.isInterrupting,
                 onStop = if (canInterrupt) openInterruptAlert else null,
@@ -1487,6 +1550,8 @@ fun ProjectSessionScreen(
                 directoryTarget = state.sessionId.trim().takeIf { it.isNotEmpty() }?.let { ComposerDirectoryTarget.Session(it) },
                 directoryProvider = ComposerDirectoryTarget.normalizeProviderId(state.selectedModel?.provider)
                     ?: ComposerDirectoryTarget.normalizeProviderId(session?.provider),
+                compactVerticalPadding = canShowQuestionDock &&
+                    bodyAvailableHeight <= NaraQuestionDockMetrics.compactLandscapeMaxHeight,
             )
             if (showAttachmentSheet) {
                 val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true && !state.isDeleted

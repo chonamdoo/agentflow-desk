@@ -171,9 +171,9 @@ class UnifiedChatComposerReplySpecTest {
         val other = MutableStateFlow(Loadable.Loaded(listOf(local.copy(remainingPercent = 91))))
         composeRule.setContent {
             AgentFlowTheme(darkTheme = true) {
-                SubscriptionLinks(MobileMenuActions(active, {}, {}, {}, {}, {}, {}, {}) {
+                SubscriptionLinks(MobileMenuActions(active, {}, {}, {}, {}, {}, {}, {}, readLimits = {
                     if (it == host) rows else other
-                }) {}
+                })) {}
             }
         }
         composeRule.onNodeWithText("Future · 기본 연결").performClick()

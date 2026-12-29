@@ -7824,6 +7824,7 @@ fn measure_nara_question_dock_and_fold(
             show_numeric_shortcuts: true,
             scroll_handle: &scroll,
             card_focus_handle: None,
+            input_focus_handle: None,
             composer_input_slot: div()
                 .w_full()
                 .h(px(28.0))
@@ -7883,7 +7884,12 @@ fn measure_nara_question_dock_and_fold(
                     "nara qdock {theme:?} {label}: max_body {max_body:.1} > 480.0 cap"
                 ));
             }
-            if px_f(bounds.size.height) > max_body + 240.0 + EPS {
+            if px_f(bounds.size.height)
+                > max_body
+                    + crate::theme::nara_layout::QUESTION_DOCK_HEADER_RESERVE_PX
+                    + crate::theme::nara_layout::QUESTION_DOCK_INPUT_MAX_HEIGHT_PX
+                    + EPS
+            {
                 failures.push(format!(
                     "nara qdock {theme:?} {label}: total dock height {:.1} exceeded scroll cap budget",
                     px_f(bounds.size.height)
@@ -7891,31 +7897,18 @@ fn measure_nara_question_dock_and_fold(
             }
         }
         let parts = parts_capture.borrow();
-        if parts.len() < 2 {
+        if parts.len() != 1 {
             failures.push(format!(
-                "nara qdock {theme:?} {label}: expected card and composer children, got {}",
+                "nara qdock {theme:?} {label}: expected single unified card child, got {}",
                 parts.len()
             ));
         } else {
             let card_b = parts[0];
-            let composer_b = parts[1];
-            let left_inset = px_f(card_b.origin.x) - px_f(composer_b.origin.x);
-            let right_inset = (px_f(composer_b.origin.x) + px_f(composer_b.size.width))
-                - (px_f(card_b.origin.x) + px_f(card_b.size.width));
-            let expected_inset = crate::theme::nara_layout::QUESTION_DOCK_SIDE_INSET_PX;
-            if (left_inset - expected_inset).abs() > EPS
-                || (right_inset - expected_inset).abs() > EPS
-                || (left_inset - right_inset).abs() > EPS
-            {
+            if (px_f(card_b.size.width) - dock_w).abs() > EPS {
                 failures.push(format!(
-                    "nara qdock {theme:?} {label}: rendered horizontal insets left={left_inset:.1} right={right_inset:.1} expected={expected_inset:.1}"
-                ));
-            }
-            if px_f(card_b.size.width) + EPS >= px_f(composer_b.size.width) {
-                failures.push(format!(
-                    "nara qdock {theme:?} {label}: card width {:.1} not inset from composer width {:.1}",
+                    "nara qdock {theme:?} {label}: unified card width {:.1} != dock width {:.1}",
                     px_f(card_b.size.width),
-                    px_f(composer_b.size.width)
+                    dock_w
                 ));
             }
         }

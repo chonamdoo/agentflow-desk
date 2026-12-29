@@ -90,11 +90,14 @@ export function NaraMsg({
         data-part="msg"
         data-sender="user"
         data-state={state}
-        className={cn("ml-auto flex max-w-[min(78%,528px)] flex-col items-end gap-1.5", className)}
+        className={cn(
+          "ml-auto flex w-full min-w-0 max-w-[min(78%,528px)] flex-col items-end gap-1.5",
+          className,
+        )}
       >
         <div
           data-testid="nara-msg-user-box"
-          className="rounded-[var(--r-lg)] border-0 bg-[var(--s2)] px-4 py-3 text-[length:var(--t-message)] leading-[var(--lh-message)] text-[var(--fg)] shadow-none"
+          className="min-w-0 max-w-full rounded-[var(--r-lg)] border-0 bg-[var(--s2)] px-4 py-3 text-[length:var(--t-message)] leading-[var(--lh-message)] text-[var(--fg)] shadow-none whitespace-pre-wrap [overflow-wrap:anywhere]"
         >
           {content}
           {attachments && <div className="mt-2">{attachments}</div>}

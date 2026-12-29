@@ -320,7 +320,9 @@ export function countUnansweredQuestions(
   freeTextMap: QuestionTextMap,
 ): number {
   return payload.questions.filter(
-    (q) => effectiveQuestionAnswer(q, readOwn(selectedMap, q.id), readOwn(freeTextMap, q.id)).length === 0,
+    (q) =>
+      effectiveQuestionAnswer(q, readOwn(selectedMap, q.id), readOwn(freeTextMap, q.id)).length ===
+      0,
   ).length;
 }
 
@@ -330,7 +332,9 @@ export function findFirstUnansweredIndex(
   freeTextMap: QuestionTextMap,
 ): number {
   return payload.questions.findIndex(
-    (q) => effectiveQuestionAnswer(q, readOwn(selectedMap, q.id), readOwn(freeTextMap, q.id)).length === 0,
+    (q) =>
+      effectiveQuestionAnswer(q, readOwn(selectedMap, q.id), readOwn(freeTextMap, q.id)).length ===
+      0,
   );
 }
 
@@ -362,10 +366,28 @@ export function formatA2UiMessagesReply(
   return [payload.title, ...lines].filter(Boolean).join("\n");
 }
 
-export function matchesA2UiExpressReply(
+export function formatQuestionSideChatPrompt(
   payload: QuestionDockPayload,
-  userText: string,
-): boolean {
+  questionIndex: number,
+  followUpText: string,
+): string {
+  const safeIndex = Math.min(Math.max(questionIndex, 0), Math.max(payload.questions.length - 1, 0));
+  const question = payload.questions[safeIndex];
+  const lines: string[] = ["[원래 질문]"];
+  if (payload.title?.trim()) {
+    lines.push(payload.title.trim());
+  }
+  if (question) {
+    lines.push(question.question);
+    if (question.options.length > 0) {
+      lines.push(`선택지: ${question.options.map((opt) => opt.label).join(", ")}`);
+    }
+  }
+  lines.push("", "[추가 질문]", followUpText.trim());
+  return lines.join("\n");
+}
+
+export function matchesA2UiExpressReply(payload: QuestionDockPayload, userText: string): boolean {
   const normalized = userText.replace(/\r\n/g, "\n").trim();
   if (!normalized || payload.questions.length === 0) return false;
   const lines = normalized.split("\n");

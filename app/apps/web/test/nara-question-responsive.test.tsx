@@ -15,6 +15,7 @@ import {
   decisionBlockKey,
   effectiveQuestionAnswer,
   formatA2UiMessagesReply,
+  formatQuestionSideChatPrompt,
   fromUserQuestionItem,
   initialSelectionsFromA2Ui,
   matchesA2UiExpressReply,
@@ -278,10 +279,11 @@ describe("question-dock-model", () => {
 
   it("matches only structured Express replies and ignores unrelated user messages", () => {
     const parsed = parseA2UiExpressQuestionCard(FLAT_MULTI_EXPRESS)!;
-    const reply = formatA2UiMessagesReply(
-      parsed,
-      { order: ["web"], screens: ["chat", "ask"], when: ["all"] },
-    );
+    const reply = formatA2UiMessagesReply(parsed, {
+      order: ["web"],
+      screens: ["chat", "ask"],
+      when: ["all"],
+    });
     expect(matchesA2UiExpressReply(parsed, reply)).toBe(true);
     expect(
       matchesA2UiExpressReply(
@@ -332,20 +334,26 @@ describe("question-dock-model", () => {
     expect(
       shouldHandleQuestionShortcut({ key: "1", target: { tagName: "TEXTAREA" } }, baseCtx),
     ).toBe(false);
-    expect(
-      shouldHandleQuestionShortcut({ key: "2", target: { tagName: "INPUT" } }, baseCtx),
-    ).toBe(false);
+    expect(shouldHandleQuestionShortcut({ key: "2", target: { tagName: "INPUT" } }, baseCtx)).toBe(
+      false,
+    );
     expect(
       shouldHandleQuestionShortcut({ key: "1", target: { isContentEditable: true } }, baseCtx),
     ).toBe(false);
     expect(
       shouldHandleQuestionShortcut(
-        { key: "2", target: { tagName: "SPAN", closest: (s) => (s.includes("contenteditable") ? {} : null) } },
+        {
+          key: "2",
+          target: { tagName: "SPAN", closest: (s) => (s.includes("contenteditable") ? {} : null) },
+        },
         baseCtx,
       ),
     ).toBe(false);
     expect(
-      shouldHandleQuestionShortcut({ key: "1" }, { ...baseCtx, activeElement: { tagName: "TEXTAREA" } }),
+      shouldHandleQuestionShortcut(
+        { key: "1" },
+        { ...baseCtx, activeElement: { tagName: "TEXTAREA" } },
+      ),
     ).toBe(false);
     expect(shouldHandleQuestionShortcut({ key: "1" }, { ...baseCtx, isCoarsePointer: true })).toBe(
       false,
@@ -422,7 +430,7 @@ describe("NaraQuestionDock interaction", () => {
     fireEvent.click(screen.getByTestId("question-dock-submit"));
 
     expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 3 / 3");
-    expect(screen.getByTestId("question-dock-submit").textContent).toBe("보내기");
+    expect(screen.getByTestId("question-dock-submit").textContent).toBe("답변 보내기");
     fireEvent.click(screen.getByTestId("question-dock-option-1"));
     fireEvent.click(screen.getByTestId("question-dock-submit"));
 
@@ -431,6 +439,133 @@ describe("NaraQuestionDock interaction", () => {
       screens: ["chat", "ask"],
       when: ["all"],
     });
+  });
+
+  it("renders header number/mode/collapse only, placeholder-only '기타 답변' input inside one card, footer prev hidden on first step, and hides input when free text is disallowed", () => {
+    const payload = parseA2UiExpressQuestionCard(FLAT_MULTI_EXPRESS)!;
+    const onSubmit = vi.fn();
+    render(<NaraQuestionDock payload={payload} onSubmit={onSubmit} />);
+
+    const card = screen.getByTestId("nara-question-card");
+    expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 1 / 3");
+    expect(screen.getByTestId("question-dock-selection-mode").textContent).toBe("하나 선택");
+    expect(screen.getByTestId("question-dock-toggle").getAttribute("aria-label")).toBe(
+      "질문 1 / 3, 하나 선택, 접기",
+    );
+    expect(screen.queryByTestId("question-dock-prev")).toBeNull();
+    expect(screen.queryByTestId("question-dock-next")).toBeNull();
+    expect(screen.queryByTestId("question-dock-other-label")).toBeNull();
+
+    const input = screen.getByTestId("question-dock-input") as HTMLTextAreaElement;
+    expect(card.contains(input)).toBe(true);
+    expect(input.getAttribute("placeholder")).toBe("기타 답변");
+    expect(input.getAttribute("aria-label")).toBe("기타 답변");
+
+    fireEvent.change(input, { target: { value: "첫째 줄\n둘째 줄" } });
+    expect(input.getAttribute("aria-label")).toBe("기타 답변");
+    expect(screen.getByTestId("question-dock-other-hint").textContent).toBe("입력한 답만 사용");
+    expect(screen.getByTestId("question-dock-option-0").getAttribute("data-dim")).toBe("true");
+
+    fireEvent.click(screen.getByTestId("question-dock-submit"));
+    expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 2 / 3");
+    expect(screen.getByTestId("question-dock-selection-mode").textContent).toBe("여러 개 선택");
+    expect(screen.getByTestId("question-dock-input")).not.toBe(input);
+    const prev = screen.getByTestId("question-dock-prev");
+    expect(card.contains(prev)).toBe(true);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    fireEvent.click(prev);
+    expect((screen.getByTestId("question-dock-input") as HTMLTextAreaElement).value).toBe(
+      "첫째 줄\n둘째 줄",
+    );
+    fireEvent.click(screen.getByTestId("question-dock-toggle"));
+    expect(screen.queryByTestId("question-dock-input")).toBeNull();
+    expect(screen.queryByTestId("question-dock-submit")).toBeNull();
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("question-dock-toggle"));
+    expect((screen.getByTestId("question-dock-input") as HTMLTextAreaElement).value).toBe(
+      "첫째 줄\n둘째 줄",
+    );
+
+    const noFreeTextPayload = {
+      ...payload,
+      questions: [{ ...payload.questions[0]!, allowFreeText: false }],
+    };
+    const second = render(<NaraQuestionDock payload={noFreeTextPayload} onSubmit={vi.fn()} />);
+    expect(second.container.querySelector('[data-testid="question-dock-input"]')).toBeNull();
+
+    const failedRender = render(
+      <NaraQuestionDock payload={payload} errorText="전송 실패" onSubmit={vi.fn()} />,
+    );
+    const failedToggle = failedRender.getAllByTestId("question-dock-toggle").at(-1)!;
+    fireEvent.click(failedToggle);
+    expect(failedRender.getByTestId("question-dock-collapsed-status").textContent).toBe("오류");
+    expect(
+      failedRender.getAllByTestId("question-dock-toggle").at(-1)?.getAttribute("aria-label"),
+    ).toContain("오류");
+  });
+
+  it("preserves newlines and blocks Enter advance during IME composition, Shift+Enter, or coarse pointer", () => {
+    const payload = parseA2UiExpressQuestionCard(FLAT_MULTI_EXPRESS)!;
+    const onSubmit = vi.fn();
+    render(<NaraQuestionDock payload={payload} onSubmit={onSubmit} />);
+
+    const input = screen.getByTestId("question-dock-input") as HTMLTextAreaElement;
+    const longSpaceless = "a".repeat(120);
+    fireEvent.click(screen.getByTestId("question-dock-option-0"));
+    fireEvent.change(input, { target: { value: `한글줄1\n${longSpaceless}` } });
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 1 / 3");
+
+    fireEvent.click(screen.getByTestId("question-dock-submit"));
+    expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 2 / 3");
+    act(() => {
+      fireEvent.keyDown(window, { key: "1" });
+    });
+    expect(screen.getByTestId("question-dock-option-0").getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByTestId("question-dock-prev"));
+
+    const restoredInput = screen.getByTestId("question-dock-input") as HTMLTextAreaElement;
+    fireEvent.compositionStart(restoredInput);
+    fireEvent.click(screen.getByTestId("question-dock-toggle"));
+    fireEvent.click(screen.getByTestId("question-dock-toggle"));
+    const expandedInput = screen.getByTestId("question-dock-input") as HTMLTextAreaElement;
+    fireEvent.keyDown(expandedInput, { key: "Enter", shiftKey: true });
+    expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 1 / 3");
+
+    fireEvent.change(expandedInput, { target: { value: "" } });
+    expect(screen.getByTestId("question-dock-option-0").getAttribute("aria-checked")).toBe("true");
+    fireEvent.change(expandedInput, { target: { value: `한글줄1\n${longSpaceless}` } });
+    fireEvent.keyDown(expandedInput, { key: "Enter" });
+    expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 2 / 3");
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("pointer: coarse"),
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    try {
+      const mobileRender = render(<NaraQuestionDock payload={payload} onSubmit={vi.fn()} />);
+      const mobileInput = mobileRender
+        .getAllByTestId("question-dock-input")
+        .at(-1) as HTMLTextAreaElement;
+      fireEvent.change(mobileInput, { target: { value: "모바일 입력" } });
+      fireEvent.keyDown(mobileInput, { key: "Enter" });
+      expect(mobileRender.getAllByTestId("question-dock-header").at(-1)?.textContent).toBe(
+        "질문 1 / 3",
+      );
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
   });
 
   it("renders recommended badge and description inside A2UiComposableCard ChoicePicker", () => {
@@ -513,9 +648,7 @@ describe("NaraQuestionDock interaction", () => {
   it("allows local next-step advance while offline and blocks only final submit and read-only actions", () => {
     const onSubmit = vi.fn();
     const payload = parseA2UiExpressQuestionCard(FLAT_MULTI_EXPRESS)!;
-    const { rerender } = render(
-      <NaraQuestionDock payload={payload} offline onSubmit={onSubmit} />,
-    );
+    const { rerender } = render(<NaraQuestionDock payload={payload} offline onSubmit={onSubmit} />);
 
     const opt0 = screen.getByTestId("question-dock-option-0") as HTMLButtonElement;
     const input = screen.getByTestId("question-dock-input") as HTMLTextAreaElement;
@@ -536,21 +669,15 @@ describe("NaraQuestionDock interaction", () => {
     fireEvent.click(screen.getByTestId("question-dock-submit"));
 
     expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 3 / 3");
-    expect(screen.getByTestId("question-dock-submit").textContent).toBe("보내기");
+    expect(screen.getByTestId("question-dock-submit").textContent).toBe("답변 보내기");
     fireEvent.click(screen.getByTestId("question-dock-option-0"));
     expect((screen.getByTestId("question-dock-submit") as HTMLButtonElement).disabled).toBe(true);
     expect(onSubmit).not.toHaveBeenCalled();
 
     rerender(
-      <NaraQuestionDock
-        payload={payload}
-        disabledReason="보기 전용 연결"
-        onSubmit={onSubmit}
-      />,
+      <NaraQuestionDock payload={payload} disabledReason="보기 전용 연결" onSubmit={onSubmit} />,
     );
-    expect((screen.getByTestId("question-dock-option-0") as HTMLButtonElement).disabled).toBe(
-      true,
-    );
+    expect((screen.getByTestId("question-dock-option-0") as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByTestId("question-dock-input") as HTMLTextAreaElement).disabled).toBe(true);
     expect((screen.getByTestId("question-dock-submit") as HTMLButtonElement).disabled).toBe(true);
   });
@@ -789,13 +916,21 @@ describe("responsive-tier state machine", () => {
     expect(state.savedRightPanel).toBe("files");
     expect(state.navOpen).toBe(false);
 
-    state = stepResponsiveShellFold(medium, narrow, { ...state, navOpen: true, rightSheetOpen: true });
+    state = stepResponsiveShellFold(medium, narrow, {
+      ...state,
+      navOpen: true,
+      rightSheetOpen: true,
+    });
     expect(state.rightOpen).toBe(false);
     expect(state.rightSheetOpen).toBe(false);
     expect(state.navOpen).toBe(false);
     expect(state.savedRightPanel).toBe("files");
 
-    state = stepResponsiveShellFold(narrow, shortLand, { ...state, navOpen: true, rightSheetOpen: true });
+    state = stepResponsiveShellFold(narrow, shortLand, {
+      ...state,
+      navOpen: true,
+      rightSheetOpen: true,
+    });
     expect(state.rightOpen).toBe(false);
     expect(state.rightSheetOpen).toBe(false);
     expect(state.navOpen).toBe(false);
@@ -996,5 +1131,15 @@ describe("responsive-tier state machine", () => {
       if (origHeight) Object.defineProperty(window, "innerHeight", origHeight);
       if (origVv) Object.defineProperty(window, "visualViewport", origVv);
     }
+  });
+
+  it("formats side_chat follow-up with only original question, options, and follow-up text", () => {
+    const payload = parseA2UiExpressQuestionCard(FLAT_MULTI_EXPRESS)!;
+    const prompt = formatQuestionSideChatPrompt(payload, 0, "장문 추가 질문\n둘째 줄");
+    expect(prompt).toContain("[원래 질문]");
+    expect(prompt).toContain(payload.questions[0]!.question);
+    expect(prompt).toContain("선택지:");
+    expect(prompt).toContain("[추가 질문]\n장문 추가 질문\n둘째 줄");
+    expect(prompt).not.toContain("기타 답변");
   });
 });

@@ -33,18 +33,20 @@ pub use copy_labels::{
 };
 pub use question_dock::{
     NumericShortcutContext, QUESTION_CLEAR_TEXT_FIRST_KO, QUESTION_CLOSED_NOTICE_KO,
-    QUESTION_OFFLINE_NOTICE_KO, QUESTION_PLACEHOLDER_LOCKED_FREE_TEXT_KO,
-    QUESTION_PLACEHOLDER_TEXT_ONLY_KO, QUESTION_PLACEHOLDER_WITH_OPTIONS_KO,
-    QUESTION_READONLY_NOTICE_KO, QuestionDockAction, QuestionDockCallbacks,
-    QuestionDockClosedReason, QuestionDockDraft, QuestionDockEditLock, QuestionDockKey,
-    QuestionDockOption, QuestionDockPayload, QuestionDockPrompt, QuestionDockRenderProps,
-    QuestionDockSource, QuestionDockSubmitPayload, build_submit_payload, classify_respond_close,
-    effective_answers_for_question, first_unanswered_index, format_answer_labels,
-    handle_numeric_shortcut, parse_flat_a2ui_express_question, question_dock_collapsed_summary,
-    question_dock_header_label, question_dock_max_body_height_px, question_dock_placeholder,
-    question_dock_submit_label, question_dock_well_color, remaining_unanswered_count,
-    render_question_closed_notice, render_question_dock, should_hide_inline_a2ui_block,
-    strip_recommended_marker, toggle_option, try_advance_or_submit,
+    QUESTION_MODE_MULTI_KO, QUESTION_MODE_SINGLE_KO, QUESTION_OFFLINE_NOTICE_KO,
+    QUESTION_OTHER_HINT_MULTI_KO, QUESTION_OTHER_HINT_SINGLE_KO,
+    QUESTION_PLACEHOLDER_LOCKED_FREE_TEXT_KO, QUESTION_PLACEHOLDER_TEXT_ONLY_KO,
+    QUESTION_PLACEHOLDER_WITH_OPTIONS_KO, QUESTION_READONLY_NOTICE_KO, QuestionDockAction,
+    QuestionDockCallbacks, QuestionDockClosedReason, QuestionDockDraft, QuestionDockEditLock,
+    QuestionDockKey, QuestionDockOption, QuestionDockPayload, QuestionDockPrompt,
+    QuestionDockRenderProps, QuestionDockSource, QuestionDockSubmitPayload, build_submit_payload,
+    classify_respond_close, effective_answers_for_question, first_unanswered_index,
+    format_answer_labels, format_question_side_chat_prompt, handle_numeric_shortcut,
+    parse_flat_a2ui_express_question, question_dock_collapsed_summary, question_dock_header_label,
+    question_dock_max_body_height_px, question_dock_mode_label, question_dock_other_hint,
+    question_dock_placeholder, question_dock_submit_label, question_dock_well_color,
+    remaining_unanswered_count, render_question_closed_notice, render_question_dock,
+    should_hide_inline_a2ui_block, strip_recommended_marker, toggle_option, try_advance_or_submit,
 };
 pub use responsive_fold::{NaraDesktopFoldState, NaraDesktopTier, NaraFoldTransition};
 pub use shell_parts::{

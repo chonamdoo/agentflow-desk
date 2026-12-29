@@ -15,6 +15,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -23,6 +24,10 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -181,7 +186,7 @@ class NaraWave3QuestionAndResponsiveUiTest {
         compose.onNodeWithTag("nara-question-option-expr-b1-web").performClick()
         compose.onNodeWithTag("nara-question-submit-expr-b1").performClick()
         compose.onNodeWithText("질문 2 / 2").assertIsDisplayed()
-        compose.onNodeWithText("보내기").assertIsDisplayed()
+        compose.onNodeWithText("답변 보내기").assertIsDisplayed()
         compose.onNodeWithTag("nara-question-option-expr-b1-now").performClick()
         compose.onNodeWithTag("nara-question-submit-expr-b1").performClick()
         assertEquals("배포 순서\n어느 앱부터?: 웹\n언제?: 지금", submitted)
@@ -235,7 +240,7 @@ class NaraWave3QuestionAndResponsiveUiTest {
         compose.onAllNodesWithContentDescription("확인").assertCountEquals(0)
         compose.onAllNodesWithContentDescription("프로젝트").assertCountEquals(0)
         compose.onAllNodesWithTag("nara-question-title-compact-1").assertCountEquals(0)
-        compose.onNodeWithText("보내기").assertIsDisplayed()
+        compose.onNodeWithText("답변 보내기").assertIsDisplayed()
         compose.runOnIdle { expanded = false }
         compose.onAllNodesWithContentDescription("대화").assertCountEquals(1)
         compose.onAllNodesWithContentDescription("확인").assertCountEquals(1)
@@ -395,6 +400,70 @@ class NaraWave3QuestionAndResponsiveUiTest {
         assertTrue(inputBounds.bottom <= 320.dp)
         compose.onNodeWithTag("nara-question-submit-ime-1").assertIsDisplayed()
         compose.onNodeWithTag("nara-question-text-ime-1-q").assertIsDisplayed()
+    }
+
+    @Test
+    fun tightLandscapeHeightTransitionPreservesFocusAndTextWithoutCrushing() {
+        val source = A2UiExpressQuestionParser.parseFlatJson(
+            Json.parseToJsonElement(
+                """
+                {
+                  "version":"1.0","root":"root",
+                  "components":[
+                    {"id":"root","component":"Card","child":"c1"},
+                    {"id":"c1","component":"Column","children":["q","send"]},
+                    {"id":"q","component":"ChoicePicker","label":"선택하세요","options":[
+                      {"id":"a","label":"항목 A"},{"id":"b","label":"항목 B"}
+                    ],"value":{"@path":"/q"}},
+                    {"id":"send","component":"Button","label":"보내기","action":{"event":{"name":"choice.submit","context":{}}}}
+                  ],"dataModel":{"q":""}
+                }
+                """.trimIndent(),
+            ).jsonObject,
+            sourceKey = "ime-130",
+            blockId = "ime-130",
+        )!!
+        var containerHeight by mutableStateOf(320.dp)
+        var capturedState by mutableStateOf<NaraQuestionDockState?>(null)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                var dockState by remember { mutableStateOf(NaraQuestionDockState(source)) }
+                Box(Modifier.size(width = 640.dp, height = containerHeight)) {
+                    NaraQuestionDock(
+                        state = dockState,
+                        onStateChange = {
+                            dockState = it
+                            capturedState = it
+                        },
+                        onSubmit = {},
+                        availableHeight = containerHeight,
+                    )
+                }
+            }
+        }
+        val textField = compose.onNodeWithTag("nara-question-text-ime-130-q")
+        textField.performClick()
+        textField.performTextInput("한글초안")
+        textField.assertIsFocused()
+        assertEquals("한글초안", capturedState?.currentTypedText)
+
+        compose.runOnIdle { containerHeight = 130.dp }
+        compose.waitForIdle()
+        textField.assertIsFocused()
+        assertEquals("한글초안", capturedState?.currentTypedText)
+        val composerBounds = compose.onNodeWithTag("nara-question-composer-ime-130").getUnclippedBoundsInRoot()
+        val submitBounds = compose.onNodeWithTag("nara-question-submit-ime-130").getUnclippedBoundsInRoot()
+        assertTrue(composerBounds.bottom <= 130.dp)
+        assertTrue(submitBounds.bottom <= 130.dp)
+        assertTrue(submitBounds.height >= 40.dp)
+        assertTrue(composerBounds.right <= submitBounds.left)
+        compose.onNodeWithTag("nara-question-submit-ime-130").assertIsDisplayed()
+        textField.assertIsDisplayed()
+
+        compose.runOnIdle { containerHeight = 320.dp }
+        compose.waitForIdle()
+        textField.assertIsFocused()
+        assertEquals("한글초안", capturedState?.currentTypedText)
     }
 
     @Test
@@ -626,10 +695,10 @@ class NaraWave3QuestionAndResponsiveUiTest {
         compose.onNodeWithText("다음").assertIsEnabled().performClick()
         compose.onNodeWithText("질문 2 / 2").assertIsDisplayed()
         compose.onNodeWithTag("nara-question-option-expr-off-b1").performClick()
-        compose.onNodeWithText("보내기").assertIsNotEnabled()
+        compose.onNodeWithText("답변 보내기").assertIsNotEnabled()
         assertEquals(0, submitCount)
         compose.runOnIdle { offline = false }
-        compose.onNodeWithText("보내기").assertIsEnabled().performClick()
+        compose.onNodeWithText("답변 보내기").assertIsEnabled().performClick()
         assertEquals(1, submitCount)
     }
 

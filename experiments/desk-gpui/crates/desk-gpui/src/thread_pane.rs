@@ -1375,6 +1375,34 @@ fn a2ui_scope_key(session_id: Option<&str>) -> String {
         .to_string()
 }
 
+fn resolve_question_dock_follow_up_block_reason(
+    has_attachments: bool,
+    connected: bool,
+    compact_pending: bool,
+    display_lang: crate::ui_components::nara::NaraDisplayLang,
+    side_chat_disabled_reason: Option<&'static str>,
+    has_side_chat_handler: bool,
+) -> Option<&'static str> {
+    if has_attachments {
+        return Some("추가 질문에는 첨부 파일을 붙일 수 없어요. 첨부를 빼고 다시 보내 주세요.");
+    }
+    if !connected {
+        return Some("오프라인이라 추가 질문을 보낼 수 없어요. 연결되면 다시 보내 주세요.");
+    }
+    if compact_pending {
+        return Some(compact_pending_reason(display_lang));
+    }
+    if let Some(reason) = side_chat_disabled_reason {
+        return Some(reason);
+    }
+    if !has_side_chat_handler {
+        return Some(
+            "현재 연결에서 읽기 전용 보조 대화(side_chat)를 지원하지 않아요. 글은 그대로 보존했어요.",
+        );
+    }
+    None
+}
+
 fn format_a2ui_form_reply(
     title: &str,
     fields: &[GenUiField],
@@ -2631,6 +2659,17 @@ pub fn resolve_floating_dock_mode(
 pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub question_dock_focus_handle: FocusHandle,
+    pub question_dock_input_focus_handle: FocusHandle,
+    pub question_dock_composer: ComposerBuffer,
+    question_dock_input_focused: bool,
+    question_dock_bounds: Option<Bounds<Pixels>>,
+    question_dock_caret_pos: Option<Point<Pixels>>,
+    question_dock_lines: Rc<Vec<WrappedLine>>,
+    question_dock_drag: ComposerDragState,
+    question_dock_scroll_y: Pixels,
+    question_dock_content_height: Pixels,
+    question_dock_viewport_height: Pixels,
+    pending_question_follow_up_clear: Option<String>,
     pub theme_mode: ThemeMode,
     pub display_lang: crate::ui_components::nara::NaraDisplayLang,
     pub completion_checks_available: bool,
@@ -2937,6 +2976,7 @@ impl ThreadPane {
     ) -> Self {
         let focus_handle = cx.focus_handle().tab_stop(true);
         let question_dock_focus_handle = cx.focus_handle().tab_stop(true);
+        let question_dock_input_focus_handle = cx.focus_handle().tab_stop(true);
         let secret_requests = {
             let return_focus = focus_handle.clone();
             cx.new(|cx| SecretRequestCard::new(return_focus, cx))
@@ -2977,6 +3017,17 @@ impl ThreadPane {
         Self {
             focus_handle,
             question_dock_focus_handle,
+            question_dock_input_focus_handle,
+            question_dock_composer: ComposerBuffer::new(),
+            question_dock_input_focused: false,
+            question_dock_bounds: None,
+            question_dock_caret_pos: None,
+            question_dock_lines: Rc::new(Vec::new()),
+            question_dock_drag: ComposerDragState::default(),
+            question_dock_scroll_y: px(0.0),
+            question_dock_content_height: px(THREAD_COMPOSER_LINE_HEIGHT_PX),
+            question_dock_viewport_height: px(THREAD_COMPOSER_MIN_HEIGHT_PX),
+            pending_question_follow_up_clear: None,
             theme_mode: ThemeMode::Dark,
             display_lang: crate::ui_components::nara::NaraDisplayLang::Ko,
             completion_checks_available: false,
@@ -3427,8 +3478,23 @@ impl ThreadPane {
             && self.work_item_active_field.is_some()
     }
 
+    fn in_question_dock_input(&self) -> bool {
+        self.question_dock.active_payload.is_some()
+            && !self.is_question_dock_collapsed()
+            && self.question_dock_input_focused
+    }
+
+    fn is_question_dock_collapsed(&self) -> bool {
+        self.question_dock
+            .active_payload
+            .as_ref()
+            .is_some_and(|p| self.question_dock.draft_for(&p.key).collapsed)
+    }
+
     fn in_secondary_input(&self) -> bool {
-        self.in_work_item_form() || (self.search_open && self.search_focused)
+        self.in_work_item_form()
+            || (self.search_open && self.search_focused)
+            || self.in_question_dock_input()
     }
 
     fn focus_work_item_field(
@@ -6044,6 +6110,7 @@ impl ThreadPane {
         cx: &mut Context<Self>,
     ) {
         self.side_chat_submitting = false;
+        self.pending_question_follow_up_clear = None;
         if let (Some(parent), Some(child)) = (parent_session_id, retained_child_id)
             && self.session_id.as_deref() == Some(parent)
         {
@@ -6062,10 +6129,16 @@ impl ThreadPane {
     pub(crate) fn finish_side_chat_success(&mut self, clear_draft: bool, cx: &mut Context<Self>) {
         self.side_chat_submitting = false;
         self.pending_side_chat_child = None;
-        if clear_draft {
+        let clear_follow_up = self
+            .pending_question_follow_up_clear
+            .take()
+            .is_some_and(|parent| self.session_id.as_deref() == Some(parent.as_str()));
+        if clear_draft || clear_follow_up {
             self.composer.clear();
             self.composer_scroll_y = px(0.0);
-            self.pending_attachments.clear();
+            if clear_draft {
+                self.pending_attachments.clear();
+            }
             self.inline_composer.clear();
             self.prune_deferred_temp_attachments();
             self.reset_slash_nav();
@@ -7709,6 +7782,19 @@ impl ThreadPane {
         .detach();
     }
 
+    fn scroll_question_dock_by(&mut self, delta_y: Pixels, cx: &mut Context<Self>) {
+        let max_scroll =
+            (self.question_dock_content_height - self.question_dock_viewport_height).max(px(0.0));
+        if max_scroll <= px(0.0) {
+            return;
+        }
+        let next = (self.question_dock_scroll_y - delta_y).clamp(px(0.0), max_scroll);
+        if next != self.question_dock_scroll_y {
+            self.question_dock_scroll_y = next;
+            cx.notify();
+        }
+    }
+
     fn scroll_composer_by(&mut self, delta_y: Pixels, cx: &mut Context<Self>) {
         let max_scroll =
             (self.composer_content_height - self.composer_viewport_height).max(px(0.0));
@@ -7919,14 +8005,14 @@ impl ThreadPane {
         let Some(prev_sid) = self.session_id.clone() else {
             return;
         };
-        let current = self.composer.text().to_string();
+        let current = self.question_dock_composer.text().to_string();
         let lock = self.question_dock_edit_lock();
-        if let Some(saved) = self
+        let _ = self
             .question_dock
-            .prepare_session_switch(&prev_sid, &current, lock)
-        {
-            self.apply_composer_text_silently(&saved);
-        }
+            .prepare_session_switch(&prev_sid, &current, lock);
+        self.question_dock_composer.clear();
+        self.question_dock_scroll_y = px(0.0);
+        self.question_dock_input_focused = false;
     }
 
     pub fn begin_new_task_draft(&mut self, project_name: Option<String>) {
@@ -8011,6 +8097,11 @@ impl ThreadPane {
         !self.question_dock_edit_lock().can_edit()
             || self
                 .question_dock
+                .active_payload
+                .as_ref()
+                .is_some_and(|p| self.question_dock.draft_for(&p.key).collapsed)
+            || self
+                .question_dock
                 .current_prompt()
                 .is_some_and(|p| !p.allow_free_text)
     }
@@ -8035,13 +8126,13 @@ impl ThreadPane {
         }
     }
 
-    fn apply_composer_text_silently(&mut self, text: &str) {
-        self.composer.clear();
+    fn apply_question_dock_text_silently(&mut self, text: &str) {
+        self.question_dock_composer.clear();
         if !text.is_empty() {
-            self.composer.replace_text_in_range(None, text);
+            self.question_dock_composer
+                .replace_text_in_range(None, text);
         }
-        self.inline_composer
-            .reset_to_plain_text_preserving_attachment_count(text, self.composer.cursor_utf8());
+        self.question_dock_scroll_y = px(0.0);
     }
 
     pub(crate) fn sync_a2ui_question_dock(&mut self) {
@@ -8049,11 +8140,8 @@ impl ThreadPane {
         let turn_active = self.is_turn_active();
         if let Some(mut next) = self.question_dock.respond_payload.clone() {
             next.turn_active = next.turn_active || turn_active;
-            if let Some(text) =
-                self.question_dock
-                    .sync_active_payload(&sid, Some(next), self.composer.text())
-            {
-                self.apply_composer_text_silently(&text);
+            if let Some(text) = self.question_dock.sync_active_payload(&sid, Some(next), "") {
+                self.apply_question_dock_text_silently(&text);
             }
             return;
         }
@@ -8067,11 +8155,13 @@ impl ThreadPane {
                 turn_active,
             )
         };
-        if let Some(text) = self
-            .question_dock
-            .sync_active_payload(&sid, next, self.composer.text())
-        {
-            self.apply_composer_text_silently(&text);
+        if let Some(text) = self.question_dock.sync_active_payload(&sid, next, "") {
+            self.apply_question_dock_text_silently(&text);
+        }
+        if self.question_dock.active_payload.is_none() {
+            self.question_dock_input_focused = false;
+            self.question_dock_composer.clear();
+            self.question_dock_scroll_y = px(0.0);
         }
     }
 
@@ -8135,16 +8225,22 @@ impl ThreadPane {
             error_message,
         ) && self.session_id.as_deref() == Some(session_id)
         {
-            self.apply_composer_text_silently(&saved);
+            if ok || closed_reason.is_some() {
+                self.question_dock_composer.clear();
+                self.question_dock_scroll_y = px(0.0);
+                self.question_dock_input_focused = false;
+            } else {
+                self.apply_question_dock_text_silently(&saved);
+            }
         }
     }
 
     pub(crate) fn mark_question_dock_closed_for_session(&mut self, session_id: &str) {
         let restored = self.question_dock.mark_closed_for_session(session_id);
-        if self.session_id.as_deref() == Some(session_id)
-            && let Some(saved) = restored
-        {
-            self.apply_composer_text_silently(&saved);
+        if self.session_id.as_deref() == Some(session_id) && restored.is_some() {
+            self.question_dock_composer.clear();
+            self.question_dock_scroll_y = px(0.0);
+            self.question_dock_input_focused = false;
         }
     }
 
@@ -8164,10 +8260,9 @@ impl ThreadPane {
 
     fn step_question_dock(&mut self, delta: isize, cx: &mut Context<Self>) {
         let lock = self.question_dock_edit_lock();
-        let current = self.composer.text().to_string();
+        let current = self.question_dock_composer.text().to_string();
         if let Some(next_text) = self.question_dock.step_question(delta, &current, lock) {
-            self.apply_composer_text_silently(&next_text);
-            self.composer_scroll_y = px(0.0);
+            self.apply_question_dock_text_silently(&next_text);
         }
         cx.notify();
     }
@@ -8180,6 +8275,9 @@ impl ThreadPane {
             .map(|p| p.key.clone())
         {
             self.question_dock.draft_mut(&key).toggle_collapsed();
+            if self.question_dock.draft_for(&key).collapsed {
+                self.question_dock_input_focused = false;
+            }
             cx.notify();
         }
     }
@@ -8203,7 +8301,7 @@ impl ThreadPane {
             if let Some(saved) = self.question_dock.mark_respond_error(&sid, msg, None)
                 && self.session_id.as_deref() == Some(sid.as_str())
             {
-                self.apply_composer_text_silently(&saved);
+                self.apply_question_dock_text_silently(&saved);
             }
             if let Some(key) = self
                 .question_dock
@@ -8261,11 +8359,10 @@ impl ThreadPane {
 
     fn submit_question_dock(&mut self, cx: &mut Context<Self>) {
         let lock = self.question_dock_edit_lock();
-        let current_text = self.composer.text().to_string();
+        let current_text = self.question_dock_composer.text().to_string();
         let (action, next_text) = self.question_dock.advance_or_submit(&current_text, lock);
         if let Some(text) = next_text {
-            self.apply_composer_text_silently(&text);
-            self.composer_scroll_y = px(0.0);
+            self.apply_question_dock_text_silently(&text);
             cx.notify();
             return;
         }
@@ -8315,7 +8412,7 @@ impl ThreadPane {
                                 .mark_respond_error(&meta.session_id, msg, reason)
                             && self.session_id.as_deref() == Some(meta.session_id.as_str())
                         {
-                            self.apply_composer_text_silently(&saved);
+                            self.apply_question_dock_text_silently(&saved);
                         }
                     }
                 }
@@ -9003,7 +9100,13 @@ impl ThreadPane {
             .question_dock
             .finish_a2ui_submit(sent_text, failed, None);
         if let Some(saved) = restored {
-            self.apply_composer_text_silently(&saved);
+            if failed {
+                self.apply_question_dock_text_silently(&saved);
+            } else {
+                self.question_dock_composer.clear();
+                self.question_dock_scroll_y = px(0.0);
+                self.question_dock_input_focused = false;
+            }
         }
         match resolve_a2ui_submit(&mut self.last_a2ui_submit, failed, sent_text) {
             A2uiSubmitOutcome::Unrelated | A2uiSubmitOutcome::Failed { .. } => {}
@@ -9697,6 +9800,8 @@ impl ThreadPane {
         }
         if self.search_open && self.search_focused {
             &self.search_composer
+        } else if self.in_question_dock_input() {
+            &self.question_dock_composer
         } else {
             &self.composer
         }
@@ -9714,6 +9819,8 @@ impl ThreadPane {
         }
         if self.search_open && self.search_focused {
             &mut self.search_composer
+        } else if self.in_question_dock_input() {
+            &mut self.question_dock_composer
         } else {
             &mut self.composer
         }
@@ -9848,6 +9955,107 @@ impl ThreadPane {
         cx.notify();
     }
 
+    fn question_dock_text_origin(&self) -> Option<Point<Pixels>> {
+        let bounds = self.question_dock_bounds?;
+        Some(gpui::point(
+            bounds.left() + px(THREAD_COMPOSER_PAD_X_PX),
+            bounds.top() + px(THREAD_COMPOSER_PAD_Y_PX) - self.question_dock_scroll_y,
+        ))
+    }
+
+    fn question_dock_hit_test_utf8(&self, position: Point<Pixels>) -> usize {
+        let Some(origin) = self.question_dock_text_origin() else {
+            return self.question_dock_composer.text().len();
+        };
+        hit_test_wrapped_lines(
+            self.question_dock_composer.text(),
+            &self.question_dock_lines,
+            origin.x,
+            origin.y,
+            px(THREAD_COMPOSER_LINE_HEIGHT_PX),
+            position,
+        )
+    }
+
+    fn move_question_dock_vertical(&mut self, delta_rows: i32, select: bool) {
+        if let Some(origin) = self.question_dock_text_origin()
+            && let Some(target) = visual_vertical_move_utf8(
+                self.question_dock_composer.text(),
+                self.question_dock_composer.cursor_utf8(),
+                &self.question_dock_lines,
+                origin.x,
+                origin.y,
+                px(THREAD_COMPOSER_LINE_HEIGHT_PX),
+                delta_rows,
+            )
+        {
+            if select {
+                self.question_dock_composer.extend_selection_utf8(target);
+            } else {
+                self.question_dock_composer.set_cursor_utf8(target);
+            }
+            return;
+        }
+        if delta_rows < 0 {
+            self.question_dock_composer.move_up_with_select(select);
+        } else {
+            self.question_dock_composer.move_down_with_select(select);
+        }
+    }
+
+    pub(crate) fn question_dock_follow_up_block_reason(&self) -> Option<&'static str> {
+        resolve_question_dock_follow_up_block_reason(
+            !self.pending_attachments.is_empty(),
+            self.send_connection().is_some(),
+            self.is_compact_pending(),
+            self.display_lang,
+            self.side_chat_disabled_reason(),
+            self.on_side_chat.is_some(),
+        )
+    }
+
+    fn try_send_question_dock_follow_up(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(payload) = self.question_dock.active_payload.clone() else {
+            return false;
+        };
+        let text = self.composer.text().trim().to_string();
+        if text.is_empty() && self.pending_attachments.is_empty() {
+            return true;
+        }
+        if let Some(reason) = self.question_dock_follow_up_block_reason() {
+            self.error_message = Some(reason.to_string());
+            cx.notify();
+            return true;
+        }
+        if self.side_chat_submitting {
+            return true;
+        }
+        let Some(sid) = self.session_id.clone() else {
+            self.error_message = Some(SIDE_CHAT_NEEDS_REPLY_REASON_KO.to_string());
+            cx.notify();
+            return true;
+        };
+        let Some(handler) = self.on_side_chat.clone() else {
+            return true;
+        };
+        let draft = self.question_dock.draft_for(&payload.key);
+        let step_index = if payload.questions.is_empty() {
+            0
+        } else {
+            draft.current_index.min(payload.questions.len() - 1)
+        };
+        let prompt = crate::ui_components::nara::format_question_side_chat_prompt(
+            &payload, step_index, &text,
+        );
+        self.pending_side_chat_child = None;
+        self.pending_question_follow_up_clear = Some(sid.clone());
+        self.side_chat_submitting = true;
+        self.error_message = None;
+        handler(sid, Some(prompt), Vec::new(), None);
+        cx.notify();
+        true
+    }
+
     fn on_copy_selection(
         &mut self,
         _: &ThreadCopySelection,
@@ -9858,8 +10066,15 @@ impl ThreadPane {
             cx.write_to_clipboard(ClipboardItem::new_string(selected));
             return;
         }
-        if !self.focus_handle.is_focused(window) {
+        let qdock_focused = self.question_dock_input_focus_handle.is_focused(window);
+        if !self.focus_handle.is_focused(window) && !qdock_focused {
             cx.propagate();
+            return;
+        }
+        if qdock_focused && self.question_dock.active_payload.is_some() {
+            if let Some(selected) = self.question_dock_composer.selected_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            }
             return;
         }
         if let Some(selected) = self.active_composer().selected_text() {
@@ -9873,7 +10088,10 @@ impl ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus_handle.is_focused(window) {
+        let qdock_focused = self.question_dock_input_focus_handle.is_focused(window)
+            && self.question_dock.active_payload.is_some()
+            && !self.is_question_dock_collapsed();
+        if !self.focus_handle.is_focused(window) && !qdock_focused {
             cx.propagate();
             return;
         }
@@ -9883,21 +10101,27 @@ impl ThreadPane {
         if self.in_work_item_form() && self.work_item_create_in_flight {
             return;
         }
-        let in_secondary = self.in_secondary_input();
-        let in_search = self.search_open && self.search_focused;
-        if !in_secondary && !in_search && self.question_dock_blocks_free_text() {
+        if qdock_focused {
+            if self.question_dock_blocks_free_text() {
+                return;
+            }
+            if let Some(cut) = self.question_dock_composer.cut_selected() {
+                cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                let lock = self.question_dock_edit_lock();
+                self.question_dock
+                    .sync_free_text(self.question_dock_composer.text(), lock);
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.notify();
+            }
             return;
         }
+        let in_secondary = self.in_secondary_input();
+        let in_search = self.search_open && self.search_focused;
         if !in_secondary && !in_search {
             let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
             if let Some((cut, old_range)) = self.composer.cut_selected_tracked() {
                 cx.write_to_clipboard(ClipboardItem::new_string(cut));
                 self.apply_inline_edit_range(old_range, "", pre_sel);
-                if self.question_dock.active_payload.is_some() {
-                    let lock = self.question_dock_edit_lock();
-                    self.question_dock
-                        .sync_free_text(self.composer.text(), lock);
-                }
                 self.reset_mention_nav();
                 self.reset_slash_nav();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -9963,8 +10187,16 @@ impl ThreadPane {
     }
 
     fn on_select_all(&mut self, _: &ThreadSelectAll, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus_handle.is_focused(window) {
+        let qdock_focused = self.question_dock_input_focus_handle.is_focused(window)
+            && self.question_dock.active_payload.is_some()
+            && !self.is_question_dock_collapsed();
+        if !self.focus_handle.is_focused(window) && !qdock_focused {
             cx.propagate();
+            return;
+        }
+        if qdock_focused {
+            self.question_dock_composer.select_all();
+            cx.notify();
             return;
         }
         self.active_composer_mut().select_all();
@@ -10001,6 +10233,9 @@ impl ThreadPane {
         }
         if self.queue_editing_message_id.is_some() {
             self.submit_queue_edit(cx);
+            return;
+        }
+        if self.try_send_question_dock_follow_up(cx) {
             return;
         }
         match resolve_composer_special_route(
@@ -10286,6 +10521,7 @@ impl ThreadPane {
 
     pub fn is_any_composer_composing(&self) -> bool {
         self.composer.is_composing()
+            || self.question_dock_composer.is_composing()
             || self.search_composer.is_composing()
             || self.work_item_title_composer.is_composing()
             || self.work_item_constraint_composer.is_composing()
@@ -10324,8 +10560,13 @@ impl ThreadPane {
             }
         }
         let ks = &event.keystroke;
+        let qdock_input_focused = self.question_dock_input_focus_handle.is_focused(window)
+            && self.question_dock.active_payload.is_some()
+            && !self.is_question_dock_collapsed();
+        let qdock_card_focused = self.question_dock_focus_handle.is_focused(window);
         if !self.focus_handle.is_focused(window)
-            && !self.question_dock_focus_handle.is_focused(window)
+            && !qdock_card_focused
+            && !qdock_input_focused
             && ks.key != "tab"
         {
             return;
@@ -10333,8 +10574,141 @@ impl ThreadPane {
         if self.is_session_archived() && !(self.search_open && self.search_focused) {
             return;
         }
-        let dock_card_only_focused = self.question_dock_focus_handle.is_focused(window)
-            && !self.focus_handle.is_focused(window);
+        if qdock_input_focused {
+            self.question_dock_input_focused = true;
+            if ks.key == "tab"
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.platform
+            {
+                if ks.modifiers.shift {
+                    window.focus_prev();
+                } else {
+                    window.focus_next();
+                }
+                cx.stop_propagation();
+                return;
+            }
+            if ks.key == "escape" {
+                if !self.question_dock_composer.is_composing() {
+                    self.question_dock_focus_handle.focus(window);
+                    self.question_dock_input_focused = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                return;
+            }
+            if self.question_dock_composer.is_composing() {
+                return;
+            }
+            if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
+                match ks.key.as_str() {
+                    "left" => self
+                        .question_dock_composer
+                        .move_line_start_with_select(ks.modifiers.shift),
+                    "right" => self
+                        .question_dock_composer
+                        .move_line_end_with_select(ks.modifiers.shift),
+                    "up" => self
+                        .question_dock_composer
+                        .move_home_with_select(ks.modifiers.shift),
+                    "down" => self
+                        .question_dock_composer
+                        .move_end_with_select(ks.modifiers.shift),
+                    _ => return,
+                }
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            match ks.key.as_str() {
+                "enter" => {
+                    if ks.modifiers.shift {
+                        if !self.question_dock_blocks_free_text() {
+                            let _ = self.question_dock_composer.insert_newline_tracked();
+                            let lock = self.question_dock_edit_lock();
+                            self.question_dock
+                                .sync_free_text(self.question_dock_composer.text(), lock);
+                            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                        }
+                    } else {
+                        self.submit_question_dock(cx);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "backspace" => {
+                    if !self.question_dock_blocks_free_text()
+                        && self.question_dock_composer.backspace_tracked().is_some()
+                    {
+                        let lock = self.question_dock_edit_lock();
+                        self.question_dock
+                            .sync_free_text(self.question_dock_composer.text(), lock);
+                        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }
+                "delete" => {
+                    if !self.question_dock_blocks_free_text()
+                        && self.question_dock_composer.delete_tracked().is_some()
+                    {
+                        let lock = self.question_dock_edit_lock();
+                        self.question_dock
+                            .sync_free_text(self.question_dock_composer.text(), lock);
+                        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }
+                "left" => {
+                    self.question_dock_composer
+                        .move_left_with_select(ks.modifiers.shift);
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "right" => {
+                    self.question_dock_composer
+                        .move_right_with_select(ks.modifiers.shift);
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "up" => {
+                    self.move_question_dock_vertical(-1, ks.modifiers.shift);
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "down" => {
+                    self.move_question_dock_vertical(1, ks.modifiers.shift);
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "home" => {
+                    self.question_dock_composer
+                        .move_home_with_select(ks.modifiers.shift);
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "end" => {
+                    self.question_dock_composer
+                        .move_end_with_select(ks.modifiers.shift);
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+        let dock_card_only_focused = qdock_card_focused
+            && !self.focus_handle.is_focused(window)
+            && !self.question_dock_input_focus_handle.is_focused(window);
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
             let in_secondary = self.in_secondary_input();
             if !dock_card_only_focused
@@ -10348,17 +10722,11 @@ impl ThreadPane {
             } else if !dock_card_only_focused
                 && !in_secondary
                 && !self.draft_scope_locked
-                && !self.question_dock_blocks_free_text()
                 && !ks.modifiers.alt
                 && !self.composer.is_composing()
                 && ks.key.eq_ignore_ascii_case("z")
             {
                 if self.step_inline_history(ks.modifiers.shift) {
-                    if self.question_dock.active_payload.is_some() {
-                        let lock = self.question_dock_edit_lock();
-                        self.question_dock
-                            .sync_free_text(self.composer.text(), lock);
-                    }
                     self.reset_mention_nav();
                     self.reset_slash_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -10368,7 +10736,6 @@ impl ThreadPane {
             } else if !dock_card_only_focused
                 && !in_secondary
                 && !self.draft_scope_locked
-                && !self.question_dock_blocks_free_text()
                 && !ks.modifiers.alt
                 && !ks.modifiers.shift
                 && !self.composer.is_composing()
@@ -10376,11 +10743,6 @@ impl ThreadPane {
                 && cfg!(not(target_os = "macos"))
             {
                 if self.step_inline_history(true) {
-                    if self.question_dock.active_payload.is_some() {
-                        let lock = self.question_dock_edit_lock();
-                        self.question_dock
-                            .sync_free_text(self.composer.text(), lock);
-                    }
                     self.reset_mention_nav();
                     self.reset_slash_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -10767,25 +11129,19 @@ impl ThreadPane {
                     return;
                 }
                 if ks.modifiers.shift {
-                    if dock_card_only_focused
-                        || self.draft_scope_locked
-                        || self.question_dock_blocks_free_text()
-                    {
+                    if dock_card_only_focused || self.draft_scope_locked {
                         return;
                     }
                     let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
                     let (old_range, replaced) = self.composer.insert_newline_tracked();
                     self.apply_inline_edit_range(old_range, &replaced, pre_sel);
-                    if self.question_dock.active_payload.is_some() {
-                        let lock = self.question_dock_edit_lock();
-                        self.question_dock
-                            .sync_free_text(self.composer.text(), lock);
-                    }
                     self.reset_mention_nav();
                     self.reset_slash_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
-                } else if self.question_dock.active_payload.is_some() {
-                    self.submit_question_dock(cx);
+                } else if dock_card_only_focused {
+                    if !self.is_question_dock_collapsed() {
+                        self.submit_question_dock(cx);
+                    }
                 } else {
                     self.trigger_send(cx);
                 }
@@ -10793,20 +11149,12 @@ impl ThreadPane {
                 cx.notify();
             }
             "backspace" => {
-                if dock_card_only_focused
-                    || self.composer.is_composing()
-                    || self.question_dock_blocks_free_text()
-                {
+                if dock_card_only_focused || self.composer.is_composing() {
                     return;
                 }
                 let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
                 if let Some(old_range) = self.composer.backspace_tracked() {
                     self.apply_inline_edit_range(old_range, "", pre_sel);
-                    if self.question_dock.active_payload.is_some() {
-                        let lock = self.question_dock_edit_lock();
-                        self.question_dock
-                            .sync_free_text(self.composer.text(), lock);
-                    }
                     self.reset_mention_nav();
                     self.reset_slash_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -10815,20 +11163,12 @@ impl ThreadPane {
                 }
             }
             "delete" => {
-                if dock_card_only_focused
-                    || self.composer.is_composing()
-                    || self.question_dock_blocks_free_text()
-                {
+                if dock_card_only_focused || self.composer.is_composing() {
                     return;
                 }
                 let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
                 if let Some(old_range) = self.composer.delete_tracked() {
                     self.apply_inline_edit_range(old_range, "", pre_sel);
-                    if self.question_dock.active_payload.is_some() {
-                        let lock = self.question_dock_edit_lock();
-                        self.question_dock
-                            .sync_free_text(self.composer.text(), lock);
-                    }
                     self.reset_mention_nav();
                     self.reset_slash_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -10943,13 +11283,31 @@ impl ThreadPane {
     }
 
     fn on_paste(&mut self, _: &ComposerPaste, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus_handle.is_focused(window) {
+        let qdock_focused = self.question_dock_input_focus_handle.is_focused(window)
+            && self.question_dock.active_payload.is_some()
+            && !self.is_question_dock_collapsed();
+        if !self.focus_handle.is_focused(window) && !qdock_focused {
             cx.propagate();
             return;
         }
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
+        if qdock_focused {
+            if !self.question_dock_blocks_free_text()
+                && let Some(text) = item.text()
+            {
+                let _ = self
+                    .question_dock_composer
+                    .replace_text_in_range_tracked(None, &text);
+                let lock = self.question_dock_edit_lock();
+                self.question_dock
+                    .sync_free_text(self.question_dock_composer.text(), lock);
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.notify();
+            }
+            return;
+        }
         if self.in_work_item_form() {
             if !self.work_item_create_in_flight
                 && let Some(text) = item.text()
@@ -10969,10 +11327,7 @@ impl ThreadPane {
             }
             return;
         }
-        if self.draft_scope_locked
-            || self.is_session_archived()
-            || self.question_dock_blocks_free_text()
-        {
+        if self.draft_scope_locked || self.is_session_archived() {
             return;
         }
         let images = clipboard_item_images(&item);
@@ -11031,11 +11386,6 @@ impl ThreadPane {
             } else {
                 self.apply_inline_edit_range(old_range, &replaced, pre_sel);
             }
-            if self.question_dock.active_payload.is_some() {
-                let lock = self.question_dock_edit_lock();
-                self.question_dock
-                    .sync_free_text(self.composer.text(), lock);
-            }
             self.reset_mention_nav();
             self.reset_slash_nav();
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -11049,6 +11399,7 @@ impl ThreadPane {
         self.model_picker.close();
         self.search_focused = false;
         self.work_item_active_field = None;
+        self.question_dock_input_focused = false;
         self.text_selection.borrow_mut().clear();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
@@ -11092,20 +11443,34 @@ impl EntityInputHandler for ThreadPane {
         &mut self,
         range_utf16: Range<usize>,
         adjusted_range: &mut Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        self.active_composer()
-            .text_for_range(range_utf16, adjusted_range)
+        let comp = if self.question_dock.active_payload.is_some()
+            && !self.is_question_dock_collapsed()
+            && self.question_dock_input_focus_handle.is_focused(window)
+        {
+            &self.question_dock_composer
+        } else {
+            self.active_composer()
+        };
+        comp.text_for_range(range_utf16, adjusted_range)
     }
 
     fn selected_text_range(
         &mut self,
         _ignore_disabled_input: bool,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let comp = self.active_composer();
+        let comp = if self.question_dock.active_payload.is_some()
+            && !self.is_question_dock_collapsed()
+            && self.question_dock_input_focus_handle.is_focused(window)
+        {
+            &self.question_dock_composer
+        } else {
+            self.active_composer()
+        };
         Some(UTF16Selection {
             range: comp.selected_text_range_utf16(),
             reversed: comp.is_selection_reversed(),
@@ -11114,13 +11479,34 @@ impl EntityInputHandler for ThreadPane {
 
     fn marked_text_range(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.active_composer().marked_text_range_utf16()
+        let comp = if self.question_dock.active_payload.is_some()
+            && !self.is_question_dock_collapsed()
+            && self.question_dock_input_focus_handle.is_focused(window)
+        {
+            &self.question_dock_composer
+        } else {
+            self.active_composer()
+        };
+        comp.marked_text_range_utf16()
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question_dock.active_payload.is_some()
+            && !self.is_question_dock_collapsed()
+            && self.question_dock_input_focus_handle.is_focused(window)
+        {
+            self.question_dock_input_focused = true;
+            self.question_dock_composer.unmark_text();
+            let lock = self.question_dock_edit_lock();
+            self.question_dock
+                .sync_free_text(self.question_dock_composer.text(), lock);
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+            cx.notify();
+            return;
+        }
         let was_composing = self.composer.is_composing();
         self.active_composer_mut().unmark_text();
         if !self.in_secondary_input() {
@@ -11141,7 +11527,7 @@ impl EntityInputHandler for ThreadPane {
         &mut self,
         range_utf16: Option<Range<usize>>,
         text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.in_work_item_form() {
@@ -11153,7 +11539,21 @@ impl EntityInputHandler for ThreadPane {
             self.search_composer
                 .replace_text_in_range(range_utf16, &text.replace('\n', " "));
             self.sync_search_list();
-        } else if !self.draft_scope_locked && !self.question_dock_blocks_free_text() {
+        } else if self.question_dock.active_payload.is_some()
+            && !self.is_question_dock_collapsed()
+            && self.question_dock_input_focus_handle.is_focused(window)
+        {
+            self.question_dock_input_focused = true;
+            if !self.draft_scope_locked && !self.question_dock_blocks_free_text() {
+                let _ = self
+                    .question_dock_composer
+                    .replace_text_in_range_tracked(range_utf16, text);
+                let lock = self.question_dock_edit_lock();
+                self.question_dock
+                    .sync_free_text(self.question_dock_composer.text(), lock);
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+            }
+        } else if !self.draft_scope_locked {
             let was_composing = self.composer.is_composing();
             let prev_marked = self.composer.marked_range();
             let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
@@ -11169,11 +11569,6 @@ impl EntityInputHandler for ThreadPane {
             } else {
                 self.apply_inline_edit_range(old_range, &replaced, pre_sel);
             }
-            if self.question_dock.active_payload.is_some() {
-                let lock = self.question_dock_edit_lock();
-                self.question_dock
-                    .sync_free_text(self.composer.text(), lock);
-            }
             self.reset_mention_nav();
             self.reset_slash_nav();
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -11186,7 +11581,7 @@ impl EntityInputHandler for ThreadPane {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         new_selected_range: Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.in_work_item_form() {
@@ -11204,7 +11599,25 @@ impl EntityInputHandler for ThreadPane {
                 new_selected_range,
             );
             self.sync_search_list();
-        } else if !self.draft_scope_locked && !self.question_dock_blocks_free_text() {
+        } else if self.question_dock.active_payload.is_some()
+            && !self.is_question_dock_collapsed()
+            && self.question_dock_input_focus_handle.is_focused(window)
+        {
+            self.question_dock_input_focused = true;
+            if !self.draft_scope_locked && !self.question_dock_blocks_free_text() {
+                let _ = self
+                    .question_dock_composer
+                    .replace_and_mark_text_in_range_tracked(
+                        range_utf16,
+                        new_text,
+                        new_selected_range,
+                    );
+                let lock = self.question_dock_edit_lock();
+                self.question_dock
+                    .sync_free_text(self.question_dock_composer.text(), lock);
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+            }
+        } else if !self.draft_scope_locked {
             let prev_marked = self.composer.marked_range();
             let pre_sel = (self.composer.anchor_utf8(), self.composer.cursor_utf8());
             let (old_range, replaced) = self.composer.replace_and_mark_text_in_range_tracked(
@@ -11214,11 +11627,6 @@ impl EntityInputHandler for ThreadPane {
             );
             let replacing_marked = prev_marked.as_ref() == Some(&old_range);
             self.apply_inline_ime_edit_range(old_range, &replaced, pre_sel, replacing_marked);
-            if self.question_dock.active_payload.is_some() {
-                let lock = self.question_dock_edit_lock();
-                self.question_dock
-                    .sync_free_text(self.composer.text(), lock);
-            }
             self.reset_mention_nav();
             self.reset_slash_nav();
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -11230,11 +11638,24 @@ impl EntityInputHandler for ThreadPane {
         &mut self,
         _range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let base = self.composer_bounds.unwrap_or(element_bounds);
-        let pos = self.composer_caret_pos.unwrap_or_else(|| {
+        let qdock = self.question_dock.active_payload.is_some()
+            && !self.is_question_dock_collapsed()
+            && self.question_dock_input_focus_handle.is_focused(window);
+        let (base, caret_pos) = if qdock {
+            (
+                self.question_dock_bounds.unwrap_or(element_bounds),
+                self.question_dock_caret_pos,
+            )
+        } else {
+            (
+                self.composer_bounds.unwrap_or(element_bounds),
+                self.composer_caret_pos,
+            )
+        };
+        let pos = caret_pos.unwrap_or_else(|| {
             gpui::point(
                 base.left() + px(THREAD_COMPOSER_PAD_X_PX),
                 base.top() + px(THREAD_COMPOSER_PAD_Y_PX),
@@ -11249,9 +11670,16 @@ impl EntityInputHandler for ThreadPane {
     fn character_index_for_point(
         &mut self,
         point: Point<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.question_dock.active_payload.is_some()
+            && !self.is_question_dock_collapsed()
+            && self.question_dock_input_focus_handle.is_focused(window)
+        {
+            let utf8 = self.question_dock_hit_test_utf8(point);
+            return Some(self.question_dock_composer.utf8_to_utf16_offset(utf8));
+        }
         if self.in_secondary_input() {
             return None;
         }
@@ -11271,6 +11699,7 @@ struct ThreadComposerPrepaint {
 struct ComposerInputHook {
     pane: Entity<ThreadPane>,
     palette: &'static ThemePalette,
+    is_question_dock: bool,
     text: String,
     placeholder: SharedString,
     selected: Range<usize>,
@@ -11279,6 +11708,7 @@ struct ComposerInputHook {
     focused: bool,
     caret_visible: bool,
     scroll_y: Pixels,
+    max_height_px: f32,
 }
 
 impl IntoElement for ComposerInputHook {
@@ -11325,6 +11755,7 @@ impl gpui::Element for ComposerInputHook {
             false,
         );
         let line_height = px(THREAD_COMPOSER_LINE_HEIGHT_PX);
+        let max_height_px = self.max_height_px;
         let layout_id = window.request_measured_layout(
             style,
             move |known_dimensions, available_space, window, _cx| {
@@ -11366,7 +11797,7 @@ impl gpui::Element for ComposerInputHook {
                 let max_h = crate::composer::composer_max_height_px(
                     f32::from(window.viewport_size().height),
                     THREAD_COMPOSER_MIN_HEIGHT_PX,
-                    200.0,
+                    max_height_px,
                 );
                 let height = (shaped_height + px(space::both_sides(THREAD_COMPOSER_PAD_Y_PX)))
                     .max(px(THREAD_COMPOSER_MIN_HEIGHT_PX))
@@ -11436,25 +11867,35 @@ impl gpui::Element for ComposerInputHook {
         let shared_lines = Rc::new(lines);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
+        let is_question_dock = self.is_question_dock;
         self.pane.update(cx, |pane, cx| {
-            let old = dictation::thread_layout(pane.composer_bounds);
-            let next = dictation::thread_layout(Some(bounds));
-            if old.full != next.full || old.inline_tools != next.inline_tools {
-                pane.close_composer_tools();
+            if is_question_dock {
+                pane.question_dock_bounds = Some(bounds);
+                pane.question_dock_caret_pos = Some(caret_pos);
+                pane.question_dock_lines = Rc::clone(&shared_lines);
+                pane.question_dock_scroll_y = scroll_y;
+                pane.question_dock_content_height = content_height;
+                pane.question_dock_viewport_height = viewport_height;
+            } else {
+                let old = dictation::thread_layout(pane.composer_bounds);
+                let next = dictation::thread_layout(Some(bounds));
+                if old.full != next.full || old.inline_tools != next.inline_tools {
+                    pane.close_composer_tools();
+                }
+                if old != next
+                    || dictation::narrow_toolbar(pane.composer_bounds)
+                        != dictation::narrow_toolbar(Some(bounds))
+                    || (pane.context_panel_expanded && pane.composer_bounds != Some(bounds))
+                {
+                    cx.notify();
+                }
+                pane.composer_bounds = Some(bounds);
+                pane.composer_caret_pos = Some(caret_pos);
+                pane.composer_lines = Rc::clone(&shared_lines);
+                pane.composer_scroll_y = scroll_y;
+                pane.composer_content_height = content_height;
+                pane.composer_viewport_height = viewport_height;
             }
-            if old != next
-                || dictation::narrow_toolbar(pane.composer_bounds)
-                    != dictation::narrow_toolbar(Some(bounds))
-                || (pane.context_panel_expanded && pane.composer_bounds != Some(bounds))
-            {
-                cx.notify();
-            }
-            pane.composer_bounds = Some(bounds);
-            pane.composer_caret_pos = Some(caret_pos);
-            pane.composer_lines = Rc::clone(&shared_lines);
-            pane.composer_scroll_y = scroll_y;
-            pane.composer_content_height = content_height;
-            pane.composer_viewport_height = viewport_height;
         });
 
         ThreadComposerPrepaint {
@@ -11476,7 +11917,12 @@ impl gpui::Element for ComposerInputHook {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus_handle = self.pane.read(cx).focus_handle.clone();
+        let is_question_dock = self.is_question_dock;
+        let focus_handle = if is_question_dock {
+            self.pane.read(cx).question_dock_input_focus_handle.clone()
+        } else {
+            self.pane.read(cx).focus_handle.clone()
+        };
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.pane.clone()),
@@ -11500,17 +11946,31 @@ impl gpui::Element for ComposerInputHook {
                 pane.search_focused = false;
                 pane.work_item_active_field = None;
                 pane.text_selection.borrow_mut().clear();
-                let offset = pane.composer_hit_test_utf8_with_chips(event.position);
-                pane.composer_drag.begin_click(
-                    &mut pane.composer,
-                    offset,
-                    event.click_count,
-                    event.modifiers.shift,
-                );
-                pane.inline_composer
-                    .set_selection(pane.composer.anchor_utf8(), pane.composer.cursor_utf8());
-                CursorBlink::touch(pane, |v| &mut v.cursor_blink, cx);
-                pane.focus_handle.focus(window);
+                if is_question_dock {
+                    pane.question_dock_input_focused = true;
+                    let offset = pane.question_dock_hit_test_utf8(event.position);
+                    pane.question_dock_drag.begin_click(
+                        &mut pane.question_dock_composer,
+                        offset,
+                        event.click_count,
+                        event.modifiers.shift,
+                    );
+                    CursorBlink::touch(pane, |v| &mut v.cursor_blink, cx);
+                    pane.question_dock_input_focus_handle.focus(window);
+                } else {
+                    pane.question_dock_input_focused = false;
+                    let offset = pane.composer_hit_test_utf8_with_chips(event.position);
+                    pane.composer_drag.begin_click(
+                        &mut pane.composer,
+                        offset,
+                        event.click_count,
+                        event.modifiers.shift,
+                    );
+                    pane.inline_composer
+                        .set_selection(pane.composer.anchor_utf8(), pane.composer.cursor_utf8());
+                    CursorBlink::touch(pane, |v| &mut v.cursor_blink, cx);
+                    pane.focus_handle.focus(window);
+                }
                 cx.notify();
             });
             cx.stop_propagation();
@@ -11518,21 +11978,43 @@ impl gpui::Element for ComposerInputHook {
 
         let pane_move = self.pane.clone();
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
-            if phase != DispatchPhase::Bubble || !pane_move.read(cx).composer_drag.active {
+            let drag_active = if is_question_dock {
+                pane_move.read(cx).question_dock_drag.active
+            } else {
+                pane_move.read(cx).composer_drag.active
+            };
+            if phase != DispatchPhase::Bubble || !drag_active {
                 return;
             }
             pane_move.update(cx, |pane, cx| {
                 if event.pressed_button != Some(MouseButton::Left) {
-                    if pane.composer_drag.end_drag() {
+                    let ended = if is_question_dock {
+                        pane.question_dock_drag.end_drag()
+                    } else {
+                        pane.composer_drag.end_drag()
+                    };
+                    if ended {
                         cx.notify();
                     }
                     return;
                 }
-                let offset = pane.composer_hit_test_utf8_with_chips(event.position);
-                if pane.composer_drag.update_drag(&mut pane.composer, offset) {
-                    pane.inline_composer
-                        .set_selection(pane.composer.anchor_utf8(), pane.composer.cursor_utf8());
-                    cx.notify();
+                if is_question_dock {
+                    let offset = pane.question_dock_hit_test_utf8(event.position);
+                    if pane
+                        .question_dock_drag
+                        .update_drag(&mut pane.question_dock_composer, offset)
+                    {
+                        cx.notify();
+                    }
+                } else {
+                    let offset = pane.composer_hit_test_utf8_with_chips(event.position);
+                    if pane.composer_drag.update_drag(&mut pane.composer, offset) {
+                        pane.inline_composer.set_selection(
+                            pane.composer.anchor_utf8(),
+                            pane.composer.cursor_utf8(),
+                        );
+                        cx.notify();
+                    }
                 }
             });
         });
@@ -11542,14 +12024,22 @@ impl gpui::Element for ComposerInputHook {
             if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                 return;
             }
-            let has_drag_state = pane_up.read(cx).composer_drag.active
-                || pane_up.read(cx).inline_composer.drag_indicator().is_some();
+            let has_drag_state = if is_question_dock {
+                pane_up.read(cx).question_dock_drag.active
+            } else {
+                pane_up.read(cx).composer_drag.active
+                    || pane_up.read(cx).inline_composer.drag_indicator().is_some()
+            };
             if !has_drag_state {
                 return;
             }
             pane_up.update(cx, |pane, cx| {
-                let mut changed = pane.composer_drag.end_drag();
-                if pane.inline_composer.drag_indicator().is_some() {
+                let mut changed = if is_question_dock {
+                    pane.question_dock_drag.end_drag()
+                } else {
+                    pane.composer_drag.end_drag()
+                };
+                if !is_question_dock && pane.inline_composer.drag_indicator().is_some() {
                     pane.inline_composer.clear_drag_hover();
                     changed = true;
                 }
@@ -11567,7 +12057,12 @@ impl gpui::Element for ComposerInputHook {
                 (bounds.size.height - px(space::S1U)).max(px(0.0)),
             ),
         );
-        let show_selection = (self.focused || self.pane.read(cx).composer_drag.active)
+        let drag_active_for_sel = if is_question_dock {
+            self.pane.read(cx).question_dock_drag.active
+        } else {
+            self.pane.read(cx).composer_drag.active
+        };
+        let show_selection = (self.focused || drag_active_for_sel)
             && !self.text.is_empty()
             && self.selected.start < self.selected.end;
         window.with_content_mask(
@@ -14211,20 +14706,19 @@ impl Render for ThreadPane {
             .child(ComposerInputHook {
                 pane: cx.entity().clone(),
                 palette,
+                is_question_dock: false,
                 text: self.composer.text().to_string(),
-                placeholder: if let Some(prompt) = self.question_dock.current_prompt() {
-                    crate::ui_components::nara::question_dock_placeholder(prompt).into()
-                } else {
-                    self.display_lang
-                        .text("이어서 시키기", "Ask to follow up")
-                        .into()
-                },
+                placeholder: self
+                    .display_lang
+                    .text("이어서 시키기", "Ask to follow up")
+                    .into(),
                 selected: self.composer.selected_range(),
                 cursor_utf8: self.composer.cursor_utf8(),
                 marked: self.composer.marked_range(),
                 focused: composer_focused,
                 caret_visible: composer_caret_visible,
                 scroll_y: self.composer_scroll_y,
+                max_height_px: 200.0,
             });
         let toolbar = if let Some(session) = &self.dictation {
             dictation::toolbar(self, session, layout, palette, cx)
@@ -14392,6 +14886,32 @@ impl Render for ThreadPane {
             p.turn_active = p.turn_active || self.is_turn_active();
             p
         });
+        let pane_for_drag_move = cx.entity().clone();
+        let normal_composer_card = composer_chrome(
+            "thread-composer-card",
+            ComposerChrome {
+                layout,
+                notices,
+                attachments,
+                field,
+                tray: tray.filter(|_| self.dictation.is_none()),
+                toolbar,
+                on_drag_move: Some(Rc::new(move |event, _, cx| {
+                    pane_for_drag_move.update(cx, |this, cx| {
+                        this.update_composer_drag_hover(event.event.position, event.bounds, cx);
+                    });
+                })),
+                on_drop: Some(Rc::new(move |paths, window, cx| {
+                    let drop_pos = window.mouse_position();
+                    pane_for_drop.update(cx, |this, cx| {
+                        let offset = this.composer_hit_test_utf8_with_chips(drop_pos);
+                        this.add_attachment_paths_at(paths.paths(), offset, cx);
+                    });
+                })),
+            },
+            palette,
+        )
+        .into_any_element();
         let composer_or_dock = if let Some(payload) = active_question_payload {
             let lock = self.question_dock_edit_lock();
             let draft = self.question_dock.draft_for(&payload.key);
@@ -14403,89 +14923,113 @@ impl Render for ThreadPane {
             let tx_collapse = self.a2ui_action_tx.clone();
             let tx_submit = self.a2ui_action_tx.clone();
             let tx_stop = self.a2ui_action_tx.clone();
-            let focus_well = self.focus_handle.clone();
+            let focus_well = self.question_dock_input_focus_handle.clone();
+            let focus_well_slot = focus_well.clone();
             let card_focus = self.question_dock_focus_handle.clone();
+            let qdock_input_focused =
+                !draft.collapsed && self.question_dock_input_focus_handle.is_focused(window);
+            let qdock_caret_visible =
+                qdock_input_focused && window.is_window_active() && composer_caret_visible;
+            let qdock_placeholder = self
+                .question_dock
+                .current_prompt()
+                .map(crate::ui_components::nara::question_dock_placeholder)
+                .unwrap_or("기타 답변");
+            let qdock_field = div()
+                .w_full()
+                .min_w(px(0.0))
+                .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                    let delta_y = event
+                        .delta
+                        .pixel_delta(px(THREAD_COMPOSER_LINE_HEIGHT_PX))
+                        .y;
+                    this.scroll_question_dock_by(delta_y, cx);
+                }))
+                .child(ComposerInputHook {
+                    pane: cx.entity().clone(),
+                    palette,
+                    is_question_dock: true,
+                    text: self.question_dock_composer.text().to_string(),
+                    placeholder: qdock_placeholder.into(),
+                    selected: self.question_dock_composer.selected_range(),
+                    cursor_utf8: self.question_dock_composer.cursor_utf8(),
+                    marked: self.question_dock_composer.marked_range(),
+                    focused: qdock_input_focused,
+                    caret_visible: qdock_caret_visible,
+                    scroll_y: self.question_dock_scroll_y,
+                    max_height_px: crate::theme::nara_layout::QUESTION_DOCK_INPUT_MAX_HEIGHT_PX
+                        - space::both_sides(space::S2U),
+                });
             let well_slot = div()
                 .id("qdock-composer-well-hit")
                 .w_full()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |_this, _, window, cx| {
+                    cx.listener(move |this, _, window, cx| {
+                        this.question_dock_input_focused = true;
+                        this.search_focused = false;
+                        this.work_item_active_field = None;
                         cx.stop_propagation();
-                        focus_well.focus(window);
+                        focus_well_slot.focus(window);
                         cx.notify();
                     }),
                 )
-                .child(field)
+                .child(qdock_field)
                 .into_any_element();
             div()
-                .id("qdock-slot")
+                .id("thread-question-and-composer-stack")
                 .w_full()
-                .child(crate::ui_components::nara::render_question_dock(
-                    crate::ui_components::nara::QuestionDockRenderProps {
-                        payload: &payload,
-                        draft: &draft,
-                        lock,
-                        is_submitting,
-                        window_height,
-                        show_numeric_shortcuts: true,
-                        scroll_handle: &scroll_handle,
-                        card_focus_handle: Some(&card_focus),
-                        composer_input_slot: well_slot,
-                        callbacks: crate::ui_components::nara::QuestionDockCallbacks {
-                            on_toggle_option: Arc::new(move |option_id| {
-                                let _ = tx_toggle.try_send(
-                                    A2UiThreadAction::QuestionDockToggleOption { option_id },
-                                );
-                            }),
-                            on_step: Arc::new(move |delta| {
-                                let _ =
-                                    tx_step.try_send(A2UiThreadAction::QuestionDockStep { delta });
-                            }),
-                            on_toggle_collapse: Arc::new(move || {
-                                let _ = tx_collapse
-                                    .try_send(A2UiThreadAction::QuestionDockToggleCollapse);
-                            }),
-                            on_submit: Arc::new(move || {
-                                let _ = tx_submit.try_send(A2UiThreadAction::QuestionDockSubmit);
-                            }),
-                            on_stop: payload.turn_active.then(|| {
-                                Arc::new(move || {
-                                    let _ = tx_stop.try_send(A2UiThreadAction::QuestionDockStop);
-                                }) as Arc<dyn Fn() + Send + Sync>
-                            }),
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(space::S2U))
+                .child(div().id("qdock-slot").w_full().child(
+                    crate::ui_components::nara::render_question_dock(
+                        crate::ui_components::nara::QuestionDockRenderProps {
+                            payload: &payload,
+                            draft: &draft,
+                            lock,
+                            is_submitting,
+                            window_height,
+                            show_numeric_shortcuts: true,
+                            scroll_handle: &scroll_handle,
+                            card_focus_handle: Some(&card_focus),
+                            input_focus_handle: Some(&focus_well),
+                            composer_input_slot: well_slot,
+                            callbacks: crate::ui_components::nara::QuestionDockCallbacks {
+                                on_toggle_option: Arc::new(move |option_id| {
+                                    let _ = tx_toggle.try_send(
+                                        A2UiThreadAction::QuestionDockToggleOption { option_id },
+                                    );
+                                }),
+                                on_step: Arc::new(move |delta| {
+                                    let _ = tx_step
+                                        .try_send(A2UiThreadAction::QuestionDockStep { delta });
+                                }),
+                                on_toggle_collapse: Arc::new(move || {
+                                    let _ = tx_collapse
+                                        .try_send(A2UiThreadAction::QuestionDockToggleCollapse);
+                                }),
+                                on_submit: Arc::new(move || {
+                                    let _ =
+                                        tx_submit.try_send(A2UiThreadAction::QuestionDockSubmit);
+                                }),
+                                on_stop: payload.turn_active.then(|| {
+                                    Arc::new(move || {
+                                        let _ =
+                                            tx_stop.try_send(A2UiThreadAction::QuestionDockStop);
+                                    })
+                                        as Arc<dyn Fn() + Send + Sync>
+                                }),
+                            },
+                            palette,
                         },
-                        palette,
-                    },
+                    ),
                 ))
+                .child(normal_composer_card)
                 .into_any_element()
         } else {
-            let pane_for_drag_move = cx.entity().clone();
-            composer_chrome(
-                "thread-composer-card",
-                ComposerChrome {
-                    layout,
-                    notices,
-                    attachments,
-                    field,
-                    tray: tray.filter(|_| self.dictation.is_none()),
-                    toolbar,
-                    on_drag_move: Some(Rc::new(move |event, _, cx| {
-                        pane_for_drag_move.update(cx, |this, cx| {
-                            this.update_composer_drag_hover(event.event.position, event.bounds, cx);
-                        });
-                    })),
-                    on_drop: Some(Rc::new(move |paths, window, cx| {
-                        let drop_pos = window.mouse_position();
-                        pane_for_drop.update(cx, |this, cx| {
-                            let offset = this.composer_hit_test_utf8_with_chips(drop_pos);
-                            this.add_attachment_paths_at(paths.paths(), offset, cx);
-                        });
-                    })),
-                },
-                palette,
-            )
-            .into_any_element()
+            normal_composer_card
         };
 
         let approval_cards = self.approval_cards();
@@ -26013,5 +26557,126 @@ mod tests {
         assert!(!deferred.contains(&file_path));
         assert!(!file_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn question_dock_follow_up_block_reason_covers_all_gates() {
+        let lang = crate::ui_components::nara::NaraDisplayLang::Ko;
+        assert!(
+            resolve_question_dock_follow_up_block_reason(true, true, false, lang, None, true)
+                .expect("attachments blocked")
+                .contains("첨부")
+        );
+        assert!(
+            resolve_question_dock_follow_up_block_reason(false, false, false, lang, None, true)
+                .expect("offline blocked")
+                .contains("오프라인")
+        );
+        assert_eq!(
+            resolve_question_dock_follow_up_block_reason(false, true, true, lang, None, true),
+            Some(compact_pending_reason(lang))
+        );
+        assert_eq!(
+            resolve_question_dock_follow_up_block_reason(
+                false,
+                true,
+                false,
+                lang,
+                Some(slash_commands::SIDE_CHAT_NESTED_REASON_KO),
+                true,
+            ),
+            Some(slash_commands::SIDE_CHAT_NESTED_REASON_KO)
+        );
+        assert!(
+            resolve_question_dock_follow_up_block_reason(false, true, false, lang, None, false)
+                .expect("missing side_chat handler blocked")
+                .contains("side_chat")
+        );
+        assert_eq!(
+            resolve_question_dock_follow_up_block_reason(false, true, false, lang, None, true),
+            None
+        );
+    }
+
+    #[test]
+    fn question_dock_follow_up_prompt_uses_active_step_and_excludes_unsent_card_text() {
+        let payload = crate::ui_components::nara::QuestionDockPayload {
+            key: crate::ui_components::nara::QuestionDockKey::Respond {
+                session_id: "s1".into(),
+                request_id: "r1".into(),
+            },
+            source: crate::ui_components::nara::QuestionDockSource::Respond {
+                inbox_id: "i1".into(),
+                request_id: "r1".into(),
+                item_id: "it1".into(),
+            },
+            title: Some("배포 확인".into()),
+            questions: vec![
+                crate::ui_components::nara::QuestionDockPrompt {
+                    id: "q1".into(),
+                    question: "첫 번째 질문".into(),
+                    multi_select: false,
+                    allow_free_text: true,
+                    options: vec![crate::ui_components::nara::QuestionDockOption {
+                        id: "a".into(),
+                        label: "웹".into(),
+                        description: None,
+                        recommended: false,
+                    }],
+                },
+                crate::ui_components::nara::QuestionDockPrompt {
+                    id: "q2".into(),
+                    question: "두 번째 질문".into(),
+                    multi_select: true,
+                    allow_free_text: true,
+                    options: vec![
+                        crate::ui_components::nara::QuestionDockOption {
+                            id: "b".into(),
+                            label: "Mac".into(),
+                            description: None,
+                            recommended: false,
+                        },
+                        crate::ui_components::nara::QuestionDockOption {
+                            id: "c".into(),
+                            label: "iOS".into(),
+                            description: None,
+                            recommended: false,
+                        },
+                    ],
+                },
+            ],
+            turn_active: true,
+        };
+        let prompt = crate::ui_components::nara::format_question_side_chat_prompt(
+            &payload,
+            1,
+            "이유가 궁금해요",
+        );
+        assert!(prompt.contains("두 번째 질문"));
+        assert!(prompt.contains("선택지: Mac / iOS"));
+        assert!(prompt.contains("[추가 질문]\n이유가 궁금해요"));
+        assert!(!prompt.contains("첫 번째 질문"));
+        assert!(!prompt.contains("기타 답변"));
+    }
+
+    #[test]
+    fn question_dock_width_and_composer_height_stay_bounded_at_narrow_viewports() {
+        let narrow_card_width = 320.0_f32;
+        let qdock_inner_width =
+            narrow_card_width - space::both_sides(space::S4U) - space::both_sides(space::S3U);
+        let pad_x = space::both_sides(THREAD_COMPOSER_PAD_X_PX);
+        let wrap_width = (qdock_inner_width - pad_x).max(dim::legacy::D80);
+        assert!(wrap_width >= dim::legacy::D80);
+        assert!(wrap_width <= qdock_inner_width);
+        assert!(wrap_width < narrow_card_width);
+        let qdock_max_h = crate::theme::nara_layout::QUESTION_DOCK_INPUT_MAX_HEIGHT_PX
+            - space::both_sides(space::S2U);
+        let resolved_max = crate::composer::composer_max_height_px(
+            390.0,
+            THREAD_COMPOSER_MIN_HEIGHT_PX,
+            qdock_max_h,
+        );
+        assert!(resolved_max >= THREAD_COMPOSER_MIN_HEIGHT_PX);
+        assert!(resolved_max <= qdock_max_h);
     }
 }
