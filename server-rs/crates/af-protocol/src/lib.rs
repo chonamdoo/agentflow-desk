@@ -23,6 +23,7 @@ pub mod remote;
 pub mod review_outcomes;
 pub mod review_policy;
 pub mod review_verdict;
+pub mod session_flow;
 pub mod session_todos;
 pub use af_policy::{image_engines, policy_scalars, providers, swarm_scalars};
 pub mod settings;
@@ -229,6 +230,12 @@ pub use remote::{
     RemoteInnerFrame, RemoteInnerHeader, RemoteRelayControlMessage, RemoteResumeOkPayload,
     RemoteResumePayload, RemoteResumptionTicketEnvelope, RemoteRole, RemoteWireError,
     validate_outer_frame_size, validate_remote_identifier,
+};
+pub use session_flow::{
+    MAX_SESSION_FLOW_OWNER_NAME_LEN, MAX_SESSION_FLOW_PROVIDER_ID_LEN,
+    MAX_SESSION_FLOW_STEP_ID_LEN, MAX_SESSION_FLOW_STEP_LABEL_LEN, MAX_SESSION_FLOW_STEPS,
+    PatchSessionFlowRequest, SESSION_FLOW_EVENT_UPDATED, SessionFlowOwnerKind, SessionFlowResponse,
+    SessionFlowStep, SessionFlowStepStatus,
 };
 pub use session_todos::{
     ActiveTodoPlanSnapshot, FallbackTodoEntryInput, FallbackTodoOp, FallbackTodoToolRequest,

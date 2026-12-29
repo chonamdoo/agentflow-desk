@@ -29,6 +29,7 @@ pub mod qa_summary_turn;
 mod queued_turns;
 pub mod room_summary;
 pub mod session_delete;
+mod session_flow;
 pub mod sessions_inbox_orch;
 mod skill_script_approvals;
 pub mod studios_smalls;

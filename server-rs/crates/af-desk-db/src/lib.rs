@@ -75,6 +75,7 @@ pub mod room_summary;
 pub mod rooms;
 pub mod self_improvement;
 pub mod session_cli_processes;
+pub mod session_flow;
 pub mod session_lifecycle;
 pub mod session_purge;
 pub mod session_todos;

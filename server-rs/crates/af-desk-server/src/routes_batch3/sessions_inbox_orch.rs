@@ -4725,6 +4725,12 @@ pub async fn handle(
             {
                 return Some(resp);
             }
+            if let Some(resp) =
+                super::session_flow::handle_session_flow_route(method, sid.clone(), action, ctx)
+                    .await
+            {
+                return Some(resp);
+            }
             let vault_for_sr = ctx.state.vault();
             if let Some(resp) = crate::secret_requests::handle_session_secret_requests_route(
                 method,
