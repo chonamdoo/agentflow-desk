@@ -368,6 +368,13 @@ async fn handle_http_request(
     stop_rx: watch::Receiver<bool>,
     permit_slot: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
+    if req.uri().scheme().is_some() || req.uri().authority().is_some() {
+        app.metrics.inc_rejected_auth();
+        return Ok(plain_response(
+            StatusCode::BAD_REQUEST,
+            "absolute uri forbidden",
+        ));
+    }
     let path = req.uri().path().to_string();
     let method = req.method().clone();
 

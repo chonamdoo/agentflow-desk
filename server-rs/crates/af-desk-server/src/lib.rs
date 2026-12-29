@@ -105,6 +105,7 @@ use af_desk_routes::qa_browser;
 pub use af_desk_routes::qa_mcp;
 pub(crate) use af_desk_routes::quota_summary;
 pub use af_desk_routes::readonly_brief_mcp;
+pub mod remote_relay_egress;
 pub(crate) mod report_mcp;
 pub(crate) use af_desk_routes::restart_resume;
 pub use af_desk_routes::room_runner;

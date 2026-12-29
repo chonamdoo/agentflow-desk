@@ -71,10 +71,29 @@ pub struct ExternalBotsCapabilities {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteRelayCapabilities {
+    pub enabled: bool,
+    pub connected: bool,
+    pub state: &'static str,
+    pub default_scope: &'static str,
+    pub read_only_default: bool,
+    pub opt_in_default_off: bool,
+    pub requires_verified_session: bool,
+    pub active_sessions: usize,
+    pub supports_host_mode: bool,
+    pub kr_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConnectionsCapabilitiesResponse {
     pub channels: Vec<ChannelCapabilities>,
     pub mcp: McpConnectionsCapabilities,
     pub external_bots: ExternalBotsCapabilities,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_relay: Option<RemoteRelayCapabilities>,
 }
 
 fn imap_presets_support_smtp() -> bool {
@@ -165,12 +184,37 @@ fn build_channel_capability(id: &'static str, imap_smtp_supported: bool) -> Chan
 pub fn build_connections_capabilities(
     external_pairing_supported: bool,
 ) -> ConnectionsCapabilitiesResponse {
+    build_connections_capabilities_with_relay(external_pairing_supported, None)
+}
+
+pub fn build_connections_capabilities_with_relay(
+    external_pairing_supported: bool,
+    remote_relay_status: Option<&crate::encrypted_remote_ingress::RemoteRelayStatusSnapshot>,
+) -> ConnectionsCapabilitiesResponse {
     let imap_smtp_supported = imap_presets_support_smtp();
     let channels = CHANNEL_IDS
         .iter()
         .copied()
         .map(|id| build_channel_capability(id, imap_smtp_supported))
         .collect();
+    let remote_relay = remote_relay_status.and_then(|snap| {
+        if !snap.enabled {
+            return None;
+        }
+        Some(RemoteRelayCapabilities {
+            enabled: snap.enabled,
+            connected: snap.connected,
+            state: snap.state.as_str(),
+            default_scope: crate::encrypted_remote_ingress::REMOTE_SCOPE_MOBILE_READONLY,
+            read_only_default: true,
+            opt_in_default_off: true,
+            requires_verified_session: true,
+            active_sessions: snap.active_sessions,
+            supports_host_mode: snap.supports_host_mode,
+            kr_only: snap.kr_only,
+            last_error_code: snap.last_error_code.clone(),
+        })
+    });
     ConnectionsCapabilitiesResponse {
         channels,
         mcp: McpConnectionsCapabilities {
@@ -193,6 +237,7 @@ pub fn build_connections_capabilities(
                 },
             ],
         },
+        remote_relay,
     }
 }
 
@@ -207,7 +252,11 @@ pub async fn handle(method: &Method, ctx: &Batch3Context<'_>) -> Response<Full<B
             .insert(ALLOW, HeaderValue::from_static("GET"));
         return resp;
     }
-    let payload = build_connections_capabilities(ctx.state.external_paired_bots().is_enabled());
+    let relay_snapshot = ctx.state.remote_relay_status.snapshot();
+    let payload = build_connections_capabilities_with_relay(
+        ctx.state.external_paired_bots().is_enabled(),
+        Some(&relay_snapshot),
+    );
     with_no_store(json_response_opts(
         StatusCode::OK,
         &payload,
@@ -387,5 +436,58 @@ mod tests {
         assert!(raw["channels"].is_array());
         assert_eq!(raw["mcp"]["desktopOnlyInstall"], true);
         assert_eq!(raw["externalBots"]["optInDefaultOff"], true);
+        assert!(raw.get("remoteRelay").is_none());
+    }
+
+    #[test]
+    fn remote_relay_capability_reflects_live_state_and_scopes() {
+        use crate::encrypted_remote_ingress::{
+            RemoteRelayConnectionState, RemoteRelayStatusSnapshot,
+        };
+
+        let disabled_snap = RemoteRelayStatusSnapshot::disabled();
+        let disabled = build_connections_capabilities_with_relay(false, Some(&disabled_snap));
+        assert!(disabled.remote_relay.is_none());
+
+        let connected_snap = RemoteRelayStatusSnapshot {
+            enabled: true,
+            connected: true,
+            state: RemoteRelayConnectionState::Connected,
+            active_sessions: 2,
+            reconnect_count: 1,
+            supports_host_mode: true,
+            kr_only: true,
+            last_error_code: None,
+        };
+        let connected = build_connections_capabilities_with_relay(false, Some(&connected_snap));
+        let rr = connected.remote_relay.expect("remoteRelay present");
+        assert!(rr.enabled);
+        assert!(rr.connected);
+        assert_eq!(rr.state, "connected");
+        assert_eq!(rr.default_scope, "mobile:readonly");
+        assert!(rr.read_only_default);
+        assert!(rr.opt_in_default_off);
+        assert!(rr.requires_verified_session);
+        assert_eq!(rr.active_sessions, 2);
+        assert!(rr.supports_host_mode);
+        assert!(rr.kr_only);
+        assert!(rr.last_error_code.is_none());
+
+        let rejected_snap = RemoteRelayStatusSnapshot {
+            enabled: true,
+            connected: false,
+            state: RemoteRelayConnectionState::Rejected,
+            active_sessions: 0,
+            reconnect_count: 0,
+            supports_host_mode: true,
+            kr_only: true,
+            last_error_code: Some("unauthorized".to_owned()),
+        };
+        let rejected = build_connections_capabilities_with_relay(false, Some(&rejected_snap));
+        let rr = rejected.remote_relay.expect("remoteRelay present");
+        assert!(rr.enabled);
+        assert!(!rr.connected);
+        assert_eq!(rr.state, "rejected");
+        assert_eq!(rr.last_error_code.as_deref(), Some("unauthorized"));
     }
 }
