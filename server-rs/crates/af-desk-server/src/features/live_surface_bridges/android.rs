@@ -1,4 +1,6 @@
+use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use af_protocol::live_surface::{
     LIVE_SURFACE_MAX_FRAME_BYTES, LiveSurfaceInputAction, LiveSurfaceKey,
@@ -6,6 +8,10 @@ use af_protocol::live_surface::{
 use tokio::sync::watch;
 
 use crate::live_surface_sessions::{LiveSurfaceSessionManager, LiveSurfaceSlot};
+use crate::qa_browser::mobile::{
+    AndroidAvdBootOutcome, AndroidBootMode, boot_android_avd_with_tools,
+    check_android_boot_completed, find_running_android_avd_serial, parse_android_avd_target,
+};
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::qa_tooling::tool_path;
 
@@ -16,16 +22,230 @@ use super::{
     run_bounded_stdout_command, run_status_command, sleep_or_cancel, validate,
 };
 
-pub(super) async fn run_capture_loop(
-    slot: Arc<LiveSurfaceSlot>,
-    live_surfaces: Weak<LiveSurfaceSessionManager>,
-    serial: String,
-    last_dimensions: Arc<Mutex<Option<(u32, u32)>>>,
-    cancel_rx: &mut watch::Receiver<bool>,
-    #[cfg(any(test, feature = "test-support"))] tool_overrides: Arc<
-        Mutex<std::collections::BTreeMap<String, std::path::PathBuf>>,
-    >,
+const ANDROID_AVD_BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+const ANDROID_AVD_BOOT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+fn is_surface_stopped(slot: &LiveSurfaceSlot) -> bool {
+    let hint = slot.capture_hint();
+    hint.shutdown || hint.state.is_terminal()
+}
+
+fn fail_surface(
+    slot: &LiveSurfaceSlot,
+    live_surfaces: &Weak<LiveSurfaceSessionManager>,
+    reason_code: &str,
+    message: &str,
 ) {
+    if let Some(mgr) = live_surfaces.upgrade() {
+        mgr.fail_surface_and_release(&slot.surface_id, reason_code, message);
+    } else {
+        slot.note_capture_state(
+            af_protocol::live_surface::LiveSurfaceState::Error,
+            Some(reason_code),
+            Some(message),
+        );
+    }
+}
+
+async fn wait_for_avd_ready(
+    slot: &LiveSurfaceSlot,
+    avd: &str,
+    adb: &Path,
+    timeout: Duration,
+    poll_interval: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<Option<String>, (&'static str, &'static str)> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if *cancel_rx.borrow() || is_surface_stopped(slot) {
+            return Ok(None);
+        }
+        let probe = find_running_android_avd_serial(avd, adb);
+        let outcome = tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    return Ok(None);
+                }
+                continue;
+            }
+            res = probe => res,
+        };
+        if let Ok(Some((serial, true))) = outcome {
+            return Ok(Some(serial));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err((
+                "boot_timeout",
+                "Android emulator did not finish booting in time.",
+            ));
+        }
+        let wait = poll_interval.min(deadline.saturating_duration_since(now));
+        if sleep_or_cancel(wait, cancel_rx).await {
+            return Ok(None);
+        }
+    }
+}
+
+async fn wait_for_serial_boot_completed(
+    slot: &LiveSurfaceSlot,
+    serial: &str,
+    adb: &Path,
+    timeout: Duration,
+    poll_interval: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<bool, (&'static str, &'static str)> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if *cancel_rx.borrow() || is_surface_stopped(slot) {
+            return Ok(false);
+        }
+        let probe = check_android_boot_completed(serial, adb);
+        let outcome = tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    return Ok(false);
+                }
+                continue;
+            }
+            res = probe => res,
+        };
+        if matches!(outcome, Ok(true)) {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err((
+                "boot_timeout",
+                "Android emulator did not finish booting in time.",
+            ));
+        }
+        let wait = poll_interval.min(deadline.saturating_duration_since(now));
+        if sleep_or_cancel(wait, cancel_rx).await {
+            return Ok(false);
+        }
+    }
+}
+
+pub(super) struct AndroidCaptureConfig {
+    pub(super) slot: Arc<LiveSurfaceSlot>,
+    pub(super) live_surfaces: Weak<LiveSurfaceSessionManager>,
+    pub(super) target: String,
+    pub(super) wait_for_boot: bool,
+    pub(super) resolved_serial: Arc<Mutex<Option<String>>>,
+    pub(super) last_dimensions: Arc<Mutex<Option<(u32, u32)>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) tool_overrides: Arc<Mutex<std::collections::BTreeMap<String, std::path::PathBuf>>>,
+}
+
+async fn resolve_ready_serial(
+    config: &AndroidCaptureConfig,
+    timeout: Duration,
+    poll_interval: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Option<String> {
+    if !config.wait_for_boot && !config.target.starts_with("avd:") {
+        return Some(config.target.clone());
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    let adb = super::LiveSurfaceBridgeManager::resolve_tool(&config.tool_overrides, "adb");
+    #[cfg(not(any(test, feature = "test-support")))]
+    let adb = tool_path("adb");
+    if let Some(avd) = parse_android_avd_target(&config.target) {
+        #[cfg(any(test, feature = "test-support"))]
+        let emulator =
+            super::LiveSurfaceBridgeManager::resolve_tool(&config.tool_overrides, "emulator");
+        #[cfg(not(any(test, feature = "test-support")))]
+        let emulator = tool_path("emulator");
+        if *cancel_rx.borrow() || is_surface_stopped(&config.slot) {
+            return None;
+        }
+        let outcome =
+            boot_android_avd_with_tools(avd, AndroidBootMode::MirrorWindowless, &adb, &emulator)
+                .await;
+        let serial = match outcome {
+            Ok(AndroidAvdBootOutcome::AlreadyRunning { serial }) => serial,
+            Ok(AndroidAvdBootOutcome::AlreadyBooting { .. } | AndroidAvdBootOutcome::Launched) => {
+                match wait_for_avd_ready(&config.slot, avd, &adb, timeout, poll_interval, cancel_rx)
+                    .await
+                {
+                    Ok(Some(serial)) => serial,
+                    Ok(None) => return None,
+                    Err((code, msg)) => {
+                        fail_surface(&config.slot, &config.live_surfaces, code, msg);
+                        return None;
+                    }
+                }
+            }
+            Err(err) => {
+                fail_surface(&config.slot, &config.live_surfaces, err.code, &err.message);
+                return None;
+            }
+        };
+        if let Some(mgr) = config.live_surfaces.upgrade()
+            && let Err(err) = mgr.upgrade_device_claim(&config.slot.surface_id, &serial)
+        {
+            mgr.fail_surface_and_release(&config.slot.surface_id, err.code, &err.message);
+            return None;
+        }
+        return Some(serial);
+    }
+    if config.target.starts_with("avd:") {
+        fail_surface(
+            &config.slot,
+            &config.live_surfaces,
+            "invalid_target_id",
+            "Invalid Android AVD device ID.",
+        );
+        return None;
+    }
+    match wait_for_serial_boot_completed(
+        &config.slot,
+        &config.target,
+        &adb,
+        timeout,
+        poll_interval,
+        cancel_rx,
+    )
+    .await
+    {
+        Ok(true) => Some(config.target.clone()),
+        Ok(false) => None,
+        Err((code, msg)) => {
+            fail_surface(&config.slot, &config.live_surfaces, code, msg);
+            None
+        }
+    }
+}
+
+pub(super) async fn run_capture_loop(
+    config: AndroidCaptureConfig,
+    cancel_rx: &mut watch::Receiver<bool>,
+) {
+    let Some(serial) = resolve_ready_serial(
+        &config,
+        ANDROID_AVD_BOOT_TIMEOUT,
+        ANDROID_AVD_BOOT_POLL_INTERVAL,
+        cancel_rx,
+    )
+    .await
+    else {
+        return;
+    };
+    *config
+        .resolved_serial
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(serial.clone());
+    let AndroidCaptureConfig {
+        slot,
+        live_surfaces,
+        last_dimensions,
+        #[cfg(any(test, feature = "test-support"))]
+        tool_overrides,
+        ..
+    } = config;
     let dump_args = vec![
         "-s".to_owned(),
         serial.clone(),
@@ -252,4 +472,138 @@ fn build_adb_args(
         }
     }
     Ok(args)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use af_protocol::live_surface::{
+        CreateLiveSurfaceRequest, LiveSurfaceKind, LiveSurfaceState, LiveSurfaceViewerMode,
+    };
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_exec(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn make_overrides(
+        adb: &Path,
+        emulator: &Path,
+    ) -> Arc<Mutex<BTreeMap<String, std::path::PathBuf>>> {
+        let mut map = BTreeMap::new();
+        map.insert("adb".to_owned(), adb.to_path_buf());
+        map.insert("emulator".to_owned(), emulator.to_path_buf());
+        Arc::new(Mutex::new(map))
+    }
+
+    #[tokio::test]
+    async fn resolve_ready_serial_cancels_cleanly_and_fails_on_timeout_without_killing_emulator() {
+        let dir = std::env::temp_dir().join(format!("af-android-bridge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let emu_log = dir.join("emu.log");
+        let adb_log = dir.join("adb.log");
+        let fake_emu = dir.join("emulator");
+        let fake_adb = dir.join("adb");
+        write_exec(
+            &fake_emu,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-list-avds\" ]; then\n  printf 'Pixel_Boot\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+                emu_log.display()
+            ),
+        );
+        write_exec(
+            &fake_adb,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\nemulator-5554 device model:Pixel_Boot\\n'\n  exit 0\nfi\nif [ \"$3\" = \"emu\" ]; then\n  printf 'Pixel_Boot\\nOK\\n'\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ] && [ \"$4\" = \"getprop\" ]; then\n  printf '0\\n'\n  exit 0\nfi\nexit 0\n",
+                adb_log.display()
+            ),
+        );
+
+        let mgr = Arc::new(LiveSurfaceSessionManager::new());
+        let summary_timeout = mgr
+            .create_surface_starting(
+                "sess-timeout",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("avd:Pixel_Boot".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(10),
+                    url: None,
+                },
+                true,
+            )
+            .unwrap();
+        let slot_timeout = mgr.get_slot(&summary_timeout.surface_id).unwrap();
+        let (_tx1, mut rx1) = watch::channel(false);
+        let config_timeout = AndroidCaptureConfig {
+            slot: Arc::clone(&slot_timeout),
+            live_surfaces: Arc::downgrade(&mgr),
+            target: "avd:Pixel_Boot".to_owned(),
+            wait_for_boot: true,
+            resolved_serial: Arc::new(Mutex::new(None)),
+            last_dimensions: Arc::new(Mutex::new(None)),
+            tool_overrides: make_overrides(&fake_adb, &fake_emu),
+        };
+        let resolved_timeout = resolve_ready_serial(
+            &config_timeout,
+            Duration::from_millis(80),
+            Duration::from_millis(20),
+            &mut rx1,
+        )
+        .await;
+        assert!(resolved_timeout.is_none());
+        assert_eq!(slot_timeout.current_state(), LiveSurfaceState::Error);
+        assert!(!mgr.has_any_android_avd_claim());
+        assert!(!emu_log.exists());
+        let adb_calls = std::fs::read_to_string(&adb_log).unwrap_or_default();
+        assert!(!adb_calls.contains("emu kill"));
+
+        let summary_cancel = mgr
+            .create_surface_starting(
+                "sess-cancel",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("avd:Pixel_Boot".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(10),
+                    url: None,
+                },
+                true,
+            )
+            .unwrap();
+        let slot_cancel = mgr.get_slot(&summary_cancel.surface_id).unwrap();
+        let (tx2, mut rx2) = watch::channel(false);
+        let config_cancel = AndroidCaptureConfig {
+            slot: Arc::clone(&slot_cancel),
+            live_surfaces: Arc::downgrade(&mgr),
+            target: "avd:Pixel_Boot".to_owned(),
+            wait_for_boot: true,
+            resolved_serial: Arc::new(Mutex::new(None)),
+            last_dimensions: Arc::new(Mutex::new(None)),
+            tool_overrides: make_overrides(&fake_adb, &fake_emu),
+        };
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = tx2.send(true);
+        });
+        let resolved_cancel = resolve_ready_serial(
+            &config_cancel,
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+            &mut rx2,
+        )
+        .await;
+        cancel_task.await.unwrap();
+        assert!(resolved_cancel.is_none());
+        assert_ne!(slot_cancel.current_state(), LiveSurfaceState::Error);
+        mgr.delete_surface_async(&summary_cancel.surface_id)
+            .await
+            .unwrap();
+        let adb_calls_after = std::fs::read_to_string(&adb_log).unwrap_or_default();
+        assert!(!adb_calls_after.contains("emu kill"));
+        mgr.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

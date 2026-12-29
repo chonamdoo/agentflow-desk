@@ -1392,6 +1392,67 @@ impl LiveSurfaceSessionManager {
         }
     }
 
+    pub fn has_device_claim(&self, kind: LiveSurfaceKind, target_id: &str) -> bool {
+        let trimmed = target_id.trim();
+        if kind == LiveSurfaceKind::Unknown || trimmed.is_empty() {
+            return false;
+        }
+        let key = DeviceClaimKey {
+            kind,
+            target_id: trimmed.to_ascii_lowercase(),
+        };
+        mutex_lock(&self.device_claims).contains_key(&key)
+    }
+
+    pub fn has_any_android_avd_claim(&self) -> bool {
+        mutex_lock(&self.device_claims)
+            .keys()
+            .any(|key| key.kind == LiveSurfaceKind::Android && key.target_id.starts_with("avd:"))
+    }
+
+    pub fn upgrade_device_claim(
+        &self,
+        surface_id: &str,
+        resolved_target_id: &str,
+    ) -> LiveSurfaceResult<()> {
+        let trimmed = resolved_target_id.trim();
+        if trimmed.is_empty() {
+            return Err(LiveSurfaceError::bad_request(
+                LIVE_SURFACE_ERROR_INVALID_INPUT,
+                "Resolved device identifier is required.",
+            ));
+        }
+        let slot = self.get_slot(surface_id).ok_or_else(|| {
+            LiveSurfaceError::not_found("live_surface_not_found", "Live surface not found")
+        })?;
+        let mut claims = mutex_lock(&self.device_claims);
+        let mut inner = write_lock(&slot.inner);
+        if inner.state.is_terminal() {
+            return Err(LiveSurfaceError::not_found(
+                "live_surface_not_found",
+                "Live surface not found",
+            ));
+        }
+        let new_key = DeviceClaimKey {
+            kind: slot.kind,
+            target_id: trimmed.to_ascii_lowercase(),
+        };
+        if let Some(holder) = claims.get(&new_key)
+            && holder != surface_id
+        {
+            return Err(LiveSurfaceError::conflict(
+                LIVE_SURFACE_ERROR_IN_USE,
+                LIVE_SURFACE_IN_USE_MESSAGE,
+            ));
+        }
+        if let Some(old_key) = inner.device_key.take() {
+            release_device_claim_locked(&mut claims, surface_id, Some(&old_key));
+        }
+        claims.insert(new_key.clone(), surface_id.to_owned());
+        inner.device_key = Some(new_key);
+        Ok(())
+    }
+
     pub fn get_slot(&self, surface_id: &str) -> Option<Arc<LiveSurfaceSlot>> {
         read_lock(&self.surfaces).get(surface_id).cloned()
     }
@@ -2834,5 +2895,78 @@ mod tests {
             .expect("a released");
         assert_eq!(reacquired.session_id, "sess-clean-c");
         mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn upgrade_device_claim_replaces_avd_claim_rejects_conflict_and_ignores_closed() {
+        let mgr = Arc::new(LiveSurfaceSessionManager::new());
+        let avd_surf = mgr
+            .create_surface_starting(
+                "sess-a",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("avd:Pixel_Mirror".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(10),
+                    url: None,
+                },
+                true,
+            )
+            .unwrap();
+        assert!(mgr.has_any_android_avd_claim());
+        assert!(mgr.has_device_claim(LiveSurfaceKind::Android, "avd:pixel_mirror"));
+
+        let other_surf = mgr
+            .create_surface_starting(
+                "sess-b",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("emulator-5556".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(10),
+                    url: None,
+                },
+                true,
+            )
+            .unwrap();
+
+        let conflict = mgr
+            .upgrade_device_claim(&avd_surf.surface_id, "emulator-5556")
+            .unwrap_err();
+        assert_eq!(conflict.code, LIVE_SURFACE_ERROR_IN_USE);
+        assert!(mgr.has_device_claim(LiveSurfaceKind::Android, "emulator-5556"));
+        assert!(mgr.has_device_claim(LiveSurfaceKind::Android, "avd:Pixel_Mirror"));
+
+        mgr.upgrade_device_claim(&avd_surf.surface_id, "emulator-5554")
+            .unwrap();
+        assert!(!mgr.has_any_android_avd_claim());
+        assert!(mgr.has_device_claim(LiveSurfaceKind::Android, "emulator-5554"));
+        assert!(
+            mgr.create_surface_starting(
+                "sess-c",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("emulator-5554".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(10),
+                    url: None,
+                },
+                true,
+            )
+            .is_err()
+        );
+
+        mgr.delete_surface_async(&avd_surf.surface_id)
+            .await
+            .unwrap();
+        assert!(!mgr.has_device_claim(LiveSurfaceKind::Android, "emulator-5554"));
+        assert!(
+            mgr.upgrade_device_claim(&avd_surf.surface_id, "emulator-5554")
+                .is_err()
+        );
+        assert!(mgr.has_device_claim(LiveSurfaceKind::Android, "emulator-5556"));
+        mgr.delete_surface_async(&other_surf.surface_id)
+            .await
+            .unwrap();
     }
 }

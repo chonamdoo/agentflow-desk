@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,7 @@ use af_desk_core::qa_tooling::tool_path;
 pub use af_desk_core::qa_tooling::{device_tooling_present, ios_input_tooling_present};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const AVD_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const AXE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_INPUT_TEXT_BYTES: usize = 4096;
 const MAX_HIERARCHY_NODES: usize = 512;
@@ -435,12 +436,87 @@ async fn avd_name(device: &Device) -> Option<String> {
     if !device.can_touch || !device.id.starts_with("emulator-") {
         return None;
     }
-    let output = tool("adb", &["-s", &device.id, "emu", "avd", "name"])
-        .await
-        .ok()?;
-    let text = std::str::from_utf8(&output).ok()?;
+    avd_name_with_adb(&device.id, &tool_path("adb")).await
+}
+
+fn parse_avd_name_output(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw).ok()?;
     let (name, status) = text.trim().split_once('\n')?;
-    (status.trim() == "OK" && valid_id(name.trim())).then(|| name.trim().to_owned())
+    let trimmed = name.trim();
+    (status.trim() == "OK" && valid_avd_name(trimmed)).then(|| trimmed.to_owned())
+}
+
+pub async fn avd_name_with_adb(serial: &str, adb_path: &Path) -> Option<String> {
+    if !serial.starts_with("emulator-") || !valid_id(serial) {
+        return None;
+    }
+    let output = tool_output_with_timeout(
+        adb_path,
+        &["-s", serial, "emu", "avd", "name"],
+        AVD_PROBE_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_avd_name_output(&output.stdout)
+}
+
+pub async fn check_android_boot_completed(serial: &str, adb_path: &Path) -> QaResult<bool> {
+    check_id(Platform::Android, serial)?;
+    let output = tool_output_with_timeout(
+        adb_path,
+        &["-s", serial, "shell", "getprop", "sys.boot_completed"],
+        AVD_PROBE_TIMEOUT,
+    )
+    .await?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim() == "1")
+}
+
+pub async fn list_android_avds_with_emulator(emulator_path: &Path) -> QaResult<Vec<String>> {
+    let output =
+        tool_output_with_timeout(emulator_path, &["-list-avds"], AVD_PROBE_TIMEOUT).await?;
+    if !output.status.success() {
+        return Err(QaError::browser("Could not list Android virtual devices"));
+    }
+    Ok(parse_avds(&String::from_utf8_lossy(&output.stdout)))
+}
+
+pub async fn find_running_android_avd_serial(
+    avd: &str,
+    adb_path: &Path,
+) -> QaResult<Option<(String, bool)>> {
+    if !valid_avd_name(avd) {
+        return Err(QaError::invalid("Invalid Android AVD device ID"));
+    }
+    let output = tool_output_with_timeout(adb_path, &["devices", "-l"], AVD_PROBE_TIMEOUT).await?;
+    if !output.status.success() {
+        return Err(QaError::browser("Could not list Android devices"));
+    }
+    let devices = parse_adb(&String::from_utf8_lossy(&output.stdout));
+    for device in devices {
+        if !device.id.starts_with("emulator-") {
+            continue;
+        }
+        let Some(name) = avd_name_with_adb(&device.id, adb_path).await else {
+            continue;
+        };
+        if name == avd {
+            let boot_completed = if device.state == "device" {
+                check_android_boot_completed(&device.id, adb_path)
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            return Ok(Some((device.id, boot_completed)));
+        }
+    }
+    Ok(None)
 }
 
 async fn ios_devices() -> Vec<Device> {
@@ -1510,24 +1586,79 @@ fn append_text_command(command: &mut String, text: &str) {
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum AndroidBootMode {
+    Normal,
+    MirrorWindowless,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AndroidAvdBootOutcome {
+    AlreadyRunning { serial: String },
+    AlreadyBooting { serial: String },
+    Launched,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum BootTarget<'a> {
     AndroidAvd(&'a str),
     IosSimulator(&'a str),
 }
 
+pub fn parse_android_avd_target(raw: &str) -> Option<&str> {
+    raw.strip_prefix("avd:").filter(|name| valid_avd_name(name))
+}
+
+fn build_android_emulator_args(avd: &str, mode: AndroidBootMode) -> Vec<String> {
+    let mut args = vec!["-avd".to_owned(), avd.to_owned()];
+    if mode == AndroidBootMode::MirrorWindowless {
+        args.extend([
+            "-no-window".to_owned(),
+            "-no-audio".to_owned(),
+            "-no-boot-anim".to_owned(),
+        ]);
+    }
+    args
+}
+
+fn android_boot_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 pub async fn boot(platform: Platform, id: &str) -> QaResult<()> {
+    boot_with_mode(platform, id, AndroidBootMode::Normal)
+        .await
+        .map(|_| ())
+}
+
+pub async fn boot_with_mode(
+    platform: Platform,
+    id: &str,
+    mode: AndroidBootMode,
+) -> QaResult<AndroidAvdBootOutcome> {
     match parse_boot_target(platform, id)? {
-        BootTarget::AndroidAvd(avd) => boot_android_avd(avd).await,
-        BootTarget::IosSimulator(udid) => boot_ios_simulator(udid).await,
+        BootTarget::AndroidAvd(avd) => {
+            let adb = tool_path("adb");
+            let emulator = tool_path("emulator");
+            boot_android_avd_with_tools(avd, mode, &adb, &emulator).await
+        }
+        BootTarget::IosSimulator(udid) => {
+            if mode == AndroidBootMode::MirrorWindowless {
+                return Err(QaError::invalid(
+                    "windowless is only supported for Android emulators",
+                ));
+            }
+            boot_ios_simulator(udid)
+                .await
+                .map(|()| AndroidAvdBootOutcome::Launched)
+        }
     }
 }
 
 fn parse_boot_target(platform: Platform, id: &str) -> QaResult<BootTarget<'_>> {
     match platform {
         Platform::Android => {
-            let avd = id
-                .strip_prefix("avd:")
-                .filter(|name| valid_avd_name(name))
+            let avd = parse_android_avd_target(id)
                 .ok_or_else(|| QaError::invalid("Invalid Android AVD device ID"))?;
             Ok(BootTarget::AndroidAvd(avd))
         }
@@ -1561,11 +1692,35 @@ async fn boot_ios_simulator(udid: &str) -> QaResult<()> {
     Err(QaError::browser("Could not boot iOS simulator"))
 }
 
-async fn boot_android_avd(avd: &str) -> QaResult<()> {
-    let executable = tool_path("emulator");
-    let mut cmd = Command::new(executable);
+pub async fn boot_android_avd_with_tools(
+    avd: &str,
+    mode: AndroidBootMode,
+    adb_path: &Path,
+    emulator_path: &Path,
+) -> QaResult<AndroidAvdBootOutcome> {
+    if !valid_avd_name(avd) {
+        return Err(QaError::invalid("Invalid Android AVD device ID"));
+    }
+    let _guard = android_boot_lock().lock().await;
+    if let Some((serial, boot_completed)) = find_running_android_avd_serial(avd, adb_path).await? {
+        return Ok(if boot_completed {
+            AndroidAvdBootOutcome::AlreadyRunning { serial }
+        } else {
+            AndroidAvdBootOutcome::AlreadyBooting { serial }
+        });
+    }
+    let available = list_android_avds_with_emulator(emulator_path).await?;
+    if !available.iter().any(|name| name == avd) {
+        return Err(QaError::new(
+            hyper::StatusCode::NOT_FOUND,
+            "device_not_found",
+            "Android virtual device not found",
+        ));
+    }
+    let args = build_android_emulator_args(avd, mode);
+    let mut cmd = Command::new(emulator_path);
     af_desk_core::publish_credential::strip_publish_credential_env(&mut cmd);
-    cmd.args(["-avd", avd])
+    cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1583,7 +1738,7 @@ async fn boot_android_avd(avd: &str) -> QaResult<()> {
             QaError::browser("Could not launch Android emulator")
         }
     })?;
-    Ok(())
+    Ok(AndroidAvdBootOutcome::Launched)
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -1854,12 +2009,15 @@ fn now_ms() -> i64 {
     i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
 }
 
-async fn tool_output(program: &str, args: &[&str]) -> QaResult<std::process::Output> {
-    let executable = tool_path(program);
+async fn tool_output_with_timeout(
+    executable: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> QaResult<std::process::Output> {
     let mut cmd = Command::new(executable);
     af_desk_core::publish_credential::strip_publish_credential_env(&mut cmd);
     tokio::time::timeout(
-        COMMAND_TIMEOUT,
+        timeout,
         cmd.args(args)
             .stdin(Stdio::null())
             .kill_on_drop(true)
@@ -1878,6 +2036,11 @@ async fn tool_output(program: &str, args: &[&str]) -> QaResult<std::process::Out
             QaError::browser("Could not run mobile device command")
         }
     })
+}
+
+async fn tool_output(program: &str, args: &[&str]) -> QaResult<std::process::Output> {
+    let executable = tool_path(program);
+    tool_output_with_timeout(&executable, args, COMMAND_TIMEOUT).await
 }
 
 async fn tool(program: &str, args: &[&str]) -> QaResult<Vec<u8>> {
@@ -2343,5 +2506,159 @@ Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,Ani
 
         let bad_ios = parse_shutdown_target(Platform::Ios, "not-a-uuid").unwrap_err();
         assert_eq!(bad_ios.status, hyper::StatusCode::BAD_REQUEST);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn boot_android_avd_separates_normal_and_windowless_modes_and_prevents_duplicates() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn write_exec(path: &Path, body: &str) {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert_eq!(
+            build_android_emulator_args("Pixel_API_35", AndroidBootMode::Normal),
+            vec!["-avd", "Pixel_API_35"]
+        );
+        assert_eq!(
+            build_android_emulator_args("Pixel_API_35", AndroidBootMode::MirrorWindowless),
+            vec![
+                "-avd",
+                "Pixel_API_35",
+                "-no-window",
+                "-no-audio",
+                "-no-boot-anim"
+            ]
+        );
+
+        let dir = std::env::temp_dir().join(format!("qa-mobile-avd-boot-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let emu_log = dir.join("emu.log");
+        let adb_devices = dir.join("adb_devices.txt");
+        let adb_avd = dir.join("adb_avd.txt");
+        let adb_boot = dir.join("adb_boot.txt");
+        let fake_emu = dir.join("emulator");
+        let fake_adb = dir.join("adb");
+
+        write_exec(
+            &fake_emu,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-list-avds\" ]; then\n  printf 'Pixel_Mirror\\nOther_AVD\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+                emu_log.display()
+            ),
+        );
+        write_exec(
+            &fake_adb,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"devices\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ] && [ \"$5\" = \"name\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ] && [ \"$4\" = \"getprop\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 0\n",
+                adb_devices.display(),
+                adb_avd.display(),
+                adb_boot.display()
+            ),
+        );
+
+        std::fs::write(&adb_devices, "List of devices attached\n").unwrap();
+        std::fs::write(&adb_avd, "").unwrap();
+        std::fs::write(&adb_boot, "0\n").unwrap();
+
+        let unknown = boot_android_avd_with_tools(
+            "Not_Installed",
+            AndroidBootMode::MirrorWindowless,
+            &fake_adb,
+            &fake_emu,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unknown.status, hyper::StatusCode::NOT_FOUND);
+        assert_eq!(unknown.code, "device_not_found");
+        assert!(!emu_log.exists());
+
+        let ios_windowless = boot_with_mode(
+            Platform::Ios,
+            "8010C576-41B5-4C64-BA6C-8D3CE304109B",
+            AndroidBootMode::MirrorWindowless,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(ios_windowless.status, hyper::StatusCode::BAD_REQUEST);
+
+        let launched_mirror = boot_android_avd_with_tools(
+            "Pixel_Mirror",
+            AndroidBootMode::MirrorWindowless,
+            &fake_adb,
+            &fake_emu,
+        )
+        .await
+        .unwrap();
+        assert_eq!(launched_mirror, AndroidAvdBootOutcome::Launched);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mirror_args = std::fs::read_to_string(&emu_log).unwrap();
+        assert!(
+            mirror_args.contains("-avd Pixel_Mirror -no-window -no-audio -no-boot-anim"),
+            "unexpected mirror args: {mirror_args}"
+        );
+
+        std::fs::write(&emu_log, "").unwrap();
+        let launched_normal =
+            boot_android_avd_with_tools("Other_AVD", AndroidBootMode::Normal, &fake_adb, &fake_emu)
+                .await
+                .unwrap();
+        assert_eq!(launched_normal, AndroidAvdBootOutcome::Launched);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let normal_args = std::fs::read_to_string(&emu_log).unwrap();
+        assert_eq!(normal_args.trim(), "-avd Other_AVD");
+        assert!(!normal_args.contains("-no-window"));
+
+        std::fs::write(&emu_log, "").unwrap();
+        std::fs::write(
+            &adb_devices,
+            "List of devices attached\nemulator-5554 offline model:Pixel_Mirror\n",
+        )
+        .unwrap();
+        std::fs::write(&adb_avd, "Pixel_Mirror\nOK\n").unwrap();
+        std::fs::write(&adb_boot, "0\n").unwrap();
+        let booting = boot_android_avd_with_tools(
+            "Pixel_Mirror",
+            AndroidBootMode::MirrorWindowless,
+            &fake_adb,
+            &fake_emu,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            booting,
+            AndroidAvdBootOutcome::AlreadyBooting {
+                serial: "emulator-5554".into()
+            }
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(std::fs::read_to_string(&emu_log).unwrap().is_empty());
+
+        std::fs::write(
+            &adb_devices,
+            "List of devices attached\nemulator-5554 device model:Pixel_Mirror\n",
+        )
+        .unwrap();
+        std::fs::write(&adb_boot, "1\n").unwrap();
+        let running = boot_android_avd_with_tools(
+            "Pixel_Mirror",
+            AndroidBootMode::MirrorWindowless,
+            &fake_adb,
+            &fake_emu,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            running,
+            AndroidAvdBootOutcome::AlreadyRunning {
+                serial: "emulator-5554".into()
+            }
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(std::fs::read_to_string(&emu_log).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

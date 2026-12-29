@@ -13,15 +13,18 @@ use crate::auth::IngressMode;
 use crate::batch1_context::db_error_response;
 use crate::capability::{
     Capability, ProbeCtx, State as CapState, capability_state, unavailable_response,
+    unavailable_response_with_message,
 };
 use crate::features::browser_live::LiveBrowserManager;
 use crate::features::live_surface_bridges::{ios, validate};
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
 use crate::live_surface_sessions::{
+    LIVE_SURFACE_ERROR_IN_USE, LIVE_SURFACE_IN_USE_MESSAGE,
     LIVE_SURFACE_READONLY_FORBIDDEN_MESSAGE, LiveSurfaceError, TicketBinding,
 };
 use crate::mobile_project_scope::session_in_scope;
+use crate::qa_browser::{QaError, mobile as qa_mobile};
 use crate::qa_tooling;
 use std::sync::Arc;
 
@@ -159,6 +162,25 @@ fn live_surface_error_response(
     err: LiveSurfaceError,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
+    json_error_opts(
+        err.status,
+        err.code,
+        &err.message,
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+fn qa_error_response(err: QaError, ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    if let Some((capability, reason)) = err.capability {
+        return unavailable_response_with_message(
+            capability,
+            reason,
+            &err.message,
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
     json_error_opts(
         err.status,
         err.code,
@@ -355,6 +377,7 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
     if let CapState::Unavailable(reason) = capability_state(kind_cap, &probe) {
         return unavailable_response(kind_cap, reason, ctx.csp_host, ctx.skip_csp);
     }
+    let mut wait_for_android_boot = false;
     match req.kind {
         LiveSurfaceKind::Chrome => {
             if let Some(raw_url) = req.url.take() {
@@ -385,12 +408,83 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
                     "Android targetId is required.",
                 );
             };
-            if let Err(msg) = validate::validate_android_serial(serial) {
-                return ctx.err(
-                    StatusCode::BAD_REQUEST,
-                    LIVE_SURFACE_ERROR_INVALID_INPUT,
-                    msg,
+            #[cfg(any(test, feature = "test-support"))]
+            let adb_path =
+                crate::features::live_surface_bridges::LiveSurfaceBridgeManager::resolve_tool(
+                    &ctx.state.live_surface_bridges.test_tool_overrides(),
+                    "adb",
                 );
+            #[cfg(not(any(test, feature = "test-support")))]
+            let adb_path = qa_tooling::tool_path("adb");
+            if serial.starts_with("avd:") {
+                let Some(avd) = qa_mobile::parse_android_avd_target(serial) else {
+                    return ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        LIVE_SURFACE_ERROR_INVALID_INPUT,
+                        "Invalid Android AVD device ID",
+                    );
+                };
+                match qa_mobile::find_running_android_avd_serial(avd, &adb_path).await {
+                    Ok(Some((existing_serial, boot_completed))) => {
+                        req.target_id = Some(existing_serial);
+                        wait_for_android_boot = !boot_completed;
+                    }
+                    Ok(None) => {
+                        #[cfg(any(test, feature = "test-support"))]
+                        let emulator_path = crate::features::live_surface_bridges::LiveSurfaceBridgeManager::resolve_tool(
+                            &ctx.state.live_surface_bridges.test_tool_overrides(),
+                            "emulator",
+                        );
+                        #[cfg(not(any(test, feature = "test-support")))]
+                        let emulator_path = qa_tooling::tool_path("emulator");
+                        if !emulator_path.is_file() {
+                            return unavailable_response_with_message(
+                                Capability::QaMobileTooling,
+                                crate::capability_status::Reason::MissingDependency,
+                                "Android emulator tooling is unavailable.",
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            );
+                        }
+                        let avds = match qa_mobile::list_android_avds_with_emulator(&emulator_path)
+                            .await
+                        {
+                            Ok(list) => list,
+                            Err(err) => return qa_error_response(err, ctx),
+                        };
+                        if !avds.iter().any(|name| name == avd) {
+                            return ctx.err(
+                                StatusCode::NOT_FOUND,
+                                "device_not_found",
+                                "Android virtual device not found",
+                            );
+                        }
+                        wait_for_android_boot = true;
+                    }
+                    Err(err) => return qa_error_response(err, ctx),
+                }
+            } else {
+                if let Err(msg) = validate::validate_android_serial(serial) {
+                    return ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        LIVE_SURFACE_ERROR_INVALID_INPUT,
+                        msg,
+                    );
+                }
+                if serial.starts_with("emulator-")
+                    && ctx.state.live_surfaces.has_any_android_avd_claim()
+                    && let Some(avd) = qa_mobile::avd_name_with_adb(serial, &adb_path).await
+                    && ctx
+                        .state
+                        .live_surfaces
+                        .has_device_claim(LiveSurfaceKind::Android, &format!("avd:{avd}"))
+                {
+                    return ctx.err(
+                        StatusCode::CONFLICT,
+                        LIVE_SURFACE_ERROR_IN_USE,
+                        LIVE_SURFACE_IN_USE_MESSAGE,
+                    );
+                }
             }
         }
         LiveSurfaceKind::Ios => {
@@ -432,13 +526,16 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
         .create_surface_starting(session_id, req, true)
     {
         Ok(summary) => {
-            ctx.state.live_surface_bridges.attach_surface(
-                &ctx.state.live_surfaces,
-                &summary.surface_id,
-                live_browser,
-                target_id,
-                initial_url,
-            );
+            ctx.state
+                .live_surface_bridges
+                .attach_surface_with_boot_wait(
+                    &ctx.state.live_surfaces,
+                    &summary.surface_id,
+                    live_browser,
+                    target_id,
+                    initial_url,
+                    wait_for_android_boot,
+                );
             json_response_opts(StatusCode::CREATED, &summary, ctx.csp_host, ctx.skip_csp)
         }
         Err(err) => live_surface_error_response(err, ctx),
