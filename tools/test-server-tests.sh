@@ -367,10 +367,10 @@ print(store_dir)
           if [ "$group" = server ]; then
             printf '<testsuites name="nextest-run" tests="2" failures="0" errors="0"><testsuite name="s" tests="2" errors="0" failures="0"><testcase classname="af-desk-server::all" name="earlier_raw" time="1.0001"/><testcase classname="af-desk-server::all" name="later_raw" time="1.0004"/></testsuite></testsuites>\n' > "$junit_store/$group/junit.xml"
           else
-            echo "$group" > "$junit_store/$group/junit.xml"
+            printf '<testsuites name="%s" tests="0" failures="0" errors="0"/>\n' "$group" > "$junit_store/$group/junit.xml"
           fi
         else
-          echo "$group" > "$junit_store/$group/junit.xml"
+          printf '<testsuites name="%s" tests="0" failures="0" errors="0"/>\n' "$group" > "$junit_store/$group/junit.xml"
         fi
         if [ "${FAKE_UNREADABLE_JUNIT_GROUP:-}" = "$group" ] && [ -f "$junit_store/$group/junit.xml" ]; then
           chmod 000 "$junit_store/$group/junit.xml"
@@ -1245,7 +1245,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   done
   [ -z "$(ls -A "$TMP_DIR/scratch")" ] || fail "temporary folder left behind"
   for group in server other nested; do
-    [ "$(cat "$TMP_DIR/target/nextest/default/junit-$group.xml")" = "$group" ] || fail "$group junit lost"
+    [ "$(cat "$TMP_DIR/target/nextest/default/junit-$group.xml")" = "<testsuites name=\"$group\" tests=\"0\" failures=\"0\" errors=\"0\"/>" ] || fail "$group junit lost"
   done
   has "$OUT" "==> 단계별 시간 요약 (초 / 통과 / 실패 / 무시):"
   tsv="$TMP_DIR/target/nextest/default/timings.tsv"
@@ -1491,7 +1491,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   echo stale > "$TMP_DIR/target/nextest/server/junit.xml"
   run_blocked FAKE_FAIL_BUILD_GROUP=server "${run[@]}" run
   [ ! -e "$TMP_DIR/target/nextest/default/junit-server.xml" ] || fail "a skipped group keeps an old junit"
-  [ "$(cat "$TMP_DIR/target/nextest/default/junit-other.xml")" = other ] || fail "junit of this run is missing"
+  [ "$(cat "$TMP_DIR/target/nextest/default/junit-other.xml")" = '<testsuites name="other" tests="0" failures="0" errors="0"/>' ] || fail "junit of this run is missing"
 
   for group in server other nested; do
     CASE="$group group fails"
@@ -3013,7 +3013,7 @@ RS
     > "$FAKE_REPO/server-rs/target/nextest/server/junit.xml"
   cp "$FAKE_REPO/server-rs/target/nextest/server/junit.xml" "$TMP_DIR/target/nextest/server/junit.xml"
   run_blocked FAKE_SKIP_JUNIT_GROUP=server FAKE_JUNIT_XML=1 "${run[@]}" run
-  has "$OUT" "FAIL: nextest 묶음 server 의 JUnit 결과가 없거나 읽을 수 없습니다"
+  has "$OUT" "FAIL: nextest 묶음 server 의 JUnit 결과가 없거나 읽을 수 없거나 유효하지 않습니다"
   [ ! -e "$TMP_DIR/target/nextest/default/junit-server.xml" ] || fail "missing junit must not copy stale file"
   jq -e '(.phases[] | select(.phase == "server") | .passed) == 0 and (.exitCode == 1)' \
     "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
@@ -3023,7 +3023,7 @@ RS
   reset_fixtures
   run_blocked FAKE_FAIL_GROUP=other FAKE_SKIP_JUNIT_GROUP=other FAKE_JUNIT_XML=1 "${run[@]}" run
   has "$OUT" "nextest 묶음 other 종료값 100"
-  has "$OUT" "경고: nextest 묶음 other 의 JUnit 결과가 없거나 읽을 수 없습니다"
+  has "$OUT" "경고: nextest 묶음 other 의 JUnit 결과가 없거나 읽을 수 없거나 유효하지 않습니다"
   jq -e '(.phases[] | select(.phase == "other") | .passed) == 0 and (.exitCode == 1)' \
     "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
     || fail "missing failed junit mismatch: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
@@ -3043,7 +3043,7 @@ RS
     CASE="unreadable junit fails cleanly without crashing slowestTests"
     reset_fixtures
     run_blocked FAKE_UNREADABLE_JUNIT_GROUP=server FAKE_JUNIT_CASES=1 "${run[@]}" run
-    has "$OUT" "FAIL: nextest 묶음 server 의 JUnit 결과가 없거나 읽을 수 없습니다"
+    has "$OUT" "FAIL: nextest 묶음 server 의 JUnit 결과가 없거나 읽을 수 없거나 유효하지 않습니다"
     jq -e '(.phases[] | select(.phase == "server") | .passed) == 0 and (.phases[] | select(.phase == "other") | .passed) == 6 and (.exitCode == 1)' \
       "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
       || fail "unreadable junit mismatch: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
@@ -3135,6 +3135,60 @@ RS
   jq -e '(.phases[] | select(.phase == "total")) | (.passed == 16 and .failed == 1 and .ignored == 1)' \
     "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
     || fail "space TMPDIR counts mismatch: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
+
+  CASE="empty, truncated, and invalid-root junit block success and never leak bogus counts"
+  reset_fixtures
+  bad_fx="$TMP_DIR/elsewhere/bad-junit"
+  mkdir -p "$bad_fx/empty/server" "$bad_fx/trunc/server" "$bad_fx/badroot/server"
+  : > "$bad_fx/empty/server/junit.xml"
+  printf '<testsuites tests="874" failures="0">' > "$bad_fx/trunc/server/junit.xml"
+  printf '<notjunit tests="874" failures="0"><testcase classname="x" name="bad_slow" time="99.9"/></notjunit>\n' > "$bad_fx/badroot/server/junit.xml"
+  for kind in empty trunc badroot; do
+    run_blocked FAKE_JUNIT_DIR="$bad_fx/$kind" "${run[@]}" run
+    has "$OUT" "FAIL: nextest 묶음 server 의 JUnit 결과가 없거나 읽을 수 없거나 유효하지 않습니다"
+    [ ! -e "$TMP_DIR/target/nextest/default/junit-server.xml" ] || fail "$kind junit must not be copied"
+    jq -e '(.exitCode == 1) and ((.phases[] | select(.phase == "server")) | (.passed == 0 and .failed == 0 and .ignored == 0)) and (.slowestTests == [])' \
+      "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
+      || fail "$kind junit leaked bogus counts: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
+  done
+  run_blocked FAKE_JUNIT_DIR="$bad_fx/trunc" FAKE_FAIL_GROUP=server "${run[@]}" run
+  has "$OUT" "nextest 묶음 server 종료값 100"
+  has "$OUT" "경고: nextest 묶음 server 의 JUnit 결과가 없거나 읽을 수 없거나 유효하지 않습니다"
+  jq -e '(.exitCode == 1) and ((.phases[] | select(.phase == "server")) | (.passed == 0 and .failed == 0 and .ignored == 0))' \
+    "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
+    || fail "failed truncated junit leaked bogus counts: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
+
+  CASE="timings.tsv or timings.json as directory warns and omits success path line"
+  reset_fixtures
+  mkdir -p "$TMP_DIR/target/nextest/default/timings.tsv"
+  run_ok FAKE_JUNIT_XML=1 "${run[@]}" run
+  has "$OUT" "경고: 시간 요약 TSV를 쓰지 못했습니다:"
+  lacks "$OUT" "==> 시간 요약 파일:"
+  has "$OUT" "total          ok"
+  reset_fixtures
+  mkdir -p "$TMP_DIR/target/nextest/default/timings.json"
+  run_ok FAKE_JUNIT_XML=1 "${run[@]}" run
+  has "$OUT" "경고: 시간 요약 JSON을 쓰지 못했습니다:"
+  lacks "$OUT" "==> 시간 요약 파일:"
+  has "$OUT" "total          ok"
+  [ -f "$TMP_DIR/target/nextest/default/timings.tsv" ] || fail "TSV must exist when only JSON fails"
+
+  CASE="Python 3.9 fallback rejects dotted store.dir and trailing-comment junit.path"
+  reset_fixtures
+  {
+    printf 'store.dir = "custom" # dotted\n'
+    cat "$FAKE_REPO/server-rs/.config/nextest.toml"
+  } > "$FAKE_REPO/server-rs/.config/nextest.toml.next"
+  mv "$FAKE_REPO/server-rs/.config/nextest.toml.next" "$FAKE_REPO/server-rs/.config/nextest.toml"
+  run_blocked PATH="$FAKE_BIN:/usr/bin:/bin" "${run[@]}" run
+  has "$OUT" "실행별 nextest 설정 파일을 만들지 못했습니다"
+  lacks "$CALLS" "nextest run"
+  reset_fixtures
+  sed -i.bak 's|^\[profile\.default\.junit\]$|  [profile.default.junit] # comment|; s|^path = "junit\.xml"$|  path = "/abs/junit.xml" # comment|' "$FAKE_REPO/server-rs/.config/nextest.toml"
+  rm -f "$FAKE_REPO/server-rs/.config/nextest.toml.bak"
+  run_blocked PATH="$FAKE_BIN:/usr/bin:/bin" "${run[@]}" run
+  has "$OUT" "실행별 nextest 설정 파일을 만들지 못했습니다"
+  lacks "$CALLS" "nextest run"
 
   echo "ok: $SHELL_BIN"
 done

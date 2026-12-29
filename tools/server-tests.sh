@@ -1306,6 +1306,26 @@ dst = pathlib.Path(sys.argv[2])
 store_dir = sys.argv[3]
 text = src.read_text(encoding="utf-8")
 
+def strip_toml_comment(line):
+    quote = ""
+    escaped = False
+    for idx, ch in enumerate(line):
+        if quote == '"':
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quote = ""
+        elif quote == "'":
+            if ch == "'":
+                quote = ""
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == "#":
+            return line[:idx]
+    return line
+
 if tomllib is not None:
     data = tomllib.loads(text)
     if "store" in data:
@@ -1321,12 +1341,35 @@ if tomllib is not None:
                 if not isinstance(path_val, str) or path_val != "junit.xml":
                     sys.exit(f"nextest.toml profile.{name}.junit.path 가 'junit.xml' 이 아닙니다: {path_val!r}")
 else:
-    if re.search(r"(?m)^\s*(\[store(\s|\.|\])|store\s*=)", text):
-        sys.exit("nextest.toml에 이미 [store] 설정이 있습니다.")
-    for match in re.finditer(r"(?m)^\[profile\.[^\]]+\.junit\]\s*\n((?:(?!\[).*\n?)*)", text):
-        path_match = re.search(r'(?m)^\s*path\s*=\s*("[^"]*"|\x27[^\x27]*\x27)', match.group(1))
-        if path_match and path_match.group(1)[1:-1] != "junit.xml":
-            sys.exit(f"nextest.toml junit.path 가 'junit.xml' 이 아닙니다: {path_match.group(1)}")
+    section = ""
+    for raw in text.splitlines():
+        stripped = strip_toml_comment(raw).strip()
+        if not stripped:
+            continue
+        header = re.match(r"^\[\[?([^\[\]]+?)\]\]?$", stripped)
+        if header:
+            section = re.sub(r"\s+", "", header.group(1))
+            if section == "store" or section.startswith("store."):
+                sys.exit("nextest.toml에 이미 [store] 설정이 있습니다.")
+            continue
+        kv = re.match(r"^([A-Za-z0-9_.\-]+)\s*=\s*(.+)$", stripped)
+        if not kv:
+            continue
+        key = kv.group(1)
+        val = kv.group(2).strip()
+        full_key = f"{section}.{key}" if section else key
+        if full_key == "store" or full_key.startswith("store."):
+            sys.exit("nextest.toml에 이미 [store] 설정이 있습니다.")
+        if re.match(r"^profile\.[^.]+\.junit\.path$", full_key):
+            qm = re.match(r'^("(?:\\.|[^"])*"|\x27[^\x27]*\x27)$', val)
+            if qm and qm.group(1).startswith('"'):
+                parsed_val = json.loads(qm.group(1))
+            elif qm:
+                parsed_val = qm.group(1)[1:-1]
+            else:
+                parsed_val = val
+            if parsed_val != "junit.xml":
+                sys.exit(f"nextest.toml {full_key} 가 'junit.xml' 이 아닙니다: {parsed_val!r}")
 
 sep = "" if not text or text.endswith("\n") else "\n"
 rendered = f"{text}{sep}\n[store]\ndir = {json.dumps(store_dir, ensure_ascii=False)}\n"
@@ -1353,7 +1396,7 @@ test_group() {
       --binaries-metadata "$WORK_DIR/$built.binaries.json" -E "$(group_expr "$group")" \
       --profile "$group" --retries 0 --no-tests fail --test-threads "$threads"
   ) || rc=$?
-  if [ -f "$junit" ] && [ ! -L "$junit" ] && [ -r "$junit" ]; then
+  if junit_counts "$junit" > /dev/null 2>&1; then
     if ! mkdir -p "$report/default" \
       || ! tmp_junit="$(mktemp "$report/default/.junit-$group.xml.tmp.XXXXXX")" \
       || ! cp "$junit" "$tmp_junit" \
@@ -1362,10 +1405,10 @@ test_group() {
       echo "경고: JUnit 결과를 복사하지 못했습니다 ($group): $report/default/junit-$group.xml" >&2
     fi
   elif [ "$rc" -eq 0 ]; then
-    echo "FAIL: nextest 묶음 $group 의 JUnit 결과가 없거나 읽을 수 없습니다: $junit" >&2
+    echo "FAIL: nextest 묶음 $group 의 JUnit 결과가 없거나 읽을 수 없거나 유효하지 않습니다: $junit" >&2
     rc=1
   else
-    echo "경고: nextest 묶음 $group 의 JUnit 결과가 없거나 읽을 수 없습니다: $junit" >&2
+    echo "경고: nextest 묶음 $group 의 JUnit 결과가 없거나 읽을 수 없거나 유효하지 않습니다: $junit" >&2
   fi
   [ "$rc" -eq 0 ] || echo "FAIL: nextest 묶음 $group 종료값 $rc" >&2
   return "$rc"
@@ -1567,41 +1610,91 @@ finish_job() {
 }
 
 junit_counts() {
-  local file="$1"
-  [ -f "$file" ] || { printf '0 0 0\n'; return 0; }
-  awk '
-    function attr(line, name,    val) {
-      if (match(line, name "=\"[0-9]+\"")) {
-        val = substr(line, RSTART + length(name) + 2, RLENGTH - length(name) - 3)
-        return val + 0
-      }
-      return -1
-    }
-    /<testsuites[ \t>]/ {
-      v = attr($0, "tests"); if (v >= 0) { has_root = 1; root_tests = v }
-      v = attr($0, "failures"); if (v >= 0) root_failures = v
-      v = attr($0, "errors"); if (v >= 0) root_errors = v
-      v = attr($0, "skipped"); if (v >= 0) root_skipped = v
-    }
-    /<testsuite[ \t>]/ {
-      v = attr($0, "tests"); if (v >= 0) suite_tests += v
-      v = attr($0, "failures"); if (v >= 0) suite_failures += v
-      v = attr($0, "errors"); if (v >= 0) suite_errors += v
-      v = attr($0, "disabled"); if (v >= 0) suite_disabled += v
-      v = attr($0, "skipped"); if (v >= 0) suite_skipped += v
-    }
-    /<skipped([ \t>\/]|$)/ { tag_skipped++ }
-    END {
-      tests = has_root ? root_tests : suite_tests
-      failed = (has_root ? root_failures : suite_failures) + (has_root ? root_errors : suite_errors)
-      ignored = root_skipped
-      if (ignored == 0) ignored = suite_skipped + suite_disabled
-      if (ignored == 0) ignored = tag_skipped
-      passed = tests - failed - ignored
-      if (passed < 0) passed = 0
-      printf "%d %d %d\n", passed, failed, ignored
-    }
-  ' "$file"
+  local file="$1" out
+  if [ ! -f "$file" ] || [ -L "$file" ] || [ ! -r "$file" ] || [ ! -s "$file" ]; then
+    printf '0 0 0\n'
+    return 1
+  fi
+  if ! out="$(python3 - "$file" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+NUM_RE = re.compile(r"^[0-9]+$")
+
+def attr_int(elem, name):
+    val = elem.attrib.get(name)
+    if val is None:
+        return None
+    if not NUM_RE.match(val):
+        sys.exit(1)
+    return int(val)
+
+try:
+    root = ET.parse(sys.argv[1]).getroot()
+except (ET.ParseError, OSError):
+    sys.exit(1)
+
+if root.tag not in ("testsuites", "testsuite"):
+    sys.exit(1)
+
+has_root = False
+root_tests = root_failures = root_errors = root_skipped = 0
+suite_tests = suite_failures = suite_errors = suite_disabled = suite_skipped = 0
+
+if root.tag == "testsuites":
+    v = attr_int(root, "tests")
+    if v is not None:
+        has_root = True
+        root_tests = v
+    v = attr_int(root, "failures")
+    if v is not None:
+        root_failures = v
+    v = attr_int(root, "errors")
+    if v is not None:
+        root_errors = v
+    v = attr_int(root, "skipped")
+    if v is not None:
+        root_skipped = v
+    suites = root.findall(".//testsuite")
+else:
+    suites = [root]
+
+for suite in suites:
+    v = attr_int(suite, "tests")
+    if v is not None:
+        suite_tests += v
+    v = attr_int(suite, "failures")
+    if v is not None:
+        suite_failures += v
+    v = attr_int(suite, "errors")
+    if v is not None:
+        suite_errors += v
+    v = attr_int(suite, "disabled")
+    if v is not None:
+        suite_disabled += v
+    v = attr_int(suite, "skipped")
+    if v is not None:
+        suite_skipped += v
+
+tag_skipped = sum(1 for _ in root.iter("skipped"))
+tests = root_tests if has_root else suite_tests
+failed = (root_failures if has_root else suite_failures) + (root_errors if has_root else suite_errors)
+ignored = root_skipped
+if ignored == 0:
+    ignored = suite_skipped + suite_disabled
+if ignored == 0:
+    ignored = tag_skipped
+passed = tests - failed - ignored
+if passed < 0:
+    passed = 0
+print(f"{passed} {failed} {ignored}")
+PY
+)"; then
+    printf '0 0 0\n'
+    return 1
+  fi
+  printf '%s\n' "$out"
 }
 
 cargo_log_counts() {
@@ -1620,9 +1713,10 @@ cargo_log_counts() {
 }
 
 record_group_counts() {
-  local group="$1" p=0 f=0 i=0 cp=0 cf=0 ci=0 junit="$RUN_NEXTEST_DIR/$group/junit.xml"
-  if [ -f "$junit" ] && [ ! -L "$junit" ] && [ -r "$junit" ]; then
-    read -r p f i <<< "$(junit_counts "$junit")"
+  local group="$1" p=0 f=0 i=0 cp=0 cf=0 ci=0 counts=""
+  local junit="$RUN_NEXTEST_DIR/$group/junit.xml"
+  if counts="$(junit_counts "$junit" 2>/dev/null)"; then
+    read -r p f i <<< "$counts"
   fi
   if [ "$group" = nested ]; then
     read -r cp cf ci <<< "$(cargo_log_counts "$WORK_DIR/feature.log")"
@@ -1664,8 +1758,12 @@ for group in ("server", "other", "nested"):
     if not path.is_file() or path.is_symlink():
         continue
     try:
+        if path.stat().st_size == 0:
+            continue
         root = ET.parse(path).getroot()
     except (ET.ParseError, OSError):
+        continue
+    if root.tag not in ("testsuites", "testsuite"):
         continue
     for case in root.iter("testcase"):
         raw_time = case.attrib.get("time")
@@ -1695,6 +1793,43 @@ top = [
 ]
 print(json.dumps(top, ensure_ascii=False))
 PY
+}
+
+write_timing_tsv() {
+  local tsv="$1"
+  shift
+  {
+    printf 'phase\tstate\tseconds\tpassed\tfailed\tignored\n'
+    printf '%s\n' "$@"
+  } > "$tsv"
+}
+
+write_timing_json() {
+  local json="$1" status="$2" slowest_json="$3"
+  shift 3
+  jq -Rn \
+    --argjson exitCode "$status" \
+    --argjson server "$SERVER_THREADS" \
+    --argjson other "$OTHER_THREADS" \
+    --argjson nested "$NESTED_THREADS" \
+    --argjson targetSeconds "$EFFECTIVE_TARGET_SECONDS" \
+    --argjson slowestTests "$slowest_json" '
+      [inputs | select(length > 0) | split("\t") | {
+        phase: .[0],
+        state: .[1],
+        seconds: (.[2] | tonumber),
+        passed: (.[3] | tonumber),
+        failed: (.[4] | tonumber),
+        ignored: (.[5] | tonumber)
+      }] | {
+        schemaVersion: 1,
+        exitCode: $exitCode,
+        targetSeconds: $targetSeconds,
+        threads: { server: $server, other: $other, nested: $nested },
+        phases: .,
+        slowestTests: $slowestTests
+      }
+    ' < <(printf '%s\n' "$@") > "$json"
 }
 
 write_timing_report() {
@@ -1734,39 +1869,18 @@ write_timing_report() {
   rows+=("total	$total_state	$total_dur	$total_passed	$total_failed	$total_ignored")
 
   local wrote_report=0
-  if ! mkdir -p "$report_dir"; then
-    echo "경고: 시간 요약 폴더를 만들지 못했습니다: $report_dir" >&2
-  elif ! {
-    printf 'phase\tstate\tseconds\tpassed\tfailed\tignored\n'
-    printf '%s\n' "${rows[@]}"
-  } > "$tsv"; then
-    echo "경고: 시간 요약 TSV를 쓰지 못했습니다: $tsv" >&2
-  elif ! jq -Rn \
-    --argjson exitCode "$status" \
-    --argjson server "$SERVER_THREADS" \
-    --argjson other "$OTHER_THREADS" \
-    --argjson nested "$NESTED_THREADS" \
-    --argjson targetSeconds "$EFFECTIVE_TARGET_SECONDS" \
-    --argjson slowestTests "$slowest_json" '
-      [inputs | select(length > 0) | split("\t") | {
-        phase: .[0],
-        state: .[1],
-        seconds: (.[2] | tonumber),
-        passed: (.[3] | tonumber),
-        failed: (.[4] | tonumber),
-        ignored: (.[5] | tonumber)
-      }] | {
-        schemaVersion: 1,
-        exitCode: $exitCode,
-        targetSeconds: $targetSeconds,
-        threads: { server: $server, other: $other, nested: $nested },
-        phases: .,
-        slowestTests: $slowestTests
-      }
-    ' < <(printf '%s\n' "${rows[@]}") > "$json"; then
-    echo "경고: 시간 요약 JSON을 쓰지 못했습니다: $json" >&2
+  if mkdir -p "$report_dir"; then
+    if write_timing_tsv "$tsv" "${rows[@]}"; then
+      if write_timing_json "$json" "$status" "$slowest_json" "${rows[@]}"; then
+        wrote_report=1
+      else
+        echo "경고: 시간 요약 JSON을 쓰지 못했습니다: $json" >&2
+      fi
+    else
+      echo "경고: 시간 요약 TSV를 쓰지 못했습니다: $tsv" >&2
+    fi
   else
-    wrote_report=1
+    echo "경고: 시간 요약 폴더를 만들지 못했습니다: $report_dir" >&2
   fi
 
   echo "==> 단계별 시간 요약 (초 / 통과 / 실패 / 무시):"
@@ -1893,7 +2007,7 @@ prune_nested_fixture_artifacts() (
 )
 
 run_all() {
-  local job state busy group status=0 report="$TARGET_DIR/nextest" index=0
+  local job state busy group path status=0 report="$TARGET_DIR/nextest" index=0
   local run_start="$SECONDS" init_dur report_start
   resolve_server_bin_env
   resolve_target_seconds
@@ -1908,7 +2022,9 @@ run_all() {
   for group in server other nested; do
     rm -f "$report/$group/junit.xml" "$report/default/junit-$group.xml"
   done
-  rm -f "$report/default/timings.tsv" "$report/default/timings.json"
+  for path in "$report/default/timings.tsv" "$report/default/timings.json"; do
+    [ -d "$path" ] && [ ! -L "$path" ] || rm -f "$path"
+  done
   if [ -n "$GIVEN_SERVER_BIN" ]; then
     if validate_server_bin_meta "$GIVEN_SERVER_BIN" debug; then
       STATE_plain=given
