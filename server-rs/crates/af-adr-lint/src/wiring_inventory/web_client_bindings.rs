@@ -93,7 +93,7 @@ pub(super) fn module_client_sites(
             continue;
         }
         if let AstKind::IdentifierReference(id) = kind {
-            if client_name(&id.name)
+            if (client_name(&id.name) || walk.ref_is_client_factory_import(id))
                 && !walk.cache_client(id)
                 && !walk.local_non_group_client(id)
                 && id.reference_id.get().is_some_and(|r| {
@@ -123,6 +123,8 @@ pub(super) fn module_client_sites(
                 && methods.contains(method)
             {
                 walk.pending.push((node.id(), Value::Group(group)));
+            } else if let Some(method) = client_methods.get(key) {
+                walk.record(node.id(), Value::ClientMethod(method), None);
             }
         }
     }
@@ -252,11 +254,7 @@ impl<'s> Walk<'_, 's> {
     fn is_client_factory_name(name: &str) -> bool {
         matches!(
             name,
-            "createHttpClient"
-                | "createClient"
-                | "useClient"
-                | "useOptionalClient"
-                | "ClientProvider"
+            "createHttpClient" | "createClient" | "useClient" | "useOptionalClient"
         )
     }
 
@@ -293,49 +291,107 @@ impl<'s> Walk<'_, 's> {
         )
     }
 
-    fn is_non_group_factory_fn(&self, callee_sym: SymbolId) -> bool {
-        let nodes = self.semantic.nodes();
-        let AstKind::Function(func) =
-            nodes.kind(self.semantic.scoping().symbol_declaration(callee_sym))
+    fn ref_is_client_factory_import(&self, id: &IdentifierReference<'_>) -> bool {
+        let scope = self.semantic.scoping();
+        let Some(symbol) = id
+            .reference_id
+            .get()
+            .and_then(|r| scope.get_reference(r).symbol_id())
         else {
+            return false;
+        };
+        let nodes = self.semantic.nodes();
+        let decl_id = scope.symbol_declaration(symbol);
+        let import_src = match nodes.parent_kind(decl_id) {
+            AstKind::ImportDeclaration(import) => import.source.value.as_str(),
+            _ => return false,
+        };
+        match nodes.kind(decl_id) {
+            AstKind::ImportSpecifier(spec) => {
+                Self::is_client_factory_name(spec.imported.name().as_str())
+            }
+            AstKind::ImportDefaultSpecifier(_) | AstKind::ImportNamespaceSpecifier(_) => {
+                Self::is_client_module_source(import_src)
+            }
+            _ => false,
+        }
+    }
+
+    fn ref_is_any_import(&self, id: &IdentifierReference<'_>) -> bool {
+        let scope = self.semantic.scoping();
+        let Some(symbol) = id
+            .reference_id
+            .get()
+            .and_then(|r| scope.get_reference(r).symbol_id())
+        else {
+            return false;
+        };
+        matches!(
+            self.semantic.nodes().kind(scope.symbol_declaration(symbol)),
+            AstKind::ImportSpecifier(_)
+                | AstKind::ImportDefaultSpecifier(_)
+                | AstKind::ImportNamespaceSpecifier(_)
+        )
+    }
+
+    fn is_non_group_factory_fn(&self, callee_sym: SymbolId) -> bool {
+        let mut visited = HashSet::new();
+        self.is_non_group_factory_fn_inner(callee_sym, &mut visited, true)
+    }
+
+    fn is_non_group_factory_fn_inner(
+        &self,
+        callee_sym: SymbolId,
+        visited: &mut HashSet<SymbolId>,
+        require_object_return: bool,
+    ) -> bool {
+        if !visited.insert(callee_sym) {
+            return true;
+        }
+        let nodes = self.semantic.nodes();
+        let scope = self.semantic.scoping();
+        let AstKind::Function(func) = nodes.kind(scope.symbol_declaration(callee_sym)) else {
             return false;
         };
         let Some(body) = &func.body else {
             return false;
         };
-        let mut saw_return = false;
-        for stmt in &body.statements {
-            match stmt {
-                oxc_ast::ast::Statement::FunctionDeclaration(_)
-                | oxc_ast::ast::Statement::VariableDeclaration(_)
-                | oxc_ast::ast::Statement::ExpressionStatement(_) => {}
-                oxc_ast::ast::Statement::ReturnStatement(ret) => {
-                    let Some(Expression::ObjectExpression(obj)) = &ret.argument else {
-                        return false;
-                    };
-                    for prop in &obj.properties {
-                        let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) = prop else {
+        if require_object_return {
+            let mut saw_return = false;
+            for stmt in &body.statements {
+                match stmt {
+                    oxc_ast::ast::Statement::FunctionDeclaration(_)
+                    | oxc_ast::ast::Statement::VariableDeclaration(_)
+                    | oxc_ast::ast::Statement::ExpressionStatement(_) => {}
+                    oxc_ast::ast::Statement::ReturnStatement(ret) => {
+                        let Some(Expression::ObjectExpression(obj)) = &ret.argument else {
                             return false;
                         };
-                        let Some(key) = p.key.static_name() else {
-                            return false;
-                        };
-                        if client_name(&key)
-                            || self.groups.contains_key(key.as_ref())
-                            || self.client_methods.contains(key.as_ref())
-                        {
-                            return false;
+                        for prop in &obj.properties {
+                            let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) = prop else {
+                                return false;
+                            };
+                            let Some(key) = p.key.static_name() else {
+                                return false;
+                            };
+                            if client_name(&key)
+                                || self.groups.contains_key(key.as_ref())
+                                || self.client_methods.contains(key.as_ref())
+                            {
+                                return false;
+                            }
                         }
+                        saw_return = true;
                     }
-                    saw_return = true;
+                    _ => return false,
                 }
-                _ => return false,
+            }
+            if !saw_return {
+                return false;
             }
         }
-        if !saw_return {
-            return false;
-        }
         let body_span = body.span;
+        let mut nested_fns = Vec::new();
         for node in nodes.iter() {
             let kind = node.kind();
             let span = kind.span();
@@ -344,12 +400,46 @@ impl<'s> Walk<'_, 's> {
             }
             match kind {
                 AstKind::ThisExpression(_) => return false,
+                AstKind::CallExpression(call) => {
+                    if let Expression::Identifier(callee) = &call.callee
+                        && self.ref_is_any_import(callee)
+                    {
+                        return false;
+                    }
+                }
                 AstKind::IdentifierReference(id) => {
                     if Self::is_client_factory_name(&id.name)
                         || client_name(&id.name)
                         || self.ref_is_client_import(id)
                     {
                         return false;
+                    }
+                    if let Some(sym) = id
+                        .reference_id
+                        .get()
+                        .and_then(|r| scope.get_reference(r).symbol_id())
+                    {
+                        let decl_id = scope.symbol_declaration(sym);
+                        let decl_span = nodes.kind(decl_id).span();
+                        let outside =
+                            decl_span.start < body_span.start || decl_span.end > body_span.end;
+                        if outside {
+                            match nodes.kind(decl_id) {
+                                AstKind::Function(_) => nested_fns.push(sym),
+                                AstKind::VariableDeclarator(var)
+                                    if matches!(
+                                        &var.init,
+                                        Some(
+                                            Expression::ArrowFunctionExpression(_)
+                                                | Expression::FunctionExpression(_)
+                                        )
+                                    ) =>
+                                {
+                                    return false;
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 AstKind::StaticMemberExpression(m) => {
@@ -386,7 +476,9 @@ impl<'s> Walk<'_, 's> {
                 _ => {}
             }
         }
-        true
+        nested_fns
+            .into_iter()
+            .all(|sym| self.is_non_group_factory_fn_inner(sym, visited, false))
     }
 
     fn local_non_group_client(&self, id: &IdentifierReference<'_>) -> bool {

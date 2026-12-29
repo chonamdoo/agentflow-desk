@@ -5,7 +5,7 @@ use super::cap_guards::{
     Beh, CallTarget, CapRef, CapVal, Claim, FnKey, Site, Tracker, add_sites, disabled_claims,
 };
 use super::web_extract::{
-    Delims, WebFileCalls, WebTok, WebTokKind, call_open_after_callee,
+    Delims, TemplatePart, WebFileCalls, WebTok, WebTokKind, call_open_after_callee,
     extract_web_calls_with_offsets, find_arrow_after_params, find_fn_body_brace,
     find_top_level_stop, find_top_level_ternary, is_member_dot, is_prop_access, matching_delim,
     skip_type_ann, split_top_level, strip_outer_parens_and_ts, tok_ident, tok_punct,
@@ -517,7 +517,7 @@ fn analyze_web_file(
     let mut i = 0usize;
     while i < pf.toks.len() {
         if let Some((name, start, end, next, _)) = parse_top_web_fn(&pf.toks, i) {
-            functions.push((name, start, end));
+            functions.push((name, i, start, end));
             i = next;
         } else {
             module.insert(pf.toks[i].offset);
@@ -535,7 +535,7 @@ fn analyze_web_file(
     if !unresolved.is_empty() {
         add_sites(web_fns, rel_path, "<module>".into(), unresolved);
     }
-    for (fn_name, b_start, b_close) in functions {
+    for (fn_name, decl_start, b_start, b_close) in functions {
         let body = &pf.toks[b_start..b_close];
         let is_component = is_jsx_file && body_has_jsx(body);
         tr.sites.clear();
@@ -556,6 +556,13 @@ fn analyze_web_file(
             is_jsx_file,
             in_query: false,
         };
+        if let Some(open) = pf.toks[decl_start..b_start]
+            .iter()
+            .position(|t| t.is_punct(b'('))
+            && let Some(close) = matching_delim(&pf.toks[decl_start..b_start], open, b'(', b')')
+        {
+            ctx.scan_param_destructuring(&pf.toks[decl_start + open + 1..decl_start + close]);
+        }
         ctx.scan_block_or_expr(body, true);
         let sites = std::mem::take(&mut ctx.tr.sites);
         add_sites(ctx.fns, rel_path, fn_name, sites);
@@ -921,13 +928,14 @@ enum WebVal {
     NullableState(CapRef),
     Gate(CapRef),
     ClientGroup(String),
+    Client,
 }
 
 impl WebVal {
     fn into_cap(self) -> Option<CapVal> {
         match self {
             Self::Val(v) => Some(v),
-            Self::NullableState(_) | Self::Gate(_) | Self::ClientGroup(_) => None,
+            Self::NullableState(_) | Self::Gate(_) | Self::ClientGroup(_) | Self::Client => None,
         }
     }
 }
@@ -1072,15 +1080,27 @@ impl WebCtx<'_> {
         if let Some(val) = match_ts_cap_expr(toks) {
             return Some(val);
         }
+        if matches!(tok_ident(toks, 0), Some("useClient" | "useOptionalClient"))
+            && let Some(open) = call_open_after_callee(toks, 0)
+            && matching_delim(toks, open, b'(', b')') == Some(toks.len() - 1)
+        {
+            return Some(WebVal::Client);
+        }
         if toks.len() >= 3
             && is_prop_access(toks, toks.len() - 1)
             && let Some(group) = tok_ident(toks, toks.len() - 1)
         {
+            if matches!(group, "client" | "api") || group.ends_with("Client") {
+                return Some(WebVal::Client);
+            }
             return Some(WebVal::ClientGroup(group.into()));
         }
         if toks.len() == 1
             && let Some(id) = tok_ident(toks, 0)
         {
+            if matches!(id, "client" | "api") || id.ends_with("Client") {
+                return Some(WebVal::Client);
+            }
             return self
                 .scopes
                 .iter()
@@ -1172,7 +1192,10 @@ impl WebCtx<'_> {
             }
             let close = matching_delim(body, k, b'(', b')')?;
             let arrow = find_arrow_after_params(body, close + 1)?;
-            if !(c > q + 1 + close && c < q + 1 + arrow) {
+            if !tok_punct(body, close + 1, b':')
+                || has_top_level_delim(&body[close + 2..arrow], b"?:;,=")
+                || !(c > q + 1 + close && c < q + 1 + arrow)
+            {
                 return None;
             }
             let (mut d, mut nested_q) = (Delims::default(), 0usize);
@@ -1249,6 +1272,11 @@ impl WebCtx<'_> {
             } else if tok_punct(toks, i, b'{')
                 && let Some(close) = matching_delim(toks, i, b'{', b'}')
             {
+                if tok_punct(toks, close + 1, b'=') && !tok_punct(toks, close + 2, b'=') {
+                    let end = find_stmt_end(toks, close + 2);
+                    let rhs_is_client = self.expr_is_client(&toks[close + 2..end]);
+                    self.scan_destructured_pattern(&toks[i + 1..close], rhs_is_client);
+                }
                 self.scan_block_or_expr(&toks[i + 1..close], false);
                 i = close + 1;
             } else if let Some(name) = tok_ident(toks, i)
@@ -1329,24 +1357,36 @@ impl WebCtx<'_> {
                 && tok_punct(toks, i, b'[')
                 && can_precede_computed_member(&toks[i - 1])
                 && let Some(close) = matching_delim(toks, i, b'[', b']')
-                && let Some(member) = str_lit(&toks[i + 1..close])
-                && self.exports.http_client_methods.contains(&member)
-                && !is_ignored_web(&member)
             {
-                let line = self.lex.line_of_offset(toks[i + 1].offset);
-                let target =
-                    CallTarget::Fn("<http-client>".into(), format!("$client.{member}"), false);
-                if call_open_after_callee(toks, close).is_some() {
-                    self.tr.emit(line, target);
+                let key_toks = &toks[i + 1..close];
+                if let Some(member) = static_str_or_template(key_toks)
+                    && self.exports.http_client_methods.contains(&member)
+                    && !is_ignored_web(&member)
+                {
+                    let line = self.lex.line_of_offset(toks[i + 1].offset);
+                    let target =
+                        CallTarget::Fn("<http-client>".into(), format!("$client.{member}"), false);
+                    if call_open_after_callee(toks, close).is_some() {
+                        self.tr.emit(line, target);
+                    } else {
+                        add_sites(
+                            self.fns,
+                            &self.file,
+                            format!("<detached@{}>", toks[i + 1].offset),
+                            vec![(line, target, vec![])],
+                        );
+                    }
+                    i = close + 1;
+                } else if !is_num_lit(key_toks)
+                    && !self.exports.http_client_methods.is_empty()
+                    && self.preceding_expr_is_client(&toks[..i])
+                {
+                    let line = self.lex.line_of_offset(toks[i].offset);
+                    self.emit_detached_all_client_methods(line, toks[i].offset);
+                    i = close + 1;
                 } else {
-                    add_sites(
-                        self.fns,
-                        &self.file,
-                        format!("<detached@{}>", toks[i + 1].offset),
-                        vec![(line, target, vec![])],
-                    );
+                    i += 1;
                 }
-                i = close + 1;
             } else if let Some(ns) = tok_ident(toks, i)
                 && !is_prop_access(toks, i)
                 && self.ns_imports.contains_key(ns)
@@ -1435,28 +1475,8 @@ impl WebCtx<'_> {
             let stmt_end = find_stmt_end(toks, eq + 1);
             self.scan_block_or_expr(&toks[eq + 1..stmt_end], false);
             if tok_punct(toks, i + 1, b'{') {
-                for item in split_top_level(&toks[i + 2..close], b',', false) {
-                    if let Some(orig) = tok_ident(item, 0)
-                        && self.exports.http_client_methods.contains(orig)
-                        && !is_ignored_web(orig)
-                    {
-                        let line = self.lex.line_of_offset(item[0].offset);
-                        add_sites(
-                            self.fns,
-                            &self.file,
-                            format!("<detached@{}>", item[0].offset),
-                            vec![(
-                                line,
-                                CallTarget::Fn(
-                                    "<http-client>".into(),
-                                    format!("$client.{orig}"),
-                                    false,
-                                ),
-                                vec![],
-                            )],
-                        );
-                    }
-                }
+                let rhs_is_client = self.expr_is_client(&toks[eq + 1..stmt_end]);
+                self.scan_destructured_pattern(&toks[i + 2..close], rhs_is_client);
             }
             if let Some(top) = self.scopes.last_mut() {
                 for t in &toks[i + 2..close] {
@@ -1491,14 +1511,162 @@ impl WebCtx<'_> {
         Some((stmt_end + usize::from(tok_punct(toks, stmt_end, b';'))).min(toks.len()))
     }
 
-    fn try_cond_expr(&mut self, inner: &[WebTok]) -> bool {
-        let (inner, hide) = (strip_outer_parens_and_ts(inner), self.hide());
-        if has_top_level_delim(inner, b",;") {
+    fn emit_detached_all_client_methods(&mut self, line: usize, offset: usize) {
+        let sites = self
+            .exports
+            .http_client_methods
+            .iter()
+            .filter(|m| !is_ignored_web(m))
+            .map(|m| {
+                (
+                    line,
+                    CallTarget::Fn("<http-client>".into(), format!("$client.{m}"), false),
+                    vec![],
+                )
+            })
+            .collect();
+        add_sites(self.fns, &self.file, format!("<detached@{offset}>"), sites);
+    }
+
+    fn scan_param_destructuring(&mut self, params: &[WebTok]) {
+        for param in split_top_level(params, b',', false) {
+            if tok_punct(param, 0, b'{')
+                && let Some(close) = matching_delim(param, 0, b'{', b'}')
+            {
+                self.scan_destructured_pattern(&param[1..close], false);
+            }
+        }
+    }
+
+    fn scan_destructured_pattern(&mut self, inner: &[WebTok], dynamic_is_client: bool) {
+        for item in split_top_level(inner, b',', false) {
+            if item.is_empty() || tok_punct(item, 0, b'.') {
+                continue;
+            }
+            if tok_punct(item, 0, b'[')
+                && let Some(cb) = matching_delim(item, 0, b'[', b']')
+            {
+                let line = self.lex.line_of_offset(item[0].offset);
+                if let Some(key) = static_str_or_template(&item[1..cb]) {
+                    if self.exports.http_client_methods.contains(&key) && !is_ignored_web(&key) {
+                        add_sites(
+                            self.fns,
+                            &self.file,
+                            format!("<detached@{}>", item[0].offset),
+                            vec![(
+                                line,
+                                CallTarget::Fn(
+                                    "<http-client>".into(),
+                                    format!("$client.{key}"),
+                                    false,
+                                ),
+                                vec![],
+                            )],
+                        );
+                    }
+                } else if dynamic_is_client {
+                    self.emit_detached_all_client_methods(line, item[0].offset);
+                }
+                if tok_punct(item, cb + 1, b':') {
+                    self.scan_nested_destructuring(&item[cb + 2..], dynamic_is_client);
+                }
+                continue;
+            }
+            let key = tok_ident(item, 0)
+                .map(str::to_string)
+                .or_else(|| static_str_or_template(&item[..1]));
+            let nested_is_client = dynamic_is_client
+                || key
+                    .as_deref()
+                    .is_some_and(|k| matches!(k, "client" | "api") || k.ends_with("Client"));
+            if let Some(key) = key
+                && self.exports.http_client_methods.contains(&key)
+                && !is_ignored_web(&key)
+            {
+                let line = self.lex.line_of_offset(item[0].offset);
+                add_sites(
+                    self.fns,
+                    &self.file,
+                    format!("<detached@{}>", item[0].offset),
+                    vec![(
+                        line,
+                        CallTarget::Fn("<http-client>".into(), format!("$client.{key}"), false),
+                        vec![],
+                    )],
+                );
+            }
+            if tok_punct(item, 1, b':') {
+                self.scan_nested_destructuring(&item[2..], nested_is_client);
+            }
+        }
+    }
+
+    fn scan_nested_destructuring(&mut self, rhs: &[WebTok], dynamic_is_client: bool) {
+        if tok_punct(rhs, 0, b'{')
+            && let Some(close) = matching_delim(rhs, 0, b'{', b'}')
+        {
+            self.scan_destructured_pattern(&rhs[1..close], dynamic_is_client);
+        } else if tok_punct(rhs, 0, b'[')
+            && let Some(close) = matching_delim(rhs, 0, b'[', b']')
+        {
+            for elem in split_top_level(&rhs[1..close], b',', false) {
+                self.scan_nested_destructuring(elem, dynamic_is_client);
+            }
+        }
+    }
+
+    fn expr_is_client(&self, rhs: &[WebTok]) -> bool {
+        matches!(self.eval_web(rhs), Some(WebVal::Client)) || self.preceding_expr_is_client(rhs)
+    }
+
+    fn preceding_expr_is_client(&self, prefix: &[WebTok]) -> bool {
+        let mut end = prefix.len();
+        while end > 0
+            && matches!(
+                prefix[end - 1].kind,
+                WebTokKind::Punct(b'!') | WebTokKind::OptChain
+            )
+        {
+            end -= 1;
+        }
+        if end == 0 {
             return false;
         }
+        if let Some(id) = tok_ident(prefix, end - 1) {
+            if matches!(id, "client" | "api") || id.ends_with("Client") {
+                return true;
+            }
+            if matches!(
+                self.scopes
+                    .iter()
+                    .rev()
+                    .find_map(|s| s.get(id).cloned())
+                    .flatten(),
+                Some(WebVal::Client)
+            ) {
+                return true;
+            }
+        }
+        if tok_punct(prefix, end - 1, b')')
+            && let Some(open) = (0..end - 1).rev().find(|&j| {
+                tok_punct(prefix, j, b'(') && matching_delim(prefix, j, b'(', b')') == Some(end - 1)
+            })
+            && open > 0
+            && matches!(
+                tok_ident(prefix, open - 1),
+                Some("useClient" | "useOptionalClient")
+            )
+        {
+            return true;
+        }
+        false
+    }
+
+    fn try_cond_expr(&mut self, inner: &[WebTok]) -> bool {
+        let (inner, hide) = (strip_outer_parens_and_ts(inner), self.hide());
         if let Some((q, c)) = find_top_level_ternary(inner) {
             let cond = &inner[..q];
-            if !has_top_level_delim(cond, b":")
+            if !has_top_level_delim(cond, b",;:")
                 && let Some(val) = self.eval_cap(cond)
             {
                 self.scan_block(cond, true);
@@ -1508,10 +1676,9 @@ impl WebCtx<'_> {
                 return true;
             }
         }
-        if let Some((lhs, rhs)) = split_logical_last(inner, b'|') {
-            if has_top_level_delim(lhs, b":") {
-                return false;
-            }
+        if let Some((lhs, rhs)) = split_logical_last(inner, b'|')
+            && !has_top_level_delim(lhs, b",;:")
+        {
             let (_, fc) = CapVal::claims(self.eval_cap(lhs), hide);
             if !fc.is_empty() {
                 self.scan_block_or_expr(lhs, true);
@@ -1519,10 +1686,9 @@ impl WebCtx<'_> {
                 return true;
             }
         }
-        if let Some((lhs, rhs)) = split_logical_last(inner, b'&') {
-            if has_top_level_delim(lhs, b":") {
-                return false;
-            }
+        if let Some((lhs, rhs)) = split_logical_last(inner, b'&')
+            && !has_top_level_delim(lhs, b",;:")
+        {
             let (tc, _) = CapVal::claims(self.eval_cap(lhs), hide);
             if !tc.is_empty() {
                 self.scan_block_or_expr(lhs, true);
@@ -1608,6 +1774,7 @@ impl WebCtx<'_> {
                 self.emit_web(self.lex.line_of_offset(trimmed[0].offset), h);
             } else if trimmed.len() == 3
                 && let Some(ns) = tok_ident(trimmed, 0)
+                && self.ns_imports.contains_key(ns)
                 && is_member_dot(trimmed, 1)
                 && let Some(member) = tok_ident(trimmed, 2)
             {
@@ -1764,6 +1931,31 @@ fn str_lit(toks: &[WebTok]) -> Option<String> {
         },
         _ => None,
     }
+}
+
+fn static_str_or_template(toks: &[WebTok]) -> Option<String> {
+    match strip_outer_parens_and_ts(toks) {
+        [t] => match &t.kind {
+            WebTokKind::Str(s) => Some(s.clone()),
+            WebTokKind::Template(parts) if parts.len() == 1 => match &parts[0] {
+                TemplatePart::Text(s) => Some(s.clone()),
+                TemplatePart::Expr(_) => None,
+            },
+            WebTokKind::Template(parts) if parts.is_empty() => Some(String::new()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_num_lit(toks: &[WebTok]) -> bool {
+    matches!(
+        strip_outer_parens_and_ts(toks),
+        [WebTok {
+            kind: WebTokKind::Num,
+            ..
+        }]
+    )
 }
 
 fn bool_lit(toks: &[WebTok]) -> Option<bool> {

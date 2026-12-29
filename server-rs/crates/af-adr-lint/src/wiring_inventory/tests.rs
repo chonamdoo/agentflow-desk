@@ -2910,3 +2910,334 @@ export function Guarded() {
         );
     }
 }
+
+#[test]
+fn web_scan_query_rejects_parenthesized_non_arrow_with_chained_ternary() {
+    let cases = [
+        "ok ? (safeFallback) : other ? () => client.getWork() : skipToken",
+        "ok ? (safeFallback) : other ? () => { return client.getWork(); } : skipToken",
+    ];
+    for query_fn in cases {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "app/apps/web/src/lib/api/http-client.ts".into(),
+            r#"
+export function createHttpClient() {
+  const client: AppClient = {
+    getWork: () => fetch("/api/work", { method: "GET" }),
+  };
+  return client;
+}
+"#
+            .into(),
+        );
+        files.insert(
+            "app/apps/web/src/components/work.tsx".into(),
+            format!(
+                r#"
+import {{ skipToken, useQuery }} from "@tanstack/react-query";
+import {{ isCapabilityAvailable, useCapabilities }} from "@/lib/capabilities";
+
+export function WorkView({{ other }}: {{ other: boolean }}) {{
+  const ok = isCapabilityAvailable(useCapabilities(), "work.read");
+  useQuery({{
+    queryKey: ["work"],
+    queryFn: {query_fn},
+  }});
+  return <div />;
+}}
+"#
+            ),
+        );
+        let inv = super::analyze_sources_guard_inventory(&files).expect("inv");
+        assert!(
+            !inv.endpoint_is_guarded("web", "GET", "/api/work", "work.read"),
+            "expected unguarded for queryFn: {query_fn}"
+        );
+    }
+}
+
+#[test]
+fn web_local_wrapper_factory_via_helper_stays_unguarded() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/apps/web/src/lib/api/http-client.ts".into(),
+        r#"
+export function createHttpClient(origin: string) {
+  const client = {
+    notes: {
+      list: () => fetch("/api/notes", { method: "GET" }),
+    },
+    getWork: () => fetch("/api/work", { method: "GET" }),
+  };
+  return client;
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/guarded.tsx".into(),
+        r#"
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+
+export function Guarded() {
+  const ok = isCapabilityAvailable(useCapabilities(), "notes.read");
+  const work = isCapabilityAvailable(useCapabilities(), "work.read");
+  return (
+    <div>
+      {ok && <button onClick={() => client.notes.list()} />}
+      {work && <button onClick={() => client.getWork()} />}
+    </div>
+  );
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/lib/wrapper-client.ts".into(),
+        r#"
+import { createHttpClient } from "@/lib/api/http-client";
+
+function makeRaw() {
+  return createHttpClient("http://desk");
+}
+
+export function createWrapperClient() {
+  const raw = makeRaw();
+  return { inner: raw };
+}
+
+const defaultWrapperClient = createWrapperClient();
+export function bad() {
+  return defaultWrapperClient;
+}
+"#
+        .into(),
+    );
+    let inv = super::analyze_sources_guard_inventory(&files).expect("inv");
+    assert!(!inv.endpoint_is_guarded("web", "GET", "/api/notes", "notes.read"));
+    assert!(!inv.endpoint_is_guarded("web", "GET", "/api/work", "work.read"));
+}
+
+#[test]
+fn web_jsx_event_handler_direct_client_method_stays_unguarded() {
+    let handlers = [
+        ("client.getWork", ""),
+        ("c.getWork", "const c = useClient();"),
+        ("client?.getWork", ""),
+        ("client!.getWork", ""),
+    ];
+    for (handler, setup) in handlers {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "app/apps/web/src/lib/api/http-client.ts".into(),
+            r#"
+export function createHttpClient() {
+  const client: AppClient = {
+    getWork: () => fetch("/api/work", { method: "GET" }),
+  };
+  return client;
+}
+"#
+            .into(),
+        );
+        files.insert(
+            "app/apps/web/src/components/guarded.tsx".into(),
+            r#"
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+
+export function Guarded() {
+  const ok = isCapabilityAvailable(useCapabilities(), "work.read");
+  return ok ? <button onClick={() => client.getWork()} /> : null;
+}
+"#
+            .into(),
+        );
+        files.insert(
+            "app/apps/web/src/components/bad.tsx".into(),
+            format!(
+                r#"
+export function Bad() {{
+  {setup}
+  return <button onClick={{{handler}}} onArchive={{{handler}}} />;
+}}
+"#
+            ),
+        );
+        let inv = super::analyze_sources_guard_inventory(&files).expect("inv");
+        assert!(
+            !inv.endpoint_is_guarded("web", "GET", "/api/work", "work.read"),
+            "expected unguarded for JSX handler: {handler}"
+        );
+    }
+}
+
+#[test]
+fn web_unparenthesized_jsx_text_punctuation_preserves_guard() {
+    let jsx_forms = [
+        "{ok && <button onClick={() => client.notes.list()}>Save, then close</button>}",
+        "{ok ? <button onClick={() => client.notes.list()}>Save, then close</button> : null}",
+        "{ok && <button onClick={() => client.notes.list()}>Save &amp; close</button>}",
+    ];
+    for jsx in jsx_forms {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "app/apps/web/src/lib/api/http-client.ts".into(),
+            r#"
+export function createHttpClient() {
+  const client = {
+    notes: {
+      list: () => fetch("/api/notes", { method: "GET" }),
+    },
+  };
+  return client;
+}
+"#
+            .into(),
+        );
+        files.insert(
+            "app/apps/web/src/components/notes.tsx".into(),
+            format!(
+                r#"
+import {{ isCapabilityAvailable, useCapabilities }} from "@/lib/capabilities";
+
+export function NotesView() {{
+  const ok = isCapabilityAvailable(useCapabilities(), "notes.read");
+  return <div>{jsx}</div>;
+}}
+"#
+            ),
+        );
+        let inv = super::analyze_sources_guard_inventory(&files).expect("inv");
+        assert!(
+            inv.endpoint_is_guarded("web", "GET", "/api/notes", "notes.read"),
+            "expected guarded for JSX: {jsx}"
+        );
+    }
+}
+
+#[test]
+fn web_top_level_client_method_rejects_nested_destructuring_dynamic_key_and_module_alias() {
+    let body_forms = [
+        "const { client: { getWork } } = props; getWork();",
+        r#"const { "getWork": fn } = client; fn();"#,
+        r#"const { ["getWork"]: fn2 } = client; fn2();"#,
+        "const { [name]: fn3 } = client; fn3();",
+        "const { client: { [name]: fn4 } } = props; fn4();",
+        "let getWork2: any; ({ getWork: getWork2 } = client); getWork2();",
+        "client[`getWork`]();",
+        "client[name]();",
+        "const c = useClient(); c[name]();",
+    ];
+    for form in body_forms {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "app/apps/web/src/lib/api/http-client.ts".into(),
+            r#"
+export function createHttpClient() {
+  const client: AppClient = {
+    getWork: () => fetch("/api/work", { method: "GET" }),
+  };
+  return client;
+}
+"#
+            .into(),
+        );
+        files.insert(
+            "app/apps/web/src/components/guarded.tsx".into(),
+            r#"
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+
+export function Guarded() {
+  const ok = isCapabilityAvailable(useCapabilities(), "work.read");
+  return ok ? <button onClick={() => client.getWork()} /> : null;
+}
+"#
+            .into(),
+        );
+        files.insert(
+            "app/apps/web/src/components/bad.tsx".into(),
+            format!(
+                r#"
+export function Bad(props: any, name: string) {{
+  return <button onClick={{() => {{ {form} }}}} />;
+}}
+"#
+            ),
+        );
+        let inv = super::analyze_sources_guard_inventory(&files).expect("inv");
+        assert!(
+            !inv.endpoint_is_guarded("web", "GET", "/api/work", "work.read"),
+            "expected unguarded for form: {form}"
+        );
+    }
+
+    let mut param_files = BTreeMap::new();
+    param_files.insert(
+        "app/apps/web/src/lib/api/http-client.ts".into(),
+        r#"
+export function createHttpClient() {
+  const client: AppClient = {
+    getWork: () => fetch("/api/work", { method: "GET" }),
+  };
+  return client;
+}
+"#
+        .into(),
+    );
+    param_files.insert(
+        "app/apps/web/src/components/guarded.tsx".into(),
+        r#"
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+
+export function Guarded() {
+  const ok = isCapabilityAvailable(useCapabilities(), "work.read");
+  return ok ? <button onClick={() => client.getWork()} /> : null;
+}
+"#
+        .into(),
+    );
+    param_files.insert(
+        "app/apps/web/src/components/bad.tsx".into(),
+        "export function Bad({ client: { getWork } }: any) { return <button onClick={() => getWork()} />; }".into(),
+    );
+    let inv = super::analyze_sources_guard_inventory(&param_files).expect("inv");
+    assert!(!inv.endpoint_is_guarded("web", "GET", "/api/work", "work.read"));
+
+    let mut mod_files = BTreeMap::new();
+    mod_files.insert(
+        "app/apps/web/src/lib/api/http-client.ts".into(),
+        r#"
+export function createHttpClient(origin: string) {
+  const client: AppClient = {
+    getWork: () => fetch("/api/work", { method: "GET" }),
+  };
+  return client;
+}
+"#
+        .into(),
+    );
+    mod_files.insert(
+        "app/apps/web/src/components/guarded.tsx".into(),
+        r#"
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+
+export function Guarded() {
+  const ok = isCapabilityAvailable(useCapabilities(), "work.read");
+  return ok ? <button onClick={() => client.getWork()} /> : null;
+}
+"#
+        .into(),
+    );
+    mod_files.insert(
+        "app/apps/web/src/lib/mod-call.ts".into(),
+        r#"
+import { createHttpClient as make } from "@/lib/api/http-client";
+const http = make("http://desk");
+http.getWork();
+"#
+        .into(),
+    );
+    let inv = super::analyze_sources_guard_inventory(&mod_files).expect("inv");
+    assert!(!inv.endpoint_is_guarded("web", "GET", "/api/work", "work.read"));
+}
