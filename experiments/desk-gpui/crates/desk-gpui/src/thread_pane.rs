@@ -10503,7 +10503,14 @@ impl ThreadPane {
                     self.reset_slash_nav();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 } else if self.question_dock.active_payload.is_some() {
-                    self.submit_question_dock(cx);
+                    if !self
+                        .question_dock
+                        .active_payload
+                        .as_ref()
+                        .is_some_and(|p| self.question_dock.draft_for(&p.key).collapsed)
+                    {
+                        self.submit_question_dock(cx);
+                    }
                 } else {
                     self.trigger_send(cx);
                 }

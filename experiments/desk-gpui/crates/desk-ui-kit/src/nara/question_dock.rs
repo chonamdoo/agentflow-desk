@@ -19,10 +19,13 @@ pub const QUESTION_READONLY_NOTICE_KO: &str = "읽기 전용 권한에서는 답
 pub const QUESTION_OFFLINE_NOTICE_KO: &str =
     "연결이 끊겨서 지금은 보낼 수 없어요. 고른 답은 남아 있어요.";
 pub const QUESTION_CLEAR_TEXT_FIRST_KO: &str = "적은 글을 지우면 고를 수 있어요";
-pub const QUESTION_PLACEHOLDER_WITH_OPTIONS_KO: &str =
-    "직접 답을 적거나, 비워 두고 고른 항목을 보내세요";
-pub const QUESTION_PLACEHOLDER_TEXT_ONLY_KO: &str = "답을 적어 주세요";
+pub const QUESTION_PLACEHOLDER_WITH_OPTIONS_KO: &str = "기타 답변";
+pub const QUESTION_PLACEHOLDER_TEXT_ONLY_KO: &str = "기타 답변";
 pub const QUESTION_PLACEHOLDER_LOCKED_FREE_TEXT_KO: &str = "위에서 골라 주세요";
+pub const QUESTION_MODE_SINGLE_KO: &str = "하나 선택";
+pub const QUESTION_MODE_MULTI_KO: &str = "여러 개 선택";
+pub const QUESTION_OTHER_HINT_SINGLE_KO: &str = "입력한 답만 사용";
+pub const QUESTION_OTHER_HINT_MULTI_KO: &str = "선택에 추가";
 
 const RECOMMENDED_PREFIXES: [&str; 2] = ["(추천)", "(recommended)"];
 
@@ -430,6 +433,28 @@ pub fn question_dock_header_label(current_index: usize, total: usize) -> String 
     }
 }
 
+pub fn question_dock_mode_label(multi_select: bool) -> &'static str {
+    if multi_select {
+        QUESTION_MODE_MULTI_KO
+    } else {
+        QUESTION_MODE_SINGLE_KO
+    }
+}
+
+pub fn question_dock_other_hint(
+    prompt: &QuestionDockPrompt,
+    free_text: &str,
+) -> Option<&'static str> {
+    if !prompt.allow_free_text || free_text.trim().is_empty() {
+        return None;
+    }
+    Some(if prompt.multi_select {
+        QUESTION_OTHER_HINT_MULTI_KO
+    } else {
+        QUESTION_OTHER_HINT_SINGLE_KO
+    })
+}
+
 pub fn question_dock_collapsed_summary(remaining_unanswered: usize, total: usize) -> String {
     if remaining_unanswered > 0 {
         format!("질문 {remaining_unanswered}개 남음")
@@ -759,29 +784,24 @@ fn header_icon_button(
         ))
 }
 
-fn header_step_button(
-    id: ElementId,
-    glyph: &'static str,
-    enabled: bool,
-    palette: &ThemePalette,
-) -> Stateful<Div> {
+fn footer_prev_button(id: ElementId, palette: &ThemePalette) -> Stateful<Div> {
     div()
         .id(id)
         .flex_shrink_0()
-        .size(px(component_size::CONTROL_MD))
+        .min_h(px(component_size::CONTROL_MD))
+        .px(px(space::S2_5U))
         .rounded(px(radius::MD))
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(type_scale::TITLE))
-        .line_height(px(type_scale::LH_TITLE))
-        .text_color(rgb(if enabled { palette.fg3 } else { palette.fg4 }))
-        .when(!enabled, |el| el.opacity(opacity::MUTED))
-        .when(enabled, |el| {
-            el.cursor_pointer()
-                .hover(|s| s.bg(rgba(palette.hov)).text_color(rgb(palette.fg)))
-        })
-        .child(glyph)
+        .gap(px(space::S1U))
+        .cursor_pointer()
+        .text_size(px(type_scale::UI))
+        .line_height(px(type_scale::LH_UI))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(palette.fg2))
+        .hover(|s| s.bg(rgba(palette.hov)).text_color(rgb(palette.fg)))
+        .child("‹ 이전")
 }
 
 pub fn render_question_closed_notice(palette: &ThemePalette) -> Stateful<Div> {
@@ -835,7 +855,6 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
     let current_index = draft.current_index.min(total.saturating_sub(1));
     let prompt = payload.questions.get(current_index);
     let slug = payload.key.dom_slug();
-    let many = total > 1;
     let remaining = remaining_unanswered_count(payload, draft);
     let current_answered =
         prompt.is_some_and(|q| !effective_answers_for_question(q, draft).is_empty());
@@ -849,9 +868,72 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
     let card_focus_for_card = props.card_focus_handle.cloned();
     let card_focus_for_expand = props.card_focus_handle.cloned();
     let card_focus_for_prev = props.card_focus_handle.cloned();
-    let card_focus_for_next = props.card_focus_handle.cloned();
     let card_focus_for_collapse = props.card_focus_handle.cloned();
     let card_focus_for_opts = props.card_focus_handle.cloned();
+
+    let submit_label = question_dock_submit_label(current_index, total);
+    let on_submit = props.callbacks.on_submit.clone();
+    let submit_btn = div()
+        .id(ElementId::Name(format!("qdock-submit-{slug}").into()))
+        .flex_shrink_0()
+        .min_h(px(component_size::CONTROL_MD))
+        .px(px(space::S4U))
+        .rounded(px(radius::PILL))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgb(if can_send {
+            palette.action_bg
+        } else {
+            palette.s3
+        }))
+        .text_size(px(type_scale::UI))
+        .line_height(px(type_scale::LH_UI))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(if can_send {
+            palette.action_fg
+        } else {
+            palette.fg3
+        }))
+        .when(can_send, |el| {
+            el.cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    on_submit();
+                })
+        })
+        .child(if is_last_step {
+            submit_label.to_string()
+        } else {
+            format!("{submit_label} ›")
+        });
+
+    let stop_btn = props
+        .callbacks
+        .on_stop
+        .filter(|_| payload.turn_active)
+        .map(|on_stop| {
+            div()
+                .id(ElementId::Name(format!("qdock-stop-{slug}").into()))
+                .flex_shrink_0()
+                .size(px(component_size::CONTROL_MD))
+                .rounded(px(radius::PILL))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(palette.action_bg))
+                .when(props.lock.can_send(), |el| {
+                    el.cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            on_stop();
+                        })
+                })
+                .when(!props.lock.can_send(), |el| el.opacity(opacity::MUTED))
+                .child(icon_svg(
+                    IconName::Stop,
+                    component_size::ICON_MD,
+                    Hsla::from(rgb(palette.action_fg)),
+                ))
+        });
 
     let card_section = if let Some(q) = prompt {
         if draft.collapsed {
@@ -860,11 +942,11 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
             div()
                 .id(ElementId::Name(format!("qdock-card-{slug}").into()))
                 .when_some(card_focus_for_card, |el, fh| el.track_focus(&fh))
-                .rounded_t(px(radius::XL))
+                .w_full()
+                .rounded(px(radius::XL))
                 .bg(rgb(palette.nara_lift()))
                 .px(px(space::S2U))
-                .pt(px(space::S0_5U))
-                .pb(px(nara_layout::QUESTION_DOCK_OVERLAP_PX))
+                .py(px(space::S0_5U))
                 .child(
                     div()
                         .id(ElementId::Name(format!("qdock-expand-{slug}").into()))
@@ -912,10 +994,9 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
         } else {
             let max_body_h = question_dock_max_body_height_px(props.window_height);
             let on_prev = props.callbacks.on_step.clone();
-            let on_next = props.callbacks.on_step.clone();
             let on_collapse = props.callbacks.on_toggle_collapse.clone();
-            let prev_enabled = current_index > 0;
-            let next_enabled = current_index + 1 < total;
+            let show_prev = current_index > 0;
+            let other_hint = question_dock_other_hint(q, draft.free_text(&q.id));
 
             let header = div()
                 .id(ElementId::Name(format!("qdock-header-{slug}").into()))
@@ -924,53 +1005,26 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(space::S1U))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg2))
+                        .child(question_dock_header_label(current_index, total)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_XS2))
                         .text_color(rgb(palette.fg3))
-                        .child(question_dock_header_label(current_index, total)),
+                        .child(question_dock_mode_label(q.multi_select)),
                 )
-                .child(div().flex_1())
-                .when(many, |row| {
-                    row.child(
-                        header_step_button(
-                            ElementId::Name(format!("qdock-prev-{slug}").into()),
-                            "‹",
-                            prev_enabled,
-                            palette,
-                        )
-                        .when(prev_enabled, |b| {
-                            let fh = card_focus_for_prev.clone();
-                            b.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                cx.stop_propagation();
-                                if let Some(fh) = &fh {
-                                    fh.focus(window);
-                                }
-                                on_prev(-1);
-                            })
-                        }),
-                    )
-                    .child(
-                        header_step_button(
-                            ElementId::Name(format!("qdock-next-step-{slug}").into()),
-                            "›",
-                            next_enabled,
-                            palette,
-                        )
-                        .when(next_enabled, |b| {
-                            let fh = card_focus_for_next.clone();
-                            b.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                cx.stop_propagation();
-                                if let Some(fh) = &fh {
-                                    fh.focus(window);
-                                }
-                                on_next(1);
-                            })
-                        }),
-                    )
-                })
                 .child(
                     header_icon_button(
                         ElementId::Name(format!("qdock-collapse-{slug}").into()),
@@ -1167,6 +1221,49 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                 );
             }
 
+            let footer = div()
+                .id(ElementId::Name(format!("qdock-footer-{slug}").into()))
+                .w_full()
+                .flex_shrink_0()
+                .pt(px(space::S1_5U))
+                .flex()
+                .items_center()
+                .gap(px(space::S2U))
+                .when(show_prev, |row| {
+                    let fh = card_focus_for_prev.clone();
+                    row.child(
+                        footer_prev_button(
+                            ElementId::Name(format!("qdock-prev-{slug}").into()),
+                            palette,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(fh) = &fh {
+                                    fh.focus(window);
+                                }
+                                on_prev(-1);
+                            },
+                        ),
+                    )
+                })
+                .when_some(other_hint, |row, hint| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(hint),
+                    )
+                })
+                .when(other_hint.is_none(), |row| row.child(div().flex_1()))
+                .children(stop_btn)
+                .child(submit_btn);
+
             let fh_card_hit = card_focus_for_card.clone();
             div()
                 .id(ElementId::Name(format!("qdock-card-{slug}").into()))
@@ -1177,123 +1274,44 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                         fh.focus(window);
                     }
                 })
-                .rounded_t(px(radius::XL))
+                .w_full()
+                .rounded(px(radius::XL))
                 .bg(rgb(palette.nara_lift()))
                 .px(px(space::S4U))
                 .pt(px(space::S1U))
-                .pb(px(nara_layout::QUESTION_DOCK_BODY_BOTTOM_PAD_PX))
+                .pb(px(space::S3U))
                 .flex()
                 .flex_col()
-                .gap(px(space::S1U))
+                .gap(px(space::S2U))
                 .child(header)
                 .child(body_col)
+                .when(q.allow_free_text, |el| {
+                    el.child(
+                        div()
+                            .id(ElementId::Name(format!("qdock-well-{slug}").into()))
+                            .w_full()
+                            .min_h(px(nara_layout::QUESTION_DOCK_COMPOSER_MIN_HEIGHT_PX))
+                            .max_h(px(nara_layout::QUESTION_DOCK_INPUT_MAX_HEIGHT_PX))
+                            .overflow_y_scroll()
+                            .rounded(px(radius::MD))
+                            .bg(rgb(well_bg))
+                            .px(px(space::S3U))
+                            .py(px(space::S2U))
+                            .child(props.composer_input_slot),
+                    )
+                })
+                .child(footer)
         }
     } else {
-        div()
-            .id(ElementId::Name(format!("qdock-empty-{slug}").into()))
+        div().id(ElementId::Name(format!("qdock-empty-{slug}").into()))
     };
-
-    let submit_label = question_dock_submit_label(current_index, total);
-    let on_submit = props.callbacks.on_submit.clone();
-    let submit_btn = div()
-        .id(ElementId::Name(format!("qdock-submit-{slug}").into()))
-        .flex_shrink_0()
-        .min_h(px(component_size::CONTROL_MD))
-        .px(px(space::S4U))
-        .rounded(px(radius::PILL))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(rgb(if can_send {
-            palette.action_bg
-        } else {
-            palette.s3
-        }))
-        .text_size(px(type_scale::UI))
-        .line_height(px(type_scale::LH_UI))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(if can_send {
-            palette.action_fg
-        } else {
-            palette.fg3
-        }))
-        .when(can_send, |el| {
-            el.cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, _, _| {
-                    on_submit();
-                })
-        })
-        .child(submit_label);
-
-    let stop_btn = props
-        .callbacks
-        .on_stop
-        .filter(|_| payload.turn_active)
-        .map(|on_stop| {
-            div()
-                .id(ElementId::Name(format!("qdock-stop-{slug}").into()))
-                .flex_shrink_0()
-                .size(px(component_size::CONTROL_MD))
-                .rounded(px(radius::PILL))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgb(palette.action_bg))
-                .when(props.lock.can_send(), |el| {
-                    el.cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
-                            on_stop();
-                        })
-                })
-                .when(!props.lock.can_send(), |el| el.opacity(opacity::MUTED))
-                .child(icon_svg(
-                    IconName::Stop,
-                    component_size::ICON_MD,
-                    Hsla::from(rgb(palette.action_fg)),
-                ))
-        });
-
-    let composer_box = div()
-        .id(ElementId::Name(format!("qdock-composer-{slug}").into()))
-        .w_full()
-        .mt(px(-nara_layout::QUESTION_DOCK_OVERLAP_PX))
-        .rounded(px(radius::XL))
-        .bg(rgb(palette.nara_lift()))
-        .px(px(space::S4U))
-        .pt(px(space::S3U))
-        .pb(px(space::S2U))
-        .flex()
-        .flex_col()
-        .gap(px(space::S2U))
-        .child(
-            div()
-                .id(ElementId::Name(format!("qdock-well-{slug}").into()))
-                .w_full()
-                .min_h(px(nara_layout::QUESTION_DOCK_COMPOSER_MIN_HEIGHT_PX))
-                .rounded(px(radius::MD))
-                .bg(rgb(well_bg))
-                .px(px(space::S3U))
-                .py(px(space::S2U))
-                .child(props.composer_input_slot),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(space::S1U))
-                .children(stop_btn)
-                .child(submit_btn),
-        );
 
     div()
         .w_full()
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .child(card_section.mx(px(nara_layout::QUESTION_DOCK_SIDE_INSET_PX)))
-        .child(composer_box)
+        .child(card_section)
 }
 
 #[cfg(test)]

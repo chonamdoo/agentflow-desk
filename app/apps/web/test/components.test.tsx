@@ -122,7 +122,7 @@ describe("QuestionCard", () => {
     fireEvent.click(next);
     const send = screen.getByRole("button", { name: "보내기" }) as HTMLButtonElement;
     expect(send.disabled).toBe(true);
-    fireEvent.change(screen.getByPlaceholderText(/답을 적어 주세요/), {
+    fireEvent.change(screen.getByPlaceholderText("기타 답변"), {
       target: { value: "Dead-letter it" },
     });
     expect(send.disabled).toBe(false);

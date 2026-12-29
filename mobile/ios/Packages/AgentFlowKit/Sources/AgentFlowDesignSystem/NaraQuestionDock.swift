@@ -231,19 +231,33 @@ public enum NaraQuestionDockCopy {
     public static let titleSingle = "질문"
     public static let recommendedBadge = "추천"
     public static let nextAction = "다음"
+    public static let previousAction = "이전"
     public static let sendAction = "보내기"
     public static let sendingAction = "보내는 중…"
     public static let retryAction = "다시 보내기"
     public static let dismissAction = "답하지 않고 닫기"
     public static let clearTextToSelectToast = "적은 글을 지우면 고를 수 있어요"
-    public static let freeTextPlaceholder = "직접 답을 적거나, 비워 두고 고른 항목을 보내세요"
-    public static let freeTextOnlyPlaceholder = "답을 적어 주세요"
+    public static let otherAnswerLabel = "기타 답변"
+    public static let freeTextPlaceholder = "기타 답변"
+    public static let freeTextOnlyPlaceholder = "기타 답변"
     public static let selectOnlyPlaceholder = "위에서 골라 주세요"
     public static let closedNotice = "질문이 닫혔어요. 이어서 하려면 대화로 답해 주세요."
     public static let collapseLabel = "질문 접기"
     public static let expandLabel = "펼치기"
     public static let previousLabel = "앞 질문"
     public static let nextQuestionLabel = "다음 질문"
+    public static let singleSelectMode = "하나 선택"
+    public static let multiSelectMode = "여러 개 선택"
+    public static let singleOtherHint = "입력한 답만 사용"
+    public static let multiOtherHint = "선택에 추가"
+
+    public static func selectionMode(multiSelect: Bool) -> String {
+        multiSelect ? multiSelectMode : singleSelectMode
+    }
+
+    public static func otherAnswerHint(multiSelect: Bool) -> String {
+        multiSelect ? multiOtherHint : singleOtherHint
+    }
 
     public static func unansweredToast(at index: Int) -> String {
         "\(index + 1)번 질문에 아직 답하지 않았어요"
@@ -315,7 +329,7 @@ public struct NaraQuestionDockState: Equatable, Sendable {
     }
 
     public func isSingleSelectDimmed(for question: NaraQuestionItem) -> Bool {
-        !question.multiSelect && !trimmedFreeText(for: question).isEmpty
+        question.allowsFreeText && !question.multiSelect && !trimmedFreeText(for: question).isEmpty
     }
 
     public func hasInvalidNumber(in question: NaraQuestionItem) -> Bool {
@@ -675,21 +689,10 @@ public struct NaraQuestionDock: View {
         acceptsEdit && !isSendLocked
     }
 
-    private var horizontalCardInset: CGFloat {
-        isPhone ? AgentFlowSpace.u3 : AgentFlowSpace.u5
-    }
-
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let cardShape = UnevenRoundedRectangle(
-            topLeadingRadius: AgentFlowRadius.xl,
-            bottomLeadingRadius: 0,
-            bottomTrailingRadius: 0,
-            topTrailingRadius: AgentFlowRadius.xl,
-            style: .continuous
-        )
-        let inputShape = RoundedRectangle(
-            cornerRadius: AgentFlowRadius.lg,
+        let cardShape = RoundedRectangle(
+            cornerRadius: AgentFlowRadius.xl,
             style: .continuous
         )
         Group {
@@ -709,30 +712,23 @@ public struct NaraQuestionDock: View {
                     isCompactLandscape: isCompactLandscape,
                     isTextInputFocused: focusedQuestionId == question.id
                 )
-                VStack(spacing: 0) {
-                    if state.isCollapsed || isCollapsedForTightFocus {
+                Group {
+                    if state.isCollapsed {
                         collapsedBar(
                             question: question,
                             palette: palette,
                             shape: cardShape,
-                            isCollapsedForTightFocus: isCollapsedForTightFocus
+                            isCollapsedForTightFocus: false
                         )
-                        .padding(.horizontal, horizontalCardInset)
                     } else {
                         expandedCard(
                             question: question,
                             palette: palette,
                             shape: cardShape,
-                            isTightKeyboard: isTightKeyboard
+                            isTightKeyboard: isTightKeyboard,
+                            isCollapsedForTightFocus: isCollapsedForTightFocus
                         )
-                        .padding(.horizontal, horizontalCardInset)
                     }
-                    sharedInputRow(
-                        question: question,
-                        palette: palette,
-                        shape: inputShape,
-                        isTightKeyboard: isTightKeyboard
-                    )
                 }
                 .padding(.horizontal, isPhone ? AgentFlowSpace.u2 : 0)
             }
@@ -749,7 +745,7 @@ public struct NaraQuestionDock: View {
     private func collapsedBar(
         question: NaraQuestionItem,
         palette: AgentFlowPalette,
-        shape: UnevenRoundedRectangle,
+        shape: RoundedRectangle,
         isCollapsedForTightFocus: Bool
     ) -> some View {
         Button {
@@ -790,10 +786,10 @@ public struct NaraQuestionDock: View {
     private func expandedCard(
         question: NaraQuestionItem,
         palette: AgentFlowPalette,
-        shape: UnevenRoundedRectangle,
-        isTightKeyboard: Bool
+        shape: RoundedRectangle,
+        isTightKeyboard: Bool,
+        isCollapsedForTightFocus: Bool
     ) -> some View {
-        let total = payload.questions.count
         let step = state.clampedStepIndex(in: payload)
         let maxBodyHeight = NaraQuestionDockState.maxCardBodyHeight(
             viewportHeight: viewportHeight,
@@ -806,59 +802,35 @@ public struct NaraQuestionDock: View {
         let useCompactSpacing = isCompactLandscape || isTightKeyboard
 
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: AgentFlowSpace.u1) {
-                Text(state.headerTitle(in: payload))
-                    .font(AgentFlowFont.xxs.weight(.medium))
-                    .foregroundStyle(palette.fg3)
-                    .monospacedDigit()
-                Spacer(minLength: 0)
-                if total > 1 {
-                    Button {
-                        focusedQuestionId = nil
-                        state.step(by: -1, in: payload)
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
-                            .foregroundStyle(step > 0 ? palette.fg2 : palette.fg4)
-                            .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(step == 0)
-                    .accessibilityLabel(NaraQuestionDockCopy.previousLabel)
-                    .accessibilityIdentifier("nara-question-dock-prev")
-
-                    Button {
-                        focusedQuestionId = nil
-                        state.step(by: 1, in: payload)
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
-                            .foregroundStyle(step < total - 1 ? palette.fg2 : palette.fg4)
-                            .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(step >= total - 1)
-                    .accessibilityLabel(NaraQuestionDockCopy.nextQuestionLabel)
-                    .accessibilityIdentifier("nara-question-dock-next")
+            Button {
+                focusedQuestionId = nil
+                if isCollapsedForTightFocus {
+                    return
                 }
-                Button {
-                    focusedQuestionId = nil
-                    state.toggleCollapsed()
-                } label: {
-                    Image(systemName: "chevron.down")
+                state.toggleCollapsed()
+            } label: {
+                HStack(spacing: AgentFlowSpace.u2) {
+                    Text(state.headerTitle(in: payload))
+                        .font(AgentFlowFont.xxs.weight(.medium))
+                        .foregroundStyle(palette.fg2)
+                        .monospacedDigit()
+                    Text(NaraQuestionDockCopy.selectionMode(multiSelect: question.multiSelect))
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Image(systemName: isCollapsedForTightFocus ? "chevron.up" : "chevron.down")
                         .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
                         .foregroundStyle(palette.fg3)
-                        .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(NaraQuestionDockCopy.collapseLabel)
-                .accessibilityIdentifier("nara-question-dock-toggle")
+                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isCollapsedForTightFocus ? NaraQuestionDockCopy.expandLabel : NaraQuestionDockCopy.collapseLabel)
+            .accessibilityIdentifier("nara-question-dock-toggle")
 
-            if maxBodyHeight > 0 {
+            if !isCollapsedForTightFocus && maxBodyHeight > 0 {
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: useCompactSpacing ? AgentFlowSpace.u1 : AgentFlowSpace.u2) {
                         if let title = payload.title, step == 0, !useCompactSpacing {
@@ -923,9 +895,17 @@ public struct NaraQuestionDock: View {
                 }
                 .frame(maxHeight: maxBodyHeight)
             }
+
+            sharedInputAndFooter(
+                question: question,
+                palette: palette,
+                isTightKeyboard: isTightKeyboard,
+                useCompactSpacing: useCompactSpacing
+            )
         }
         .padding(.horizontal, horizontalPad)
         .padding(.top, useCompactSpacing ? AgentFlowSpace.u1 : AgentFlowSpace.u1_5)
+        .padding(.bottom, useCompactSpacing ? AgentFlowSpace.u1_5 : AgentFlowSpace.u2_5)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(palette.lift))
     }
@@ -989,20 +969,16 @@ public struct NaraQuestionDock: View {
         .accessibilityIdentifier("session-question-option-\(option.id)")
     }
 
-    private func sharedInputRow(
+    private func sharedInputAndFooter(
         question: NaraQuestionItem,
         palette: AgentFlowPalette,
-        shape: RoundedRectangle,
-        isTightKeyboard: Bool
+        isTightKeyboard: Bool,
+        useCompactSpacing: Bool
     ) -> some View {
-        let placeholder: String = {
-            if !question.allowsFreeText { return NaraQuestionDockCopy.selectOnlyPlaceholder }
-            return question.options.isEmpty
-                ? NaraQuestionDockCopy.freeTextOnlyPlaceholder
-                : NaraQuestionDockCopy.freeTextPlaceholder
-        }()
+        let step = state.clampedStepIndex(in: payload)
         let isLast = state.isLastStep(in: payload)
         let isFieldEditable = question.allowsFreeText && acceptsEdit
+        let hasOtherText = question.allowsFreeText && !state.trimmedFreeText(for: question).isEmpty
         let canPressPrimary: Bool = {
             guard state.canAdvanceOrSubmit(in: payload) else { return false }
             return isLast ? acceptsSubmit : acceptsEdit
@@ -1013,46 +989,73 @@ public struct NaraQuestionDock: View {
             return state.primaryButtonTitle(in: payload)
         }()
         let wellColor = colorScheme == .light ? palette.bg : palette.sunk
-        let inputPadH = isPhone ? AgentFlowSpace.u3 : AgentFlowSpace.u4
-        let useCompactSpacing = isCompactLandscape || isTightKeyboard
-        let inputPadTop = useCompactSpacing ? AgentFlowSpace.u1 : AgentFlowSpace.u2_5
-        let inputPadBottom = AgentFlowSpace.u1
-        let layout = isTightKeyboard
-            ? AnyLayout(HStackLayout(alignment: .center, spacing: AgentFlowSpace.u2))
-            : AnyLayout(VStackLayout(alignment: .leading, spacing: useCompactSpacing ? AgentFlowSpace.u1 : AgentFlowSpace.u1_5))
 
-        return layout {
-            TextField(
-                placeholder,
-                text: SafeTextInput.binding(
-                    get: { question.allowsFreeText ? (state.freeText[question.id] ?? "") : "" },
-                    set: { value in
-                        guard question.allowsFreeText else { return }
-                        state.setFreeText(value, in: question)
-                        onUpdateText?(question.id, value)
-                    },
-                    isLocked: !isFieldEditable
-                ),
-                axis: isCompactLandscape ? .horizontal : .vertical
-            )
-            .lineLimit((isCompactLandscape || isTightKeyboard) ? 1...1 : 1...3)
-            .textFieldStyle(.plain)
-            .font(AgentFlowFont.ui)
-            .foregroundStyle(question.allowsFreeText ? palette.fg : palette.fg3)
-            .focused($focusedQuestionId, equals: question.id)
-            .padding(.horizontal, AgentFlowSpace.u3)
-            .padding(.vertical, AgentFlowSpace.u1_5)
-            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(wellColor))
-            .disabled(!isFieldEditable)
-            .safeTextInputLocked(!isFieldEditable, isFocused: focusedQuestionId == question.id) {
-                if focusedQuestionId == question.id {
-                    focusedQuestionId = nil
+        return VStack(alignment: .leading, spacing: useCompactSpacing ? AgentFlowSpace.u1 : AgentFlowSpace.u2) {
+            if question.allowsFreeText {
+                TextField(
+                    NaraQuestionDockCopy.freeTextPlaceholder,
+                    text: SafeTextInput.binding(
+                        get: { state.freeText[question.id] ?? "" },
+                        set: { value in
+                            state.setFreeText(value, in: question)
+                            onUpdateText?(question.id, value)
+                        },
+                        isLocked: !isFieldEditable
+                    ),
+                    axis: .vertical
+                )
+                .lineLimit(useCompactSpacing ? 1...2 : 1...4)
+                .submitLabel(.return)
+                .textFieldStyle(.plain)
+                .font(AgentFlowFont.ui)
+                .foregroundStyle(palette.fg)
+                .focused($focusedQuestionId, equals: question.id)
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .padding(.vertical, AgentFlowSpace.u2)
+                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(wellColor))
+                .disabled(!isFieldEditable)
+                .safeTextInputLocked(!isFieldEditable, isFocused: focusedQuestionId == question.id) {
+                    if focusedQuestionId == question.id {
+                        focusedQuestionId = nil
+                    }
                 }
+                .accessibilityLabel(NaraQuestionDockCopy.otherAnswerLabel)
+                .accessibilityIdentifier("session-question-text-\(question.id)")
             }
-            .accessibilityIdentifier("session-question-text-\(question.id)")
 
             HStack(spacing: AgentFlowSpace.u2) {
+                if step > 0 {
+                    Button {
+                        focusedQuestionId = nil
+                        state.step(by: -1, in: payload)
+                    } label: {
+                        HStack(spacing: AgentFlowSpace.u1) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                            Text(NaraQuestionDockCopy.previousAction)
+                                .font(AgentFlowFont.ui.weight(.medium))
+                        }
+                        .foregroundStyle(palette.fg2)
+                        .padding(.horizontal, AgentFlowSpace.u2)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(NaraQuestionDockCopy.previousAction)
+                    .accessibilityIdentifier("nara-question-dock-prev")
+                }
+
+                if hasOtherText && !isTightKeyboard {
+                    Text(NaraQuestionDockCopy.otherAnswerHint(multiSelect: question.multiSelect))
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 0)
+
                 if showsDismiss, let onDismiss {
                     if isTightKeyboard {
                         Button {
@@ -1080,9 +1083,6 @@ public struct NaraQuestionDock: View {
                         .accessibilityIdentifier("session-question-dismiss")
                     }
                 }
-                if !isTightKeyboard {
-                    Spacer(minLength: 0)
-                }
                 if let onStop {
                     Button {
                         focusedQuestionId = nil
@@ -1108,18 +1108,18 @@ public struct NaraQuestionDock: View {
                     HStack(spacing: AgentFlowSpace.u1_5) {
                         if isSending { ProgressView() }
                         Text(primaryLabel)
+                        if !isLast && !isSending {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                        }
                     }
                 }
                 .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
                 .disabled(!canPressPrimary)
                 .accessibilityIdentifier("session-question-send")
             }
-            .fixedSize(horizontal: isTightKeyboard, vertical: false)
         }
-        .padding(.horizontal, inputPadH)
-        .padding(.top, inputPadTop)
-        .padding(.bottom, inputPadBottom)
+        .padding(.top, question.allowsFreeText ? (useCompactSpacing ? AgentFlowSpace.u1 : AgentFlowSpace.u2) : AgentFlowSpace.u1_5)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(shape.fill(palette.lift))
     }
 }

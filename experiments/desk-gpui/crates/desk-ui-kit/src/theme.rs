@@ -555,6 +555,7 @@ pub mod nara_layout {
     pub const QUESTION_DOCK_BODY_BOTTOM_PAD_PX: f32 = space::S7U;
     pub const QUESTION_DOCK_ROW_MIN_HEIGHT_PX: f32 = space::legacy::PX36;
     pub const QUESTION_DOCK_COMPOSER_MIN_HEIGHT_PX: f32 = space::legacy::PX44;
+    pub const QUESTION_DOCK_INPUT_MAX_HEIGHT_PX: f32 = 120.0;
     pub const NARA_WIDE_MIN_WIDTH_PX: f32 = 1180.0;
     pub const NARA_MEDIUM_MIN_WIDTH_PX: f32 = 860.0;
     pub const NARA_COMPACT_MIN_HEIGHT_PX: f32 = 480.0;

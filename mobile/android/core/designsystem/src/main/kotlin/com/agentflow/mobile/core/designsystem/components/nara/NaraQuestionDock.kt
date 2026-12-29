@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -23,11 +22,9 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -39,7 +36,6 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -66,14 +62,26 @@ object NaraQuestionDockCopy {
     const val SINGLE_HEADER = "질문"
     const val RECOMMENDED_BADGE = "추천"
     const val NEXT_ACTION = "다음"
+    const val PREVIOUS_ACTION = "이전"
     const val SUBMIT_ACTION = "보내기"
     const val RETRY_ACTION = "답변 다시 보내기"
     const val TYPED_BLOCKS_SELECT = "적은 글을 지우면 고를 수 있어요"
-    const val PLACEHOLDER_FREE_TEXT_WITH_OPTIONS = "직접 답을 적거나, 비워 두고 고른 항목을 보내세요"
-    const val PLACEHOLDER_FREE_TEXT_ONLY = "답을 적어 주세요"
+    const val OTHER_ANSWER_LABEL = "기타 답변"
+    const val PLACEHOLDER_FREE_TEXT_WITH_OPTIONS = "기타 답변"
+    const val PLACEHOLDER_FREE_TEXT_ONLY = "기타 답변"
     const val PLACEHOLDER_SELECT_ONLY = "위에서 골라 주세요"
+    const val SINGLE_SELECT_MODE = "하나 선택"
+    const val MULTI_SELECT_MODE = "여러 개 선택"
+    const val SINGLE_OTHER_HINT = "입력한 답만 사용"
+    const val MULTI_OTHER_HINT = "선택에 추가"
     const val CLOSED_NOTICE = "질문이 닫혔어요. 이어서 하려면 대화로 답해 주세요."
     const val SENT_NOTICE = "답변을 보냈습니다. 에이전트가 이어서 진행합니다."
+
+    fun selectionMode(multiSelect: Boolean): String =
+        if (multiSelect) MULTI_SELECT_MODE else SINGLE_SELECT_MODE
+
+    fun otherAnswerHint(multiSelect: Boolean): String =
+        if (multiSelect) MULTI_OTHER_HINT else SINGLE_OTHER_HINT
 
     fun stepHeader(index: Int, total: Int): String =
         if (total <= 1) SINGLE_HEADER else "질문 ${index + 1} / $total"
@@ -247,18 +255,11 @@ fun NaraQuestionDock(
     val tokens = AgentFlowTokens.colors
     val source = state.source
     val question = state.currentQuestion
-    val sideMargin = if (isPhone) NaraQuestionDockMetrics.phoneSideMargin else NaraQuestionDockMetrics.desktopSideMargin
     val horizontalPad = if (isPhone) NaraQuestionDockMetrics.phoneHorizontalPadding else NaraQuestionDockMetrics.desktopHorizontalPadding
 
     val controlsEnabled = enabled && !isSending && disabledReason == null
     val canAdvanceOrSubmit = controlsEnabled && state.canAdvanceOrSubmit && (!offline || !state.isLastQuestion)
-    val cardShape = RoundedCornerShape(
-        topStart = AgentFlowRadius.xl,
-        topEnd = AgentFlowRadius.xl,
-        bottomStart = AgentFlowSpacing.zero,
-        bottomEnd = AgentFlowSpacing.zero,
-    )
-    val composerShape = RoundedCornerShape(AgentFlowComponentSize.composerRadius)
+    val cardShape = RoundedCornerShape(AgentFlowRadius.xl)
     val keyPrefix = source.requestId ?: source.blockId ?: source.key
 
     BoxWithConstraints(
@@ -285,388 +286,355 @@ fun NaraQuestionDock(
             )
         }.coerceAtLeast(NaraQuestionDockMetrics.optionMinHeight)
         val isWideFrame = maxWidth >= AgentFlowComponentSize.composerMaxWidth
-        val resolvedSideMargin = if (isWideFrame) NaraQuestionDockMetrics.desktopSideMargin else sideMargin
         val resolvedPad = if (isWideFrame) NaraQuestionDockMetrics.desktopHorizontalPadding else horizontalPad
         val inputWellBg = if (tokens.isDark) tokens.sunk else tokens.bg
-        val overlap = NaraQuestionDockMetrics.composerOverlap
         val notice = state.noticeMessage
+        val hasOtherText = question.allowFreeText && state.currentTypedText.trim().isNotEmpty()
+        val triggerAdvanceOrSubmit = {
+            if (canAdvanceOrSubmit) {
+                val (nextState, outcome) = state.advanceOrSubmit()
+                onStateChange(nextState)
+                if (outcome != null && !offline) onSubmit(outcome)
+            }
+        }
 
-        Box(
+        Column(
             modifier = Modifier
                 .widthIn(max = NaraQuestionDockMetrics.composerMaxWidth)
                 .fillMaxWidth()
-                .heightIn(max = resolvedHeight),
+                .heightIn(max = resolvedHeight)
+                .clip(cardShape)
+                .background(tokens.lift, cardShape)
+                .testTag("nara-question-card-$keyPrefix"),
         ) {
-            Layout(
-                content = {
+            if (state.collapsed) {
+                val label = NaraQuestionDockCopy.collapsedLabel(state.unansweredCount, state.total)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = NaraQuestionDockMetrics.collapsedBarMinHeight)
+                        .clickable(role = Role.Button) {
+                            onStateChange(state.toggleCollapsed())
+                        }
+                        .padding(horizontal = resolvedPad, vertical = AgentFlowSpacing.s2u)
+                        .semantics {
+                            contentDescription = "$label, 펼치기"
+                        }
+                        .testTag("nara-question-collapsed-$keyPrefix"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = tokens.fg,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = question.prompt,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = DsIcons.ChevronUp,
+                        contentDescription = null,
+                        tint = tokens.fg3,
+                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = NaraQuestionDockMetrics.collapsedBarMinHeight)
+                        .clickable(role = Role.Button) {
+                            onStateChange(state.toggleCollapsed())
+                        }
+                        .padding(
+                            horizontal = resolvedPad,
+                            vertical = if (isCompactNow) AgentFlowSpacing.s1u else AgentFlowSpacing.s1_5u,
+                        )
+                        .semantics {
+                            contentDescription = "질문 접기"
+                        }
+                        .testTag("nara-question-collapse-$keyPrefix"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+                ) {
+                    Text(
+                        text = NaraQuestionDockCopy.stepHeader(state.safeIndex, state.total),
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = tokens.fg2,
+                        maxLines = 1,
+                        modifier = Modifier.testTag("nara-question-header-$keyPrefix"),
+                    )
+                    Text(
+                        text = NaraQuestionDockCopy.selectionMode(question.multiSelect),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("nara-question-mode-$keyPrefix"),
+                    )
+                    Icon(
+                        imageVector = DsIcons.ChevronDown,
+                        contentDescription = null,
+                        tint = tokens.fg3,
+                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .heightIn(max = maxOptionsHeight)
+                        .verticalScroll(rememberScrollState())
+                        .padding(
+                            start = resolvedPad,
+                            end = resolvedPad,
+                            bottom = if (isCompactNow) AgentFlowSpacing.s1_5u else AgentFlowSpacing.s2u,
+                        )
+                        .testTag("nara-question-options-$keyPrefix"),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                ) {
+                    val cardTitle = source.title
+                    if (!isCompactNow && !cardTitle.isNullOrBlank() && state.safeIndex == 0) {
+                        Text(
+                            text = cardTitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.fg3,
+                            modifier = Modifier.testTag("nara-question-title-$keyPrefix"),
+                        )
+                    }
+                    Text(
+                        text = question.prompt,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = tokens.fg,
+                        modifier = Modifier.testTag("nara-question-prompt-$keyPrefix"),
+                    )
+                    val effectiveSelected = state.effectiveAnswers(state.safeIndex)
+                    val dimmedByText = state.currentTypedOverridesOptions
+                    question.options.forEach { option ->
+                        NaraQuestionOptionRow(
+                            option = option,
+                            checked = option.id in effectiveSelected,
+                            multiSelect = question.multiSelect,
+                            enabled = controlsEnabled,
+                            dimmed = dimmedByText,
+                            onClick = {
+                                onStateChange(state.toggleOption(option.id))
+                            },
+                            modifier = Modifier.testTag(
+                                if (source.via == NaraQuestionVia.RESPOND) {
+                                    "session-question-option-$keyPrefix-${option.id}"
+                                } else {
+                                    "nara-question-option-$keyPrefix-${option.id}"
+                                },
+                            ),
+                        )
+                    }
+                }
+
+                if (!notice.isNullOrBlank() || !disabledReason.isNullOrBlank() || !errorMessage.isNullOrBlank()) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = resolvedSideMargin)
-                            .background(tokens.lift, cardShape)
-                            .padding(bottom = overlap)
-                            .testTag("nara-question-card-$keyPrefix"),
+                            .padding(
+                                start = resolvedPad,
+                                end = resolvedPad,
+                                bottom = AgentFlowSpacing.s1_5u,
+                            ),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                     ) {
-                        if (state.collapsed) {
-                            val label = NaraQuestionDockCopy.collapsedLabel(state.unansweredCount, state.total)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = NaraQuestionDockMetrics.collapsedBarMinHeight)
-                                    .clickable(role = Role.Button) {
-                                        onStateChange(state.toggleCollapsed())
-                                    }
-                                    .padding(horizontal = resolvedPad, vertical = AgentFlowSpacing.s2u)
-                                    .semantics {
-                                        contentDescription = "$label, 펼치기"
-                                    }
-                                    .testTag("nara-question-collapsed-$keyPrefix"),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                    color = tokens.fg,
-                                    maxLines = 1,
-                                )
-                                Text(
-                                    text = question.prompt,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = tokens.fg3,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Icon(
-                                    imageVector = DsIcons.ChevronUp,
-                                    contentDescription = null,
-                                    tint = tokens.fg3,
-                                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                                )
-                            }
-                        } else {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(
-                                        start = resolvedPad,
-                                        end = AgentFlowSpacing.s1_5u,
-                                        top = if (isCompactNow) AgentFlowSpacing.s1u else AgentFlowSpacing.s2u,
-                                        bottom = if (isCompactNow) AgentFlowSpacing.s0_5u else AgentFlowSpacing.s1u,
-                                    ),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = NaraQuestionDockCopy.stepHeader(state.safeIndex, state.total),
-                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                    color = tokens.fg2,
-                                    modifier = Modifier.testTag("nara-question-header-$keyPrefix"),
-                                )
-                                Spacer(Modifier.weight(1f))
-                                if (state.isMultiQuestion) {
-                                    IconButton(
-                                        onClick = { onStateChange(state.stepBy(-1)) },
-                                        enabled = state.safeIndex > 0,
-                                        modifier = Modifier
-                                            .size(NaraQuestionDockMetrics.collapsedBarMinHeight)
-                                            .testTag("nara-question-prev-$keyPrefix"),
-                                    ) {
-                                        Icon(
-                                            imageVector = DsIcons.Chevron,
-                                            contentDescription = "앞 질문",
-                                            tint = if (state.safeIndex > 0) tokens.fg2 else tokens.fg4,
-                                            modifier = Modifier
-                                                .size(AgentFlowComponentSize.iconMd)
-                                                .graphicsLayer { rotationZ = 180f },
-                                        )
-                                    }
-                                    IconButton(
-                                        onClick = { onStateChange(state.stepBy(1)) },
-                                        enabled = state.safeIndex < state.total - 1,
-                                        modifier = Modifier
-                                            .size(NaraQuestionDockMetrics.collapsedBarMinHeight)
-                                            .testTag("nara-question-next-$keyPrefix"),
-                                    ) {
-                                        Icon(
-                                            imageVector = DsIcons.Chevron,
-                                            contentDescription = "다음 질문",
-                                            tint = if (state.safeIndex < state.total - 1) tokens.fg2 else tokens.fg4,
-                                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                                        )
-                                    }
-                                }
-                                IconButton(
-                                    onClick = { onStateChange(state.toggleCollapsed()) },
-                                    modifier = Modifier
-                                        .size(NaraQuestionDockMetrics.collapsedBarMinHeight)
-                                        .testTag("nara-question-collapse-$keyPrefix"),
-                                ) {
-                                    Icon(
-                                        imageVector = DsIcons.ChevronDown,
-                                        contentDescription = "질문 접기",
-                                        tint = tokens.fg2,
-                                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                                    )
-                                }
-                            }
-
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .weight(1f, fill = false)
-                                    .heightIn(max = maxOptionsHeight)
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(
-                                        start = resolvedPad,
-                                        end = resolvedPad,
-                                        bottom = AgentFlowSpacing.s2u,
-                                    )
-                                    .testTag("nara-question-options-$keyPrefix"),
-                                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-                            ) {
-                                val cardTitle = source.title
-                                if (!isCompactNow && !cardTitle.isNullOrBlank() && state.safeIndex == 0) {
-                                    Text(
-                                        text = cardTitle,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = tokens.fg3,
-                                        modifier = Modifier.testTag("nara-question-title-$keyPrefix"),
-                                    )
-                                }
-                                Text(
-                                    text = question.prompt,
-                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = tokens.fg,
-                                    modifier = Modifier.testTag("nara-question-prompt-$keyPrefix"),
-                                )
-                                val effectiveSelected = state.effectiveAnswers(state.safeIndex)
-                                val dimmedByText = state.currentTypedOverridesOptions
-                                question.options.forEach { option ->
-                                    NaraQuestionOptionRow(
-                                        option = option,
-                                        checked = option.id in effectiveSelected,
-                                        multiSelect = question.multiSelect,
-                                        enabled = controlsEnabled,
-                                        dimmed = dimmedByText,
-                                        onClick = {
-                                            onStateChange(state.toggleOption(option.id))
-                                        },
-                                        modifier = Modifier.testTag(
-                                            if (source.via == NaraQuestionVia.RESPOND) {
-                                                "session-question-option-$keyPrefix-${option.id}"
-                                            } else {
-                                                "nara-question-option-$keyPrefix-${option.id}"
-                                            },
-                                        ),
-                                    )
-                                }
-                            }
-                            if (!notice.isNullOrBlank() || !disabledReason.isNullOrBlank() || !errorMessage.isNullOrBlank()) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(
-                                            start = resolvedPad,
-                                            end = resolvedPad,
-                                            bottom = AgentFlowSpacing.s2u,
-                                        ),
-                                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                                ) {
-                                    if (!notice.isNullOrBlank()) {
-                                        Text(
-                                            text = notice,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = tokens.fg3,
-                                            maxLines = if (isCompactNow) 2 else Int.MAX_VALUE,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.testTag("nara-question-notice-$keyPrefix"),
-                                        )
-                                    }
-                                    if (!disabledReason.isNullOrBlank()) {
-                                        Text(
-                                            text = disabledReason,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = tokens.fg3,
-                                            maxLines = if (isCompactNow) 2 else Int.MAX_VALUE,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.testTag("nara-question-disabled-$keyPrefix"),
-                                        )
-                                    }
-                                    if (!errorMessage.isNullOrBlank()) {
-                                        Text(
-                                            text = errorMessage,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = tokens.failed,
-                                            maxLines = if (isCompactNow) 2 else Int.MAX_VALUE,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.testTag("nara-question-error-$keyPrefix"),
-                                        )
-                                    }
-                                }
-                            }
+                        if (!notice.isNullOrBlank()) {
+                            Text(
+                                text = notice,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg3,
+                                maxLines = if (isCompactNow) 2 else Int.MAX_VALUE,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("nara-question-notice-$keyPrefix"),
+                            )
+                        }
+                        if (!disabledReason.isNullOrBlank()) {
+                            Text(
+                                text = disabledReason,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg3,
+                                maxLines = if (isCompactNow) 2 else Int.MAX_VALUE,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("nara-question-disabled-$keyPrefix"),
+                            )
+                        }
+                        if (!errorMessage.isNullOrBlank()) {
+                            Text(
+                                text = errorMessage,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.failed,
+                                maxLines = if (isCompactNow) 2 else Int.MAX_VALUE,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.testTag("nara-question-error-$keyPrefix"),
+                            )
                         }
                     }
+                }
 
-                    Column(
+                if (question.allowFreeText) {
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(composerShape)
-                            .background(tokens.lift, composerShape)
-                            .padding(
-                                horizontal = resolvedPad,
-                                vertical = if (isCompactNow) AgentFlowSpacing.s2u else AgentFlowSpacing.s2_5u,
-                            )
+                            .padding(horizontal = resolvedPad)
+                            .heightIn(min = NaraQuestionDockMetrics.collapsedBarMinHeight)
+                            .clip(RoundedCornerShape(AgentFlowRadius.md))
+                            .background(inputWellBg)
+                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
                             .testTag("nara-question-composer-$keyPrefix"),
-                        verticalArrangement = Arrangement.spacedBy(if (isCompactNow) AgentFlowSpacing.s1_5u else AgentFlowSpacing.s2u),
+                        contentAlignment = Alignment.CenterStart,
                     ) {
-                        val placeholder = when {
-                            !question.allowFreeText -> NaraQuestionDockCopy.PLACEHOLDER_SELECT_ONLY
-                            question.options.isNotEmpty() -> NaraQuestionDockCopy.PLACEHOLDER_FREE_TEXT_WITH_OPTIONS
-                            else -> NaraQuestionDockCopy.PLACEHOLDER_FREE_TEXT_ONLY
+                        if (state.currentTypedText.isEmpty()) {
+                            Text(
+                                text = NaraQuestionDockCopy.PLACEHOLDER_FREE_TEXT_WITH_OPTIONS,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg4,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
-                        val textEnabled = controlsEnabled && question.allowFreeText
-                        val triggerAdvanceOrSubmit = {
-                            if (canAdvanceOrSubmit) {
-                                val (nextState, outcome) = state.advanceOrSubmit()
-                                onStateChange(nextState)
-                                if (outcome != null && !offline) onSubmit(outcome)
-                            }
-                        }
-                        Box(
+                        BasicTextField(
+                            value = state.currentTypedText,
+                            onValueChange = { onStateChange(state.updateTypedText(it)) },
+                            enabled = controlsEnabled,
+                            singleLine = false,
+                            maxLines = if (isCompactNow) 2 else 4,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                color = if (controlsEnabled) tokens.fg else tokens.fg4,
+                            ),
+                            cursorBrush = SolidColor(tokens.fg),
+                            keyboardOptions = KeyboardOptions(
+                                imeAction = ImeAction.Default,
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .semantics {
+                                    contentDescription = NaraQuestionDockCopy.OTHER_ANSWER_LABEL
+                                }
+                                .testTag(
+                                    if (source.via == NaraQuestionVia.RESPOND) {
+                                        "session-question-text-$keyPrefix-${question.id}"
+                                    } else {
+                                        "nara-question-text-$keyPrefix-${question.id}"
+                                    },
+                                ),
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            horizontal = resolvedPad,
+                            vertical = if (isCompactNow) AgentFlowSpacing.s1_5u else AgentFlowSpacing.s2_5u,
+                        )
+                        .testTag("nara-question-footer-$keyPrefix"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                ) {
+                    if (state.safeIndex > 0) {
+                        Row(
+                            modifier = Modifier
                                 .heightIn(min = NaraQuestionDockMetrics.collapsedBarMinHeight)
                                 .clip(RoundedCornerShape(AgentFlowRadius.md))
-                                .background(inputWellBg)
-                                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            if (state.currentTypedText.isEmpty()) {
-                                Text(
-                                    text = placeholder,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = tokens.fg4,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            BasicTextField(
-                                value = state.currentTypedText,
-                                onValueChange = { onStateChange(state.updateTypedText(it)) },
-                                enabled = textEnabled,
-                                singleLine = true,
-                                textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                    color = if (textEnabled) tokens.fg else tokens.fg4,
-                                ),
-                                cursorBrush = SolidColor(tokens.fg),
-                                keyboardOptions = KeyboardOptions(
-                                    imeAction = if (state.isLastQuestion) ImeAction.Send else ImeAction.Next,
-                                ),
-                                keyboardActions = KeyboardActions(
-                                    onSend = { triggerAdvanceOrSubmit() },
-                                    onNext = { triggerAdvanceOrSubmit() },
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag(
-                                        if (source.via == NaraQuestionVia.RESPOND) {
-                                            "session-question-text-$keyPrefix-${question.id}"
-                                        } else {
-                                            "nara-question-text-$keyPrefix-${question.id}"
-                                        },
-                                    ),
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u, Alignment.End),
-                        ) {
-                            if (controlsEnabled && !isSending && !state.canAdvanceOrSubmit) {
-                                Text(
-                                    text = if (state.isMultiQuestion) {
-                                        "모든 질문에 답하면 보낼 수 있습니다."
-                                    } else {
-                                        "답을 고르거나 입력하면 보낼 수 있습니다."
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = tokens.fg3,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("session-question-incomplete-$keyPrefix"),
-                                )
-                            } else {
-                                Spacer(Modifier.weight(1f))
-                            }
-                            if (source.via == NaraQuestionVia.RESPOND && onStop != null && !offline) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(NaraQuestionDockMetrics.collapsedBarMinHeight)
-                                        .clip(CircleShape)
-                                        .background(tokens.s3, CircleShape)
-                                        .clickable(enabled = controlsEnabled, role = Role.Button, onClick = onStop)
-                                        .semantics { contentDescription = "멈추기" }
-                                        .testTag("nara-question-stop-$keyPrefix"),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = DsIcons.Stop,
-                                        contentDescription = null,
-                                        tint = tokens.fg,
-                                        modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                                    )
+                                .clickable(role = Role.Button) {
+                                    onStateChange(state.stepBy(-1))
                                 }
-                            }
-                            val actionLabel = when {
-                                isSending -> "답변 보내는 중"
-                                errorMessage != null && state.isLastQuestion -> NaraQuestionDockCopy.RETRY_ACTION
-                                else -> state.primaryActionLabel
-                            }
-                            PrimaryActionButton(
-                                label = actionLabel,
-                                onClick = triggerAdvanceOrSubmit,
-                                enabled = canAdvanceOrSubmit,
-                                modifier = Modifier.testTag(
-                                    if (source.via == NaraQuestionVia.RESPOND) {
-                                        "session-question-submit-$keyPrefix"
-                                    } else {
-                                        "nara-question-submit-$keyPrefix"
-                                    },
-                                ),
+                                .padding(horizontal = AgentFlowSpacing.s2u)
+                                .testTag("nara-question-prev-$keyPrefix"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                        ) {
+                            Icon(
+                                imageVector = DsIcons.Chevron,
+                                contentDescription = null,
+                                tint = tokens.fg2,
+                                modifier = Modifier
+                                    .size(AgentFlowComponentSize.iconSm)
+                                    .graphicsLayer { rotationZ = 180f },
+                            )
+                            Text(
+                                text = NaraQuestionDockCopy.PREVIOUS_ACTION,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = tokens.fg2,
+                                maxLines = 1,
                             )
                         }
                     }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            ) { measurables, constraints ->
-                val overlapPx = overlap.roundToPx()
-                val composerPlaceable = measurables[1].measure(
-                    constraints.copy(minWidth = 0, minHeight = 0),
-                )
-                val cardMaxHeight = if (constraints.hasBoundedHeight) {
-                    (constraints.maxHeight - composerPlaceable.height + overlapPx).coerceAtLeast(0)
-                } else {
-                    constraints.maxHeight
-                }
-                val cardPlaceable = measurables[0].measure(
-                    constraints.copy(minWidth = 0, minHeight = 0, maxHeight = cardMaxHeight),
-                )
-                val effectiveOverlap = overlapPx.coerceAtMost(cardPlaceable.height)
-                val totalHeight = (cardPlaceable.height + composerPlaceable.height - effectiveOverlap)
-                    .coerceAtLeast(composerPlaceable.height)
-                val width = maxOf(cardPlaceable.width, composerPlaceable.width)
-                    .coerceIn(constraints.minWidth, constraints.maxWidth)
-                layout(width, totalHeight) {
-                    cardPlaceable.placeRelative(
-                        x = (width - cardPlaceable.width) / 2,
-                        y = 0,
-                    )
-                    composerPlaceable.placeRelative(
-                        x = (width - composerPlaceable.width) / 2,
-                        y = totalHeight - composerPlaceable.height,
+                    when {
+                        hasOtherText -> Text(
+                            text = NaraQuestionDockCopy.otherAnswerHint(question.multiSelect),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.fg3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        controlsEnabled && !isSending && !state.canAdvanceOrSubmit -> Text(
+                            text = if (state.isMultiQuestion) {
+                                "모든 질문에 답하면 보낼 수 있습니다."
+                            } else {
+                                "답을 고르거나 입력하면 보낼 수 있습니다."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.fg3,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("session-question-incomplete-$keyPrefix"),
+                        )
+                        else -> Spacer(Modifier.weight(1f))
+                    }
+                    if (source.via == NaraQuestionVia.RESPOND && onStop != null && !offline) {
+                        Box(
+                            modifier = Modifier
+                                .size(NaraQuestionDockMetrics.collapsedBarMinHeight)
+                                .clip(CircleShape)
+                                .background(tokens.s3, CircleShape)
+                                .clickable(enabled = controlsEnabled, role = Role.Button, onClick = onStop)
+                                .semantics { contentDescription = "멈추기" }
+                                .testTag("nara-question-stop-$keyPrefix"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = DsIcons.Stop,
+                                contentDescription = null,
+                                tint = tokens.fg,
+                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                            )
+                        }
+                    }
+                    val actionLabel = when {
+                        isSending -> "답변 보내는 중"
+                        errorMessage != null && state.isLastQuestion -> NaraQuestionDockCopy.RETRY_ACTION
+                        else -> state.primaryActionLabel
+                    }
+                    PrimaryActionButton(
+                        label = actionLabel,
+                        onClick = triggerAdvanceOrSubmit,
+                        enabled = canAdvanceOrSubmit,
+                        modifier = Modifier.testTag(
+                            if (source.via == NaraQuestionVia.RESPOND) {
+                                "session-question-submit-$keyPrefix"
+                            } else {
+                                "nara-question-submit-$keyPrefix"
+                            },
+                        ),
                     )
                 }
             }

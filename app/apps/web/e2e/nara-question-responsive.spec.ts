@@ -184,16 +184,21 @@ async function assertBorderlessLift(page: Page) {
   expect(style.boxShadow).toBe("none");
   expect(style.outlineStyle).toBe("none");
 
-  const composerBg = await page
-    .getByTestId("question-dock-composer")
-    .evaluate((el) => getComputedStyle(el).backgroundColor);
-  expect(composerBg).not.toBe(style.cardBg);
+  const composer = page.getByTestId("question-dock-composer");
+  if ((await composer.count()) > 0) {
+    const composerBg = await composer.evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(composerBg).not.toBe(style.cardBg);
 
-  const cardBox = await page.getByTestId("nara-question-card").boundingBox();
-  const composerBox = await page.getByTestId("question-dock-composer").boundingBox();
-  expect(cardBox).not.toBeNull();
-  expect(composerBox).not.toBeNull();
-  expect(cardBox!.width).toBeLessThan(composerBox!.width);
+    const cardBox = await page.getByTestId("nara-question-card").boundingBox();
+    const composerBox = await composer.boundingBox();
+    expect(cardBox).not.toBeNull();
+    expect(composerBox).not.toBeNull();
+    if (cardBox && composerBox) {
+      expect(composerBox.x).toBeGreaterThanOrEqual(cardBox.x);
+      expect(composerBox.x + composerBox.width).toBeLessThanOrEqual(cardBox.x + cardBox.width);
+      expect(composerBox.y + composerBox.height).toBeLessThanOrEqual(cardBox.y + cardBox.height);
+    }
+  }
 }
 
 test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", () => {
@@ -553,8 +558,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await expect(page.getByTestId("question-dock-submit")).toHaveText("보내기");
     await assertBorderlessLift(page);
 
-    const input = page.getByTestId("question-dock-input");
-    await expect(input).toBeDisabled();
+    await expect(page.getByTestId("question-dock-input")).toHaveCount(0);
 
     await page.getByTestId("question-dock-option-0").click();
     await page.getByTestId("question-dock-submit").click();
