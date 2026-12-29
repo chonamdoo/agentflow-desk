@@ -720,7 +720,7 @@ final class WorkspaceNavigationTests: XCTestCase {
     }
 
     @MainActor
-    func testProjectWorkspaceShowsIdleUnreadSessionWhenFilteredAndHidesCreateHeadForReadonly() {
+    func testProjectWorkspaceShowsIdleUnreadSessionWithoutFilterAndHidesCreateHeadForReadonly() {
         #if os(macOS)
         let now = Date(timeIntervalSince1970: 5_000)
         let idleSession = ProjectSessionSummary(id: "idle-unread-1", projectId: "p1", title: "일반 미열람 대화", status: "idle", updatedAt: now)
@@ -749,7 +749,8 @@ final class WorkspaceNavigationTests: XCTestCase {
             height: 900
         )
         defer { workspaceScreen.close() }
-        XCTAssertTrue(workspaceScreen.press("project-filter-unread"))
+        XCTAssertNil(workspaceScreen.element("project-filter-unread"))
+        XCTAssertTrue(workspaceScreen.texts().contains { $0.contains("안 읽음") }, workspaceScreen.texts().description)
         XCTAssertNotNil(workspaceScreen.element("project-regular-session-idle-unread-1"))
 
         let bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { _, _ in }

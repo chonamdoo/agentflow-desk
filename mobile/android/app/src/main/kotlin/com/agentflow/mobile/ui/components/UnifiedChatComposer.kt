@@ -182,6 +182,7 @@ internal fun UnifiedChatComposer(
     followupItemId: String = "",
     followupsSendOnClick: Boolean = false,
     onSendFollowup: ((String) -> Unit)? = null,
+    compactVerticalPadding: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
     val host = LocalComposerUsage.current
@@ -362,6 +363,7 @@ internal fun UnifiedChatComposer(
     val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val horizontalInset = AgentFlowComposerMetrics.horizontalInset(configuration.screenWidthDp)
     val sideInset = AgentFlowComposerMetrics.sideInset
+    val useCompactVerticalPad = imeOpen || compactVerticalPadding
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -369,8 +371,8 @@ internal fun UnifiedChatComposer(
             .padding(
                 start = horizontalInset,
                 end = horizontalInset,
-                top = if (imeOpen) AgentFlowSpacing.s1u else AgentFlowComposerMetrics.topGap,
-                bottom = if (imeOpen) AgentFlowSpacing.s1u else AgentFlowComposerMetrics.bottomGap,
+                top = if (useCompactVerticalPad) AgentFlowSpacing.s1u else AgentFlowComposerMetrics.topGap,
+                bottom = if (useCompactVerticalPad) AgentFlowSpacing.s1u else AgentFlowComposerMetrics.bottomGap,
             ),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),

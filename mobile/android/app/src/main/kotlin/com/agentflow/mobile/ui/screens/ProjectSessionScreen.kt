@@ -107,6 +107,7 @@ import com.agentflow.mobile.core.designsystem.components.WorkingElapsedFormatter
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComposerMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -1232,6 +1233,26 @@ fun ProjectSessionScreen(
                 NaraQuestionVia.RESPOND -> dockSource.requestId?.let { it in parityState.answeringRequestIds } ?: false
                 NaraQuestionVia.MESSAGES -> state.isSending && pendingExpressSubmit?.first == dockSource.expressKey
             }
+            val showsDualComposer = !state.isDeleted && (lockReason == null || composerStays)
+            val useCompactDualComposerPad = showsDualComposer &&
+                bodyAvailableHeight <= NaraQuestionDockMetrics.compactLandscapeMaxHeight
+            val composerReserve = if (showsDualComposer) {
+                if (useCompactDualComposerPad) {
+                    AgentFlowComposerMetrics.compactMinHeight + AgentFlowSpacing.s1u * 2
+                } else {
+                    AgentFlowComposerMetrics.compactMinHeight +
+                        AgentFlowComposerMetrics.topGap +
+                        AgentFlowComposerMetrics.bottomGap
+                }
+            } else {
+                AgentFlowSpacing.zero
+            }
+            val dockAvailableHeight = if (showsDualComposer) {
+                (bodyAvailableHeight - composerReserve)
+                    .coerceAtLeast(NaraQuestionDockMetrics.collapsedBarMinHeight)
+            } else {
+                bodyAvailableHeight
+            }
             NaraQuestionDock(
                 state = activeDockState,
                 onStateChange = { next ->
@@ -1259,7 +1280,7 @@ fun ProjectSessionScreen(
                         }
                     }
                 },
-                availableHeight = bodyAvailableHeight,
+                availableHeight = dockAvailableHeight,
                 isPhone = isPhoneFrame,
                 enabled = !state.isDeleted && session?.isArchived != true,
                 offline = effectiveOffline,
@@ -1267,6 +1288,7 @@ fun ProjectSessionScreen(
                 disabledReason = dockDisabledReason,
                 errorMessage = dockErrorMessage,
                 onStop = if (dockSource.via == NaraQuestionVia.RESPOND && canInterrupt) openInterruptAlert else null,
+                applyNavigationBarsPadding = !showsDualComposer,
             )
         }
         if (state.isDeleted) {
@@ -1528,6 +1550,8 @@ fun ProjectSessionScreen(
                 directoryTarget = state.sessionId.trim().takeIf { it.isNotEmpty() }?.let { ComposerDirectoryTarget.Session(it) },
                 directoryProvider = ComposerDirectoryTarget.normalizeProviderId(state.selectedModel?.provider)
                     ?: ComposerDirectoryTarget.normalizeProviderId(session?.provider),
+                compactVerticalPadding = canShowQuestionDock &&
+                    bodyAvailableHeight <= NaraQuestionDockMetrics.compactLandscapeMaxHeight,
             )
             if (showAttachmentSheet) {
                 val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true && !state.isDeleted

@@ -2,6 +2,9 @@
 @testable import AgentFlowDesignSystem
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
+#if os(macOS)
+import SwiftUI
+#endif
 import XCTest
 
 final class NaraQuestionDockAndLayoutTests: XCTestCase {
@@ -538,4 +541,276 @@ final class NaraQuestionDockAndLayoutTests: XCTestCase {
         if case .closed = settled {} else { XCTFail("Expected .closed for request_already_settled") }
         if case .closed = inactive {} else { XCTFail("Expected .closed for turn_not_active") }
     }
+
+    #if os(macOS)
+    @MainActor
+    func testDualDockAndComposerLayoutAndTwoDraftsAcrossSplitWidths() throws {
+        struct DualHost: View {
+            let payload: NaraQuestionDockPayload
+            @State var dockState: NaraQuestionDockState
+            @State var composerText: String
+            @State private var composerBarHeight: CGFloat = 0
+            @FocusState private var composerFocused: Bool
+            let width: CGFloat
+            let viewportHeight: CGFloat
+            let isCompactLandscape: Bool
+            let showsDismiss: Bool
+            let hasStop: Bool
+            let onComposerTextObserved: (String) -> Void
+            let onDockSubmit: (NaraQuestionAdvanceResult) -> Void
+
+            var body: some View {
+                let tier = NaraLayoutTier.resolve(width: width, height: viewportHeight)
+                let dockViewportHeight: CGFloat = {
+                    guard viewportHeight > 0 else { return 0 }
+                    let reserved = composerBarHeight > 0 ? composerBarHeight : AgentFlowComponentSize.composerMinHeight
+                    return max(0, viewportHeight - reserved)
+                }()
+                VStack(spacing: 0) {
+                    NaraQuestionDock(
+                        payload: payload,
+                        state: $dockState,
+                        showsDismiss: showsDismiss,
+                        isCompactLandscape: isCompactLandscape,
+                        viewportHeight: dockViewportHeight,
+                        onSubmit: onDockSubmit,
+                        onStop: hasStop ? {} : nil,
+                        onDismiss: showsDismiss ? {} : nil
+                    )
+                    .frame(maxWidth: tier == .phone ? .infinity : AgentFlowComponentSize.composerMaxWidth)
+                    .frame(maxWidth: .infinity)
+
+                    UnifiedChatComposer(
+                        text: Binding(
+                            get: { composerText },
+                            set: {
+                                composerText = $0
+                                onComposerTextObserved($0)
+                            }
+                        ),
+                        placeholder: "이어서 시키기",
+                        compactPlaceholder: "메시지 입력",
+                        isSending: false,
+                        canSend: !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                        isFocused: $composerFocused,
+                        textFieldIdentifier: "project-composer-field",
+                        sendButtonIdentifier: "project-composer-send",
+                        onSubmit: {}
+                    )
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        if abs(composerBarHeight - height) > 0.5 {
+                            composerBarHeight = height
+                        }
+                    }
+                }
+                .frame(width: width)
+                .environment(\.naraLayoutTier, tier)
+                .environment(\.naraIsCompactLandscape, isCompactLandscape)
+            }
+        }
+
+        let widths: [CGFloat] = [280, 320, 375, 390, 512, 600, 720, 840]
+        let longText = String(repeating: "긴 한국어 직접 입력 초안 테스트 문장입니다. ", count: 6)
+        let q1 = NaraQuestionItem(
+            id: "q1",
+            prompt: "어느 방향부터 보완할까요?",
+            options: [
+                NaraQuestionOption(id: "a", label: "좁은 분할 창 레이아웃", description: "280~390pt 확인", isRecommended: true),
+                NaraQuestionOption(id: "b", label: "두 창 전환 및 초안 유지", description: "한글 초점과 입력창"),
+                NaraQuestionOption(id: "c", label: "미러 화면 점검", description: "입력창 너비 확인")
+            ],
+            multiSelect: false,
+            allowsFreeText: true
+        )
+        let q2 = NaraQuestionItem(
+            id: "q2",
+            prompt: "두 번째 질문에서도 긴 한국어 직접 입력과 이전/다음/답변 보내기가 겹치지 않는지 확인합니다.",
+            options: [
+                NaraQuestionOption(id: "x", label: "모두 확인"),
+                NaraQuestionOption(id: "y", label: "일부 확인")
+            ],
+            multiSelect: false,
+            allowsFreeText: true
+        )
+        let payload = NaraQuestionDockPayload(
+            id: "split-q",
+            source: .respond(requestId: "split-q"),
+            title: "레이아웃 실측",
+            questions: [q1, q2],
+            mcpServer: "docs"
+        )
+
+        XCTAssertFalse(NaraQuestionDockState.shouldUseSideBySideTightLayout(viewportHeight: 160, availableWidth: 390))
+        XCTAssertTrue(NaraQuestionDockState.shouldUseSideBySideTightLayout(viewportHeight: 200, availableWidth: 472))
+
+        for w in widths {
+            var ds = NaraQuestionDockState(stepIndex: 1)
+            ds.setFreeText(longText, in: q2)
+            let screen = HostedScreen(
+                DualHost(
+                    payload: payload,
+                    dockState: ds,
+                    composerText: "추가 질문 초안도 유지됩니다",
+                    width: w,
+                    viewportHeight: 667,
+                    isCompactLandscape: false,
+                    showsDismiss: true,
+                    hasStop: true,
+                    onComposerTextObserved: { _ in },
+                    onDockSubmit: { _ in }
+                ),
+                width: w,
+                height: 800
+            )
+            defer { screen.close() }
+            let prev = try XCTUnwrap(screen.frame("nara-question-dock-prev"), "w=\(w)")
+            let dismiss = try XCTUnwrap(screen.frame("session-question-dismiss"), "w=\(w)")
+            let stop = try XCTUnwrap(screen.frame("session-question-stop"), "w=\(w)")
+            let send = try XCTUnwrap(screen.frame("session-question-send"), "w=\(w)")
+            let cField = try XCTUnwrap(screen.frame("project-composer-field"), "w=\(w)")
+            let cSend = try XCTUnwrap(screen.frame("project-composer-send"), "w=\(w)")
+            XCTAssertGreaterThanOrEqual(prev.width, 44, "w=\(w)")
+            XCTAssertGreaterThanOrEqual(dismiss.width, 44, "w=\(w)")
+            XCTAssertGreaterThanOrEqual(stop.width, 44, "w=\(w)")
+            XCTAssertGreaterThanOrEqual(send.width, 95, "w=\(w)")
+            XCTAssertLessThanOrEqual(prev.maxX, dismiss.minX + 0.5, "w=\(w)")
+            XCTAssertLessThanOrEqual(dismiss.maxX, stop.minX + 0.5, "w=\(w)")
+            XCTAssertLessThanOrEqual(stop.maxX, send.minX + 0.5, "w=\(w)")
+            XCTAssertLessThanOrEqual(send.maxX, screen.contentFrame.maxX + 0.5, "w=\(w)")
+            XCTAssertGreaterThanOrEqual(cField.width, 200, "w=\(w)")
+            XCTAssertGreaterThanOrEqual(cSend.width, 44, "w=\(w)")
+        }
+
+        let singlePayload = NaraQuestionDockPayload(
+            id: "split-q0",
+            source: .respond(requestId: "split-q0"),
+            questions: [q1],
+            mcpServer: "docs"
+        )
+        for w in [CGFloat(280), 320, 375, 390, 512, 600] {
+            var ds = NaraQuestionDockState(stepIndex: 0)
+            ds.setFreeText(longText, in: q1)
+            let screen = HostedScreen(
+                DualHost(
+                    payload: singlePayload,
+                    dockState: ds,
+                    composerText: "초안",
+                    width: w,
+                    viewportHeight: 667,
+                    isCompactLandscape: false,
+                    showsDismiss: true,
+                    hasStop: false,
+                    onComposerTextObserved: { _ in },
+                    onDockSubmit: { _ in }
+                ),
+                width: w,
+                height: 800
+            )
+            defer { screen.close() }
+            let dismiss = try XCTUnwrap(screen.frame("session-question-dismiss"), "w=\(w)")
+            let send = try XCTUnwrap(screen.frame("session-question-send"), "w=\(w)")
+            XCTAssertLessThanOrEqual(dismiss.height, 46, "w=\(w) dismiss wrapped")
+            XCTAssertGreaterThanOrEqual(send.width, 95, "w=\(w)")
+            XCTAssertLessThanOrEqual(send.maxX, screen.contentFrame.maxX + 0.5, "w=\(w)")
+        }
+
+        for (w, h) in [(CGFloat(280), CGFloat(160)), (320, 160), (375, 160), (390, 160), (512, 200), (600, 200), (720, 200), (840, 200)] {
+            var ds = NaraQuestionDockState(stepIndex: 1)
+            ds.setFreeText("긴 한글 입력 테스트", in: q2)
+            let screen = HostedScreen(
+                DualHost(
+                    payload: payload,
+                    dockState: ds,
+                    composerText: "추가 질문",
+                    width: w,
+                    viewportHeight: h,
+                    isCompactLandscape: true,
+                    showsDismiss: true,
+                    hasStop: true,
+                    onComposerTextObserved: { _ in },
+                    onDockSubmit: { _ in }
+                ),
+                width: w,
+                height: max(h, 400)
+            )
+            defer { screen.close() }
+            let tf = try XCTUnwrap(screen.frame("session-question-text-q2"), "w=\(w) h=\(h)")
+            let send = try XCTUnwrap(screen.frame("session-question-send"), "w=\(w) h=\(h)")
+            XCTAssertGreaterThanOrEqual(tf.width, 180, "w=\(w) h=\(h) textfield crushed")
+            XCTAssertGreaterThanOrEqual(send.width, 95, "w=\(w) h=\(h)")
+        }
+
+        for (label, w, h, compact) in [
+            ("390x844 +kbd", CGFloat(390), CGFloat(460), false),
+            ("375x667 +kbd", 375, 350, false),
+            ("844x390 landscape", 844, 340, false),
+            ("667x375 landscape", 667, 325, true),
+            ("512x320 split+kbd", 512, 320, true),
+            ("720x500 split", 720, 440, false),
+            ("840x500 split", 840, 440, false),
+            ("280x500 narrow", 280, 440, false),
+            ("320x350 narrow+kbd", 320, 350, false)
+        ] {
+            var ds = NaraQuestionDockState(stepIndex: 0)
+            ds.setFreeText("한글 초안 입력", in: q1)
+            let screen = HostedScreen(
+                DualHost(
+                    payload: payload,
+                    dockState: ds,
+                    composerText: "별도 입력창 초안\n둘째 줄",
+                    width: w,
+                    viewportHeight: h,
+                    isCompactLandscape: compact,
+                    showsDismiss: true,
+                    hasStop: false,
+                    onComposerTextObserved: { _ in },
+                    onDockSubmit: { _ in }
+                ),
+                width: w,
+                height: max(h, 520)
+            )
+            defer { screen.close() }
+            screen.settle()
+            let dockF = try XCTUnwrap(screen.frame("session-question-split-q"), label)
+            let compF = try XCTUnwrap(screen.frame("composer-container"), label)
+            let totalH = dockF.height + compF.height + 12
+            XCTAssertLessThanOrEqual(totalH, h, "\(label) overflowed: totalH=\(totalH) > h=\(h)")
+        }
+
+        var observedComposerUpdates: [String] = []
+        var submitted: [NaraQuestionAdvanceResult] = []
+        var dualState = NaraQuestionDockState(stepIndex: 0)
+        dualState.setFreeText("첫째 질문 한글 초안", in: q1)
+        dualState.setFreeText("둘째 질문 한글 초안", in: q2)
+        let interactive = HostedScreen(
+            DualHost(
+                payload: payload,
+                dockState: dualState,
+                composerText: "별도 입력창 한글 초안",
+                width: 320,
+                viewportHeight: 667,
+                isCompactLandscape: false,
+                showsDismiss: true,
+                hasStop: true,
+                onComposerTextObserved: { observedComposerUpdates.append($0) },
+                onDockSubmit: { submitted.append($0) }
+            ),
+            width: 320,
+            height: 800
+        )
+        defer { interactive.close() }
+        XCTAssertTrue(interactive.press("session-question-send"))
+        XCTAssertEqual(submitted.first, .moved(to: 1))
+        XCTAssertTrue(interactive.press("nara-question-dock-prev"))
+        XCTAssertTrue(interactive.press("session-question-send"))
+        XCTAssertEqual(submitted.last, .moved(to: 1))
+        XCTAssertTrue(interactive.press("session-question-send"))
+        XCTAssertEqual(
+            submitted.last,
+            .submitRespond(answers: ["q1": ["첫째 질문 한글 초안"], "q2": ["둘째 질문 한글 초안"]])
+        )
+        XCTAssertTrue(observedComposerUpdates.isEmpty)
+        XCTAssertNotNil(interactive.element("project-composer-field"))
+    }
+    #endif
 }

@@ -486,7 +486,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       [844, 390],
       [320, 480],
       [390, 844],
-    ]) {
+    ] as const) {
       await page.setViewportSize({ width, height });
       await expect(input).toHaveValue(longAnswer);
       await expectComposerValue(followUp, extraText);

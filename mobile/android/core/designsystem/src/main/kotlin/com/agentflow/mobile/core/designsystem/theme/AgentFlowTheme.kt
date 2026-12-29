@@ -299,6 +299,7 @@ object NaraQuestionDockMetrics {
     val portraitOptionsMaxHeight = 400.dp
     val desktopOptionsMaxHeight = 430.dp
     val defaultAvailableHeight = 740.dp
+    val minSideBySideInputWidth = 120.dp
     val composerOverlap = AgentFlowSpacing.s5u
     val composerMaxWidth = AgentFlowComponentSize.composerMaxWidth
     const val PORTRAIT_HEIGHT_FRACTION = 0.46f

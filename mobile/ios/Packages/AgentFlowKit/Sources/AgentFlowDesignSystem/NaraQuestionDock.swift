@@ -529,17 +529,27 @@ public struct NaraQuestionDockState: Equatable, Sendable {
 
     public static let tightKeyboardHeightThreshold: CGFloat = 240
     public static let minFocusedBodyHeight: CGFloat = 36
+    public static let sideBySideTightMinInnerWidth: CGFloat = 460
+    public static let stackedTightKeyboardChromeOverhead: CGFloat = 158
 
     public static func isTightKeyboard(viewportHeight: CGFloat) -> Bool {
         viewportHeight > 0 && viewportHeight < tightKeyboardHeightThreshold
     }
 
+    public static func shouldUseSideBySideTightLayout(
+        viewportHeight: CGFloat,
+        availableWidth: CGFloat
+    ) -> Bool {
+        isTightKeyboard(viewportHeight: viewportHeight) && availableWidth >= sideBySideTightMinInnerWidth
+    }
+
     public static func chromeOverhead(
         viewportHeight: CGFloat,
-        isCompactLandscape: Bool
+        isCompactLandscape: Bool,
+        isStackedTightLayout: Bool = false
     ) -> CGFloat {
         if isTightKeyboard(viewportHeight: viewportHeight) {
-            return 100
+            return isStackedTightLayout ? stackedTightKeyboardChromeOverhead : 108
         }
         return isCompactLandscape ? 184 : 210
     }
@@ -547,11 +557,13 @@ public struct NaraQuestionDockState: Equatable, Sendable {
     public static func maxCardBodyHeight(
         viewportHeight: CGFloat,
         isPhone: Bool,
-        isCompactLandscape: Bool
+        isCompactLandscape: Bool,
+        isStackedTightLayout: Bool = false
     ) -> CGFloat {
         let overhead = chromeOverhead(
             viewportHeight: viewportHeight,
-            isCompactLandscape: isCompactLandscape
+            isCompactLandscape: isCompactLandscape,
+            isStackedTightLayout: isStackedTightLayout
         )
         if isTightKeyboard(viewportHeight: viewportHeight) {
             return max(0, min(208, viewportHeight - overhead))
@@ -574,13 +586,15 @@ public struct NaraQuestionDockState: Equatable, Sendable {
         viewportHeight: CGFloat,
         isPhone: Bool,
         isCompactLandscape: Bool,
-        isTextInputFocused: Bool
+        isTextInputFocused: Bool,
+        isStackedTightLayout: Bool = false
     ) -> Bool {
         guard isTextInputFocused, viewportHeight > 0 else { return false }
         let body = maxCardBodyHeight(
             viewportHeight: viewportHeight,
             isPhone: isPhone,
-            isCompactLandscape: isCompactLandscape
+            isCompactLandscape: isCompactLandscape,
+            isStackedTightLayout: isStackedTightLayout
         )
         return body < minFocusedBodyHeight
     }
@@ -653,6 +667,7 @@ public struct NaraQuestionDock: View {
     private let onStop: (() -> Void)?
     private let onDismiss: (() -> Void)?
     @FocusState private var focusedQuestionId: String?
+    @State private var dockWidth: CGFloat = 0
 
     public init(
         payload: NaraQuestionDockPayload,
@@ -727,11 +742,17 @@ public struct NaraQuestionDock: View {
                 }
             } else if let question = state.currentQuestion(in: payload) {
                 let isTightKeyboard = NaraQuestionDockState.isTightKeyboard(viewportHeight: viewportHeight)
+                let useSideBySideTightLayout = NaraQuestionDockState.shouldUseSideBySideTightLayout(
+                    viewportHeight: viewportHeight,
+                    availableWidth: dockWidth
+                )
+                let isStackedTightLayout = isTightKeyboard && !useSideBySideTightLayout
                 let isCollapsedForTightFocus = NaraQuestionDockState.shouldCollapseBodyForTightFocus(
                     viewportHeight: viewportHeight,
                     isPhone: isPhone,
                     isCompactLandscape: isCompactLandscape,
-                    isTextInputFocused: focusedQuestionId == question.id
+                    isTextInputFocused: focusedQuestionId == question.id,
+                    isStackedTightLayout: isStackedTightLayout
                 )
                 Group {
                     if state.isCollapsed {
@@ -747,6 +768,7 @@ public struct NaraQuestionDock: View {
                             palette: palette,
                             shape: cardShape,
                             isTightKeyboard: isTightKeyboard,
+                            useSideBySideTightLayout: useSideBySideTightLayout,
                             isCollapsedForTightFocus: isCollapsedForTightFocus
                         )
                     }
@@ -809,15 +831,20 @@ public struct NaraQuestionDock: View {
         palette: AgentFlowPalette,
         shape: RoundedRectangle,
         isTightKeyboard: Bool,
+        useSideBySideTightLayout: Bool,
         isCollapsedForTightFocus: Bool
     ) -> some View {
         let step = state.clampedStepIndex(in: payload)
+        let isStackedTightLayout = isTightKeyboard && !useSideBySideTightLayout
         let maxBodyHeight = NaraQuestionDockState.maxCardBodyHeight(
             viewportHeight: viewportHeight,
             isPhone: isPhone,
-            isCompactLandscape: isCompactLandscape
+            isCompactLandscape: isCompactLandscape,
+            isStackedTightLayout: isStackedTightLayout
         )
-        let horizontalPad = isPhone ? AgentFlowSpace.u3 : AgentFlowSpace.u4
+        let horizontalPad = isPhone
+            ? (dockWidth > 0 && dockWidth < 280 ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
+            : AgentFlowSpace.u4
         let isDimmed = state.isSingleSelectDimmed(for: question)
         let values = state.effectiveAnswerValues(for: question)
         let useCompactSpacing = isCompactLandscape || isTightKeyboard
@@ -929,8 +956,14 @@ public struct NaraQuestionDock: View {
                 question: question,
                 palette: palette,
                 isTightKeyboard: isTightKeyboard,
+                useSideBySideTightLayout: useSideBySideTightLayout,
                 useCompactSpacing: useCompactSpacing
             )
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            if abs(dockWidth - width) > 0.5 {
+                dockWidth = width
+            }
         }
         .padding(.horizontal, horizontalPad)
         .padding(.top, useCompactSpacing ? AgentFlowSpace.u1 : AgentFlowSpace.u1_5)
@@ -1002,6 +1035,7 @@ public struct NaraQuestionDock: View {
         question: NaraQuestionItem,
         palette: AgentFlowPalette,
         isTightKeyboard: Bool,
+        useSideBySideTightLayout: Bool,
         useCompactSpacing: Bool
     ) -> some View {
         let step = state.clampedStepIndex(in: payload)
@@ -1018,8 +1052,20 @@ public struct NaraQuestionDock: View {
             return state.primaryButtonTitle(in: payload)
         }()
         let wellColor = colorScheme == .light ? palette.bg : palette.sunk
-        let compactDismissIcon = isTightKeyboard || (isPhone && (step > 0 || onStop != nil))
-        let containerLayout = isTightKeyboard
+        let isUltraNarrowRow = dockWidth > 0 && dockWidth < 280
+        let compactDismissIcon = isTightKeyboard
+            || (dockWidth > 0 && dockWidth < 320)
+            || (isPhone && (step > 0 || onStop != nil || hasOtherText))
+        let compactPrevIcon = isUltraNarrowRow && showsDismiss && onStop != nil
+        let buttonSpacing = isUltraNarrowRow ? AgentFlowSpace.u1 : AgentFlowSpace.u2
+        let buttonBudget: CGFloat = (step > 0 ? (compactPrevIcon ? 48 : 64) : 0)
+            + (showsDismiss ? (compactDismissIcon ? 52 : 138) : 0)
+            + (onStop != nil ? 52 : 0)
+            + 108
+        let showOtherHint = hasOtherText
+            && !isTightKeyboard
+            && (dockWidth == 0 ? !isPhone : (dockWidth - buttonBudget) >= 110)
+        let containerLayout = useSideBySideTightLayout
             ? AnyLayout(HStackLayout(alignment: .center, spacing: AgentFlowSpace.u2))
             : AnyLayout(VStackLayout(alignment: .leading, spacing: useCompactSpacing ? AgentFlowSpace.u1 : AgentFlowSpace.u2))
 
@@ -1057,38 +1103,49 @@ public struct NaraQuestionDock: View {
                 .accessibilityIdentifier("session-question-text-\(question.id)")
             }
 
-            HStack(spacing: AgentFlowSpace.u2) {
+            HStack(spacing: buttonSpacing) {
                 if step > 0 {
                     Button {
                         focusedQuestionId = nil
                         state.step(by: -1, in: payload)
                     } label: {
-                        HStack(spacing: AgentFlowSpace.u1) {
+                        if compactPrevIcon {
                             Image(systemName: "chevron.left")
                                 .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
-                            Text(NaraQuestionDockCopy.previousAction)
-                                .font(AgentFlowFont.ui.weight(.medium))
-                                .lineLimit(1)
+                                .foregroundStyle(palette.fg2)
+                                .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
+                                .contentShape(Rectangle())
+                        } else {
+                            HStack(spacing: AgentFlowSpace.u1) {
+                                Image(systemName: "chevron.left")
+                                    .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                                Text(NaraQuestionDockCopy.previousAction)
+                                    .font(AgentFlowFont.ui.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(palette.fg2)
+                            .padding(.horizontal, isTightKeyboard ? AgentFlowSpace.u1_5 : AgentFlowSpace.u2)
+                            .frame(minHeight: AgentFlowComponentSize.controlMd)
+                            .contentShape(Rectangle())
                         }
-                        .foregroundStyle(palette.fg2)
-                        .padding(.horizontal, isTightKeyboard ? AgentFlowSpace.u1_5 : AgentFlowSpace.u2)
-                        .frame(minHeight: AgentFlowComponentSize.controlMd)
-                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
                     .accessibilityLabel(NaraQuestionDockCopy.previousAction)
                     .accessibilityIdentifier("nara-question-dock-prev")
                 }
 
-                if hasOtherText && !isTightKeyboard {
+                if showOtherHint {
                     Text(NaraQuestionDockCopy.otherAnswerHint(multiSelect: question.multiSelect))
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .layoutPriority(-1)
                 }
 
-                if !isTightKeyboard {
+                if !useSideBySideTightLayout {
                     Spacer(minLength: 0)
                 }
 
@@ -1110,11 +1167,16 @@ public struct NaraQuestionDock: View {
                         .accessibilityLabel(NaraQuestionDockCopy.dismissAction)
                         .accessibilityIdentifier("session-question-dismiss")
                     } else {
-                        Button(NaraQuestionDockCopy.dismissAction) {
+                        Button {
                             focusedQuestionId = nil
                             onDismiss()
+                        } label: {
+                            Text(NaraQuestionDockCopy.dismissAction)
+                                .lineLimit(1)
                         }
                         .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                         .disabled(!acceptsSubmit)
                         .accessibilityIdentifier("session-question-dismiss")
                     }
@@ -1152,10 +1214,12 @@ public struct NaraQuestionDock: View {
                     }
                 }
                 .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(2)
                 .disabled(!canPressPrimary)
                 .accessibilityIdentifier("session-question-send")
             }
-            .fixedSize(horizontal: isTightKeyboard, vertical: false)
+            .fixedSize(horizontal: useSideBySideTightLayout, vertical: false)
         }
         .padding(.top, question.allowsFreeText ? (useCompactSpacing ? AgentFlowSpace.u1 : AgentFlowSpace.u2) : AgentFlowSpace.u1_5)
         .frame(maxWidth: .infinity, alignment: .leading)

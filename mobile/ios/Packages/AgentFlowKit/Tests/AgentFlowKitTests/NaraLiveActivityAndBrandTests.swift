@@ -293,7 +293,9 @@ final class NaraLiveActivityAndBrandTests: XCTestCase {
         let view = LiveSurfaceMirrorView(viewModel: model, client: client)
 
         let actions = view.overflowActions(surface: single, isReadonly: false, isDisconnected: false)
-        XCTAssertEqual(actions.map(\.label), ["화면 새로고침", "화면 회전", "앱 전환", "뒤로", "글자 입력", "미러링 종료"])
+        let controls = view.headActions(surface: single, isReadonly: false, isDisconnected: false)
+        XCTAssertEqual(controls.map(\.label), ["뒤로", "홈"])
+        XCTAssertEqual(actions.map(\.label), ["스트림 새로고침", "화면 회전", "최근 앱", "넘겨받기", "미러링 종료"])
         XCTAssertFalse(actions.contains { $0.label == "기기 전환" })
         XCTAssertFalse(actions.contains { $0.label == "전원 종료" })
 

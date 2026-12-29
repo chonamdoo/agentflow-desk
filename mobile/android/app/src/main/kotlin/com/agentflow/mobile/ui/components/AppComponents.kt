@@ -199,7 +199,8 @@ fun ChatScreenList(
     LaunchedEffect(conversationKey, hasMessages, follow.followLatest) {
         if (!hasMessages || !follow.followLatest) return@LaunchedEffect
         snapshotFlow { state.layoutInfo to state.isScrollInProgress }.collect { (layout, scrolling) ->
-            if (layout.totalItemsCount > 0 && follow.shouldScroll(scrolling) && state.canScrollForward) {
+            val usableViewport = layout.viewportSize.height - layout.beforeContentPadding - layout.afterContentPadding
+            if (usableViewport > 0 && layout.totalItemsCount > 0 && follow.shouldScroll(scrolling) && state.canScrollForward) {
                 state.scrollToItem(layout.totalItemsCount - 1)
             }
         }

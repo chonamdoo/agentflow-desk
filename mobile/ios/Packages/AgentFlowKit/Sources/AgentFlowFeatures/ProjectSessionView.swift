@@ -270,6 +270,7 @@ public struct ProjectSessionView: View {
     @State private var questionDockStates: [NaraQuestionDockKey: NaraQuestionDockState] = [:]
     @State private var lastActiveDockKey: NaraQuestionDockKey?
     @State private var sessionViewportHeight: CGFloat = 0
+    @State private var composerBarHeight: CGFloat = 0
     @State private var workItemsRefreshToken: UInt64 = 0
     @State private var showRecallSearch = false
     @State private var activeRecallSheetId: String?
@@ -866,6 +867,11 @@ public struct ProjectSessionView: View {
                         .accessibilityIdentifier("live-surface-session-notice")
                     }
                 }
+                let dockViewportHeight: CGFloat = {
+                    guard sessionViewportHeight > 0 else { return 0 }
+                    let reserved = composerBarHeight > 0 ? composerBarHeight : AgentFlowComponentSize.composerMinHeight
+                    return max(0, sessionViewportHeight - reserved)
+                }()
                 let dockStopAction: (() -> Void)? = (canCompose && !disconnected && !state.accessState.isUnavailable && !state.isInterrupting && isTurnInFlight) ? {
                     requestStopConfirmation(isTurnInFlight: true)
                 } : nil
@@ -891,7 +897,7 @@ public struct ProjectSessionView: View {
                         ),
                         dockState: questionDockBinding(for: respondKey),
                         isCompactLandscape: isCompactLandscape,
-                        viewportHeight: sessionViewportHeight,
+                        viewportHeight: dockViewportHeight,
                         isStopping: state.isInterrupting,
                         onStop: dockStopAction,
                         send: { store.send($0) }
@@ -932,7 +938,7 @@ public struct ProjectSessionView: View {
                         isStopping: state.isInterrupting,
                         blockedReason: a2uiBlockedReason,
                         isCompactLandscape: isCompactLandscape,
-                        viewportHeight: sessionViewportHeight,
+                        viewportHeight: dockViewportHeight,
                         onSubmit: { result in
                             guard case .submitMessages(let text) = result, !a2uiSendLocked, !a2uiEditLocked else { return }
                             pendingChoiceDockKey = a2uiKey
@@ -954,6 +960,11 @@ public struct ProjectSessionView: View {
                     activeDockPayload: activeDockPayload,
                     activeDockKey: activeDockKey
                 )
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    if abs(composerBarHeight - height) > 0.5 {
+                        composerBarHeight = height
+                    }
+                }
             }
             .preference(key: NaraExpandedQuestionDockPreferenceKey.self, value: activeDockKey != nil && isDockExpanded)
             .onChange(of: activeDockKey, initial: true) { _, nextKey in

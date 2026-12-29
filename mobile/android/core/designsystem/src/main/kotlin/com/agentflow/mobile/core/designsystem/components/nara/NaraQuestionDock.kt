@@ -29,6 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -272,6 +273,7 @@ fun NaraQuestionDock(
     disabledReason: String? = null,
     errorMessage: String? = null,
     onStop: (() -> Unit)? = null,
+    applyNavigationBarsPadding: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val source = state.source
@@ -286,7 +288,7 @@ fun NaraQuestionDock(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
+            .then(if (applyNavigationBarsPadding) Modifier.navigationBarsPadding() else Modifier)
             .padding(horizontal = AgentFlowSpacing.s2u)
             .testTag("nara-question-dock-$keyPrefix"),
         contentAlignment = Alignment.BottomCenter,
@@ -532,32 +534,34 @@ fun NaraQuestionDock(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        BasicTextField(
-                            value = state.currentTypedText,
-                            onValueChange = { onStateChange(state.updateTypedText(it)) },
-                            enabled = controlsEnabled,
-                            singleLine = false,
-                            maxLines = if (isTightLandscape) 1 else if (isCompactNow) 2 else 4,
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                color = if (controlsEnabled) tokens.fg else tokens.fg4,
-                            ),
-                            cursorBrush = SolidColor(tokens.fg),
-                            keyboardOptions = KeyboardOptions(
-                                imeAction = ImeAction.Default,
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .semantics {
-                                    contentDescription = NaraQuestionDockCopy.OTHER_ANSWER_LABEL
-                                }
-                                .testTag(
-                                    if (source.via == NaraQuestionVia.RESPOND) {
-                                        "session-question-text-$keyPrefix-${question.id}"
-                                    } else {
-                                        "nara-question-text-$keyPrefix-${question.id}"
-                                    },
+                        key(state.safeIndex) {
+                            BasicTextField(
+                                value = state.currentTypedText,
+                                onValueChange = { onStateChange(state.updateTypedText(it)) },
+                                enabled = controlsEnabled,
+                                singleLine = false,
+                                maxLines = if (isTightLandscape) 1 else if (isCompactNow) 2 else 4,
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                    color = if (controlsEnabled) tokens.fg else tokens.fg4,
                                 ),
-                        )
+                                cursorBrush = SolidColor(tokens.fg),
+                                keyboardOptions = KeyboardOptions(
+                                    imeAction = ImeAction.Default,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .semantics {
+                                        contentDescription = NaraQuestionDockCopy.OTHER_ANSWER_LABEL
+                                    }
+                                    .testTag(
+                                        if (source.via == NaraQuestionVia.RESPOND) {
+                                            "session-question-text-$keyPrefix-${question.id}"
+                                        } else {
+                                            "nara-question-text-$keyPrefix-${question.id}"
+                                        },
+                                    ),
+                            )
+                        }
                     }
                 }
                 val renderPrevButton: @Composable () -> Unit = {
@@ -695,20 +699,36 @@ fun NaraQuestionDock(
                     val maxW = constraints.maxWidth
                     if (sideBySide && measurables.size == 2) {
                         val gapPx = AgentFlowSpacing.s2u.roundToPx()
+                        val minInputPx = NaraQuestionDockMetrics.minSideBySideInputWidth.roundToPx()
                         val actionsPlaceable = measurables[1].measure(
                             Constraints(minWidth = 0, maxWidth = maxW),
                         )
                         val inputMaxW = (maxW - actionsPlaceable.width - gapPx).coerceAtLeast(0)
-                        val inputPlaceable = measurables[0].measure(
-                            Constraints(minWidth = inputMaxW, maxWidth = inputMaxW),
-                        )
-                        val rowHeight = maxOf(inputPlaceable.height, actionsPlaceable.height)
-                        layout(maxW, rowHeight) {
-                            inputPlaceable.placeRelative(0, (rowHeight - inputPlaceable.height) / 2)
-                            actionsPlaceable.placeRelative(
-                                maxW - actionsPlaceable.width,
-                                (rowHeight - actionsPlaceable.height) / 2,
+                        if (inputMaxW >= minInputPx) {
+                            val inputPlaceable = measurables[0].measure(
+                                Constraints(minWidth = inputMaxW, maxWidth = inputMaxW),
                             )
+                            val rowHeight = maxOf(inputPlaceable.height, actionsPlaceable.height)
+                            layout(maxW, rowHeight) {
+                                inputPlaceable.placeRelative(0, (rowHeight - inputPlaceable.height) / 2)
+                                actionsPlaceable.placeRelative(
+                                    maxW - actionsPlaceable.width,
+                                    (rowHeight - actionsPlaceable.height) / 2,
+                                )
+                            }
+                        } else {
+                            val bottomPadPx = AgentFlowSpacing.s0_5u.roundToPx()
+                            val inputPlaceable = measurables[0].measure(
+                                Constraints(minWidth = maxW, maxWidth = maxW),
+                            )
+                            val totalHeight = inputPlaceable.height + actionsPlaceable.height + bottomPadPx
+                            layout(maxW, totalHeight) {
+                                inputPlaceable.placeRelative(0, 0)
+                                actionsPlaceable.placeRelative(
+                                    maxW - actionsPlaceable.width,
+                                    inputPlaceable.height + bottomPadPx,
+                                )
+                            }
                         }
                     } else if (measurables.size == 2) {
                         val bottomPadPx = dockVerticalPad.roundToPx()
