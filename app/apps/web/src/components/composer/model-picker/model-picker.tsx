@@ -621,7 +621,7 @@ function ConnectedModelPicker({
 
   const pick = (row: ModelRow) => {
     const current = shown ?? { provider: row.provider.id, model: null, effort: null };
-    const next = chooseModel(current, row.provider, row.model);
+    const next = chooseModel(current, row.provider, row.model, normalizeAccountFailoverProvider);
     // Picking the checked row keeps "the default" as the default rather than pinning it.
     if (row.key === selectedKey) next.model = current.model;
     commit(next);

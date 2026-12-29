@@ -13,7 +13,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { Toaster } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AddAccountDialog } from "@/components/settings/add-account-dialog";
+import {
+  AddAccountDialog,
+  findProviderContract,
+  resolveProviderAuthSupport,
+} from "@/components/settings/add-account-dialog";
 import {
   formatIsolatedLoginCommand,
   ProviderAccountsSettings,
@@ -22,6 +26,7 @@ import { ProviderSettings } from "@/components/settings/sections-core";
 import { LiveEffects } from "@/components/shell/live-effects";
 import { UnauthorizedScreen } from "@/components/shell/unauthorized";
 import { ClientProvider } from "@/lib/api";
+import type { ProviderContract } from "@/lib/api/diagnostics-api";
 import type { Fetcher } from "@/lib/api/http";
 import { ApiRequestError } from "@/lib/api/http";
 import { httpSessionConflictApi } from "@/lib/api/http-orchestration";
@@ -37,6 +42,7 @@ import {
 } from "@/lib/api/provider-accounts-api";
 import { emptyTranscript } from "@/lib/transcript/reducer";
 import { SettingsPage } from "@/routes/settings";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -102,6 +108,7 @@ afterEach(() => {
   mocks.navigate.mockReset();
   vi.restoreAllMocks();
   useConnectionStore.getState().setAuth("ok");
+  useComposerDraftAuthEpoch.setState(1);
   useTranscriptsStore.setState({ byId: {} });
 });
 
@@ -661,8 +668,349 @@ describe("Multi-account & session settings UI (#1989)", () => {
 
     expect(screen.queryByPlaceholderText(/회사/)).toBeNull();
     expect(screen.getByPlaceholderText("계정 2")).toBeTruthy();
-    expect((screen.getByRole("button", { name: "추가" }) as HTMLButtonElement).disabled).toBe(true);
+    const authSelect = screen.getByLabelText("인증 방식") as HTMLSelectElement;
+    expect(authSelect.value).toBe("api_key");
+    expect(
+      (screen.getByRole("option", { name: /공식 CLI 구독 로그인/ }) as HTMLOptionElement).disabled,
+    ).toBe(true);
     expect(createSpy).not.toHaveBeenCalled();
+  });
+
+  it("submits local_none when a local-only contract arrives after chosenAuthMode became api_key", async () => {
+    const createSpy = vi.fn(async () => makeAccount("loc-1", "custom_local", 1));
+    const client = createMockClient();
+    client.providerAccounts.create = createSpy;
+    const localProvider = makeProviderInfo("custom_local", "Custom Local", {
+      officialLogin: false,
+      isolatedMultiProfile: false,
+      individualLogout: false,
+    });
+    const cliProvider = makeProviderInfo("alpha", "Alpha CLI");
+    const localOnlyContract: ProviderContract = {
+      id: "custom-local",
+      aliases: ["local-alias"],
+      class: "local_http",
+      enabled: true,
+      disabled: false,
+      invariantsValid: true,
+      chatTurnAllowed: true,
+      supportsChatTurns: false,
+      readOnlySupported: false,
+      auth: {
+        allowsCliLogin: false,
+        allowsApiKey: false,
+        allowsUnauthenticatedLocal: true,
+        allowsCredentialForwarding: false,
+        requiresTlsForRemoteCredentials: true,
+        forbidsTcpOnlyProbe: true,
+      },
+      modelEffort: {
+        supportsReasoningEffort: false,
+        forbidsImplicitSubstitution: true,
+      },
+      context: {
+        supportsCompactionReporting: false,
+        supportsResponseStylePresets: false,
+        unknownUsageDistinctFromZero: true,
+      },
+      events: {
+        supportsTurnStream: true,
+        forbidsCompletionSpoofing: true,
+      },
+      checklist: {
+        liveTodoStream: false,
+        checklistIsCompletionTruth: false,
+      },
+      delegation: {
+        afCodingDelegation: false,
+        liveSubagentStream: false,
+        parentOwnershipEnforced: true,
+        childCannotEscalateParent: true,
+      },
+      cancelRecovery: {
+        supportsTurnCancel: true,
+        supportsIsolatedResume: false,
+        disabledProviderForbidsResume: true,
+      },
+      usage: {
+        unknownDistinctFromZero: true,
+        deduplicatesReplayedEvents: true,
+      },
+      skillDelivery: {
+        transport: "host",
+        hostBodyAndEventVerified: false,
+        supported: false,
+      },
+    };
+    expect(findProviderContract([localOnlyContract], "custom_local")?.id).toBe("custom-local");
+    expect(findProviderContract([localOnlyContract], "local_alias")?.id).toBe("custom-local");
+    expect(resolveProviderAuthSupport(localOnlyContract, localProvider)).toEqual({
+      allowsCliLogin: false,
+      allowsApiKey: false,
+      allowsLocalNone: true,
+      needsEndpoint: true,
+    });
+
+    const queryClient = new QueryClient();
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <AddAccountDialog
+            open
+            onOpenChange={vi.fn()}
+            providers={[cliProvider, localProvider]}
+            contracts={[]}
+            existingAccounts={[]}
+            onCreated={vi.fn()}
+          />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.change(screen.getByLabelText("서비스"), { target: { value: "custom_local" } });
+    expect((screen.getByLabelText("인증 방식") as HTMLSelectElement).value).toBe("api_key");
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <AddAccountDialog
+            open
+            onOpenChange={vi.fn()}
+            providers={[cliProvider, localProvider]}
+            contracts={[localOnlyContract]}
+            existingAccounts={[]}
+            onCreated={vi.fn()}
+          />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.queryByLabelText("인증 방식")).toBeNull();
+    const submit = screen.getByRole("button", { name: "추가" }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(false);
+    fireEvent.click(submit);
+
+    await waitFor(() =>
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          providerKind: "custom_local",
+          authMode: "local_none",
+        }),
+      ),
+    );
+  });
+
+  it("blocks AddAccountDialog submit and offers retry when contracts fail to load", () => {
+    const client = createMockClient();
+    const onRetry = vi.fn();
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ClientProvider client={client}>
+          <AddAccountDialog
+            open
+            onOpenChange={vi.fn()}
+            initialProvider="alpha"
+            providers={[makeProviderInfo("alpha", "Alpha")]}
+            contractsStatus="error"
+            onRetryContracts={onRetry}
+            existingAccounts={[]}
+            onCreated={vi.fn()}
+          />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByTestId("add-account-contracts-error")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "추가" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("add-account-contracts-retry"));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it("disables submit when single-profile CLI contract forbids api_key", () => {
+    const client = createMockClient();
+    const cliOnlyContract: ProviderContract = {
+      id: "cli-only",
+      aliases: [],
+      class: "official_cli",
+      enabled: true,
+      disabled: false,
+      invariantsValid: true,
+      chatTurnAllowed: true,
+      supportsChatTurns: true,
+      readOnlySupported: true,
+      auth: {
+        allowsCliLogin: true,
+        allowsApiKey: false,
+        allowsUnauthenticatedLocal: false,
+        allowsCredentialForwarding: false,
+        requiresTlsForRemoteCredentials: true,
+        forbidsTcpOnlyProbe: true,
+      },
+      modelEffort: {
+        supportsReasoningEffort: true,
+        forbidsImplicitSubstitution: true,
+      },
+      context: {
+        supportsCompactionReporting: true,
+        supportsResponseStylePresets: true,
+        unknownUsageDistinctFromZero: true,
+      },
+      events: {
+        supportsTurnStream: true,
+        forbidsCompletionSpoofing: true,
+      },
+      checklist: {
+        liveTodoStream: false,
+        checklistIsCompletionTruth: false,
+      },
+      delegation: {
+        afCodingDelegation: false,
+        liveSubagentStream: false,
+        parentOwnershipEnforced: true,
+        childCannotEscalateParent: true,
+      },
+      cancelRecovery: {
+        supportsTurnCancel: true,
+        supportsIsolatedResume: false,
+        disabledProviderForbidsResume: true,
+      },
+      usage: {
+        unknownDistinctFromZero: true,
+        deduplicatesReplayedEvents: true,
+      },
+      skillDelivery: {
+        transport: "host",
+        hostBodyAndEventVerified: true,
+        supported: true,
+      },
+    };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ClientProvider client={client}>
+          <AddAccountDialog
+            open
+            onOpenChange={vi.fn()}
+            initialProvider="cli-only"
+            providers={[
+              makeProviderInfo("cli-only", "CLI Only", {
+                isolatedMultiProfile: false,
+                individualLogout: false,
+              }),
+            ]}
+            contracts={[cliOnlyContract]}
+            existingAccounts={[makeAccount("co-1", "cli-only", 1)]}
+            onCreated={vi.fn()}
+          />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    expect((screen.getByRole("button", { name: "추가" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("shows server catalog metadata, usage dataSource, and refetches contracts on authEpoch change", async () => {
+    const base = createMockClient();
+    const getProviderContracts = vi.fn(async () => ({
+      knownProviderIds: ["alpha", "beta"],
+      defaultSkillTransport: "host" as const,
+      contracts: [],
+    }));
+    const alphaAccount = makeAccount("alpha-1", "alpha", 1);
+    alphaAccount.status.usage = {
+      dataSource: "official_cli",
+      fetchedAt: "2026-12-29T00:00:00.000Z",
+      validity: "fresh",
+      unavailableReason: null,
+    };
+    const client = {
+      ...base,
+      diagnostics: {
+        ...base.diagnostics,
+        getProviderContracts,
+      },
+      providerAccounts: {
+        ...base.providerAccounts,
+        list: async () => ({
+          accounts: [alphaAccount],
+          hostKind: "local_mac" as const,
+          isBOff: false,
+          loginSessionSupported: true,
+          accountCapabilitiesByProvider: {},
+        }),
+      },
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const baseSnapshot = await base.getSnapshot();
+    queryClient.setQueryData(["snapshot"], {
+      ...baseSnapshot,
+      providers: [
+        {
+          id: "alpha",
+          displayName: "Alpha CLI",
+          enabled: true,
+          minUsageIntervalSecs: 120,
+          capabilities: {
+            officialLogin: true,
+            identityVerification: true,
+            isolatedMultiProfile: true,
+            individualLogout: true,
+            concurrentMultiAccount: true,
+            perAccountUsageSource: true,
+            latestVersionCheck: true,
+            optInAutoUpdate: false,
+          },
+        },
+        {
+          id: "beta",
+          displayName: "Beta CLI",
+          enabled: true,
+          minUsageIntervalSecs: 300,
+          capabilities: {
+            officialLogin: true,
+            identityVerification: true,
+            isolatedMultiProfile: true,
+            individualLogout: true,
+            concurrentMultiAccount: true,
+            perAccountUsageSource: false,
+            latestVersionCheck: false,
+            optInAutoUpdate: false,
+          },
+        },
+      ],
+      capabilities: {
+        schema: 1,
+        items: { "providers.multi_account_login": { state: "available" } },
+      },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <ProviderAccountsSettings />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    expect((await screen.findByTestId("provider-usage-source-support-alpha")).textContent).toBe(
+      "계정별 사용량",
+    );
+    expect(screen.getByTestId("provider-check-interval-alpha").textContent).toContain("120초");
+    expect(screen.getByTestId("provider-update-support-alpha").textContent).toBe("수동 업데이트");
+    expect(screen.getByTestId("provider-usage-source-support-beta").textContent).toBe(
+      "계정별 사용량 미지원",
+    );
+    expect(screen.getByTestId("provider-check-interval-beta").textContent).toContain("300초");
+    expect(getProviderContracts).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId("provider-account-detail-btn-alpha-1"));
+    expect((await screen.findByTestId("account-usage-source")).textContent).toContain("공식 CLI");
+
+    act(() => {
+      useComposerDraftAuthEpoch.setState(2);
+    });
+    await waitFor(() => expect(getProviderContracts).toHaveBeenCalledTimes(2));
   });
 
   it.each(["ko", "en"] as const)(

@@ -74,15 +74,22 @@ export function resolveProviderAuthSupport(
   };
 }
 
-function defaultAuthModeFor(
+function isCliOptionEnabled(
   support: ProviderAuthSupport,
   subscriptionLoginSupported: boolean,
+  multiProfileSupported: boolean,
+): boolean {
+  return support.allowsCliLogin && subscriptionLoginSupported && multiProfileSupported;
+}
+
+function defaultAuthModeFor(
+  support: ProviderAuthSupport,
+  cliOptionEnabled: boolean,
 ): AccountAuthMode {
   if (support.allowsLocalNone) return "local_none";
-  if (support.allowsCliLogin && subscriptionLoginSupported) return "subscription_cli";
+  if (cliOptionEnabled) return "subscription_cli";
   if (support.allowsApiKey) return "api_key";
-  if (support.allowsCliLogin) return "subscription_cli";
-  return "api_key";
+  return "subscription_cli";
 }
 
 export function AddAccountDialog({
@@ -92,6 +99,8 @@ export function AddAccountDialog({
   initialProvider,
   providers,
   contracts,
+  contractsStatus = "ready",
+  onRetryContracts,
   existingAccounts = [],
   multiAccountLoginAvailable = true,
   onCreated,
@@ -102,6 +111,8 @@ export function AddAccountDialog({
   readonly initialProvider?: ProviderKind;
   readonly providers?: readonly ProviderInfo[];
   readonly contracts?: readonly ProviderContract[];
+  readonly contractsStatus?: "loading" | "ready" | "error";
+  readonly onRetryContracts?: () => void;
   readonly existingAccounts?: readonly ProviderAccountWithStatus[];
   readonly multiAccountLoginAvailable?: boolean;
   readonly onCreated: (created?: ProviderAccountWithStatus) => void;
@@ -154,35 +165,39 @@ export function AddAccountDialog({
     (multiAccountLoginAvailable &&
       (descriptor === undefined ? true : supportsProviderMultiAccount(descriptor.capabilities))) ||
     sameProviderAccounts.length === 0;
-  const cliOptionEnabled =
-    authSupport.allowsCliLogin && subscriptionLoginSupported && multiProfileSupported;
+  const cliOptionEnabled = isCliOptionEnabled(
+    authSupport,
+    subscriptionLoginSupported,
+    multiProfileSupported,
+  );
   const authMode: AccountAuthMode =
-    chosenAuthMode ?? defaultAuthModeFor(authSupport, subscriptionLoginSupported);
+    chosenAuthMode ?? defaultAuthModeFor(authSupport, cliOptionEnabled);
   const isLocalOnly =
     authSupport.allowsLocalNone && !authSupport.allowsCliLogin && !authSupport.allowsApiKey;
+  const resolvedAuthMode: AccountAuthMode = isLocalOnly ? "local_none" : authMode;
   const needsEndpoint = authSupport.needsEndpoint;
+  const contractsReady = contractsStatus === "ready";
   const selectedAuthSupported =
-    authMode === "subscription_cli"
+    resolvedAuthMode === "subscription_cli"
       ? cliOptionEnabled
-      : authMode === "api_key"
+      : resolvedAuthMode === "api_key"
         ? authSupport.allowsApiKey
         : authSupport.allowsLocalNone;
   const defaultPlaceholder = `계정 ${sameProviderAccounts.length + 1}`;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!effectiveProvider || !selectedAuthSupported) return;
+    if (!effectiveProvider || !contractsReady || !selectedAuthSupported) return;
     const validation = validateAccountAlias(aliasInput, null, sameProviderAccounts);
     if (!validation.ok) {
       setAliasError(validation.message);
       return;
     }
     setAliasError(null);
-    if (authMode === "api_key" && !apiKey.trim()) {
+    if (resolvedAuthMode === "api_key" && !apiKey.trim()) {
       toast.error("API 키를 입력하세요.");
       return;
     }
-    const resolvedAuthMode: AccountAuthMode = isLocalOnly ? "local_none" : authMode;
     if (resolvedAuthMode === "subscription_cli" && !subscriptionLoginSupported) {
       toast.error(t("providers.subscriptionLoginUnavailable"));
       return;
@@ -230,6 +245,35 @@ export function AddAccountDialog({
           <DialogDescription>{t("providers.addDescription")}</DialogDescription>
         </DialogHeader>
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-[var(--s3u)]">
+          {contractsStatus === "loading" && (
+            <p
+              role="status"
+              data-testid="add-account-contracts-loading"
+              className="rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-muted-foreground"
+            >
+              지원 인증 방식을 불러오는 중입니다…
+            </p>
+          )}
+          {contractsStatus === "error" && (
+            <div
+              role="alert"
+              data-testid="add-account-contracts-error"
+              className="flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--failed)]"
+            >
+              <span>지원 인증 방식을 불러오지 못했습니다.</span>
+              {onRetryContracts && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="add-account-contracts-retry"
+                  onClick={onRetryContracts}
+                >
+                  다시 시도
+                </Button>
+              )}
+            </div>
+          )}
           {!subscriptionLoginSupported && (
             <p className="rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-muted-foreground">
               {t("providers.subscriptionLoginUnavailable")}
@@ -248,13 +292,33 @@ export function AddAccountDialog({
                   const nextDesc = providers?.find(
                     (entry) => normalizeAccountFailoverProvider(entry.id) === nextNorm,
                   );
+                  const nextSameProviderCount = existingAccounts.filter(
+                    (entry) =>
+                      entry.account.archivedAt === null &&
+                      normalizeAccountFailoverProvider(entry.account.providerKind) === nextNorm,
+                  ).length;
+                  const nextMultiProfileSupported =
+                    (multiAccountLoginAvailable &&
+                      (nextDesc === undefined
+                        ? true
+                        : supportsProviderMultiAccount(nextDesc.capabilities))) ||
+                    nextSameProviderCount === 0;
                   const nextSupport = resolveProviderAuthSupport(
                     findProviderContract(contracts, next),
                     nextDesc,
                   );
                   setPickedProvider(next);
                   setAliasError(null);
-                  setChosenAuthMode(defaultAuthModeFor(nextSupport, subscriptionLoginSupported));
+                  setChosenAuthMode(
+                    defaultAuthModeFor(
+                      nextSupport,
+                      isCliOptionEnabled(
+                        nextSupport,
+                        subscriptionLoginSupported,
+                        nextMultiProfileSupported,
+                      ),
+                    ),
+                  );
                 }}
                 className="h-9 w-full rounded-md border border-border bg-background px-[var(--s2_5u)] text-sm text-foreground disabled:opacity-60"
               >
@@ -325,7 +389,7 @@ export function AddAccountDialog({
               </select>
             </label>
           )}
-          {authMode === "subscription_cli" &&
+          {resolvedAuthMode === "subscription_cli" &&
             authSupport.allowsCliLogin &&
             !multiProfileSupported && (
               <p
@@ -335,7 +399,7 @@ export function AddAccountDialog({
                 공식 CLI에서 독립 다중 프로필 격리가 확인되기 전에는 여러 계정을 등록할 수 없습니다.
               </p>
             )}
-          {authMode === "api_key" && authSupport.allowsApiKey && (
+          {resolvedAuthMode === "api_key" && authSupport.allowsApiKey && (
             <label htmlFor="add-account-apikey" className="block space-y-[var(--s1u)] text-xs">
               <span className="font-medium text-foreground">API 키</span>
               <Input
@@ -367,7 +431,10 @@ export function AddAccountDialog({
             <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
               취소
             </Button>
-            <Button type="submit" disabled={busy || !effectiveProvider || !selectedAuthSupported}>
+            <Button
+              type="submit"
+              disabled={busy || !effectiveProvider || !contractsReady || !selectedAuthSupported}
+            >
               {busy ? "추가 중…" : "추가"}
             </Button>
           </DialogFooter>

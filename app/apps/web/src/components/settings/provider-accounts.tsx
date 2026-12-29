@@ -85,6 +85,7 @@ import { invalidateLimitResumeSessions } from "@/lib/realtime";
 import { isLoginSessionSupported, needsRemoteLoginTerms } from "@/lib/remote-login";
 import { describeErrorCode, describeRequestError, type ErrorMessages } from "@/lib/request-error";
 import { cn } from "@/lib/utils";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import {
   AddAccountDialog,
@@ -497,16 +498,22 @@ export function ProviderAccountsSettings({
     setActiveTab(initialTab);
   }
   const accountsTabActive = activeTab === "accounts";
+  const authEpoch = useComposerDraftAuthEpoch();
   const { data, isLoading, isError } = useProviderAccountsList({ enabled: accountsTabActive });
   const { data: usageLimits } = useProviderUsageLimits({ enabled: accountsTabActive });
   const contractsQuery = useQuery({
-    queryKey: ["diagnostics", "provider-contracts", "catalog"] as const,
+    queryKey: ["diagnostics", "provider-contracts", "catalog", authEpoch] as const,
     queryFn: ({ signal }) => client.diagnostics.getProviderContracts({ signal }),
     enabled: accountsTabActive,
     staleTime: 30_000,
     retry: false,
   });
   const providerContracts = contractsQuery.data?.contracts;
+  const contractsStatus = contractsQuery.isError
+    ? "error"
+    : contractsQuery.isPending
+      ? "loading"
+      : "ready";
   const snapshotProjects = useOptionalSnapshotData((s) => s.projects, [] as Project[]);
   const runnerProviders = useOptionalSnapshotData(
     (s) => s.runner.providers,
@@ -610,14 +617,6 @@ export function ProviderAccountsSettings({
       providerIdsOrdered.push(norm);
     }
   }
-  for (const contract of providerContracts ?? []) {
-    if (!contract.supportsChatTurns || contract.class === "official_cli") continue;
-    const norm = normalizeAccountFailoverProvider(contract.id.replaceAll("-", "_"));
-    if (!seenProviders.has(norm)) {
-      seenProviders.add(norm);
-      providerIdsOrdered.push(norm);
-    }
-  }
   for (const entry of accounts) {
     const norm = normalizeAccountFailoverProvider(entry.account.providerKind);
     if (!seenProviders.has(norm)) {
@@ -625,46 +624,6 @@ export function ProviderAccountsSettings({
       providerIdsOrdered.push(norm);
     }
   }
-
-  const catalogProviders = useMemo<ProviderInfo[]>(() => {
-    const out = [...snapshotProviders];
-    const seen = new Set(out.map((p) => normalizeAccountFailoverProvider(p.id)));
-    for (const contract of providerContracts ?? []) {
-      if (!contract.supportsChatTurns || contract.class === "official_cli") continue;
-      const norm = normalizeAccountFailoverProvider(contract.id.replaceAll("-", "_"));
-      if (seen.has(norm)) continue;
-      seen.add(norm);
-      out.push({
-        id: norm,
-        displayName: PROVIDER_NAMES[norm] ?? PROVIDER_NAMES[contract.id] ?? contract.id,
-        capabilities: {
-          resume: false,
-          steer: false,
-          interrupt: false,
-          approvals: false,
-          userQuestions: false,
-          subagents: false,
-          rollback: false,
-          fork: false,
-          images: false,
-          planMode: false,
-          reasoningEffort: contract.modelEffort.supportsReasoningEffort,
-          mcp: false,
-          skills: false,
-          officialLogin: contract.accountCapabilities?.officialLogin ?? false,
-          identityVerification: contract.accountCapabilities?.identityVerification ?? false,
-          isolatedMultiProfile: contract.accountCapabilities?.isolatedMultiProfile ?? false,
-          individualLogout: contract.accountCapabilities?.individualLogout ?? false,
-          concurrentMultiAccount: contract.accountCapabilities?.concurrentMultiAccount ?? false,
-          perAccountUsageSource: contract.accountCapabilities?.perAccountUsageSource ?? false,
-          latestVersionCheck: contract.accountCapabilities?.latestVersionCheck ?? false,
-          optInAutoUpdate: contract.accountCapabilities?.optInAutoUpdate ?? false,
-        },
-        models: [],
-      });
-    }
-    return out;
-  }, [snapshotProviders, providerContracts]);
 
   const accountsByProvider = (providerId: string) =>
     accounts
@@ -1266,6 +1225,23 @@ export function ProviderAccountsSettings({
                   ? t("providers.subscriptionLoginUnavailable")
                   : "공식 CLI로 직접 로그인하며, 서버가 실제 신원을 확인한 계정만 연결됨으로 표시합니다."}
               </p>
+              {contractsQuery.isError && (
+                <div
+                  role="alert"
+                  data-testid="provider-contracts-error"
+                  className="flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--failed)]"
+                >
+                  <span>프로바이더 지원 인증 정보를 불러오지 못했습니다.</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void contractsQuery.refetch()}
+                  >
+                    다시 시도
+                  </Button>
+                </div>
+              )}
               {isError ? (
                 <p role="alert">계정 목록을 불러오지 못했습니다.</p>
               ) : isLoading ? (
@@ -1648,8 +1624,10 @@ export function ProviderAccountsSettings({
         onOpenChange={setAddOpen}
         subscriptionLoginSupported={loginSessionSupported}
         initialProvider={addProvider}
-        providers={catalogProviders}
+        providers={snapshotProviders}
         contracts={providerContracts}
+        contractsStatus={contractsStatus}
+        onRetryContracts={() => void contractsQuery.refetch()}
         existingAccounts={accounts}
         multiAccountLoginAvailable={multiAccountLoginAvailable}
         onCreated={() => refresh()}

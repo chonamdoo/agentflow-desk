@@ -336,4 +336,31 @@ describe("ProviderCliUpdateRow", () => {
     });
     expect(afOp).toHaveBeenCalledTimes(1);
   });
+
+  it("hides auto-update toggle when provider descriptor reports optInAutoUpdate false", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(snapshotKey, {
+      ...makeSnapshot({ cliAutoUpdateAvailable: true }),
+      providers: [
+        {
+          id: "claude",
+          displayName: "Claude",
+          capabilities: { optInAutoUpdate: false },
+        },
+      ],
+    });
+    const getProviderCliUpdate = vi.fn().mockResolvedValue(makeStatus());
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={{ getProviderCliUpdate } as unknown as CodeDenClient}>
+          <ProviderCliUpdateRow providerId="claude" providerLabel="Claude" installed />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByTestId("provider-cli-auto-unsupported-claude")).toBeTruthy();
+    expect(screen.queryByTestId("provider-cli-auto-toggle-claude")).toBeNull();
+  });
 });

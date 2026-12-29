@@ -365,3 +365,42 @@ test("#2241 role composer catches disconnected trigger, spurious writes, and cro
     });
   });
 });
+
+test("custom model add, search, and hide controls connect to the model picker", async ({
+  page,
+}) => {
+  await withRoleModelEnv("afdesk-4282-model-e2e-", async ({ server }) => {
+    await api(server, page, "POST", "/setup/complete", {});
+    await api(server, page, "PATCH", "/settings", {
+      appearance: { language: "ko" },
+    });
+    await ensureClaudeReady(server, page);
+    const project = await createLocalProject(server, page, server.repo, "Catalog Model E2E");
+    const customId = "claude-custom-e2e-4282";
+    const customLabel = "Custom E2E Model";
+
+    await page.goto(`${server.url}/settings/providers`);
+    const customGroup = page.getByTestId("custom-models-claude");
+    await expect(customGroup).toBeVisible();
+    await customGroup.getByLabel(/모델 ID/).fill(customId);
+    await customGroup.getByLabel(/보일 이름/).fill(customLabel);
+    await waitForSettingsPatch(page, server.url, async () => {
+      await customGroup.getByRole("button", { name: "추가" }).click();
+    });
+
+    const search = page.getByTestId("model-visibility-search");
+    await search.fill(customLabel);
+    const visibilityGroup = page.getByTestId("model-visibility-claude");
+    const toggle = visibilityGroup.getByRole("button", { name: new RegExp(customLabel) });
+    await expect(toggle).toBeVisible();
+    await waitForSettingsPatch(page, server.url, async () => {
+      await toggle.click();
+    });
+
+    await page.goto(`${server.url}/projects/${project.id}`);
+    const picker = await openModelPicker(page);
+    await expect(picker.getByText(customLabel)).toHaveCount(0);
+    await picker.getByRole("option", { name: /숨긴 모델 1개 보기/ }).click();
+    await expect(picker.getByText(customLabel)).toBeVisible();
+  });
+});
