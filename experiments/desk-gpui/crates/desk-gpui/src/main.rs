@@ -29137,6 +29137,7 @@ impl DeskApp {
                                 .external_bots_hub
                                 .begin_confirmed_revoke(&bot_id, blocked)
                             {
+                                this.sync_external_bot_input_gate(cx);
                                 this.backend.revoke_external_paired_bot(revoke_seq, bot_id);
                                 cx.notify();
                             }

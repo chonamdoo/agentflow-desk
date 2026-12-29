@@ -684,6 +684,12 @@ pub struct ExternalBotsHubState {
     pub action_notice: Option<String>,
 }
 
+impl Drop for ExternalBotsHubState {
+    fn drop(&mut self) {
+        self.clear_issued_code();
+    }
+}
+
 impl ExternalBotsHubState {
     pub fn clear_issued_code(&mut self) {
         if let Some(mut issued) = self.issued_code.take() {
@@ -1648,6 +1654,18 @@ pub enum ExternalBotFormEvent {
     },
 }
 
+impl Drop for ExternalBotFormEvent {
+    fn drop(&mut self) {
+        match self {
+            Self::FieldChanged { field, value } => {
+                if *field == ExternalBotPairField::PairCode {
+                    wipe_string(value);
+                }
+            }
+        }
+    }
+}
+
 impl std::fmt::Debug for ExternalBotFormEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1682,6 +1700,12 @@ pub struct ExternalBotFormInputs {
     layouts: [Option<ExternalBotFieldLayout>; 6],
     bounds: [Option<Bounds<Pixels>>; 6],
     caret_x: [Option<Pixels>; 6],
+}
+
+impl Drop for ExternalBotFormInputs {
+    fn drop(&mut self) {
+        self.buffers[ExternalBotPairField::PairCode.index()].wipe();
+    }
 }
 
 impl EventEmitter<ExternalBotFormEvent> for ExternalBotFormInputs {}
@@ -1723,7 +1747,23 @@ impl ExternalBotFormInputs {
                 .active_field
                 .is_some_and(|field| !field.belongs_to_mode(mode))
         {
-            self.active_field = None;
+            if let Some(prev) = self.active_field.take() {
+                self.buffers[prev.index()].unmark_text();
+            }
+        }
+    }
+
+    fn unmark_previous_field(
+        &mut self,
+        next: Option<ExternalBotPairField>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev) = self.active_field
+            && Some(prev) != next
+            && self.buffers[prev.index()].is_composing()
+        {
+            self.buffers[prev.index()].unmark_text();
+            self.emit_field_change(prev, cx);
         }
     }
 
@@ -1740,6 +1780,7 @@ impl ExternalBotFormInputs {
         if !enabled || !field.belongs_to_mode(mode) {
             return;
         }
+        self.unmark_previous_field(Some(field), cx);
         self.active_field = Some(field);
         self.focus_handle.focus(window);
         if let Some(x) = click_x
@@ -1889,12 +1930,15 @@ impl ExternalBotFormInputs {
             }
             "tab" => {
                 if field != ExternalBotPairField::IssueTargetBotId {
-                    self.active_field = Some(field.next_in_register_form(mods.shift));
+                    let next = field.next_in_register_form(mods.shift);
+                    self.unmark_previous_field(Some(next), cx);
+                    self.active_field = Some(next);
                     cx.notify();
                     cx.stop_propagation();
                 }
             }
             "escape" => {
+                self.unmark_previous_field(None, cx);
                 self.active_field = None;
                 window.blur();
                 cx.notify();
@@ -1906,6 +1950,11 @@ impl ExternalBotFormInputs {
             _ => {}
         }
     }
+}
+
+fn clamp_cursor_utf8(text: &str, cursor_utf8: usize, max_len: usize) -> usize {
+    let limit = max_len.min(text.len());
+    text.floor_char_boundary(cursor_utf8.min(limit))
 }
 
 impl EntityInputHandler for ExternalBotFormInputs {
@@ -1996,10 +2045,12 @@ impl EntityInputHandler for ExternalBotFormInputs {
     ) -> Option<Bounds<Pixels>> {
         let idx = self.active_index()?;
         if let Some(layout) = &self.layouts[idx] {
-            let x = layout.origin.x
-                + layout
-                    .line
-                    .x_for_index(self.buffers[idx].selected_range().end);
+            let cursor_utf8 = clamp_cursor_utf8(
+                self.buffers[idx].text(),
+                self.buffers[idx].cursor_utf8(),
+                layout.line.len(),
+            );
+            let x = layout.origin.x + layout.line.x_for_index(cursor_utf8);
             return Some(Bounds::new(
                 Point::new(x, layout.origin.y + px(space::S1U)),
                 size(px(space::S0_5U), px(space::S4U)),
@@ -2038,6 +2089,7 @@ struct ExternalBotInputElement {
     placeholder: &'static str,
     text: String,
     selected: Range<usize>,
+    cursor_utf8: usize,
     marked: Option<Range<usize>>,
     is_active: bool,
     focused: bool,
@@ -2053,7 +2105,7 @@ impl IntoElement for ExternalBotInputElement {
 
 impl Element for ExternalBotInputElement {
     type RequestLayoutState = ();
-    type PrepaintState = Option<(ExternalBotFieldLayout, Range<usize>)>;
+    type PrepaintState = Option<(ExternalBotFieldLayout, Range<usize>, usize)>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -2165,7 +2217,7 @@ impl Element for ExternalBotInputElement {
         let cursor_utf8 = if is_placeholder {
             0
         } else {
-            clamped.selected.end.min(shaped.len())
+            clamp_cursor_utf8(clamped.text.as_ref(), self.cursor_utf8, shaped.len())
         };
         let caret_rel_x = shaped.x_for_index(cursor_utf8);
         let scroll_offset = if self.is_active && self.focused {
@@ -2185,7 +2237,7 @@ impl Element for ExternalBotInputElement {
             inputs.bounds[field_idx] = Some(bounds);
             inputs.caret_x[field_idx] = Some(caret_x);
         });
-        Some((layout, clamped.selected))
+        Some((layout, clamped.selected, cursor_utf8))
     }
 
     fn paint(
@@ -2206,7 +2258,7 @@ impl Element for ExternalBotInputElement {
                 cx,
             );
         }
-        if let Some((layout, selected)) = prepaint.take() {
+        if let Some((layout, selected, cursor_utf8)) = prepaint.take() {
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                 if self.is_active
                     && self.focused
@@ -2229,12 +2281,12 @@ impl Element for ExternalBotInputElement {
                     .line
                     .paint(layout.origin, px(type_scale::LH_XS2), window, cx);
                 if self.is_active && self.focused {
-                    let cursor_utf8 = if self.text.is_empty() {
+                    let caret_index = if self.text.is_empty() {
                         0
                     } else {
-                        selected.end.min(layout.line.len())
+                        cursor_utf8.min(layout.line.len())
                     };
-                    let caret_x = layout.origin.x + layout.line.x_for_index(cursor_utf8);
+                    let caret_x = layout.origin.x + layout.line.x_for_index(caret_index);
                     window.paint_quad(gpui::fill(
                         Bounds::new(
                             Point::new(caret_x, layout.origin.y + px(border::THICK)),
@@ -2266,6 +2318,7 @@ fn render_external_bot_input_field(
     let buf = &inputs_ref.buffers[field.index()];
     let text = buf.text().to_string();
     let selected = buf.selected_range();
+    let cursor_utf8 = buf.cursor_utf8();
     let marked = buf.marked_range();
     let inputs_for_click = form_inputs.clone();
 
@@ -2325,6 +2378,7 @@ fn render_external_bot_input_field(
                     placeholder,
                     text,
                     selected,
+                    cursor_utf8,
                     marked,
                     is_active,
                     focused,
@@ -4842,5 +4896,14 @@ mod tests {
             ),
             "기획 대화방, room-beta"
         );
+    }
+
+    #[test]
+    fn clamp_cursor_utf8_respects_multibyte_boundaries_and_max_len() {
+        let ko = "뮤즈봇등록";
+        assert_eq!(clamp_cursor_utf8(ko, 0, ko.len()), 0);
+        assert_eq!(clamp_cursor_utf8(ko, 4, ko.len()), 3);
+        assert_eq!(clamp_cursor_utf8(ko, 99, 7), 6);
+        assert_eq!(clamp_cursor_utf8(ko, 3, 999), 3);
     }
 }
