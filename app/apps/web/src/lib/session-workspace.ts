@@ -22,6 +22,10 @@ export function hasSessionPanel(session: Session | undefined): boolean {
   return session.worktreePath !== null || session.rootThreadId !== null;
 }
 
+export function hasOverviewPanel(session: Session | undefined): boolean {
+  return Boolean(session);
+}
+
 /**
  * True for the error of a git request (status, diff) in a folder that isn't a git repository:
  * the runner answers `not_a_repo`.

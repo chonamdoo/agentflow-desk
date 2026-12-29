@@ -256,8 +256,8 @@ describe("mobile web drawer layout invariants (#4313)", () => {
     expect(headerBrand?.className).toContain("h-10");
     expect(headerBrand?.className).not.toContain("min-h-11");
 
-    const filterPill = within(aside).getByTestId("sidebar-filter-all").querySelector("span");
-    expect(filterPill?.className).toContain("h-7");
+    expect(within(aside).queryByTestId("sidebar-status-filter")).toBeNull();
+    expect(within(aside).queryByTestId("statusbar-stop-trigger")).toBeNull();
 
     await waitFor(() => {
       const botLabel = within(aside).getByText("아주 긴 한글 이름을 가진 테스트 봇 하나");

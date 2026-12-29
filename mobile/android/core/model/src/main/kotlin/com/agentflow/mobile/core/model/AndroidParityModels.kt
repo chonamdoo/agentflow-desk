@@ -51,6 +51,30 @@ sealed interface BotPageBlock {
     data class Unsupported(val kind: String) : BotPageBlock
 }
 
+sealed interface HtmlPreviewNode {
+    data class Heading(val level: Int, val text: String) : HtmlPreviewNode
+    data class Paragraph(val text: String) : HtmlPreviewNode
+    data class Quote(val text: String) : HtmlPreviewNode
+    data class Code(val text: String) : HtmlPreviewNode
+    data class ListBlock(val ordered: Boolean, val items: List<String>) : HtmlPreviewNode
+    data class Table(
+        val caption: String?,
+        val headers: List<String>,
+        val rows: List<List<String>>,
+    ) : HtmlPreviewNode
+    data object Divider : HtmlPreviewNode
+}
+
+@Immutable
+data class HtmlResultPreview(
+    val schema: String,
+    val supported: Boolean,
+    val nodes: List<HtmlPreviewNode>,
+    val strippedCount: Int,
+    val truncated: Boolean = false,
+    val unsupportedReason: String? = null,
+)
+
 @Immutable
 data class BotPageBundle(
     val page: BotPageSummary,
@@ -59,6 +83,7 @@ data class BotPageBundle(
     val safeTextPreview: String?,
     val serverLifetimeMs: Long? = null,
     val deadline: BotPageDeadline? = null,
+    val htmlPreview: HtmlResultPreview? = null,
 )
 
 @Immutable

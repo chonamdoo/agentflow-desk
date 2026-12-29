@@ -3396,11 +3396,7 @@ const SIDEBAR_NAV_KEYS: [&str; 3] = [
     "sidebar-nav-confirm",
 ];
 
-const SIDEBAR_FOOTER_REQUIRED_KEYS: [&str; 3] = [
-    "sidebar-footer-stop",
-    "sidebar-footer-tools",
-    "sidebar-footer-settings",
-];
+const SIDEBAR_FOOTER_REQUIRED_KEYS: [&str; 2] = ["sidebar-footer-tools", "sidebar-footer-settings"];
 
 const SIDEBAR_FOOTER_OPTIONAL_KEY: &str = "sidebar-footer-usage";
 

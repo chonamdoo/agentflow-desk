@@ -1,3 +1,4 @@
+import { ProviderAccountCapabilities } from "@codeden/contracts";
 import { z } from "zod";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
@@ -41,6 +42,7 @@ const ProviderContractSchema = z.object({
   chatTurnAllowed: z.boolean(),
   supportsChatTurns: z.boolean(),
   readOnlySupported: z.boolean(),
+  accountCapabilities: ProviderAccountCapabilities.optional(),
   auth: z.object({
     allowsCliLogin: z.boolean(),
     allowsApiKey: z.boolean(),

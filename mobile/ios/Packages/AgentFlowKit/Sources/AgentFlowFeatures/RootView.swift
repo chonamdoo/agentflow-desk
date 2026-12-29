@@ -670,7 +670,12 @@ public struct RootView: View {
                         .onTapGesture {
                             layoutState.closeRightPanel()
                         }
-                    adaptiveRightPanel(panelId: panelId, palette: palette)
+                        .accessibilityLabel("패널 닫기")
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction {
+                            layoutState.closeRightPanel()
+                        }
+                    adaptiveRightPanel(panelId: panelId, palette: palette, showCloseButton: true)
                         .frame(width: tier.rightPanelWidth(containerWidth: containerSize.width))
                         .transition(.move(edge: .trailing))
                 }
@@ -1355,7 +1360,11 @@ public struct RootView: View {
         }
     }
 
-    private func adaptiveRightPanel(panelId: String, palette: AgentFlowPalette) -> some View {
+    private func adaptiveRightPanel(
+        panelId: String,
+        palette: AgentFlowPalette,
+        showCloseButton: Bool = false
+    ) -> some View {
         let activeSession = activeSessionContext
         let currentProjectId = activeSession?.projectId ?? router.projectDetailId ?? stores.orchestrator.state.selectedProjectId
         let matchedProject = currentProjectId.flatMap { id in
@@ -1377,7 +1386,8 @@ public struct RootView: View {
             onOpenProjectDiff: { projectId in
                 layoutState.closeRightPanel()
                 router.push(.projectDiff(projectId: projectId))
-            }
+            },
+            showCloseButton: showCloseButton
         )
     }
 
