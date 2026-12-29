@@ -1648,7 +1648,6 @@ pub struct BotsPaneCallbacks {
     pub on_set_browser_capabilities: Arc<dyn Fn(String, bool, bool) + Send + Sync>,
     pub on_resolve_browser_wall: Arc<dyn Fn(String, String, Option<String>) + Send + Sync>,
     pub on_open_routine_modal: Arc<dyn Fn(String, Option<BotRoutineSummary>) + Send + Sync>,
-    pub on_toggle_routine_paused: Arc<dyn Fn(String, String, bool) + Send + Sync>,
     pub on_delete_routine: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_dry_run_routine: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_open_workflow_modal: Arc<dyn Fn(String, Option<WorkflowDefinitionRecord>) + Send + Sync>,
@@ -12682,6 +12681,13 @@ impl Render for BotsPane {
                         }
                         cx.stop_propagation();
                     } else if event.keystroke.key == "escape" {
+                        if let Some(viewer) = this.page_viewer.as_mut()
+                            && viewer.dismiss_on_escape()
+                        {
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
                         this.page_viewer = None;
                         cx.notify();
                         cx.stop_propagation();
@@ -21991,15 +21997,12 @@ impl BotsPane {
                 }
             );
             let on_edit = self.callbacks.on_open_routine_modal.clone();
-            let on_toggle = self.callbacks.on_toggle_routine_paused.clone();
             let on_dry = self.callbacks.on_dry_run_routine.clone();
             let on_del = self.callbacks.on_delete_routine.clone();
             let rt_clone = rt.clone();
             let bot_id_e = bot.bot_id.clone();
-            let bot_id_t = bot.bot_id.clone();
             let bot_id_r = bot.bot_id.clone();
             let bot_id_d = bot.bot_id.clone();
-            let rt_id_t = rt.routine_id.clone();
             let rt_id_r = rt.routine_id.clone();
             let rt_id_d = rt.routine_id.clone();
 
@@ -22072,33 +22075,6 @@ impl BotsPane {
                                         on_edit(bot_id_e.clone(), Some(rt_clone.clone()));
                                     })
                                     .child("편집"),
-                            )
-                            .child(
-                                div()
-                                    .id(("bots-routine-toggle", idx))
-                                    .px(px(space::S1_5U))
-                                    .py(px(space::S0_5U))
-                                    .rounded(px(radius::XS))
-                                    .bg(rgb(palette.s2))
-                                    .border_1()
-                                    .border_color(rgba(palette.line))
-                                    .text_size(px(type_scale::XS3))
-                                    .text_color(if blocked && is_paused {
-                                        rgb(palette.fg4)
-                                    } else {
-                                        rgb(palette.fg2)
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, _| {
-                                        if !(blocked && is_paused) {
-                                            on_toggle(
-                                                bot_id_t.clone(),
-                                                rt_id_t.clone(),
-                                                !is_paused,
-                                            );
-                                        }
-                                    })
-                                    .child(if is_paused { "재개" } else { "일시정지" }),
                             )
                             .child(
                                 div()

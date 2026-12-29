@@ -19,6 +19,7 @@ pub mod grok;
 pub mod improvement_scope;
 pub mod live_progress;
 pub mod login_dirs;
+pub mod runtime_settings;
 mod stream_tool_calls;
 #[cfg(feature = "synthetic-provider")]
 pub mod synthetic;
@@ -127,6 +128,12 @@ macro_rules! supported_providers {
             ) -> af_protocol::session_todos::TodoTrackingCapability {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::TODO_TRACKING_CAPABILITY),+
+                }
+            }
+
+            pub const fn runtime_safe_args(self) -> &'static [runtime_settings::AllowedArgRule] {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::RUNTIME_SAFE_ARGS),+
                 }
             }
 
@@ -2194,6 +2201,7 @@ pub trait ProviderAdapter:
     const REQUIRES_EXACT_PROFILE_DIR: bool = false;
     const USES_LEGACY_TOKEN_RESEED: bool = false;
     const MARKS_STALE_ON_PROBE_FAILURE: bool = false;
+    const RUNTIME_SAFE_ARGS: &'static [runtime_settings::AllowedArgRule] = &[];
     const DESCRIPTOR: ProviderDescriptor;
 
     fn format_headless_worker_args(
@@ -3713,6 +3721,35 @@ impl TurnTransport {
                 "AFDESK_PARENT_INVOCATION_ID".to_string(),
                 parent_id.to_string(),
             );
+        }
+        self
+    }
+
+    pub fn with_runtime_launch(mut self, launch: &runtime_settings::ResolvedRuntimeLaunch) -> Self {
+        let spawn = match &mut self {
+            Self::OneShotCli { spawn, .. } => {
+                if launch.args_supported && !launch.args.is_empty() {
+                    runtime_settings::insert_runtime_args(&mut spawn.args, &launch.args);
+                }
+                spawn
+            }
+            Self::AcpSession { spawn, .. } => spawn,
+        };
+        if launch.config_dir_supported
+            && !launch.profile_dir_env.is_empty()
+            && !spawn.env.contains_key(launch.profile_dir_env)
+            && let Some(ref config_dir) = launch.config_dir
+        {
+            spawn.env.insert(
+                launch.profile_dir_env.to_string(),
+                config_dir.display().to_string(),
+            );
+        }
+        for (key, value) in &launch.env {
+            spawn
+                .env
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
         }
         self
     }

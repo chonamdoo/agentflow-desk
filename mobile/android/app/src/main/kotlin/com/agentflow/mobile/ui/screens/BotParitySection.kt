@@ -1,17 +1,30 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -25,6 +38,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsCheckbox
 import com.agentflow.mobile.core.designsystem.components.FilterPill
@@ -40,6 +58,8 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotDashboardDecisionItem
@@ -49,6 +69,8 @@ import com.agentflow.mobile.core.model.BotDashboardStateKind
 import com.agentflow.mobile.core.model.BotMemoryDraft
 import com.agentflow.mobile.core.model.BotMemoryNote
 import com.agentflow.mobile.core.model.BotPageBlock
+import com.agentflow.mobile.core.model.HtmlPreviewNode
+import com.agentflow.mobile.core.model.HtmlResultPreview
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.viewmodel.BotParityUiState
 import java.math.BigDecimal
@@ -170,7 +192,14 @@ fun BotParitySection(
                             }
                         }
                         val safePreview = bundle.safeTextPreview
-                        if (bundle.blocks.isEmpty() && !safePreview.isNullOrBlank()) {
+                        if (bundle.sourceKind == "html_subset") {
+                            HtmlResultCard(
+                                pageId = bundle.page.pageId,
+                                title = bundle.page.title.ifBlank { bundle.page.pageId },
+                                rawSource = safePreview.orEmpty(),
+                                htmlPreview = bundle.htmlPreview,
+                            )
+                        } else if (bundle.blocks.isEmpty() && !safePreview.isNullOrBlank()) {
                             Text(safePreview, style = MaterialTheme.typography.bodySmall)
                         }
                     }
@@ -223,6 +252,323 @@ private fun BotToneCard(state: BotParityUiState) {
             body = state.tone?.mutationBlockedReason
                 ?: "말투 파일 변경은 데스크톱 소유자 또는 SSH 연결에서만 가능합니다 (owner_approval_required).",
         )
+    }
+}
+
+@Composable
+internal fun HtmlResultCard(
+    pageId: String,
+    title: String,
+    rawSource: String,
+    htmlPreview: HtmlResultPreview?,
+    modifier: Modifier = Modifier,
+) {
+    var showRaw by rememberSaveable(pageId) { mutableStateOf(false) }
+    var expanded by rememberSaveable(pageId) { mutableStateOf(false) }
+
+    HtmlResultCardBody(
+        title = title,
+        rawSource = rawSource,
+        htmlPreview = htmlPreview,
+        showRaw = showRaw,
+        isExpanded = false,
+        onSelectRaw = { showRaw = it },
+        onToggleExpanded = { expanded = true },
+        modifier = modifier,
+    )
+
+    if (expanded) {
+        Dialog(
+            onDismissRequest = { expanded = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("html-result-expanded-dialog"),
+                color = AgentFlowTokens.colors.bg,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(AgentFlowSpacing.s3u),
+                ) {
+                    HtmlResultCardBody(
+                        title = title,
+                        rawSource = rawSource,
+                        htmlPreview = htmlPreview,
+                        showRaw = showRaw,
+                        isExpanded = true,
+                        onSelectRaw = { showRaw = it },
+                        onToggleExpanded = { expanded = false },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HtmlResultCardBody(
+    title: String,
+    rawSource: String,
+    htmlPreview: HtmlResultPreview?,
+    showRaw: Boolean,
+    isExpanded: Boolean,
+    onSelectRaw: (Boolean) -> Unit,
+    onToggleExpanded: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val stripped = htmlPreview?.strippedCount ?: 0
+    val truncated = htmlPreview?.truncated == true
+    val supported = htmlPreview?.supported == true && htmlPreview.nodes.isNotEmpty()
+    val cardShape = RoundedCornerShape(AgentFlowRadius.lg)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(tokens.s1, cardShape)
+            .border(AgentFlowBorder.hairline, tokens.line, cardShape)
+            .testTag(if (isExpanded) "html-result-card-expanded" else "html-result-card"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
+        ) {
+            Text(
+                text = title.ifBlank { "HTML 결과" },
+                style = MaterialTheme.typography.titleSmall,
+                color = tokens.fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            ) {
+                TextButton(
+                    onClick = { onSelectRaw(false) },
+                    modifier = Modifier
+                        .heightIn(min = NaraTouchMetrics.minTouchTarget)
+                        .testTag(if (isExpanded) "html-result-expanded-preview" else "html-result-mode-preview"),
+                ) {
+                    Text(
+                        "미리 보기",
+                        color = if (!showRaw) tokens.fg else tokens.fg3,
+                        fontWeight = if (!showRaw) FontWeight.SemiBold else FontWeight.Normal,
+                    )
+                }
+                TextButton(
+                    onClick = { onSelectRaw(true) },
+                    modifier = Modifier
+                        .heightIn(min = NaraTouchMetrics.minTouchTarget)
+                        .testTag(if (isExpanded) "html-result-expanded-raw" else "html-result-mode-raw"),
+                ) {
+                    Text(
+                        "원문",
+                        color = if (showRaw) tokens.fg else tokens.fg3,
+                        fontWeight = if (showRaw) FontWeight.SemiBold else FontWeight.Normal,
+                    )
+                }
+                TextButton(
+                    onClick = onToggleExpanded,
+                    modifier = Modifier
+                        .heightIn(min = NaraTouchMetrics.minTouchTarget)
+                        .testTag(if (isExpanded) "html-result-expanded-close" else "html-result-expand-btn"),
+                ) {
+                    Text(if (isExpanded) "닫기" else "확대")
+                }
+            }
+        }
+        HorizontalDivider(color = tokens.line)
+        if (showRaw) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (isExpanded) {
+                            Modifier
+                        } else {
+                            Modifier
+                                .heightIn(max = 270.dp)
+                                .verticalScroll(rememberScrollState())
+                        },
+                    )
+                    .horizontalScroll(rememberScrollState())
+                    .padding(AgentFlowSpacing.s3u)
+                    .testTag(if (isExpanded) "html-result-raw-expanded" else "html-result-raw"),
+            ) {
+                Text(
+                    text = rawSource,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = tokens.fg,
+                )
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(AgentFlowSpacing.s3u)
+                    .testTag(if (isExpanded) "html-result-preview-expanded" else "html-result-preview"),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
+                if (stripped > 0) {
+                    NoticeBox(
+                        title = "보안 안내",
+                        body = "보안상 허용되지 않은 요소 ${stripped}개를 표시에서 제외했어요.",
+                        modifier = Modifier.testTag("html-result-stripped-notice"),
+                    )
+                }
+                if (truncated) {
+                    NoticeBox(
+                        title = "일부 표시",
+                        body = "일부만 표시해요. 전체는 원문에서 확인하세요.",
+                        modifier = Modifier.testTag("html-result-truncated-notice"),
+                    )
+                }
+                if (supported) {
+                    htmlPreview.nodes.forEach { node ->
+                        HtmlPreviewNodeView(node)
+                    }
+                } else {
+                    val detail = when (htmlPreview?.unsupportedReason) {
+                        "html_too_large" -> "파일 크기가 커서 안전한 미리 보기를 만들지 못했습니다. 원문에서 텍스트로 확인해 주세요."
+                        "no_renderable_content" -> "실행 요소나 지원되지 않는 태그를 제외하고 표시할 읽기 전용 내용이 없습니다."
+                        else -> "서버가 허용한 읽기 전용 구조가 없어 미리 보기를 표시할 수 없습니다. 원문만 볼 수 있습니다."
+                    }
+                    NoticeBox(
+                        title = "지원하지 않는 HTML 결과입니다",
+                        body = detail,
+                        tone = NoticeTone.WARN,
+                        modifier = Modifier.testTag("html-result-unsupported"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HtmlPreviewNodeView(node: HtmlPreviewNode) {
+    val tokens = AgentFlowTokens.colors
+    when (node) {
+        is HtmlPreviewNode.Heading -> Text(
+            text = node.text,
+            style = if (node.level <= 2) {
+                MaterialTheme.typography.titleMedium
+            } else {
+                MaterialTheme.typography.titleSmall
+            },
+            color = tokens.fg,
+        )
+        is HtmlPreviewNode.Paragraph -> Text(
+            text = node.text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.fg2,
+        )
+        is HtmlPreviewNode.Quote -> Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+            Box(
+                modifier = Modifier
+                    .width(2.dp)
+                    .height(20.dp)
+                    .background(tokens.line),
+            )
+            Text(
+                text = node.text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg2,
+            )
+        }
+        is HtmlPreviewNode.Code -> Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.sm))
+                .horizontalScroll(rememberScrollState())
+                .padding(AgentFlowSpacing.s2u),
+        ) {
+            Text(
+                text = node.text,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = tokens.fg,
+            )
+        }
+        is HtmlPreviewNode.ListBlock -> Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+            node.items.forEachIndexed { idx, item ->
+                val marker = if (node.ordered) "${idx + 1}." else "•"
+                Text(
+                    text = "$marker $item",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg2,
+                )
+            }
+        }
+        is HtmlPreviewNode.Table -> Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+            val caption = node.caption
+            if (!caption.isNullOrBlank()) {
+                Text(
+                    text = caption,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg3,
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .border(AgentFlowBorder.hairline, tokens.line, RoundedCornerShape(AgentFlowRadius.sm))
+                    .testTag("html-result-table-scroll"),
+            ) {
+                if (node.headers.isNotEmpty()) {
+                    Row(modifier = Modifier.background(tokens.s2)) {
+                        node.headers.forEach { header ->
+                            Text(
+                                text = header,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = tokens.fg3,
+                                modifier = Modifier
+                                    .widthIn(min = 88.dp)
+                                    .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = tokens.line)
+                }
+                node.rows.forEachIndexed { rowIdx, row ->
+                    Row {
+                        row.forEachIndexed { colIdx, cell ->
+                            Text(
+                                text = cell,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = if (colIdx == 0 && node.headers.isNotEmpty()) {
+                                    FontWeight.Medium
+                                } else {
+                                    FontWeight.Normal
+                                },
+                                color = if (colIdx == 0 && node.headers.isNotEmpty()) {
+                                    tokens.fg
+                                } else {
+                                    tokens.fg2
+                                },
+                                modifier = Modifier
+                                    .widthIn(min = 88.dp)
+                                    .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
+                            )
+                        }
+                    }
+                    if (rowIdx < node.rows.lastIndex) {
+                        HorizontalDivider(color = tokens.line)
+                    }
+                }
+            }
+        }
+        HtmlPreviewNode.Divider -> {
+            Spacer(modifier = Modifier.height(AgentFlowSpacing.s1u))
+            HorizontalDivider(color = tokens.line)
+        }
     }
 }
 

@@ -631,6 +631,8 @@ export function SettingsPage({
   const backRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
   const compactNav = useCompactNav();
+  const showMobileIndexBanner = compactNav && indexOpen;
+  const showWorkspaceBanner = !showMobileIndexBanner;
   const handleBack = useCallback(() => {
     if (router?.history?.canGoBack()) {
       router.history.back();
@@ -788,6 +790,7 @@ export function SettingsPage({
               )}
               <h2 className="set-index-title">{t("settings.title")}</h2>
             </div>
+            {showMobileIndexBanner ? <HostDisconnectBanner /> : null}
             <div
               ref={innerRef}
               className="set-index scroll-thin"
@@ -933,7 +936,7 @@ export function SettingsPage({
               </Button>
             )}
           </header>
-          <HostDisconnectBanner />
+          {showWorkspaceBanner ? <HostDisconnectBanner /> : null}
           <div className="set-body scroll-thin" key={active?.id}>
             <div className={cn("set-detail", active?.id === "connections" && "max-w-5xl")}>
               {active?.render(

@@ -4095,6 +4095,7 @@ mod tests {
                 observed_at: "2026-12-16T12:00:00Z".to_string(),
                 label: "5h".to_string(),
                 stale: false,
+                ..Default::default()
             },
             RateLimitWindow {
                 provider: "claude".to_string(),
@@ -4109,6 +4110,7 @@ mod tests {
                 observed_at: "2026-12-16T12:00:00Z".to_string(),
                 label: "7d".to_string(),
                 stale: false,
+                ..Default::default()
             },
         ];
         let run_review = AfBoardRunReview {

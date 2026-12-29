@@ -3,7 +3,7 @@ import { Button } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
 import { tonePillStyle, toneSurfaceStyle } from "../bot-design-tokens";
 
-type Notice = "expired" | "gone" | "error" | "loading";
+type Notice = "expired" | "gone" | "unauthorized" | "forbidden" | "error" | "loading";
 
 function copy(state: Notice, ko: boolean) {
   switch (state) {
@@ -19,6 +19,26 @@ function copy(state: Notice, ko: boolean) {
       return {
         title: ko ? "불러오는 중" : "Loading",
         message: ko ? "페이지를 불러오는 중..." : "Loading page...",
+      };
+    case "unauthorized":
+      return {
+        title: ko ? "다시 로그인 필요" : "Authentication required",
+        message: ko
+          ? "인증이 만료되어 미리보기를 열 수 없습니다"
+          : "Authentication expired. Sign in again to open this preview.",
+        detail: ko
+          ? "세션을 다시 연결하거나 로그인한 뒤 다시 시도해 주세요."
+          : "Reconnect your session or sign in again, then retry.",
+      };
+    case "forbidden":
+      return {
+        title: ko ? "접근 권한 없음" : "Access denied",
+        message: ko
+          ? "미리보기를 열 권한이 없습니다"
+          : "You do not have permission to open this preview.",
+        detail: ko
+          ? "승인된 대화 또는 허용된 기기 권한으로 다시 확인해 주세요."
+          : "Verify your session permission or retry from an approved device.",
       };
     case "gone":
     case "error":
@@ -66,7 +86,13 @@ export function StoredPageNotice({
           className="rounded-full px-(--s2_5u) py-(--s1u) font-mono text-xs font-semibold"
           style={tonePillStyle(tone)}
         >
-          {state === "gone" ? "error · 410" : state}
+          {state === "gone"
+            ? "error · 410"
+            : state === "unauthorized"
+              ? "error · 401"
+              : state === "forbidden"
+                ? "error · 403"
+                : state}
         </span>
       </div>
       {loading ? (

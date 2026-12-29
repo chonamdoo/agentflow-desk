@@ -1,4 +1,5 @@
-import type { UiLanguage, UsageReport } from "@codeden/contracts";
+import type { QuotaOrigin, UiLanguage, UsageReport } from "@codeden/contracts";
+import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import {
   AlertTriangle,
@@ -25,6 +26,8 @@ import {
   money,
   resetCountdown,
 } from "@/components/usage/format";
+import { useClient } from "@/lib/api";
+import { probeHostHealth } from "@/lib/host-connection";
 import { useI18n } from "@/lib/i18n";
 import { useLiveConnectionLost } from "@/lib/live-connection";
 import { useClientDisconnected } from "@/lib/offline-guard";
@@ -38,17 +41,24 @@ import { useNaraSheetGuard } from "./nara-sheet";
 import {
   buildUsageProviderOptions,
   collectStaleUsageTargets,
+  computeAccountReportGroups,
   computeEarliestCooldownSeconds,
   computeProviderReportGroups,
   computeTokenBreakdown,
+  flattenUsageLimitAccounts,
   formatCompactTokens,
   formatShortClock,
   formatUsageRangeDates,
   groupUsageLimitProviders,
   isAllUsageUnpriced,
   type MultiHostLimitsInput,
+  maskAccountIdHint,
+  quotaOriginLabel,
+  quotaScopeLabel,
   resolveTotalsTokens,
   type UsageAccountGroupView,
+  type UsageAccountReportCard,
+  type UsageGroupMode,
   type UsageHostOption,
   type UsageLimitRowView,
   type UsageOverlayRange,
@@ -159,25 +169,76 @@ function LowWarningBadge({ lang }: { lang: UiLanguage }) {
   );
 }
 
+function QuotaOriginBadge({
+  origin,
+  sharedAccountCount,
+  lang,
+}: {
+  origin: QuotaOrigin;
+  sharedAccountCount?: number | null;
+  lang: UiLanguage;
+}) {
+  const base = quotaOriginLabel(origin, lang);
+  const text =
+    origin === "shared" && sharedAccountCount && sharedAccountCount > 1
+      ? lang === "ko"
+        ? `${base} · ${sharedAccountCount}개 계정`
+        : `${base} · ${sharedAccountCount} accts`
+      : base;
+  return (
+    <span
+      data-testid="usage-quota-origin-badge"
+      data-origin={origin}
+      className={cn(
+        "inline-flex shrink-0 items-center rounded-[var(--r-sm)] px-1.5 py-0.5 text-[length:var(--t-2xs)] font-medium",
+        origin === "zero"
+          ? "bg-[color-mix(in_srgb,var(--failed)_14%,transparent)] text-[var(--failed)]"
+          : origin === "stale"
+            ? "bg-[var(--ambs)] text-[var(--amb)]"
+            : "bg-[var(--s3)] text-[var(--fg2)]",
+      )}
+    >
+      {text}
+    </span>
+  );
+}
+
+function formatRemainingText(
+  remainingPercent: number | null,
+  isSubOnePercent: boolean,
+  statusLabel: string | null,
+  lang: UiLanguage,
+): string {
+  if (remainingPercent === null) {
+    return statusLabel ?? (lang === "ko" ? "아직 몰라요" : "Unknown");
+  }
+  if (isSubOnePercent) {
+    return lang === "ko" ? "1% 미만 남음" : "< 1% left";
+  }
+  return lang === "ko" ? `${remainingPercent}% 남음` : `${remainingPercent}% left`;
+}
+
 function LimitRowCard({
   row,
   measuredAtLabel,
   mobile,
   nowMs,
   lang,
+  showOrigin = false,
 }: {
   row: UsageLimitRowView;
   measuredAtLabel: string;
   mobile: boolean;
   nowMs: number;
   lang: UiLanguage;
+  showOrigin?: boolean;
 }) {
-  const remainingText =
-    row.remainingPercent === null
-      ? (row.statusLabel ?? (lang === "ko" ? "아직 몰라요" : "Unknown"))
-      : lang === "ko"
-        ? `${row.remainingPercent}% 남음`
-        : `${row.remainingPercent}% left`;
+  const remainingText = formatRemainingText(
+    row.remainingPercent,
+    row.isSubOnePercent,
+    row.statusLabel,
+    lang,
+  );
   const resetText =
     row.resetsAt === null
       ? null
@@ -188,6 +249,11 @@ function LimitRowCard({
         : lang === "ko"
           ? `${resetCountdown(row.resetsAt, lang, nowMs)} 뒤 초기화`
           : `Resets in ${resetCountdown(row.resetsAt, lang, nowMs)}`;
+  const shouldShowOrigin =
+    showOrigin ||
+    row.quotaOrigin === "shared" ||
+    row.quotaOrigin === "stale" ||
+    row.quotaOrigin === "unknown";
 
   if (mobile) {
     return (
@@ -196,6 +262,7 @@ function LimitRowCard({
           <span className="min-w-0 flex-1 font-medium text-[var(--fg)] [overflow-wrap:anywhere]">
             {row.label}
           </span>
+          {shouldShowOrigin && <QuotaOriginBadge origin={row.quotaOrigin} lang={lang} />}
           {row.isLow && <LowWarningBadge lang={lang} />}
           <strong
             className={cn(
@@ -239,7 +306,10 @@ function LimitRowCard({
       className="min-w-0 rounded-[var(--r-lg)] bg-[var(--lift)] px-4 pt-3 pb-4"
     >
       <div className="flex items-baseline justify-between gap-3 text-[length:var(--t-2xs)] text-[var(--fg2)]">
-        <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{row.label}</span>
+        <span className="flex min-w-0 flex-wrap items-center gap-1.5 font-medium [overflow-wrap:anywhere]">
+          <span>{row.label}</span>
+          {shouldShowOrigin && <QuotaOriginBadge origin={row.quotaOrigin} lang={lang} />}
+        </span>
         {measuredAtLabel && (
           <time className="shrink-0 text-[var(--fg3)] tabular-nums">{measuredAtLabel}</time>
         )}
@@ -280,6 +350,7 @@ function ProviderLimitGroup({
   mobile,
   expandedKeys,
   onToggleAccount,
+  onSelectAccount,
   nowMs,
   lang,
 }: {
@@ -288,11 +359,13 @@ function ProviderLimitGroup({
   mobile: boolean;
   expandedKeys: ReadonlySet<string>;
   onToggleAccount: (key: string) => void;
+  onSelectAccount?: (key: string) => void;
   nowMs: number;
   lang: UiLanguage;
 }) {
   const renderAccountSubtitle = (account: UsageAccountGroupView, includeTime: boolean) => {
     const parts: string[] = [];
+    if (account.displaySuffix) parts.push(account.displaySuffix);
     if (!hostFiltered && account.hostName) parts.push(account.hostName);
     if (account.stale && !account.billingInactive) {
       parts.push(lang === "ko" ? "새로고침 대기" : "Stale");
@@ -303,6 +376,19 @@ function ProviderLimitGroup({
     }
     return parts.join(" · ");
   };
+
+  const renderDetailBtn = (accountKey: string) =>
+    onSelectAccount ? (
+      <button
+        type="button"
+        data-testid="usage-account-detail-btn"
+        onClick={() => onSelectAccount(accountKey)}
+        className="nara-focus-inset inline-flex shrink-0 items-center gap-0.5 rounded-[var(--r-sm)] px-2 py-0.5 text-[length:var(--t-2xs)] font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+      >
+        <span>{lang === "ko" ? "상세" : "Details"}</span>
+        <ChevronRight className="size-3.5" aria-hidden="true" />
+      </button>
+    ) : null;
 
   return (
     <section
@@ -401,9 +487,21 @@ function ProviderLimitGroup({
             return (
               <div key={account.key} data-testid="usage-account-primary">
                 {mobile ? (
-                  <p className="mt-1 text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
-                    {[account.accountLabel, subtitle].filter(Boolean).join(" · ")}
-                  </p>
+                  <div className="mt-1 flex items-center gap-2">
+                    <p className="min-w-0 flex-1 text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
+                      {[account.accountLabel, subtitle].filter(Boolean).join(" · ")}
+                    </p>
+                    {(account.quotaOrigin === "shared" ||
+                      account.quotaOrigin === "stale" ||
+                      account.quotaOrigin === "unknown") && (
+                      <QuotaOriginBadge
+                        origin={account.quotaOrigin}
+                        sharedAccountCount={account.sharedAccountCount}
+                        lang={lang}
+                      />
+                    )}
+                    {renderDetailBtn(account.key)}
+                  </div>
                 ) : (
                   <div className="mt-1 flex items-center gap-2 px-1 py-1">
                     <span className="text-[length:var(--t-ui)] font-medium text-[var(--fg2)]">
@@ -414,6 +512,16 @@ function ProviderLimitGroup({
                         {subtitle}
                       </span>
                     )}
+                    {(account.quotaOrigin === "shared" ||
+                      account.quotaOrigin === "stale" ||
+                      account.quotaOrigin === "unknown") && (
+                      <QuotaOriginBadge
+                        origin={account.quotaOrigin}
+                        sharedAccountCount={account.sharedAccountCount}
+                        lang={lang}
+                      />
+                    )}
+                    <span className="ml-auto">{renderDetailBtn(account.key)}</span>
                   </div>
                 )}
                 {cardsGrid}
@@ -424,9 +532,12 @@ function ProviderLimitGroup({
           const collapsedLabel =
             account.statusLabel ??
             (account.lowestRemainingPercent !== null
-              ? lang === "ko"
-                ? `${account.lowestRemainingPercent}% 남음`
-                : `${account.lowestRemainingPercent}% left`
+              ? formatRemainingText(
+                  account.lowestRemainingPercent,
+                  account.isSubOnePercent,
+                  null,
+                  lang,
+                )
               : lang === "ko"
                 ? "아직 몰라요"
                 : "Unknown");
@@ -437,45 +548,59 @@ function ProviderLimitGroup({
 
           return (
             <div key={account.key} className="mt-2" data-testid="usage-account-accordion">
-              <button
-                type="button"
-                aria-expanded={isExpanded}
-                data-testid="usage-account-accordion-toggle"
-                onClick={() => onToggleAccount(account.key)}
-                className="nara-focus-inset flex min-h-10 w-full items-center gap-3 rounded-[var(--r-md)] px-2 py-1.5 text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)] max-md:min-h-12"
-              >
-                <span className="min-w-0 flex-1">
-                  <b className="block font-medium text-[var(--fg)] [overflow-wrap:anywhere]">
-                    {account.accountLabel}
-                  </b>
-                  {subtitle && (
-                    <small className="block text-[length:var(--t-2xs)] text-[var(--fg3)]">
-                      {subtitle}
-                    </small>
-                  )}
-                </span>
-                {!isExpanded && collapsedLabel && (
-                  <span className="flex shrink-0 items-center gap-2">
-                    {showLowBadge && <LowWarningBadge lang={lang} />}
-                    <span
-                      data-testid="usage-account-collapsed-status"
-                      className={cn(
-                        "text-[length:var(--t-2xs)] font-medium tabular-nums",
-                        account.statusCritical ? "text-[var(--failed)]" : "text-[var(--fg3)]",
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  aria-expanded={isExpanded}
+                  data-testid="usage-account-accordion-toggle"
+                  onClick={() => onToggleAccount(account.key)}
+                  className="nara-focus-inset flex min-h-10 min-w-0 flex-1 items-center gap-3 rounded-[var(--r-md)] px-2 py-1.5 text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)] max-md:min-h-12"
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <b className="font-medium text-[var(--fg)] [overflow-wrap:anywhere]">
+                        {account.accountLabel}
+                      </b>
+                      {(account.quotaOrigin === "shared" ||
+                        account.quotaOrigin === "stale" ||
+                        account.quotaOrigin === "unknown") && (
+                        <QuotaOriginBadge
+                          origin={account.quotaOrigin}
+                          sharedAccountCount={account.sharedAccountCount}
+                          lang={lang}
+                        />
                       )}
-                    >
-                      {collapsedLabel}
                     </span>
+                    {subtitle && (
+                      <small className="block text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                        {subtitle}
+                      </small>
+                    )}
                   </span>
-                )}
-                <ChevronDown
-                  className={cn(
-                    "size-4 shrink-0 text-[var(--fg4)] transition-transform duration-[var(--dur-1)]",
-                    isExpanded && "rotate-180",
+                  {!isExpanded && collapsedLabel && (
+                    <span className="flex shrink-0 items-center gap-2">
+                      {showLowBadge && <LowWarningBadge lang={lang} />}
+                      <span
+                        data-testid="usage-account-collapsed-status"
+                        className={cn(
+                          "text-[length:var(--t-2xs)] font-medium tabular-nums",
+                          account.statusCritical ? "text-[var(--failed)]" : "text-[var(--fg3)]",
+                        )}
+                      >
+                        {collapsedLabel}
+                      </span>
+                    </span>
                   )}
-                  aria-hidden="true"
-                />
-              </button>
+                  <ChevronDown
+                    className={cn(
+                      "size-4 shrink-0 text-[var(--fg4)] transition-transform duration-[var(--dur-1)]",
+                      isExpanded && "rotate-180",
+                    )}
+                    aria-hidden="true"
+                  />
+                </button>
+                {renderDetailBtn(account.key)}
+              </div>
               {isExpanded && cardsGrid}
             </div>
           );
@@ -566,23 +691,18 @@ function FilterMenu({
   );
 }
 
-function DailyMiniBars({
-  report,
+function DailySeriesBars({
+  days,
+  values,
   mode,
   lang,
 }: {
-  report: UsageReport;
+  days: readonly string[];
+  values: readonly number[];
   mode: "cost" | "tokens";
   lang: UiLanguage;
 }) {
-  const days = report.days;
   if (days.length <= 1) return null;
-  const values = days.map((_, i) =>
-    (report.series.provider ?? []).reduce(
-      (sum, s) => sum + (mode === "tokens" ? (s.dailyTokens[i] ?? 0) : (s.dailyCostUsd[i] ?? 0)),
-      0,
-    ),
-  );
   const maxVal = Math.max(0, ...values);
   if (maxVal <= 0) return null;
   const peakIdx = values.indexOf(maxVal);
@@ -628,6 +748,347 @@ function DailyMiniBars({
   );
 }
 
+function DailyMiniBars({
+  report,
+  mode,
+  lang,
+}: {
+  report: UsageReport;
+  mode: "cost" | "tokens";
+  lang: UiLanguage;
+}) {
+  const days = report.days;
+  const values = days.map((_, i) =>
+    (report.series.provider ?? []).reduce(
+      (sum, s) => sum + (mode === "tokens" ? (s.dailyTokens[i] ?? 0) : (s.dailyCostUsd[i] ?? 0)),
+      0,
+    ),
+  );
+  return <DailySeriesBars days={days} values={values} mode={mode} lang={lang} />;
+}
+
+function AccountLimitRowCard({
+  account,
+  hostFiltered,
+  onSelect,
+  lang,
+}: {
+  account: UsageAccountGroupView;
+  hostFiltered: boolean;
+  onSelect: (key: string) => void;
+  lang: UiLanguage;
+}) {
+  const statusText = account.billingInactive
+    ? lang === "ko"
+      ? "결제 중단"
+      : "Billing paused"
+    : (account.statusLabel ??
+      formatRemainingText(
+        account.lowestRemainingPercent,
+        account.isSubOnePercent,
+        account.unavailableReason,
+        lang,
+      ));
+  const subtitleParts: string[] = [account.providerDisplayName];
+  if (account.displaySuffix) subtitleParts.push(account.displaySuffix);
+  if (!hostFiltered && account.hostName) subtitleParts.push(account.hostName);
+  if (account.measuredAt && !account.billingInactive) {
+    const clock = formatShortClock(account.measuredAt, lang);
+    if (clock) subtitleParts.push(clock);
+  }
+  return (
+    <button
+      type="button"
+      data-testid="usage-limit-account-card"
+      data-account-id={account.accountId}
+      onClick={() => onSelect(account.key)}
+      className="nara-focus-inset flex w-full items-center gap-3 rounded-[var(--r-lg)] bg-[var(--lift)] px-4 py-3 text-left hover:bg-[var(--s2)]"
+    >
+      <ProviderMark provider={account.provider} className="size-5 shrink-0" />
+      <span className="min-w-0 flex-1">
+        <span className="flex flex-wrap items-center gap-1.5">
+          <strong className="text-[length:var(--t-ui)] font-semibold text-[var(--fg)] [overflow-wrap:anywhere]">
+            {account.accountLabel}
+          </strong>
+          <QuotaOriginBadge
+            origin={account.quotaOrigin}
+            sharedAccountCount={account.sharedAccountCount}
+            lang={lang}
+          />
+        </span>
+        <span className="block truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
+          {subtitleParts.join(" · ")}
+        </span>
+      </span>
+      <span className="flex shrink-0 items-center gap-2">
+        {account.isLowestLow && !account.statusLabel && <LowWarningBadge lang={lang} />}
+        <span
+          className={cn(
+            "text-[length:var(--t-ui)] font-semibold tabular-nums",
+            account.statusCritical || account.isExhausted
+              ? "text-[var(--failed)]"
+              : "text-[var(--fg)]",
+          )}
+        >
+          {statusText}
+        </span>
+        <ChevronRight className="size-4 text-[var(--fg4)]" aria-hidden="true" />
+      </span>
+    </button>
+  );
+}
+
+function AccountDetailView({
+  account,
+  reportCard,
+  reportLoading,
+  reportError,
+  reportMissing,
+  disconnected,
+  mode,
+  rangeControls,
+  mobile,
+  nowMs,
+  lang,
+  onBack,
+  onRetryReport,
+  onNavigateSettings,
+}: {
+  account: UsageAccountGroupView | null;
+  reportCard: UsageAccountReportCard | null;
+  reportLoading: boolean;
+  reportError: boolean;
+  reportMissing: boolean;
+  disconnected: boolean;
+  mode: "cost" | "tokens";
+  rangeControls: React.ReactNode;
+  mobile: boolean;
+  nowMs: number;
+  lang: UiLanguage;
+  onBack: () => void;
+  onRetryReport?: () => void;
+  onNavigateSettings?: () => void;
+}) {
+  const provider = account?.provider ?? reportCard?.provider ?? "";
+  const providerName = account?.providerDisplayName ?? reportCard?.providerDisplayName ?? provider;
+  const label = account?.accountLabel ?? reportCard?.accountLabel ?? "";
+  const accountId = account?.accountId ?? reportCard?.accountId ?? "";
+  const idHint = maskAccountIdHint(accountId);
+  const measuredClock = formatShortClock(account?.measuredAt, lang);
+  const reportUnpriced =
+    reportCard !== null &&
+    (reportCard.costStatus === "unknown" ||
+      (reportCard.resolvedCostUsd === null &&
+        reportCard.costUsd === 0 &&
+        reportCard.unpricedTurns > 0));
+
+  return (
+    <div className="space-y-4" data-testid="usage-account-detail">
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          data-testid="usage-account-detail-back"
+          onClick={onBack}
+          className="nara-focus-inset inline-flex min-h-9 items-center gap-1.5 rounded-[var(--r-md)] bg-[var(--lift)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg2)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+        >
+          <ArrowLeft className="size-4" aria-hidden="true" />
+          <span>{lang === "ko" ? "목록으로" : "Back"}</span>
+        </button>
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          {provider && <ProviderMark provider={provider} className="size-5 shrink-0" />}
+          <div className="min-w-0">
+            <h3 className="truncate text-[length:var(--t-ui)] font-semibold text-[var(--fg)]">
+              {label}
+            </h3>
+            <p className="truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
+              {[providerName, idHint, account?.hostName].filter(Boolean).join(" · ")}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {account && (
+        <section className="space-y-2 rounded-[var(--r-lg)] bg-[var(--lift)] p-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <QuotaOriginBadge
+              origin={account.quotaOrigin}
+              sharedAccountCount={account.sharedAccountCount}
+              lang={lang}
+            />
+            <span className="rounded-[var(--r-sm)] bg-[var(--bg)] px-2 py-0.5 text-[length:var(--t-2xs)] text-[var(--fg2)] dark:bg-[var(--sunk)]">
+              {quotaScopeLabel(account.quotaScope, lang)}
+            </span>
+            {measuredClock && (
+              <span className="ml-auto text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
+                {measuredClock}
+              </span>
+            )}
+          </div>
+          {account.quotaOrigin === "shared" && (
+            <p className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
+              {lang === "ko"
+                ? "공유 풀의 실측 한도입니다. 계정 수로 나누거나 복제하지 않았어요."
+                : "Shared pool measurement. Not split or duplicated across accounts."}
+            </p>
+          )}
+          {account.sharedPoolId && (
+            <p className="text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
+              {lang === "ko"
+                ? `풀 ID · ${account.sharedPoolId}`
+                : `Pool ID · ${account.sharedPoolId}`}
+            </p>
+          )}
+          {account.windows.length === 0 ? (
+            <p className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
+              {account.unavailableReason ??
+                account.statusLabel ??
+                (lang === "ko" ? "아직 측정된 한도가 없어요." : "No limit reading yet.")}
+            </p>
+          ) : (
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))] gap-2 pt-1">
+              {account.windows.map((row) => (
+                <LimitRowCard
+                  key={row.key}
+                  row={row}
+                  measuredAtLabel={measuredClock}
+                  mobile={mobile}
+                  nowMs={nowMs}
+                  lang={lang}
+                  showOrigin
+                />
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      <section className="space-y-3 rounded-[var(--r-lg)] bg-[var(--lift)] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="text-[length:var(--t-ui)] font-semibold text-[var(--fg)]">
+            {lang === "ko" ? "기간 사용량" : "Period usage"}
+          </h4>
+          {rangeControls}
+        </div>
+        {!reportCard ? (
+          reportLoading ? (
+            <div
+              data-testid="usage-account-detail-loading"
+              className="space-y-2 py-1"
+              aria-busy="true"
+            >
+              <div className="h-6 w-32 rounded-[var(--r-md)] bg-[var(--s2)]" />
+              <p className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                {lang === "ko" ? "사용 기록을 불러오는 중이에요." : "Loading usage report."}
+              </p>
+            </div>
+          ) : reportError ? (
+            <div data-testid="usage-account-detail-error" className="space-y-2">
+              <p className="text-[length:var(--t-2xs)] text-[var(--fg2)]">
+                {lang === "ko" ? "사용 기록을 불러오지 못했어요." : "Could not load usage report."}
+              </p>
+              {onRetryReport && (
+                <button
+                  type="button"
+                  data-testid="usage-account-detail-retry-btn"
+                  disabled={disconnected}
+                  onClick={onRetryReport}
+                  className="nara-focus-inset inline-flex min-h-9 items-center rounded-[var(--r-md)] bg-[var(--s3)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg)] disabled:opacity-40"
+                >
+                  {lang === "ko" ? "다시 시도" : "Retry"}
+                </button>
+              )}
+            </div>
+          ) : disconnected ? (
+            <p
+              data-testid="usage-account-detail-unavailable"
+              className="text-[length:var(--t-2xs)] text-[var(--fg3)]"
+            >
+              {lang === "ko"
+                ? "연결이 끊겨 사용 기록을 확인할 수 없어요."
+                : "Cannot check usage report while disconnected."}
+            </p>
+          ) : reportMissing ? (
+            <p
+              data-testid="usage-account-detail-unavailable"
+              className="text-[length:var(--t-2xs)] text-[var(--fg3)]"
+            >
+              {lang === "ko"
+                ? "아직 사용 기록을 받지 못했어요."
+                : "Usage report has not been received yet."}
+            </p>
+          ) : (
+            <p className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
+              {lang === "ko"
+                ? "선택한 기간에 이 계정의 사용 기록이 없어요."
+                : "No usage recorded for this account in the selected period."}
+            </p>
+          )
+        ) : (
+          <>
+            <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+              <strong className="text-[length:var(--t-hero)] font-semibold text-[var(--fg)] tabular-nums">
+                {formatCompactTokens(reportCard.tokens, lang)}
+              </strong>
+              <span className="text-[length:var(--t-ui)] text-[var(--fg2)] tabular-nums">
+                {reportUnpriced
+                  ? lang === "ko"
+                    ? "가격 모름"
+                    : "Unpriced"
+                  : money(reportCard.costUsd, reportCard.estimatedCostUsd > 0)}
+              </span>
+              <span className="text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
+                {lang === "ko" ? `${reportCard.turns}턴` : `${reportCard.turns} turns`}
+              </span>
+            </div>
+            {(reportCard.inputTokens > 0 ||
+              reportCard.outputTokens > 0 ||
+              reportCard.cacheTokens > 0) && (
+              <dl className="grid grid-cols-3 gap-2 text-[length:var(--t-2xs)]">
+                <div>
+                  <dt className="text-[var(--fg3)]">{lang === "ko" ? "입력" : "Input"}</dt>
+                  <dd className="font-semibold text-[var(--fg)] tabular-nums">
+                    {formatCompactTokens(reportCard.inputTokens, lang)}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[var(--fg3)]">{lang === "ko" ? "출력" : "Output"}</dt>
+                  <dd className="font-semibold text-[var(--fg)] tabular-nums">
+                    {formatCompactTokens(reportCard.outputTokens, lang)}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[var(--fg3)]">{lang === "ko" ? "캐시" : "Cache"}</dt>
+                  <dd className="font-semibold text-[var(--fg)] tabular-nums">
+                    {formatCompactTokens(reportCard.cacheTokens, lang)}
+                  </dd>
+                </div>
+              </dl>
+            )}
+            <DailySeriesBars
+              days={reportCard.dailyDays}
+              values={mode === "tokens" ? reportCard.dailyTokens : reportCard.dailyCostUsd}
+              mode={mode}
+              lang={lang}
+            />
+          </>
+        )}
+      </section>
+
+      {onNavigateSettings && (
+        <button
+          type="button"
+          data-testid="usage-account-detail-settings"
+          onClick={onNavigateSettings}
+          className="nara-focus-inset flex min-h-10 w-full items-center justify-between rounded-[var(--r-md)] bg-[var(--lift)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg2)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+        >
+          <span>{lang === "ko" ? "계정 설정으로" : "Open account settings"}</span>
+          <ChevronRight className="size-4 text-[var(--fg4)]" aria-hidden="true" />
+        </button>
+      )}
+    </div>
+  );
+}
+
 export interface NaraUsageOverlayProps {
   open: boolean;
   onClose: () => void;
@@ -636,6 +1097,7 @@ export interface NaraUsageOverlayProps {
   limitsError?: boolean;
   staleErrorTargets?: readonly string[];
   onRefreshLimits?: () => void;
+  onRetryReport?: () => void;
   refreshing?: boolean;
   refreshNotice?: string | null;
   hosts: readonly UsageHostOption[];
@@ -647,6 +1109,10 @@ export interface NaraUsageOverlayProps {
   onTabChange: (tab: UsageOverlayTab) => void;
   range: UsageOverlayRange;
   onRangeChange: (range: UsageOverlayRange) => void;
+  groupMode?: UsageGroupMode;
+  onGroupModeChange?: (mode: UsageGroupMode) => void;
+  selectedAccountKey?: string | null;
+  onSelectedAccountKeyChange?: (key: string | null) => void;
   hostFilter: string;
   onHostFilterChange: (hostId: string) => void;
   providerFilter: string;
@@ -654,6 +1120,9 @@ export interface NaraUsageOverlayProps {
   activeAccountId?: string | null;
   offline?: boolean;
   connectionLost?: boolean;
+  hasShellConnectionBanner?: boolean;
+  onRetryConnection?: () => void;
+  retryingConnection?: boolean;
   lastSyncedAt?: string | null;
   isMobile?: boolean;
   isLandscape?: boolean;
@@ -670,6 +1139,7 @@ export function NaraUsageOverlay({
   limitsError = false,
   staleErrorTargets = [],
   onRefreshLimits,
+  onRetryReport,
   refreshing = false,
   refreshNotice = null,
   hosts,
@@ -681,6 +1151,10 @@ export function NaraUsageOverlay({
   onTabChange,
   range,
   onRangeChange,
+  groupMode: controlledGroupMode,
+  onGroupModeChange,
+  selectedAccountKey: controlledSelectedAccountKey,
+  onSelectedAccountKeyChange,
   hostFilter,
   onHostFilterChange,
   providerFilter,
@@ -688,6 +1162,9 @@ export function NaraUsageOverlay({
   activeAccountId,
   offline = false,
   connectionLost = false,
+  hasShellConnectionBanner = false,
+  onRetryConnection,
+  retryingConnection = false,
   lastSyncedAt = null,
   isMobile = false,
   isLandscape = false,
@@ -700,10 +1177,25 @@ export function NaraUsageOverlay({
   const [openMenu, setOpenMenu] = useState<"host" | "provider" | null>(null);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
+  const [internalGroupMode, setInternalGroupMode] = useState<UsageGroupMode>("provider");
+  const [internalSelectedKey, setInternalSelectedKey] = useState<string | null>(null);
+  const groupMode = controlledGroupMode ?? internalGroupMode;
+  const setGroupMode = onGroupModeChange ?? setInternalGroupMode;
+  const selectedAccountKey =
+    controlledSelectedAccountKey !== undefined ? controlledSelectedAccountKey : internalSelectedKey;
+  const setSelectedAccountKey = useCallback(
+    (next: string | null) => {
+      if (onSelectedAccountKeyChange) onSelectedAccountKeyChange(next);
+      else setInternalSelectedKey(next);
+    },
+    [onSelectedAccountKeyChange],
+  );
   const clockNow = useNow();
   const effectiveNow = nowMs ?? clockNow;
   const openMenuRef = useRef(openMenu);
   openMenuRef.current = openMenu;
+  const selectedAccountKeyRef = useRef(selectedAccountKey);
+  selectedAccountKeyRef.current = selectedAccountKey;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -723,6 +1215,8 @@ export function NaraUsageOverlay({
           event.stopPropagation();
           if (openMenuRef.current !== null) {
             setOpenMenu(null);
+          } else if (selectedAccountKeyRef.current !== null) {
+            setSelectedAccountKey(null);
           } else {
             onCloseRef.current();
           }
@@ -737,7 +1231,7 @@ export function NaraUsageOverlay({
         if (previous?.isConnected) previous.focus();
       };
     },
-    [bindRef],
+    [bindRef, setSelectedAccountKey],
   );
 
   const groups = useMemo(
@@ -766,10 +1260,48 @@ export function NaraUsageOverlay({
     [limitsInputs, report, providerDescriptors],
   );
 
-  const showConnectionNotice = offline || (isMobile && connectionLost);
+  const fallbackHostId = hosts[0]?.id ?? "local";
+  const flatLimitAccounts = useMemo(() => flattenUsageLimitAccounts(groups), [groups]);
+  const accountReport = useMemo(
+    () =>
+      report
+        ? computeAccountReportGroups(report, providerDescriptors, {
+            providerFilter,
+            hostFilter,
+            fallbackHostId,
+            mode: tab === "tokens" ? "tokens" : "cost",
+            lang,
+          })
+        : { cards: [], hasAttribution: false },
+    [report, providerDescriptors, providerFilter, hostFilter, fallbackHostId, tab, lang],
+  );
+  const selectedLimitAccount = useMemo(() => {
+    if (!selectedAccountKey) return null;
+    return flatLimitAccounts.find((a) => a.key === selectedAccountKey) ?? null;
+  }, [flatLimitAccounts, selectedAccountKey]);
+  const selectedReportAccount = useMemo(() => {
+    if (!selectedAccountKey) return null;
+    const direct = accountReport.cards.find((c) => c.key === selectedAccountKey);
+    if (direct) return direct;
+    if (selectedLimitAccount) {
+      return (
+        accountReport.cards.find(
+          (c) =>
+            !c.isUnattributed &&
+            c.provider === selectedLimitAccount.provider &&
+            c.accountId === selectedLimitAccount.accountId,
+        ) ?? null
+      );
+    }
+    return null;
+  }, [accountReport.cards, selectedAccountKey, selectedLimitAccount]);
+
+  const disconnected = offline || connectionLost;
+  const showConnectionNotice = hasShellConnectionBanner ? false : disconnected;
+  const suppressStaleForConnection = disconnected;
   const staleTargets = useMemo(
-    () => collectStaleUsageTargets(groups, showConnectionNotice, staleErrorTargets),
-    [groups, showConnectionNotice, staleErrorTargets],
+    () => collectStaleUsageTargets(groups, suppressStaleForConnection, staleErrorTargets),
+    [groups, suppressStaleForConnection, staleErrorTargets],
   );
 
   const hasPaceTick = useMemo(
@@ -901,10 +1433,111 @@ export function NaraUsageOverlay({
     </>
   );
 
+  const groupModeSwitcher = (
+    <fieldset
+      aria-label={lang === "ko" ? "묶기 기준" : "Group by"}
+      className="m-0 flex shrink-0 gap-1 rounded-[var(--r-md)] border-0 bg-[var(--sunk)] p-1"
+    >
+      <button
+        type="button"
+        aria-pressed={groupMode === "provider"}
+        data-testid="usage-group-provider"
+        onClick={() => setGroupMode("provider")}
+        className={cn(
+          "nara-focus-inset min-h-7 rounded-[var(--r-sm)] px-2.5 text-[length:var(--t-2xs)] font-medium whitespace-nowrap max-md:min-h-10",
+          groupMode === "provider"
+            ? "bg-[var(--card)] text-[var(--fg)] shadow-[var(--lift-1)] dark:bg-[var(--s3)] dark:shadow-none"
+            : "text-[var(--fg3)] hover:text-[var(--fg)]",
+        )}
+      >
+        {lang === "ko" ? "프로바이더별" : "By provider"}
+      </button>
+      <button
+        type="button"
+        aria-pressed={groupMode === "account"}
+        data-testid="usage-group-account"
+        onClick={() => setGroupMode("account")}
+        className={cn(
+          "nara-focus-inset min-h-7 rounded-[var(--r-sm)] px-2.5 text-[length:var(--t-2xs)] font-medium whitespace-nowrap max-md:min-h-10",
+          groupMode === "account"
+            ? "bg-[var(--card)] text-[var(--fg)] shadow-[var(--lift-1)] dark:bg-[var(--s3)] dark:shadow-none"
+            : "text-[var(--fg3)] hover:text-[var(--fg)]",
+        )}
+      >
+        {lang === "ko" ? "계정별" : "By account"}
+      </button>
+    </fieldset>
+  );
+
+  const rangeControls = (
+    <div className="flex shrink-0 gap-1 rounded-[var(--r-md)] bg-[var(--sunk)] p-1">
+      {RANGES.map((item) => {
+        const active = range === item.id;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            aria-pressed={active}
+            data-testid={
+              item.id === "day"
+                ? "usage-range-day"
+                : item.id === "week"
+                  ? "usage-range-week"
+                  : "usage-range-month"
+            }
+            onClick={() => onRangeChange(item.id)}
+            className={cn(
+              "nara-focus-inset min-h-7 rounded-[var(--r-sm)] px-3 text-[length:var(--t-2xs)] font-medium whitespace-nowrap max-md:min-h-10",
+              active
+                ? "bg-[var(--card)] text-[var(--fg)] shadow-[var(--lift-1)] dark:bg-[var(--s3)] dark:shadow-none"
+                : "text-[var(--fg3)] hover:text-[var(--fg)]",
+            )}
+          >
+            {lang === "ko" ? item.ko : item.en}
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  const staleBannerEl =
+    !showConnectionNotice && staleTargets.length > 0 ? (
+      <div
+        role="status"
+        data-testid="usage-stale-banner"
+        className="mt-4 flex flex-wrap items-center gap-2 rounded-[var(--r-lg)] bg-[var(--ambs)] px-4 py-3 text-[length:var(--t-2xs)] text-[var(--amb)]"
+      >
+        <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
+        <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+          {lang === "ko"
+            ? `${staleTargets.join(", ")} 사용량을 새로고침하지 못했어요. 마지막으로 확인한 값을 보여 줘요.`
+            : `Could not refresh usage for ${staleTargets.join(", ")}. Showing the last known values.`}
+        </span>
+        {onRefreshLimits && !offline && (
+          <button
+            type="button"
+            data-testid="usage-stale-retry-btn"
+            disabled={refreshing}
+            onClick={onRefreshLimits}
+            className="nara-focus-inset shrink-0 rounded-[var(--r-sm)] bg-[var(--card)] px-2.5 py-1 text-[length:var(--t-2xs)] font-medium text-[var(--fg)] hover:bg-[var(--s2)] disabled:opacity-40"
+          >
+            {lang === "ko" ? "다시 시도" : "Retry"}
+          </button>
+        )}
+      </div>
+    ) : null;
+
   const renderLimitsBody = () => {
+    const viewBar = (
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        {groupModeSwitcher}
+        {rangeControls}
+      </div>
+    );
     if (limitsLoading && groups.length === 0) {
       return (
         <div className="space-y-3 py-2" aria-busy="true" data-testid="usage-limits-loading">
+          {viewBar}
           <div className="h-24 rounded-[var(--r-lg)] bg-[var(--s2)]" />
           <div className="h-24 rounded-[var(--r-lg)] bg-[var(--s2)]" />
         </div>
@@ -912,42 +1545,67 @@ export function NaraUsageOverlay({
     }
     if (limitsError && groups.length === 0) {
       return (
-        <div
-          data-testid="usage-limits-error"
-          className="rounded-[var(--r-lg)] bg-[var(--lift)] p-4 text-[length:var(--t-ui)] text-[var(--fg2)]"
-        >
-          <p>{lang === "ko" ? "사용량을 불러오지 못했어요." : "Could not load usage limits."}</p>
-          {onRefreshLimits && (
-            <button
-              type="button"
-              onClick={onRefreshLimits}
-              className="nara-focus-inset mt-3 inline-flex min-h-9 items-center rounded-[var(--r-md)] bg-[var(--s3)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg)]"
-            >
-              {lang === "ko" ? "다시 불러오기" : "Retry"}
-            </button>
-          )}
+        <div>
+          {viewBar}
+          <div
+            data-testid="usage-limits-error"
+            className="rounded-[var(--r-lg)] bg-[var(--lift)] p-4 text-[length:var(--t-ui)] text-[var(--fg2)]"
+          >
+            <p>{lang === "ko" ? "사용량을 불러오지 못했어요." : "Could not load usage limits."}</p>
+            {onRefreshLimits && (
+              <button
+                type="button"
+                disabled={disconnected || refreshing}
+                onClick={onRefreshLimits}
+                className="nara-focus-inset mt-3 inline-flex min-h-9 items-center rounded-[var(--r-md)] bg-[var(--s3)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg)] disabled:opacity-40"
+              >
+                {lang === "ko" ? "다시 불러오기" : "Retry"}
+              </button>
+            )}
+          </div>
         </div>
       );
     }
     if (groups.length === 0) {
       return (
-        <p
-          data-testid="usage-limits-empty"
-          className="rounded-[var(--r-lg)] bg-[var(--lift)] p-4 text-[length:var(--t-ui)] text-[var(--fg3)]"
-        >
-          {hostFilter
-            ? lang === "ko"
-              ? "이 컴퓨터에는 한도를 볼 계정이 없어요."
-              : "No accounts with limits on this host."
-            : lang === "ko"
-              ? "여기에는 아직 한도를 볼 계정이 없어요."
-              : "No accounts with limits yet."}
-        </p>
+        <div>
+          {viewBar}
+          <p
+            data-testid="usage-limits-empty"
+            className="rounded-[var(--r-lg)] bg-[var(--lift)] p-4 text-[length:var(--t-ui)] text-[var(--fg3)]"
+          >
+            {hostFilter
+              ? lang === "ko"
+                ? "이 컴퓨터에는 한도를 볼 계정이 없어요."
+                : "No accounts with limits on this host."
+              : lang === "ko"
+                ? "여기에는 아직 한도를 볼 계정이 없어요."
+                : "No accounts with limits yet."}
+          </p>
+        </div>
+      );
+    }
+
+    if (groupMode === "account") {
+      return (
+        <div className="space-y-2" data-testid="usage-limits-by-account">
+          {viewBar}
+          {flatLimitAccounts.map((account) => (
+            <AccountLimitRowCard
+              key={account.key}
+              account={account}
+              hostFiltered={Boolean(hostFilter)}
+              onSelect={(key) => setSelectedAccountKey(key)}
+              lang={lang}
+            />
+          ))}
+        </div>
       );
     }
 
     return (
       <div className={cn(isMobile ? "space-y-3" : "space-y-6")}>
+        {viewBar}
         {groups.map((group) => (
           <ProviderLimitGroup
             key={group.provider}
@@ -956,6 +1614,7 @@ export function NaraUsageOverlay({
             mobile={isMobile}
             expandedKeys={expandedKeys}
             onToggleAccount={toggleAccount}
+            onSelectAccount={(key) => setSelectedAccountKey(key)}
             nowMs={effectiveNow}
             lang={lang}
           />
@@ -967,84 +1626,88 @@ export function NaraUsageOverlay({
               : "The vertical tick marks remaining time until reset. Bars extending past the tick have headroom."}
           </p>
         )}
-        {staleTargets.length > 0 && (
-          <div
-            role="status"
-            data-testid="usage-stale-banner"
-            className="flex items-start gap-2 rounded-[var(--r-lg)] bg-[var(--ambs)] px-4 py-3 text-[length:var(--t-2xs)] text-[var(--amb)]"
-          >
-            <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-            <span className="min-w-0 [overflow-wrap:anywhere]">
-              {lang === "ko"
-                ? `${staleTargets.join(", ")} 한도를 새로고침하지 못했어요. 마지막으로 확인한 값을 보여 줘요.`
-                : `Could not refresh limits for ${staleTargets.join(", ")}. Showing the last known values.`}
-            </span>
-          </div>
-        )}
       </div>
     );
   };
 
   const renderReportBody = (mode: "cost" | "tokens") => {
-    const rangeControls = (
-      <div className="flex shrink-0 gap-1 rounded-[var(--r-md)] bg-[var(--sunk)] p-1">
-        {RANGES.map((item) => {
-          const active = range === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              aria-pressed={active}
-              data-testid={
-                item.id === "day"
-                  ? "usage-range-day"
-                  : item.id === "week"
-                    ? "usage-range-week"
-                    : "usage-range-month"
-              }
-              onClick={() => onRangeChange(item.id)}
-              className={cn(
-                "nara-focus-inset min-h-7 rounded-[var(--r-sm)] px-3 text-[length:var(--t-2xs)] font-medium whitespace-nowrap max-md:min-h-10",
-                active
-                  ? "bg-[var(--card)] text-[var(--fg)] shadow-[var(--lift-1)] dark:bg-[var(--s3)] dark:shadow-none"
-                  : "text-[var(--fg3)] hover:text-[var(--fg)]",
-              )}
-            >
-              {lang === "ko" ? item.ko : item.en}
-            </button>
-          );
-        })}
+    const viewBar = (
+      <div
+        className={cn(
+          "flex gap-2",
+          isMobile && !isLandscape
+            ? "flex-col items-stretch"
+            : "flex-wrap items-center justify-between",
+        )}
+      >
+        {groupModeSwitcher}
+        {rangeControls}
       </div>
     );
 
     if (reportLoading && !report) {
       return (
         <div className="space-y-4">
-          {rangeControls}
+          {viewBar}
           <div className="h-24 rounded-[var(--r-lg)] bg-[var(--s2)]" aria-busy="true" />
         </div>
       );
     }
 
-    if (reportError && !report) {
+    if (reportError && !report && !disconnected) {
       return (
         <div className="space-y-4">
-          {rangeControls}
-          <p className="rounded-[var(--r-lg)] bg-[var(--lift)] p-4 text-[length:var(--t-ui)] text-[var(--fg3)]">
-            {lang === "ko" ? "사용 기록을 불러오지 못했어요." : "Could not load usage report."}
+          {viewBar}
+          <div className="rounded-[var(--r-lg)] bg-[var(--lift)] p-4 text-[length:var(--t-ui)] text-[var(--fg3)]">
+            <p>
+              {lang === "ko" ? "사용 기록을 불러오지 못했어요." : "Could not load usage report."}
+            </p>
+            {(onRetryReport || onRefreshLimits) && (
+              <button
+                type="button"
+                data-testid="usage-report-retry-btn"
+                onClick={onRetryReport ?? onRefreshLimits}
+                className="nara-focus-inset mt-3 inline-flex min-h-9 items-center rounded-[var(--r-md)] bg-[var(--s3)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg)]"
+              >
+                {lang === "ko" ? "다시 불러오기" : "Retry"}
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (!report) {
+      return (
+        <div className="space-y-4">
+          {viewBar}
+          <p
+            data-testid={`usage-${mode}-unavailable`}
+            className="rounded-[var(--r-lg)] bg-[var(--lift)] p-4 text-[length:var(--t-ui)] text-[var(--fg3)]"
+          >
+            {disconnected
+              ? lang === "ko"
+                ? "연결이 끊겨 사용 기록을 확인할 수 없어요."
+                : "Cannot check usage report while disconnected."
+              : lang === "ko"
+                ? "아직 사용 기록을 받지 못했어요."
+                : "Usage report has not been received yet."}
           </p>
         </div>
       );
     }
 
-    const providerCards = report
-      ? computeProviderReportGroups(report, providerDescriptors, providerFilter, mode)
-      : [];
+    const providerCards = computeProviderReportGroups(
+      report,
+      providerDescriptors,
+      providerFilter,
+      mode,
+    );
 
-    if (!report || providerCards.length === 0) {
+    if (providerCards.length === 0 && accountReport.cards.length === 0) {
       return (
         <div className="space-y-4">
-          {rangeControls}
+          {viewBar}
           <p
             data-testid={`usage-${mode}-empty`}
             className="rounded-[var(--r-lg)] bg-[var(--lift)] p-4 text-[length:var(--t-ui)] text-[var(--fg3)]"
@@ -1087,39 +1750,30 @@ export function NaraUsageOverlay({
 
     return (
       <div className="space-y-4" data-testid={`usage-${mode}-panel`}>
-        <div
-          className={cn(
-            "flex gap-3",
-            isMobile && !isLandscape
-              ? "flex-col items-stretch"
-              : "flex-row-reverse items-center justify-between",
+        {viewBar}
+        <div className="flex flex-wrap items-baseline gap-x-3">
+          <strong className="text-[length:var(--t-hero)] font-semibold leading-[1.35] tracking-[-0.02em] text-[var(--fg)] tabular-nums">
+            {allUnpriced
+              ? lang === "ko"
+                ? "가격을 몰라요"
+                : "Unpriced"
+              : mode === "tokens"
+                ? formatCompactTokens(totalTokValue, lang)
+                : money(totalCostValue, report.totals.estimatedCostUsd > 0)}
+          </strong>
+          {!allUnpriced && (
+            <span className="text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
+              {range === "month"
+                ? prevLabel
+                : `${prevLabel} ${
+                    mode === "tokens"
+                      ? formatCompactTokens(prevTokValue, lang)
+                      : prevAllUnpriced
+                        ? unpricedShortLabel
+                        : money(prevCostValue, report.previousTotals.estimatedCostUsd > 0)
+                  }`}
+            </span>
           )}
-        >
-          {rangeControls}
-          <div className="flex flex-wrap items-baseline gap-x-3">
-            <strong className="text-[length:var(--t-hero)] font-semibold leading-[1.35] tracking-[-0.02em] text-[var(--fg)] tabular-nums">
-              {allUnpriced
-                ? lang === "ko"
-                  ? "가격을 몰라요"
-                  : "Unpriced"
-                : mode === "tokens"
-                  ? formatCompactTokens(totalTokValue, lang)
-                  : money(totalCostValue, report.totals.estimatedCostUsd > 0)}
-            </strong>
-            {!allUnpriced && (
-              <span className="text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
-                {range === "month"
-                  ? prevLabel
-                  : `${prevLabel} ${
-                      mode === "tokens"
-                        ? formatCompactTokens(prevTokValue, lang)
-                        : prevAllUnpriced
-                          ? unpricedShortLabel
-                          : money(prevCostValue, report.previousTotals.estimatedCostUsd > 0)
-                    }`}
-              </span>
-            )}
-          </div>
         </div>
 
         {mode === "tokens" && (
@@ -1149,59 +1803,131 @@ export function NaraUsageOverlay({
           <DailyMiniBars report={report} mode={mode} lang={lang} />
         )}
 
-        <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,280px),1fr))] gap-2">
-          {providerCards.map((card) => {
-            const cardUnpriced = isSeriesUnpriced(card);
-            return (
-              <div
-                key={card.key}
-                data-testid="usage-report-provider-card"
-                className="min-w-0 rounded-[var(--r-lg)] bg-[var(--lift)] px-4 pt-3 pb-4"
-              >
-                <div className="flex items-center gap-2 text-[length:var(--t-2xs)] font-medium text-[var(--fg2)]">
-                  <ProviderMark provider={card.key} className="size-5" />
-                  <span className="truncate">{card.displayName}</span>
-                </div>
-                <div className="mt-1 mb-2">
-                  <strong className="text-[length:var(--t-hero)] font-semibold leading-[1.35] tracking-[-0.02em] text-[var(--fg)] tabular-nums">
-                    {mode === "tokens"
-                      ? formatCompactTokens(card.tokens, lang)
-                      : cardUnpriced
-                        ? unpricedShortLabel
-                        : money(card.costUsd, card.estimatedCostUsd > 0)}
-                  </strong>
-                </div>
-                {!cardUnpriced && (
-                  <div className="h-1.5 overflow-hidden rounded-[var(--r-pill)] bg-[var(--s3)]">
-                    <div
-                      data-testid="usage-report-ratio-bar"
-                      className="h-full rounded-[var(--r-pill)] bg-[var(--fg2)]"
-                      style={{ width: `${Math.max(0, Math.min(100, card.ratio * 100))}%` }}
-                    />
-                  </div>
-                )}
-                {card.models.length > 0 && (
-                  <dl className="mt-3 grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-1 text-[length:var(--t-2xs)]">
-                    {card.models.map((m) => (
-                      <div key={m.key} className="contents">
-                        <dt className="truncate text-[var(--fg3)]">{m.label}</dt>
-                        <dd className="text-right text-[var(--fg2)] tabular-nums">
-                          {mode === "tokens"
-                            ? formatCompactTokens(m.tokens, lang)
-                            : isSeriesUnpriced(m)
-                              ? unpricedShortLabel
-                              : money(m.costUsd, m.estimatedCostUsd > 0)}
-                        </dd>
+        {groupMode === "account" ? (
+          !accountReport.hasAttribution ? (
+            <p
+              data-testid="usage-report-account-unavailable"
+              className="rounded-[var(--r-lg)] bg-[var(--lift)] p-4 text-[length:var(--t-ui)] text-[var(--fg3)]"
+            >
+              {lang === "ko"
+                ? "이 기록은 계정별 구분이 없어 프로바이더 합계만 표시해요."
+                : "Account attribution is unavailable for these records."}
+            </p>
+          ) : (
+            <div
+              className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,280px),1fr))] gap-2"
+              data-testid="usage-report-by-account"
+            >
+              {accountReport.cards.map((card) => {
+                const cardUnpriced = isSeriesUnpriced(card);
+                const idHint = card.isUnattributed ? null : maskAccountIdHint(card.accountId);
+                return (
+                  <button
+                    key={card.key}
+                    type="button"
+                    data-testid="usage-report-account-card"
+                    data-account-id={card.accountId}
+                    disabled={card.isUnattributed}
+                    onClick={() => {
+                      if (!card.isUnattributed) setSelectedAccountKey(card.key);
+                    }}
+                    className="nara-focus-inset min-w-0 rounded-[var(--r-lg)] bg-[var(--lift)] px-4 pt-3 pb-4 text-left hover:bg-[var(--s2)] disabled:cursor-default disabled:hover:bg-[var(--lift)]"
+                  >
+                    <div className="flex items-center gap-2 text-[length:var(--t-2xs)] font-medium text-[var(--fg2)]">
+                      <ProviderMark provider={card.provider} className="size-5 shrink-0" />
+                      <span className="min-w-0 flex-1 truncate">{card.accountLabel}</span>
+                      {idHint && (
+                        <span className="shrink-0 text-[var(--fg3)] tabular-nums">{idHint}</span>
+                      )}
+                    </div>
+                    <div className="mt-1 mb-2 flex items-baseline justify-between gap-2">
+                      <strong className="text-[length:var(--t-hero)] font-semibold leading-[1.35] tracking-[-0.02em] text-[var(--fg)] tabular-nums">
+                        {mode === "tokens"
+                          ? formatCompactTokens(card.tokens, lang)
+                          : cardUnpriced
+                            ? unpricedShortLabel
+                            : money(card.costUsd, card.estimatedCostUsd > 0)}
+                      </strong>
+                      <span className="shrink-0 text-[length:var(--t-2xs)] text-[var(--fg3)] tabular-nums">
+                        {card.providerDisplayName}
+                      </span>
+                    </div>
+                    {!cardUnpriced && (
+                      <div className="h-1.5 overflow-hidden rounded-[var(--r-pill)] bg-[var(--s3)]">
+                        <div
+                          data-testid="usage-report-ratio-bar"
+                          className="h-full rounded-[var(--r-pill)] bg-[var(--fg2)]"
+                          style={{ width: `${Math.max(0, Math.min(100, card.ratio * 100))}%` }}
+                        />
                       </div>
-                    ))}
-                  </dl>
-                )}
-              </div>
-            );
-          })}
-        </div>
+                    )}
+                    {card.isUnattributed && (
+                      <p className="mt-2 text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                        {lang === "ko"
+                          ? "계정이 확인되지 않은 기록이라 임의로 나누지 않았어요."
+                          : "Not split across accounts because account identity is missing."}
+                      </p>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )
+        ) : (
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,280px),1fr))] gap-2">
+            {providerCards.map((card) => {
+              const cardUnpriced = isSeriesUnpriced(card);
+              return (
+                <div
+                  key={card.key}
+                  data-testid="usage-report-provider-card"
+                  className="min-w-0 rounded-[var(--r-lg)] bg-[var(--lift)] px-4 pt-3 pb-4"
+                >
+                  <div className="flex items-center gap-2 text-[length:var(--t-2xs)] font-medium text-[var(--fg2)]">
+                    <ProviderMark provider={card.key} className="size-5" />
+                    <span className="truncate">{card.displayName}</span>
+                  </div>
+                  <div className="mt-1 mb-2">
+                    <strong className="text-[length:var(--t-hero)] font-semibold leading-[1.35] tracking-[-0.02em] text-[var(--fg)] tabular-nums">
+                      {mode === "tokens"
+                        ? formatCompactTokens(card.tokens, lang)
+                        : cardUnpriced
+                          ? unpricedShortLabel
+                          : money(card.costUsd, card.estimatedCostUsd > 0)}
+                    </strong>
+                  </div>
+                  {!cardUnpriced && (
+                    <div className="h-1.5 overflow-hidden rounded-[var(--r-pill)] bg-[var(--s3)]">
+                      <div
+                        data-testid="usage-report-ratio-bar"
+                        className="h-full rounded-[var(--r-pill)] bg-[var(--fg2)]"
+                        style={{ width: `${Math.max(0, Math.min(100, card.ratio * 100))}%` }}
+                      />
+                    </div>
+                  )}
+                  {card.models.length > 0 && (
+                    <dl className="mt-3 grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-1 text-[length:var(--t-2xs)]">
+                      {card.models.map((m) => (
+                        <div key={m.key} className="contents">
+                          <dt className="truncate text-[var(--fg3)]">{m.label}</dt>
+                          <dd className="text-right text-[var(--fg2)] tabular-nums">
+                            {mode === "tokens"
+                              ? formatCompactTokens(m.tokens, lang)
+                              : isSeriesUnpriced(m)
+                                ? unpricedShortLabel
+                                : money(m.costUsd, m.estimatedCostUsd > 0)}
+                          </dd>
+                        </div>
+                      ))}
+                    </dl>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
 
-        {!providerFilter && (report.series.model ?? []).length > 0 && (
+        {groupMode === "provider" && !providerFilter && (report.series.model ?? []).length > 0 && (
           <div className="rounded-[var(--r-lg)] bg-[var(--lift)] px-4 py-3">
             <h4 className="mb-2 text-[length:var(--t-2xs)] font-medium text-[var(--fg3)]">
               {lang === "ko" ? "모델별" : "By model"}
@@ -1331,7 +2057,7 @@ export function NaraUsageOverlay({
                         : "Refresh"
                   }
                   aria-busy={refreshing}
-                  disabled={offline || refreshing}
+                  disabled={disconnected || refreshing}
                   onClick={onRefreshLimits}
                   className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)] disabled:opacity-40"
                 >
@@ -1368,23 +2094,36 @@ export function NaraUsageOverlay({
 
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-6">
           {showConnectionNotice && (
-            <p
+            <div
               role="status"
               data-testid="usage-connection-notice"
-              className="mb-4 text-[length:var(--t-2xs)] text-[var(--fg3)]"
+              className="mb-4 flex items-center gap-2 text-[length:var(--t-2xs)] text-[var(--fg3)]"
             >
-              {offline
-                ? lang === "ko"
-                  ? lastSyncedAt
-                    ? `연결이 끊겨서 ${formatShortClock(lastSyncedAt, lang)} 값이에요. 이어지면 다시 잴 수 있어요.`
-                    : "연결이 끊겨서 마지막으로 받은 값을 보여 줘요. 이어지면 다시 잴 수 있어요."
-                  : "Offline. Showing the last received values until reconnected."
-                : lang === "ko"
-                  ? lastSyncedAt
-                    ? `다시 연결하는 중이에요. ${formatShortClock(lastSyncedAt, lang)} 값을 보여 줘요.`
-                    : "다시 연결하는 중이에요. 마지막으로 받은 값을 보여 줘요."
-                  : "Reconnecting. Showing the last received values."}
-            </p>
+              <span className="min-w-0 flex-1">
+                {offline && !retryingConnection
+                  ? lang === "ko"
+                    ? lastSyncedAt
+                      ? `연결이 끊겨서 ${formatShortClock(lastSyncedAt, lang)} 값이에요. 이어지면 다시 잴 수 있어요.`
+                      : "연결이 끊겨서 마지막으로 받은 값을 보여 줘요. 이어지면 다시 잴 수 있어요."
+                    : "Offline. Showing the last received values until reconnected."
+                  : lang === "ko"
+                    ? lastSyncedAt
+                      ? `다시 연결하는 중이에요. ${formatShortClock(lastSyncedAt, lang)} 값을 보여 줘요.`
+                      : "다시 연결하는 중이에요. 마지막으로 받은 값을 보여 줘요."
+                    : "Reconnecting. Showing the last received values."}
+              </span>
+              {offline && onRetryConnection && (
+                <button
+                  type="button"
+                  data-testid="usage-connection-retry"
+                  disabled={retryingConnection}
+                  onClick={onRetryConnection}
+                  className="btn sm shrink-0 px-[var(--s2_5u)] disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)] pointer-coarse:min-h-[var(--sz-control-lg)]"
+                >
+                  {lang === "ko" ? "다시 연결" : "Reconnect"}
+                </button>
+              )}
+            </div>
           )}
           {refreshNotice && (
             <p
@@ -1396,7 +2135,30 @@ export function NaraUsageOverlay({
             </p>
           )}
 
-          {tab === "limits" ? renderLimitsBody() : renderReportBody(tab)}
+          {selectedAccountKey && (selectedLimitAccount || selectedReportAccount) ? (
+            <AccountDetailView
+              account={selectedLimitAccount}
+              reportCard={selectedReportAccount}
+              reportLoading={reportLoading}
+              reportError={reportError}
+              reportMissing={!report}
+              disconnected={disconnected}
+              mode={tab === "tokens" ? "tokens" : "cost"}
+              rangeControls={rangeControls}
+              mobile={isMobile}
+              nowMs={effectiveNow}
+              lang={lang}
+              onBack={() => setSelectedAccountKey(null)}
+              onRetryReport={onRetryReport ?? onRefreshLimits}
+              onNavigateSettings={onNavigate ? () => onNavigate("/settings/providers") : undefined}
+            />
+          ) : tab === "limits" ? (
+            renderLimitsBody()
+          ) : (
+            renderReportBody(tab)
+          )}
+
+          {staleBannerEl}
 
           <div className="mt-5 space-y-0.5">
             {isMobile && onRefreshLimits && (
@@ -1404,7 +2166,7 @@ export function NaraUsageOverlay({
                 type="button"
                 data-testid="usage-refresh-btn"
                 aria-busy={refreshing}
-                disabled={showConnectionNotice || refreshing}
+                disabled={disconnected || refreshing}
                 onClick={onRefreshLimits}
                 className="nara-focus-inset flex min-h-12 w-full items-center gap-3 rounded-[var(--r-md)] px-2 text-left text-[length:var(--t-body)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:opacity-40"
               >
@@ -1457,39 +2219,44 @@ export function NaraUsageOverlayHost() {
   const { lang } = useI18n();
   const viewport = useViewport();
   const isLandscape = useShortLandscape();
+  const client = useClient();
+  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const offline = useClientDisconnected();
   const connectionLost = useLiveConnectionLost();
+  const disconnected = offline || connectionLost;
   const hostName = useConnectionStore((s) => s.hostResources?.hostName?.trim());
   const providers = useCachedProviders() ?? [];
   const [tab, setTab] = useState<UsageOverlayTab>("limits");
   const [range, setRange] = useState<UsageOverlayRange>("week");
+  const [groupMode, setGroupMode] = useState<UsageGroupMode>("provider");
+  const [selectedAccountKey, setSelectedAccountKey] = useState<string | null>(null);
   const [hostFilter, setHostFilter] = useState("");
   const [providerFilter, setProviderFilter] = useState("");
-  const [refreshNotice, setRefreshNotice] = useState<string | null>(null);
+  const [refreshNotice, setRefreshNotice] = useState<{
+    kind: "cooldown" | "error";
+    text: string;
+  } | null>(null);
+  const [checkingConnection, setCheckingConnection] = useState(false);
+  const [disconnectEpoch, setDisconnectEpoch] = useState(0);
+  const [wasDisconnected, setWasDisconnected] = useState(disconnected);
+  const [refreshErrorEpoch, setRefreshErrorEpoch] = useState<number | null>(null);
   const nowMs = useNow();
 
-  const limitsQuery = useRateLimits(open);
+  const limitsQuery = useRateLimits(open && !disconnected);
   const refreshMutation = useRefreshHostRateLimits();
   const { reset: resetRefresh } = refreshMutation;
 
-  const todayKey = localToday(new Date(nowMs));
-  const dates = useMemo(
-    () => formatUsageRangeDates(range, new Date(`${todayKey}T12:00:00`)),
-    [range, todayKey],
-  );
-  const reportQuery = useUsageReport(
-    open && tab !== "limits"
-      ? {
-          from: dates.from,
-          to: dates.to,
-          tzOffsetMinutes: localTzOffsetMinutes(),
-          ...(providerFilter ? { provider: providerFilter } : {}),
-        }
-      : null,
-  );
+  if (wasDisconnected !== disconnected) {
+    setWasDisconnected(disconnected);
+    if (wasDisconnected && !disconnected) {
+      setDisconnectEpoch((epoch) => epoch + 1);
+      setRefreshNotice((prev) => (prev?.kind === "error" ? null : prev));
+    }
+  }
 
-  const localHostId = "local";
+  const serverHostId = limitsQuery.data?.hostId ?? null;
+  const localHostId = serverHostId ?? "local";
   const localHostName =
     hostName ||
     (lang === "ko"
@@ -1500,9 +2267,29 @@ export function NaraUsageOverlayHost() {
         ? "This Mac"
         : "This computer");
 
+  const todayKey = localToday(new Date(nowMs));
+  const dates = useMemo(
+    () => formatUsageRangeDates(range, new Date(`${todayKey}T12:00:00`)),
+    [range, todayKey],
+  );
+  const reportHostIdFilter =
+    hostFilter && (serverHostId !== null || hostFilter !== localHostId) ? hostFilter : undefined;
+  const reportQuery = useUsageReport(
+    open && (tab !== "limits" || selectedAccountKey !== null)
+      ? {
+          from: dates.from,
+          to: dates.to,
+          tzOffsetMinutes: localTzOffsetMinutes(),
+          ...(reportHostIdFilter ? { hostId: reportHostIdFilter } : {}),
+          ...(providerFilter ? { provider: providerFilter } : {}),
+        }
+      : null,
+    !disconnected,
+  );
+
   const hosts = useMemo<UsageHostOption[]>(
     () => [{ id: localHostId, name: localHostName, isLocal: true, offline }],
-    [localHostName, offline],
+    [localHostId, localHostName, offline],
   );
 
   const limitsInputs = useMemo<MultiHostLimitsInput[]>(() => {
@@ -1515,7 +2302,7 @@ export function NaraUsageOverlayHost() {
         data: limitsQuery.data,
       },
     ];
-  }, [limitsQuery.data, localHostName, offline]);
+  }, [limitsQuery.data, localHostId, localHostName, offline]);
 
   const groups = useMemo(
     () =>
@@ -1529,52 +2316,112 @@ export function NaraUsageOverlayHost() {
     [limitsInputs, hostFilter, providerFilter, providers, nowMs, lang],
   );
 
+  const hasCurrentRefreshError = refreshMutation.isError && refreshErrorEpoch === disconnectEpoch;
   const staleErrorTargets = useMemo(() => {
-    if (refreshMutation.isError || (limitsQuery.isError && limitsQuery.data)) {
+    if (
+      hasCurrentRefreshError ||
+      (limitsQuery.isError && limitsQuery.data) ||
+      (reportQuery.isError && reportQuery.data)
+    ) {
       return [localHostName];
     }
     return [];
-  }, [refreshMutation.isError, limitsQuery.isError, limitsQuery.data, localHostName]);
+  }, [
+    hasCurrentRefreshError,
+    limitsQuery.isError,
+    limitsQuery.data,
+    reportQuery.isError,
+    reportQuery.data,
+    localHostName,
+  ]);
 
   const handleClose = useCallback(() => {
+    setRefreshErrorEpoch(null);
     setRefreshNotice(null);
+    setSelectedAccountKey(null);
     resetRefresh();
     setStoreOpen(false);
     if (onUsageRoute) void navigate({ to: "/" });
   }, [navigate, onUsageRoute, resetRefresh, setStoreOpen]);
 
+  const handleRetryReport = useCallback(() => {
+    if (disconnected) return;
+    void reportQuery.refetch();
+  }, [disconnected, reportQuery]);
+
+  const handleRetryConnection = useCallback(() => {
+    if (checkingConnection) return;
+    setCheckingConnection(true);
+    void probeHostHealth(client, queryClient).finally(() => {
+      setCheckingConnection(false);
+    });
+  }, [checkingConnection, client, queryClient]);
+
   const handleRefresh = useCallback(() => {
-    if (offline || (viewport.phone && connectionLost) || refreshMutation.isPending) return;
+    if (disconnected) return;
+    if (reportQuery.isError && (tab !== "limits" || selectedAccountKey !== null)) {
+      void reportQuery.refetch();
+    }
+    if (refreshMutation.isPending) return;
     const waitSeconds = computeEarliestCooldownSeconds(groups, Date.now());
     if (waitSeconds !== null && waitSeconds > 0) {
-      setRefreshNotice(
-        lang === "ko"
-          ? `${waitSeconds}초 뒤에 다시 잴 수 있어요.`
-          : `Try refreshing again in ${waitSeconds}s.`,
-      );
+      setRefreshNotice({
+        kind: "cooldown",
+        text:
+          lang === "ko"
+            ? `${waitSeconds}초 뒤에 다시 잴 수 있어요.`
+            : `Try refreshing again in ${waitSeconds}s.`,
+      });
       return;
     }
+    setRefreshErrorEpoch(null);
     setRefreshNotice(null);
     refreshMutation.mutate(undefined, {
+      onSuccess: () => {
+        setRefreshErrorEpoch(null);
+      },
       onError: () => {
-        setRefreshNotice(
-          lang === "ko"
-            ? `${localHostName} 한도를 새로고침하지 못했어요.`
-            : `Could not refresh limits for ${localHostName}.`,
-        );
+        setRefreshErrorEpoch(disconnectEpoch);
+        setRefreshNotice({
+          kind: "error",
+          text:
+            lang === "ko"
+              ? `${localHostName} 한도를 새로고침하지 못했어요.`
+              : `Could not refresh limits for ${localHostName}.`,
+        });
       },
     });
-  }, [offline, viewport.phone, connectionLost, refreshMutation, groups, lang, localHostName]);
+  }, [
+    disconnected,
+    disconnectEpoch,
+    refreshMutation,
+    reportQuery,
+    tab,
+    selectedAccountKey,
+    groups,
+    lang,
+    localHostName,
+  ]);
 
   const handleNavigate = useCallback(
     (path: string) => {
+      setRefreshErrorEpoch(null);
       setRefreshNotice(null);
+      setSelectedAccountKey(null);
       resetRefresh();
       setStoreOpen(false);
       void navigate({ to: path });
     },
     [navigate, resetRefresh, setStoreOpen],
   );
+
+  const visibleRefreshNotice =
+    refreshNotice === null
+      ? null
+      : refreshNotice.kind === "error" &&
+          (offline || connectionLost || (tab === "limits" && staleErrorTargets.length > 0))
+        ? null
+        : refreshNotice.text;
 
   return (
     <NaraUsageOverlay
@@ -1585,8 +2432,9 @@ export function NaraUsageOverlayHost() {
       limitsError={limitsQuery.isError}
       staleErrorTargets={staleErrorTargets}
       onRefreshLimits={handleRefresh}
+      onRetryReport={handleRetryReport}
       refreshing={refreshMutation.isPending}
-      refreshNotice={refreshNotice}
+      refreshNotice={visibleRefreshNotice}
       hosts={hosts}
       providerDescriptors={providers}
       report={reportQuery.data}
@@ -1596,12 +2444,19 @@ export function NaraUsageOverlayHost() {
       onTabChange={setTab}
       range={range}
       onRangeChange={setRange}
+      groupMode={groupMode}
+      onGroupModeChange={setGroupMode}
+      selectedAccountKey={selectedAccountKey}
+      onSelectedAccountKeyChange={setSelectedAccountKey}
       hostFilter={hostFilter}
       onHostFilterChange={setHostFilter}
       providerFilter={providerFilter}
       onProviderFilterChange={setProviderFilter}
       offline={offline}
       connectionLost={connectionLost}
+      hasShellConnectionBanner={false}
+      onRetryConnection={handleRetryConnection}
+      retryingConnection={checkingConnection}
       isMobile={viewport.phone}
       isLandscape={isLandscape}
       lang={lang}

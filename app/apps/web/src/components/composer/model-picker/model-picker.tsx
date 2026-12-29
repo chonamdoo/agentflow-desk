@@ -622,7 +622,7 @@ function ConnectedModelPicker({
 
   const pick = (row: ModelRow) => {
     const current = shown ?? { provider: row.provider.id, model: null, effort: null };
-    const next = chooseModel(current, row.provider, row.model);
+    const next = chooseModel(current, row.provider, row.model, normalizeAccountFailoverProvider);
     // Picking the checked row keeps "the default" as the default rather than pinning it.
     if (row.key === selectedKey) next.model = current.model;
     commit(next);
@@ -690,7 +690,23 @@ function ConnectedModelPicker({
     (entry) =>
       entry.account.enabled && entry.account.archivedAt === null && !isBillingInactive(entry),
   );
-  const accountId = sessionAccount ? value?.accountId : shown?.accountId;
+  const accountMatchesActiveProvider =
+    shown !== null &&
+    normTargetProvider !== "" &&
+    normalizeAccountFailoverProvider(shown.provider) === normTargetProvider;
+  const triggerAccountId = sessionAccount ? value?.accountId : shown?.accountId;
+  const normShownProvider = shown?.provider ? normalizeAccountFailoverProvider(shown.provider) : "";
+  const triggerSameProviderAccounts = (effectiveAccounts ?? []).filter(
+    (entry) =>
+      normShownProvider !== "" &&
+      normalizeAccountFailoverProvider(entry.account.providerKind) === normShownProvider,
+  );
+  const triggerAccount = effectiveAccounts?.find((entry) => entry.account.id === triggerAccountId);
+  const accountId = sessionAccount
+    ? value?.accountId
+    : accountMatchesActiveProvider
+      ? shown.accountId
+      : null;
   const selectedAccount = effectiveAccounts?.find((entry) => entry.account.id === accountId);
   const triggerReady =
     !provider ||
@@ -713,9 +729,9 @@ function ConnectedModelPicker({
       accountLabel={
         accountLabelOverride !== undefined
           ? accountLabelOverride
-          : selectedAccount
-            ? effectiveAccountDisplayName(selectedAccount, sameProviderAccounts)
-            : accountId
+          : triggerAccount
+            ? effectiveAccountDisplayName(triggerAccount, triggerSameProviderAccounts)
+            : triggerAccountId
               ? "계정 확인 필요"
               : null
       }
@@ -885,11 +901,13 @@ function ConnectedModelPicker({
                     if (nextAccountId) sessionAccount.select(nextAccountId);
                     return;
                   }
-                  if (shown) {
+                  if (accountMatchesActiveProvider) {
                     commit({ ...shown, accountId: nextAccountId });
-                  } else if (tab?.kind === "provider") {
+                  } else if (shown && blockedChoice(shown.provider)) {
+                    return;
+                  } else if (targetProvider) {
                     commit({
-                      provider: tab.id,
+                      provider: targetProvider,
                       accountId: nextAccountId,
                       model: null,
                       effort: null,

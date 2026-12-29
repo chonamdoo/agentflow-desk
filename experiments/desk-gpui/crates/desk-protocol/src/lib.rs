@@ -63,6 +63,7 @@ pub mod qa_browser;
 pub mod realtime;
 pub mod recall;
 pub mod remote_continuity;
+pub mod remote_continuity_lifecycle;
 pub mod resilience;
 pub mod rooms;
 pub mod routine_framing;
@@ -418,6 +419,15 @@ pub use remote_continuity::{
     SEC1_UNCOMPRESSED_PREFIX, ServerWorkState, can_auto_retry, format_ag_ui_cursor,
     format_global_cursor, host_key_rotation_transcript, parse_strict_sse_cursor,
 };
+pub use remote_continuity_lifecycle::{
+    BackgroundReturnOutcome, BackgroundReturnReason, DisconnectLifecycleOutcome,
+    LifecycleRequestToken, MutationRegistrationResult, MutationRejectionReason,
+    NetworkChangeLifecycleOutcome, REMOTE_ENCRYPTED_CAPABILITY_ID, ReadRecoveryPlan,
+    RemoteContinuityLifecycle, RemoteContinuityLifecycleSnapshot, RemoteNetworkLifecycleKind,
+    RemoteRelayLifecycleState, ResponseDisposition, ResponseRejectionReason,
+    RevocationLifecycleOutcome, is_encrypted_remote_capability_available,
+    is_encrypted_remote_exposure_allowed,
+};
 pub use resilience::{
     CacheClassification, CacheObservation, CacheSection, CacheUsage, PromptCacheMonitor,
     RequestFingerprints, TimeoutConfig, jittered_backoff_for_attempt, parse_retry_after,
@@ -550,14 +560,14 @@ pub use types::{
     is_projects_modes_available, resolve_capability_state,
 };
 pub use usage::{
-    AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, ServerTranscriptSearchHit,
-    ServerTranscriptSearchQuery, ServerTranscriptSearchResponse, SessionCheckUsageSummary,
-    SessionCompactionPolicySummary, SessionContextUsageSummary, TokenCountsSummary,
-    UsageBreakdownDimension, UsageBreakdownRequest, UsageBreakdownResponse, UsageBucket,
-    UsageBudget, UsageBudgetEntry, UsageBudgetsResponse, UsageLimitsResponse, UsageModelPrice,
-    UsageProjectSummary, UsageRateLimitWindowRecord, UsageReportQuery, UsageReportResponse,
-    UsageSeriesRecord, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
-    highlight_snippet_parts,
+    AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, QuotaOrigin, QuotaScope,
+    ServerTranscriptSearchHit, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
+    SessionCheckUsageSummary, SessionCompactionPolicySummary, SessionContextUsageSummary,
+    TokenCountsSummary, UsageAccountBucket, UsageBreakdownDimension, UsageBreakdownRequest,
+    UsageBreakdownResponse, UsageBucket, UsageBudget, UsageBudgetEntry, UsageBudgetsResponse,
+    UsageDailyAccountRow, UsageLimitsResponse, UsageModelPrice, UsageProjectSummary,
+    UsageRateLimitWindowRecord, UsageReportQuery, UsageReportResponse, UsageSeriesRecord,
+    UsageSessionSummary, UsageSettings, UsageSettingsResponse, highlight_snippet_parts,
 };
 pub use workflows::{
     CreateBotWorkflowRequest, PatchBotWorkflowRequest, WorkflowDefinitionBody,

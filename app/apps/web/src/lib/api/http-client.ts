@@ -76,6 +76,7 @@ import { BotAnswerChangeSchema, ProviderBindingSchema } from "@codeden/contracts
 import { z } from "zod";
 import { resolveClientMessageId } from "@/lib/client-message-id";
 import { parseCommentPolicyBoundary } from "@/lib/decision-queries";
+import { RemoteContinuityLifecycle } from "@/lib/remote/remote-continuity-lifecycle";
 import {
   parseClaudeSdkStatus,
   parseLoginCommandResponse,
@@ -221,11 +222,32 @@ function withoutSkipped(ids: readonly string[], skipped: readonly string[]): str
 
 export function createHttpClient(origin: string, opts: HttpClientOptions = {}): CodeDenClient {
   let socket: RealtimeSocket | undefined;
+  let continuityLifecycle = new RemoteContinuityLifecycle({ hostId: origin });
+  let revokedSawUnauthorized = false;
+  const isPermissionRevocation = (status: 401 | 403, code?: string) =>
+    status === 401 || code === "token_revoked";
+  const revokeContinuity = () => {
+    continuityLifecycle.onPermissionRevoked();
+    revokedSawUnauthorized = useConnectionStore.getState().auth === "unauthorized";
+  };
+  const recoverContinuityIfReauthenticated = () => {
+    if (
+      continuityLifecycle.snapshot().revoked &&
+      revokedSawUnauthorized &&
+      useConnectionStore.getState().auth === "ok"
+    ) {
+      continuityLifecycle = new RemoteContinuityLifecycle({ hostId: origin });
+      revokedSawUnauthorized = false;
+    }
+  };
   const fileCache = new Map<
     string,
     { at: number; epoch: number; accountScope: string | null; list: SessionFileList }
   >();
-  const handleAuthLoss = (status: 401 | 403) => {
+  const handleAuthLoss = (status: 401 | 403, code?: string) => {
+    if (isPermissionRevocation(status, code)) {
+      revokeContinuity();
+    }
     fileCache.clear();
     clearSnapshotCoalesce(client);
     socket?.clearConnectionId();
@@ -244,6 +266,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
   const { get, post, call } = http;
   const wsBase = origin.replace(/^http/, "ws");
   socket = new RealtimeSocket(`${wsBase}/ws`, {
+    getContinuityLifecycle: () => continuityLifecycle,
     onAuthRevoked: (reason) => {
       fileCache.clear();
       clearSnapshotCoalesce(client);
@@ -254,6 +277,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       } else {
         useConnectionStore.getState().setAuth("unauthorized");
       }
+      revokeContinuity();
     },
     checkRevoked: async () => {
       const locked = () => useConnectionStore.getState().auth === "unauthorized";
@@ -313,7 +337,29 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     kind: "http",
     draftIdentity: httpDraftIdentity(origin),
     getSnapshot: () =>
-      coalesceSnapshotRequest(client, () => get("/snapshot", (v) => Snapshot.parse(v))),
+      coalesceSnapshotRequest(client, async () => {
+        const requestLifecycle = continuityLifecycle;
+        const startedRevoked = requestLifecycle.snapshot().revoked;
+        const token = requestLifecycle.captureRequestToken();
+        const snapshot = await get("/snapshot", (v) => Snapshot.parse(v));
+        if (startedRevoked) {
+          if (
+            continuityLifecycle === requestLifecycle &&
+            requestLifecycle.snapshot().permissionEpoch === token.permissionEpoch &&
+            useConnectionStore.getState().auth !== "unauthorized"
+          ) {
+            continuityLifecycle = new RemoteContinuityLifecycle({ hostId: origin });
+            revokedSawUnauthorized = false;
+            continuityLifecycle.updateAvailability({ capabilities: snapshot.capabilities });
+          }
+        } else if (
+          continuityLifecycle === requestLifecycle &&
+          requestLifecycle.shouldAcceptResponse(token).accept
+        ) {
+          requestLifecycle.updateAvailability({ capabilities: snapshot.capabilities });
+        }
+        return snapshot;
+      }),
     getSessionSnapshot: (id, query = {}) => {
       const params = new URLSearchParams();
       if (query.turns !== undefined) params.set("turns", String(query.turns));
@@ -344,15 +390,47 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     getToolOutput: (id, itemId) =>
       get(`/sessions/${enc(id)}/items/${enc(itemId)}/output`, (v) => ToolOutputResponse.parse(v)),
     async sendMessage(id, input, mode, opts) {
+      const clientMessageId = resolveClientMessageId(opts?.clientMessageId);
       const body: SendMessageRequestInit = {
         input,
         whenBusy: whenBusy[mode],
-        clientMessageId: resolveClientMessageId(opts?.clientMessageId),
+        clientMessageId,
         ...(opts?.materialRef ? { materialRef: opts.materialRef } : {}),
         ...(opts?.clientMessageId ? { clientMessageId: opts.clientMessageId } : {}),
         ...(opts?.serviceTier !== undefined ? { serviceTier: opts.serviceTier } : {}),
       };
-      await post(`/sessions/${enc(id)}/messages`, body);
+      recoverContinuityIfReauthenticated();
+      const requestLifecycle = continuityLifecycle;
+      const token = requestLifecycle.captureRequestToken();
+      const registration = requestLifecycle.registerMutation(
+        "send_message",
+        clientMessageId,
+        token,
+      );
+      if (!registration.accepted) {
+        const status = registration.reason === "revoked" ? 401 : 409;
+        throw new ApiRequestError(
+          status,
+          registration.reason,
+          `Message send blocked: ${registration.reason}`,
+        );
+      }
+      try {
+        await post(`/sessions/${enc(id)}/messages`, body);
+        requestLifecycle.settleMutation(
+          "send_message",
+          clientMessageId,
+          token,
+          registration.mutationKey,
+        );
+      } catch (err) {
+        if (!(err instanceof ApiRequestError) || err.status === 0) {
+          requestLifecycle.markMutationUnknown(registration.mutationKey);
+        } else {
+          requestLifecycle.releaseInFlightMutation(registration.mutationKey);
+        }
+        throw err;
+      }
     },
     async interrupt(id) {
       await post(`/sessions/${enc(id)}/interrupt`);

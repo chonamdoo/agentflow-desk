@@ -598,6 +598,30 @@ fn run_auto_context_only() {
         .or_else(|| body["bot"]["botId"].as_str())
         .expect("bot_id")
         .to_string();
+    let (status2, body2) = http_json(
+        &base_url,
+        "POST",
+        "/api/bots",
+        Some(host_token),
+        Some(&json!({
+            "slug": "auto-context-bot-2",
+            "displayName": "auto-context-bot-2",
+            "kind": "specialist",
+            "role": "ops",
+            "autonomyLevel": 2,
+            "agentHarness": "claude",
+            "model": "claude-sonnet-4-6",
+        })),
+    );
+    assert!(
+        matches!(status2, 200 | 201),
+        "create second auto-context bot: {status2} {body2}"
+    );
+    let second_bot_id = body2["botId"]
+        .as_str()
+        .or_else(|| body2["bot"]["botId"].as_str())
+        .expect("second_bot_id")
+        .to_string();
 
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -701,6 +725,9 @@ fn run_auto_context_only() {
                     token: host_token,
                 };
                 auto_context.save(cx, &base_url).await;
+                auto_context
+                    .verify_schedule_controls(cx, &base_url, &second_bot_id)
+                    .await;
 
                 journey.stop_server();
                 auto_context.refuse_while_cut_off(cx).await;

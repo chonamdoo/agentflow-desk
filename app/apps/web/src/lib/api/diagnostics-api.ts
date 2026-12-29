@@ -1,3 +1,4 @@
+import { ProviderAccountCapabilities } from "@codeden/contracts";
 import { z } from "zod";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
@@ -41,6 +42,7 @@ const ProviderContractSchema = z.object({
   chatTurnAllowed: z.boolean(),
   supportsChatTurns: z.boolean(),
   readOnlySupported: z.boolean(),
+  accountCapabilities: ProviderAccountCapabilities.optional(),
   auth: z.object({
     allowsCliLogin: z.boolean(),
     allowsApiKey: z.boolean(),
@@ -163,7 +165,7 @@ export function sanitizeActiveEnvResponse(raw: unknown): SafeActiveEnv {
 interface OriginRunnerStatusOptions {
   readonly signal?: AbortSignal;
   readonly onUnauthorized?: (code: string) => void;
-  readonly onAuthLoss?: (status: 401 | 403) => void;
+  readonly onAuthLoss?: (status: 401 | 403, code?: string) => void;
 }
 
 export async function fetchOriginRunnerStatus(
@@ -221,7 +223,7 @@ export function httpDiagnosticsApi(
   probeTicketedWs: (signal?: AbortSignal) => Promise<WsTicketProbeResult>,
   authCallbacks?: {
     readonly onUnauthorized?: (code: string) => void;
-    readonly onAuthLoss?: (status: 401 | 403) => void;
+    readonly onAuthLoss?: (status: 401 | 403, code?: string) => void;
   },
 ): DiagnosticsApi {
   return {

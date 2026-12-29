@@ -695,6 +695,7 @@ struct PreferenceControls: View {
             }
             Divider()
             DirectoryLink(title: "자동화 관리", detail: "등록된 일정과 실행 여부를 확인합니다.", button: "일정 관리") {
+                router.pendingScheduleRoutineId = nil
                 router.push(.schedules)
             }
         case .device:
