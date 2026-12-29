@@ -26,6 +26,7 @@ const LIMITED_ACCESS: [&str; 4] = [
 ];
 
 struct Chat {
+    provider: SupportedProvider,
     harness: SandboxHarness,
     db: DeskDb,
     recorded: PathBuf,
@@ -40,6 +41,7 @@ impl Chat {
         let recorded = install_recording(&harness, provider);
         let phone = phone(&harness, "mobile:standard", &[]).await;
         let mut chat = Self {
+            provider,
             harness,
             db,
             recorded,
@@ -151,7 +153,18 @@ impl Chat {
     fn full_access(&self) -> Vec<bool> {
         recorded_runs(&self.recorded)
             .iter()
-            .map(|run| !LIMITED_ACCESS.iter().any(|limit| run.contains(limit)))
+            .map(|run| {
+                if self.provider == SupportedProvider::Grok {
+                    let args: Vec<&str> = run.split_whitespace().collect();
+                    args.windows(2)
+                        .any(|w| w == ["--permission-mode", "bypassPermissions"])
+                        && !args.contains(&"--tools")
+                        && !args.contains(&"--disallowed-tools")
+                        && !args.windows(2).any(|w| w == ["--deny", "MCPTool"])
+                } else {
+                    !LIMITED_ACCESS.iter().any(|limit| run.contains(limit))
+                }
+            })
             .collect()
     }
 
