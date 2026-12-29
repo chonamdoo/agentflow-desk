@@ -2833,6 +2833,7 @@ public struct BotPageBundleViewerSheet: View {
                                 rawSource: bundleResponse.bundle.rawContent ?? bundleResponse.bundle.bodyText,
                                 htmlPreview: bundleResponse.htmlPreview
                             )
+                            .id(displayPage.pageId)
                         } else if !bundleResponse.bundle.bodyText.isEmpty {
                             MarkdownText(
                                 bundleResponse.bundle.bodyText,
@@ -2943,7 +2944,6 @@ public struct HtmlResultCardView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         cardBody(isExpanded: false, palette: palette)
-            .onDisappear { expanded = false }
             #if os(iOS)
             .fullScreenCover(isPresented: $expanded) {
                 NavigationStack {

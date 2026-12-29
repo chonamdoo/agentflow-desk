@@ -138,6 +138,7 @@ object AndroidParityMappers {
         val blocks = (bundle["blocks"] as? JsonArray).orEmpty().map(::mapPageBlock)
         val safeText = (bundle["htmlSource"] as? JsonPrimitive)?.contentOrNull
             ?: (bundle["content"] as? JsonPrimitive)?.contentOrNull
+            ?: (bundle["html"] as? JsonPrimitive)?.contentOrNull
         val htmlPreview = if (sourceKind == "html_subset") {
             mapHtmlPreview(dto.htmlPreview)
         } else {
