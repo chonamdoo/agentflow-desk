@@ -139,7 +139,7 @@ touchTest(
     const input = box.locator(".message-body");
     const submit = box.locator("[data-composer-submit]");
     await input.focus();
-    await expect(box).toHaveCSS("outline-style", "none");
+    await expect(box).toHaveCSS("outline-style", "solid");
     await expect(box).toHaveCSS("border-top-width", "0px");
     await expect(input).toHaveCSS("outline-style", "none");
     await expect(input).toHaveCSS("border-top-width", "0px");
@@ -181,8 +181,8 @@ touchTest(
     await expect(input).toBeFocused();
     await expectComposerValue(input, "/초안 그대로 @");
     await expectNoShortcutButtons(box);
-    await expect(submit).toHaveCSS("width", "44px");
-    await expect(submit).toHaveCSS("height", "44px");
+    await expect(submit).toHaveCSS("width", "48px");
+    await expect(submit).toHaveCSS("height", "48px");
     for (const width of [360, 390]) {
       await page.setViewportSize({ width, height: 844 });
       const model = box.locator('button[data-composer-picker="model"]');

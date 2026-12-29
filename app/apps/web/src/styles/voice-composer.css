@@ -408,6 +408,21 @@ form .voice-composer {
   .message-box:not(:has(.message-responsive[data-expanded="true"])) {
   --composer-control: var(--voice-hit);
 }
+body:has([data-e810-shell="true"]:is([data-responsive-tier="phone"], [data-phone-landscape="true"]))
+  .voice-composer {
+  --voice-icon: var(--sz-icon-md);
+}
+body:has([data-e810-shell="true"]:is([data-responsive-tier="phone"], [data-phone-landscape="true"]))
+  .voice-composer
+  .message-tools
+  button:is([data-composer-submit], [data-composer-stop]) {
+  width: var(--s8u);
+  min-width: var(--s8u);
+  height: var(--s8u);
+  min-height: var(--s8u);
+  border: var(--border-thick) solid transparent;
+  background-clip: padding-box;
+}
 [data-e810-shell="true"][data-phone-landscape="true"]
   .voice-composer
   .message-box:not(:has(.message-responsive[data-expanded="true"]))

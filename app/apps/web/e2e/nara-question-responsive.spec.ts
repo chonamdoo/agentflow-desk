@@ -64,7 +64,8 @@ if (isStreamJson) {
   const argsText = args.join(" ");
   let waitingForAnswer = false;
   let emitted = false;
-  const emitAskUserQuestion = () => {
+  const emitAskUserQuestion = (line) => {
+    const multi = (argsText + line).includes("ASK_USER_Q_MARKER_MULTI");
     emitted = true;
     waitingForAnswer = true;
     write({
@@ -85,7 +86,15 @@ if (isStreamJson) {
               ],
               multiSelect: false,
               allowFreeText: false
-            }
+            },
+            ...(multi ? [{
+              id: "q1",
+              header: "범위",
+              question: "어디까지 진행할까요?",
+              options: [{ id: "opt_test", label: "시험" }, { id: "opt_review", label: "검토" }],
+              multiSelect: false,
+              allowFreeText: true
+            }] : [])
           ]
         }
       }
@@ -113,12 +122,12 @@ if (isStreamJson) {
     if (emitted) return;
     if (msg?.type === "control_request" && msg?.request?.subtype === "initialize") {
       if (argsText.includes("ASK_USER_Q_MARKER")) {
-        emitAskUserQuestion();
+        emitAskUserQuestion(line);
       }
       return;
     }
     if (argsText.includes("ASK_USER_Q_MARKER") || line.includes("ASK_USER_Q_MARKER")) {
-      emitAskUserQuestion();
+      emitAskUserQuestion(line);
       return;
     }
     if (argsText.includes("EXPRESS_MULTI_MARKER") || line.includes("EXPRESS_MULTI_MARKER")) {
@@ -262,6 +271,37 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await expect(page.getByTestId("question-dock-recommended-0")).toHaveText("추천");
     await expect(page.getByTestId("question-dock-keycap-0")).toBeVisible();
     await expect(page.getByTestId("question-dock-submit")).toHaveText("다음");
+    const desktopNextMetrics = await page.getByTestId("question-dock-submit").evaluate((el) => {
+      const style = getComputedStyle(el);
+      const svg = el.querySelector("svg")?.getBoundingClientRect();
+      return {
+        borderTopWidth: Number.parseFloat(style.borderTopWidth),
+        svgW: svg ? Math.round(svg.width) : 0,
+        svgH: svg ? Math.round(svg.height) : 0,
+      };
+    });
+    expect(desktopNextMetrics).toEqual({ borderTopWidth: 0, svgW: 16, svgH: 16 });
+    const desktopSendMetrics = await page
+      .locator(".voice-composer .message-tools button[data-composer-submit]")
+      .first()
+      .evaluate((el) => {
+        const style = getComputedStyle(el);
+        const svg = el.querySelector("svg")?.getBoundingClientRect();
+        return {
+          borderTopWidth: Number.parseFloat(style.borderTopWidth),
+          offsetWidth: (el as HTMLElement).offsetWidth,
+          offsetHeight: (el as HTMLElement).offsetHeight,
+          svgW: svg ? Math.round(svg.width) : 0,
+          svgH: svg ? Math.round(svg.height) : 0,
+        };
+      });
+    expect(desktopSendMetrics).toEqual({
+      borderTopWidth: 1,
+      offsetWidth: 44,
+      offsetHeight: 44,
+      svgW: 21,
+      svgH: 21,
+    });
     await assertBorderlessLift(page);
 
     await page.evaluate(() => document.documentElement.classList.remove("dark"));
@@ -332,9 +372,35 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       "phone",
     );
     await expect(page.getByTestId("question-dock-keycap-0")).toHaveCount(0);
+    await page.evaluate(() => document.documentElement.classList.remove("dark"));
+    const answerBox = page.getByTestId("question-dock-composer");
+    await expect(answerBox).not.toHaveCSS("box-shadow", "none");
+    await answerBox.click({ position: { x: 5, y: 20 } });
+    await expect(input).toBeFocused();
+    await input.blur();
+    await page.evaluate(() => document.documentElement.classList.add("dark"));
     const mobileOptBox = await page.getByTestId("question-dock-option-0").boundingBox();
     expect(mobileOptBox).not.toBeNull();
     expect(mobileOptBox!.height).toBeGreaterThanOrEqual(44);
+    const mobileNextMetrics = await page.getByTestId("question-dock-submit").evaluate((el) => {
+      const button = el as HTMLElement;
+      const style = getComputedStyle(button);
+      const svg = button.querySelector("svg")?.getBoundingClientRect();
+      return {
+        offsetHeight: button.offsetHeight,
+        clientHeight: button.clientHeight,
+        clientWidth: button.clientWidth,
+        backgroundClip: style.backgroundClip,
+        svgW: svg ? Math.round(svg.width) : 0,
+        svgH: svg ? Math.round(svg.height) : 0,
+      };
+    });
+    expect(mobileNextMetrics.offsetHeight).toBe(44);
+    expect(mobileNextMetrics.clientHeight).toBe(40);
+    expect(mobileNextMetrics.clientWidth).toBeGreaterThanOrEqual(80);
+    expect(mobileNextMetrics.backgroundClip).toBe("padding-box");
+    expect(mobileNextMetrics.svgW).toBe(14);
+    expect(mobileNextMetrics.svgH).toBe(14);
     const mobileOverflow = await page.evaluate(
       () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
     );
@@ -453,6 +519,8 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     expect(landscapeOverflow).toBeLessThanOrEqual(0);
 
     await page.setViewportSize({ width: 844, height: 390 });
+    await expect(page.getByTestId("question-dock-body")).toHaveCSS("mask-image", "none");
+    await expect(page.getByTestId("question-dock-option-2")).toBeInViewport({ ratio: 1 });
     const wideLandBox = await page.getByTestId("question-dock-composer").boundingBox();
     const wideLandSubmitBox = await page.getByTestId("question-dock-submit").boundingBox();
     expect(wideLandBox).not.toBeNull();
@@ -473,12 +541,15 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await page.getByTestId("question-dock-option-0").click();
     await page.getByTestId("question-dock-option-1").click();
     const followUp = page.getByTestId("question-dual-composer").locator("[data-composer-editor]");
-    const extraText = "두 선택지는 어떻게 다른가요?";
+    const extraText = "우선순위가 궁금합니다.";
     const longAnswer = "알림을 요청합니다.\n".repeat(14).trim();
     await followUp.fill(extraText);
     await input.fill(longAnswer);
     await input.blur();
     for (const [width, height] of [
+      [400, 380],
+      [500, 400],
+      [320, 568],
       [344, 882],
       [884, 852],
       [512, 768],
@@ -502,9 +573,46 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
         await page.evaluate(() => document.documentElement.scrollWidth - innerWidth),
       ).toBeLessThanOrEqual(0);
     }
-    await followUp.fill("");
+    const dual = page.getByTestId("question-dual-composer");
+    const plus = dual.locator("button.message-attach");
+    for (const [width, height] of [
+      [400, 380],
+      [280, 280],
+      [260, 300],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await expect(page.getByTestId("question-dock-submit")).toBeInViewport({ ratio: 1 });
+      await expect(dual.locator("[data-composer-submit]")).toBeInViewport({ ratio: 1 });
+      await plus.click();
+      await expect(page.getByRole("menu").last()).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("menu")).toHaveCount(0);
+      const field = await followUp.boundingBox();
+      const button = await plus.boundingBox();
+      if (!field || !button) throw new Error("Missing composer editor or attachment button");
+      expect(field.width).toBeGreaterThanOrEqual(160);
+      expect(button.x).toBeLessThanOrEqual(field.x);
+      await page.getByTestId("question-dock-prev").click();
+      await page.getByTestId("question-dock-submit").click();
+      await expect(input).toHaveValue(longAnswer);
+      await expectComposerValue(followUp, extraText);
+      await expect(page.getByTestId("question-dock-option-0")).toBeInViewport({ ratio: 1 });
+      const card = await dock.boundingBox();
+      const composer = await dual.locator(".message-box").boundingBox();
+      if (!card || !composer) throw new Error("Missing question card or composer");
+      expect(composer.y - (card.y + card.height)).toBeGreaterThanOrEqual(8);
+      await input.scrollIntoViewIfNeeded();
+      await expect(input).toBeInViewport({ ratio: 1 });
+      await expect(page.getByTestId("question-dock-prev")).toBeInViewport({ ratio: 1 });
+      await page.getByTestId("question-dock-toggle").click();
+      await expect(input).toBeHidden();
+      await expect(page.getByTestId("question-dock-submit")).toBeHidden();
+      await expect(plus).toBeInViewport({ ratio: 1 });
+      await expectComposerValue(followUp, extraText);
+      await page.getByTestId("question-dock-toggle").click();
+      await expect(input).toHaveValue(longAnswer);
+    }
     await input.fill("");
-    await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByTestId("question-dock-submit").click();
     await expect(page.getByTestId("question-dock-header")).toHaveText("질문 3 / 3");
     await expect(page.getByTestId("question-dock-submit")).toHaveText("답변 보내기");
@@ -513,6 +621,8 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
 
     await expect(page.getByText("ACK_EXPRESS_MULTI_SUBMITTED")).toBeVisible({ timeout: 30_000 });
     await expect(page.getByTestId("session-inline-decision")).toHaveCount(0);
+    await expectComposerValue(page.locator("[data-composer-editor]").first(), extraText);
+    expect(postedTexts).toHaveLength(1);
     expect(postedTexts[0]).toBe(
       "앱 화면 맞추기\n어느 앱부터 맞출까요?: 웹\n어느 화면을 넣을까요?: 대화, 확인\n결과는 언제 알려 드릴까요?: 모두 끝난 뒤 한 번에",
     );
@@ -566,7 +676,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       role: "agent",
       autonomy: "supervised",
       purpose: "Docked respond e2e",
-      input: { text: "ASK_USER_Q_MARKER" },
+      input: { text: "ASK_USER_Q_MARKER_MULTI" },
     });
     expect(session.status).toBe("started");
 
@@ -580,15 +690,22 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       }
     });
 
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.goto(`${server.url}/inbox`);
+    await expect(
+      page.locator('[data-mode="standalone"][data-question-dock-expanded="true"]').first(),
+    ).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("mobile-bottom-nav")).toBeVisible();
+
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${server.url}/sessions/${session.sessionId}`);
 
     const dock = page.getByTestId("nara-question-dock");
     await expect(dock).toBeVisible({ timeout: 30_000 });
     await expect(dock).toHaveAttribute("data-question-via", "respond");
-    await expect(page.getByTestId("question-dock-header")).toHaveText("질문");
+    await expect(page.getByTestId("question-dock-header")).toHaveText("질문 1 / 2");
     await expect(page.getByTestId("question-dock-recommended-0")).toHaveText("추천");
-    await expect(page.getByTestId("question-dock-submit")).toHaveText("답변 보내기");
+    await expect(page.getByTestId("question-dock-submit")).toHaveText("다음");
     await assertBorderlessLift(page);
 
     await expect(page.getByTestId("question-dock-input")).toHaveCount(0);
@@ -596,13 +713,29 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await page.getByTestId("question-dock-option-0").click();
     await page.getByTestId("question-dock-submit").click();
 
+    const submit = page.getByTestId("question-dock-submit");
+    await expect(submit).toHaveText("답변 보내기");
+    await page.getByTestId("question-dock-input").fill("반영 전에 알려 주세요");
+    await page.getByTestId("question-dock-input").blur();
+    for (const [width, height] of [
+      [500, 400],
+      [480, 400],
+      [260, 300],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      for (const part of ["prev", "stop", "submit"]) {
+        await expect(page.getByTestId(`question-dock-${part}`)).toBeInViewport({ ratio: 1 });
+      }
+      await page.screenshot({ path: test.info().outputPath(`answer-${width}x${height}.png`) });
+    }
+    await submit.click();
     await expect(page.getByText("ACK_ASK_USER_Q_SUBMITTED")).toBeVisible({ timeout: 30_000 });
     expect(respondBodies).toHaveLength(1);
     expect(respondBodies[0]).toEqual({
       requestId: "req-uq-e2e-1",
       response: {
         kind: "answer",
-        answers: { q0: ["opt_merge_id"] },
+        answers: { q0: ["opt_merge_id"], q1: ["반영 전에 알려 주세요"] },
       },
     });
     expect(pageErrors).toEqual([]);
@@ -1031,7 +1164,14 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
             );
           return {
             found: true,
-            top: Math.round(hr.top * 10) / 10,
+            top:
+              Math.round(
+                (hr.top -
+                  (document
+                    .querySelector('[data-part="host-resources-bar"]')
+                    ?.getBoundingClientRect().bottom ?? 0)) *
+                  10,
+              ) / 10,
             height: Math.round(hr.height * 10) / 10,
             docOverflow:
               document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -1190,6 +1330,8 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
         const aStyle = getComputedStyle(activeEl);
         const mStyle = getComputedStyle(menuBtn);
         const mRect = menuBtn.getBoundingClientRect();
+        const menuSvg = menuBtn.querySelector("svg")?.getBoundingClientRect();
+        const activeSvg = activeEl.querySelector("svg")?.getBoundingClientRect();
         const afterStyle = getComputedStyle(activeEl, "::after");
         return {
           pillBg: pStyle.backgroundColor,
@@ -1198,11 +1340,19 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
           activeBg: aStyle.backgroundColor,
           activeRadius: parseFloat(aStyle.borderTopLeftRadius),
           activeTextDeco: aStyle.textDecorationLine,
+          activeOffsetH: activeEl.offsetHeight,
+          activeClientH: activeEl.clientHeight,
+          activeBgClip: aStyle.backgroundClip,
+          activeShadow: aStyle.boxShadow,
+          activeSvgW: activeSvg ? Math.round(activeSvg.width) : 0,
+          activeSvgH: activeSvg ? Math.round(activeSvg.height) : 0,
           afterContent: afterStyle.content,
           menuBg: mStyle.backgroundColor,
           menuBorder: parseFloat(mStyle.borderTopWidth),
           menuW: mRect.width,
           menuH: mRect.height,
+          menuSvgW: menuSvg ? Math.round(menuSvg.width) : 0,
+          menuSvgH: menuSvg ? Math.round(menuSvg.height) : 0,
         };
       });
       expect(navMetrics, `nav metrics missing on ${rootPath}`).not.toBeNull();
@@ -1212,11 +1362,64 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       expect(navMetrics!.activeBg).not.toBe("rgba(0, 0, 0, 0)");
       expect(navMetrics!.activeRadius).toBeGreaterThanOrEqual(100);
       expect(navMetrics!.activeTextDeco).toBe("none");
+      expect(navMetrics!.activeOffsetH).toBe(53);
+      expect(navMetrics!.activeClientH).toBe(49);
+      expect(navMetrics!.activeBgClip).toBe("padding-box");
+      expect(navMetrics!.activeShadow).toBe("none");
+      expect(navMetrics!.activeSvgW).toBe(20);
+      expect(navMetrics!.activeSvgH).toBe(20);
       expect(navMetrics!.afterContent === "none" || navMetrics!.afterContent === "").toBe(true);
       expect(navMetrics!.menuBg).toBe("rgba(0, 0, 0, 0)");
       expect(navMetrics!.menuBorder).toBe(0);
       expect(navMetrics!.menuW).toBeGreaterThanOrEqual(44);
       expect(navMetrics!.menuH).toBeGreaterThanOrEqual(44);
+      expect(navMetrics!.menuSvgW).toBe(20);
+      expect(navMetrics!.menuSvgH).toBe(20);
+      if (rootPath === "/new") {
+        const mobileComposerMetrics = await page.evaluate(() => {
+          const send = document.querySelector<HTMLElement>(
+            ".voice-composer .message-tools button[data-composer-submit]",
+          );
+          const attachSvg = document
+            .querySelector(".voice-composer .message-tools button.message-attach svg")
+            ?.getBoundingClientRect();
+          const voiceSvg = document
+            .querySelector(".voice-composer .message-voice button svg")
+            ?.getBoundingClientRect();
+          if (!send) return null;
+          const sendStyle = getComputedStyle(send);
+          const sendSvg = send.querySelector("svg")?.getBoundingClientRect();
+          return {
+            sendOffsetW: send.offsetWidth,
+            sendOffsetH: send.offsetHeight,
+            sendClientW: send.clientWidth,
+            sendClientH: send.clientHeight,
+            sendBgClip: sendStyle.backgroundClip,
+            sendSvgW: sendSvg ? Math.round(sendSvg.width) : 0,
+            sendSvgH: sendSvg ? Math.round(sendSvg.height) : 0,
+            attachSvgW: attachSvg ? Math.round(attachSvg.width) : null,
+            attachSvgH: attachSvg ? Math.round(attachSvg.height) : null,
+            voiceSvgW: voiceSvg ? Math.round(voiceSvg.width) : null,
+            voiceSvgH: voiceSvg ? Math.round(voiceSvg.height) : null,
+          };
+        });
+        expect(mobileComposerMetrics).not.toBeNull();
+        expect(mobileComposerMetrics!.sendOffsetW).toBe(48);
+        expect(mobileComposerMetrics!.sendOffsetH).toBe(48);
+        expect(mobileComposerMetrics!.sendClientW).toBe(44);
+        expect(mobileComposerMetrics!.sendClientH).toBe(44);
+        expect(mobileComposerMetrics!.sendBgClip).toBe("padding-box");
+        expect(mobileComposerMetrics!.sendSvgW).toBe(16);
+        expect(mobileComposerMetrics!.sendSvgH).toBe(16);
+        if (mobileComposerMetrics!.attachSvgW !== null) {
+          expect(mobileComposerMetrics!.attachSvgW).toBe(16);
+          expect(mobileComposerMetrics!.attachSvgH).toBe(16);
+        }
+        if (mobileComposerMetrics!.voiceSvgW !== null) {
+          expect(mobileComposerMetrics!.voiceSvgW).toBe(16);
+          expect(mobileComposerMetrics!.voiceSvgH).toBe(16);
+        }
+      }
     }
 
     for (const depthPath of ["/search", "/settings"]) {

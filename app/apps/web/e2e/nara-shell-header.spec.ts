@@ -130,14 +130,6 @@ async function measureHeader(page: Page, expectedTitle: string) {
     const titleFontSize = titleEl
       ? Number.parseFloat(getComputedStyle(titleEl).fontSize) || 14
       : 14;
-    const projectButton = topHeader.querySelector('[data-testid="project-title-menu"]');
-    const projectBtnRect = projectButton?.getBoundingClientRect();
-    const projectText =
-      projectButton?.querySelector('[data-project-name="true"]') ??
-      projectButton?.querySelector("span");
-    const projectRect = projectText?.getBoundingClientRect();
-    const projectStatus = projectButton?.querySelector(".chat-head-project-status");
-    const projectStatusRect = projectStatus?.getBoundingClientRect();
     const estopBadge = topHeader.querySelector('[data-testid="ambient-estop-latched"]');
     const estopBadgeRect = estopBadge?.getBoundingClientRect();
 
@@ -162,22 +154,6 @@ async function measureHeader(page: Page, expectedTitle: string) {
           }
         : null,
       titleFontSize,
-      projectBtnRect: projectBtnRect
-        ? {
-            top: projectBtnRect.top,
-            bottom: projectBtnRect.bottom,
-            right: projectBtnRect.right,
-            height: projectBtnRect.height,
-          }
-        : null,
-      projectTextRect: projectRect
-        ? {
-            top: projectRect.top,
-            bottom: projectRect.bottom,
-            width: projectRect.width,
-          }
-        : null,
-      projectStatusWidth: projectStatusRect?.width ?? 0,
       estopBadgeWidth: estopBadgeRect?.width ?? 0,
     };
   }, expectedTitle);
@@ -211,6 +187,14 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await expect(page.getByTestId("project-title-menu")).toHaveCount(1);
   await expect(page.getByTestId("project-more-btn")).toHaveCount(1);
   await expect(page.locator("[data-opens-stop-all]")).toHaveCount(1);
+  await page.getByTestId("project-title-menu").click();
+  await expect(page.getByTestId("project-title-menu-list")).toBeVisible();
+  await page.evaluate(
+    () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+  );
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("project-title-menu-list")).toHaveCount(0);
+
   const chatTabsBox = await page.getByTestId("project-tabs").boundingBox();
 
   await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project.id}?tab=work`);
@@ -223,7 +207,8 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   expect(chatTabsBox?.y).toBe(workTabsBox?.y);
 
   await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/nonexistent-session-id`);
-  await expect(page.getByTestId("ambient-bar")).toHaveCount(1);
+  await expect(page.getByText("세션을 찾을 수 없습니다.", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("ambient-bar")).toHaveCount(0);
 
   await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${created.sessionId}`);
   const header = page.locator('[data-chat-header="true"]');
@@ -250,44 +235,15 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
     expect(metrics.titleCount, `single title in header at ${width}px`).toBe(1);
     expect(metrics.overflowX, `zero horizontal overflow at ${width}px`).toBeLessThanOrEqual(0);
     expect(metrics.overlap, `no button overlap at ${width}px`).toBe(false);
-    expect(
-      metrics.projectTextRect?.width ?? 0,
-      `project name >= 4 chars at ${width}px`,
-    ).toBeGreaterThanOrEqual(32);
-
-    if (!metrics.titleRect || !metrics.projectBtnRect || !metrics.projectTextRect) {
-      throw new Error(`missing header geometry at ${width}px`);
-    }
-
+    if (!metrics.titleRect) throw new Error(`missing header title at ${width}px`);
     if (width <= 700) {
       const minChars = width >= 390 ? 8 : 5;
-      expect(
-        metrics.titleRect.width,
-        `phone title width >= ${minChars} chars at ${width}px`,
-      ).toBeGreaterThanOrEqual(minChars * metrics.titleFontSize);
-      expect(
-        metrics.titleRect.bottom,
-        `title sits above project line at ${width}px`,
-      ).toBeLessThanOrEqual(metrics.projectTextRect.top + 1);
-      expect(metrics.titleRect.top, `title inside header top at ${width}px`).toBeGreaterThanOrEqual(
-        metrics.headerRect.top - 0.5,
-      );
-      expect(
-        metrics.projectTextRect.bottom,
-        `project line inside header bottom at ${width}px`,
-      ).toBeLessThanOrEqual(metrics.headerRect.bottom + 0.5);
-      expect(metrics.headerRect.height, `single bar height kept at ${width}px`).toBeLessThanOrEqual(
-        60,
-      );
-      expect(
-        metrics.projectBtnRect.height,
-        `stacked project trigger height >= 44px at ${width}px`,
-      ).toBeGreaterThanOrEqual(44);
-      expect(
-        metrics.projectStatusWidth,
-        `status shown on second line at ${width}px`,
-      ).toBeGreaterThan(0);
-
+      expect(metrics.titleRect.width).toBeGreaterThanOrEqual(minChars * metrics.titleFontSize);
+      expect(metrics.titleRect.top).toBeGreaterThanOrEqual(metrics.headerRect.top);
+      expect(metrics.titleRect.bottom).toBeLessThanOrEqual(metrics.headerRect.bottom);
+      expect(metrics.headerRect.height).toBeLessThanOrEqual(60);
+      const titleButton = header.getByRole("button").filter({ has: page.locator("h1") });
+      await expect(titleButton).toHaveAttribute("aria-expanded", "false");
       for (const theme of ["dark", "light"] as const) {
         await page.evaluate((nextTheme) => {
           document.documentElement.classList.toggle("dark", nextTheme === "dark");
@@ -299,21 +255,18 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
       }
 
       if (width === 390) {
-        await header.getByTestId("project-title-menu").click();
-        await expect(page.getByTestId("project-title-menu-list")).toBeVisible();
-        await page.evaluate(
-          () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
-        );
-        await page.keyboard.press("Escape");
-        await expect(page.getByTestId("project-title-menu-list")).toHaveCount(0);
+        await titleButton.click();
+        const sheet = page.getByRole("dialog", { name: "Session panel" });
+        await expect(sheet).toBeVisible();
+        await sheet.getByRole("button", { name: "뒤로" }).click();
+        await expect(sheet).toBeHidden();
+        await expect(titleButton).toHaveAttribute("aria-expanded", "false");
       }
     } else {
-      expect(
-        metrics.projectBtnRect.right,
-        `wide project switcher sits beside title at ${width}px`,
-      ).toBeLessThanOrEqual(metrics.titleRect.left + 12);
+      const name = header.getByText(project.name, { exact: true });
+      await expect(name).toBeVisible();
+      expect((await name.boundingBox())!.width).toBeGreaterThanOrEqual(32);
     }
-
     for (const button of metrics.buttons) {
       expect(
         button.effectivePad,
@@ -329,7 +282,7 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   }
 
   await page.setViewportSize({ width: 1440, height: 900 });
-  const hoverTarget = page.locator('[data-testid="app-sidebar"] a[href="/channels"]');
+  const hoverTarget = page.locator('[data-testid="app-sidebar"] a[href="/search"]');
   const selectedLink = page.locator(`[data-testid="sidebar-project-task-${created.sessionId}"]`);
 
   for (const theme of ["light", "dark"] as const) {
@@ -346,7 +299,7 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
       const sidebar = document.querySelector('[data-testid="app-sidebar"]');
       const link = document.querySelector(`[data-testid="sidebar-project-task-${sessionId}"]`);
       const row = link?.closest("[data-sidebar-row]") as HTMLElement | null;
-      const hover = document.querySelector('[data-testid="app-sidebar"] a[href="/channels"]');
+      const hover = document.querySelector('[data-testid="app-sidebar"] a[href="/search"]');
       if (!main || !sidebar || !link || !row || !hover) {
         throw new Error("missing shell elements");
       }
@@ -415,14 +368,6 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
     });
   }
 
-  await header.getByTestId("project-title-menu").click();
-  await expect(page.getByTestId("project-title-menu-list")).toBeVisible();
-  await page.evaluate(
-    () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
-  );
-  await page.keyboard.press("Escape");
-  await expect(page.getByTestId("project-title-menu-list")).toHaveCount(0);
-
   await header.getByTestId("ambient-actions").click();
   await expect(page.getByTestId("ambient-connection-menu")).toBeVisible();
   await expect(page.getByTestId("ambient-palette-trigger")).toBeVisible();
@@ -480,14 +425,24 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await expect(panelToggle).toHaveAttribute("aria-expanded", before === "true" ? "false" : "true");
   await panelToggle.click();
 
+  const heartbeat = page.waitForResponse((res) => res.url().endsWith("/health") && res.ok());
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await (await heartbeat).finished();
   await page.context().setOffline(true);
   await expect(page.getByTestId("host-disconnect-banner")).toContainText("연결이 끊겼어요");
   await expect(header.locator("h1")).toContainText(longTitle);
-  await page.setViewportSize({ width: 320, height: 844 });
-  const clippedWidth = await page
-    .getByTestId("host-disconnect-banner")
-    .getByText("연결이 끊겼어요")
-    .evaluate((el) => el.scrollWidth - el.clientWidth);
-  expect(clippedWidth).toBeLessThanOrEqual(0);
+  const banner = page.getByTestId("host-disconnect-banner");
+  for (const width of [280, 320, 1440]) {
+    await page.setViewportSize({ width, height: 844 });
+    for (const part of [
+      banner,
+      banner.getByText("연결이 끊겼어요"),
+      banner.getByTestId("host-disconnect-last"),
+      banner.getByRole("button", { name: "다시 연결" }),
+    ]) {
+      await expect(part).toBeInViewport({ ratio: 1 });
+      expect(await part.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+    }
+  }
   await page.context().setOffline(false);
 });

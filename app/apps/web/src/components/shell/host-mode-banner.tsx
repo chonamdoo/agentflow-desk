@@ -75,19 +75,18 @@ export function HostDisconnectBanner() {
           <Loader2 className="size-4 animate-spin" aria-hidden="true" />
         )}
       </span>
-      <span className="min-w-0 truncate">
-        {failed
-          ? t("hostConnection.lost")
-          : t("hostConnection.reconnecting", { host: hostName || t("hostConnection.computer") })}
-      </span>
-      {lastHealthyAt !== null && (
-        <span
-          data-testid="host-disconnect-last"
-          className="shrink-0 whitespace-nowrap text-[var(--fg4)] tabular-nums"
-        >
-          {t("hostConnection.last", { time: formatDisconnectClock(lastHealthyAt) })}
+      <div className="flex min-w-0 flex-wrap items-center gap-x-[var(--s3u)]">
+        <span className={failed ? "wrap-anywhere" : "min-w-0 truncate"}>
+          {failed
+            ? t("hostConnection.lost")
+            : t("hostConnection.reconnecting", { host: hostName || t("hostConnection.computer") })}
         </span>
-      )}
+        {lastHealthyAt !== null && (
+          <span data-testid="host-disconnect-last" className="text-[var(--fg4)] tabular-nums">
+            {t("hostConnection.last", { time: formatDisconnectClock(lastHealthyAt) })}
+          </span>
+        )}
+      </div>
       {offline && (
         <button
           type="button"
