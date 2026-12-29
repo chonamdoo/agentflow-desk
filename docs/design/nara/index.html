@@ -1,36 +1,34 @@
 <!doctype html>
 <html lang="ko">
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Nara 시안</title>
-<link rel="stylesheet" href="../../../app/apps/web/src/styles/generated-spacing.css">
-<link rel="stylesheet" href="ui.css">
-<body>
-<div class="tools" id="tools" aria-label="검토 도구"></div>
-<div class="stage" id="stage"></div>
-<script src="data.js"></script>
-<script src="parts.js"></script>
-<script src="examples.js"></script>
-<script src="states.js"></script>
-<script src="kit.js"></script>
-<script src="live.js"></script>
-<script src="mirror.js"></script>
-<script src="activity.js"></script>
-<script src="host.js"></script>
-<script src="secret.js"></script>
-<script src="ux.js"></script>
-<script src="question.js"></script>
-<script src="screens.js"></script>
-<script src="screens-2.js"></script>
-<script src="screens-3.js"></script>
-<script src="screens-4.js"></script>
-<script src="rotate.js"></script>
-<script src="remote-login.js"></script>
-<script src="model.js"></script>
-<script src="usage.js"></script>
-<script src="situations.js"></script>
-<script src="scenarios.js"></script>
-<script src="phone-lock.js"></script>
-<script src="app.js"></script>
-</body>
+<p><a href="Nara-피처맵.html">최신 시안과 피처맵 열기</a></p>
+<script>
+const q = new URLSearchParams(location.search)
+const target = new URL("Nara-피처맵.html", location.href)
+const dev = q.get("dev")
+const mobile = ["Android", "iPhone", "모바일 웹"].includes(dev)
+const screens = new Map([
+  ["pj", mobile ? "pairedProject" : "projectAdd"],
+  ["use", "byLimits"],
+  ["set", mobile ? "prefs" : "accounts"],
+  ["find", mobile ? "running" : "search"],
+  ["ask", mobile ? "pairedConfirm" : "approve"],
+  ["model", mobile ? "paired" : "modelList"]
+])
+const screen = screens.get(q.get("at") || q.get("sheet"))
+if (screen || q.has("screen")) {
+  target.pathname = new URL("Nara-설정-비교.html", location.href).pathname
+  if (screen) {
+    q.set("screen", screen)
+    q.set("platform", mobile ? "phone" : dev === "웹" ? "web" : "mac")
+    q.set("layout", dev === "Android" ? "a" : "b")
+    if (dev === "모바일 웹") q.set("device", "web")
+  }
+}
+target.search = q.toString()
+target.hash = location.hash
+location.replace(target.href)
+</script>
 </html>

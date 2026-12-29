@@ -108,6 +108,9 @@ const webProbesFile = 'tools/local-verification/qa-web-probes.mjs'
 const commandFiles = ['tools/local-verification/qa-execute.mjs',executionTest,'tools/local-verification/qa-run.md',webProbesFile]
 const designFiles = [
   'docs/design/nara/index.html',
+  'docs/design/nara/Nara-피처맵.html',
+  'docs/design/nara/Nara-설정-비교.html',
+  'docs/design/nara/components.html',
   'docs/design/nara/ui.css',
   'docs/design/nara/data.js',
   'docs/design/nara/parts.js',

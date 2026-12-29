@@ -2,7 +2,7 @@
 
 토큰 접두사(`testid:` Web · `gpui-id:` GPUI · `ios-id:` iOS · `android-tag:` Android · `api:` Server)는 `af-feature-map-check` 및 `.agent-flow/arch-rules.toml`(`control-desk-sync`)가 실제 소스·락과 대조 검증합니다.
 
-[휴대폰용 피처맵과 시안](../design/nara/Nara-피처맵.html) · [코드 대조 결과와 후속 이슈](../design/nara/SETTINGS-REVIEW.md) · 2026-12-29 기준. 기존 식별자는 제품 동작을 보장하지 않습니다. §9는 제외합니다.
+[승인 기준과 후속 지시](../design/nara/REQUESTS.md) · [휴대폰용 피처맵과 시안](../design/nara/Nara-피처맵.html) · [코드 대조 결과와 후속 이슈](../design/nara/SETTINGS-REVIEW.md) · 2026-12-29 기준. 각 행의 시안 확인과 제품 검증은 따로 기록합니다. §9는 제외합니다.
 
 ## 0. 공통 사전 조건 (Baseline Preconditions)
 

@@ -399,7 +399,7 @@ function findAssertion(rows, fragment, errorCode) {
 
 async function runDesignChild(root, scratch, mode, query, signal) {
   const realRoot = realpathSync(root)
-  const designFile = join(realRoot, 'docs/design/nara/index.html')
+  const designFile = join(realRoot, 'docs/design/nara/components.html')
   const webPkg = join(realRoot, 'app/apps/web/package.json')
   check(existsSync(designFile), 'design_file_missing')
   check(existsSync(webPkg), 'web_package_missing')

@@ -545,9 +545,9 @@ process.exit(mode === 'exit1_all_passed' || failed > 0 ? 1 : 0)
 
 test('design preview runs browser input and negative control probes and fails on defects',t=>{
   const {cwd,evidence,commit,run}=setup(t)
-  const setupBase=seedWebBase(commit,{'docs/design/nara/index.html':'<html><body>base</body></html>\n'})
+  const setupBase=seedWebBase(commit,{'docs/design/nara/components.html':'<html><body>base</body></html>\n'})
   installFakeWebRuntime(cwd)
-  const head=commit('docs/design/nara/index.html','<html><body>ok</body></html>\n')
+  const head=commit('docs/design/nara/components.html','<html><body>ok</body></html>\n')
   const pass=run(head,{base:setupBase})
   assert.equal(pass.status,0,JSON.stringify(pass.result?.reasons))
   assert.deepEqual([pass.result.state,pass.result.selected,pass.result.targets],['passed',['focused','pair'],['design-preview']])
@@ -562,7 +562,7 @@ test('design preview runs browser input and negative control probes and fails on
   }
   const expectedDesignChecks = { render: 1, search_input: 1, search_negative: 1, offline_negative: 1, reconnect_send: 1 }
 
-  const brokenOffline=commit('docs/design/nara/index.html','<html><body>OFFLINE_GUARD_BROKEN</body></html>\n')
+  const brokenOffline=commit('docs/design/nara/components.html','<html><body>OFFLINE_GUARD_BROKEN</body></html>\n')
   const failedOffline=run(brokenOffline,{base:setupBase})
   assert.equal(failedOffline.status,1)
   assert.equal(failedOffline.result.state,'held')
@@ -574,7 +574,7 @@ test('design preview runs browser input and negative control probes and fails on
   assert.deepEqual(offlineFocused.failures,[{rule:'offline_negative',kind:'offline_guard_failed'}])
   assert.deepEqual(offlineFocused.reports.normal.checks,expectedDesignChecks)
 
-  const missingReconnect=commit('docs/design/nara/index.html','<html><body>RECONNECT_CONTROL_MISSING</body></html>\n')
+  const missingReconnect=commit('docs/design/nara/components.html','<html><body>RECONNECT_CONTROL_MISSING</body></html>\n')
   const failedReconnect=run(missingReconnect,{base:setupBase})
   assert.equal(failedReconnect.status,1)
   assert.equal(failedReconnect.result.state,'held')
@@ -585,14 +585,14 @@ test('design preview runs browser input and negative control probes and fails on
   assert.deepEqual(reconnectFocused.failures,[{rule:'reconnect_send',kind:'reconnect_send_failed'}])
   assert.deepEqual(reconnectFocused.reports.normal.checks,expectedDesignChecks)
 
-  const brokenSearch=commit('docs/design/nara/index.html','<html><body>SEARCH_NEGATIVE_BROKEN</body></html>\n')
+  const brokenSearch=commit('docs/design/nara/components.html','<html><body>SEARCH_NEGATIVE_BROKEN</body></html>\n')
   const failedSearch=run(brokenSearch,{base:setupBase})
   assert.equal(failedSearch.status,1)
   assert.equal(failedSearch.result.state,'held')
   assert.ok(failedSearch.result.reasons.includes('failed:focused'))
   assert.ok(failedSearch.result.reasons.includes('failed:pair'))
 
-  const restored=commit('docs/design/nara/index.html','<html><body>restored</body></html>\n')
+  const restored=commit('docs/design/nara/components.html','<html><body>restored</body></html>\n')
   const repass=run(restored,{base:setupBase})
   assert.equal(repass.status,0,JSON.stringify(repass.result?.reasons))
   assert.equal(repass.result.state,'passed')
@@ -641,9 +641,9 @@ test('mixed PM composer and unsupported paths run covered probes while staying h
 
 test('wrong revision never executes probes or reuses prior SHA results',t=>{
   const {cwd,evidence,commit,run}=setup(t)
-  const setupBase=seedWebBase(commit,{'docs/design/nara/index.html':'<html><body>base</body></html>\n'})
+  const setupBase=seedWebBase(commit,{'docs/design/nara/components.html':'<html><body>base</body></html>\n'})
   installFakeWebRuntime(cwd)
-  const head1=commit('docs/design/nara/index.html','<html><body>v1</body></html>\n')
+  const head1=commit('docs/design/nara/components.html','<html><body>v1</body></html>\n')
   commit('README.md','later\n')
   const {status,result}=run(head1,{base:setupBase})
   assert.equal(status,1)
@@ -655,9 +655,9 @@ test('wrong revision never executes probes or reuses prior SHA results',t=>{
 
 test('global selector hold still blocks execution even when another path is covered',t=>{
   const {cwd,evidence,commit,run}=setup(t)
-  const setupBase=seedWebBase(commit,{'docs/design/nara/index.html':'<html><body>base</body></html>\n'})
+  const setupBase=seedWebBase(commit,{'docs/design/nara/components.html':'<html><body>base</body></html>\n'})
   installFakeWebRuntime(cwd)
-  commit('docs/design/nara/index.html','<html><body>ok</body></html>\n')
+  commit('docs/design/nara/components.html','<html><body>ok</body></html>\n')
   const head=commit('unknown.bin','raw\n')
   const {status,result}=run(head,{base:setupBase})
   assert.equal(status,1)
@@ -837,7 +837,7 @@ test('playwright probe builds fresh isolated dist with CI=1 without touching use
 
 test('design preview catches async offline leak, wrong positive match, and search or clear page errors',t=>{
   const {cwd,evidence,commit,run}=setup(t)
-  const setupBase=seedWebBase(commit,{'docs/design/nara/index.html':'<html><body>base</body></html>\n'})
+  const setupBase=seedWebBase(commit,{'docs/design/nara/components.html':'<html><body>base</body></html>\n'})
   installFakeWebRuntime(cwd)
   const readFocusedResult=runResult=>{
     const report=JSON.parse(readFileSync(runResult.report.path,'utf8'))
@@ -845,28 +845,28 @@ test('design preview catches async offline leak, wrong positive match, and searc
     return JSON.parse(readFileSync(join(evidence,focused.artifact.path),'utf8')).results[0]
   }
 
-  const asyncOffline=commit('docs/design/nara/index.html','<html><body>OFFLINE_ASYNC_BROKEN</body></html>\n')
+  const asyncOffline=commit('docs/design/nara/components.html','<html><body>OFFLINE_ASYNC_BROKEN</body></html>\n')
   const asyncRes=run(asyncOffline,{base:setupBase})
   assert.equal(asyncRes.status,1)
   assert.equal(asyncRes.result.state,'held')
   assert.ok(asyncRes.result.reasons.includes('failed:focused'))
   assert.deepEqual(readFocusedResult(asyncRes.result).failures,[{rule:'offline_negative',kind:'offline_guard_failed'}])
 
-  const wrongMatch=commit('docs/design/nara/index.html','<html><body>SEARCH_WRONG_MATCH</body></html>\n')
+  const wrongMatch=commit('docs/design/nara/components.html','<html><body>SEARCH_WRONG_MATCH</body></html>\n')
   const wrongMatchRes=run(wrongMatch,{base:setupBase})
   assert.equal(wrongMatchRes.status,1)
   assert.equal(wrongMatchRes.result.state,'held')
   assert.ok(wrongMatchRes.result.reasons.includes('failed:pair'))
   assert.ok(wrongMatchRes.result.reasons.includes('failed:focused'))
 
-  const searchInputErr=commit('docs/design/nara/index.html','<html><body>SEARCH_INPUT_PAGE_ERROR</body></html>\n')
+  const searchInputErr=commit('docs/design/nara/components.html','<html><body>SEARCH_INPUT_PAGE_ERROR</body></html>\n')
   const searchInputRes=run(searchInputErr,{base:setupBase})
   assert.equal(searchInputRes.status,1)
   assert.equal(searchInputRes.result.state,'held')
   assert.ok(searchInputRes.result.reasons.includes('failed:focused'))
   assert.deepEqual(readFocusedResult(searchInputRes.result).failures,[{rule:'search_input',kind:'search_input_failed'}])
 
-  const searchClearErr=commit('docs/design/nara/index.html','<html><body>SEARCH_CLEAR_PAGE_ERROR</body></html>\n')
+  const searchClearErr=commit('docs/design/nara/components.html','<html><body>SEARCH_CLEAR_PAGE_ERROR</body></html>\n')
   const searchClearRes=run(searchClearErr,{base:setupBase})
   assert.equal(searchClearRes.status,1)
   assert.equal(searchClearRes.result.state,'held')
@@ -907,7 +907,7 @@ test('bounded concurrency and same-turn duplicate suppression work on real produ
 test('modifying only docs/design/nara/app.js selects design-preview and runs focused and pair probes',t=>{
   const {cwd,evidence,commit,run}=setup(t)
   const setupBase=seedWebBase(commit,{
-    'docs/design/nara/index.html':'<html><body>base</body></html>\n',
+    'docs/design/nara/components.html':'<html><body>base</body></html>\n',
     'docs/design/nara/app.js':'const state = 0\n'
   })
   installFakeWebRuntime(cwd)
