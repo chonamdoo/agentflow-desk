@@ -609,6 +609,8 @@ impl UsageOverlayState {
                         let resets_at_ms = w.resets_at.as_deref().and_then(parse_rfc3339_ms);
                         let expired = w.status.eq_ignore_ascii_case("expired")
                             || resets_at_ms.is_some_and(|ms| ms <= now_ms);
+                        let is_limited = w.status.eq_ignore_ascii_case("limited")
+                            || w.status.eq_ignore_ascii_case("restricted");
                         UsageLimitWindowInput {
                             account_id: acc_id.clone(),
                             account_label: account_label.clone(),
@@ -628,6 +630,7 @@ impl UsageOverlayState {
                             measured_at_label,
                             stale: w.stale,
                             expired,
+                            is_limited,
                             quota_origin: w.quota_origin.map(|o| o.as_str().to_string()),
                             quota_scope: w.quota_scope.map(|s| s.as_str().to_string()),
                             shared_pool_id: w.shared_pool_id.clone(),
@@ -3266,8 +3269,11 @@ fn render_desktop_limit_card(
         );
     }
 
-    let value_label =
-        format_remaining_percent_label(win.remaining_percent, win.is_sub_one_percent, lang);
+    let value_label = if win.is_exhausted && win.remaining_percent.is_none() {
+        lang.text("한도 도달", "Limit reached").to_string()
+    } else {
+        format_remaining_percent_label(win.remaining_percent, win.is_sub_one_percent, lang)
+    };
 
     let mut value_row = div()
         .w_full()

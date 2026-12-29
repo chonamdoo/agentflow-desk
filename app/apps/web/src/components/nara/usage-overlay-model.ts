@@ -68,6 +68,7 @@ export interface UsageLimitRowView {
   readonly isLimited: boolean;
   readonly isExhausted: boolean;
   readonly isStale: boolean;
+  readonly isExpired: boolean;
   readonly statusLabel: string | null;
   readonly measuredAt: string;
 }
@@ -354,6 +355,10 @@ function toLimitRowView(
   const remainingTimePercent =
     remainingPercent !== null ? computeRemainingTimePercent(resetsAt, windowMinutes, nowMs) : null;
   const paceKind = computePaceKind(remainingPercent, remainingTimePercent);
+  const resetsAtMs = resetsAt ? Date.parse(resetsAt) : Number.NaN;
+  const isExpired = Boolean(
+    window.status === "expired" || (Number.isFinite(resetsAtMs) && resetsAtMs <= nowMs),
+  );
   const isStale = Boolean(
     window.stale ||
       window.status === "stale" ||
@@ -401,14 +406,17 @@ function toLimitRowView(
     isLimited,
     isExhausted,
     isStale,
+    isExpired,
     statusLabel,
     measuredAt: (window.usedPercent !== null ? window.usedPercentAt : null) ?? window.observedAt,
   };
 }
 
 function pickLowestRemaining(rows: readonly UsageLimitRowView[]): number | null {
+  const freshRows = rows.filter((row) => !row.isStale && !row.isExpired);
+  const candidates = freshRows.length > 0 ? freshRows : rows.filter((row) => !row.isExpired);
   let lowest: number | null = null;
-  for (const row of rows) {
+  for (const row of candidates) {
     if (row.remainingPercent === null) continue;
     if (lowest === null || row.remainingPercent < lowest) {
       lowest = row.remainingPercent;
@@ -479,10 +487,15 @@ function resolveAccountWorstStatus(
   stale: boolean,
   unavailableReason: string | null,
   lang: UiLanguage,
-  entry?: RateLimitSummaryEntry,
+  entry: RateLimitSummaryEntry | undefined,
+  isExhausted: boolean,
+  hasWindows: boolean,
 ): { statusLabel: string | null; statusCritical: boolean } {
   const limitedRow = rows.find((r) => r.isLimited);
-  if (limitedRow || entry?.state === "limited" || entry?.state === "restricted") {
+  if (
+    limitedRow ||
+    (!hasWindows && (entry?.state === "limited" || entry?.state === "restricted"))
+  ) {
     return {
       statusLabel: limitedRow?.statusLabel ?? statusKeyText("subscriptions.limited", lang),
       statusCritical: true,
@@ -494,14 +507,10 @@ function resolveAccountWorstStatus(
       statusCritical: true,
     };
   }
-  const hasExhausted =
-    entry?.quotaOrigin === "zero" ||
-    entry?.remainingIsZero === true ||
-    rows.some((r) => r.isExhausted);
   if (lowestRemainingPercent !== null) {
     return {
       statusLabel: null,
-      statusCritical: hasExhausted,
+      statusCritical: isExhausted,
     };
   }
   if (stale) {
@@ -521,7 +530,15 @@ function inferAccountQuotaOrigin(
   rows: readonly UsageLimitRowView[],
   stale: boolean,
   isExhausted: boolean,
+  hasWindows: boolean,
+  hasFreshExhausted: boolean,
 ): QuotaOrigin {
+  if (hasWindows && !hasFreshExhausted && entry?.quotaOrigin === "zero") {
+    if (rows.some((r) => r.quotaOrigin === "shared")) return "shared";
+    if (rows.some((r) => r.quotaOrigin === "measured")) return "measured";
+    if (stale) return "stale";
+    return "unknown";
+  }
   if (entry?.quotaOrigin) return entry.quotaOrigin;
   if (rows.some((r) => r.quotaOrigin === "shared")) return "shared";
   if (isExhausted) return "zero";
@@ -646,6 +663,8 @@ export function groupUsageLimitProviders(
         bucket.unmeteredReason = unavailableReasonText(entry, lang);
         continue;
       }
+      const freshRows = rowViews.filter((r) => !r.isStale && !r.isExpired);
+      const hasFreshExhausted = freshRows.some((r) => r.isExhausted);
       const lowestRemainingPercent = pickLowestRemaining(rowViews);
       const stale = Boolean(
         hostOffline ||
@@ -667,25 +686,36 @@ export function groupUsageLimitProviders(
         rowViews.length === 0 || needsLogin || entry.unavailableReason?.trim()
           ? resolveUnavailableReason(entry, lang)
           : null;
+      const effectiveHostId = entry.hostId ?? data.hostId ?? hostId;
+      const isSubOnePercent =
+        freshRows.some((r) => r.isSubOnePercent) ||
+        (lowestRemainingPercent === 0 && entry.remainingIsZero === false);
+      const isExhausted =
+        rowViews.length === 0
+          ? entry.state === "limited" ||
+            entry.state === "restricted" ||
+            entry.quotaOrigin === "zero" ||
+            entry.remainingIsZero === true ||
+            (lowestRemainingPercent === 0 && !isSubOnePercent)
+          : hasFreshExhausted || (lowestRemainingPercent === 0 && !isSubOnePercent);
       const { statusLabel, statusCritical } = resolveAccountWorstStatus(
-        rowViews,
+        freshRows,
         lowestRemainingPercent,
         stale,
         unavailableReason,
         lang,
         entry,
+        isExhausted,
+        rowViews.length > 0,
       );
-      const effectiveHostId = entry.hostId ?? data.hostId ?? hostId;
-      const isSubOnePercent =
-        rowViews.some((r) => r.isSubOnePercent) ||
-        (lowestRemainingPercent === 0 && entry.remainingIsZero === false);
-      const isExhausted =
-        entry.state === "limited" ||
-        entry.state === "restricted" ||
-        entry.quotaOrigin === "zero" ||
-        entry.remainingIsZero === true ||
-        rowViews.some((r) => r.isExhausted);
-      const quotaOrigin = inferAccountQuotaOrigin(entry, rowViews, stale, isExhausted);
+      const quotaOrigin = inferAccountQuotaOrigin(
+        entry,
+        freshRows,
+        stale,
+        isExhausted,
+        rowViews.length > 0,
+        hasFreshExhausted,
+      );
       const quotaScope = inferAccountQuotaScope(entry, rowViews);
       const sharedPoolId =
         entry.sharedPoolId ?? rowViews.find((r) => r.sharedPoolId)?.sharedPoolId ?? null;
@@ -726,6 +756,8 @@ export function groupUsageLimitProviders(
       if (!first) continue;
       const bucket = ensureProvider(first.provider, data.billing[first.provider] ?? "unknown");
       const rowViews = rawWindows.map((w) => toLimitRowView(w, warnPercent, options.nowMs, lang));
+      const freshRows = rowViews.filter((r) => !r.isStale && !r.isExpired);
+      const hasFreshExhausted = freshRows.some((r) => r.isExhausted);
       const lowestRemainingPercent = pickLowestRemaining(rowViews);
       const accountId = first.accountId ?? "";
       const accountLabel =
@@ -736,17 +768,27 @@ export function groupUsageLimitProviders(
             ? "내 계정"
             : "Account");
       const stale = Boolean(hostOffline || rowViews.some((r) => r.isStale));
+      const effectiveHostId = first.hostId ?? data.hostId ?? hostId;
+      const isSubOnePercent = freshRows.some((r) => r.isSubOnePercent);
+      const isExhausted = hasFreshExhausted || (lowestRemainingPercent === 0 && !isSubOnePercent);
       const { statusLabel, statusCritical } = resolveAccountWorstStatus(
-        rowViews,
+        freshRows,
         lowestRemainingPercent,
         stale,
         null,
         lang,
+        undefined,
+        isExhausted,
+        rowViews.length > 0,
       );
-      const effectiveHostId = first.hostId ?? data.hostId ?? hostId;
-      const isSubOnePercent = rowViews.some((r) => r.isSubOnePercent);
-      const isExhausted = rowViews.some((r) => r.isExhausted);
-      const quotaOrigin = inferAccountQuotaOrigin(undefined, rowViews, stale, isExhausted);
+      const quotaOrigin = inferAccountQuotaOrigin(
+        undefined,
+        freshRows,
+        stale,
+        isExhausted,
+        rowViews.length > 0,
+        hasFreshExhausted,
+      );
       const quotaScope = inferAccountQuotaScope(undefined, rowViews);
       const sharedPoolId = rowViews.find((r) => r.sharedPoolId)?.sharedPoolId ?? null;
       bucket.accounts.push({
@@ -1121,9 +1163,9 @@ export function computeAccountReportGroups(
         const h = report.hostId ?? fallbackHostId;
         const isDiffUnpriced =
           diffCost <= 0 &&
-          (report.totals.costStatus === "unknown" ||
-            report.totals.costStatus === "partial" ||
-            report.totals.unpricedTurns > 0);
+          (pSeries.costStatus === "unknown" ||
+            pSeries.costStatus === "partial" ||
+            (pSeries.unpricedTurns ?? 0) > 0);
         cards.push({
           key: buildAccountSelectionKey(h, pSeries.key, "__unattributed__"),
           hostId: h,

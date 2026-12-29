@@ -1287,4 +1287,139 @@ describe("NaraUsageOverlay rendering contract", () => {
     fireEvent.click(screen.getByTestId("usage-account-detail-retry-btn"));
     expect(onRetryReport).toHaveBeenCalledTimes(1);
   });
+
+  it("excludes expired zero windows when a fresh measured window exists", () => {
+    const expiredReset = new Date(BASE_NOW - 5_000).toISOString();
+    const futureReset = new Date(BASE_NOW + 3_600_000).toISOString();
+    const groups = groupUsageLimitProviders(
+      [
+        {
+          hostId: "mac-a",
+          hostName: "집 Mac",
+          data: {
+            hostId: "mac-a",
+            warnPercent: 85,
+            billing: { claude: "subscription" },
+            summary: {
+              refreshAfterSeconds: 60,
+              entries: [
+                {
+                  hostId: "mac-a",
+                  provider: "claude",
+                  accountId: "acc-exp",
+                  displayName: "Claude",
+                  accountLabel: "복귀 계정",
+                  source: "account",
+                  state: "available",
+                  remainingPercent: 0,
+                  observedAt: new Date(BASE_NOW - 60_000).toISOString(),
+                  resetsAt: expiredReset,
+                  windowId: "5h",
+                  quotaOrigin: "zero",
+                },
+              ],
+            },
+            windows: [
+              makeWindow({
+                hostId: "mac-a",
+                accountId: "acc-exp",
+                windowId: "5h",
+                usedPercent: 100,
+                resetsAt: expiredReset,
+                quotaOrigin: "zero",
+                remainingIsZero: true,
+              }),
+              makeWindow({
+                hostId: "mac-a",
+                accountId: "acc-exp",
+                windowId: "weekly",
+                usedPercent: 20,
+                resetsAt: futureReset,
+                quotaOrigin: "measured",
+              }),
+            ],
+          },
+        },
+      ],
+      { hostFilter: "", providerFilter: "", nowMs: BASE_NOW, lang: "ko" },
+    );
+    const acc = groups[0]?.accounts[0];
+    expect(acc?.isExhausted).toBe(false);
+    expect(acc?.lowestRemainingPercent).toBe(80);
+    expect(acc?.quotaOrigin).toBe("measured");
+    expect(acc?.statusCritical).toBe(false);
+  });
+
+  it("scopes unattributed remainder pricing status to the provider series instead of global totals", () => {
+    const report = makeReport({
+      hostId: "mac-a",
+      totals: {
+        ...makeReport().totals,
+        costStatus: "partial",
+        unpricedTurns: 1,
+      },
+      series: {
+        ...makeReport().series,
+        provider: [
+          {
+            key: "claude",
+            label: "Claude",
+            costUsd: 1.0,
+            resolvedCostUsd: 1.0,
+            costStatus: "reported",
+            unpricedTurns: 0,
+            estimatedCostUsd: 0,
+            tokens: 30_000,
+            turns: 3,
+            sessions: 1,
+            dailyCostUsd: [1.0],
+            dailyTokens: [30_000],
+          },
+          {
+            key: "codex",
+            label: "Codex",
+            costUsd: 0,
+            resolvedCostUsd: null,
+            costStatus: "unknown",
+            unpricedTurns: 1,
+            estimatedCostUsd: 0,
+            tokens: 5_000,
+            turns: 1,
+            sessions: 1,
+            dailyCostUsd: [0],
+            dailyTokens: [5_000],
+          },
+        ],
+      },
+      byAccount: [
+        {
+          key: "claude:acc-1",
+          hostId: "mac-a",
+          provider: "claude",
+          accountId: "acc-1",
+          label: "계정 1",
+          totals: {
+            ...makeReport().totals,
+            totalTokens: 10_000,
+            costUsd: 1.0,
+            turns: 1,
+            costStatus: "reported",
+            unpricedTurns: 0,
+          },
+        },
+      ],
+    });
+    const res = computeAccountReportGroups(report, [], {
+      providerFilter: "",
+      hostFilter: "",
+      fallbackHostId: "mac-a",
+      mode: "cost",
+      lang: "ko",
+    });
+    const claudeUnattr = res.cards.find((c) => c.provider === "claude" && c.isUnattributed);
+    expect(claudeUnattr).toBeTruthy();
+    expect(claudeUnattr?.costStatus).not.toBe("unknown");
+    expect(claudeUnattr?.unpricedTurns).toBe(0);
+    expect(claudeUnattr?.resolvedCostUsd).toBe(0);
+  });
 });

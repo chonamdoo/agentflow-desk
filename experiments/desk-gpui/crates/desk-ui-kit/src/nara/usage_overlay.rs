@@ -131,6 +131,7 @@ pub struct UsageLimitWindowInput {
     pub measured_at_label: Option<String>,
     pub stale: bool,
     pub expired: bool,
+    pub is_limited: bool,
     pub quota_origin: Option<String>,
     pub quota_scope: Option<String>,
     pub shared_pool_id: Option<String>,
@@ -749,17 +750,21 @@ pub fn group_limit_accounts(
             let mut has_stale_data = false;
 
             for win in &acc.windows {
-                let remaining_percent = if win.remaining_is_zero == Some(false)
-                    && win.used_percent.is_some_and(|u| u > 99.0 && u < 100.0)
-                {
-                    Some(0)
-                } else if win.remaining_is_zero == Some(true) {
-                    Some(0)
-                } else {
-                    compute_remaining_percent(win.used_percent)
-                };
-                let is_sub_one_percent =
-                    remaining_percent == Some(0) && win.remaining_is_zero == Some(false);
+                let remaining_percent =
+                    if win.is_limited && win.used_percent.is_some_and(|u| u < 100.0) {
+                        None
+                    } else if win.remaining_is_zero == Some(false)
+                        && win.used_percent.is_some_and(|u| u > 99.0 && u < 100.0)
+                    {
+                        Some(0)
+                    } else if win.remaining_is_zero == Some(true) {
+                        Some(0)
+                    } else {
+                        compute_remaining_percent(win.used_percent)
+                    };
+                let is_sub_one_percent = !win.is_limited
+                    && remaining_percent == Some(0)
+                    && win.remaining_is_zero == Some(false);
                 let is_past_reset = win.resets_at_ms.is_some_and(|ms| ms <= now_ms);
                 let win_origin_stale = win.quota_origin.as_deref() == Some("stale");
                 let is_stale = win.stale || win_origin_stale;
@@ -774,7 +779,8 @@ pub fn group_limit_accounts(
                     format_reset_countdown_from_ms(win.resets_at_ms, now_ms, lang);
                 let pace_tick_ratio =
                     compute_pace_tick_ratio(win.window_minutes, win.resets_at_ms, now_ms);
-                let is_exhausted = win.remaining_is_zero == Some(true)
+                let is_exhausted = win.is_limited
+                    || win.remaining_is_zero == Some(true)
                     || win.quota_origin.as_deref() == Some("zero")
                     || (remaining_percent == Some(0) && !is_sub_one_percent);
                 let near = is_sub_one_percent
@@ -866,7 +872,11 @@ pub fn group_limit_accounts(
                 && !has_fresh_exhausted
                 && acc.quota_origin.as_deref() == Some("zero")
             {
-                if has_stale_data {
+                if has_fresh_shared {
+                    "shared".to_string()
+                } else if has_fresh_measured {
+                    "measured".to_string()
+                } else if has_stale_data {
                     "stale".to_string()
                 } else {
                     "unknown".to_string()
@@ -2189,6 +2199,7 @@ mod tests {
             measured_at_label: Some("14:00에 잼".to_string()),
             stale: false,
             expired: false,
+            is_limited: false,
             quota_origin: None,
             quota_scope: None,
             shared_pool_id: None,
@@ -3006,6 +3017,43 @@ mod tests {
         let view = &grouped[0].accounts[0];
         assert!(!view.is_exhausted);
         assert_eq!(view.lowest_remaining_percent, Some(80));
-        assert_ne!(view.quota_origin, "zero");
+        assert_eq!(view.quota_origin, "measured");
+    }
+
+    #[test]
+    fn limited_window_below_100_marks_account_exhausted_without_remaining_percent() {
+        let now_ms: i64 = 1_700_000_000_000;
+        let mut limited_win = sample_window(
+            "acc-lim",
+            "5시간",
+            Some(97.0),
+            Some(now_ms + 3_600_000),
+            Some(300),
+        );
+        limited_win.is_limited = true;
+        limited_win.remaining_is_zero = Some(false);
+        let acc = base_account(
+            "acc-lim",
+            "한도 도달 계정",
+            "limited",
+            Some("limit_exhausted"),
+            vec![limited_win],
+        );
+        let grouped = group_limit_accounts(
+            &["claude".to_string()],
+            &[acc],
+            None,
+            None,
+            15,
+            now_ms,
+            NaraDisplayLang::Ko,
+        );
+        let view = &grouped[0].accounts[0];
+        assert!(view.is_exhausted);
+        assert!(!view.is_sub_one_percent);
+        assert_eq!(view.lowest_remaining_percent, None);
+        assert_eq!(view.status_label.as_deref(), Some("한도 도달"));
+        assert!(view.windows[0].is_exhausted);
+        assert_eq!(view.windows[0].remaining_percent, None);
     }
 }
