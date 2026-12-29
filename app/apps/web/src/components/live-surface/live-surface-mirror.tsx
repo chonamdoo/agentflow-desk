@@ -39,7 +39,11 @@ import { ResizeHandle } from "@/components/shell/resize-handle";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { deleteLiveSurface, listLiveSurfaces, liveSurfacesQueryKey } from "@/lib/live-surface-api";
-import { LiveSurfaceConnection, type LiveSurfaceSnapshot } from "@/lib/live-surface-ws";
+import {
+  isAuthRevokedLiveSurfaceCode,
+  LiveSurfaceConnection,
+  type LiveSurfaceSnapshot,
+} from "@/lib/live-surface-ws";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
@@ -62,6 +66,48 @@ function platformCapabilityForKind(kind: LiveSurfaceSummary["kind"]) {
   if (kind === "ios") return "live.ios" as const;
   if (kind === "chrome") return "live.chrome" as const;
   return null;
+}
+
+function resolveLiveSurfaceControlState(
+  activeSurface: LiveSurfaceSummary,
+  snapshot: LiveSurfaceSnapshot,
+  readOnly: boolean,
+) {
+  const effectiveKind = snapshot.kind !== "unknown" ? snapshot.kind : activeSurface.kind;
+  const effectiveState = snapshot.surfaceId ? snapshot.state : activeSurface.state;
+  const effectiveActions = snapshot.surfaceId ? snapshot.actions : activeSurface.actions;
+  const effectiveReasonCode = snapshot.surfaceId ? snapshot.reasonCode : activeSurface.reasonCode;
+  const authRevoked = isAuthRevokedLiveSurfaceCode(effectiveReasonCode);
+  const effectiveCanControl =
+    !readOnly &&
+    !authRevoked &&
+    (snapshot.surfaceId ? snapshot.canControl : activeSurface.canControl);
+  const effectiveOwner = snapshot.surfaceId ? snapshot.controlOwner : activeSurface.controlOwner;
+  const sensitiveRedacted =
+    effectiveReasonCode === "sensitive_screen" ||
+    effectiveReasonCode === "sensitive_screen_redacted";
+  const deviceLocked = effectiveReasonCode === "device_locked";
+  const disconnected =
+    effectiveState === "reconnecting" || effectiveState === "ended" || effectiveState === "error";
+  const isUserControlling =
+    effectiveCanControl && effectiveOwner === "user" && snapshot.holdsLocalControlLease;
+  const hardInputReset =
+    disconnected || sensitiveRedacted || deviceLocked || authRevoked || !effectiveCanControl;
+  const inputBlocked = hardInputReset || !isUserControlling;
+  return {
+    effectiveKind,
+    effectiveState,
+    effectiveActions,
+    effectiveCanControl,
+    effectiveOwner,
+    sensitiveRedacted,
+    deviceLocked,
+    authRevoked,
+    disconnected,
+    isUserControlling,
+    hardInputReset,
+    inputBlocked,
+  };
 }
 
 export function mapClientPointToImage(
@@ -208,6 +254,7 @@ export function LiveSurfaceMirrorPanel({
   onTextBarOpenChange,
   initialTextValue,
   onTextValueChange,
+  onTextCompositionChange,
 }: {
   readonly mode?: "docked" | "fullscreen";
   readonly expanded?: boolean;
@@ -237,6 +284,7 @@ export function LiveSurfaceMirrorPanel({
   readonly onTextBarOpenChange?: (next: boolean) => void;
   readonly initialTextValue?: string;
   readonly onTextValueChange?: (next: string) => void;
+  readonly onTextCompositionChange?: (composing: boolean) => void;
 }) {
   const [menuMode, setMenuMode] = useState<"none" | "switch" | "more">("none");
   const [menuOpenedFrom, setMenuOpenedFrom] = useState<"more" | "switch">("more");
@@ -250,7 +298,10 @@ export function LiveSurfaceMirrorPanel({
   const [textBarOpenState, setTextBarOpenState] = useState(initialTextBarOpen ?? false);
   const [textValueState, setTextValueState] = useState(initialTextValue ?? "");
   const [textNotice, setTextNotice] = useState<string | null>(null);
-  const [pendingTextInputId, setPendingTextInputId] = useState<string | null>(null);
+  const [pendingText, setPendingText] = useState<{
+    readonly inputId: string;
+    readonly submittedText: string;
+  } | null>(null);
   const [composing, setComposing] = useState(false);
   const rotatedSurfaceId =
     initialRotatedSurfaceId !== undefined ? initialRotatedSurfaceId : rotatedSurfaceIdState;
@@ -278,33 +329,33 @@ export function LiveSurfaceMirrorPanel({
   const currentSurfaceIdRef = useRef(activeSurface.surfaceId);
   currentSurfaceIdRef.current = activeSurface.surfaceId;
 
-  const effectiveKind = snapshot.kind !== "unknown" ? snapshot.kind : activeSurface.kind;
-  const effectiveState = snapshot.surfaceId ? snapshot.state : activeSurface.state;
-  const effectiveActions = snapshot.surfaceId ? snapshot.actions : activeSurface.actions;
-  const effectiveCanControl =
-    !readOnly && (snapshot.surfaceId ? snapshot.canControl : activeSurface.canControl);
-  const effectiveOwner = snapshot.surfaceId ? snapshot.controlOwner : activeSurface.controlOwner;
-  const effectiveReasonCode = snapshot.surfaceId ? snapshot.reasonCode : activeSurface.reasonCode;
-  const sensitiveRedacted =
-    effectiveReasonCode === "sensitive_screen" ||
-    effectiveReasonCode === "sensitive_screen_redacted";
-  const deviceLocked = effectiveReasonCode === "device_locked";
-  const disconnected =
-    effectiveState === "reconnecting" || effectiveState === "ended" || effectiveState === "error";
-  const isUserControlling =
-    effectiveCanControl && effectiveOwner === "user" && snapshot.holdsLocalControlLease;
-  const inputBlocked = disconnected || sensitiveRedacted || deviceLocked || !isUserControlling;
+  const {
+    effectiveKind,
+    effectiveState,
+    effectiveActions,
+    effectiveCanControl,
+    effectiveOwner,
+    sensitiveRedacted,
+    deviceLocked,
+    authRevoked,
+    disconnected,
+    isUserControlling,
+    hardInputReset,
+    inputBlocked,
+  } = resolveLiveSurfaceControlState(activeSurface, snapshot, readOnly);
 
   const [prevSurfaceId, setPrevSurfaceId] = useState(activeSurface.surfaceId);
   const [prevDisconnected, setPrevDisconnected] = useState(disconnected);
   const [prevSensitiveRedacted, setPrevSensitiveRedacted] = useState(sensitiveRedacted);
   const [prevDeviceLocked, setPrevDeviceLocked] = useState(deviceLocked);
+  const [prevHardInputReset, setPrevHardInputReset] = useState(hardInputReset);
   const [prevInputBlocked, setPrevInputBlocked] = useState(inputBlocked);
   if (
     prevSurfaceId !== activeSurface.surfaceId ||
     prevDisconnected !== disconnected ||
     prevSensitiveRedacted !== sensitiveRedacted ||
     prevDeviceLocked !== deviceLocked ||
+    prevHardInputReset !== hardInputReset ||
     prevInputBlocked !== inputBlocked
   ) {
     const surfaceChanged = prevSurfaceId !== activeSurface.surfaceId;
@@ -312,22 +363,25 @@ export function LiveSurfaceMirrorPanel({
       surfaceChanged ||
       prevDisconnected !== disconnected ||
       prevSensitiveRedacted !== sensitiveRedacted ||
-      prevDeviceLocked !== deviceLocked;
+      prevDeviceLocked !== deviceLocked ||
+      (prevHardInputReset !== hardInputReset && hardInputReset);
     setPrevSurfaceId(activeSurface.surfaceId);
     setPrevDisconnected(disconnected);
     setPrevSensitiveRedacted(sensitiveRedacted);
     setPrevDeviceLocked(deviceLocked);
+    setPrevHardInputReset(hardInputReset);
     setPrevInputBlocked(inputBlocked);
     dragStartRef.current = null;
     if (hardBlocked || inputBlocked) {
-      setPendingTextInputId(null);
+      setPendingText(null);
       setComposing(false);
-      if (hardBlocked || pendingTextInputId !== null) {
+      if (hardBlocked || pendingText !== null) {
         setTextNotice(null);
       }
     }
     if (hardBlocked) {
       setTextBarOpenState(false);
+      setTextValueState("");
       setMenuMode("none");
       setPowerOffConfirmOpen(false);
       setPoweringOff(false);
@@ -335,17 +389,19 @@ export function LiveSurfaceMirrorPanel({
     }
     if (surfaceChanged) {
       setPreviousSurfaceId(prevSurfaceId);
-      setTextValueState("");
       setRotatedSurfaceIdState(null);
     }
   } else if (
-    pendingTextInputId !== null &&
+    pendingText !== null &&
     snapshot.lastTextAck &&
-    snapshot.lastTextAck.inputId === pendingTextInputId
+    snapshot.lastTextAck.inputId === pendingText.inputId
   ) {
-    setPendingTextInputId(null);
+    const submittedText = pendingText.submittedText;
+    setPendingText(null);
     if (snapshot.lastTextAck.accepted) {
-      setTextValueState("");
+      if (textValue === submittedText && !composing) {
+        setTextValueState("");
+      }
       setTextNotice("글자를 넣었어요");
     } else {
       setTextNotice(snapshot.lastTextAck.message ?? "입력이 거부되었어요");
@@ -418,21 +474,36 @@ export function LiveSurfaceMirrorPanel({
   const displayWidth = isRotated ? geometry.height : geometry.width;
   const displayHeight = isRotated ? geometry.width : geometry.height;
   const isLandscapeCanvas = displayWidth > displayHeight;
+  const hasSnapshotForSurface = snapshot.surfaceId === activeSurface.surfaceId;
+  const powerOffRevokedOrEnded =
+    authRevoked || (hasSnapshotForSurface && snapshot.state === "ended");
   const hasAuthoritativeControlState =
-    snapshot.surfaceId === activeSurface.surfaceId &&
-    (snapshot.connected || snapshot.state === "live" || snapshot.state === "paused");
+    hasSnapshotForSurface &&
+    (snapshot.connected ||
+      snapshot.state === "live" ||
+      snapshot.state === "paused" ||
+      snapshot.state === "ended" ||
+      snapshot.state === "error" ||
+      (snapshot.state !== "starting" && !snapshot.canControl));
   const powerOffCanControl = hasAuthoritativeControlState
     ? snapshot.canControl
     : activeSurface.canControl;
-  const canPowerOff = Boolean(onPowerOff) && !readOnly && powerOffCanControl && !poweringOff;
+  const canPowerOff =
+    Boolean(onPowerOff) &&
+    !readOnly &&
+    !powerOffRevokedOrEnded &&
+    powerOffCanControl &&
+    !poweringOff;
 
   const resetTransientInputState = () => {
     setMenuMode("none");
     setMenuOpenedFrom("more");
     setTextBarOpen(false);
-    setPendingTextInputId(null);
+    setTextValue("");
+    setPendingText(null);
     setTextNotice(null);
     setComposing(false);
+    onTextCompositionChange?.(false);
     setPowerOffConfirmOpen(false);
     setPoweringOff(false);
     setPowerOffError(null);
@@ -445,9 +516,10 @@ export function LiveSurfaceMirrorPanel({
   };
 
   const handleReconnect = () => {
-    setPendingTextInputId(null);
+    setPendingText(null);
     setTextNotice(null);
     setComposing(false);
+    onTextCompositionChange?.(false);
     setPowerOffConfirmOpen(false);
     setPowerOffError(null);
     dragStartRef.current = null;
@@ -765,7 +837,7 @@ export function LiveSurfaceMirrorPanel({
                 <p className="font-medium text-[var(--fg)]">민감한 화면이 가려졌습니다</p>
                 <p>인증·결제 화면이 표시되는 동안 실시간 미러링이 일시 정지됩니다.</p>
               </div>
-            ) : !disconnected && !deviceLocked && snapshot.frameUrl ? (
+            ) : !disconnected && !deviceLocked && !authRevoked && snapshot.frameUrl ? (
               <img
                 ref={imgRef}
                 src={snapshot.frameUrl}
@@ -873,17 +945,12 @@ export function LiveSurfaceMirrorPanel({
               className="flex items-center gap-2"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (
-                  !isUserControlling ||
-                  composing ||
-                  pendingTextInputId !== null ||
-                  !textValue.trim()
-                ) {
+                if (!isUserControlling || composing || pendingText !== null || !textValue.trim()) {
                   return;
                 }
                 const sentId = onSendText(textValue, false);
                 if (sentId) {
-                  setPendingTextInputId(sentId);
+                  setPendingText({ inputId: sentId, submittedText: textValue });
                   setTextNotice("전송하는 중");
                 }
               }}
@@ -891,8 +958,14 @@ export function LiveSurfaceMirrorPanel({
               <Input
                 data-testid="live-surface-text-input"
                 value={textValue}
-                onCompositionStart={() => setComposing(true)}
-                onCompositionEnd={() => setComposing(false)}
+                onCompositionStart={() => {
+                  setComposing(true);
+                  onTextCompositionChange?.(true);
+                }}
+                onCompositionEnd={() => {
+                  setComposing(false);
+                  onTextCompositionChange?.(false);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && (composing || isImeComposingEvent(e))) {
                     e.preventDefault();
@@ -910,10 +983,7 @@ export function LiveSurfaceMirrorPanel({
                 size="sm"
                 data-testid="live-surface-text-send"
                 disabled={
-                  !isUserControlling ||
-                  composing ||
-                  !textValue.trim() ||
-                  pendingTextInputId !== null
+                  !isUserControlling || composing || !textValue.trim() || pendingText !== null
                 }
               >
                 넣기
@@ -1395,6 +1465,41 @@ function LiveSurfaceActivePanel({
   const [rotatedSurfaceId, setRotatedSurfaceId] = useState<string | null>(null);
   const [textBarOpen, setTextBarOpen] = useState(false);
   const [textValue, setTextValue] = useState("");
+  const [textComposing, setTextComposing] = useState(false);
+  const [pendingText, setPendingText] = useState<{
+    readonly inputId: string;
+    readonly submittedText: string;
+  } | null>(null);
+  const { hardInputReset, inputBlocked } = resolveLiveSurfaceControlState(
+    activeSurface,
+    snapshot,
+    viewOnly,
+  );
+  const [prevHardInputReset, setPrevHardInputReset] = useState(hardInputReset);
+  const [prevInputBlocked, setPrevInputBlocked] = useState(inputBlocked);
+  if (prevHardInputReset !== hardInputReset || prevInputBlocked !== inputBlocked) {
+    setPrevHardInputReset(hardInputReset);
+    setPrevInputBlocked(inputBlocked);
+    if (hardInputReset) {
+      setTextBarOpen(false);
+      setTextValue("");
+      setTextComposing(false);
+      setPendingText(null);
+    } else if (inputBlocked) {
+      setTextComposing(false);
+      setPendingText(null);
+    }
+  } else if (
+    pendingText !== null &&
+    snapshot.lastTextAck &&
+    snapshot.lastTextAck.inputId === pendingText.inputId
+  ) {
+    const submittedText = pendingText.submittedText;
+    setPendingText(null);
+    if (snapshot.lastTextAck.accepted && textValue === submittedText && !textComposing) {
+      setTextValue("");
+    }
+  }
 
   const captureFrame = (frameUrl: string) => {
     const ext = snapshot.frameHeader?.codec === "png" ? "png" : "jpg";
@@ -1438,7 +1543,13 @@ function LiveSurfaceActivePanel({
       onKey={(key) => {
         connection.sendKey(key);
       }}
-      onSendText={(text, composing) => connection.sendText(text, composing)}
+      onSendText={(text, composing) => {
+        const inputId = connection.sendText(text, composing);
+        if (inputId) {
+          setPendingText({ inputId, submittedText: text });
+        }
+        return inputId;
+      }}
       onReconnect={onReconnect}
       onPowerOff={onPowerOff}
       onCapture={captureFrame}
@@ -1451,6 +1562,7 @@ function LiveSurfaceActivePanel({
       onTextBarOpenChange={setTextBarOpen}
       initialTextValue={textValue}
       onTextValueChange={setTextValue}
+      onTextCompositionChange={setTextComposing}
     />
   );
 }
