@@ -1476,9 +1476,20 @@ final class RemoteContinuityAdapterTests: XCTestCase {
         let startFinished = expectation(description: "startPathObserver returned")
         let callbackSnapshots = SnapshotBox()
 
-        DispatchQueue.global(qos: .userInitiated).async {
-            adapter.startPathObserver { received in
+        DispatchQueue.global(qos: .userInitiated).async { [weak adapter] in
+            guard let adapter else {
+                XCTFail("adapter deallocated before startPathObserver")
+                startFinished.fulfill()
+                callbackInvoked.fulfill()
+                return
+            }
+            adapter.startPathObserver { [weak adapter] received in
                 callbackSnapshots.append(received)
+                guard let adapter else {
+                    XCTFail("adapter deallocated during path observer callback")
+                    callbackInvoked.fulfill()
+                    return
+                }
                 let outcome = adapter.handleDisconnect(.transportLost, nowMs: 5_100)
                 XCTAssertEqual(outcome.reason, .transportLost)
                 XCTAssertTrue(outcome.preservesDeviceTrust)
@@ -1494,6 +1505,9 @@ final class RemoteContinuityAdapterTests: XCTestCase {
         XCTAssertTrue(adapter.stateMachine.isTrusted)
         XCTAssertEqual(adapter.stateMachine.physicalSocket, .lost)
         XCTAssertTrue(adapter.pathObserver.isMonitoring)
+        adapter.pathObserver.stop()
+        XCTAssertEqual(provider.stopCount, 1)
+        XCTAssertFalse(adapter.pathObserver.isMonitoring)
     }
 
     func testResumeWithTicketSerializesWithPermissionAndHostKeyEpochUpdates() throws {
@@ -4463,27 +4477,7 @@ final class RemoteContinuityAdapterTests: XCTestCase {
                     ssid: "Office",
                     verifiedHostKeyMatchesPin: true,
                     candidateAuthenticated: true,
-                    observedAtMs: 3_500
-                )
-            ),
-            .holdingCurrentRoute(reason: .candidateNotAuthenticated)
-        )
-        XCTAssertEqual(
-            handlePermAdapter.cutover(
-                to: .cellular,
-                candidateAuthenticated: true,
-                verifiedHostKeyMatchesPin: true,
-                nowMs: 4_000
-            ),
-            .holdingCurrentRoute(reason: .candidateNotAuthenticated)
-        )
-        XCTAssertEqual(
-            handlePermAdapter.evaluateLanCandidate(
-                LanCandidateEvaluation(
-                    ssid: "Office",
-                    verifiedHostKeyMatchesPin: true,
-                    candidateAuthenticated: true,
-                    observedAtMs: 4_500,
+                    observedAtMs: 3_500,
                     expectedHostKeyEpoch: 1,
                     expectedDeviceEpoch: 1,
                     expectedPermissionEpoch: 2,
@@ -4494,6 +4488,64 @@ final class RemoteContinuityAdapterTests: XCTestCase {
         )
         XCTAssertEqual(handlePermAdapter.routeController.activeRoute, .relay)
         XCTAssertEqual(handlePermAdapter.routeController.activeGeneration, 1)
+
+        let handlePermRejectAdapter = RemoteContinuityAdapter(
+            hostId: "host-drift",
+            deviceId: "dev-handle-perm-reject",
+            hostKeyEpoch: 1,
+            deviceEpoch: 1,
+            permissionEpoch: 1,
+            isEncryptedRemoteEnabled: true,
+            initialRoute: .relay,
+            initialGeneration: 1,
+            sessionEstablishedAtMs: 1_000
+        )
+        try handlePermRejectAdapter.pinStore.pinInitialHostKey(
+            hostId: "host-drift",
+            hostIdentityPublicKeyHex: Self.hex(keyV1.publicKey.x963Representation),
+            hostNoisePublicKeyHex: Self.hex(noiseV1),
+            hostKeyEpoch: 1
+        )
+        try handlePermRejectAdapter.activateInitialSession(
+            sessionId: "sess-handle-perm-reject",
+            candidateAuthenticated: true,
+            verifiedHostKeyMatchesPin: true
+        )
+        _ = handlePermRejectAdapter.evaluateLanCandidate(
+            LanCandidateEvaluation(
+                ssid: "Office",
+                verifiedHostKeyMatchesPin: true,
+                candidateAuthenticated: true,
+                observedAtMs: 1_000
+            )
+        )
+        handlePermRejectAdapter.handlePermissionChanged(
+            scope: .readonly,
+            permissionEpoch: 2,
+            allowedProjectIds: []
+        )
+        XCTAssertEqual(
+            handlePermRejectAdapter.evaluateLanCandidate(
+                LanCandidateEvaluation(
+                    ssid: "Office",
+                    verifiedHostKeyMatchesPin: true,
+                    candidateAuthenticated: true,
+                    observedAtMs: 3_500
+                )
+            ),
+            .holdingCurrentRoute(reason: .candidateNotAuthenticated)
+        )
+        XCTAssertEqual(
+            handlePermRejectAdapter.cutover(
+                to: .cellular,
+                candidateAuthenticated: true,
+                verifiedHostKeyMatchesPin: true,
+                nowMs: 4_000
+            ),
+            .holdingCurrentRoute(reason: .candidateNotAuthenticated)
+        )
+        XCTAssertEqual(handlePermRejectAdapter.routeController.activeRoute, .relay)
+        XCTAssertEqual(handlePermRejectAdapter.routeController.activeGeneration, 1)
 
         let validateWriteAdapter = RemoteContinuityAdapter(
             hostId: "host-drift",
@@ -4536,27 +4588,7 @@ final class RemoteContinuityAdapterTests: XCTestCase {
                     ssid: "Office",
                     verifiedHostKeyMatchesPin: true,
                     candidateAuthenticated: true,
-                    observedAtMs: 3_500
-                )
-            ),
-            .holdingCurrentRoute(reason: .candidateNotAuthenticated)
-        )
-        XCTAssertEqual(
-            validateWriteAdapter.cutover(
-                to: .cellular,
-                candidateAuthenticated: true,
-                verifiedHostKeyMatchesPin: true,
-                nowMs: 4_000
-            ),
-            .holdingCurrentRoute(reason: .candidateNotAuthenticated)
-        )
-        XCTAssertEqual(
-            validateWriteAdapter.evaluateLanCandidate(
-                LanCandidateEvaluation(
-                    ssid: "Office",
-                    verifiedHostKeyMatchesPin: true,
-                    candidateAuthenticated: true,
-                    observedAtMs: 4_500,
+                    observedAtMs: 3_500,
                     expectedHostKeyEpoch: 1,
                     expectedDeviceEpoch: 1,
                     expectedPermissionEpoch: 2,
@@ -4567,6 +4599,63 @@ final class RemoteContinuityAdapterTests: XCTestCase {
         )
         XCTAssertEqual(validateWriteAdapter.routeController.activeRoute, .relay)
         XCTAssertEqual(validateWriteAdapter.routeController.activeGeneration, 1)
+
+        let validateWriteRejectAdapter = RemoteContinuityAdapter(
+            hostId: "host-drift",
+            deviceId: "dev-vw-reject",
+            hostKeyEpoch: 1,
+            deviceEpoch: 1,
+            permissionEpoch: 1,
+            isEncryptedRemoteEnabled: true,
+            initialRoute: .relay,
+            initialGeneration: 1,
+            sessionEstablishedAtMs: 1_000
+        )
+        try validateWriteRejectAdapter.pinStore.pinInitialHostKey(
+            hostId: "host-drift",
+            hostIdentityPublicKeyHex: Self.hex(keyV1.publicKey.x963Representation),
+            hostNoisePublicKeyHex: Self.hex(noiseV1),
+            hostKeyEpoch: 1
+        )
+        try validateWriteRejectAdapter.activateInitialSession(
+            sessionId: "sess-vw-reject",
+            candidateAuthenticated: true,
+            verifiedHostKeyMatchesPin: true
+        )
+        _ = validateWriteRejectAdapter.evaluateLanCandidate(
+            LanCandidateEvaluation(
+                ssid: "Office",
+                verifiedHostKeyMatchesPin: true,
+                candidateAuthenticated: true,
+                observedAtMs: 1_000
+            )
+        )
+        validateWriteRejectAdapter.stateMachine.updatePermissionEpoch(2)
+        XCTAssertThrowsError(try validateWriteRejectAdapter.validateWrite(generation: 1)) { error in
+            XCTAssertEqual(error as? RouteWriteError, .routeRejected(reason: .candidateNotAuthenticated))
+        }
+        XCTAssertEqual(
+            validateWriteRejectAdapter.evaluateLanCandidate(
+                LanCandidateEvaluation(
+                    ssid: "Office",
+                    verifiedHostKeyMatchesPin: true,
+                    candidateAuthenticated: true,
+                    observedAtMs: 3_500
+                )
+            ),
+            .holdingCurrentRoute(reason: .candidateNotAuthenticated)
+        )
+        XCTAssertEqual(
+            validateWriteRejectAdapter.cutover(
+                to: .cellular,
+                candidateAuthenticated: true,
+                verifiedHostKeyMatchesPin: true,
+                nowMs: 4_000
+            ),
+            .holdingCurrentRoute(reason: .candidateNotAuthenticated)
+        )
+        XCTAssertEqual(validateWriteRejectAdapter.routeController.activeRoute, .relay)
+        XCTAssertEqual(validateWriteRejectAdapter.routeController.activeGeneration, 1)
 
         let vwPinDriftAdapter = RemoteContinuityAdapter(
             hostId: "host-drift",
@@ -5244,5 +5333,112 @@ final class RemoteContinuityAdapterTests: XCTestCase {
         XCTAssertThrowsError(try adapter.validateWrite(generation: 2)) { error in
             XCTAssertEqual(error as? RouteWriteError, .zeroRttNotAllowed)
         }
+    }
+
+    func testDisconnectTicketGeneratorCutoverToNewGenerationPreservesConnectedSocketAndIssuesNoTicket() throws {
+        final class CutoverBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private weak var adapter: RemoteContinuityAdapter?
+            private var cutoverDecision: RoutePromotionDecision?
+            private var outcome: RemoteDisconnectOutcome?
+
+            func set(_ adapter: RemoteContinuityAdapter) {
+                lock.lock()
+                self.adapter = adapter
+                lock.unlock()
+            }
+
+            func get() -> RemoteContinuityAdapter? {
+                lock.lock()
+                defer { lock.unlock() }
+                return adapter
+            }
+
+            func setCutoverDecision(_ decision: RoutePromotionDecision?) {
+                lock.lock()
+                self.cutoverDecision = decision
+                lock.unlock()
+            }
+
+            var recordedCutoverDecision: RoutePromotionDecision? {
+                lock.lock()
+                defer { lock.unlock() }
+                return cutoverDecision
+            }
+
+            func setOutcome(_ outcome: RemoteDisconnectOutcome) {
+                lock.lock()
+                self.outcome = outcome
+                lock.unlock()
+            }
+
+            var recordedOutcome: RemoteDisconnectOutcome? {
+                lock.lock()
+                defer { lock.unlock() }
+                return outcome
+            }
+        }
+
+        let keyV1 = P256.Signing.PrivateKey()
+        let noiseV1 = Self.sampleNoiseKey(fill: 0xe1)
+        let box = CutoverBox()
+        let adapter = RemoteContinuityAdapter(
+            hostId: "host-cutover-ticket",
+            deviceId: "dev-cutover-ticket",
+            hostKeyEpoch: 1,
+            deviceEpoch: 1,
+            permissionEpoch: 1,
+            isEncryptedRemoteEnabled: true,
+            initialRoute: .relay,
+            initialGeneration: 1,
+            sessionEstablishedAtMs: 1_000,
+            ticketIdGenerator: {
+                let decision = box.get()?.cutover(
+                    to: .cellular,
+                    candidateAuthenticated: true,
+                    verifiedHostKeyMatchesPin: true,
+                    nowMs: 1_500
+                )
+                box.setCutoverDecision(decision)
+                return "stale-cutover-ticket-1"
+            }
+        )
+        box.set(adapter)
+        try adapter.pinStore.pinInitialHostKey(
+            hostId: "host-cutover-ticket",
+            hostIdentityPublicKeyHex: Self.hex(keyV1.publicKey.x963Representation),
+            hostNoisePublicKeyHex: Self.hex(noiseV1),
+            hostKeyEpoch: 1
+        )
+        try adapter.activateInitialSession(
+            sessionId: "sess-cutover-ticket",
+            candidateAuthenticated: true,
+            verifiedHostKeyMatchesPin: true
+        )
+        let initialTransportEpoch = adapter.stateMachine.transportEpoch
+
+        let done = expectation(description: "handleDisconnect with cutover ticketIdGenerator completed")
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.setOutcome(adapter.handleDisconnect(.transportLost, nowMs: 2_000))
+            done.fulfill()
+        }
+
+        let waiterResult = XCTWaiter.wait(for: [done], timeout: 5.0)
+        guard waiterResult == .completed else {
+            XCTFail("handleDisconnect with cutover ticketIdGenerator timed out (\(waiterResult))")
+            return
+        }
+        XCTAssertEqual(box.recordedCutoverDecision, .cutoverToCellular(generation: 2))
+        let outcome = try XCTUnwrap(box.recordedOutcome)
+        XCTAssertTrue(outcome.preservesDeviceTrust)
+        XCTAssertFalse(outcome.shouldScheduleBoundedResume)
+        XCTAssertNil(outcome.resumeTicket)
+        XCTAssertEqual(adapter.resumeTicketStore.activeTicketCount, 0)
+        XCTAssertEqual(adapter.routeController.activeRoute, .cellular)
+        XCTAssertEqual(adapter.routeController.activeGeneration, 2)
+        XCTAssertEqual(adapter.stateMachine.physicalSocket, .connected(generation: 2, route: .cellular))
+        XCTAssertEqual(adapter.stateMachine.logicalSession, .active(sessionId: "sess-cutover-ticket"))
+        XCTAssertEqual(adapter.stateMachine.transportEpoch, initialTransportEpoch)
+        XCTAssertNoThrow(try adapter.validateWrite(generation: 2))
     }
 }

@@ -716,6 +716,7 @@ public final class RemoteContinuityStateMachine: @unchecked Sendable {
         let hostKeyEpoch: UInt64
         let deviceEpoch: UInt64
         let transportEpoch: UInt64
+        let physicalSocket: PhysicalSocketState
     }
 
     fileprivate func transportLostPreSnapshotLocked() -> TransportLostPreSnapshot? {
@@ -727,7 +728,8 @@ public final class RemoteContinuityStateMachine: @unchecked Sendable {
             deviceId: deviceId,
             hostKeyEpoch: hostKeyEpoch,
             deviceEpoch: deviceEpoch,
-            transportEpoch: _transportEpoch
+            transportEpoch: _transportEpoch,
+            physicalSocket: _physicalSocket
         )
     }
 
@@ -777,7 +779,8 @@ public final class RemoteContinuityStateMachine: @unchecked Sendable {
               deviceId == preSnapshot.deviceId,
               hostKeyEpoch == preSnapshot.hostKeyEpoch,
               currentDeviceEpoch == preSnapshot.deviceEpoch,
-              _transportEpoch == preSnapshot.transportEpoch else {
+              _transportEpoch == preSnapshot.transportEpoch,
+              _physicalSocket == preSnapshot.physicalSocket else {
             return (driftedTransportLostOutcomeLocked(), false)
         }
         incrementTransportEpochLocked()
