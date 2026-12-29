@@ -3070,6 +3070,13 @@ const groups = {
         eq(document.querySelector(".mid > .head h1").innerText === "마을 이야기 영상", "마을 이야기 영상 target wrong");
         HD.go("bots"); draw(); HD.go("bot1", "law"); draw();
         eq(document.querySelector(".mid > .head h1").innerText === "동의 확인 봇", "동의 확인 봇 target wrong");
+        const lawState = () => document.querySelector('[data-a="botPause:law"]');
+        eq(lawState().innerText.includes("다시 켜기"), "동의 확인 봇 초기 상태");
+        lawState().click();
+        HD.back(); draw();
+        eq(!document.querySelector(".f").innerText.includes("동의 확인 봇이 멈췄어요"), "재개 후 이전 안내 노출");
+        HD.go("bot1", "law"); draw();
+        eq(lawState().innerText.includes("새 요청 받는 중"), "재진입 시 봇 상태 변경");
         HD.go("review"); draw(); HD.go("pr1", "479"); draw();
         eq(document.querySelector(".mid > .head h1").innerText === "PR #479" && document.querySelector(".f").innerText.includes("날짜 표시"), "PR #479 target wrong");
         HD.go("dev"); draw(); HD.go("st_pair", "dev"); draw();

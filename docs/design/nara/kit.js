@@ -1,5 +1,6 @@
 const PK=['out','todo','diff','links','files','live','side','sent','cal','num','hist','info']
-const Z={v:{},al:null,VS:[]}
+const botDefaults=()=>({'botPause/law':true})
+const Z={v:botDefaults(),al:null,VS:[]}
 const esh=x=>String(x).replace(/"/g,'&quot;')
 const esq=x=>esh(String(x).replace(/&/g,'&amp;').replace(/</g,'&lt;'))
 const reg=o=>Z.VS.push(o)-1
