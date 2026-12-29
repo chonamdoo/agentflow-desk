@@ -374,13 +374,7 @@ pub async fn try_handle_batch2(
         || trimmed == "/qa-node/status"
         || trimmed == "/qa-node/leases"
         || trimmed.starts_with("/qa-node/leases/")
-        || (trimmed == "/qa-node/heartbeat"
-            && matches!(
-                ctx.ingress_mode,
-                crate::auth::IngressMode::EncryptedRemote { .. }
-            )
-            && serde_json::from_slice::<serde_json::Value>(ctx.body)
-                .is_ok_and(|body| body.get("online").is_some()))
+        || (trimmed == "/qa-node/heartbeat" && crate::remote_work::is_qa_worker_heartbeat(ctx))
     {
         return crate::remote_work::handle(method, trimmed, ctx).await;
     }

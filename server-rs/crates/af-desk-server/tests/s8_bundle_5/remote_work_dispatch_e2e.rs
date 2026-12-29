@@ -453,12 +453,28 @@ async fn remote_work_dispatch_two_devices_success_failure_expiry_and_recovery() 
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"]["code"], "worker_offline");
 
+    for invalid in [
+        json!({"online": null}),
+        json!({"online": true, "leaseId": "mixed"}),
+    ] {
+        let (status, body) = remote_http(
+            &state,
+            &qa_sess,
+            Method::POST,
+            "/api/qa-node/heartbeat",
+            Some(&invalid),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "invalid_heartbeat");
+    }
+
     let (status, _) = remote_http(
         &state,
         &qa_sess,
         Method::POST,
         "/api/qa-node/heartbeat",
-        Some(&json!({ "online": true })),
+        Some(&json!({})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
