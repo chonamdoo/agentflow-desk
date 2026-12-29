@@ -6,6 +6,7 @@ import SwiftUI
 enum DeskPreference: String, CaseIterable, Identifiable {
     case general = "일반"
     case notifications = "알림과 음성"
+    case privacy = "개인정보 · 기기 권한"
     case shortcuts = "단축키"
     case accounts = "모델 · 계정"
     case codeReview = "코드 리뷰"
@@ -31,7 +32,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
 
     var group: Group {
         switch self {
-        case .general, .notifications, .shortcuts: .personal
+        case .general, .notifications, .privacy, .shortcuts: .personal
         case .accounts, .codeReview, .approvedMemory, .personalDevice, .images, .permissions, .bots, .connectors, .flow: .workspace
         case .usage, .device, .diagnostics, .about: .system
         }
@@ -41,6 +42,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         switch self {
         case .general: "테마 · 표시 언어 · 후속 제안"
         case .notifications: "알림 권한 · 조용한 시간 · 음성 입력"
+        case .privacy: "권한 상태 · 진단 미리보기 · 검색 범위 · 사용 통계"
         case .shortcuts: "키보드로 검색하고 닫기"
         case .accounts: "역할별 기본 모델 · 구독 · 대체 계정"
         case .codeReview: "병렬 리뷰 · 리뷰어 슬롯 · 정족수 · 대체 순서"
@@ -62,6 +64,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         switch self {
         case .general: "slider.horizontal.3"
         case .notifications: "bell"
+        case .privacy: "hand.raised"
         case .shortcuts: "keyboard"
         case .accounts: "person.crop.circle"
         case .codeReview: "chevron.left.forwardslash.chevron.right"
@@ -83,6 +86,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         switch self {
         case .general: "화면과 언어 화면 언어 테마"
         case .notifications: "알림 말하기 음성"
+        case .privacy: "개인정보 기기 권한 진단 미리보기 사용 통계 검색 범위"
         case .shortcuts: "단축키 키보드"
         case .accounts: "모델 계정 기본 모델"
         case .codeReview: "코드 리뷰 병렬 리뷰"
@@ -407,6 +411,7 @@ struct SettingsHub: View {
                             rows: [
                                 ("화면과 언어", currentAppearanceSummary, "slider.horizontal.3", { select(.general) }),
                                 ("알림 · 말하기", DeskPreference.notifications.detail, "bell", { select(.notifications) }),
+                                (DeskPreference.privacy.rawValue, DeskPreference.privacy.detail, DeskPreference.privacy.symbolName, { select(.privacy) }),
                                 (DeskPreference.shortcuts.rawValue, DeskPreference.shortcuts.detail, DeskPreference.shortcuts.symbolName, { select(.shortcuts) })
                             ],
                             palette: palette
@@ -675,6 +680,8 @@ struct PreferenceControls: View {
         case .notifications:
             Button("알림 내역") { router.push(.notifications) }
             Text("음성 입력은 대화 입력창의 마이크에서 시작합니다. 마이크와 음성 인식 권한은 기기 설정에서 바꿀 수 있습니다.").font(.footnote)
+        case .privacy:
+            SettingsPrivacyView(connection: connection, router: router)
         case .shortcuts:
             KeyValueCard(rows: [("전체 검색", "⌘ K"), ("검색 결과가 한 개일 때 선택", "Return"), ("검색 닫기", "Esc")])
         case .images:

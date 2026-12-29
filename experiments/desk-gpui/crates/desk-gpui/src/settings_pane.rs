@@ -17,11 +17,11 @@ use desk_protocol::{
     GitHubConnectionResponse, IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT,
     IDLE_COMPACTION_MIN_USED_PERCENT_CEILING, IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR,
     ImageEnginesResponse, ImageTestResponse, MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest,
-    NetworkSettingsResponse, Project, ProjectPatchResult, ProjectSettingsPatch,
-    ProviderAccountWithStatus, ProviderInfo, RESPONSE_STYLE_PRESETS, RateLimitWindow, RemoteDevice,
-    ResponseStyleSettings, SecretsListResponse, SettingsDocument, TokenSaverLevel,
-    UpdateAfReviewFloorRequest, UpdateAfReviewPolicyRequest, UpdateMode, UpdateNotesResponse,
-    UpdateStatusResponse, VoiceInventoryResponse, is_valid_http_endpoint_host,
+    NetworkSettingsResponse, PermissionProbeState, Project, ProjectPatchResult,
+    ProjectSettingsPatch, ProviderAccountWithStatus, ProviderInfo, RESPONSE_STYLE_PRESETS,
+    RateLimitWindow, RemoteDevice, ResponseStyleSettings, SecretsListResponse, SettingsDocument,
+    TokenSaverLevel, UpdateAfReviewFloorRequest, UpdateAfReviewPolicyRequest, UpdateMode,
+    UpdateNotesResponse, UpdateStatusResponse, VoiceInventoryResponse, is_valid_http_endpoint_host,
     validate_network_password, validate_secret_key,
 };
 use gpui::{
@@ -61,6 +61,8 @@ use crate::ui_components::{
 
 #[path = "settings_auto_context.rs"]
 pub(crate) mod settings_auto_context;
+#[path = "settings_privacy.rs"]
+mod settings_privacy;
 #[path = "settings_reply_style.rs"]
 mod settings_reply_style;
 
@@ -1022,17 +1024,21 @@ pub(crate) const COMPUTER_ADHOC_SIGNING_NOTICE: &str = "개발 빌드(임시 서
 pub(crate) const COMPUTER_ADHOC_SIGNING_NOTICE_EN: &str = "This is a development build with ad-hoc signing, so permissions reset every time it is rebuilt. If they were reset, remove Nara in System Settings and allow it again. With ad-hoc signing, a bot's computer control connection can be refused even after you allow permissions again, so rebuild with a proper signature.";
 
 pub(crate) fn computer_permission_badge(
-    granted: bool,
+    state: PermissionProbeState,
     lang: NaraDisplayLang,
 ) -> (&'static str, &'static str, StatusTone) {
-    if granted {
-        ("✓", lang.text("허용됨", "Allowed"), StatusTone::Done)
-    } else {
-        (
+    match state {
+        PermissionProbeState::Granted => ("✓", lang.text("허용됨", "Allowed"), StatusTone::Done),
+        PermissionProbeState::Denied => (
             "◉",
             lang.text("권한 필요", "Permission needed"),
             StatusTone::Needs,
-        )
+        ),
+        PermissionProbeState::Unverifiable => (
+            "?",
+            lang.text("확인할 수 없음", "Unverifiable"),
+            StatusTone::Idle,
+        ),
     }
 }
 
@@ -1355,6 +1361,7 @@ pub struct SettingsPane {
     pub capabilities: Option<Capabilities>,
     pub computer_status: Option<ComputerStatusDto>,
     pub computer_feedback: Option<(String, bool)>,
+    pub(crate) privacy_state: settings_privacy::PrivacySettingsState,
     pub secrets: SecretsListResponse,
     pub updates: Option<UpdateStatusResponse>,
     pub update_notes: Option<UpdateNotesResponse>,
@@ -1437,6 +1444,7 @@ impl SettingsPane {
             capabilities: None,
             computer_status: None,
             computer_feedback: None,
+            privacy_state: settings_privacy::PrivacySettingsState::default(),
             secrets: SecretsListResponse::default(),
             updates: None,
             update_notes: None,
@@ -3797,58 +3805,58 @@ impl SettingsPane {
             Some(UiCopyKey::SettingsComputerControlDesc.text(lang_mode)),
         );
 
-        let (ax_badge, sr_badge, helper_badge, helper_help, session_locked) = if let Some(status) =
-            &self.computer_status
-        {
-            let (ax_g, ax_l, ax_t) = computer_permission_badge(status.accessibility_granted, lang);
-            let (sr_g, sr_l, sr_t) =
-                computer_permission_badge(status.screen_recording_granted, lang);
-            let (hlp_g, hlp_l, hlp_t) = computer_helper_badge(status.helper_available, lang);
-            let help = if status.helper_available {
-                lang.text(
-                    "로컬 컴퓨터 제어 헬퍼가 준비되었습니다.",
-                    "The local computer control helper is ready.",
+        let (ax_badge, sr_badge, helper_badge, helper_help, session_locked) =
+            if let Some(status) = &self.computer_status {
+                let (ax_g, ax_l, ax_t) =
+                    computer_permission_badge(status.effective_accessibility_state(), lang);
+                let (sr_g, sr_l, sr_t) =
+                    computer_permission_badge(status.effective_screen_recording_state(), lang);
+                let (hlp_g, hlp_l, hlp_t) = computer_helper_badge(status.helper_available, lang);
+                let help = if status.helper_available {
+                    lang.text(
+                        "로컬 컴퓨터 제어 헬퍼가 준비되었습니다.",
+                        "The local computer control helper is ready.",
+                    )
+                } else {
+                    lang.text(
+                        "앱 번들에 컴퓨터 제어 헬퍼가 설치되어 있지 않습니다.",
+                        "The computer control helper isn't installed in the app bundle.",
+                    )
+                };
+                (
+                    status_pill(palette, ax_g, ax_l, ax_t),
+                    status_pill(palette, sr_g, sr_l, sr_t),
+                    status_pill(palette, hlp_g, hlp_l, hlp_t),
+                    help,
+                    status.session_locked,
                 )
             } else {
-                lang.text(
-                    "앱 번들에 컴퓨터 제어 헬퍼가 설치되어 있지 않습니다.",
-                    "The computer control helper isn't installed in the app bundle.",
+                (
+                    status_pill(
+                        palette,
+                        "•",
+                        lang.text("확인 중", "Checking"),
+                        StatusTone::Idle,
+                    ),
+                    status_pill(
+                        palette,
+                        "•",
+                        lang.text("확인 중", "Checking"),
+                        StatusTone::Idle,
+                    ),
+                    status_pill(
+                        palette,
+                        "•",
+                        lang.text("확인 중", "Checking"),
+                        StatusTone::Idle,
+                    ),
+                    lang.text(
+                        "헬퍼 연결 상태를 확인하고 있습니다.",
+                        "Checking the helper connection.",
+                    ),
+                    false,
                 )
             };
-            (
-                status_pill(palette, ax_g, ax_l, ax_t),
-                status_pill(palette, sr_g, sr_l, sr_t),
-                status_pill(palette, hlp_g, hlp_l, hlp_t),
-                help,
-                status.session_locked,
-            )
-        } else {
-            (
-                status_pill(
-                    palette,
-                    "•",
-                    lang.text("확인 중", "Checking"),
-                    StatusTone::Idle,
-                ),
-                status_pill(
-                    palette,
-                    "•",
-                    lang.text("확인 중", "Checking"),
-                    StatusTone::Idle,
-                ),
-                status_pill(
-                    palette,
-                    "•",
-                    lang.text("확인 중", "Checking"),
-                    StatusTone::Idle,
-                ),
-                lang.text(
-                    "헬퍼 연결 상태를 확인하고 있습니다.",
-                    "Checking the helper connection.",
-                ),
-                false,
-            )
-        };
 
         let helper_pills = div()
             .flex_shrink_0()
@@ -4413,6 +4421,7 @@ this.spawn_computer_action(cx, async move {
             }
         }
         col = col.child(self.render_computer_control_card(palette, cx));
+        col = col.child(self.render_privacy_settings_card(palette, cx));
 
         let followups_enabled = self.settings.followups.enabled;
         let followups_send = self.settings.followups.send_on_click;
@@ -8618,6 +8627,9 @@ pub fn measure_settings_pane_layout_in_window(
             ),
             accessibility_granted: true,
             screen_recording_granted: false,
+            permissions_verified: true,
+            accessibility_state: PermissionProbeState::Granted,
+            screen_recording_state: PermissionProbeState::Denied,
             session_locked: true,
             signing: None,
             active_sessions: Vec::new(),
@@ -9492,12 +9504,25 @@ mod tests {
     #[test]
     fn computer_control_badges_and_feedback_sanitization() {
         assert_eq!(
-            computer_permission_badge(true, crate::ui_components::nara::NaraDisplayLang::Ko),
+            computer_permission_badge(
+                PermissionProbeState::Granted,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             ("✓", "허용됨", StatusTone::Done)
         );
         assert_eq!(
-            computer_permission_badge(false, crate::ui_components::nara::NaraDisplayLang::Ko),
+            computer_permission_badge(
+                PermissionProbeState::Denied,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             ("◉", "권한 필요", StatusTone::Needs)
+        );
+        assert_eq!(
+            computer_permission_badge(
+                PermissionProbeState::Unverifiable,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
+            ("?", "확인할 수 없음", StatusTone::Idle)
         );
         assert_eq!(
             computer_helper_badge(true, crate::ui_components::nara::NaraDisplayLang::Ko),

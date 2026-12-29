@@ -198,7 +198,7 @@ pub use computer::{
     ActiveComputerSessionDto, BotComputerEventStream, BotComputerStreamEvent,
     ComputerHelperSigning, ComputerStatusDto, ComputerStopResponse, ComputerTakeoverRequest,
     ComputerTakeoverResponse, OpenComputerPermissionsRequest, OpenComputerPermissionsResponse,
-    ResetComputerPermissionsRequest, ResetComputerPermissionsResponse,
+    PermissionProbeState, ResetComputerPermissionsRequest, ResetComputerPermissionsResponse,
 };
 pub use config::{AuthCredential, DeskConfig, SessionGate};
 pub use connections::{

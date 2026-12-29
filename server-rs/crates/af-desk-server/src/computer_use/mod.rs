@@ -37,8 +37,8 @@ use crate::computer_use::helper_client::{
 use crate::computer_use::protocol::{
     AxNodeSnapshot, ComputerActionRequest, ComputerActionResponse, ComputerStatusResponse,
     ComputerStopResponse, ComputerTakeoverResponse, OpenPermissionsResponse, PermissionPane,
-    PermissionResetScope, ResetPermissionsResponse, TakeoverMode, extract_bundle_id,
-    is_read_computer_method, is_supported_computer_method,
+    PermissionProbeState, PermissionResetScope, ResetPermissionsResponse, TakeoverMode,
+    extract_bundle_id, is_read_computer_method, is_supported_computer_method,
 };
 use crate::computer_use::safety::validate_action_safety;
 use crate::computer_use::takeover::{
@@ -458,34 +458,51 @@ impl ComputerUseManager {
         let helper_available = helper_bin.is_some();
         let helper_path = helper_bin.as_ref().map(|p| p.to_string_lossy().to_string());
 
-        let (platform, accessibility_granted, screen_recording_granted, session_locked, signing) =
-            if let Some(ref bin) = helper_bin {
-                if let Some(probe) = probe_helper_permissions(bin).await {
-                    (
-                        probe.platform,
-                        probe.accessibility,
-                        probe.screen_recording,
-                        probe.session_locked,
-                        probe.signing,
-                    )
-                } else {
-                    (
-                        current_platform_name().to_string(),
-                        false,
-                        false,
-                        false,
-                        None,
-                    )
-                }
+        let (
+            platform,
+            accessibility_granted,
+            screen_recording_granted,
+            permissions_verified,
+            accessibility_state,
+            screen_recording_state,
+            session_locked,
+            signing,
+        ) = if let Some(ref bin) = helper_bin {
+            if let Some(probe) = probe_helper_permissions(bin).await {
+                (
+                    probe.platform,
+                    probe.accessibility,
+                    probe.screen_recording,
+                    true,
+                    PermissionProbeState::from_probe(probe.accessibility),
+                    PermissionProbeState::from_probe(probe.screen_recording),
+                    probe.session_locked,
+                    probe.signing,
+                )
             } else {
                 (
                     current_platform_name().to_string(),
                     false,
                     false,
                     false,
+                    PermissionProbeState::Unverifiable,
+                    PermissionProbeState::Unverifiable,
+                    false,
                     None,
                 )
-            };
+            }
+        } else {
+            (
+                current_platform_name().to_string(),
+                false,
+                false,
+                false,
+                PermissionProbeState::Unverifiable,
+                PermissionProbeState::Unverifiable,
+                false,
+                None,
+            )
+        };
 
         let mut active_sessions = self
             .takeover
@@ -512,6 +529,9 @@ impl ComputerUseManager {
             helper_path,
             accessibility_granted,
             screen_recording_granted,
+            permissions_verified,
+            accessibility_state,
+            screen_recording_state,
             session_locked,
             signing,
             active_sessions,
@@ -1743,6 +1763,7 @@ if __name__ == "__main__":
 
 #[cfg(test)]
 mod tests {
+    use super::PermissionProbeState;
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -1944,12 +1965,72 @@ mod tests {
             assert!(status.screen_recording_granted, "{label}");
             assert!(!status.accessibility_granted, "{label}");
             assert_eq!(status.signing, expected, "{label}");
+            assert!(status.permissions_verified, "{label}");
+            assert_eq!(
+                status.accessibility_state,
+                PermissionProbeState::Denied,
+                "{label}"
+            );
+            assert_eq!(
+                status.screen_recording_state,
+                PermissionProbeState::Granted,
+                "{label}"
+            );
             let wire = serde_json::to_value(&status).expect("encode status");
+            assert_eq!(wire["permissionsVerified"], json!(true), "{label}");
+            assert_eq!(wire["accessibilityState"], json!("denied"), "{label}");
+            assert_eq!(wire["screenRecordingState"], json!("granted"), "{label}");
             match expected_wire {
                 Some(value) => assert_eq!(wire["signing"], json!(value), "{label}"),
                 None => assert!(wire.get("signing").is_none(), "{label}: {wire}"),
             }
         }
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_marks_permissions_unverifiable_when_helper_missing_or_probe_fails() {
+        let temp = unique_temp_dir("permission-unverifiable");
+        let db = open_test_db(&temp);
+
+        let missing_mgr = ComputerUseManager::with_test_helper(
+            temp.join("missing-helper"),
+            Duration::from_secs(3),
+        );
+        let missing = missing_mgr
+            .status(&db, RecallProjectScope::Unrestricted)
+            .await
+            .expect("missing helper status");
+        assert!(!missing.helper_available);
+        assert!(!missing.permissions_verified);
+        assert_eq!(
+            missing.accessibility_state,
+            PermissionProbeState::Unverifiable
+        );
+        assert_eq!(
+            missing.screen_recording_state,
+            PermissionProbeState::Unverifiable
+        );
+        let missing_wire = serde_json::to_value(&missing).expect("encode missing");
+        assert_eq!(missing_wire["permissionsVerified"], json!(false));
+        assert_eq!(missing_wire["accessibilityState"], json!("unverifiable"));
+        assert_eq!(missing_wire["screenRecordingState"], json!("unverifiable"));
+
+        let bad_helper = write_status_only_helper(&temp, "bad-json", "not-json");
+        let bad_mgr = ComputerUseManager::with_test_helper(bad_helper, Duration::from_secs(3));
+        let bad = bad_mgr
+            .status(&db, RecallProjectScope::Unrestricted)
+            .await
+            .expect("bad probe status");
+        assert!(bad.helper_available);
+        assert!(!bad.permissions_verified);
+        assert_eq!(bad.accessibility_state, PermissionProbeState::Unverifiable);
+        assert_eq!(
+            bad.screen_recording_state,
+            PermissionProbeState::Unverifiable
+        );
+
         let _ = fs::remove_dir_all(&temp);
     }
 

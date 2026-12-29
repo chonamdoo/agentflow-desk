@@ -46,6 +46,7 @@ import { AutonomySettings } from "@/components/settings/autonomy-settings";
 import { BotBackupsSettings } from "@/components/settings/bot-backups";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
 import { McpRemoteRegistryHostsSettings } from "@/components/settings/mcp-remote-registry-hosts-settings";
+import { PrivacySettings } from "@/components/settings/privacy-settings";
 import { RealtimeDiagnosticsSection } from "@/components/settings/realtime-diagnostics";
 import { RunnerDiagnosticsSection } from "@/components/settings/runner-diagnostics";
 import {
@@ -272,6 +273,16 @@ const SECTIONS: SettingsSectionDef[] = [
     keywords: "단축키 키보드 핫키 shortcuts keyboard hotkeys",
     icon: Keyboard,
     render: () => <SettingsShortcuts />,
+  },
+  {
+    id: "privacy",
+    group: "personal",
+    labelKey: "settings.nav.privacy",
+    descKey: "settings.desc.privacy",
+    keywords:
+      "개인정보 기기 권한 브라우저 권한 진단 미리보기 사용 통계 검색 범위 privacy permissions diagnostics telemetry search scope",
+    icon: ShieldCheck,
+    render: () => <PrivacySettings />,
   },
   {
     id: "connections",
