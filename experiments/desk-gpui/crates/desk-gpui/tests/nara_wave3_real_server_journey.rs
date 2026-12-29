@@ -1084,14 +1084,510 @@ pub fn run() {
                         "unscrolled short real pinned session unexpectedly rendered thread-top-fade"
                     );
                 }
+
+                let (orig_host_resources, orig_host_menu_open) = app
+                    .read_with(cx, |app, _| {
+                        (
+                            app.surface_state.host_resources.clone(),
+                            app.surface_state.host_alert_menu_open,
+                        )
+                    })
+                    .expect("save host resources state");
+                let host_cases = vec![
+                    (
+                        "cpu-collapsed",
+                        1440.0_f32,
+                        false,
+                        crate::ui_components::nara::HostResourcesSnapshot {
+                            host_name: Some("작업실".to_string()),
+                            cpu_busy_ratio: Some(0.94),
+                            overloaded: true,
+                            pressure_kind: Some(crate::ui_components::nara::HostPressureKind::Cpu),
+                            memory_total_bytes: None,
+                            memory_used_bytes: None,
+                            disk_free_bytes: None,
+                            disk_low: false,
+                            waiting_tasks_count: Some(2),
+                        },
+                        true,
+                        false,
+                        Some(46.0_f32),
+                        false,
+                    ),
+                    (
+                        "cpu-expanded",
+                        1440.0_f32,
+                        true,
+                        crate::ui_components::nara::HostResourcesSnapshot {
+                            host_name: Some("작업실".to_string()),
+                            cpu_busy_ratio: Some(0.94),
+                            overloaded: true,
+                            pressure_kind: Some(crate::ui_components::nara::HostPressureKind::Cpu),
+                            memory_total_bytes: None,
+                            memory_used_bytes: None,
+                            disk_free_bytes: None,
+                            disk_low: false,
+                            waiting_tasks_count: Some(2),
+                        },
+                        true,
+                        true,
+                        None,
+                        false,
+                    ),
+                    (
+                        "disk-collapsed",
+                        1440.0_f32,
+                        false,
+                        crate::ui_components::nara::HostResourcesSnapshot {
+                            host_name: Some("작업실".to_string()),
+                            cpu_busy_ratio: None,
+                            overloaded: false,
+                            pressure_kind: Some(crate::ui_components::nara::HostPressureKind::Disk),
+                            memory_total_bytes: None,
+                            memory_used_bytes: None,
+                            disk_free_bytes: Some(4_200_000_000),
+                            disk_low: true,
+                            waiting_tasks_count: None,
+                        },
+                        true,
+                        false,
+                        Some(46.0_f32),
+                        false,
+                    ),
+                    (
+                        "cpu-disk-collapsed",
+                        1440.0_f32,
+                        false,
+                        crate::ui_components::nara::HostResourcesSnapshot {
+                            host_name: Some("작업실".to_string()),
+                            cpu_busy_ratio: Some(0.94),
+                            overloaded: true,
+                            pressure_kind: Some(crate::ui_components::nara::HostPressureKind::Cpu),
+                            memory_total_bytes: None,
+                            memory_used_bytes: None,
+                            disk_free_bytes: Some(4_200_000_000),
+                            disk_low: true,
+                            waiting_tasks_count: Some(2),
+                        },
+                        true,
+                        false,
+                        Some(46.0_f32),
+                        false,
+                    ),
+                    (
+                        "cpu-disk-expanded",
+                        1440.0_f32,
+                        true,
+                        crate::ui_components::nara::HostResourcesSnapshot {
+                            host_name: Some("작업실".to_string()),
+                            cpu_busy_ratio: Some(0.94),
+                            overloaded: true,
+                            pressure_kind: Some(crate::ui_components::nara::HostPressureKind::Cpu),
+                            memory_total_bytes: None,
+                            memory_used_bytes: None,
+                            disk_free_bytes: Some(4_200_000_000),
+                            disk_low: true,
+                            waiting_tasks_count: Some(2),
+                        },
+                        true,
+                        true,
+                        None,
+                        false,
+                    ),
+                    (
+                        "memory-collapsed",
+                        1440.0_f32,
+                        false,
+                        crate::ui_components::nara::HostResourcesSnapshot {
+                            host_name: Some("작업실".to_string()),
+                            cpu_busy_ratio: None,
+                            overloaded: false,
+                            pressure_kind: Some(
+                                crate::ui_components::nara::HostPressureKind::Memory,
+                            ),
+                            memory_total_bytes: Some(32 * 1024_u64.pow(3)),
+                            memory_used_bytes: Some(30 * 1024_u64.pow(3)),
+                            disk_free_bytes: None,
+                            disk_low: false,
+                            waiting_tasks_count: None,
+                        },
+                        true,
+                        false,
+                        Some(46.0_f32),
+                        false,
+                    ),
+                ];
+                for (
+                    case_name,
+                    win_w,
+                    menu_open,
+                    snap,
+                    expect_action,
+                    expect_expanded,
+                    max_banner_h,
+                    allow_narrow_fade,
+                ) in host_cases
+                {
+                    let notice = app
+                        .update(cx, |app, cx| {
+                            let dev = app.host_alert_device_id();
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            app.surface_state.set_host_resources(&dev, Some(snap), now_ms);
+                            app.surface_state.host_alert_menu_open = menu_open;
+                            cx.notify();
+                            app.surface_state
+                                .visible_host_resource_notice(&dev, now_ms)
+                                .expect("injected host resource notice must be visible")
+                        })
+                        .expect("inject host resources");
+                    if case_name == "disk-collapsed" {
+                        assert!(
+                            notice.metrics.contains("남은 공간 4.2 GB")
+                                && notice.metrics.contains("빌드가 멈출 수 있어요"),
+                            "disk collapsed notice must keep consequence copy, got {:?}",
+                            notice.metrics
+                        );
+                        assert!(notice.can_free_disk && !notice.can_snooze);
+                    }
+                    if case_name.starts_with("cpu-disk-") {
+                        assert!(
+                            notice.metrics.contains("남은 공간 4.2 GB")
+                                && notice.metrics.contains("CPU 94%")
+                                && notice.metrics.contains("대기 2"),
+                            "{case_name}: multi-warning metrics lost data: {:?}",
+                            notice.metrics
+                        );
+                        assert!(notice.reason.is_some() && !notice.can_snooze);
+                    }
+                    thread_probe.lock().expect("thread_probe").clear();
+                    for _ in 0..3 {
+                        window
+                            .update(cx, |_, w, cx| {
+                                let _ = w.draw(cx);
+                            })
+                            .expect("draw injected host notice");
+                    }
+                    let map = thread_probe.lock().expect("thread_probe");
+                    let banner_b = *map
+                        .get("host-notice-banner")
+                        .unwrap_or_else(|| panic!("{case_name}: missing host-notice-banner"));
+                    let action_b = map.get("host-notice-action").copied();
+                    let expanded_b = map.get("host-notice-expanded").copied();
+                    let list_b = map.get("thread-list").copied();
+                    let has_fade = map.contains_key("thread-top-fade");
+                    println!(
+                        "[host_notice:{case_name}] win_w={win_w:.0} banner=({:.1}..{:.1} w={:.1} h={:.1}) action={:?} expanded={:?} list_h={:.1} top_fade={has_fade}",
+                        f32::from(banner_b.origin.x),
+                        f32::from(banner_b.origin.x + banner_b.size.width),
+                        f32::from(banner_b.size.width),
+                        f32::from(banner_b.size.height),
+                        action_b.map(|b| (
+                            f32::from(b.origin.x),
+                            f32::from(b.origin.x + b.size.width),
+                            f32::from(b.size.height),
+                        )),
+                        expanded_b.map(|b| (
+                            f32::from(b.origin.y),
+                            f32::from(b.origin.y + b.size.height),
+                            f32::from(b.size.height),
+                        )),
+                        list_b.map(|b| f32::from(b.size.height)).unwrap_or(0.0),
+                    );
+                    assert!(
+                        f32::from(banner_b.origin.x) >= -1.0
+                            && f32::from(banner_b.origin.x + banner_b.size.width) <= win_w + 1.0,
+                        "{case_name}: host-notice-banner overflowed window width {win_w}: {banner_b:?}"
+                    );
+                    if let Some(max_h) = max_banner_h {
+                        assert!(
+                            f32::from(banner_b.size.height) <= max_h,
+                            "{case_name}: collapsed host-notice-banner exceeded {max_h:.1}px: {banner_b:?}"
+                        );
+                    }
+                    assert_eq!(
+                        action_b.is_some(),
+                        expect_action,
+                        "{case_name}: unexpected host-notice-action presence"
+                    );
+                    if let Some(ab) = action_b {
+                        assert!(
+                            f32::from(ab.origin.x) >= f32::from(banner_b.origin.x) - 1.0
+                                && f32::from(ab.origin.x + ab.size.width)
+                                    <= f32::from(banner_b.origin.x + banner_b.size.width) + 1.0
+                                && f32::from(ab.origin.y + ab.size.height)
+                                    <= f32::from(banner_b.origin.y + banner_b.size.height) + 1.0,
+                            "{case_name}: action clipped outside banner (banner={banner_b:?}, action={ab:?})"
+                        );
+                    }
+                    assert_eq!(
+                        expanded_b.is_some(),
+                        expect_expanded,
+                        "{case_name}: unexpected host-notice-expanded presence"
+                    );
+                    if let Some(eb) = expanded_b {
+                        assert!(
+                            f32::from(eb.origin.y + eb.size.height)
+                                <= f32::from(banner_b.origin.y + banner_b.size.height) + 1.0,
+                            "{case_name}: expanded clipped outside banner (banner={banner_b:?}, expanded={eb:?})"
+                        );
+                    }
+                    if !allow_narrow_fade {
+                        assert!(
+                            list_b.is_some(),
+                            "{case_name}: expected thread-list to render"
+                        );
+                        assert!(
+                            !has_fade,
+                            "{case_name}: unscrolled short pinned session unexpectedly rendered thread-top-fade (list={list_b:?}, banner={banner_b:?})"
+                        );
+                    }
+                }
+                {
+                    struct NarrowHostNoticeView {
+                        notice: crate::ui_components::nara::HostResourceNotice,
+                        expanded: bool,
+                        probe: crate::bots_pane::LayoutProbe,
+                    }
+                    impl gpui::Render for NarrowHostNoticeView {
+                        fn render(
+                            &mut self,
+                            _window: &mut gpui::Window,
+                            _cx: &mut gpui::Context<Self>,
+                        ) -> impl gpui::IntoElement {
+                            use gpui::{IntoElement, ParentElement, Styled, div, rgb};
+                            let palette =
+                                crate::theme::ThemePalette::for_mode(crate::theme::ThemeMode::Dark);
+                            let action_probe = Arc::clone(&self.probe);
+                            let action = div()
+                                .flex_shrink_0()
+                                .on_children_prepainted(move |children, _, _| {
+                                    if let (Ok(mut map), Some(b)) =
+                                        (action_probe.lock(), children.first().copied())
+                                    {
+                                        map.insert("action", b);
+                                    }
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px(px(crate::theme::space::S2U))
+                                        .py(px(crate::theme::space::S0_5U))
+                                        .rounded(px(crate::theme::radius::SM))
+                                        .bg(rgb(palette.s2))
+                                        .text_size(px(crate::theme::type_scale::XS2))
+                                        .text_color(rgb(palette.fg2))
+                                        .child(if self.notice.can_free_disk {
+                                            "공간 비우기"
+                                        } else if self.expanded {
+                                            "접기"
+                                        } else {
+                                            "더 보기"
+                                        }),
+                                );
+                            let expanded_slot = self.expanded.then(|| {
+                                let exp_probe = Arc::clone(&self.probe);
+                                div()
+                                    .w_full()
+                                    .on_children_prepainted(move |children, _, _| {
+                                        if let (Ok(mut map), Some(b)) =
+                                            (exp_probe.lock(), children.first().copied())
+                                        {
+                                            map.insert("expanded", b);
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_size(px(crate::theme::type_scale::XS2))
+                                            .line_height(px(crate::theme::type_scale::LH_XS2))
+                                            .text_color(rgb(palette.fg2))
+                                            .child(
+                                                self.notice.reason.clone().unwrap_or_default(),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            });
+                            let banner_probe = Arc::clone(&self.probe);
+                            div()
+                                .w(px(480.0))
+                                .p(px(crate::theme::space::S4U))
+                                .flex()
+                                .justify_center()
+                                .on_children_prepainted(move |children, _, _| {
+                                    if let (Ok(mut map), Some(b)) =
+                                        (banner_probe.lock(), children.first().copied())
+                                    {
+                                        map.insert("banner", b);
+                                    }
+                                })
+                                .child(
+                                    crate::ui_components::nara::nara_host_notice_bar_with_actions(
+                                        &self.notice,
+                                        Some(gpui::IntoElement::into_any_element(action)),
+                                        expanded_slot,
+                                        true,
+                                        palette,
+                                    ),
+                                )
+                        }
+                    }
+                    let narrow_cases = [
+                        (
+                            "narrow-disk-collapsed",
+                            false,
+                            crate::ui_components::nara::HostResourcesSnapshot {
+                                host_name: Some("작업실".to_string()),
+                                cpu_busy_ratio: None,
+                                overloaded: false,
+                                pressure_kind: Some(
+                                    crate::ui_components::nara::HostPressureKind::Disk,
+                                ),
+                                memory_total_bytes: None,
+                                memory_used_bytes: None,
+                                disk_free_bytes: Some(4_200_000_000),
+                                disk_low: true,
+                                waiting_tasks_count: None,
+                            },
+                            96.0_f32,
+                        ),
+                        (
+                            "narrow-cpu-disk-collapsed",
+                            false,
+                            crate::ui_components::nara::HostResourcesSnapshot {
+                                host_name: Some(
+                                    "very-long-development-workstation-hostname-01".to_string(),
+                                ),
+                                cpu_busy_ratio: Some(0.94),
+                                overloaded: true,
+                                pressure_kind: Some(
+                                    crate::ui_components::nara::HostPressureKind::Cpu,
+                                ),
+                                memory_total_bytes: None,
+                                memory_used_bytes: None,
+                                disk_free_bytes: Some(4_200_000_000),
+                                disk_low: true,
+                                waiting_tasks_count: Some(2),
+                            },
+                            96.0_f32,
+                        ),
+                        (
+                            "narrow-cpu-disk-expanded",
+                            true,
+                            crate::ui_components::nara::HostResourcesSnapshot {
+                                host_name: Some(
+                                    "very-long-development-workstation-hostname-01".to_string(),
+                                ),
+                                cpu_busy_ratio: Some(0.94),
+                                overloaded: true,
+                                pressure_kind: Some(
+                                    crate::ui_components::nara::HostPressureKind::Cpu,
+                                ),
+                                memory_total_bytes: None,
+                                memory_used_bytes: None,
+                                disk_free_bytes: Some(4_200_000_000),
+                                disk_low: true,
+                                waiting_tasks_count: Some(2),
+                            },
+                            128.0_f32,
+                        ),
+                    ];
+                    for (name, expanded, snap, max_h) in narrow_cases {
+                        let notice = crate::ui_components::nara::host_resource_notice_copy(
+                            &snap, true,
+                        )
+                        .expect("narrow notice");
+                        let nprobe: crate::bots_pane::LayoutProbe =
+                            Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+                        let nprobe_view = Arc::clone(&nprobe);
+                        let nwin = cx
+                            .open_window(
+                                WindowOptions {
+                                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                        point(px(-20000.0), px(-20000.0)),
+                                        size(px(480.0), px(300.0)),
+                                    ))),
+                                    titlebar: None,
+                                    show: false,
+                                    focus: false,
+                                    ..Default::default()
+                                },
+                                move |_, cx| {
+                                    cx.new(|_| NarrowHostNoticeView {
+                                        notice,
+                                        expanded,
+                                        probe: nprobe_view,
+                                    })
+                                },
+                            )
+                            .expect("open narrow host notice window");
+                        let nwin_handle: AnyWindowHandle = nwin.into();
+                        for _ in 0..2 {
+                            cx.update_window(nwin_handle, |_, w, cx| {
+                                let _ = w.draw(cx);
+                            })
+                            .expect("draw narrow host notice");
+                        }
+                        {
+                            let map = nprobe.lock().expect("nprobe");
+                            let bb = *map.get("banner").expect("narrow banner");
+                            let ab = *map.get("action").expect("narrow action");
+                            let eb = map.get("expanded").copied();
+                            println!(
+                                "[host_notice:{name}] banner=({:.1}..{:.1} w={:.1} h={:.1}) action=({:.1}..{:.1} h={:.1}) expanded={:?}",
+                                f32::from(bb.origin.x),
+                                f32::from(bb.origin.x + bb.size.width),
+                                f32::from(bb.size.width),
+                                f32::from(bb.size.height),
+                                f32::from(ab.origin.x),
+                                f32::from(ab.origin.x + ab.size.width),
+                                f32::from(ab.size.height),
+                                eb.map(|b| (
+                                    f32::from(b.origin.y),
+                                    f32::from(b.origin.y + b.size.height),
+                                )),
+                            );
+                            assert!(
+                                f32::from(bb.origin.x + bb.size.width) <= 480.0 + 1.0,
+                                "{name}: banner overflowed 480px: {bb:?}"
+                            );
+                            assert!(
+                                f32::from(bb.size.height) <= max_h,
+                                "{name}: banner wrapped too tall (>{max_h:.1}px): {bb:?}"
+                            );
+                            assert!(
+                                f32::from(ab.origin.x + ab.size.width)
+                                    <= f32::from(bb.origin.x + bb.size.width) + 1.0,
+                                "{name}: action clipped outside banner (banner={bb:?}, action={ab:?})"
+                            );
+                            if expanded {
+                                let eb = eb.expect("expanded bounds");
+                                assert!(
+                                    f32::from(eb.origin.y + eb.size.height)
+                                        <= f32::from(bb.origin.y + bb.size.height) + 1.0,
+                                    "{name}: expanded clipped outside banner (banner={bb:?}, expanded={eb:?})"
+                                );
+                            }
+                        }
+                        cx.update_window(nwin_handle, |_, w, _| {
+                            w.remove_window();
+                        })
+                        .expect("close narrow host notice window");
+                    }
+                }
                 app.update(cx, |app, cx| {
+                    let dev = app.host_alert_device_id();
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    app.surface_state
+                        .set_host_resources(&dev, orig_host_resources, now_ms);
+                    app.surface_state.host_alert_menu_open = orig_host_menu_open;
                     app.thread_pane.update(cx, |pane, _| {
                         pane.pending_approvals.clear();
                         pane.layout_probe = None;
                     });
                     cx.notify();
                 })
-                .expect("detach pinned thread fade probe");
+                .expect("restore host resources and detach probe");
 
                 let seq_before_unpin = ws_state_rx.borrow().last_seq;
                 let unpinned_session = rt_pin

@@ -832,19 +832,77 @@ pub fn nara_host_notice_bar(
 ) -> Div {
     let action =
         render_action_button(lang.text("보기", "View"), false, false, palette).into_any_element();
-    nara_host_notice_bar_with_actions(notice, Some(action), None, palette)
+    nara_host_notice_bar_with_actions(notice, Some(action), None, false, palette)
 }
 
 pub fn nara_host_notice_bar_with_actions(
     notice: &HostResourceNotice,
     trailing_action: Option<AnyElement>,
     expanded_slot: Option<AnyElement>,
+    compact: bool,
     palette: &ThemePalette,
 ) -> Div {
+    let title_el = div()
+        .min_w(px(nara_layout::ZERO_PX))
+        .max_w_full()
+        .truncate()
+        .text_size(px(type_scale::UI))
+        .line_height(px(type_scale::LH_UI))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(palette.fg))
+        .child(notice.title.clone());
+    let metrics_el = if compact {
+        div()
+            .w_full()
+            .min_w(px(nara_layout::ZERO_PX))
+            .text_size(px(type_scale::XS2))
+            .line_height(px(type_scale::LH_XS2))
+            .text_color(rgb(palette.fg3))
+            .child(notice.metrics.clone())
+    } else {
+        div()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .text_size(px(type_scale::XS2))
+            .line_height(px(type_scale::LH_XS2))
+            .text_color(rgb(palette.fg3))
+            .child(notice.metrics.clone())
+    };
+    let text_group = if compact {
+        div()
+            .flex_1()
+            .min_w(px(nara_layout::ZERO_PX))
+            .flex()
+            .flex_col()
+            .gap(px(space::S0_5U))
+            .child(title_el.w_full())
+            .child(metrics_el)
+    } else {
+        div()
+            .flex_1()
+            .min_w(px(nara_layout::ZERO_PX))
+            .flex()
+            .items_center()
+            .gap(px(space::S2U))
+            .child(title_el)
+            .child(metrics_el)
+    };
+    let is_expanded = expanded_slot.is_some();
+    let header_min_h = if is_expanded {
+        nara_layout::ZERO_PX
+    } else {
+        nara_layout::HOST_BAR_HEIGHT_PX
+    };
     let mut header = div()
         .w_full()
         .min_w(px(nara_layout::ZERO_PX))
-        .h(px(nara_layout::HOST_BAR_HEIGHT_PX))
+        .min_h(px(header_min_h))
+        .pt(px(space::S1_5U))
+        .pb(px(if is_expanded {
+            space::S1U
+        } else {
+            space::S1_5U
+        }))
         .flex()
         .items_center()
         .justify_between()
@@ -856,28 +914,20 @@ pub fn nara_host_notice_bar_with_actions(
                 .flex()
                 .items_center()
                 .gap(px(space::S2U))
-                .child(icon_svg(
-                    IconName::Alert,
-                    component_size::ICON_MD,
-                    Hsla::from(rgb(palette.fg3)),
-                ))
                 .child(
                     div()
-                        .truncate()
-                        .text_size(px(type_scale::UI))
-                        .line_height(px(type_scale::LH_UI))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(palette.fg))
-                        .child(notice.title.clone()),
+                        .size(px(component_size::ICON_MD))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_svg(
+                            IconName::Alert,
+                            component_size::ICON_MD,
+                            Hsla::from(rgb(palette.fg3)),
+                        )),
                 )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .text_color(rgb(palette.fg3))
-                        .child(notice.bar_metrics.clone()),
-                ),
+                .child(text_group),
         );
     if let Some(action) = trailing_action {
         header = header.child(div().flex_shrink_0().child(action));
@@ -893,7 +943,7 @@ pub fn nara_host_notice_bar_with_actions(
         .flex_col()
         .child(header);
     if let Some(expanded) = expanded_slot {
-        bar = bar.pb(px(space::S2U)).child(
+        bar = bar.pb(px(space::S1_5U)).child(
             div()
                 .w_full()
                 .pl(px(space::S6U))

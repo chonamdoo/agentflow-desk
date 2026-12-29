@@ -31442,9 +31442,30 @@ impl Render for DeskApp {
             .visible_host_resource_notice(&host_device_id, now_ms)
         {
             let menu_open = self.surface_state.host_alert_menu_open;
-            let trailing_action = if notice.can_free_disk {
-                Some(
+            let can_expand = notice.can_snooze || notice.reason.is_some();
+            let host_overview = overview_rail::overview_placement(
+                self.overview_open(viewport_width, viewport_height),
+                viewport_width,
+                viewport_height,
+            );
+            let host_available_w = available_workspace_width(
+                viewport_width,
+                self.workspace_rail_width(viewport_width)
+                    + if host_overview == overview_rail::OverviewPlacement::Side {
+                        theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+                    } else {
+                        theme::nara_layout::ZERO_PX
+                    },
+            );
+            let host_bar_compact =
+                host_available_w < theme::nara_layout::HOST_BAR_MAX_WIDTH_PX + space::S8U;
+            let host_probe = self.thread_pane.read(cx).layout_probe.clone();
+            let mut action_items: Vec<gpui::AnyElement> = Vec::new();
+            if notice.can_free_disk {
+                action_items.push(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(space::S2U))
                         .py(px(space::S0_5U))
                         .rounded(px(radius::SM))
@@ -31453,11 +31474,14 @@ impl Render for DeskApp {
                         .text_color(rgb(palette.fg2))
                         .child(self.display_lang.text("공간 비우기", "Free space"))
                         .into_any_element(),
-                )
-            } else if notice.can_snooze {
-                Some(
+                );
+            }
+            if can_expand {
+                action_items.push(
                     div()
                         .id("host-alert-more")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(space::S2U))
                         .py(px(space::S0_5U))
                         .rounded(px(radius::SM))
@@ -31470,41 +31494,73 @@ impl Render for DeskApp {
                                 !this.surface_state.host_alert_menu_open;
                             cx.notify();
                         }))
-                        .child(if menu_open { "접기" } else { "더 보기" })
+                        .child(if menu_open {
+                            self.display_lang.text("접기", "Less")
+                        } else {
+                            self.display_lang.text("더 보기", "More")
+                        })
                         .into_any_element(),
-                )
-            } else {
-                None
-            };
-            let expanded_slot = (notice.can_snooze && menu_open).then(|| {
-                let device_clear = host_device_id.clone();
-                let device_hour = host_device_id.clone();
-                let mut col = div().w_full().flex().flex_col().gap(px(space::S1U));
-                if let Some(reason) = &notice.reason {
-                    col = col.child(
+                );
+            }
+            let trailing_action = (!action_items.is_empty()).then(|| {
+                div()
+                    .flex_shrink_0()
+                    .when_some(host_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let (Ok(mut map), Some(bounds)) =
+                                (probe.lock(), children.first().copied())
+                            {
+                                map.insert("host-notice-action", bounds);
+                            }
+                        })
+                    })
+                    .child(
                         div()
-                            .text_size(px(type_scale::XS2))
-                            .line_height(px(type_scale::LH_XS2))
-                            .text_color(rgb(palette.fg2))
-                            .child(reason.clone()),
-                    );
-                }
-                col.child(
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S1_5U))
+                            .children(action_items),
+                    )
+                    .into_any_element()
+            });
+            let expanded_slot = (can_expand && menu_open).then(|| {
+                let reason_el = notice.reason.as_ref().map(|reason| {
+                    let el = div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(reason.clone());
+                    if host_bar_compact {
+                        el.w_full()
+                    } else {
+                        el.flex_1().min_w_0()
+                    }
+                });
+                let snooze_el = notice.can_snooze.then(|| {
+                    let device_clear = host_device_id.clone();
+                    let device_hour = host_device_id.clone();
                     div()
-                        .w_full()
                         .flex()
-                        .flex_wrap()
                         .items_center()
                         .gap(px(space::S1_5U))
+                        .when(host_bar_compact, |row| row.flex_wrap())
+                        .when(!host_bar_compact, |row| row.flex_shrink_0())
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg3))
-                                .child("이 기기에서 숨기기"),
+                                .child(
+                                    self.display_lang
+                                        .text("이 기기에서 숨기기", "Hide on this device"),
+                                ),
                         )
                         .child(
                             div()
                                 .id("host-alert-snooze-clear")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px(px(space::S2U))
                                 .py(px(space::S0_5U))
                                 .rounded(px(radius::SM))
@@ -31517,11 +31573,13 @@ impl Render for DeskApp {
                                         .snooze_host_alert_until_clear(&device_clear);
                                     cx.notify();
                                 }))
-                                .child("풀릴 때까지"),
+                                .child(self.display_lang.text("풀릴 때까지", "Until it clears")),
                         )
                         .child(
                             div()
                                 .id("host-alert-snooze-hour")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px(px(space::S2U))
                                 .py(px(space::S0_5U))
                                 .rounded(px(radius::SM))
@@ -31539,20 +31597,62 @@ impl Render for DeskApp {
                                     }
                                     cx.notify();
                                 }))
-                                .child("1시간"),
-                        ),
-                )
-                .into_any_element()
+                                .child(self.display_lang.text("1시간", "1 hour")),
+                        )
+                });
+                let content = if host_bar_compact {
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S1U))
+                        .children(reason_el)
+                        .children(snooze_el)
+                } else {
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .children(reason_el)
+                        .children(snooze_el)
+                };
+                div()
+                    .w_full()
+                    .when_some(host_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let (Ok(mut map), Some(bounds)) =
+                                (probe.lock(), children.first().copied())
+                            {
+                                map.insert("host-notice-expanded", bounds);
+                            }
+                        })
+                    })
+                    .child(content)
+                    .into_any_element()
             });
             host_notice_banner = Some(
                 div()
                     .w_full()
                     .flex_shrink_0()
                     .px(px(space::S4U))
+                    .flex()
+                    .justify_center()
+                    .when_some(host_probe, |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let (Ok(mut map), Some(bounds)) =
+                                (probe.lock(), children.first().copied())
+                            {
+                                map.insert("host-notice-banner", bounds);
+                            }
+                        })
+                    })
                     .child(ui_components::nara::nara_host_notice_bar_with_actions(
                         &notice,
                         trailing_action,
                         expanded_slot,
+                        host_bar_compact,
                         palette,
                     ))
                     .into_any_element(),
