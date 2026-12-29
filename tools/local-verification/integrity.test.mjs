@@ -83,9 +83,13 @@ const [role,...args]=process.argv.slice(2)
 const print=value=>console.log(JSON.stringify(value))
 if (role!=='tools') print({...JSON.parse(args.at(-1).split('\n').find(line=>line.startsWith('{"head_sha"'))),verdict:'approve'})
 else if (args.includes('--plan')) print({head_sha,base_sha,manifest_sha256:'a'.repeat(64),round:1,paths:['source']})
-else if (FAIL) process.exit(1)
 else {
-  const [project,run]=args.slice(4,6)
+  if (args[0]!=='verify-change' || args[1]!=='--round' || !/^[1-9]\d*$/.test(args[2]??'') || args[3]!=='--managed' || args.length!==9) {
+    process.stderr.write('verify-change: invalid_arguments\n')
+    process.exit(1)
+  }
+  if (FAIL) process.exit(1)
+  const [project,run]=args.slice(5,7)
   const report='d'.repeat(64)
   const name=createHash('sha256').update([project,run,head_sha].join('\0')).digest('hex')
   writeFileSync(folder+'/'+name+'.json',JSON.stringify({target:{project,run,head:head_sha},regressions:2,report}))
@@ -435,7 +439,7 @@ function runReceipts(t) {
   const history=join(store,'pr-7.json')
   const calls=join(home,'calls')
   appendFileSync(join(home,'stand-in.cjs'),'\nrequire("node:fs").appendFileSync('+JSON.stringify(calls)
-    +',(role==="tools"?args.includes("--plan")?"plan":args[5]:role)+"\\n")\n')
+    +',(role==="tools"?args.includes("--plan")?"plan":args[6]:role)+"\\n")\n')
   const exec=(args,extra={})=>run(join(store,'verify.mjs'),args,{BASE:base,HEAD:head,...extra})
   const proof=task=>join(trust,digest(['fixture',task,head].join('\0'))+'.json')
   const verify=task=>{
