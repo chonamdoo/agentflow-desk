@@ -32916,6 +32916,7 @@ impl Render for DeskApp {
                     app_view.update(cx, |this, cx| {
                         this.dismiss_settings_for_navigation(cx);
                         this.active_project_id = Some(pid.clone());
+                        this.sync_self_improvement_project_scope();
                         this.center_mode = CenterMode::Project;
                         this.last_workspace_mode = CenterMode::Project;
                         this.set_project_tab_guarded(ProjectTab::TasksPr, Some(pid.as_str()));
