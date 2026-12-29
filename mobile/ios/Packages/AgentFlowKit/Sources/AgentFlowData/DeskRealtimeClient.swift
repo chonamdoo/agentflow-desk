@@ -966,6 +966,7 @@ public final class DeskRealtimeHub: @unchecked Sendable {
     private let watchdogSleep: @Sendable (Double) async throws -> Void
     private let connectionIdStore: RealtimeConnectionIdStore?
     private let unauthorizedHandlerBox: UnauthorizedHandlerBox
+    public let continuityLifecycle: RemoteContinuityLifecycle
 
     private var subscribers: [UUID: Subscriber] = [:]
     private var runTask: Task<Void, Never>?
@@ -995,7 +996,8 @@ public final class DeskRealtimeHub: @unchecked Sendable {
             try await Task.sleep(for: .seconds(seconds))
         },
         connectionIdStore: RealtimeConnectionIdStore?,
-        unauthorizedHandlerBox: UnauthorizedHandlerBox
+        unauthorizedHandlerBox: UnauthorizedHandlerBox,
+        continuityLifecycle: RemoteContinuityLifecycle = RemoteContinuityLifecycle()
     ) {
         self.profileStore = profileStore
         self.webSocketFactory = webSocketFactory
@@ -1008,6 +1010,7 @@ public final class DeskRealtimeHub: @unchecked Sendable {
         self.watchdogSleep = watchdogSleep
         self.connectionIdStore = connectionIdStore
         self.unauthorizedHandlerBox = unauthorizedHandlerBox
+        self.continuityLifecycle = continuityLifecycle
     }
 
     public var subscriberCount: Int {
@@ -1020,6 +1023,22 @@ public final class DeskRealtimeHub: @unchecked Sendable {
 
     public var isSocketOpen: Bool {
         lock.withLock { isConnected }
+    }
+
+    public var isEncryptedRemoteExposed: Bool {
+        continuityLifecycle.isEncryptedRemoteExposed
+    }
+
+    public func notifyNetworkChanged(_ kind: RemoteNetworkLifecycleKind) -> RemoteNetworkChangeLifecycleOutcome {
+        continuityLifecycle.onNetworkChanged(kind)
+    }
+
+    public func notifyBackgroundReturn() -> RemoteBackgroundReturnOutcome {
+        let outcome = continuityLifecycle.onBackgroundReturn()
+        if outcome.shouldRecoverReads {
+            probeOrReconnect()
+        }
+        return outcome
     }
 
     func subscribe(
@@ -1295,7 +1314,7 @@ public final class DeskRealtimeHub: @unchecked Sendable {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }
             let socket = webSocketFactory(request)
-            let myToken: UInt64? = lock.withLock {
+            let myTokenAndHost: (UInt64, String)? = lock.withLock {
                 guard runGeneration == generation, hubEpoch == connectEpoch, !subscribers.isEmpty else {
                     return nil
                 }
@@ -1309,12 +1328,13 @@ public final class DeskRealtimeHub: @unchecked Sendable {
                 lastHello = nil
                 skipNextBackoff = false
                 openedSockets += 1
-                return connectionToken
+                return (connectionToken, endpoint.profileId)
             }
-            guard let myToken else {
+            guard let (myToken, switchedHostId) = myTokenAndHost else {
                 socket.cancel(with: .normalClosure, reason: nil)
                 continue
             }
+            continuityLifecycle.onHostSwitched(to: switchedHostId)
             socket.resume()
             var watchdogTask: Task<Void, Never>?
             var handshakeTask: Task<Void, Never>? = Task<Void, Never> { [weak self] in
@@ -1387,6 +1407,8 @@ public final class DeskRealtimeHub: @unchecked Sendable {
                             socket.cancel(with: .goingAway, reason: nil)
                             break
                         }
+                        continuityLifecycle.onRelayConnected()
+                        continuityLifecycle.recordReadCursor(wsSeq: hello.seq, uiApplied: true)
                         handshakeTask?.cancel()
                         handshakeTask = nil
                         watchdogTask?.cancel()
@@ -1422,6 +1444,9 @@ public final class DeskRealtimeHub: @unchecked Sendable {
                     lock.withLock {
                         reconnectState.recordFrame(maxEventSeq: maxSeq)
                     }
+                    if let maxSeq {
+                        continuityLifecycle.recordReadCursor(wsSeq: maxSeq, uiApplied: true)
+                    }
                     broadcast(.data(data, profile: profile))
                 }
             } catch {
@@ -1447,9 +1472,13 @@ public final class DeskRealtimeHub: @unchecked Sendable {
                     let currentToken = await profileStore.bearerToken(for: profile.id)
                     if activeId == profile.id && currentToken == rawToken {
                         shouldStopForUnauthorized = true
+                        continuityLifecycle.onPermissionRevoked()
                         connectionIdStore?.clear(for: profile.baseURL)
                         unauthorizedHandlerBox.notify(profile.id)
                     }
+                }
+                if !shouldStopForUnauthorized {
+                    continuityLifecycle.onRelayDisconnected()
                 }
                 socket.cancel(with: .goingAway, reason: nil)
                 if !Task.isCancelled && hasActiveSubscribers(generation: generation) {
@@ -1601,18 +1630,21 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     private let profileStore: RemoteProfileStore
     private let connectionIdStore: RealtimeConnectionIdStore?
     private let unauthorizedHandlerBox: UnauthorizedHandlerBox
+    public let continuityLifecycle: RemoteContinuityLifecycle
     public let hub: DeskRealtimeHub
 
     public init(
         profileStore: RemoteProfileStore,
         session: URLSession = URLSessionAgUiStreamClient.makeStreamSession(),
         connectionIdStore: RealtimeConnectionIdStore? = nil,
-        onUnauthorized: (@Sendable (String) -> Void)? = nil
+        onUnauthorized: (@Sendable (String) -> Void)? = nil,
+        continuityLifecycle: RemoteContinuityLifecycle = RemoteContinuityLifecycle()
     ) {
         let handlerBox = UnauthorizedHandlerBox(onUnauthorized)
         self.profileStore = profileStore
         self.connectionIdStore = connectionIdStore
         self.unauthorizedHandlerBox = handlerBox
+        self.continuityLifecycle = continuityLifecycle
         self.hub = DeskRealtimeHub(
             profileStore: profileStore,
             webSocketFactory: { request in
@@ -1622,7 +1654,8 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                 try? await Task.sleep(nanoseconds: UInt64(max(0, delaySeconds) * 1_000_000_000))
             },
             connectionIdStore: connectionIdStore,
-            unauthorizedHandlerBox: handlerBox
+            unauthorizedHandlerBox: handlerBox,
+            continuityLifecycle: continuityLifecycle
         )
     }
 
@@ -1639,12 +1672,14 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
             try await Task.sleep(for: .seconds(seconds))
         },
         connectionIdStore: RealtimeConnectionIdStore? = nil,
-        onUnauthorized: (@Sendable (String) -> Void)? = nil
+        onUnauthorized: (@Sendable (String) -> Void)? = nil,
+        continuityLifecycle: RemoteContinuityLifecycle = RemoteContinuityLifecycle()
     ) {
         let handlerBox = UnauthorizedHandlerBox(onUnauthorized)
         self.profileStore = profileStore
         self.connectionIdStore = connectionIdStore
         self.unauthorizedHandlerBox = handlerBox
+        self.continuityLifecycle = continuityLifecycle
         self.hub = DeskRealtimeHub(
             profileStore: profileStore,
             webSocketFactory: webSocketFactory,
@@ -1656,7 +1691,8 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
             handshakeTimeoutSeconds: handshakeTimeoutSeconds,
             watchdogSleep: watchdogSleep,
             connectionIdStore: connectionIdStore,
-            unauthorizedHandlerBox: handlerBox
+            unauthorizedHandlerBox: handlerBox,
+            continuityLifecycle: continuityLifecycle
         )
     }
 

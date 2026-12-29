@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
@@ -18,6 +18,10 @@ use crate::digest::sha256_u64;
 use crate::error::DeskError;
 use crate::provider_accounts::{ProviderFailoverEvent, parse_provider_failover_event};
 use crate::qa::{QaPlatform, QaVerdict};
+use crate::remote_continuity_lifecycle::{
+    BackgroundReturnOutcome, NetworkChangeLifecycleOutcome, RemoteContinuityLifecycle,
+    RemoteContinuityLifecycleSnapshot, RemoteNetworkLifecycleKind,
+};
 use crate::resilience::jittered_backoff_for_attempt;
 use crate::rooms::{RoomMemberRef, RoomMessage};
 use crate::state::{ConnectionState, DeskState, apply_domain_event};
@@ -356,6 +360,7 @@ pub struct RealtimeHandle {
     gate: SessionGate,
     snapshot_epoch: Arc<AtomicU64>,
     applied_capabilities_epoch: Arc<AtomicU64>,
+    continuity: Arc<Mutex<RemoteContinuityLifecycle>>,
 }
 
 impl RealtimeHandle {
@@ -379,12 +384,14 @@ impl RealtimeHandle {
     }
 
     pub fn replace_snapshot_for_epoch(&self, epoch: u64, snapshot: Snapshot) -> DeskState {
+        let mut applied_caps = None;
         self.state_tx.send_modify(|state| {
             let prev = self.applied_capabilities_epoch.load(Ordering::Acquire);
             let apply_caps = epoch >= prev;
             if apply_caps {
                 self.applied_capabilities_epoch
                     .store(epoch, Ordering::Release);
+                applied_caps = snapshot.capabilities.clone();
             }
             if snapshot.seq >= state.last_seq {
                 let preserved_caps = (!apply_caps)
@@ -410,12 +417,45 @@ impl RealtimeHandle {
                 }
             }
         });
+        if let Some(caps) = applied_caps.as_ref()
+            && let Ok(mut c) = self.continuity.lock()
+        {
+            c.update_availability(None, Some(caps), None);
+        }
         self.state_rx.borrow().clone()
     }
 
     /// Subscribes to discrete realtime lifecycle notifications.
     pub fn subscribe_notices(&self) -> broadcast::Receiver<RealtimeNotice> {
         self.notice_tx.subscribe()
+    }
+
+    pub fn is_encrypted_remote_exposed(&self) -> bool {
+        self.continuity
+            .lock()
+            .map(|c| c.can_expose_encrypted_remote())
+            .unwrap_or(false)
+    }
+
+    pub fn continuity_snapshot(&self) -> Option<RemoteContinuityLifecycleSnapshot> {
+        self.continuity.lock().ok().map(|c| c.snapshot())
+    }
+
+    pub fn on_network_changed(
+        &self,
+        kind: RemoteNetworkLifecycleKind,
+    ) -> Option<NetworkChangeLifecycleOutcome> {
+        self.continuity
+            .lock()
+            .ok()
+            .map(|mut c| c.on_network_changed(kind))
+    }
+
+    pub fn on_background_return(&self) -> Option<BackgroundReturnOutcome> {
+        self.continuity
+            .lock()
+            .ok()
+            .map(|mut c| c.on_background_return())
     }
 
     /// Stops the background `/ws` loop cleanly.
@@ -479,6 +519,19 @@ impl RealtimeClient {
         let jitter_seed = initial_jitter_seed(self.client.config().base_url().as_str());
         let snapshot_epoch = Arc::new(AtomicU64::new(0));
         let applied_capabilities_epoch = Arc::new(AtomicU64::new(0));
+        let mut initial_continuity = RemoteContinuityLifecycle::disabled(Some(
+            self.client.config().base_url().as_str().to_string(),
+        ));
+        initial_continuity.update_availability(
+            None,
+            state_rx
+                .borrow()
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.capabilities.as_ref()),
+            None,
+        );
+        let continuity = Arc::new(Mutex::new(initial_continuity));
         let runner = RealtimeLoop {
             client: self.client.clone(),
             options: self.options,
@@ -488,6 +541,7 @@ impl RealtimeClient {
             shutdown_rx,
             snapshot_epoch: Arc::clone(&snapshot_epoch),
             applied_capabilities_epoch: Arc::clone(&applied_capabilities_epoch),
+            continuity: Arc::clone(&continuity),
         };
         let task = tokio::spawn(runner.run());
 
@@ -501,8 +555,16 @@ impl RealtimeClient {
             gate: self.client.gate().clone(),
             snapshot_epoch,
             applied_capabilities_epoch,
+            continuity,
         })
     }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 struct RealtimeLoop {
@@ -514,6 +576,7 @@ struct RealtimeLoop {
     shutdown_rx: watch::Receiver<bool>,
     snapshot_epoch: Arc<AtomicU64>,
     applied_capabilities_epoch: Arc<AtomicU64>,
+    continuity: Arc<Mutex<RemoteContinuityLifecycle>>,
 }
 
 impl RealtimeLoop {
@@ -522,6 +585,11 @@ impl RealtimeLoop {
 
         loop {
             if *self.shutdown_rx.borrow() || self.client.gate().is_revoked() {
+                if self.client.gate().is_revoked()
+                    && let Ok(mut c) = self.continuity.lock()
+                {
+                    c.on_permission_revoked(now_unix_ms());
+                }
                 break;
             }
 
@@ -530,11 +598,19 @@ impl RealtimeLoop {
             let connected = self.run_single_connection().await;
             self.client.clear_ws_connection_id();
             if *self.shutdown_rx.borrow() || self.client.gate().is_revoked() {
+                if self.client.gate().is_revoked()
+                    && let Ok(mut c) = self.continuity.lock()
+                {
+                    c.on_permission_revoked(now_unix_ms());
+                }
                 break;
             }
 
             if connected {
                 attempt = 0;
+            }
+            if let Ok(mut c) = self.continuity.lock() {
+                c.on_relay_disconnected(now_unix_ms());
             }
             self.set_connection(ConnectionState::Disconnected);
 
@@ -697,6 +773,9 @@ impl RealtimeLoop {
                     return Ok(());
                 }
                 self.set_connection(ConnectionState::Open);
+                if let Ok(mut c) = self.continuity.lock() {
+                    c.on_relay_connected();
+                }
                 let from_seq = self.state_tx.borrow().last_seq;
                 self.send_subscribe(write, from_seq).await?;
                 *subscribed = true;
@@ -764,6 +843,9 @@ impl RealtimeLoop {
                     }
                     next_last_seq = state.last_seq;
                 });
+                if let Ok(mut c) = self.continuity.lock() {
+                    c.record_read_cursor(Some(next_last_seq), None, None, true);
+                }
                 let _ = self.notice_tx.send(RealtimeNotice::EventsApplied {
                     last_seq: next_last_seq,
                     count,
@@ -805,11 +887,13 @@ impl RealtimeLoop {
                     .filter(|item| item.status == crate::inbox::InboxItemStatus::Open)
                     .count();
                 let mut effective_seq = next_seq;
+                let mut applied_caps = None;
                 self.state_tx.send_modify(|state| {
                     let prev = self.applied_capabilities_epoch.load(Ordering::Acquire);
                     if epoch >= prev {
                         self.applied_capabilities_epoch
                             .store(epoch, Ordering::Release);
+                        applied_caps = snap.capabilities.clone();
                     } else {
                         snap.capabilities = state
                             .snapshot
@@ -827,6 +911,12 @@ impl RealtimeLoop {
                     state.snapshot = Some(snap);
                     state.last_error = None;
                 });
+                if let Ok(mut c) = self.continuity.lock() {
+                    if let Some(caps) = applied_caps.as_ref() {
+                        c.update_availability(None, Some(caps), None);
+                    }
+                    c.record_read_cursor(Some(effective_seq), None, None, true);
+                }
                 self.send_subscribe(write, effective_seq).await?;
                 let _ = self.notice_tx.send(RealtimeNotice::Resynced {
                     reason,

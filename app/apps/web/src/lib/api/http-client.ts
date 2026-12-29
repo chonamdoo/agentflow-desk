@@ -76,6 +76,7 @@ import { BotAnswerChangeSchema, ProviderBindingSchema } from "@codeden/contracts
 import { z } from "zod";
 import { resolveClientMessageId } from "@/lib/client-message-id";
 import { parseCommentPolicyBoundary } from "@/lib/decision-queries";
+import { RemoteContinuityLifecycle } from "@/lib/remote/remote-continuity-lifecycle";
 import {
   parseClaudeSdkStatus,
   parseLoginCommandResponse,
@@ -219,6 +220,7 @@ function withoutSkipped(ids: readonly string[], skipped: readonly string[]): str
 
 export function createHttpClient(origin: string, opts: HttpClientOptions = {}): CodeDenClient {
   let socket: RealtimeSocket | undefined;
+  const continuityLifecycle = new RemoteContinuityLifecycle({ hostId: origin });
   const fileCache = new Map<
     string,
     { at: number; epoch: number; accountScope: string | null; list: SessionFileList }
@@ -227,6 +229,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     onUnauthorized: opts.onUnauthorized,
     getConnectionId: () => socket?.getConnectionId() ?? null,
     onAuthLoss: () => {
+      continuityLifecycle.onPermissionRevoked();
       fileCache.clear();
       clearSnapshotCoalesce(client);
       socket?.clearConnectionId();
@@ -236,7 +239,9 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
   const { get, post, call } = http;
   const wsBase = origin.replace(/^http/, "ws");
   socket = new RealtimeSocket(`${wsBase}/ws`, {
+    continuityLifecycle,
     onAuthRevoked: (reason) => {
+      continuityLifecycle.onPermissionRevoked();
       fileCache.clear();
       clearSnapshotCoalesce(client);
       useTranscriptsStore.getState().clearSubagentControls();
@@ -304,7 +309,11 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     kind: "http",
     draftIdentity: httpDraftIdentity(origin),
     getSnapshot: () =>
-      coalesceSnapshotRequest(client, () => get("/snapshot", (v) => Snapshot.parse(v))),
+      coalesceSnapshotRequest(client, async () => {
+        const snapshot = await get("/snapshot", (v) => Snapshot.parse(v));
+        continuityLifecycle.updateAvailability({ capabilities: snapshot.capabilities });
+        return snapshot;
+      }),
     getSessionSnapshot: (id, query = {}) => {
       const params = new URLSearchParams();
       if (query.turns !== undefined) params.set("turns", String(query.turns));

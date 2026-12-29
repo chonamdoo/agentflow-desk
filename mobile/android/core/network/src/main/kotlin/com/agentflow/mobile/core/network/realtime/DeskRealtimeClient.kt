@@ -16,6 +16,8 @@ import com.agentflow.mobile.core.network.dto.TaggedHostResourcesEvent
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.core.network.interceptor.RealtimeConnectionIdStore
+import com.agentflow.mobile.core.network.remote.RemoteContinuityLifecycleListener
+import com.agentflow.mobile.core.network.remote.RemoteNetworkLifecycleKind
 import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -764,7 +766,9 @@ class DeskRealtimeClient(
     private val jitterRandom: () -> Double = { Random.nextDouble() },
     private val hubScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     internal val eventBufferCapacity: Int = DEFAULT_EVENT_BUFFER_CAPACITY,
+    continuityListener: RemoteContinuityLifecycleListener? = null,
 ) {
+    private val continuityListenerRef = AtomicReference<RemoteContinuityLifecycleListener?>(continuityListener)
     private val hostResourcesBus = MutableSharedFlow<TaggedHostResourcesEvent>(
         extraBufferCapacity = 32,
     )
@@ -821,6 +825,18 @@ class DeskRealtimeClient(
 
     fun clearConnectionId() {
         connectionIdStore?.clearAll()
+    }
+
+    fun setContinuityListener(listener: RemoteContinuityLifecycleListener?) {
+        continuityListenerRef.set(listener)
+    }
+
+    fun notifyNetworkChanged(kind: RemoteNetworkLifecycleKind) {
+        continuityListenerRef.get()?.onNetworkChanged(kind)
+    }
+
+    fun notifyBackgroundReturn() {
+        continuityListenerRef.get()?.onBackgroundReturn()
     }
 
     fun observeEvents(
@@ -1134,6 +1150,10 @@ class DeskRealtimeClient(
                                 if (previousSeq == null || hello.seq < previousSeq) {
                                     lastSeenSeq.set(hello.seq)
                                 }
+                                continuityListenerRef.get()?.onRelayConnected(
+                                    hostId = baseUrl.trim().trimEnd('/'),
+                                    wsSeq = hello.seq,
+                                )
                                 webSocket.send("""{"type":"subscribe","fromSeq":$subscribeFromSeq}""")
                                 val hadHandshake = hasCompletedHandshake.getAndSet(true)
                                 if (hadHandshake) {
@@ -1191,6 +1211,10 @@ class DeskRealtimeClient(
                             }
                             DeskRealtimeEventParser.parseMaxEventSeq(text)?.let { seq ->
                                 lastSeenSeq.updateAndGet { prev -> if (prev == null) seq else maxOf(prev, seq) }
+                                continuityListenerRef.get()?.onReadCursor(
+                                    hostId = baseUrl.trim().trimEnd('/'),
+                                    wsSeq = seq,
+                                )
                             }
                             val normalizedBase = baseUrl.trim().trimEnd('/')
                             val resourceEvents = HostResourcesRealtimeParser.parseFrames(text)
@@ -1212,7 +1236,10 @@ class DeskRealtimeClient(
                                 resetHubConnectionState(hub, clearBinding = authRevoked)
                                 if (authRevoked) {
                                     stopReconnect.set(true)
+                                    continuityListenerRef.get()?.onPermissionRevoked(baseUrl.trim().trimEnd('/'))
                                     hub.unauthorizedCallbacks.forEach { it() }
+                                } else {
+                                    continuityListenerRef.get()?.onRelayDisconnected(baseUrl.trim().trimEnd('/'))
                                 }
                                 hub.events.tryEmit(
                                     HubSignal.Event(
@@ -1233,7 +1260,10 @@ class DeskRealtimeClient(
                                 resetHubConnectionState(hub, clearBinding = authRevoked)
                                 if (authRevoked) {
                                     stopReconnect.set(true)
+                                    continuityListenerRef.get()?.onPermissionRevoked(baseUrl.trim().trimEnd('/'))
                                     hub.unauthorizedCallbacks.forEach { it() }
+                                } else {
+                                    continuityListenerRef.get()?.onRelayDisconnected(baseUrl.trim().trimEnd('/'))
                                 }
                                 hub.events.tryEmit(
                                     HubSignal.Event(
@@ -1255,9 +1285,13 @@ class DeskRealtimeClient(
                                 resetHubConnectionState(hub, clearBinding = is401 || is403)
                                 if (is401) {
                                     stopReconnect.set(true)
+                                    continuityListenerRef.get()?.onPermissionRevoked(baseUrl.trim().trimEnd('/'))
                                     hub.unauthorizedCallbacks.forEach { it() }
                                 } else if (t.message == DynamicHostInterceptor.HOST_BINDING_CHANGED_MESSAGE) {
                                     stopReconnect.set(true)
+                                    continuityListenerRef.get()?.onRelayDisconnected(baseUrl.trim().trimEnd('/'))
+                                } else {
+                                    continuityListenerRef.get()?.onRelayDisconnected(baseUrl.trim().trimEnd('/'))
                                 }
                                 hub.events.tryEmit(
                                     HubSignal.Event(

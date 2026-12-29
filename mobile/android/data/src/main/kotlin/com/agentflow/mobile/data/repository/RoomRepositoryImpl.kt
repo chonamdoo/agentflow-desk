@@ -34,6 +34,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.data.remote.RemoteContinuityLifecycle
 import com.agentflow.mobile.domain.repository.AccessForbiddenException
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
@@ -71,6 +72,28 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
         val expired: Boolean,
     )
 
+    private val activeContinuityLock = Any()
+    private var activeContinuity: RemoteContinuityLifecycle? = null
+
+    private fun bindContinuityForHost(
+        hostId: String?,
+        baseUrl: String? = null,
+    ): RemoteContinuityLifecycle =
+        synchronized(activeContinuityLock) {
+            val existing = activeContinuity
+            if (existing != null && existing.snapshot().hostId == hostId) {
+                return existing
+            }
+            existing?.switchHost(nextHostId = hostId)
+            val created = RemoteContinuityLifecycle(
+                initialHostId = hostId,
+                initialHostBaseUrl = baseUrl,
+            )
+            activeContinuity = created
+            realtimeClient.setContinuityListener(created)
+            created
+        }
+
     override fun observeEvents(): Flow<DeskRealtimeEvent> =
         observeStream(includeDisconnects = false, publishConnectionId = false)
 
@@ -99,27 +122,32 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
             .flatMapLatest { pair ->
                 val (key, profile) = pair ?: return@flatMapLatest if (includeDisconnects) {
                     flow {
+                        bindContinuityForHost(null).revokePermission()
                         realtimeClient.clearConnectionId()
                         emit(DeskRealtimeEvent.PersonalAccessRevoked(System.currentTimeMillis()))
                     }
                 } else {
                     flow {
+                        bindContinuityForHost(null).revokePermission()
                         realtimeClient.clearConnectionId()
                     }
                 }
                 if (key.expired) {
                     return@flatMapLatest if (includeDisconnects) {
                         flow {
+                            bindContinuityForHost(profile.id, profile.baseUrl).revokePermission()
                             realtimeClient.clearConnectionId()
                             emit(DeskRealtimeEvent.PersonalAccessRevoked(System.currentTimeMillis()))
                         }
                     } else {
                         flow {
+                            bindContinuityForHost(profile.id, profile.baseUrl).revokePermission()
                             realtimeClient.clearConnectionId()
                         }
                     }
                 }
                 flow {
+                    val hostContinuity = bindContinuityForHost(profile.id, profile.baseUrl)
                     val token = hostRepository.activeBearerToken()
                     val endpoint = registry.snapshot()?.takeIf { it.baseUrl == profile.baseUrl }
                     val allowConnectionId = MobileScope.isMobileOwner(profile.scope)
@@ -134,6 +162,7 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
                             current.pairedAtEpochMs == profile.pairedAtEpochMs
                         val matchesEndpoint = endpoint == null || registry.snapshot() === endpoint
                         if (matchesActive && matchesEndpoint) {
+                            hostContinuity.revokePermission()
                             endpoint?.let(registry::notifyUnauthorized)
                             sessionExpiry.expire(profile)
                         }
