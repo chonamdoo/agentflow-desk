@@ -1325,6 +1325,7 @@ fn verify_question_dock_rendered(
     meta: &SessionQuestionMeta,
     question_index: usize,
     expect_well: bool,
+    expect_error: bool,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
     let q = meta.questions.get(question_index).ok_or_else(|| {
@@ -1341,11 +1342,12 @@ fn verify_question_dock_rendered(
             dock_is_active_for(app, &meta.request_id, cx)
                 && draft.current_index == question_index
                 && !draft.collapsed
+                && draft.inline_error.is_some() == expect_error
         })
         .map_err(|e| format!("read dock render state: {e}"))?;
     if !active_ok {
         return Err(format!(
-            "question dock state mismatch for {}/step={question_index}",
+            "question dock state mismatch for {}/step={question_index}/expect_error={expect_error}",
             meta.request_id
         ));
     }
@@ -1369,6 +1371,10 @@ fn verify_question_dock_rendered(
         if expect_well {
             expected_ids.push(well_id.clone());
             expected_ids.push("qdock-composer-well-hit".to_string());
+        }
+        let error_id = format!("qdock-error-{slug}");
+        if expect_error {
+            expected_ids.push(error_id.clone());
         }
         window
             .update(cx, |_, win, cx| -> Result<(), String> {
@@ -1403,13 +1409,22 @@ fn verify_question_dock_rendered(
                         "unexpected free-text well {well_id} rendered when allow_free_text=false"
                     ));
                 }
+                if !expect_error
+                    && nodes
+                        .iter()
+                        .any(|n| n.id.as_deref() == Some(error_id.as_str()))
+                {
+                    return Err(format!(
+                        "unexpected dock error {error_id} rendered when expect_error=false"
+                    ));
+                }
                 Ok(())
             })
             .map_err(|e| format!("observe question dock: {e}"))?
     }
     #[cfg(not(feature = "gallery-observe"))]
     {
-        let _ = (q, slug, expect_well);
+        let _ = (q, slug, expect_well, expect_error);
         draw_window(window, cx)
     }
 }
@@ -1536,10 +1551,10 @@ fn verify_normal_composer_draft(
             )
         })
         .map_err(|e| e.to_string())?;
-    if actual != expected {
+    if actual != expected || inline_actual != expected {
         return Err(format!(
-            "normal composer draft changed at {stage}: expected {expected:?}, got {actual:?} \
-             (inline={inline_actual:?}, qdock={qdock_focused:?}, sid={normal_focused:?}, origin={outbox_active})"
+            "normal composer draft changed at {stage}: expected {expected:?}, got composer={actual:?} inline={inline_actual:?} \
+             (qdock={qdock_focused:?}, sid={normal_focused:?}, origin={outbox_active})"
         ));
     }
     Ok(())
@@ -1897,7 +1912,7 @@ async fn run_journey(
 
     let change_meta = find_thread_question_meta(app_entity, "req-q-change-1", cx)?
         .ok_or_else(|| "missing req-q-change-1 in thread_pane".to_string())?;
-    verify_question_dock_rendered(window, app_entity, &change_meta, 0, false, cx)?;
+    verify_question_dock_rendered(window, app_entity, &change_meta, 0, false, false, cx)?;
 
     let two_normal_draft = "연속 질문 중 보존할 일반 초안";
     app_entity
@@ -1968,7 +1983,7 @@ async fn run_journey(
 
     let second_meta = find_thread_question_meta(app_entity, "req-q-second-2", cx)?
         .ok_or_else(|| "missing req-q-second-2 in thread_pane".to_string())?;
-    verify_question_dock_rendered(window, app_entity, &second_meta, 0, false, cx)?;
+    verify_question_dock_rendered(window, app_entity, &second_meta, 0, false, false, cx)?;
     select_dock_option_via_keyboard(window, app_entity, &second_meta, 0, 0, cx)?;
     focus_dock_card_via_tab(window, app_entity, cx)?;
     let second_dispatched = window
@@ -2102,7 +2117,7 @@ async fn run_journey(
         .map_err(|e| e.to_string())?;
     verify_normal_composer_draft(app_entity, normal_composer_draft, "before dock edit", cx)?;
 
-    verify_question_dock_rendered(window, app_entity, &custom_meta, 0, false, cx)?;
+    verify_question_dock_rendered(window, app_entity, &custom_meta, 0, false, false, cx)?;
     select_dock_option_via_keyboard(window, app_entity, &custom_meta, 0, 0, cx)?;
     focus_dock_card_via_tab(window, app_entity, cx)?;
     window
@@ -2119,7 +2134,7 @@ async fn run_journey(
         })
         .map_err(|e| format!("advance dock to step 1: {e}"))??;
 
-    verify_question_dock_rendered(window, app_entity, &custom_meta, 1, true, cx)?;
+    verify_question_dock_rendered(window, app_entity, &custom_meta, 1, true, false, cx)?;
     focus_dock_card_via_tab(window, app_entity, cx)?;
     window
         .update(cx, |_, win, cx| -> Result<(), String> {
@@ -2141,6 +2156,106 @@ async fn run_journey(
             Ok(())
         })
         .map_err(|e| format!("verify empty dock step 1 blocked: {e}"))??;
+
+    focus_dock_input_via_tab(window, app_entity, cx)?;
+    window
+        .update(cx, |_, win, cx| -> Result<(), String> {
+            let pane_card = app_entity
+                .read(cx)
+                .thread_pane
+                .read(cx)
+                .question_dock_focus_handle
+                .clone();
+            let pane_input = app_entity
+                .read(cx)
+                .thread_pane
+                .read(cx)
+                .question_dock_input_focus_handle
+                .clone();
+            let pane_composer = app_entity
+                .read(cx)
+                .thread_pane
+                .read(cx)
+                .focus_handle
+                .clone();
+            if !pane_input.is_focused(win) {
+                return Err("expected qdock-input focused before Shift+Tab exit".to_string());
+            }
+            win.dispatch_keystroke(keystroke_with_shift("tab"), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            if !pane_card.is_focused(win) {
+                return Err("Shift+Tab from qdock-input must focus qdock-card".to_string());
+            }
+            if app_entity.read(cx).thread_pane.read(cx).in_question_dock_input() {
+                return Err(
+                    "Shift+Tab from qdock-input must clear question_dock_input_focused".to_string(),
+                );
+            }
+            win.dispatch_keystroke(keystroke("1", false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            let selected = app_entity
+                .read(cx)
+                .thread_pane
+                .read(cx)
+                .question_dock
+                .draft_for(&custom_dock_key)
+                .selected_ids("q1")
+                .to_vec();
+            if selected != vec!["q1_o0".to_string()] {
+                return Err(format!(
+                    "numeric shortcut 1 must work after Shift+Tab from qdock-input, got {selected:?}"
+                ));
+            }
+            win.dispatch_keystroke(keystroke("tab", false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            if !pane_input.is_focused(win) {
+                return Err("Tab from qdock-card must return focus to qdock-input".to_string());
+            }
+            win.dispatch_keystroke(keystroke("tab", false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            if pane_input.is_focused(win) {
+                return Err("Tab from qdock-input must leave qdock-input".to_string());
+            }
+            if app_entity.read(cx).thread_pane.read(cx).in_question_dock_input() {
+                return Err(
+                    "Tab from qdock-input must clear question_dock_input_focused".to_string(),
+                );
+            }
+            focus_handle_via_tab(win, app_entity, &pane_composer, "normal-composer", cx)?;
+            if app_entity.read(cx).thread_pane.read(cx).in_question_dock_input() {
+                return Err(
+                    "normal composer focus must keep question_dock_input_focused false".to_string(),
+                );
+            }
+            win.dispatch_keystroke(keystroke("a", true), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            let app = app_entity.read(cx);
+            let pane = app.thread_pane.read(cx);
+            if pane.composer.selected_text().as_deref() != Some(normal_composer_draft) {
+                return Err(format!(
+                    "Cmd+A after Tab to normal composer must select normal draft, got {:?}",
+                    pane.composer.selected_text()
+                ));
+            }
+            if pane.question_dock_composer.selected_text().is_some() {
+                return Err(
+                    "Cmd+A in normal composer must not select question dock composer".to_string(),
+                );
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("verify qdock-input Tab/Shift+Tab exit: {e}"))??;
+    verify_normal_composer_draft(
+        app_entity,
+        normal_composer_draft,
+        "after qdock-input Tab/Shift+Tab exit",
+        cx,
+    )?;
 
     let line_one = "포트만 8080 유지";
     let line_two = "로그 레벨은 유지";
@@ -2186,6 +2301,9 @@ async fn run_journey(
         cx,
     )?;
 
+    let valid_origin = app_entity
+        .read_with(cx, |app, cx| app.thread_pane.read(cx).draft_origin())
+        .map_err(|e| e.to_string())?;
     let valid_client = backend
         .client_slot
         .lock()
@@ -2316,7 +2434,35 @@ async fn run_journey(
     }
 
     *backend.client_slot.lock().expect("client_slot") = Some(valid_client);
-    verify_question_dock_rendered(window, app_entity, &custom_meta, 1, true, cx)?;
+    verify_question_dock_rendered(window, app_entity, &custom_meta, 1, true, true, cx)?;
+    backend.refresh_snapshot();
+    wait_for(
+        cx,
+        "valid client draft origin restored before retry",
+        WAIT_TIMEOUT,
+        |cx| {
+            app_entity
+                .read_with(cx, |app, cx| {
+                    app.thread_pane.read(cx).draft_origin() == valid_origin
+                })
+                .map_err(|e| e.to_string())
+        },
+    )
+    .await?;
+    let retry_normal_draft = "재시도 후에도 보존할 일반 초안";
+    app_entity
+        .update(cx, |app, cx| {
+            app.thread_pane.update(cx, |pane, cx| {
+                pane.set_composer_prefill(retry_normal_draft, cx);
+            });
+        })
+        .map_err(|e| e.to_string())?;
+    verify_normal_composer_draft(
+        app_entity,
+        retry_normal_draft,
+        "before retry dock submit",
+        cx,
+    )?;
     focus_dock_input_via_tab(window, app_entity, cx)?;
 
     let retried_submit = window
@@ -2352,6 +2498,12 @@ async fn run_journey(
         },
     )
     .await?;
+    verify_normal_composer_draft(
+        app_entity,
+        retry_normal_draft,
+        "after retry dock submit success",
+        cx,
+    )?;
 
     let custom_snap = wait_turn_completed(cx, base_url, &sid_custom).await?;
     let custom_turns = custom_snap["turns"]

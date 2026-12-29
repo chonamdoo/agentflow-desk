@@ -1,7 +1,5 @@
 use super::*;
 
-const TARGETS: [&str; 3] = ["claude", "codex", "agy"];
-
 pub(super) async fn verify(
     cx: &mut AsyncApp,
     window: AnyWindowHandle,
@@ -56,11 +54,6 @@ fn server_names(base_url: &str) -> Result<Vec<String>, String> {
         .as_array()
         .filter(|_| status == 200)
         .ok_or_else(|| format!("GET /api/snapshot HTTP {status} has no providers"))?;
-    for required in TARGETS {
-        if !providers.iter().any(|provider| provider["id"] == required) {
-            return Err(format!("the server did not name {required}"));
-        }
-    }
     let names = providers
         .iter()
         .map(|provider| {

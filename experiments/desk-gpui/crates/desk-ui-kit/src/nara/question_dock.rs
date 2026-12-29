@@ -1246,6 +1246,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
             if let Some(err) = &draft.inline_error {
                 body_col = body_col.child(
                     div()
+                        .id(ElementId::Name(format!("qdock-error-{slug}").into()))
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_XS2))
                         .text_color(rgb(palette.failed))
