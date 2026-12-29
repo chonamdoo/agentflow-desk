@@ -1859,7 +1859,7 @@ mod tests {
     fn server_closes_route_on_error(code: &str) -> bool {
         matches!(
             code,
-            "device_revoked" | "session_closed" | "stale_connection_generation"
+            "device_revoked" | "session_closed" | "stale_connection_generation" | "invalid_frame"
         )
     }
 
