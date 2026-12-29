@@ -466,20 +466,21 @@ impl LiveSurfacePanel {
         self.list_task = Some(cx.spawn(async move |this, cx| {
             let outcome = rx.recv().await;
             let _ = this.update(cx, |panel, cx| {
-                if panel.list_gen != req_gen
-                    || panel.state.session_id.as_deref() != Some(&session_id)
-                    || panel.state.connection_generation != req_conn_gen
-                {
+                if !should_accept_list_response(
+                    panel.list_gen,
+                    req_gen,
+                    panel.state.session_id.as_deref(),
+                    &session_id,
+                    panel.state.connection_generation,
+                    req_conn_gen,
+                ) {
                     return;
                 }
                 panel.list_in_flight = false;
                 panel.list_task = None;
                 if let Ok(result) = outcome {
                     match result {
-                        Ok(mut list) => {
-                            if let Some(deleting_id) = panel.deleting_surface_id.as_deref() {
-                                list.surfaces.retain(|s| s.surface_id != deleting_id);
-                            }
+                        Ok(list) => {
                             let active_changed =
                                 panel
                                     .state
@@ -862,14 +863,24 @@ impl LiveSurfacePanel {
                 }
                 if panel.state.session_id.as_deref() != Some(&req_sid)
                     || panel.state.connection_generation != req_conn_gen
-                    || panel.state.active_surface_id.as_deref() != Some(&surface_id)
                 {
                     return;
                 }
-                match res {
-                    Ok(_) => {
+                let result_ref = res.as_ref().map(|_| ());
+                let (was_active, selected_next) = finish_surface_delete_outcome(
+                    &mut panel.state,
+                    &mut panel.list_gen,
+                    &surface_id,
+                    result_ref,
+                );
+                if res.is_ok() {
+                    if panel.list_in_flight {
+                        panel.list_in_flight = false;
+                        panel.list_task = None;
+                        panel.schedule_next_poll(cx);
+                    }
+                    if was_active {
                         panel.teardown_stream(cx);
-                        let selected_next = panel.state.remove_surface(&surface_id);
                         if selected_next {
                             if panel.state.mode != LiveSurfacePanelMode::Hidden {
                                 panel.ensure_stream_connected(cx);
@@ -879,9 +890,6 @@ impl LiveSurfacePanel {
                         {
                             callback();
                         }
-                    }
-                    Err(err) => {
-                        panel.state.apply_api_error(&err);
                     }
                 }
                 cx.notify();
@@ -1977,6 +1985,39 @@ fn small_action_button(
         .child(label)
 }
 
+fn should_accept_list_response(
+    current_list_gen: u64,
+    req_gen: u64,
+    current_session_id: Option<&str>,
+    req_session_id: &str,
+    current_conn_gen: u64,
+    req_conn_gen: u64,
+) -> bool {
+    current_list_gen == req_gen
+        && current_session_id == Some(req_session_id)
+        && current_conn_gen == req_conn_gen
+}
+
+fn finish_surface_delete_outcome(
+    state: &mut LiveSurfaceViewState,
+    list_gen: &mut u64,
+    surface_id: &str,
+    result: Result<(), &desk_protocol::DeskError>,
+) -> (bool, bool) {
+    match result {
+        Ok(()) => {
+            *list_gen = list_gen.wrapping_add(1);
+            let was_active = state.active_surface_id.as_deref() == Some(surface_id);
+            let selected_next = state.remove_surface(surface_id);
+            (was_active, selected_next)
+        }
+        Err(err) => {
+            state.apply_api_error(err);
+            (false, false)
+        }
+    }
+}
+
 fn icon_button(id: &'static str, icon: IconName, palette: &'static ThemePalette) -> Stateful<Div> {
     div()
         .id(id)
@@ -1994,4 +2035,120 @@ fn icon_button(id: &'static str, icon: IconName, palette: &'static ThemePalette)
             space::S3U,
             rgb(palette.text_secondary).into(),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use desk_protocol::live_surface::{
+        CAP_LIVE_ANDROID, CAP_LIVE_REMOTE_CONTROL, CAP_LIVE_SURFACE, LiveSurfaceActionCapabilities,
+        LiveSurfaceControlOwnerKind, LiveSurfaceKind, LiveSurfaceListResponse, LiveSurfaceSummary,
+    };
+    use desk_protocol::{CAPABILITIES_SCHEMA, CapabilityState, DeskError};
+    use std::collections::BTreeMap;
+
+    fn sample_caps() -> Capabilities {
+        let mut items = BTreeMap::new();
+        for key in [CAP_LIVE_SURFACE, CAP_LIVE_ANDROID, CAP_LIVE_REMOTE_CONTROL] {
+            items.insert(key.to_owned(), CapabilityState::Available);
+        }
+        Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items,
+            os: None,
+            arch: None,
+            ssh_attach_enabled: None,
+        }
+    }
+
+    fn sample_surface(id: &str) -> LiveSurfaceSummary {
+        LiveSurfaceSummary {
+            surface_id: id.to_owned(),
+            session_id: "sess-1".to_owned(),
+            kind: LiveSurfaceKind::Android,
+            state: LiveSurfaceState::Live,
+            display_name: id.to_owned(),
+            subtitle: None,
+            actions: LiveSurfaceActionCapabilities::default(),
+            control_epoch: 1,
+            control_owner: LiveSurfaceControlOwnerKind::None,
+            control_owner_label: None,
+            can_control: true,
+            geometry: None,
+            last_frame_at: None,
+            active_viewers: 1,
+            generation: 1,
+            reason_code: None,
+            message: None,
+        }
+    }
+
+    #[test]
+    fn delete_race_keeps_active_on_403_and_blocks_stale_list_resurrection_on_success() {
+        let mut state = LiveSurfaceViewState {
+            capabilities: Some(sample_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        state.reset_for_session(Some("sess-1".to_owned()), 7);
+        let mut list_gen = 3_u64;
+        let in_flight_req_gen = list_gen;
+
+        let both = LiveSurfaceListResponse {
+            surfaces: vec![sample_surface("s1"), sample_surface("s2")],
+            mobile_single_surface_enforced: true,
+        };
+        assert!(should_accept_list_response(
+            list_gen,
+            in_flight_req_gen,
+            state.session_id.as_deref(),
+            "sess-1",
+            state.connection_generation,
+            7,
+        ));
+        state.apply_surface_list("sess-1", 7, both.clone());
+        state.connected = true;
+        assert_eq!(state.active_surface_id.as_deref(), Some("s1"));
+        assert_eq!(state.surfaces.len(), 2);
+
+        let forbidden = DeskError::HttpStatus {
+            status: 403,
+            message: r#"{"error":{"code":"forbidden","message":"forbidden"}}"#.to_owned(),
+        };
+        let (was_active, selected_next) =
+            finish_surface_delete_outcome(&mut state, &mut list_gen, "s1", Err(&forbidden));
+        assert!(!was_active);
+        assert!(!selected_next);
+        assert_eq!(list_gen, 3);
+        assert_eq!(state.active_surface_id.as_deref(), Some("s1"));
+        assert_eq!(state.surfaces.len(), 2);
+        assert!(state.connected);
+        assert!(state.error_message.is_some());
+
+        let (was_active, selected_next) =
+            finish_surface_delete_outcome(&mut state, &mut list_gen, "s1", Ok(()));
+        assert!(was_active);
+        assert!(selected_next);
+        assert_eq!(list_gen, 4);
+        assert_eq!(state.active_surface_id.as_deref(), Some("s2"));
+        assert_eq!(state.surfaces.len(), 1);
+        assert!(!should_accept_list_response(
+            list_gen,
+            in_flight_req_gen,
+            state.session_id.as_deref(),
+            "sess-1",
+            state.connection_generation,
+            7,
+        ));
+
+        state.apply_surface_list(
+            "sess-1",
+            7,
+            LiveSurfaceListResponse {
+                surfaces: vec![],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        assert!(state.surfaces.is_empty());
+        assert!(state.active_surface_id.is_none());
+    }
 }
