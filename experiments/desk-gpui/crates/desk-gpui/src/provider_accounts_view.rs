@@ -1006,6 +1006,9 @@ impl ProviderAccountsViewState {
         result: Result<ProviderCliUpdateStatus, String>,
         clear_error: bool,
     ) {
+        if self.cli_update_pending_confirm.as_deref() == Some(provider_id.as_str()) {
+            self.cli_update_pending_confirm = None;
+        }
         self.cli_update_triggering.remove(&provider_id);
         match result {
             Ok(status) => {
@@ -5816,11 +5819,15 @@ exit 1
             auto_update: None,
             post_update_check: None,
         };
+        state.cli_update_pending_confirm = Some("codex".to_string());
         state.apply_cli_update_loaded("claude".to_string(), Ok(status.clone()), false);
+        assert_eq!(state.cli_update_pending_confirm.as_deref(), Some("codex"));
         assert!(state.cli_update_errors.contains_key("claude"));
         assert_eq!(state.cli_updates.get("claude"), Some(&status));
 
+        state.cli_update_pending_confirm = Some("claude".to_string());
         state.apply_cli_update_loaded("claude".to_string(), Ok(status), true);
+        assert!(state.cli_update_pending_confirm.is_none());
         assert!(!state.cli_update_errors.contains_key("claude"));
     }
 

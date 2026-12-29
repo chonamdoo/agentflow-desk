@@ -20320,11 +20320,6 @@ impl DeskApp {
                     &result,
                     Ok(status) if status.state == desk_protocol::ProviderCliUpdateState::Updating
                 );
-                if self.provider_accounts_state.cli_update_pending_confirm.as_deref()
-                    == Some(provider_id.as_str())
-                {
-                    self.provider_accounts_state.cli_update_pending_confirm = None;
-                }
                 self.provider_accounts_state.apply_cli_update_loaded(
                     provider_id,
                     result,
