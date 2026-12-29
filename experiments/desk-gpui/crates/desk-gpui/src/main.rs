@@ -7478,6 +7478,7 @@ impl DeskApp {
             cx.notify();
             return false;
         }
+        self.dismiss_settings_for_navigation(cx);
         let target_pid = resolve_new_task_target_project(
             project_id,
             self.active_project_id.as_deref(),
@@ -10308,7 +10309,7 @@ impl DeskApp {
             let setup_unready =
                 provider_id.trim().is_empty() || self.setup_unready_for_provider(&provider_id);
             if setup_unready {
-                self.close_settings_overlay(None, cx);
+                self.dismiss_settings_for_navigation(cx);
                 open_setup_view(&mut self.setup_state, &mut self.center_mode);
                 let req = self
                     .backend
@@ -10928,6 +10929,7 @@ impl DeskApp {
     }
 
     fn navigate_home(&mut self, session_slot: &Arc<Mutex<Option<String>>>, cx: &mut Context<Self>) {
+        self.dismiss_settings_for_navigation(cx);
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
         clear_side_chat_action_notice(&mut self.action_notice);
@@ -11372,6 +11374,50 @@ impl DeskApp {
             .update(cx, |control, cx| control.refresh(cx));
         self.backend.refresh_settings_document();
         cx.notify();
+    }
+
+    fn dismiss_settings_for_navigation(&mut self, cx: &mut Context<Self>) {
+        self.settings_return_focus = None;
+        self.pending_settings_return_focus = false;
+        self.close_settings_overlay(None, cx);
+    }
+
+    fn is_focus_inside_settings(&self, window: &Window, cx: &App) -> bool {
+        self.settings_focus.contains_focused(window, cx)
+            || self
+                .settings_search_input
+                .read(cx)
+                .focus_handle
+                .is_focused(window)
+            || self
+                .settings_pane
+                .read(cx)
+                .focus_handle
+                .contains_focused(window, cx)
+    }
+
+    fn cycle_settings_focus(&self, shift: bool, window: &mut Window, cx: &App) {
+        let was_search_focused = self
+            .settings_search_input
+            .read(cx)
+            .focus_handle
+            .is_focused(window);
+        if shift {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        if !self.is_focus_inside_settings(window, cx) {
+            let nav_visible = !self.settings_single_column || !self.settings_detail_open;
+            if nav_visible && !was_search_focused {
+                self.settings_search_input
+                    .read(cx)
+                    .focus_handle
+                    .focus(window);
+            } else {
+                self.settings_focus.focus(window);
+            }
+        }
     }
 
     fn close_settings_overlay(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
@@ -13101,6 +13147,7 @@ impl DeskApp {
                 }
             }
             BackendMsg::OpenTaskQa(af_run) => {
+                self.dismiss_settings_for_navigation(cx);
                 self.active_qa_run = Some(af_run.clone());
                 self.center_mode = CenterMode::Project;
                 self.last_workspace_mode = CenterMode::Project;
@@ -13955,7 +14002,7 @@ impl DeskApp {
                 self.active_project_id = Some(project_id.clone());
                 self.sync_swarm_active_project(Some(project_id.clone()));
                 self.sync_self_improvement_project_scope();
-                self.close_settings_overlay(None, cx);
+                self.dismiss_settings_for_navigation(cx);
                 self.center_mode = CenterMode::Project;
                 self.last_workspace_mode = CenterMode::Project;
                 self.project_tab = ProjectTab::Chat;
@@ -14100,6 +14147,7 @@ impl DeskApp {
                 self.sync_swarm_submit_guard();
             }
             BackendMsg::NavigateConfirm => {
+                self.dismiss_settings_for_navigation(cx);
                 self.center_mode = CenterMode::Confirm;
                 self.sync_swarm_submit_guard();
                 self.sync_sidebar_selection(cx);
@@ -14129,6 +14177,7 @@ impl DeskApp {
                 self.open_settings_connections(connections_hub::ConnectionsHubTab::Channels, cx);
             }
             BackendMsg::NavigateAutomations => {
+                self.dismiss_settings_for_navigation(cx);
                 self.center_mode = CenterMode::Automations;
                 let client = self.backend.current_desk_client();
                 let pid = self.active_project_id.clone();
@@ -14140,6 +14189,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SelectSchedule => {
+                self.dismiss_settings_for_navigation(cx);
                 self.center_mode = CenterMode::Schedule;
                 let has_bots = self.bots_count > 0;
                 self.schedule_pane.update(cx, |pane, cx| {
@@ -14150,6 +14200,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SelectHealthStudio => {
+                self.dismiss_settings_for_navigation(cx);
                 self.center_mode = CenterMode::HealthStudio;
                 let days = self.health_studio_pane.read(cx).window_days();
                 let request_gen = self
@@ -15317,6 +15368,7 @@ impl DeskApp {
                     cx.notify();
                 });
                 self.active_project_id = Some(project_id.clone());
+                self.dismiss_settings_for_navigation(cx);
                 self.center_mode = CenterMode::FactoryIncidents;
                 self.sync_pre_send_readiness_slot(cx);
                 self.sync_swarm_submit_guard();
@@ -17072,6 +17124,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SelectBot(bot_id) => {
+                self.dismiss_settings_for_navigation(cx);
                 self.pending_starter_prompt = None;
                 self.pending_target_suggestion = None;
                 self.active_bot_id = Some(bot_id.clone());
@@ -17099,6 +17152,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SelectRoom(room_id) => {
+                self.dismiss_settings_for_navigation(cx);
                 self.pending_starter_prompt = None;
                 self.pending_target_suggestion = None;
                 self.center_mode = CenterMode::Bots;
@@ -20380,7 +20434,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenSetupView => {
-                self.close_settings_overlay(None, cx);
+                self.dismiss_settings_for_navigation(cx);
                 open_setup_view(&mut self.setup_state, &mut self.center_mode);
                 self.sync_setup_model_preview();
                 self.backend.fetch_setup_status(generation, true);
@@ -23939,6 +23993,7 @@ impl DeskApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_settings_for_navigation(cx);
         self.active_project_id = Some(project_id.clone());
         self.sync_swarm_active_project(Some(project_id));
         self.sync_self_improvement_project_scope();
@@ -23960,7 +24015,7 @@ impl DeskApp {
     }
 
     fn focus_bots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_settings_overlay(Some(window), cx);
+        self.dismiss_settings_for_navigation(cx);
         self.center_mode = CenterMode::Bots;
         self.sync_sidebar_selection(cx);
         self.bots_pane
@@ -25952,6 +26007,9 @@ impl DeskApp {
         explicit_project_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        if persist {
+            self.dismiss_settings_for_navigation(cx);
+        }
         self.hide_new_session_modal(cx);
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
@@ -32196,23 +32254,15 @@ impl Render for DeskApp {
                         cx.stop_propagation();
                         return;
                     }
-                    let settings = this.settings_open
-                        && (this.settings_single_column
-                            || this.settings_page == SettingsPage::Native(SettingsTab::Models))
-                        && (this.settings_focus.contains_focused(window, cx)
-                            || this
-                                .settings_search_input
-                                .read(cx)
-                                .focus_handle
-                                .is_focused(window))
-                        && (this.show_settings_index()
-                            || this.settings_pane.read(cx).active_field.is_none());
-                    if !settings
-                        && (this.settings_open
-                            || (!this.starter_surface_visible(cx)
-                                && !this.thread_question_dock_visible()
-                                && !this.inbox_detail_question_card_visible(cx)
-                                && !this.subscription_focus.rail_focused(window)))
+                    if this.settings_open {
+                        this.cycle_settings_focus(tab_mods.shift, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !this.starter_surface_visible(cx)
+                        && !this.thread_question_dock_visible()
+                        && !this.inbox_detail_question_card_visible(cx)
+                        && !this.subscription_focus.rail_focused(window)
                     {
                         return;
                     }
@@ -32351,7 +32401,7 @@ impl Render for DeskApp {
                 if this.is_active_context_general() {
                     return;
                 }
-                this.close_settings_overlay(Some(window), cx);
+                this.dismiss_settings_for_navigation(cx);
                 if !matches!(
                     this.center_mode,
                     CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty

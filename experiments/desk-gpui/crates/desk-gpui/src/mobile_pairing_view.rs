@@ -2220,18 +2220,7 @@ impl MobilePairingView {
                 palette,
                 |this, cx| this.hide_active_issuance(cx),
                 cx,
-            ))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg3))
-                    .child(
-                        crate::ui_components::nara::UiCopyKey::SettingsPhoneQrHideNotice
-                            .text(self.display_lang),
-                    ),
-            );
+            ));
         if let Some(slot) = measure_slot {
             let slot_btns = Rc::clone(slot);
             action_row = action_row.on_children_prepainted(move |children, _, _| {
@@ -2290,7 +2279,18 @@ impl MobilePairingView {
                                 .child(issuance.scope.label_ko()),
                         )
                     })
-                    .child(action_row),
+                    .child(action_row)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(
+                                crate::ui_components::nara::UiCopyKey::SettingsPhoneQrHideNotice
+                                    .text(self.display_lang),
+                            ),
+                    ),
             )
     }
 

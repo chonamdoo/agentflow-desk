@@ -1095,7 +1095,7 @@ impl DeskApp {
     }
 
     pub(crate) fn open_usage_overlay(&mut self, cx: &mut Context<Self>) {
-        self.close_settings_overlay(None, cx);
+        self.dismiss_settings_for_navigation(cx);
         self.usage_overlay.open = true;
         self.usage_overlay.open_filter_menu = None;
         self.refresh_usage_overlay(cx);
