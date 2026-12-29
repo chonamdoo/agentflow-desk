@@ -3487,15 +3487,16 @@
     display: flex;
     flex: 1 1 0%;
     min-width: 0;
-    height: var(--s8u);
-    min-height: var(--sz-control-lg);
+    height: auto;
+    min-height: calc(var(--s8u) + var(--s1u) + var(--border-hairline));
     flex-direction: column;
     align-items: center;
     justify-content: center;
     gap: var(--s0_5u);
-    border: 0;
+    border: var(--border-thick) solid transparent;
     border-radius: var(--r-pill);
-    background: transparent;
+    background-color: transparent;
+    background-clip: padding-box;
     box-shadow: none;
     color: var(--fg4);
     text-decoration: none;
@@ -3510,7 +3511,8 @@
   }
 
   [data-e810-shell="true"] [data-testid="mobile-bottom-nav-pill"] > a[data-active="true"] {
-    background: var(--s3);
+    background-color: var(--s3);
+    background-clip: padding-box;
     color: var(--fg);
     text-decoration: none;
     box-shadow: none;
@@ -3531,9 +3533,10 @@
     [data-e810-shell="true"]
     [data-testid="mobile-bottom-nav-pill"]
     > a[data-active="true"] {
-    background: var(--bg);
+    background-color: var(--bg);
+    background-clip: padding-box;
     color: var(--fg);
-    box-shadow: var(--lift-1);
+    box-shadow: none;
   }
 
   [data-e810-shell="true"] [data-testid="mobile-bottom-nav-pill"] > a::after,
@@ -3550,7 +3553,7 @@
     [data-e810-shell="true"] [data-testid="mobile-bottom-nav-pill"] > a {
       flex-direction: row;
       gap: var(--s1_5u);
-      height: var(--sz-control-lg);
+      height: auto;
       min-height: var(--sz-control-lg);
     }
 
@@ -5358,7 +5361,7 @@
     padding: 0 var(--s4u);
     border: 0;
     border-radius: var(--r-pill);
-    background: var(--action);
+    background-color: var(--action);
     color: var(--action-ink);
     font-size: var(--t-body);
     font-weight: 600;
@@ -5366,9 +5369,24 @@
   }
 
   .nara-qsn:disabled {
-    background: var(--s3);
+    background-color: var(--s3);
     color: var(--fg3);
     cursor: default;
+  }
+
+  [data-e810-shell="true"]:is([data-responsive-tier="phone"], [data-phone-landscape="true"])
+    .nara-qsn {
+    min-width: calc(var(--s9u) + var(--s3u));
+    min-height: var(--sz-control-lg);
+    border: var(--border-thick) solid transparent;
+    background-clip: padding-box;
+  }
+
+  [data-e810-shell="true"]:is([data-responsive-tier="phone"], [data-phone-landscape="true"])
+    .nara-qsn
+    svg {
+    width: var(--s3_5u);
+    height: var(--s3_5u);
   }
 
   @media (pointer: coarse) {

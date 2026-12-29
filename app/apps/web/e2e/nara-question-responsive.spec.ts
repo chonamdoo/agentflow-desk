@@ -262,6 +262,37 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await expect(page.getByTestId("question-dock-recommended-0")).toHaveText("추천");
     await expect(page.getByTestId("question-dock-keycap-0")).toBeVisible();
     await expect(page.getByTestId("question-dock-submit")).toHaveText("다음");
+    const desktopNextMetrics = await page.getByTestId("question-dock-submit").evaluate((el) => {
+      const style = getComputedStyle(el);
+      const svg = el.querySelector("svg")?.getBoundingClientRect();
+      return {
+        borderTopWidth: Number.parseFloat(style.borderTopWidth),
+        svgW: svg ? Math.round(svg.width) : 0,
+        svgH: svg ? Math.round(svg.height) : 0,
+      };
+    });
+    expect(desktopNextMetrics).toEqual({ borderTopWidth: 0, svgW: 16, svgH: 16 });
+    const desktopSendMetrics = await page
+      .locator(".voice-composer .message-tools button[data-composer-submit]")
+      .first()
+      .evaluate((el) => {
+        const style = getComputedStyle(el);
+        const svg = el.querySelector("svg")?.getBoundingClientRect();
+        return {
+          borderTopWidth: Number.parseFloat(style.borderTopWidth),
+          offsetWidth: (el as HTMLElement).offsetWidth,
+          offsetHeight: (el as HTMLElement).offsetHeight,
+          svgW: svg ? Math.round(svg.width) : 0,
+          svgH: svg ? Math.round(svg.height) : 0,
+        };
+      });
+    expect(desktopSendMetrics).toEqual({
+      borderTopWidth: 0,
+      offsetWidth: 44,
+      offsetHeight: 44,
+      svgW: 21,
+      svgH: 21,
+    });
     await assertBorderlessLift(page);
 
     await page.evaluate(() => document.documentElement.classList.remove("dark"));
@@ -335,6 +366,25 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     const mobileOptBox = await page.getByTestId("question-dock-option-0").boundingBox();
     expect(mobileOptBox).not.toBeNull();
     expect(mobileOptBox!.height).toBeGreaterThanOrEqual(44);
+    const mobileNextMetrics = await page.getByTestId("question-dock-submit").evaluate((el) => {
+      const button = el as HTMLElement;
+      const style = getComputedStyle(button);
+      const svg = button.querySelector("svg")?.getBoundingClientRect();
+      return {
+        offsetHeight: button.offsetHeight,
+        clientHeight: button.clientHeight,
+        clientWidth: button.clientWidth,
+        backgroundClip: style.backgroundClip,
+        svgW: svg ? Math.round(svg.width) : 0,
+        svgH: svg ? Math.round(svg.height) : 0,
+      };
+    });
+    expect(mobileNextMetrics.offsetHeight).toBe(44);
+    expect(mobileNextMetrics.clientHeight).toBe(40);
+    expect(mobileNextMetrics.clientWidth).toBeGreaterThanOrEqual(80);
+    expect(mobileNextMetrics.backgroundClip).toBe("padding-box");
+    expect(mobileNextMetrics.svgW).toBe(14);
+    expect(mobileNextMetrics.svgH).toBe(14);
     const mobileOverflow = await page.evaluate(
       () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
     );
@@ -1190,6 +1240,8 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
         const aStyle = getComputedStyle(activeEl);
         const mStyle = getComputedStyle(menuBtn);
         const mRect = menuBtn.getBoundingClientRect();
+        const menuSvg = menuBtn.querySelector("svg")?.getBoundingClientRect();
+        const activeSvg = activeEl.querySelector("svg")?.getBoundingClientRect();
         const afterStyle = getComputedStyle(activeEl, "::after");
         return {
           pillBg: pStyle.backgroundColor,
@@ -1198,11 +1250,19 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
           activeBg: aStyle.backgroundColor,
           activeRadius: parseFloat(aStyle.borderTopLeftRadius),
           activeTextDeco: aStyle.textDecorationLine,
+          activeOffsetH: activeEl.offsetHeight,
+          activeClientH: activeEl.clientHeight,
+          activeBgClip: aStyle.backgroundClip,
+          activeShadow: aStyle.boxShadow,
+          activeSvgW: activeSvg ? Math.round(activeSvg.width) : 0,
+          activeSvgH: activeSvg ? Math.round(activeSvg.height) : 0,
           afterContent: afterStyle.content,
           menuBg: mStyle.backgroundColor,
           menuBorder: parseFloat(mStyle.borderTopWidth),
           menuW: mRect.width,
           menuH: mRect.height,
+          menuSvgW: menuSvg ? Math.round(menuSvg.width) : 0,
+          menuSvgH: menuSvg ? Math.round(menuSvg.height) : 0,
         };
       });
       expect(navMetrics, `nav metrics missing on ${rootPath}`).not.toBeNull();
@@ -1212,11 +1272,64 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       expect(navMetrics!.activeBg).not.toBe("rgba(0, 0, 0, 0)");
       expect(navMetrics!.activeRadius).toBeGreaterThanOrEqual(100);
       expect(navMetrics!.activeTextDeco).toBe("none");
+      expect(navMetrics!.activeOffsetH).toBe(53);
+      expect(navMetrics!.activeClientH).toBe(49);
+      expect(navMetrics!.activeBgClip).toBe("padding-box");
+      expect(navMetrics!.activeShadow).toBe("none");
+      expect(navMetrics!.activeSvgW).toBe(20);
+      expect(navMetrics!.activeSvgH).toBe(20);
       expect(navMetrics!.afterContent === "none" || navMetrics!.afterContent === "").toBe(true);
       expect(navMetrics!.menuBg).toBe("rgba(0, 0, 0, 0)");
       expect(navMetrics!.menuBorder).toBe(0);
       expect(navMetrics!.menuW).toBeGreaterThanOrEqual(44);
       expect(navMetrics!.menuH).toBeGreaterThanOrEqual(44);
+      expect(navMetrics!.menuSvgW).toBe(20);
+      expect(navMetrics!.menuSvgH).toBe(20);
+      if (rootPath === "/new") {
+        const mobileComposerMetrics = await page.evaluate(() => {
+          const send = document.querySelector<HTMLElement>(
+            ".voice-composer .message-tools button[data-composer-submit]",
+          );
+          const attachSvg = document
+            .querySelector(".voice-composer .message-tools button.message-attach svg")
+            ?.getBoundingClientRect();
+          const voiceSvg = document
+            .querySelector(".voice-composer .message-voice button svg")
+            ?.getBoundingClientRect();
+          if (!send) return null;
+          const sendStyle = getComputedStyle(send);
+          const sendSvg = send.querySelector("svg")?.getBoundingClientRect();
+          return {
+            sendOffsetW: send.offsetWidth,
+            sendOffsetH: send.offsetHeight,
+            sendClientW: send.clientWidth,
+            sendClientH: send.clientHeight,
+            sendBgClip: sendStyle.backgroundClip,
+            sendSvgW: sendSvg ? Math.round(sendSvg.width) : 0,
+            sendSvgH: sendSvg ? Math.round(sendSvg.height) : 0,
+            attachSvgW: attachSvg ? Math.round(attachSvg.width) : null,
+            attachSvgH: attachSvg ? Math.round(attachSvg.height) : null,
+            voiceSvgW: voiceSvg ? Math.round(voiceSvg.width) : null,
+            voiceSvgH: voiceSvg ? Math.round(voiceSvg.height) : null,
+          };
+        });
+        expect(mobileComposerMetrics).not.toBeNull();
+        expect(mobileComposerMetrics!.sendOffsetW).toBe(48);
+        expect(mobileComposerMetrics!.sendOffsetH).toBe(48);
+        expect(mobileComposerMetrics!.sendClientW).toBe(44);
+        expect(mobileComposerMetrics!.sendClientH).toBe(44);
+        expect(mobileComposerMetrics!.sendBgClip).toBe("padding-box");
+        expect(mobileComposerMetrics!.sendSvgW).toBe(16);
+        expect(mobileComposerMetrics!.sendSvgH).toBe(16);
+        if (mobileComposerMetrics!.attachSvgW !== null) {
+          expect(mobileComposerMetrics!.attachSvgW).toBe(16);
+          expect(mobileComposerMetrics!.attachSvgH).toBe(16);
+        }
+        if (mobileComposerMetrics!.voiceSvgW !== null) {
+          expect(mobileComposerMetrics!.voiceSvgW).toBe(16);
+          expect(mobileComposerMetrics!.voiceSvgH).toBe(16);
+        }
+      }
     }
 
     for (const depthPath of ["/search", "/settings"]) {
