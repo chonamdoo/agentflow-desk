@@ -230,6 +230,13 @@ impl SettingsSearchInput {
         }
     }
 
+    pub(crate) fn finalize_composition(&mut self, cx: &mut Context<Self>) {
+        if self.composer.is_composing() {
+            self.composer.unmark_text();
+            cx.notify();
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;

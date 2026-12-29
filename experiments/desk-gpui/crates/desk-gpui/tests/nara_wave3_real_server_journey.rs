@@ -1313,6 +1313,14 @@ async fn verify_settings_overlay_journey(
     })
     .expect("draw before opening settings");
 
+    let dispatch_key = |cx: &mut gpui::AsyncApp, spec: &str| {
+        let keystroke = gpui::Keystroke::parse(spec).expect("valid keystroke spec");
+        cx.update_window(window, |_, w, cx| {
+            w.dispatch_keystroke(keystroke, cx);
+        })
+        .expect("dispatch keystroke");
+    };
+
     app.update(cx, |app, cx| {
         app.open_settings_overlay(None, cx);
         app.find_settings(cx);
@@ -1365,22 +1373,157 @@ async fn verify_settings_overlay_journey(
             w.draw(cx).clear();
         })
         .expect("draw resized settings overlay");
-        for shift in [false, false, false, true, true] {
-            let trapped = cx
+        let mut seen_handles: Vec<gpui::FocusHandle> = Vec::new();
+        for spec in [
+            "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "shift-tab", "shift-tab",
+            "shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab",
+        ] {
+            dispatch_key(cx, spec);
+            let (trapped, handle, single_col) = cx
                 .update_window(window, |_, w, cx| {
-                    app.update(cx, |app, cx| {
-                        assert_eq!(app.settings_single_column, expect_single);
-                        app.cycle_settings_focus(shift, w, cx);
-                        app.is_focus_inside_settings(w, cx)
+                    app.read_with(cx, |app, cx| {
+                        (
+                            app.is_focus_inside_settings(w, cx),
+                            w.focused(cx),
+                            app.settings_single_column,
+                        )
                     })
                 })
-                .expect("cycle settings focus");
+                .expect("inspect focus after real Tab keystroke");
+            assert_eq!(single_col, expect_single);
             assert!(
                 trapped,
-                "Tab/Shift+Tab escaped settings overlay at {w_px}x{h_px} (shift={shift})"
+                "real {spec} keystroke escaped settings overlay at {w_px}x{h_px}"
+            );
+            if let Some(h) = handle
+                && !seen_handles.iter().any(|existing| existing == &h)
+            {
+                seen_handles.push(h);
+            }
+        }
+        if !expect_single {
+            assert!(
+                !seen_handles.is_empty(),
+                "expected active focus handles inside settings overlay at {w_px}x{h_px}"
             );
         }
     }
+
+    app.update(cx, |app, cx| {
+        app.choose_settings_page(
+            crate::SettingsPage::Native(crate::settings_pane::SettingsTab::General),
+            cx,
+        );
+    })
+    .expect("open general settings page for edit lifecycle check");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw general settings");
+    let prev_saved_custom = app
+        .read_with(cx, |app, cx| {
+            app.settings_pane
+                .read(cx)
+                .settings
+                .response_style
+                .custom_text
+                .clone()
+        })
+        .expect("read previous response style text");
+    cx.update_window(window, |_, w, cx| {
+        app.update(cx, |app, cx| {
+            app.settings_pane.update(cx, |pane, cx| {
+                pane.active_field =
+                    Some(crate::settings_pane::SettingsTextField::ResponseStyleCustom);
+                pane.response_style_custom_input = crate::composer::ComposerBuffer::default();
+                pane.response_style_custom_input
+                    .replace_and_mark_text_in_range(None, "간결한", Some(0..3));
+                pane.focus_handle.focus(w);
+                cx.notify();
+            });
+        });
+    })
+    .expect("seed Hangul IME composition in ResponseStyleCustom");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw active IME input");
+
+    dispatch_key(cx, "tab");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw after Tab out of field");
+    app.read_with(cx, |app, cx| {
+        let pane = app.settings_pane.read(cx);
+        assert!(
+            pane.active_field.is_none(),
+            "Tab must deactivate previous input field"
+        );
+        assert!(
+            pane.response_style_custom_input.marked_range().is_none(),
+            "Tab must clear active Hangul IME composition"
+        );
+        assert_eq!(
+            pane.response_style_custom_input.text(),
+            "간결한",
+            "Tab must preserve Hangul draft text"
+        );
+        assert!(
+            !pane.response_style_pending_patch() && !pane.busy,
+            "Tab must not trigger unintended save"
+        );
+        assert_eq!(
+            pane.settings.response_style.custom_text, prev_saved_custom,
+            "Tab must not mutate saved response style"
+        );
+    })
+    .expect("verify Tab edit lifecycle invariants");
+
+    for spec in ["enter", "space", "x"] {
+        dispatch_key(cx, spec);
+    }
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw after Enter/Space/char outside field");
+    app.read_with(cx, |app, cx| {
+        let pane = app.settings_pane.read(cx);
+        assert!(pane.active_field.is_none());
+        assert_eq!(
+            pane.response_style_custom_input.text(),
+            "간결한",
+            "Enter/Space/char outside previous input must not mutate draft"
+        );
+        assert!(
+            !pane.response_style_pending_patch() && !pane.busy,
+            "Enter outside previous input must not trigger unintended save"
+        );
+        assert_eq!(
+            pane.settings.response_style.custom_text, prev_saved_custom,
+            "Enter outside previous input must not submit saved value"
+        );
+    })
+    .expect("verify Enter/Space/char isolation");
+
+    dispatch_key(cx, "shift-tab");
+    dispatch_key(cx, "secondary-f");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw after Cmd+F following Shift+Tab");
+    let cmd_f_focused = cx
+        .update_window(window, |_, w, cx| {
+            app.read_with(cx, |app, cx| {
+                app.settings_open
+                    && app.settings_search_input.read(cx).focus_handle.is_focused(w)
+            })
+        })
+        .expect("check Cmd+F focuses settings search");
+    assert!(
+        cmd_f_focused,
+        "Cmd+F must focus settings_search_input after editing and Shift+Tab"
+    );
 
     app.update(cx, |app, cx| {
         app.choose_settings_page(crate::SettingsPage::Devices, cx);
@@ -1499,10 +1642,15 @@ async fn verify_settings_overlay_journey(
         w.draw(cx).clear();
     })
     .expect("draw settings before close");
+    dispatch_key(cx, "escape");
+    dispatch_key(cx, "escape");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw after real Escape");
     let restored_to_thread = cx
         .update_window(window, |_, w, cx| {
-            app.update(cx, |app, cx| {
-                app.close_settings_overlay(Some(w), cx);
+            app.read_with(cx, |app, cx| {
                 !app.settings_open
                     && app.center_mode == before_reopen_mode
                     && app.thread_pane.read(cx).focus_handle.is_focused(w)
@@ -1511,10 +1659,10 @@ async fn verify_settings_overlay_journey(
         .expect("check focus restored to thread pane");
     assert!(
         restored_to_thread,
-        "close_settings_overlay must restore focus and center_mode"
+        "Escape must close settings overlay and restore focus and center_mode"
     );
 
     println!(
-        "SETTINGS_OVERLAY_REAL_SERVER_PROOF ok=true search_focus=true tab_trap=true qr_opt_in_reopen=true nav_dismiss=true focus_restore=true"
+        "SETTINGS_OVERLAY_REAL_EVENTS_PROOF ok=true real_keystrokes=true ime_draft_preserved=true no_stale_save=true enter_space_isolated=true full_tab_shift_tab_wrap=true cmd_f=true esc_close=true qr_opt_in_reopen=true nav_dismiss=true focus_restore=true"
     );
 }

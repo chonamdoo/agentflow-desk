@@ -11332,7 +11332,7 @@ impl DeskApp {
         self.settings_scroll.set_offset(Point::default());
         self.pending_settings_focus = true;
         self.settings_pane.update(cx, |pane, cx| {
-            pane.active_field = None;
+            pane.end_field_editing(cx);
             pane.app_update.close_install_guide();
             if let SettingsPage::Native(tab) = page {
                 pane.active_tab = tab;
@@ -11382,6 +11382,19 @@ impl DeskApp {
         self.close_settings_overlay(None, cx);
     }
 
+    fn settings_has_active_editor(&self, window: &Window, cx: &App) -> bool {
+        self.settings_pane.read(cx).is_editing_focused(window)
+    }
+
+    fn end_settings_editing(&mut self, cx: &mut Context<Self>) {
+        self.settings_pane.update(cx, |pane, cx| {
+            pane.end_field_editing(cx);
+        });
+        self.settings_search_input.update(cx, |input, cx| {
+            input.finalize_composition(cx);
+        });
+    }
+
     fn is_focus_inside_settings(&self, window: &Window, cx: &App) -> bool {
         self.settings_focus.contains_focused(window, cx)
             || self
@@ -11396,25 +11409,28 @@ impl DeskApp {
                 .contains_focused(window, cx)
     }
 
-    fn cycle_settings_focus(&self, shift: bool, window: &mut Window, cx: &App) {
-        let was_search_focused = self
-            .settings_search_input
-            .read(cx)
-            .focus_handle
-            .is_focused(window);
+    fn cycle_settings_focus(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_settings_editing(cx);
         if shift {
             window.focus_prev();
         } else {
             window.focus_next();
         }
         if !self.is_focus_inside_settings(window, cx) {
-            let nav_visible = !self.settings_single_column || !self.settings_detail_open;
-            if nav_visible && !was_search_focused {
-                self.settings_search_input
-                    .read(cx)
-                    .focus_handle
-                    .focus(window);
-            } else {
+            let start = window.focused(cx);
+            let mut steps = 0usize;
+            while !self.is_focus_inside_settings(window, cx) && steps < 1024 {
+                if shift {
+                    window.focus_prev();
+                } else {
+                    window.focus_next();
+                }
+                steps += 1;
+                if window.focused(cx) == start {
+                    break;
+                }
+            }
+            if !self.is_focus_inside_settings(window, cx) {
                 self.settings_focus.focus(window);
             }
         }
@@ -11427,12 +11443,12 @@ impl DeskApp {
         self.settings_open = false;
         self.pending_settings_focus = false;
         self.pending_settings_search_focus = false;
+        self.end_settings_editing(cx);
         self.settings_search_query.clear();
         self.settings_search_input.update(cx, |input, cx| {
             input.clear(cx);
         });
         self.settings_pane.update(cx, |pane, cx| {
-            pane.active_field = None;
             pane.app_update.close_install_guide();
             cx.notify();
         });
@@ -11461,6 +11477,7 @@ impl DeskApp {
         if !self.settings_open {
             self.open_settings_overlay(None, cx);
         }
+        self.end_settings_editing(cx);
         if self.settings_single_column {
             self.settings_detail_open = false;
         }
@@ -20537,6 +20554,7 @@ impl DeskApp {
                             self.backend.load_usage_server_limits();
                         }
                         if should_enter {
+                            self.dismiss_settings_for_navigation(cx);
                             self.center_mode = CenterMode::Setup;
                             self.sync_sidebar_selection(cx);
                         }
@@ -28481,7 +28499,7 @@ impl DeskApp {
                 if this.show_global_search_modal
                     || this.show_mobile_pairing_modal
                     || this.show_add_account_modal
-                    || (!show_index && this.settings_pane.read(cx).active_field.is_some())
+                    || (!show_index && this.settings_has_active_editor(window, cx))
                 {
                     return;
                 }
@@ -31651,9 +31669,16 @@ impl Render for DeskApp {
         let viewport_width: f32 = window.viewport_size().width.into();
         let viewport_height: f32 = window.viewport_size().height.into();
         self.sync_nara_fold(viewport_width, viewport_height, cx);
-        self.settings_single_column =
+        let next_single_column =
             settings_overlay::compute_settings_overlay_layout(viewport_width, viewport_height)
                 .single_column;
+        if self.settings_single_column != next_single_column {
+            self.settings_single_column = next_single_column;
+            if self.settings_open && !self.non_settings_modal_open() {
+                self.end_settings_editing(cx);
+                self.settings_focus.focus(window);
+            }
+        }
 
         let mut workspace_col = div()
             .relative()
@@ -32033,6 +32058,7 @@ impl Render for DeskApp {
                 move |cx| {
                     let pid = view_pid.clone();
                     app_view.update(cx, |this, cx| {
+                        this.dismiss_settings_for_navigation(cx);
                         this.active_project_id = Some(pid.clone());
                         this.center_mode = CenterMode::Project;
                         this.last_workspace_mode = CenterMode::Project;
@@ -32279,7 +32305,7 @@ impl Render for DeskApp {
                     && !this.non_settings_modal_open()
                 {
                     let show_index = this.show_settings_index();
-                    if !show_index && this.settings_pane.read(cx).active_field.is_some() {
+                    if !show_index && this.settings_has_active_editor(window, cx) {
                         return;
                     }
                     if !show_index && this.settings_pane.read(cx).app_update.guide_open {
