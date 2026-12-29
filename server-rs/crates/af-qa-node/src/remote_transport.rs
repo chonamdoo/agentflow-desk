@@ -48,6 +48,7 @@ pub struct VerifiedLocalQaNodeSession {
     coordinator_host_id: String,
     host_key_epoch: u64,
     auth_session_id: String,
+    expected_project_id: String,
 }
 
 impl VerifiedLocalQaNodeSession {
@@ -66,12 +67,17 @@ impl VerifiedLocalQaNodeSession {
     pub fn auth_session_id(&self) -> &str {
         &self.auth_session_id
     }
+
+    pub fn expected_project_id(&self) -> &str {
+        &self.expected_project_id
+    }
 }
 
 pub fn verify_hybrid_trust_store_for_qa_node(
     store: &HybridTrustStore,
     node_id: &str,
     coordinator_host_id: &str,
+    configured_project_ids: &[String],
 ) -> Result<VerifiedLocalQaNodeSession, ClientError> {
     store.validate().map_err(|err| ClientError::Forbidden {
         code: "trust_store_invalid".to_string(),
@@ -144,11 +150,28 @@ pub fn verify_hybrid_trust_store_for_qa_node(
             message: "approved node is missing qa:node permission scope".to_string(),
         });
     }
+    if configured_project_ids.is_empty() {
+        return Err(ClientError::Forbidden {
+            code: "project_scope_required".to_string(),
+            message: "encrypted-remote qa-node requires explicit project_ids matching trust store"
+                .to_string(),
+        });
+    }
+    if configured_project_ids
+        .iter()
+        .any(|pid| pid != &store.expected_project_id)
+    {
+        return Err(ClientError::Forbidden {
+            code: "project_scope_mismatch".to_string(),
+            message: "configured project_ids must match trust store expectedProjectId".to_string(),
+        });
+    }
     Ok(VerifiedLocalQaNodeSession {
         node_id: store.local_node_id.clone(),
         coordinator_host_id: store.coordinator_host.coordinator_host_id.clone(),
         host_key_epoch: store.coordinator_host.host_key_epoch,
         auth_session_id: store.auth_session.auth_session_id.clone(),
+        expected_project_id: store.expected_project_id.clone(),
     })
 }
 
@@ -237,7 +260,7 @@ impl EncryptedRemoteTransportConfig {
             enabled: true,
             class_b_enabled: !is_class_b_disabled(),
             coordinator_host_id,
-            allow_full_reauth_on_reconnect: false,
+            allow_full_reauth_on_reconnect: true,
             now_ms: Arc::new(default_now_ms),
         }
     }
@@ -528,17 +551,15 @@ pub fn decrypt_chunked_frames(
         let expected_kind = if idx == 0 { first_kind } else { cont_kind };
         if frame.header.kind != expected_kind {
             transport.close();
-            return Err(ClientError::Forbidden {
-                code: "encrypted_remote_frame_invalid".to_string(),
-                message: "unexpected encrypted frame kind".to_string(),
-            });
+            return Err(ClientError::Transport(
+                "unexpected encrypted frame kind; session reset required".to_string(),
+            ));
         }
         if frame.header.stream_id != expected_stream_id {
             transport.close();
-            return Err(ClientError::Forbidden {
-                code: "encrypted_remote_frame_invalid".to_string(),
-                message: "encrypted frame stream_id mismatch".to_string(),
-            });
+            return Err(ClientError::Transport(
+                "encrypted frame stream_id mismatch; session reset required".to_string(),
+            ));
         }
         let next_len = out
             .len()
@@ -565,6 +586,8 @@ struct ActiveSession {
 struct SessionState {
     active: Option<ActiveSession>,
     resumption_ticket: Option<RemoteResumptionTicketEnvelope>,
+    last_allowed_project_ids: Vec<String>,
+    last_project_scope_restricted: bool,
     last_generation: u64,
     revoked_code: Option<String>,
 }
@@ -574,6 +597,8 @@ impl SessionState {
         Self {
             active: None,
             resumption_ticket: None,
+            last_allowed_project_ids: Vec::new(),
+            last_project_scope_restricted: true,
             last_generation: 0,
             revoked_code: None,
         }
@@ -588,7 +613,35 @@ impl SessionState {
     fn invalidate(&mut self, code: impl Into<String>) {
         self.drop_active();
         self.resumption_ticket = None;
+        self.last_allowed_project_ids.clear();
+        self.last_project_scope_restricted = true;
         self.revoked_code = Some(code.into());
+    }
+}
+
+struct InFlightSessionGuard<'a> {
+    state: &'a mut SessionState,
+    committed: bool,
+}
+
+impl<'a> InFlightSessionGuard<'a> {
+    fn new(state: &'a mut SessionState) -> Self {
+        Self {
+            state,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for InFlightSessionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.state.drop_active();
+        }
     }
 }
 
@@ -901,6 +954,8 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
         }
         state.last_generation = next_gen;
         state.resumption_ticket = verified.payload().resumption_ticket.clone();
+        state.last_allowed_project_ids = verified.allowed_project_ids().to_vec();
+        state.last_project_scope_restricted = verified.project_scope_restricted();
         state.active = Some(ActiveSession {
             connection_id: challenge.connection_id,
             connection_generation: next_gen,
@@ -920,6 +975,32 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
             }
             _ => {}
         }
+    }
+
+    async fn check_claimed_job_scope(&self, job: &ClaimedJob) -> Result<(), ClientError> {
+        let (restricted, allowed) = {
+            let state = self.state.lock().await;
+            (
+                state.last_project_scope_restricted,
+                state.last_allowed_project_ids.clone(),
+            )
+        };
+        if restricted && !allowed.iter().any(|pid| pid == &job.project_id) {
+            let _ = self
+                .release(
+                    &job.request_id,
+                    &job.platform,
+                    job.attempt,
+                    &job.lease_id,
+                    &self.identity.device_id,
+                )
+                .await;
+            return Err(ClientError::Forbidden {
+                code: "project_scope_denied".to_string(),
+                message: "claimed job projectId is outside approved session scope".to_string(),
+            });
+        }
+        Ok(())
     }
 
     async fn send_rpc(
@@ -949,6 +1030,7 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
                 return Err(err);
             }
         };
+        let guard = InFlightSessionGuard::new(&mut state);
         let resp_frames = match self
             .channel
             .exchange_encrypted_frames(&conn_id, req_frames)
@@ -956,33 +1038,26 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
         {
             Ok(frames) => frames,
             Err(err) => {
-                if is_transport_error(&err) {
-                    state.drop_active();
-                } else {
-                    self.maybe_invalidate_on_error(&mut state, &err);
+                if !is_transport_error(&err) {
+                    self.maybe_invalidate_on_error(guard.state, &err);
                 }
                 return Err(err);
             }
         };
-        let active = state
-            .active
-            .as_mut()
-            .ok_or_else(|| ClientError::Transport("encrypted-remote session closed".to_string()))?;
-        let plain = match decrypt_chunked_frames(
+        let active =
+            guard.state.active.as_mut().ok_or_else(|| {
+                ClientError::Transport("encrypted-remote session closed".to_string())
+            })?;
+        let plain = decrypt_chunked_frames(
             &mut active.transport,
             stream_id,
             RemoteFrameKind::HttpResponse,
             RemoteFrameKind::HttpDataResponse,
             &resp_frames,
-        ) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                state.drop_active();
-                return Err(err);
-            }
-        };
+        )?;
         let response: QaNodeRpcResponse = serde_json::from_slice(&plain)
             .map_err(|err| ClientError::InvalidResponse(err.to_string()))?;
+        guard.commit();
         if let QaNodeRpcResponse::Error { ref error } = response {
             let client_err = error.clone().into_client_error();
             self.maybe_invalidate_on_error(&mut state, &client_err);
@@ -1033,12 +1108,13 @@ impl<C: EncryptedRemoteChannel> QaNodeTransport for EncryptedRemoteTransport<C> 
             };
             match self.send_rpc(rpc, &[]).await? {
                 QaNodeRpcResponse::Claim { value } => {
-                    if let Some(ref job) = value
-                        && job.lease_id.trim().is_empty()
-                    {
-                        return Err(ClientError::InvalidResponse(
-                            "claimed job missing leaseId".to_string(),
-                        ));
+                    if let Some(ref job) = value {
+                        if job.lease_id.trim().is_empty() {
+                            return Err(ClientError::InvalidResponse(
+                                "claimed job missing leaseId".to_string(),
+                            ));
+                        }
+                        self.check_claimed_job_scope(job).await?;
                     }
                     Ok(value)
                 }
@@ -1270,7 +1346,15 @@ fn map_secure_error(err: SecureError) -> ClientError {
             code: "auth_failed".to_string(),
             message: err.to_string(),
         },
-        SecureError::SessionClosed => ClientError::Transport(err.to_string()),
+        SecureError::SessionClosed
+        | SecureError::DecryptFailed
+        | SecureError::ReplayDetected
+        | SecureError::SequenceOutOfWindow
+        | SecureError::RekeyRequired
+        | SecureError::CounterExhausted
+        | SecureError::EncryptFailed
+        | SecureError::FrameTypeMismatch
+        | SecureError::Wire(_) => ClientError::Transport(err.to_string()),
         other => ClientError::Forbidden {
             code: "encrypted_remote_security_error".to_string(),
             message: other.to_string(),
@@ -1490,6 +1574,9 @@ mod tests {
         resume_count: usize,
         exchange_count: usize,
         authenticated_devices: std::collections::BTreeSet<String>,
+        device_ticket_expiry_ms: BTreeMap<String, u64>,
+        delay_next_exchange_ms: Option<u64>,
+        corrupt_next_response: bool,
         clock_ms: u64,
     }
 
@@ -1529,6 +1616,9 @@ mod tests {
                     resume_count: 0,
                     exchange_count: 0,
                     authenticated_devices: std::collections::BTreeSet::new(),
+                    device_ticket_expiry_ms: BTreeMap::new(),
+                    delay_next_exchange_ms: None,
+                    corrupt_next_response: false,
                     clock_ms,
                 }),
             })
@@ -1875,7 +1965,11 @@ mod tests {
                 }
                 let now_ms = st.clock_ms;
                 let now_secs = now_ms / 1_000;
-                let expect_resume = st.authenticated_devices.contains(&live_peer.device_id);
+                let expect_resume = st.authenticated_devices.contains(&live_peer.device_id)
+                    && st
+                        .device_ticket_expiry_ms
+                        .get(&live_peer.device_id)
+                        .is_some_and(|exp| now_ms < *exp);
                 if expect_resume {
                     let host_id = st.host_id.clone();
                     let host_key_epoch = st.host_key_epoch;
@@ -1903,6 +1997,7 @@ mod tests {
                             now_ms,
                         })
                         .map_err(map_secure_error)?;
+                    let next_exp = next_ticket.expires_at_ms;
                     let resume_ok = RemoteResumeOkPayload {
                         protocol_version: REMOTE_PROTOCOL_VERSION,
                         connection_generation: pending.session_generation,
@@ -1918,6 +2013,8 @@ mod tests {
                         .encrypt_frame(RemoteFrameKind::ResumeOk, 0, 0, &encoded, now_secs)
                         .map_err(map_secure_error)?;
                     st.resume_count += 1;
+                    st.device_ticket_expiry_ms
+                        .insert(live_peer.device_id.clone(), next_exp);
                     st.active.insert(
                         connection_id.to_string(),
                         ActiveServerConnection {
@@ -1973,6 +2070,7 @@ mod tests {
                         now_ms,
                     })
                     .map_err(map_secure_error)?;
+                let ticket_exp = ticket.expires_at_ms;
                 let auth_ok = RemoteAuthOkPayload {
                     protocol_version: REMOTE_PROTOCOL_VERSION,
                     host_id: st.host_id.clone(),
@@ -1994,6 +2092,8 @@ mod tests {
                     .map_err(map_secure_error)?;
                 st.auth_count += 1;
                 st.authenticated_devices.insert(live_peer.device_id.clone());
+                st.device_ticket_expiry_ms
+                    .insert(live_peer.device_id.clone(), ticket_exp);
                 st.active.insert(
                     connection_id.to_string(),
                     ActiveServerConnection {
@@ -2061,19 +2161,33 @@ mod tests {
                         "simulated mid-report drop".to_string(),
                     ));
                 }
+                let delay_ms = st.delay_next_exchange_ms.take();
+                let corrupt = st.corrupt_next_response;
+                st.corrupt_next_response = false;
                 let rpc_resp = Self::handle_rpc(&mut st, &device_id, rpc_req, payload).await;
                 let resp_bytes = serde_json::to_vec(&rpc_resp)
                     .map_err(|err| ClientError::InvalidResponse(err.to_string()))?;
                 let now_secs = st.clock_ms / 1_000;
                 let conn = st.active.get_mut(connection_id).expect("active conn");
-                encrypt_chunked_frames(
+                let mut frames = encrypt_chunked_frames(
                     &mut conn.transport,
                     stream_id,
                     RemoteFrameKind::HttpResponse,
                     RemoteFrameKind::HttpDataResponse,
                     &resp_bytes,
                     now_secs,
-                )
+                )?;
+                if corrupt
+                    && let Some(first) = frames.first_mut()
+                    && let Some(b) = first.last_mut()
+                {
+                    *b ^= 0xff;
+                }
+                drop(st);
+                if let Some(ms) = delay_ms {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                Ok(frames)
             })
         }
     }
@@ -2159,54 +2273,90 @@ mod tests {
     #[test]
     fn verify_trust_store_requires_active_approved_qa_node() {
         let valid = make_valid_trust_store("mac-qa-a", "gcp-pm-seoul");
-        let session = verify_hybrid_trust_store_for_qa_node(&valid, "mac-qa-a", "gcp-pm-seoul")
-            .expect("valid trust store");
+        let projects = vec!["proj-1".to_string()];
+        let session =
+            verify_hybrid_trust_store_for_qa_node(&valid, "mac-qa-a", "gcp-pm-seoul", &projects)
+                .expect("valid trust store");
         assert_eq!(session.node_id(), "mac-qa-a");
         assert_eq!(session.coordinator_host_id(), "gcp-pm-seoul");
         assert_eq!(session.host_key_epoch(), 2);
         assert_eq!(session.auth_session_id(), "auth-sess-1");
+        assert_eq!(session.expected_project_id(), "proj-1");
 
         assert!(matches!(
-            verify_hybrid_trust_store_for_qa_node(&valid, "mac-qa-b", "gcp-pm-seoul"),
+            verify_hybrid_trust_store_for_qa_node(&valid, "mac-qa-b", "gcp-pm-seoul", &projects),
             Err(ClientError::Forbidden { ref code, .. }) if code == "node_id_mismatch"
         ));
         assert!(matches!(
-            verify_hybrid_trust_store_for_qa_node(&valid, "mac-qa-a", "other-host"),
+            verify_hybrid_trust_store_for_qa_node(&valid, "mac-qa-a", "other-host", &projects),
             Err(ClientError::Forbidden { ref code, .. }) if code == "coordinator_host_mismatch"
+        ));
+        assert!(matches!(
+            verify_hybrid_trust_store_for_qa_node(&valid, "mac-qa-a", "gcp-pm-seoul", &[]),
+            Err(ClientError::Forbidden { ref code, .. }) if code == "project_scope_required"
+        ));
+        assert!(matches!(
+            verify_hybrid_trust_store_for_qa_node(
+                &valid,
+                "mac-qa-a",
+                "gcp-pm-seoul",
+                &["proj-other".to_string()]
+            ),
+            Err(ClientError::Forbidden { ref code, .. }) if code == "project_scope_mismatch"
         ));
 
         let mut inactive = valid.clone();
         inactive.auth_session.active = false;
         assert!(matches!(
-            verify_hybrid_trust_store_for_qa_node(&inactive, "mac-qa-a", "gcp-pm-seoul"),
+            verify_hybrid_trust_store_for_qa_node(&inactive, "mac-qa-a", "gcp-pm-seoul", &projects),
             Err(ClientError::Unauthorized { ref code, .. }) if code == "verified_session_required"
         ));
 
         let mut unapproved = valid.clone();
         unapproved.approved_nodes[0].approved = false;
         assert!(matches!(
-            verify_hybrid_trust_store_for_qa_node(&unapproved, "mac-qa-a", "gcp-pm-seoul"),
+            verify_hybrid_trust_store_for_qa_node(
+                &unapproved,
+                "mac-qa-a",
+                "gcp-pm-seoul",
+                &projects
+            ),
             Err(ClientError::Forbidden { ref code, .. }) if code == "device_revoked"
         ));
 
         let mut missing_node = valid.clone();
         missing_node.approved_nodes.clear();
         assert!(matches!(
-            verify_hybrid_trust_store_for_qa_node(&missing_node, "mac-qa-a", "gcp-pm-seoul"),
+            verify_hybrid_trust_store_for_qa_node(
+                &missing_node,
+                "mac-qa-a",
+                "gcp-pm-seoul",
+                &projects
+            ),
             Err(ClientError::Forbidden { ref code, .. }) if code == "device_not_approved"
         ));
 
         let mut wrong_role = valid.clone();
         wrong_role.approved_nodes[0].role = WorkerNodeRole::MacWorker;
         assert!(matches!(
-            verify_hybrid_trust_store_for_qa_node(&wrong_role, "mac-qa-a", "gcp-pm-seoul"),
+            verify_hybrid_trust_store_for_qa_node(
+                &wrong_role,
+                "mac-qa-a",
+                "gcp-pm-seoul",
+                &projects
+            ),
             Err(ClientError::Forbidden { ref code, .. }) if code == "invalid_node_role"
         ));
 
         let mut wrong_epoch = valid.clone();
         wrong_epoch.approved_nodes[0].host_key_epoch = 1;
         assert!(matches!(
-            verify_hybrid_trust_store_for_qa_node(&wrong_epoch, "mac-qa-a", "gcp-pm-seoul"),
+            verify_hybrid_trust_store_for_qa_node(
+                &wrong_epoch,
+                "mac-qa-a",
+                "gcp-pm-seoul",
+                &projects
+            ),
             Err(ClientError::Forbidden { ref code, .. }) if code == "host_key_epoch_mismatch"
         ));
 
@@ -2214,7 +2364,12 @@ mod tests {
         missing_scope.approved_nodes[0].allowed_permission_scopes =
             vec!["mobile:readonly".to_string()];
         assert!(matches!(
-            verify_hybrid_trust_store_for_qa_node(&missing_scope, "mac-qa-a", "gcp-pm-seoul"),
+            verify_hybrid_trust_store_for_qa_node(
+                &missing_scope,
+                "mac-qa-a",
+                "gcp-pm-seoul",
+                &projects
+            ),
             Err(ClientError::Forbidden { ref code, .. }) if code == "missing_qa_node_scope"
         ));
     }
@@ -2718,5 +2873,250 @@ mod tests {
         assert_eq!(calls_b.load(Ordering::SeqCst), 1);
         assert_eq!(coord_a.state.lock().await.reports.len(), 1);
         assert_eq!(coord_b.state.lock().await.reports.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn gate_heartbeat_timeout_and_decrypt_error_drop_session_and_recover() {
+        let coord = MockCoordinator::new("gcp-pm-seoul", 10_000);
+        let id = coord
+            .enroll_device("mac-qa-tmo", RemoteRole::QaNode, vec!["proj-1".to_string()])
+            .await;
+        let transport = Arc::new(EncryptedRemoteTransport::new(
+            id,
+            EncryptedRemoteTransportConfig::opt_in("gcp-pm-seoul".to_string())
+                .with_clock(Arc::new(|| 10_000)),
+            Arc::clone(&coord),
+        ));
+
+        assert!(transport.health().await.is_ok());
+        let gen_1 = transport.active_connection_generation().await.unwrap();
+        coord
+            .state
+            .lock()
+            .await
+            .active_leases
+            .insert("lease-tmo".to_string(), "mac-qa-tmo".to_string());
+        coord.state.lock().await.delay_next_exchange_ms = Some(250);
+
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(30),
+            transport.heartbeat("req-tmo", "android", 1, "lease-tmo", "mac-qa-tmo", 60_000),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert_eq!(transport.active_connection_generation().await, None);
+        assert!(!transport.is_revoked().await);
+
+        let hb_ok = transport
+            .heartbeat("req-tmo", "android", 1, "lease-tmo", "mac-qa-tmo", 60_000)
+            .await
+            .expect("reconnect heartbeat succeeds");
+        assert!(hb_ok.confirms_running_lease());
+        let gen_2 = transport.active_connection_generation().await.unwrap();
+        assert!(gen_2 > gen_1);
+
+        coord.state.lock().await.corrupt_next_response = true;
+        let decrypt_err = transport
+            .heartbeat("req-tmo", "android", 1, "lease-tmo", "mac-qa-tmo", 60_000)
+            .await
+            .unwrap_err();
+        assert!(matches!(decrypt_err, ClientError::Transport(_)));
+        assert_eq!(transport.active_connection_generation().await, None);
+        assert!(!transport.is_revoked().await);
+
+        let hb_after_corrupt = transport
+            .heartbeat("req-tmo", "android", 1, "lease-tmo", "mac-qa-tmo", 60_000)
+            .await
+            .expect("fresh handshake recovers after decrypt failure");
+        assert!(hb_after_corrupt.confirms_running_lease());
+        assert!(transport.active_connection_generation().await.unwrap() > gen_2);
+    }
+
+    #[tokio::test]
+    async fn reconnect_after_60s_ticket_expiry_performs_full_reauth_and_respects_revocation() {
+        let coord = MockCoordinator::new("gcp-pm-seoul", 10_000);
+        let id = coord
+            .enroll_device("mac-qa-60s", RemoteRole::QaNode, vec!["proj-1".to_string()])
+            .await;
+        let clock = Arc::new(AtomicU64::new(10_000));
+        let clock_clone = Arc::clone(&clock);
+        let transport = Arc::new(EncryptedRemoteTransport::new(
+            id,
+            EncryptedRemoteTransportConfig::opt_in("gcp-pm-seoul".to_string())
+                .with_clock(Arc::new(move || clock_clone.load(Ordering::SeqCst))),
+            Arc::clone(&coord),
+        ));
+
+        assert!(transport.health().await.is_ok());
+        let gen_1 = transport.active_connection_generation().await.unwrap();
+        assert_eq!(coord.state.lock().await.auth_count, 1);
+
+        clock.store(75_000, Ordering::SeqCst);
+        coord.state.lock().await.clock_ms = 75_000;
+        transport.simulate_transport_drop().await;
+
+        assert!(transport.health().await.is_ok());
+        let gen_2 = transport.active_connection_generation().await.unwrap();
+        assert!(gen_2 > gen_1);
+        assert_eq!(coord.state.lock().await.auth_count, 2);
+        assert_eq!(coord.state.lock().await.resume_count, 0);
+        assert!(!transport.is_revoked().await);
+
+        let id_strict = coord
+            .enroll_device(
+                "mac-qa-strict-resume",
+                RemoteRole::QaNode,
+                vec!["proj-1".to_string()],
+            )
+            .await;
+        let strict_clock = Arc::new(AtomicU64::new(75_000));
+        let strict_clock_clone = Arc::clone(&strict_clock);
+        let strict_transport = EncryptedRemoteTransport::new(
+            id_strict,
+            EncryptedRemoteTransportConfig::opt_in("gcp-pm-seoul".to_string())
+                .with_full_reauth_on_reconnect(false)
+                .with_clock(Arc::new(move || strict_clock_clone.load(Ordering::SeqCst))),
+            Arc::clone(&coord),
+        );
+        assert!(strict_transport.health().await.is_ok());
+        strict_clock.store(140_000, Ordering::SeqCst);
+        coord.state.lock().await.clock_ms = 140_000;
+        strict_transport.simulate_transport_drop().await;
+        assert!(matches!(
+            strict_transport.health().await,
+            Err(ClientError::Unauthorized { ref code, .. })
+                if code == "resumption_ticket_unavailable"
+        ));
+
+        coord.revoke_device("mac-qa-60s").await;
+        clock.store(145_000, Ordering::SeqCst);
+        coord.state.lock().await.clock_ms = 145_000;
+        transport.simulate_transport_drop().await;
+        assert!(matches!(
+            transport.health().await,
+            Err(ClientError::Forbidden { ref code, .. }) if code == "device_revoked"
+        ));
+        assert!(transport.is_revoked().await);
+    }
+
+    #[tokio::test]
+    async fn project_scope_violation_rejected_at_transport_and_runner_without_affecting_session() {
+        let dir = TestDir::new("af-qa-project-scope");
+        let coord = MockCoordinator::new("gcp-pm-seoul", 10_000);
+        let id = coord
+            .enroll_device(
+                "mac-qa-scope",
+                RemoteRole::QaNode,
+                vec!["proj-1".to_string()],
+            )
+            .await;
+        let transport = Arc::new(EncryptedRemoteTransport::new(
+            id,
+            EncryptedRemoteTransportConfig::opt_in("gcp-pm-seoul".to_string())
+                .with_clock(Arc::new(|| 10_000)),
+            Arc::clone(&coord),
+        ));
+
+        let mut wrong_project_job = make_sample_job("req-wrong-proj", "lease-wrong-proj");
+        wrong_project_job.project_id = "proj-forbidden".to_string();
+        coord.enqueue_job(wrong_project_job).await;
+
+        let claim_err = transport
+            .claim(&ClaimJobRequest {
+                node_id: "mac-qa-scope".to_string(),
+                platforms: vec!["android".to_string()],
+                project_ids: vec!["proj-1".to_string()],
+                lease_ttl_ms: 60_000,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            claim_err,
+            ClientError::Forbidden { ref code, .. } if code == "project_scope_denied"
+        ));
+        assert!(!transport.is_revoked().await);
+        assert!(
+            !coord
+                .state
+                .lock()
+                .await
+                .active_leases
+                .contains_key("lease-wrong-proj")
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let opts = RunOptions::from_config_path(&dir.path().join("config.json"));
+        let runner = QaNodeRunner::with_coordinator_transport(
+            make_node_config("mac-qa-scope"),
+            "gcp-pm-seoul",
+            transport,
+            Arc::new(FakeProbe {
+                device_id: "emulator-scope".to_string(),
+            }),
+            Arc::new(FakeExecutor {
+                calls: Arc::clone(&calls),
+                artifact_bytes: Vec::new(),
+                exec_delay: Duration::from_millis(5),
+            }),
+            opts,
+        )
+        .expect("runner");
+
+        coord
+            .enqueue_job(make_sample_job("req-allowed", "lease-allowed"))
+            .await;
+        assert!(matches!(
+            runner.run_once().await.expect("allowed project succeeds"),
+            RunOnceOutcome::Reported { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let dir_runner = TestDir::new("af-qa-runner-scope");
+        let calls_r = Arc::new(AtomicUsize::new(0));
+        let id_unrestricted = coord
+            .enroll_device(
+                "mac-qa-runner-only",
+                RemoteRole::QaNode,
+                vec!["proj-1".to_string(), "proj-forbidden".to_string()],
+            )
+            .await;
+        let transport_unrestricted = Arc::new(EncryptedRemoteTransport::new(
+            id_unrestricted,
+            EncryptedRemoteTransportConfig::opt_in("gcp-pm-seoul".to_string())
+                .with_clock(Arc::new(|| 10_000)),
+            Arc::clone(&coord),
+        ));
+        let mut wrong_runner_job = make_sample_job("req-runner-wrong", "lease-runner-wrong");
+        wrong_runner_job.project_id = "proj-forbidden".to_string();
+        coord.enqueue_job(wrong_runner_job).await;
+        let runner_scoped = QaNodeRunner::with_coordinator_transport(
+            make_node_config("mac-qa-runner-only"),
+            "gcp-pm-seoul",
+            transport_unrestricted,
+            Arc::new(FakeProbe {
+                device_id: "emulator-r".to_string(),
+            }),
+            Arc::new(FakeExecutor {
+                calls: Arc::clone(&calls_r),
+                artifact_bytes: Vec::new(),
+                exec_delay: Duration::from_millis(5),
+            }),
+            RunOptions::from_config_path(&dir_runner.path().join("config.json")),
+        )
+        .expect("runner scoped");
+        assert!(matches!(
+            runner_scoped.run_once().await,
+            Err(RunnerError::Client(ClientError::Forbidden { ref code, .. }))
+                if code == "project_scope_denied"
+        ));
+        assert_eq!(calls_r.load(Ordering::SeqCst), 0);
+        assert!(
+            !coord
+                .state
+                .lock()
+                .await
+                .active_leases
+                .contains_key("lease-runner-wrong")
+        );
     }
 }

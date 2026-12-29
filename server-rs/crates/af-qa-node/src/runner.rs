@@ -765,6 +765,23 @@ impl QaNodeRunner {
         job: ClaimedJob,
         probe_result: &DeviceProbeResult,
     ) -> Result<RunOnceOutcome, RunnerError> {
+        if !self.config.project_ids.is_empty() && !self.config.project_ids.contains(&job.project_id)
+        {
+            let _ = self
+                .transport
+                .release(
+                    &job.request_id,
+                    &job.platform,
+                    job.attempt,
+                    &job.lease_id,
+                    &self.config.node_id,
+                )
+                .await;
+            return Err(RunnerError::Client(ClientError::Forbidden {
+                code: "project_scope_denied".to_string(),
+                message: "claimed job projectId is outside configured project_ids".to_string(),
+            }));
+        }
         let selected_device = probe_result
             .first_device_for(&job.platform)
             .ok_or_else(|| ClientError::InvalidResponse("No device for claimed platform".into()))?;

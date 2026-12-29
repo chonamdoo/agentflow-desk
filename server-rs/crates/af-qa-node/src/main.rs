@@ -416,8 +416,12 @@ async fn cmd_run(args: &[String]) -> u8 {
                 return 4;
             }
         };
-        let verified = match verify_hybrid_trust_store_for_qa_node(&store, &cfg.node_id, &coord_id)
-        {
+        let verified = match verify_hybrid_trust_store_for_qa_node(
+            &store,
+            &cfg.node_id,
+            &coord_id,
+            &cfg.project_ids,
+        ) {
             Ok(v) => v,
             Err(err) => {
                 eprintln!(
