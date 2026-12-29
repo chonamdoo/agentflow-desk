@@ -1275,18 +1275,38 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
     .await;
     let sess_rec = sess_rec_resp["sessionId"].as_str().unwrap().to_string();
 
-    let (st_blocked_msg, _) = api(
+    for attempt in 0..2 {
+        let (st_blocked_msg, blocked_body) = api(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sess_rec}/messages"),
+            Some(json!({ "text": "BLOCKED_ON_MISMATCH" })),
+        )
+        .await;
+        assert_eq!(
+            st_blocked_msg,
+            StatusCode::CONFLICT,
+            "attempt {attempt}: {blocked_body}"
+        );
+        assert_eq!(
+            blocked_body["error"]["code"], "account_identity_unverified",
+            "attempt {attempt}: {blocked_body}"
+        );
+    }
+    let (_, after_mismatch_sess) = api(
         srv.port,
-        Method::POST,
-        &format!("/api/sessions/{sess_rec}/messages"),
-        Some(json!({ "text": "BLOCKED_ON_MISMATCH" })),
+        Method::GET,
+        &format!("/api/sessions/{sess_rec}"),
+        None,
     )
     .await;
-    assert_eq!(st_blocked_msg, StatusCode::OK);
-    let blocked_turn = wait_session_idle_after(srv.port, &sess_rec, 1).await;
     assert_eq!(
-        blocked_turn["turns"][0]["error"]["code"],
-        "account_identity_unverified"
+        after_mismatch_sess["turns"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0),
+        0,
+        "rejected mismatch sends must create 0 turns"
     );
     assert!(
         !exec_log.exists(),
@@ -1328,7 +1348,12 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
     let gen_after_refresh = recovered_probe["status"]["authGeneration"]
         .as_i64()
         .expect("authGeneration after refresh");
-    assert!(gen_after_refresh >= 2);
+    assert_eq!(
+        Some(gen_after_refresh),
+        recovered_probe["account"]["authGeneration"].as_i64(),
+        "status.authGeneration must match authoritative DB account.authGeneration"
+    );
+    assert!(gen_after_refresh >= 1);
 
     fs::write(dir_rec.join("mode_auth_expired_turn"), "1").unwrap();
     let (st_exp_msg, _) = api(
@@ -1339,8 +1364,8 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
     )
     .await;
     assert_eq!(st_exp_msg, StatusCode::OK);
-    let exp_turn = wait_session_idle_after(srv.port, &sess_rec, 2).await;
-    assert_eq!(exp_turn["turns"][1]["error"]["code"], "auth_required");
+    let exp_turn = wait_session_idle_after(srv.port, &sess_rec, 1).await;
+    assert_eq!(exp_turn["turns"][0]["error"]["code"], "auth_required");
     let _ = fs::remove_file(dir_rec.join("mode_auth_expired_turn"));
     let exec_count_before_reauth = fs::read_to_string(&exec_log)
         .expect("exec log")
@@ -1402,6 +1427,49 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
             .count(),
         exec_count_before_reauth,
         "reauth recovery must trigger 0 auto-resent turns until user retries"
+    );
+    let (_, after_reauth_sess) = api(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sess_rec}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        after_reauth_sess["turns"].as_array().unwrap().len(),
+        1,
+        "reauth recovery must not create duplicate turns"
+    );
+
+    let (st_after_reauth, after_reauth_body) = api(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sess_rec}/messages"),
+        Some(json!({ "text": "AFTER_REAUTH_OK" })),
+    )
+    .await;
+    assert_eq!(
+        st_after_reauth,
+        StatusCode::OK,
+        "send after reauth failed: {after_reauth_body}"
+    );
+    let reauth_turn = wait_session_idle_after(srv.port, &sess_rec, 2).await;
+    assert_eq!(
+        reauth_turn["turns"][1]["status"], "completed",
+        "{reauth_turn}"
+    );
+    let reauth_items = serde_json::to_string(&reauth_turn["items"]).expect("reauth items");
+    assert!(
+        reauth_items.contains("reply-from-user-rec-api-absent"),
+        "reauth_items={reauth_items}"
+    );
+    assert_eq!(
+        fs::read_to_string(&exec_log)
+            .expect("exec log")
+            .lines()
+            .count(),
+        exec_count_before_reauth + 1,
+        "post-reauth send must run exactly 1 CLI exec without duplicates"
     );
 
     fs::write(dir_rec.join("mode_late_stale_auth_turn"), "1").unwrap();

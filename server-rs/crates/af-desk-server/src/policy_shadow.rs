@@ -3139,6 +3139,44 @@ pub fn is_requested_account_ready_on_db(
     }
 }
 
+pub fn session_account_auth_conflict_on_db(
+    db: &DeskDb,
+    requested_provider: &str,
+    requested_account: Option<&str>,
+) -> Option<(&'static str, &'static str)> {
+    let norm_provider = normalize_provider_key(requested_provider);
+    let id = requested_account.map(str::trim).filter(|s| !s.is_empty())?;
+    if norm_provider.is_empty() {
+        return None;
+    }
+    let account = match crate::bot_account_gate::load_account_with_probe(db, db.data_dir(), id) {
+        Ok(Some(account)) => account,
+        Ok(None) | Err(_) => return None,
+    };
+    if !matches!(
+        crate::bot_account_gate::check_bot_availability(Some(&account), id, &norm_provider),
+        Ok(af_desk_db::bot_policy::ExternalBotAvailability::AuthExpired)
+    ) {
+        return None;
+    }
+    let failure_class = account
+        .get("failureClass")
+        .or_else(|| account.get("failure_class"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    match failure_class.as_deref() {
+        Some("account_org_mismatch") => Some((
+            "account_identity_unverified",
+            "This account identity is not verified yet",
+        )),
+        Some("cli_auth_expired" | "auth_required") => Some((
+            "account_login_required",
+            "This account requires login before starting a turn",
+        )),
+        _ => None,
+    }
+}
+
 pub fn account_row_exists(db: &DeskDb, account_id: &str) -> bool {
     !matches!(
         db.get_provider_account(account_id),
@@ -3920,6 +3958,115 @@ mod tests {
             )
             .expect("stored foreign sentinel")
         );
+    }
+
+    #[test]
+    fn session_account_auth_conflict_distinguishes_login_mismatch_and_unavailable() {
+        let dir = tempfile_dir::TempDir::new("auth-conflict");
+        let db_path = dir.path.join("agentflow.db");
+        let db = DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        for (id, enabled) in [
+            ("acc-login", true),
+            ("acc-mismatch", true),
+            ("acc-disabled", false),
+            ("acc-archived", true),
+            ("acc-billing", true),
+            ("acc-stale", true),
+        ] {
+            db.create_provider_account(&json!({
+                "id": id,
+                "providerKind": "claude",
+                "label": id,
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "enabled": enabled,
+            }))
+            .expect("create account");
+        }
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE provider_accounts SET archived_at = '2026-12-30T00:00:00Z' WHERE id = 'acc-archived'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("archive account");
+        let probes = json!({
+            "acc-login": {
+                "authState": "needs_login",
+                "verificationState": "needs_login",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 1,
+                "failureClass": "cli_auth_expired",
+            },
+            "acc-mismatch": {
+                "authState": "error",
+                "verificationState": "unverified",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 1,
+                "failureClass": "account_org_mismatch",
+            },
+            "acc-disabled": {
+                "authState": "needs_login",
+                "verificationState": "needs_login",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 1,
+                "failureClass": "cli_auth_expired",
+            },
+            "acc-archived": {
+                "authState": "error",
+                "verificationState": "unverified",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 1,
+                "failureClass": "account_org_mismatch",
+            },
+            "acc-billing": {
+                "authState": "error",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 1,
+                "failureClass": "billing_inactive",
+            },
+            "acc-stale": {
+                "authState": "needs_login",
+                "verificationState": "needs_login",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 0,
+                "failureClass": "cli_auth_expired",
+            },
+        });
+        std::fs::write(
+            dir.path.join("provider-account-probes.json"),
+            serde_json::to_vec(&probes).expect("encode probes"),
+        )
+        .expect("write probes");
+
+        assert_eq!(
+            super::session_account_auth_conflict_on_db(&db, "claude", Some("acc-login"))
+                .map(|(code, _)| code),
+            Some("account_login_required")
+        );
+        assert_eq!(
+            super::session_account_auth_conflict_on_db(&db, "claude", Some("acc-mismatch"))
+                .map(|(code, _)| code),
+            Some("account_identity_unverified")
+        );
+        for id in ["acc-disabled", "acc-archived", "acc-billing", "acc-stale"] {
+            assert_eq!(
+                super::session_account_auth_conflict_on_db(&db, "claude", Some(id)),
+                None,
+                "id={id}"
+            );
+        }
+        assert_eq!(
+            super::session_account_auth_conflict_on_db(&db, "claude", Some("acc-missing")),
+            None
+        );
+        assert_eq!(
+            super::session_account_auth_conflict_on_db(&db, "codex", Some("acc-login")),
+            None
+        );
+        let _ = db.close();
     }
 
     mod tempfile_dir {

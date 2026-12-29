@@ -1501,6 +1501,24 @@ async fn dispatch_session_turn_action_locked_inner(
                     &[policy_account],
                     cross_parent_control,
                 );
+            let conflict_for_unavailable = |default_message: String| {
+                if let Some((code, message)) =
+                    crate::policy_shadow::session_account_auth_conflict_on_db(
+                        db,
+                        req_provider,
+                        policy_account,
+                    )
+                {
+                    return DbError::Conflict {
+                        code,
+                        message: message.to_string(),
+                    };
+                }
+                DbError::Conflict {
+                    code: "account_unavailable",
+                    message: default_message,
+                }
+            };
             if let Err(reason) = crate::policy_shadow::enforce_provider_policy_with_stop(
                 crate::policy_shadow::ProviderPolicyStopParams {
                     provider_contract,
@@ -1520,6 +1538,11 @@ async fn dispatch_session_turn_action_locked_inner(
                     autonomy,
                 },
             ) {
+                if reason == af_protocol::policy::PolicyDenyReason::AccountUnavailable {
+                    return Err(conflict_for_unavailable(
+                        crate::policy_shadow::stop_deny_message(reason).to_string(),
+                    ));
+                }
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
             if !current.is_af_bound()
@@ -1528,10 +1551,9 @@ async fn dispatch_session_turn_action_locked_inner(
                 return Err(crate::provider_update::provider_update_in_progress_db_error());
             }
             if chat_account_unavailable && !skip_chat_account_readiness {
-                return Err(DbError::Conflict {
-                    code: "account_unavailable",
-                    message: crate::session_runner::CHAT_ACCOUNT_UNAVAILABLE.to_string(),
-                });
+                return Err(conflict_for_unavailable(
+                    crate::session_runner::CHAT_ACCOUNT_UNAVAILABLE.to_string(),
+                ));
             }
             if crate::capability::misc::is_multi_account_login_available(
                 None,
