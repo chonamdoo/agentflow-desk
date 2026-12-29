@@ -359,7 +359,14 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   const verifyDrafts = async (expectedInstance?: string) => {
-    if (!identity || stopped || restartInProgress || conn().auth !== "ok") return;
+    if (
+      !identity ||
+      stopped ||
+      restartInProgress ||
+      conn().auth !== "ok" ||
+      conn().hostOriginExpired
+    )
+      return;
     suspendDrafts();
     const request = new AbortController();
     identityRequest = request;
@@ -414,7 +421,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   }
   const offIdentity = useConnectionStore.subscribe((next, prev) => {
     if (!identity || stopped) return;
-    if (next.auth !== "ok") {
+    if (next.auth !== "ok" || next.hostOriginExpired) {
       identityRequest?.abort();
       return;
     }
@@ -560,12 +567,28 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       useTranscriptsStore.getState().clearSubagentControls();
       useFailoverNoticesStore.getState().clear();
     }
+    if (next.hostOriginExpired && !prev.hostOriginExpired) {
+      identityRequest?.abort();
+      clearTimeout(snapshotRetry);
+      snapshotRetry = undefined;
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+      restartInProgress = false;
+      projectionPending = false;
+      resetProjectionRetry();
+      clearLiveControls();
+      blockPersonalAssistCapability();
+      return;
+    }
     if (prev.auth === "ok" && next.auth !== "ok") {
       blockPersonalAssistCapability();
       return;
     }
     if (!prev.disconnected && next.disconnected) {
       blockPersonalAssistCapability();
+      return;
+    }
+    if (next.hostOriginExpired) {
       return;
     }
     if (prev.accountScope !== next.accountScope) {
@@ -595,7 +618,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       clearLiveControls();
       blockPersonalAssistCapability();
     }
-    if (reconnected && !stopped) {
+    if (reconnected && !stopped && !conn().hostOriginExpired) {
       useTranscriptsStore.getState().clearSubagentControls();
       useFailoverNoticesStore.getState().clear();
       resetBotChatProgressStore();
@@ -604,7 +627,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       refreshPersonalAssistCapability(refetchEpoch);
       invalidateOtherQueries();
       justReconnected = true;
-    } else if (state === "open" && !stopped) {
+    } else if (state === "open" && !stopped && !conn().hostOriginExpired) {
       refreshActiveSwarmBatches(queryClient);
     }
   });
@@ -956,6 +979,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   const recoverRestart = async () => {
+    if (conn().hostOriginExpired) {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+      restartInProgress = false;
+      return;
+    }
     useSessionLimitsStore.getState().clear();
     const guard = captureConnectionResponseGuard();
     const read = snapshotReadGuard(queryClient);
@@ -965,7 +994,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       const snap = await coalesceSnapshotRequest(client, () => client.getSnapshot());
       if (stopped) return;
       const latestConn = conn();
-      if (latestConn.auth === "unauthorized" || getComposerDraftAuthEpoch() !== guard.authEpoch) {
+      if (
+        latestConn.auth === "unauthorized" ||
+        latestConn.hostOriginExpired ||
+        getComposerDraftAuthEpoch() !== guard.authEpoch
+      ) {
         clearTimeout(retryTimer);
         retryTimer = undefined;
         restartInProgress = false;
@@ -1029,7 +1062,21 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         conn().setAuth("unauthorized");
         return;
       }
-      if (latestConn.auth === "unauthorized" || getComposerDraftAuthEpoch() !== guard.authEpoch) {
+      if (
+        error instanceof ApiRequestError &&
+        error.status === 403 &&
+        error.code === "forbidden_host"
+      ) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+        restartInProgress = false;
+        return;
+      }
+      if (
+        latestConn.auth === "unauthorized" ||
+        latestConn.hostOriginExpired ||
+        getComposerDraftAuthEpoch() !== guard.authEpoch
+      ) {
         clearTimeout(retryTimer);
         retryTimer = undefined;
         restartInProgress = false;
@@ -1056,7 +1103,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   const refresh = (reason: "gap" | "too_far_behind" | "projection_updated") => {
-    if (restartInProgress || (reason === "projection_updated" && projectionRetryTimer)) return;
+    if (
+      restartInProgress ||
+      conn().hostOriginExpired ||
+      (reason === "projection_updated" && projectionRetryTimer)
+    )
+      return;
     if (inFlight) {
       if (reason === "projection_updated") {
         projectionPending = true;
@@ -1094,13 +1146,24 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         invalidateOtherQueries();
         if (reason !== "projection_updated") connect(effectiveSeq);
       })
-      .catch(() => {
+      .catch((error) => {
         if (
           stopped ||
           requestedGeneration !== generation ||
           restartInProgress ||
           !isConnectionResponseGuardCurrent(guard)
         ) {
+          return;
+        }
+        if (
+          conn().hostOriginExpired ||
+          (error instanceof ApiRequestError &&
+            error.status === 403 &&
+            error.code === "forbidden_host")
+        ) {
+          projectionPending = false;
+          resetProjectionRetry();
+          conn().setSocket("closed");
           return;
         }
         if (reason === "projection_updated") {
@@ -1117,7 +1180,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       .finally(() => {
         if (inFlight !== request) return;
         inFlight = undefined;
-        if (projectionPending && !stopped && conn().auth !== "unauthorized") {
+        if (
+          projectionPending &&
+          !stopped &&
+          conn().auth !== "unauthorized" &&
+          !conn().hostOriginExpired
+        ) {
           projectionPending = false;
           refresh("projection_updated");
         }

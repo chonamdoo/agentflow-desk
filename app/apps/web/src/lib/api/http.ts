@@ -174,7 +174,7 @@ const AUTH_LOSS_FORBIDDEN_CODES = new Set([
   "token_revoked",
 ]);
 
-function classifyPlainForbiddenBody(
+export function classifyPlainForbiddenBody(
   rawText: string,
 ): { code: "forbidden_host" | "forbidden_origin"; message: string } | undefined {
   const trimmed = rawText.trim();
@@ -262,7 +262,9 @@ export function createFetcher(
     const acceptUnprocessable = opts?.acceptUnprocessable ?? false;
     const signal = opts?.signal;
     const epoch = getComposerDraftAuthEpoch();
-    const sentInPeriod = useConnectionStore.getState().connectionPeriod;
+    const startConn = useConnectionStore.getState();
+    const sentInPeriod = startConn.connectionPeriod;
+    const sentHostInstanceId = startConn.hostInstanceId;
     const connectionId = isUnauthenticatedApiPath(path)
       ? null
       : normalizeConnectionId(fetcherOpts.getConnectionId?.());
@@ -360,8 +362,14 @@ export function createFetcher(
             : payload.error
           : payload?.error?.message);
       if (res.status === 403 && epoch === getComposerDraftAuthEpoch()) {
-        if (errCode === "forbidden_host") {
-          useConnectionStore.getState().markHostOriginExpired(Date.now());
+        const currentConn = useConnectionStore.getState();
+        if (
+          errCode === "forbidden_host" &&
+          sentInPeriod === currentConn.connectionPeriod &&
+          sentHostInstanceId === currentConn.hostInstanceId &&
+          currentConn.auth !== "unauthorized"
+        ) {
+          currentConn.markHostOriginExpired(Date.now());
         }
         if (isReadonlyMobileForbiddenResponse(method, path, errCode, errMessage)) {
           useConnectionStore.getState().setViewOnly(sentInPeriod);

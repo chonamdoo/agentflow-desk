@@ -7,7 +7,8 @@ import { HostDisconnectBanner, HostModeBanner } from "@/components/shell/host-mo
 import { createFetcher } from "@/lib/api/http";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
-import { startHostHeartbeat } from "@/lib/host-connection";
+import { probeHostHealth, startHostHeartbeat } from "@/lib/host-connection";
+import { listLiveSurfaces } from "@/lib/live-surface-api";
 import { purgePersistedComposerDrafts, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
@@ -446,12 +447,94 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
           await vi.advanceTimersByTimeAsync(15_000);
         });
         expect(getHealth).toHaveBeenCalledTimes(0);
+
+        Object.defineProperty(document, "hidden", { configurable: true, value: false });
+        document.dispatchEvent(new Event("visibilitychange"));
+        window.dispatchEvent(new Event("online"));
+        act(() => {
+          useConnectionStore.getState().setSocket("closed");
+        });
+        await expect(probeHostHealth({ ...baseClient, getHealth }, view.queryClient)).resolves.toBe(
+          false,
+        );
+        expect(getHealth).toHaveBeenCalledTimes(0);
       } finally {
         stopHeartbeat();
       }
     } finally {
       purgePersistedComposerDrafts();
       useConnectionStore.setState({ auth: "unknown", draftScope: null });
+    }
+  });
+
+  it("ignores stale 403 forbidden_host and stale 200 health responses across connection transitions, and stops retry on live-surfaces 403", async () => {
+    vi.useFakeTimers();
+    let resolveStale403!: (res: Response) => void;
+    const stale403Fetch = vi.fn<typeof fetch>(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveStale403 = resolve;
+        }),
+    );
+    vi.stubGlobal("fetch", stale403Fetch);
+
+    try {
+      useConnectionStore.setState({
+        auth: "ok",
+        socket: "open",
+        disconnected: false,
+        hostOriginExpired: false,
+        hostInstanceId: "host-1",
+      });
+      const fetcher = createFetcher("http://afold.localhost:4318");
+      const staleReq = fetcher.post("/sessions/sess-1/messages", { input: { text: "old" } });
+      useConnectionStore.getState().resetHostConnection();
+      useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-2" });
+      resolveStale403(
+        new Response("Forbidden host", {
+          status: 403,
+          headers: { "content-type": "text/plain; charset=UTF-8" },
+        }),
+      );
+      await expect(staleReq).rejects.toMatchObject({ status: 403, code: "forbidden_host" });
+      expect(useConnectionStore.getState().hostOriginExpired).toBe(false);
+
+      const baseClient = createMockClient();
+      const sampleHealth = await baseClient.getHealth();
+      const view = renderWithClient(<HostDisconnectBanner />, baseClient);
+      let resolveOldHealth!: () => void;
+      const getHealth = vi.fn(
+        () =>
+          new Promise<typeof sampleHealth>((resolve) => {
+            resolveOldHealth = () => resolve(sampleHealth);
+          }),
+      );
+      const pendingHealth = probeHostHealth({ ...baseClient, getHealth }, view.queryClient);
+      useConnectionStore.getState().markHostOriginExpired(Date.now());
+      resolveOldHealth();
+      await expect(pendingHealth).resolves.toBe(false);
+      expect(useConnectionStore.getState().hostOriginExpired).toBe(true);
+      expect(useConnectionStore.getState().disconnected).toBe(true);
+
+      useConnectionStore.getState().resetHostConnection();
+      useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-3" });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn<typeof fetch>().mockResolvedValueOnce(
+          new Response("Forbidden host", {
+            status: 403,
+            headers: { "content-type": "text/plain; charset=UTF-8" },
+          }),
+        ),
+      );
+      await expect(listLiveSurfaces("sess-1")).rejects.toMatchObject({
+        status: 403,
+        code: "forbidden_host",
+      });
+      expect(useConnectionStore.getState().hostOriginExpired).toBe(true);
+      expect(useConnectionStore.getState().auth).toBe("ok");
+    } finally {
+      useConnectionStore.setState({ auth: "unknown", draftScope: null, hostOriginExpired: false });
     }
   });
 });

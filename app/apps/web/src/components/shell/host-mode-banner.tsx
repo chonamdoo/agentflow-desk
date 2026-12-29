@@ -221,6 +221,7 @@ export function HostModeBanner() {
   const client = useClient();
   const { t } = useI18n();
   const auth = useConnectionStore((s) => s.auth);
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const snapshotHostMode = useSnapshotData((s) => s.hostMode, undefined);
   const storeHostMode = useConnectionStore((s) => s.hostMode);
   const storeCanResume = useConnectionStore((s) => s.hostCanResume);
@@ -228,6 +229,7 @@ export function HostModeBanner() {
 
   const shouldQueryHostStatus =
     client.kind === "http" &&
+    !hostOriginExpired &&
     (auth === "ok" || snapshotHostMode !== undefined || storeHostMode !== "normal");
 
   const hostStatusQuery = useQuery({
