@@ -3625,6 +3625,9 @@ impl ThreadPane {
 
     pub fn open_work_items_panel(&mut self, cx: &mut Context<Self>) {
         self.work_items_expanded = true;
+        if count_open_work_items(&self.work_items) == 0 && !self.work_items.is_empty() {
+            self.work_items_show_closed = true;
+        }
         self.work_item_add_open = false;
         self.work_item_active_field = None;
         self.work_items_history_open = false;

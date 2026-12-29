@@ -39,6 +39,7 @@ pub(super) struct OverviewSessionData {
     pub(super) github: Option<SessionGithubResponse>,
     pub(super) diff_additions: u64,
     pub(super) diff_deletions: u64,
+    pub(super) diff_stats_measured: bool,
 }
 
 impl OverviewSessionData {
@@ -50,27 +51,47 @@ impl OverviewSessionData {
         self.github = None;
         self.diff_additions = 0;
         self.diff_deletions = 0;
+        self.diff_stats_measured = false;
         self.request_seq
     }
 
-    pub(super) fn set_diff_stats(&mut self, additions: u64, deletions: u64) {
+    pub(super) fn begin_refresh_for_session(&mut self, session_id: &str) -> u64 {
+        if self.session_id.as_deref() == Some(session_id) {
+            self.request_seq = self.request_seq.wrapping_add(1);
+            self.request_seq
+        } else {
+            self.reset_for_session(Some(session_id.to_string()))
+        }
+    }
+
+    pub(super) fn set_diff_stats(&mut self, additions: u64, deletions: u64, stats_measured: bool) {
         self.diff_additions = additions;
         self.diff_deletions = deletions;
+        self.diff_stats_measured = stats_measured;
+    }
+
+    pub(super) fn clear_diff_stats(&mut self) {
+        self.diff_additions = 0;
+        self.diff_deletions = 0;
+        self.diff_stats_measured = false;
     }
 
     pub(super) fn accept_fetched(
         &mut self,
         session_id: &str,
         request_seq: u64,
-        flow: Option<SessionFlowResponse>,
+        flow: Option<Option<SessionFlowResponse>>,
         artifacts: Option<Vec<SessionArtifactRecord>>,
         github: Option<SessionGithubResponse>,
     ) -> bool {
         if self.session_id.as_deref() != Some(session_id) || self.request_seq != request_seq {
             return false;
         }
-        if let Some(flow) = flow {
-            self.flow_steps = flow.steps;
+        if let Some(flow_result) = flow {
+            match flow_result {
+                Some(flow) => self.flow_steps = flow.steps,
+                None => self.flow_steps.clear(),
+            }
         }
         if let Some(artifacts) = artifacts {
             self.artifacts = artifacts;
@@ -82,21 +103,31 @@ impl OverviewSessionData {
     }
 }
 
-pub(super) fn sum_changed_file_line_counts(files: &[ChangedFileSummary]) -> (u64, u64) {
-    files.iter().fold((0u64, 0u64), |(add, del), file| {
-        (
-            add.saturating_add(file.additions),
-            del.saturating_add(file.deletions),
-        )
-    })
+pub(super) fn sum_changed_file_line_counts(files: &[ChangedFileSummary]) -> (u64, u64, bool) {
+    if files.is_empty() {
+        return (0, 0, false);
+    }
+    let mut add = 0u64;
+    let mut del = 0u64;
+    let mut all_measured = true;
+    for file in files {
+        if file.stats_measured {
+            add = add.saturating_add(file.additions);
+            del = del.saturating_add(file.deletions);
+        } else {
+            all_measured = false;
+        }
+    }
+    (add, del, all_measured)
 }
 
 pub(super) fn format_diff_overview_badge(
     file_count: usize,
     additions: u64,
     deletions: u64,
+    stats_measured: bool,
 ) -> String {
-    if additions > 0 || deletions > 0 {
+    if stats_measured {
         format!("+{additions} \u{2212}{deletions}")
     } else {
         file_count.min(99).to_string()
@@ -104,18 +135,47 @@ pub(super) fn format_diff_overview_badge(
 }
 
 pub(crate) fn summarize_work_items_progress(items: &[SessionWorkItem]) -> Option<(usize, usize)> {
-    if items.is_empty() {
+    let active: Vec<&SessionWorkItem> = items
+        .iter()
+        .filter(|item| item.status != "dropped_by_user")
+        .collect();
+    if active.is_empty() {
         return None;
     }
-    let done = items
+    let done = active
         .iter()
         .filter(|item| item.status == "verified_done")
         .count();
-    Some((done, items.len()))
+    Some((done, active.len()))
 }
 
 pub(super) fn format_work_items_progress_badge(done: usize, total: usize) -> String {
     format!("{done}/{total}")
+}
+
+pub(super) const OVERVIEW_FLOW_MAX_VISIBLE_STEPS: usize = 4;
+
+fn flow_step_state(status: &str) -> PartState {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "waiting_human" | "waiting" | "needs_input" | "blocked" => PartState::Waiting,
+        "failed" | "error" => PartState::Failed,
+        "done" | "completed" | "merged" => PartState::Done,
+        "running" | "in_progress" | "active" => PartState::Running,
+        _ => PartState::Empty,
+    }
+}
+
+fn flow_step_owner_display(step: &SessionFlowStep) -> String {
+    let owner = step.owner_name.trim();
+    if !owner.is_empty() {
+        return owner.to_string();
+    }
+    step.provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+        .to_string()
 }
 
 pub(super) fn map_flow_steps(steps: &[SessionFlowStep]) -> Vec<NaraFlowStep> {
@@ -124,21 +184,352 @@ pub(super) fn map_flow_steps(steps: &[SessionFlowStep]) -> Vec<NaraFlowStep> {
     }
     steps
         .iter()
-        .map(|step| {
-            let state = match step.status.trim().to_ascii_lowercase().as_str() {
-                "waiting" | "needs_input" | "blocked" => PartState::Waiting,
-                "failed" | "error" => PartState::Failed,
-                "done" | "completed" | "merged" => PartState::Done,
-                "running" | "in_progress" | "active" => PartState::Running,
-                _ => PartState::Empty,
-            };
-            NaraFlowStep {
-                label: step.label.clone(),
-                owner: step.owner.clone(),
-                state,
-            }
+        .map(|step| NaraFlowStep {
+            label: step.label.clone(),
+            owner: flow_step_owner_display(step),
+            state: flow_step_state(&step.status),
         })
         .collect()
+}
+
+pub(super) fn overview_flow_preview_window(
+    steps: &[NaraFlowStep],
+    max_visible: usize,
+) -> (&[NaraFlowStep], usize) {
+    if max_visible == 0 || steps.len() <= max_visible {
+        return (steps, 0);
+    }
+    let focus = steps
+        .iter()
+        .position(|s| {
+            matches!(
+                s.state,
+                PartState::Waiting | PartState::Failed | PartState::Running
+            )
+        })
+        .unwrap_or_else(|| {
+            if steps.iter().all(|s| s.state == PartState::Done) {
+                steps.len() - 1
+            } else {
+                0
+            }
+        });
+    let half = max_visible / 2;
+    let start = focus
+        .saturating_sub(half)
+        .min(steps.len().saturating_sub(max_visible));
+    let end = start + max_visible;
+    (&steps[start..end], steps.len() - max_visible)
+}
+
+fn flow_step_status_label(status: &str, lang: NaraDisplayLang) -> &'static str {
+    match flow_step_state(status) {
+        PartState::Waiting => lang.text("확인 대기", "Waiting"),
+        PartState::Failed => lang.text("실패", "Failed"),
+        PartState::Done => lang.text("완료", "Done"),
+        PartState::Running => lang.text("진행 중", "Active"),
+        _ => lang.text("대기", "Pending"),
+    }
+}
+
+fn flow_owner_kind_label(owner_kind: &str, lang: NaraDisplayLang) -> Option<&'static str> {
+    match owner_kind.trim().to_ascii_lowercase().as_str() {
+        "human" => Some(lang.text("사람", "Human")),
+        "bot" => Some(lang.text("봇", "Bot")),
+        "provider" => Some(lang.text("모델", "Provider")),
+        _ => None,
+    }
+}
+
+fn format_artifact_size(bytes: i64) -> String {
+    if bytes <= 0 {
+        return String::new();
+    }
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+pub(super) fn render_session_flow_detail_drawer(
+    steps: &[SessionFlowStep],
+    lang: NaraDisplayLang,
+    palette: &'static ThemePalette,
+    close: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let mut body = div()
+        .p(px(space::S3U))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U));
+    if steps.is_empty() {
+        body = body.child(
+            div()
+                .text_size(px(type_scale::UI))
+                .text_color(rgb(palette.text_secondary))
+                .child(lang.text("표시할 진행 단계가 없어요.", "No progress steps to show.")),
+        );
+    } else {
+        for (idx, step) in steps.iter().enumerate() {
+            let state = flow_step_state(&step.status);
+            let dot_color = match state {
+                PartState::Waiting => rgb(palette.needs),
+                PartState::Failed => rgb(palette.failed),
+                PartState::Done => rgb(palette.done),
+                PartState::Running => rgb(palette.fg),
+                _ => rgb(palette.s3),
+            };
+            let owner = flow_step_owner_display(step);
+            let owner_kind = flow_owner_kind_label(&step.owner_kind, lang);
+            let status_label = flow_step_status_label(&step.status, lang);
+            let mut meta_parts: Vec<String> = vec![status_label.to_string()];
+            if !owner.is_empty() {
+                meta_parts.push(owner);
+            }
+            if let Some(kind) = owner_kind {
+                meta_parts.push(kind.to_string());
+            }
+            body = body.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .min_w(px(nara_layout::ZERO_PX))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .flex()
+                    .items_start()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .mt(px(space::S1_5U))
+                            .size(px(nara_layout::FLOW_DOT_SIZE_PX))
+                            .flex_shrink_0()
+                            .rounded(px(radius::PILL))
+                            .bg(dot_color),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S0_5U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::UI))
+                                    .line_height(px(type_scale::LH_UI))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.text_primary))
+                                    .child(format!("{}. {}", idx + 1, step.label)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
+                                    .text_color(rgb(palette.text_tertiary))
+                                    .child(meta_parts.join(" · ")),
+                            ),
+                    ),
+            );
+        }
+    }
+    div()
+        .size_full()
+        .min_h_0()
+        .min_w_0()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .bg(rgb(palette.surface_card))
+        .border_1()
+        .border_color(rgba(palette.border_subtle))
+        .child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(space::S3U))
+                .py(px(space::S2U))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(type_scale::UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.text_primary))
+                        .child(format!(
+                            "{} ({})",
+                            lang.text("진행 상세", "Progress details"),
+                            steps.len()
+                        )),
+                )
+                .child(
+                    div()
+                        .id("close-session-flow-detail")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .px(px(space::S2U))
+                        .text_size(px(type_scale::UI))
+                        .text_color(rgb(palette.text_secondary))
+                        .on_click(close)
+                        .child(lang.text("닫기", "Close")),
+                ),
+        )
+        .child(
+            div()
+                .id("session-flow-detail-list")
+                .min_h_0()
+                .flex_1()
+                .overflow_y_scroll()
+                .child(body),
+        )
+}
+
+pub(super) fn render_session_artifacts_detail_drawer(
+    artifacts: &[SessionArtifactRecord],
+    lang: NaraDisplayLang,
+    palette: &'static ThemePalette,
+    close: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let mut body = div()
+        .p(px(space::S3U))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U));
+    if artifacts.is_empty() {
+        body = body.child(
+            div()
+                .text_size(px(type_scale::UI))
+                .text_color(rgb(palette.text_secondary))
+                .child(lang.text("아직 생성된 결과 파일이 없어요.", "No turn artifacts yet.")),
+        );
+    } else {
+        for artifact in artifacts {
+            let mut meta_parts: Vec<String> = Vec::new();
+            let path = artifact.path.trim();
+            if !path.is_empty() {
+                meta_parts.push(path.to_string());
+            }
+            let size = format_artifact_size(artifact.size_bytes);
+            if !size.is_empty() {
+                meta_parts.push(size);
+            }
+            let media = artifact.media_type.trim();
+            if !media.is_empty() {
+                meta_parts.push(media.to_string());
+            }
+            body = body.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .min_w(px(nara_layout::ZERO_PX))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.sunk))
+                    .flex()
+                    .items_start()
+                    .gap(px(space::S2U))
+                    .child(icon_svg(
+                        if artifact.is_executable {
+                            IconName::Shield
+                        } else {
+                            IconName::File
+                        },
+                        component_size::ICON_MD,
+                        Hsla::from(rgb(palette.fg2)),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S0_5U))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(type_scale::UI))
+                                    .line_height(px(type_scale::LH_UI))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.text_primary))
+                                    .child(artifact.name.clone()),
+                            )
+                            .when(!meta_parts.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
+                                        .text_color(rgb(palette.text_tertiary))
+                                        .child(meta_parts.join(" · ")),
+                                )
+                            }),
+                    ),
+            );
+        }
+    }
+    div()
+        .size_full()
+        .min_h_0()
+        .min_w_0()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .bg(rgb(palette.surface_card))
+        .border_1()
+        .border_color(rgba(palette.border_subtle))
+        .child(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(space::S3U))
+                .py(px(space::S2U))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(type_scale::UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.text_primary))
+                        .child(format!(
+                            "{} ({})",
+                            lang.text("결과", "Results"),
+                            artifacts.len()
+                        )),
+                )
+                .child(
+                    div()
+                        .id("close-session-artifacts-detail")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .px(px(space::S2U))
+                        .text_size(px(type_scale::UI))
+                        .text_color(rgb(palette.text_secondary))
+                        .on_click(close)
+                        .child(lang.text("닫기", "Close")),
+                ),
+        )
+        .child(
+            div()
+                .id("session-artifacts-detail-list")
+                .min_h_0()
+                .flex_1()
+                .overflow_y_scroll()
+                .child(body),
+        )
 }
 
 pub(super) fn running_server_copied_notice(url: &str, lang: NaraDisplayLang) -> String {
@@ -189,8 +580,7 @@ impl DeskApp {
     }
 
     fn right_drawer_open(&self) -> bool {
-        self.active_right_panel() != ActiveRightPanel::None
-            || matches!(self.workflow_drawer, WorkflowDrawer::Open(..))
+        self.active_right_panel() != ActiveRightPanel::None || self.workflow_drawer.is_open()
     }
 
     pub(super) fn overview_open(&self, viewport_width: f32, viewport_height: f32) -> bool {
@@ -492,6 +882,24 @@ impl DeskApp {
         let request_seq = self
             .overview_session_data
             .reset_for_session(Some(sid.to_string()));
+        self.spawn_overview_session_fetch(sid, request_seq, cx);
+    }
+
+    pub(super) fn refresh_overview_session_data_in_place(
+        &mut self,
+        sid: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let request_seq = self.overview_session_data.begin_refresh_for_session(sid);
+        self.spawn_overview_session_fetch(sid, request_seq, cx);
+    }
+
+    fn spawn_overview_session_fetch(
+        &mut self,
+        sid: &str,
+        request_seq: u64,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.backend.current_desk_client() else {
             return;
         };
@@ -503,7 +911,7 @@ impl DeskApp {
                 client.list_session_artifacts(&req_sid),
                 client.get_session_github(&req_sid),
             );
-            (flow.ok().flatten(), artifacts.ok(), github.ok())
+            (flow.ok(), artifacts.ok(), github.ok())
         });
         cx.spawn(async move |this, cx| {
             let Ok((flow, artifacts, github)) = read.await else {
@@ -525,7 +933,23 @@ impl DeskApp {
     }
 
     fn open_results_artifacts_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_saved_fold_panels();
+        self.nara_fold.on_manual_right_panel_toggle();
+        self.narrow_start_rail_expanded = false;
+        self.nara_fold.set_left_drawer_open(false);
         self.right_panel.close_image_preview();
+        if self.is_active_context_general() {
+            self.right_panel.close_live_surface();
+            self.sync_live_surface_slot_collapsed(cx);
+            self.right_panel.set_diff_open(false);
+            self.diff_manual_override = Some(false);
+            if let Some(sid) = self.active_session_id.clone() {
+                self.workflow_drawer = WorkflowDrawer::SessionArtifacts(sid);
+            }
+            cx.notify();
+            return;
+        }
+        self.workflow_drawer = WorkflowDrawer::Closed;
         self.set_diff_drawer_open(true, cx);
         self.diff_manual_override = Some(true);
         self.hydrate_diff_if_needed(cx);
@@ -536,6 +960,11 @@ impl DeskApp {
     }
 
     fn open_github_workbench_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_saved_fold_panels();
+        self.nara_fold.on_manual_right_panel_toggle();
+        self.narrow_start_rail_expanded = false;
+        self.nara_fold.set_left_drawer_open(false);
+        self.workflow_drawer = WorkflowDrawer::Closed;
         self.right_panel.close_image_preview();
         self.set_diff_drawer_open(true, cx);
         self.diff_manual_override = Some(true);
@@ -669,12 +1098,15 @@ impl DeskApp {
         if in_conversation && data_matches_session {
             let flow_steps = map_flow_steps(&self.overview_session_data.flow_steps);
             if flow_steps.len() >= 2 {
+                let (visible_flow_steps, hidden_flow_count) =
+                    overview_flow_preview_window(&flow_steps, OVERVIEW_FLOW_MAX_VISIBLE_STEPS);
                 has_summary_rows = true;
                 content = content.child(
                     div()
                         .id("overview-flow-section")
                         .w_full()
                         .flex_shrink_0()
+                        .overflow_hidden()
                         .px(px(space::S2U))
                         .py(px(space::S1_5U))
                         .flex()
@@ -712,7 +1144,35 @@ impl DeskApp {
                                         .child(lang.text("자세히", "Details")),
                                 ),
                         )
-                        .child(nara_flow(&flow_steps, palette)),
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(nara_flow(visible_flow_steps, palette)),
+                        )
+                        .when(hidden_flow_count > 0, |col| {
+                            col.child(
+                                div()
+                                    .id("overview-flow-more-btn")
+                                    .cursor_pointer()
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
+                                    .text_color(rgb(palette.fg4))
+                                    .hover(|s| s.text_color(rgb(palette.fg2)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.inspect_workflow(cx);
+                                    }))
+                                    .child(match lang {
+                                        NaraDisplayLang::Ko => {
+                                            format!("+{hidden_flow_count}단계 더 보기")
+                                        }
+                                        NaraDisplayLang::En => {
+                                            format!("+{hidden_flow_count} more steps")
+                                        }
+                                    }),
+                            )
+                        }),
                 );
             }
             let artifact_count = self.overview_session_data.artifacts.len();
@@ -769,6 +1229,7 @@ impl DeskApp {
                 self.diff_file_count,
                 self.overview_session_data.diff_additions,
                 self.overview_session_data.diff_deletions,
+                self.overview_session_data.diff_stats_measured,
             );
             content = content.child(
                 render_primary_sidebar_row(
@@ -1075,40 +1536,94 @@ mod tests {
     #[test]
     fn overview_flow_mapping_hides_single_step_and_maps_states() {
         let single = vec![SessionFlowStep {
+            id: "s1".to_string(),
             label: "Plan".to_string(),
-            owner: "Planner".to_string(),
-            status: "running".to_string(),
+            owner_kind: "provider".to_string(),
+            owner_name: "Planner".to_string(),
+            provider_id: Some("claude".to_string()),
+            status: "active".to_string(),
         }];
         assert!(map_flow_steps(&single).is_empty());
 
         let multi = vec![
             SessionFlowStep {
+                id: "1".to_string(),
                 label: "Plan".to_string(),
-                owner: "Planner".to_string(),
+                owner_kind: "provider".to_string(),
+                owner_name: "Planner".to_string(),
+                provider_id: None,
                 status: "done".to_string(),
             },
             SessionFlowStep {
+                id: "2".to_string(),
                 label: "Build".to_string(),
-                owner: "Builder".to_string(),
-                status: "running".to_string(),
+                owner_kind: "provider".to_string(),
+                owner_name: String::new(),
+                provider_id: Some("claude".to_string()),
+                status: "active".to_string(),
             },
             SessionFlowStep {
+                id: "3".to_string(),
                 label: "Approve".to_string(),
-                owner: "You".to_string(),
-                status: "waiting".to_string(),
+                owner_kind: "human".to_string(),
+                owner_name: "나".to_string(),
+                provider_id: None,
+                status: "waiting_human".to_string(),
             },
             SessionFlowStep {
+                id: "4".to_string(),
                 label: "Test".to_string(),
-                owner: "QA".to_string(),
+                owner_kind: "bot".to_string(),
+                owner_name: "QA".to_string(),
+                provider_id: None,
                 status: "failed".to_string(),
+            },
+            SessionFlowStep {
+                id: "5".to_string(),
+                label: "Ship".to_string(),
+                owner_kind: "human".to_string(),
+                owner_name: String::new(),
+                provider_id: None,
+                status: "pending".to_string(),
             },
         ];
         let mapped = map_flow_steps(&multi);
-        assert_eq!(mapped.len(), 4);
+        assert_eq!(mapped.len(), 5);
         assert_eq!(mapped[0].state, PartState::Done);
+        assert_eq!(mapped[0].owner, "Planner");
         assert_eq!(mapped[1].state, PartState::Running);
+        assert_eq!(mapped[1].owner, "claude");
         assert_eq!(mapped[2].state, PartState::Waiting);
+        assert_eq!(mapped[2].owner, "나");
         assert_eq!(mapped[3].state, PartState::Failed);
+        assert_eq!(mapped[4].state, PartState::Empty);
+        assert_eq!(mapped[4].owner, "");
+    }
+
+    #[test]
+    fn overview_flow_preview_window_caps_long_lists_around_active_step() {
+        let make = |idx: usize, state: PartState| NaraFlowStep {
+            label: format!("S{idx}"),
+            owner: "A".to_string(),
+            state,
+        };
+        let short = vec![make(1, PartState::Done), make(2, PartState::Running)];
+        let (vis, hidden) = overview_flow_preview_window(&short, 4);
+        assert_eq!(vis.len(), 2);
+        assert_eq!(hidden, 0);
+
+        let mut long: Vec<NaraFlowStep> = (0..32).map(|i| make(i, PartState::Done)).collect();
+        long[20].state = PartState::Waiting;
+        let (vis, hidden) = overview_flow_preview_window(&long, 4);
+        assert_eq!(vis.len(), 4);
+        assert_eq!(hidden, 28);
+        assert!(vis.iter().any(|s| s.label == "S20"));
+
+        let all_done: Vec<NaraFlowStep> = (0..10).map(|i| make(i, PartState::Done)).collect();
+        let (vis, hidden) = overview_flow_preview_window(&all_done, 4);
+        assert_eq!(hidden, 6);
+        assert_eq!(vis[0].label, "S6");
+        assert_eq!(vis[3].label, "S9");
     }
 
     #[test]
@@ -1129,10 +1644,59 @@ mod tests {
                 stats_measured: true,
             },
         ];
-        let (add, del) = sum_changed_file_line_counts(&files);
-        assert_eq!((add, del), (42, 17));
-        assert_eq!(format_diff_overview_badge(2, add, del), "+42 \u{2212}17");
-        assert_eq!(format_diff_overview_badge(3, 0, 0), "3");
+        let (add, del, measured) = sum_changed_file_line_counts(&files);
+        assert_eq!((add, del, measured), (42, 17, true));
+        assert_eq!(
+            format_diff_overview_badge(2, add, del, measured),
+            "+42 \u{2212}17"
+        );
+
+        let zero_measured = vec![ChangedFileSummary {
+            path: "empty.rs".to_string(),
+            change: desk_protocol::DiffChange::Modify,
+            additions: 0,
+            deletions: 0,
+            stats_measured: true,
+        }];
+        let (add, del, measured) = sum_changed_file_line_counts(&zero_measured);
+        assert_eq!((add, del, measured), (0, 0, true));
+        assert_eq!(
+            format_diff_overview_badge(1, add, del, measured),
+            "+0 \u{2212}0"
+        );
+
+        let partial = vec![
+            ChangedFileSummary {
+                path: "tracked.rs".to_string(),
+                change: desk_protocol::DiffChange::Modify,
+                additions: 10,
+                deletions: 2,
+                stats_measured: true,
+            },
+            ChangedFileSummary {
+                path: "untracked.rs".to_string(),
+                change: desk_protocol::DiffChange::Add,
+                additions: 0,
+                deletions: 0,
+                stats_measured: false,
+            },
+        ];
+        let (add, del, measured) = sum_changed_file_line_counts(&partial);
+        assert_eq!((add, del, measured), (10, 2, false));
+        assert_eq!(format_diff_overview_badge(2, add, del, measured), "2");
+
+        let mut data = OverviewSessionData::default();
+        data.set_diff_stats(42, 17, true);
+        assert!(data.diff_stats_measured);
+        data.clear_diff_stats();
+        assert_eq!(
+            (
+                data.diff_additions,
+                data.diff_deletions,
+                data.diff_stats_measured
+            ),
+            (0, 0, false)
+        );
     }
 
     #[test]
@@ -1157,9 +1721,14 @@ mod tests {
             item("2", "verified_done"),
             item("3", "verified_done"),
             item("4", "in_progress"),
+            item("5", "dropped_by_user"),
         ];
         assert_eq!(summarize_work_items_progress(&items), Some((3, 4)));
         assert_eq!(format_work_items_progress_badge(3, 4), "3/4");
+        assert_eq!(
+            summarize_work_items_progress(&[item("d1", "dropped_by_user")]),
+            None
+        );
     }
 
     #[test]
@@ -1172,13 +1741,18 @@ mod tests {
         assert!(data.accept_fetched(
             "s2",
             seq2,
-            Some(SessionFlowResponse {
+            Some(Some(SessionFlowResponse {
+                session_id: "s2".to_string(),
+                editable: true,
                 steps: vec![SessionFlowStep {
+                    id: "st1".to_string(),
                     label: "Step 1".to_string(),
-                    owner: "A".to_string(),
+                    owner_kind: "provider".to_string(),
+                    owner_name: "A".to_string(),
+                    provider_id: Some("claude".to_string()),
                     status: "done".to_string(),
                 }],
-            }),
+            })),
             Some(vec![SessionArtifactRecord {
                 id: "a1".to_string(),
                 name: "out.md".to_string(),
@@ -1189,6 +1763,14 @@ mod tests {
         assert_eq!(data.flow_steps.len(), 1);
         assert_eq!(data.artifacts.len(), 1);
         assert!(data.github.is_some());
+
+        let seq3 = data.begin_refresh_for_session("s2");
+        assert_eq!(data.flow_steps.len(), 1);
+        assert!(data.accept_fetched("s2", seq3, None, None, None));
+        assert_eq!(data.flow_steps.len(), 1);
+        let seq4 = data.begin_refresh_for_session("s2");
+        assert!(data.accept_fetched("s2", seq4, Some(None), None, None));
+        assert!(data.flow_steps.is_empty());
     }
 
     #[test]

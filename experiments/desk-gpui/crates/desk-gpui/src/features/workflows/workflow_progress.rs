@@ -52,10 +52,19 @@ pub(crate) enum WorkflowDrawer {
     #[default]
     Closed,
     Open(Arc<WorkflowScope>, FactoryObservation),
+    SessionFlow(String),
+    SessionArtifacts(String),
     Unavailable(Option<String>),
 }
 
 impl WorkflowDrawer {
+    pub(crate) fn is_open(&self) -> bool {
+        matches!(
+            self,
+            Self::Open(..) | Self::SessionFlow(_) | Self::SessionArtifacts(_)
+        )
+    }
+
     pub(crate) fn accept_factory(
         &mut self,
         request: &Arc<WorkflowScope>,

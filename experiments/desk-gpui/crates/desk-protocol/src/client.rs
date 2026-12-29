@@ -373,16 +373,26 @@ pub struct SelfImprovementProposalExport {
 #[serde(rename_all = "camelCase")]
 pub struct SessionFlowStep {
     #[serde(default)]
+    pub id: String,
+    #[serde(default)]
     pub label: String,
     #[serde(default)]
-    pub owner: String,
-    #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub owner_kind: String,
+    #[serde(rename = "ownerName", alias = "owner", default)]
+    pub owner_name: String,
+    #[serde(default)]
+    pub provider_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionFlowResponse {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub editable: bool,
     #[serde(default)]
     pub steps: Vec<SessionFlowStep>,
 }
@@ -2974,7 +2984,10 @@ fn parse_work_item_history_response(
 fn parse_session_flow_value(value: serde_json::Value) -> Result<SessionFlowResponse, DeskError> {
     if value.is_array() {
         let steps = serde_json::from_value(value).map_err(DeskError::Decode)?;
-        return Ok(SessionFlowResponse { steps });
+        return Ok(SessionFlowResponse {
+            steps,
+            ..Default::default()
+        });
     }
     serde_json::from_value(value).map_err(DeskError::Decode)
 }
@@ -6153,26 +6166,74 @@ mod tests {
 
     #[test]
     fn session_flow_response_decodes_object_and_array_payloads() {
-        let object = parse_session_flow_value(json!({
+        let o1_fixture = parse_session_flow_value(json!({
+            "sessionId": "sess-42",
+            "editable": true,
+            "steps": [
+                {
+                    "id": "step-1",
+                    "label": "Approve plan",
+                    "status": "waiting_human",
+                    "ownerKind": "human",
+                    "ownerName": "나",
+                    "providerId": null
+                },
+                {
+                    "id": "step-2",
+                    "label": "Implement",
+                    "status": "active",
+                    "ownerKind": "provider",
+                    "ownerName": "claude",
+                    "providerId": "claude"
+                },
+                {
+                    "id": "step-3",
+                    "label": "Verify",
+                    "status": "done",
+                    "ownerKind": "bot",
+                    "ownerName": "QA봇",
+                    "providerId": null
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(o1_fixture.session_id, "sess-42");
+        assert!(o1_fixture.editable);
+        assert_eq!(o1_fixture.steps.len(), 3);
+        assert_eq!(o1_fixture.steps[0].id, "step-1");
+        assert_eq!(o1_fixture.steps[0].label, "Approve plan");
+        assert_eq!(o1_fixture.steps[0].status, "waiting_human");
+        assert_eq!(o1_fixture.steps[0].owner_kind, "human");
+        assert_eq!(o1_fixture.steps[0].owner_name, "나");
+        assert_eq!(o1_fixture.steps[0].provider_id, None);
+        assert_eq!(o1_fixture.steps[1].status, "active");
+        assert_eq!(o1_fixture.steps[1].owner_kind, "provider");
+        assert_eq!(o1_fixture.steps[1].owner_name, "claude");
+        assert_eq!(o1_fixture.steps[1].provider_id.as_deref(), Some("claude"));
+        assert_eq!(o1_fixture.steps[2].owner_kind, "bot");
+        assert_eq!(o1_fixture.steps[2].owner_name, "QA봇");
+
+        let legacy_object = parse_session_flow_value(json!({
             "steps": [
                 { "label": "Plan", "owner": "Planner", "status": "done" },
                 { "label": "Build", "owner": "Coder", "status": "running" }
             ]
         }))
         .unwrap();
-        assert_eq!(object.steps.len(), 2);
-        assert_eq!(object.steps[0].label, "Plan");
-        assert_eq!(object.steps[1].status, "running");
+        assert_eq!(legacy_object.steps.len(), 2);
+        assert_eq!(legacy_object.steps[0].owner_name, "Planner");
+        assert_eq!(legacy_object.steps[1].status, "running");
 
         let array = parse_session_flow_value(json!([
             { "label": "Review", "owner": "QA", "status": "waiting" }
         ]))
         .unwrap();
         assert_eq!(array.steps.len(), 1);
-        assert_eq!(array.steps[0].owner, "QA");
+        assert_eq!(array.steps[0].owner_name, "QA");
 
         let empty = parse_session_flow_value(json!({})).unwrap();
         assert!(empty.steps.is_empty());
+        assert!(!empty.editable);
     }
 
     #[test]

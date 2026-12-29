@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
+    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
 };
 
 use crate::icons::{IconName, icon_svg};
@@ -892,16 +892,69 @@ pub fn visible_running_server_count(total: usize, expanded: bool) -> usize {
     if expanded { total } else { 0 }
 }
 
+fn is_valid_http_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return false;
+    }
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if hostport.is_empty() {
+        return false;
+    }
+    if let Some(after_open) = hostport.strip_prefix('[') {
+        let Some((host, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if host.is_empty() {
+            return false;
+        }
+        if tail.is_empty() {
+            return true;
+        }
+        let Some(port) = tail.strip_prefix(':') else {
+            return false;
+        };
+        return !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok();
+    }
+    if let Some((host, port)) = hostport.split_once(':') {
+        if host.is_empty() || port.contains(':') {
+            return false;
+        }
+        return !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok();
+    }
+    true
+}
+
 pub fn running_server_open_url(srv: &RunningServerItem) -> Option<String> {
     let trimmed = srv.url.trim();
     let candidate = if !trimmed.is_empty() {
         trimmed.to_string()
-    } else if !srv.host.trim().is_empty() && srv.port > 0 {
-        format!("http://{}:{}", srv.host.trim(), srv.port)
     } else {
-        return None;
+        let host = srv.host.trim();
+        if host.is_empty() || srv.port == 0 {
+            return None;
+        }
+        if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+            format!("http://[{host}]:{}", srv.port)
+        } else {
+            format!("http://{host}:{}", srv.port)
+        }
     };
-    (candidate.starts_with("http://") || candidate.starts_with("https://")).then_some(candidate)
+    is_valid_http_url(&candidate).then_some(candidate)
 }
 
 pub fn nara_running_servers_section(
@@ -1024,10 +1077,13 @@ pub fn nara_running_servers_section_interactive(
             ));
         if let Some(on_copy) = actions.on_copy.clone() {
             let srv_copy = srv.clone();
-            copy_btn = copy_btn.cursor_pointer().on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                on_copy(&srv_copy, window, cx);
-            });
+            copy_btn = copy_btn
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_copy(&srv_copy, window, cx);
+                });
         }
         let mut row = div()
             .id(("running-server-row", idx))
@@ -1111,12 +1167,70 @@ mod tests {
             Some("http://127.0.0.1:3000".to_string())
         );
         assert_eq!(
+            running_server_open_url(&sample_server(3000, "HTTP://127.0.0.1:3000")),
+            Some("HTTP://127.0.0.1:3000".to_string())
+        );
+        assert_eq!(
             running_server_open_url(&sample_server(8443, "https://localhost:8443/app")),
             Some("https://localhost:8443/app".to_string())
         );
         assert_eq!(
+            running_server_open_url(&sample_server(8443, "HTTPS://LOCALHOST:8443/app")),
+            Some("HTTPS://LOCALHOST:8443/app".to_string())
+        );
+        assert_eq!(
             running_server_open_url(&sample_server(5173, "")),
             Some("http://127.0.0.1:5173".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&RunningServerItem {
+                host: "::1".to_string(),
+                port: 3000,
+                url: String::new(),
+                label: "web".to_string(),
+                source: ServerSourceKind::Project,
+                project_id: Some("p1".to_string()),
+            }),
+            Some("http://[::1]:3000".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&RunningServerItem {
+                host: "[::1]".to_string(),
+                port: 3000,
+                url: String::new(),
+                label: "web".to_string(),
+                source: ServerSourceKind::Project,
+                project_id: Some("p1".to_string()),
+            }),
+            Some("http://[::1]:3000".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(3000, "http://[::1]:3000/ok")),
+            Some("http://[::1]:3000/ok".to_string())
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8080, "http://")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8080, "https://")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8080, "http://127.0.0.1:8080/a b")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8080, "http://127.0.0.1:8080\t/x")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8080, "http://[]")),
+            None
+        );
+        assert_eq!(
+            running_server_open_url(&sample_server(8080, "http://127.0.0.1:99999")),
+            None
         );
         assert_eq!(
             running_server_open_url(&sample_server(8080, "javascript:alert(1)")),

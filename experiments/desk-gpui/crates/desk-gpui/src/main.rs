@@ -10429,19 +10429,29 @@ impl DeskApp {
     }
 
     fn refresh_active_workspace_inspector(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let is_general = self.is_session_in_general_project(sid);
+        let (scope_choice, turn_id, open_file) = self.diff_pane.read(cx).pipe_inspector_refresh();
         if !SecondaryHydrationTracker::should_hydrate_diff_now(
             self.right_panel.diff_open,
             self.bench_enabled,
         ) {
             self.hydration.pending_diff_session_id = Some(sid.to_string());
+            if !is_general {
+                let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                let g_gen = self.git_status_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                self.backend.request_diff(
+                    sid.to_string(),
+                    d_gen,
+                    to_proto_scope(scope_choice, turn_id),
+                );
+                self.backend.load_session_git_status(sid.to_string(), g_gen);
+            }
             return;
         }
         self.hydration.pending_diff_session_id = None;
         let d_gen = self.diff_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let f_gen = self.files_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let g_gen = self.git_status_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let is_general = self.is_session_in_general_project(sid);
-        let (scope_choice, turn_id, open_file) = self.diff_pane.read(cx).pipe_inspector_refresh();
         if !is_general {
             self.backend.request_diff(
                 sid.to_string(),
@@ -10536,6 +10546,7 @@ impl DeskApp {
         self.clear_thread_questions();
         self.sync_thread_pending_approvals(cx);
         self.sync_thread_model_picker(cx);
+        let is_general = self.is_session_in_general_project(sid);
         if SecondaryHydrationTracker::should_hydrate_diff_now(
             self.right_panel.diff_open,
             self.bench_enabled,
@@ -10544,7 +10555,6 @@ impl DeskApp {
             let d_gen = self.diff_gen.load(Ordering::Relaxed);
             let f_gen = self.files_gen.load(Ordering::Relaxed);
             let g_gen = self.git_status_gen.load(Ordering::Relaxed);
-            let is_general = self.is_session_in_general_project(sid);
             if !is_general {
                 self.backend.request_diff(
                     sid.to_string(),
@@ -10558,6 +10568,16 @@ impl DeskApp {
             }
         } else {
             self.hydration.pending_diff_session_id = Some(sid.to_string());
+            if !is_general {
+                let d_gen = self.diff_gen.load(Ordering::Relaxed);
+                let g_gen = self.git_status_gen.load(Ordering::Relaxed);
+                self.backend.request_diff(
+                    sid.to_string(),
+                    d_gen,
+                    to_proto_scope(scope_choice, None),
+                );
+                self.backend.load_session_git_status(sid.to_string(), g_gen);
+            }
         }
         self.request_thread_tracked(sid.to_string());
         self.reload_session_queue(sid.to_string(), cx);
@@ -11579,7 +11599,8 @@ impl DeskApp {
             .update(cx, |pane, cx| pane.personal_capability_changed(cx));
         if let Some(sid) = self.active_session_id.clone() {
             self.request_thread_tracked(sid.clone());
-            if self.right_panel.diff_open {
+            self.refresh_overview_session_data_in_place(&sid, cx);
+            if self.right_panel.diff_open || !self.is_session_in_general_project(&sid) {
                 self.refresh_active_workspace_inspector(&sid, cx);
             }
         }
@@ -12105,7 +12126,11 @@ impl DeskApp {
                 });
                 self.sync_thread_work_items_writable(cx);
                 if let Some(active_sid) = self.active_session_id.clone() {
-                    self.backend.load_session_work_items(active_sid);
+                    self.backend.load_session_work_items(active_sid.clone());
+                    self.refresh_overview_session_data(&active_sid, cx);
+                    if !self.is_session_in_general_project(&active_sid) {
+                        self.refresh_active_workspace_inspector(&active_sid, cx);
+                    }
                 }
                 let ready_client = self.backend.current_desk_client();
                 let pid = self.active_project_id.clone();
@@ -14589,6 +14614,15 @@ impl DeskApp {
                     self.request_thread_tracked(sid);
                 }
             }
+            BackendMsg::SessionOverviewChanged { session_id } => {
+                if let Some(active_sid) = self.active_session_id.clone()
+                    && session_id
+                        .as_deref()
+                        .is_none_or(|id| id == active_sid.as_str())
+                {
+                    self.refresh_overview_session_data_in_place(&active_sid, cx);
+                }
+            }
             BackendMsg::SessionTurnProgress {
                 session_id,
                 turn_id,
@@ -14835,6 +14869,7 @@ impl DeskApp {
                         }
                         if prev_running && !now_running {
                             self.refresh_active_workspace_inspector(&session_id, cx);
+                            self.refresh_overview_session_data_in_place(&session_id, cx);
                         }
                         self.sync_diff_pane_guard_context(cx);
                         self.sync_thread_side_chat_context(cx);
@@ -14906,9 +14941,13 @@ impl DeskApp {
                     });
                 if needs_conflict_refresh {
                     self.backend
-                        .load_session_work_items_after_conflict(session_id);
+                        .load_session_work_items_after_conflict(session_id.clone());
                 } else if should_refresh_history {
-                    self.backend.load_session_work_item_history(session_id);
+                    self.backend
+                        .load_session_work_item_history(session_id.clone());
+                }
+                if ok_mutation {
+                    self.refresh_overview_session_data_in_place(&session_id, cx);
                 }
             }
             BackendMsg::WorkItemHistoryLoaded {
@@ -16626,28 +16665,36 @@ impl DeskApp {
                 }
                 match result {
                     Ok(diff) => {
-                        let (changed_count, total_add, total_del, line_count) =
+                        let (changed_count, total_add, total_del, stats_measured, line_count) =
                             self.diff_pane.update(cx, |pane, cx| {
                                 pane.apply_result(session_id.clone(), diff);
                                 let changed = pane.changed_files();
                                 let cc = changed.len();
-                                let (add, del) =
+                                let (add, del, measured) =
                                     overview_rail::sum_changed_file_line_counts(&changed);
                                 let lc = pane.line_count;
                                 cx.notify();
-                                (cc, add, del, lc)
+                                (cc, add, del, measured, lc)
                             });
                         self.diff_file_count = changed_count;
-                        self.overview_session_data
-                            .set_diff_stats(total_add, total_del);
-                        self.set_diff_drawer_open(
-                            should_show_diff_after_load(
-                                self.bench_enabled,
-                                self.diff_manual_override,
-                                changed_count,
-                            ),
-                            cx,
+                        self.overview_session_data.set_diff_stats(
+                            total_add,
+                            total_del,
+                            stats_measured,
                         );
+                        let allow_auto_open = self.bench_enabled
+                            || self.right_panel.diff_open
+                            || self.diff_manual_override.is_some();
+                        if allow_auto_open {
+                            self.set_diff_drawer_open(
+                                should_show_diff_after_load(
+                                    self.bench_enabled,
+                                    self.diff_manual_override,
+                                    changed_count,
+                                ),
+                                cx,
+                            );
+                        }
                         self.sync_diff_pane_guard_context(cx);
                         let should_open_restore = self
                             .pending_restore_request
@@ -16665,13 +16712,14 @@ impl DeskApp {
                                 pane.request_restore_all(cx);
                             });
                         }
-                        if !self.diff_loaded_scheduled {
+                        if allow_auto_open && !self.diff_loaded_scheduled {
                             self.diff_loaded_scheduled = true;
                             self.pending_diff_loaded = Some((changed_count, line_count));
                         }
                         cx.notify();
                     }
                     Err(err) => {
+                        self.overview_session_data.clear_diff_stats();
                         let should_open_restore = self
                             .pending_restore_request
                             .as_ref()
@@ -16692,6 +16740,7 @@ impl DeskApp {
                             }
                             cx.notify();
                         });
+                        cx.notify();
                     }
                 }
             }
@@ -16745,7 +16794,8 @@ impl DeskApp {
                 {
                     return;
                 }
-                let (changed_count, total_add, total_del) =
+                let is_ok = result.is_ok();
+                let (changed_count, total_add, total_del, stats_measured) =
                     self.diff_pane.update(cx, |pane, cx| {
                         match result {
                             Ok(status) => pane.apply_git_status(status),
@@ -16753,21 +16803,31 @@ impl DeskApp {
                         }
                         let changed = pane.changed_files();
                         let cc = changed.len();
-                        let (add, del) = overview_rail::sum_changed_file_line_counts(&changed);
+                        let (add, del, measured) =
+                            overview_rail::sum_changed_file_line_counts(&changed);
                         cx.notify();
-                        (cc, add, del)
+                        (cc, add, del, measured)
                     });
                 self.diff_file_count = changed_count;
-                self.overview_session_data
-                    .set_diff_stats(total_add, total_del);
-                self.set_diff_drawer_open(
-                    should_show_diff_after_load(
-                        self.bench_enabled,
-                        self.diff_manual_override,
-                        changed_count,
-                    ),
-                    cx,
-                );
+                if is_ok {
+                    self.overview_session_data
+                        .set_diff_stats(total_add, total_del, stats_measured);
+                } else {
+                    self.overview_session_data.clear_diff_stats();
+                }
+                if self.bench_enabled
+                    || self.right_panel.diff_open
+                    || self.diff_manual_override.is_some()
+                {
+                    self.set_diff_drawer_open(
+                        should_show_diff_after_load(
+                            self.bench_enabled,
+                            self.diff_manual_override,
+                            changed_count,
+                        ),
+                        cx,
+                    );
+                }
                 cx.notify();
             }
             BackendMsg::SelectBot(bot_id) => {
@@ -22978,6 +23038,7 @@ impl DeskApp {
             if prev_running && !now_running {
                 should_request_thread = true;
                 self.refresh_active_workspace_inspector(&active_sid, cx);
+                self.refresh_overview_session_data_in_place(&active_sid, cx);
             }
             let post_idle_thread_gen = if should_request_thread {
                 Some(self.request_thread_tracked(active_sid.clone()))
@@ -24149,10 +24210,7 @@ impl DeskApp {
             ActiveRightPanel::LiveSurface => return Some(FoldableRightPanel::LiveSurface),
             ActiveRightPanel::None => {}
         }
-        if matches!(
-            self.workflow_drawer,
-            workflow_progress::WorkflowDrawer::Open(..)
-        ) {
+        if self.workflow_drawer.is_open() {
             return Some(FoldableRightPanel::Workflow);
         }
         if self.overview_open(viewport_width, viewport_height) {
@@ -24180,10 +24238,7 @@ impl DeskApp {
         if self.right_panel.diff_open {
             self.right_panel.set_diff_open(false);
         }
-        if matches!(
-            self.workflow_drawer,
-            workflow_progress::WorkflowDrawer::Open(..)
-        ) {
+        if self.workflow_drawer.is_open() {
             let prev = std::mem::replace(
                 &mut self.workflow_drawer,
                 workflow_progress::WorkflowDrawer::Closed,
@@ -29222,6 +29277,16 @@ impl DeskApp {
             } else {
                 WorkflowDrawer::Open(pin, FactoryObservation::Unavailable)
             }
+        } else if let Some(sid) = self.active_session_id.clone()
+            && self.overview_session_data.session_id.as_deref() == Some(sid.as_str())
+            && !self.overview_session_data.flow_steps.is_empty()
+        {
+            self.right_panel.close_image_preview();
+            self.right_panel.close_live_surface();
+            self.sync_live_surface_slot_collapsed(cx);
+            self.right_panel.set_diff_open(false);
+            self.diff_manual_override = Some(false);
+            workflow_progress::WorkflowDrawer::SessionFlow(sid)
         } else {
             workflow_progress::WorkflowDrawer::Unavailable(self.active_session_id.clone())
         };
@@ -29327,8 +29392,22 @@ impl DeskApp {
             }
             _ => None,
         };
+        let session_flow_detail_open = matches!(
+            &self.workflow_drawer,
+            WorkflowDrawer::SessionFlow(sid)
+                if self.active_session_id.as_deref() == Some(sid.as_str())
+                    && active_right_panel == ActiveRightPanel::None
+        );
+        let session_artifacts_detail_open = matches!(
+            &self.workflow_drawer,
+            WorkflowDrawer::SessionArtifacts(sid)
+                if self.active_session_id.as_deref() == Some(sid.as_str())
+                    && active_right_panel == ActiveRightPanel::None
+        );
         let live_surface_visible = is_chat_workspace
             && detail.is_none()
+            && !session_flow_detail_open
+            && !session_artifacts_detail_open
             && matches!(
                 active_right_panel,
                 ActiveRightPanel::LiveSurface | ActiveRightPanel::None
@@ -29409,6 +29488,47 @@ impl DeskApp {
                 }
                 return workflow_progress::with_drawer(center, panel, width);
             }
+        }
+        if session_flow_detail_open || session_artifacts_detail_open {
+            let panel = if session_flow_detail_open {
+                overview_rail::render_session_flow_detail_drawer(
+                    &self.overview_session_data.flow_steps,
+                    self.display_lang,
+                    palette,
+                    cx.listener(|this, _, _, cx| {
+                        this.workflow_drawer = WorkflowDrawer::Closed;
+                        cx.notify();
+                    }),
+                )
+            } else {
+                overview_rail::render_session_artifacts_detail_drawer(
+                    &self.overview_session_data.artifacts,
+                    self.display_lang,
+                    palette,
+                    cx.listener(|this, _, _, cx| {
+                        this.workflow_drawer = WorkflowDrawer::Closed;
+                        cx.notify();
+                    }),
+                )
+            };
+            let width = available_workspace_width(
+                viewport_width,
+                self.workspace_rail_width(viewport_width),
+            );
+            let wf_tier = ui_components::nara::NaraDesktopTier::from_viewport(
+                viewport_width,
+                viewport_height,
+            );
+            if wf_tier != ui_components::nara::NaraDesktopTier::Wide {
+                return Self::render_overlay_right_drawer(
+                    center,
+                    panel.into_any_element(),
+                    wf_tier,
+                    viewport_width,
+                    palette,
+                );
+            }
+            return workflow_progress::with_drawer(center, panel, width);
         }
         if unavailable {
             center = render_fill_column()
@@ -31523,10 +31643,7 @@ impl Render for DeskApp {
                     }
                     if tier != ui_components::nara::NaraDesktopTier::Wide
                         && (this.active_right_panel() != ActiveRightPanel::None
-                            || matches!(
-                                this.workflow_drawer,
-                                workflow_progress::WorkflowDrawer::Open(..)
-                            ))
+                            || this.workflow_drawer.is_open())
                     {
                         this.close_right_drawers(cx);
                         this.nara_fold.set_right_overlay_open(false);
