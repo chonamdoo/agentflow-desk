@@ -133,7 +133,12 @@ export function useCompactSession(session: Session) {
         } else {
           await client.compactSession(targetSessionId);
         }
-        useCompactionStatusStore.getState().succeed(targetSessionId, requestSeq);
+        const transcript = useTranscriptsStore.getState().byId[targetSessionId];
+        const threadId = transcript?.rootThreadId ?? session.rootThreadId;
+        const turnIds = threadId ? transcript?.threads[threadId]?.turnIds : undefined;
+        const anchorTurnId =
+          turnIds && turnIds.length > 0 ? (turnIds[turnIds.length - 1] ?? null) : null;
+        useCompactionStatusStore.getState().succeed(targetSessionId, requestSeq, anchorTurnId);
         return targetSessionId;
       } catch (error) {
         useCompactionStatusStore.getState().fail(targetSessionId, requestSeq, message(error));

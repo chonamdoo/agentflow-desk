@@ -42,6 +42,7 @@ import { useSessionActions } from "@/lib/session-actions";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
 import { useCompactionStatusStore } from "@/stores/compaction-status";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
 import {
@@ -953,10 +954,9 @@ export function SessionComposer({
         return;
       }
       if (isClientDisconnected()) {
-        toast.error(
-          lang === "ko" ? "문맥 압축을 요청하지 못했습니다" : "Couldn't compact the session",
-          { description: offlineActionErrorMessage(lang) },
-        );
+        useCompactionStatusStore
+          .getState()
+          .recordRefusal(targetSessionId, offlineActionErrorMessage(lang));
         return;
       }
       inFlightSendSessionsRef.current.add(targetSessionId);
@@ -968,13 +968,24 @@ export function SessionComposer({
       void client
         .compactSession(targetSessionId, body)
         .then(() => {
-          if (epoch !== getComposerDraftAuthEpoch()) return;
-          useCompactionStatusStore.getState().succeed(targetSessionId, requestSeq);
+          if (epoch !== getComposerDraftAuthEpoch()) {
+            useCompactionStatusStore.getState().interrupt(targetSessionId, requestSeq);
+            return;
+          }
+          const transcript = useTranscriptsStore.getState().byId[targetSessionId];
+          const threadId = transcript?.rootThreadId ?? session.rootThreadId;
+          const turnIds = threadId ? transcript?.threads[threadId]?.turnIds : undefined;
+          const anchorTurnId =
+            turnIds && turnIds.length > 0 ? (turnIds[turnIds.length - 1] ?? null) : null;
+          useCompactionStatusStore.getState().succeed(targetSessionId, requestSeq, anchorTurnId);
           void queryClient.invalidateQueries({ queryKey: usageKeys.session(targetSessionId) });
           onMessageSent?.();
         })
         .catch((e: unknown) => {
-          if (epoch !== getComposerDraftAuthEpoch()) return;
+          if (epoch !== getComposerDraftAuthEpoch()) {
+            useCompactionStatusStore.getState().interrupt(targetSessionId, requestSeq);
+            return;
+          }
           useCompactionStatusStore
             .getState()
             .fail(targetSessionId, requestSeq, e instanceof Error ? e.message : String(e));
@@ -1003,6 +1014,10 @@ export function SessionComposer({
     if (isClientDisconnected()) {
       toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
       return;
+    }
+    const prevCompaction = useCompactionStatusStore.getState().bySession[targetSessionId];
+    if (prevCompaction && prevCompaction.phase !== "busy") {
+      useCompactionStatusStore.getState().dismiss(targetSessionId);
     }
     const attachedMaterialRef = materialRef ?? null;
     const retryKey = draftSendFingerprint(submittedDraft, attachedMaterialRef);

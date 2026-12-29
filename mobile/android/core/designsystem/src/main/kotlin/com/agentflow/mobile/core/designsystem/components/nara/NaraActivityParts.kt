@@ -1,7 +1,9 @@
 package com.agentflow.mobile.core.designsystem.components.nara
 
+import android.animation.ValueAnimator
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
@@ -179,6 +181,10 @@ fun NaraLiveActivityScrollDock(
     )
     if (!dockState.isVisible) return
     val tokens = AgentFlowTokens.colors
+    val motionPaused = LocalNaraMotionPaused.current || !ValueAnimator.areAnimatorsEnabled()
+    val sizeSpec = if (motionPaused) snap<androidx.compose.ui.unit.IntSize>() else tween(AgentFlowDuration.dur2Ms)
+    val fadeSpec = if (motionPaused) snap<Float>() else tween(AgentFlowDuration.dur2Ms)
+    val slideSpec = if (motionPaused) snap<androidx.compose.ui.unit.IntOffset>() else tween(AgentFlowDuration.dur2Ms)
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -186,7 +192,7 @@ fun NaraLiveActivityScrollDock(
         contentAlignment = Alignment.Center,
     ) {
         Row(
-            modifier = Modifier.animateContentSize(tween(AgentFlowDuration.dur2Ms)),
+            modifier = Modifier.animateContentSize(sizeSpec),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
         ) {
@@ -202,12 +208,12 @@ fun NaraLiveActivityScrollDock(
             }
             AnimatedVisibility(
                 visible = dockState.showScrollToBottom,
-                enter = fadeIn(tween(AgentFlowDuration.dur2Ms)) +
-                    slideInHorizontally(tween(AgentFlowDuration.dur2Ms)) { it / 2 } +
-                    expandHorizontally(tween(AgentFlowDuration.dur2Ms), expandFrom = Alignment.End),
-                exit = fadeOut(tween(AgentFlowDuration.dur2Ms)) +
-                    slideOutHorizontally(tween(AgentFlowDuration.dur2Ms)) { it / 2 } +
-                    shrinkHorizontally(tween(AgentFlowDuration.dur2Ms), shrinkTowards = Alignment.End),
+                enter = fadeIn(fadeSpec) +
+                    slideInHorizontally(slideSpec) { it / 2 } +
+                    expandHorizontally(sizeSpec, expandFrom = Alignment.End),
+                exit = fadeOut(fadeSpec) +
+                    slideOutHorizontally(slideSpec) { it / 2 } +
+                    shrinkHorizontally(sizeSpec, shrinkTowards = Alignment.End),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (dockState.showActivity) {

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CompactionStatusBar, LiveActivityPill } from "@/components/nara";
 import { ScrollToEndPill } from "@/components/ui/scroll-to-end-pill";
 import { createMockClient } from "@/lib/api/mock";
+import { observeScrollEnd } from "@/lib/scroll-to-end";
 import {
   isCompactionRetryAllowed,
   resolveEffectiveCompactionStatus,
@@ -174,5 +175,85 @@ describe("compaction status store and bar", () => {
       client,
     );
     expect(screen.getByTestId("transcript-latest-btn").getAttribute("data-has-new")).toBe("true");
+  });
+
+  it("clears done status on a newer turn, marks busy as interrupted offline, and records refusal", () => {
+    const store = useCompactionStatusStore.getState();
+    const seq = store.begin("sess-c");
+    expect(
+      resolveEffectiveCompactionStatus(
+        useCompactionStatusStore.getState().bySession["sess-c"],
+        undefined,
+        null,
+        true,
+      ).phase,
+    ).toBe("interrupted");
+
+    store.succeed("sess-c", seq, "turn-1");
+    const baseTranscript = {
+      sessionId: "sess-c",
+      seq: 2,
+      rootThreadId: "th-1",
+      threads: {
+        "th-1": {
+          id: "th-1",
+          parentThreadId: null,
+          parentItemId: null,
+          title: null,
+          agentType: null,
+          itemIds: [],
+          turnIds: ["turn-1", "turn-2"],
+        },
+      },
+      turns: {},
+      items: {},
+      usage: null,
+      title: null,
+      model: null,
+      earlierTurns: 0,
+      limitResume: null,
+    };
+    expect(
+      resolveEffectiveCompactionStatus(
+        useCompactionStatusStore.getState().bySession["sess-c"],
+        baseTranscript,
+        "th-1",
+      ).phase,
+    ).toBe("idle");
+
+    store.recordRefusal("sess-offline", "offline");
+    expect(useCompactionStatusStore.getState().bySession["sess-offline"]).toMatchObject({
+      phase: "failed",
+      error: "offline",
+    });
+  });
+
+  it("reveals scroll-to-end between 48px and 160px when a new response arrived", () => {
+    const scroller = document.createElement("div");
+    const content = document.createElement("div");
+    Object.defineProperty(scroller, "clientHeight", { value: 400, configurable: true });
+    let distance = 100;
+    let hasNew = false;
+    const changes: boolean[] = [];
+    const stop = observeScrollEnd({
+      scroller,
+      content,
+      distanceToEnd: () => distance,
+      isFollowing: () => false,
+      hasNewResponse: () => hasNew,
+      onChange: (next) => changes.push(next),
+    });
+
+    scroller.dispatchEvent(new Event("scroll"));
+    expect(changes).toEqual([]);
+
+    hasNew = true;
+    scroller.dispatchEvent(new Event("scroll"));
+    expect(changes).toEqual([true]);
+
+    distance = 48;
+    scroller.dispatchEvent(new Event("scroll"));
+    expect(changes).toEqual([true, false]);
+    stop();
   });
 });

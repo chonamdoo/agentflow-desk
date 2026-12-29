@@ -34,8 +34,8 @@ export function CompactionStatusBar({
 
   const label = isBusy
     ? isKo
-      ? "대화 압축 중"
-      : "Compacting conversation"
+      ? "대화 압축 요청 중"
+      : "Requesting compaction"
     : isFailed
       ? isKo
         ? "대화를 압축하지 못했어요"
@@ -45,11 +45,11 @@ export function CompactionStatusBar({
           ? "대화 압축이 중단됐어요"
           : "Compaction interrupted"
         : isKo
-          ? "대화 압축 완료"
-          : "Conversation compacted";
+          ? "압축 준비됨 · 다음 답변부터 적용"
+          : "Compaction queued · applies next reply";
 
   const detail = isKo
-    ? "이전 대화를 요약해 다음 답변에 사용해요. 대화 기록과 작성 중인 글은 그대로 남아요."
+    ? "이전 대화를 요약해 다음 답변부터 사용해요. 대화 기록과 작성 중인 글은 그대로 남아요."
     : "Older messages are summarized for the next reply. Your history and draft stay intact.";
 
   const retryLabel = isKo ? "다시 시도" : "Retry";

@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.designsystem.components.nara
 
+import android.animation.ValueAnimator
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -61,13 +62,14 @@ fun NaraCompactionStatusBar(
 ) {
     if (phase == NaraCompactionPhase.IDLE) return
     val tokens = AgentFlowTokens.colors
+    val motionPaused = LocalNaraMotionPaused.current || !ValueAnimator.areAnimatorsEnabled()
     var expanded by remember(phase) { mutableStateOf(false) }
     val showRetry = phase == NaraCompactionPhase.FAILED || phase == NaraCompactionPhase.INTERRUPTED
     val retryDisabled = !canRetry || onRetry == null
     val label = when (phase) {
         NaraCompactionPhase.IDLE -> ""
-        NaraCompactionPhase.BUSY -> "대화 압축 중"
-        NaraCompactionPhase.DONE -> "대화 압축 완료"
+        NaraCompactionPhase.BUSY -> "대화 압축 요청 중"
+        NaraCompactionPhase.DONE -> "압축 준비됨 · 다음 답변부터 적용"
         NaraCompactionPhase.FAILED -> "대화를 압축하지 못했어요"
         NaraCompactionPhase.INTERRUPTED -> "대화 압축이 중단됐어요"
     }
@@ -75,7 +77,7 @@ fun NaraCompactionStatusBar(
         errorMessage?.trim()?.takeIf { it.isNotEmpty() }
             ?: if (retryDisabled) retryBlockedReason?.trim()?.takeIf { it.isNotEmpty() } else null
     } else if (expanded) {
-        "이전 대화를 요약해 다음 답변에 사용해요. 대화 기록과 작성 중인 글은 그대로 남아요."
+        "이전 대화를 요약해 다음 답변부터 사용해요. 대화 기록과 작성 중인 글은 그대로 남아요."
     } else {
         null
     }
@@ -99,11 +101,20 @@ fun NaraCompactionStatusBar(
         ) {
             when (phase) {
                 NaraCompactionPhase.IDLE -> Unit
-                NaraCompactionPhase.BUSY -> CircularProgressIndicator(
-                    modifier = Modifier.size(AgentFlowComponentSize.iconSm),
-                    strokeWidth = 2.dp,
-                    color = tokens.fg2,
-                )
+                NaraCompactionPhase.BUSY -> if (motionPaused) {
+                    CircularProgressIndicator(
+                        progress = { 0.72f },
+                        modifier = Modifier.size(AgentFlowComponentSize.iconSm),
+                        strokeWidth = 2.dp,
+                        color = tokens.fg2,
+                    )
+                } else {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(AgentFlowComponentSize.iconSm),
+                        strokeWidth = 2.dp,
+                        color = tokens.fg2,
+                    )
+                }
                 NaraCompactionPhase.DONE -> Icon(
                     imageVector = DsIcons.CheckCircle,
                     contentDescription = null,

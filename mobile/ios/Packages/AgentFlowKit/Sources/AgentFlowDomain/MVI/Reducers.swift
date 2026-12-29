@@ -3887,6 +3887,14 @@ public struct ProjectSessionReducer: MviReducer {
             next.isLoading = false
             next.errorMessage = message
             next.isOffline = UserFacingCopy.isConnectionErrorMessage(message)
+            if next.isOffline,
+               !next.sessionId.isEmpty,
+               case .busy = next.compactionStatusBySessionId[next.sessionId]?.phase {
+                next.compactionStatusBySessionId[next.sessionId] = SessionCompactionStatus(
+                    phase: .interrupted(message: nil),
+                    focus: next.compactionStatusBySessionId[next.sessionId]?.focus
+                )
+            }
             if next.hasPendingResync, !next.sessionId.isEmpty {
                 next.hasPendingResync = false
                 next.loadGeneration += 1
@@ -4222,6 +4230,10 @@ public struct ProjectSessionReducer: MviReducer {
             if let command = SessionCompactCommand(trimmed) {
                 return Self.reduceCompact(command, text: trimmed, state: next)
             }
+            if case .busy = next.compactionStatusBySessionId[next.sessionId]?.phase {
+            } else {
+                next.compactionStatusBySessionId.removeValue(forKey: next.sessionId)
+            }
             next.nextSendToken += 1
             let token = next.nextSendToken
             let isDefaultReset = next.selectedModel?.isDefaultReset == true
@@ -4330,6 +4342,10 @@ public struct ProjectSessionReducer: MviReducer {
             next.compactedSessionId = nil
             if let command = SessionCompactCommand(trimmed) {
                 return Self.reduceCompact(command, text: trimmed, state: next)
+            }
+            if case .busy = next.compactionStatusBySessionId[next.sessionId]?.phase {
+            } else {
+                next.compactionStatusBySessionId.removeValue(forKey: next.sessionId)
             }
             next.nextSendToken += 1
             let token = next.nextSendToken

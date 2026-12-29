@@ -196,37 +196,35 @@ export function LiveActivityPill({
       {onScrollToBottom && (
         <div
           className={cn(
-            "nara-scroll-dock-slot flex shrink-0 items-center transition-[width,margin-left,opacity,transform] duration-[var(--dur-2)] ease-out motion-reduce:transition-none",
+            "nara-scroll-dock-slot grid shrink-0 items-center transition-[grid-template-columns,margin-left,opacity,transform] duration-[var(--dur-2)] ease-out motion-reduce:transition-none",
             showScroll
               ? hasActivity
-                ? hasNewResponse
-                  ? "ml-2 h-9 w-auto scale-100 overflow-visible opacity-100 max-md:h-11 touch:h-11"
-                  : "ml-2 h-9 w-9 scale-100 overflow-visible opacity-100 max-md:h-11 max-md:w-11 touch:h-11 touch:w-11"
-                : hasNewResponse
-                  ? "ml-0 h-9 w-auto scale-100 overflow-visible opacity-100 max-md:h-11 touch:h-11"
-                  : "ml-0 h-9 w-9 scale-100 overflow-visible opacity-100 max-md:h-11 max-md:w-11 touch:h-11 touch:w-11"
-              : "pointer-events-none ml-0 h-9 w-0 scale-75 overflow-hidden opacity-0 max-md:h-11 touch:h-11",
+                ? "ml-2 grid-cols-[1fr] scale-100 opacity-100"
+                : "ml-0 grid-cols-[1fr] scale-100 opacity-100"
+              : "pointer-events-none ml-0 grid-cols-[0fr] scale-75 opacity-0",
           )}
         >
-          <button
-            type="button"
-            data-testid="scroll-to-bottom-button"
-            data-has-new={hasNewResponse ? "true" : undefined}
-            aria-label={hasNewResponse ? "새 응답 · 맨 아래로 이동" : "맨 아래로 이동"}
-            aria-hidden={!showScroll}
-            disabled={!showScroll}
-            tabIndex={showScroll ? 0 : -1}
-            onClick={onScrollToBottom}
-            className={cn(
-              "nara-focus-inset inline-flex h-9 shrink-0 items-center justify-center rounded-full bg-[var(--s2)] text-[var(--fg)] shadow-[var(--lift-1)] transition-colors hover:bg-[var(--hov)] max-md:h-11 touch:h-11",
-              hasNewResponse
-                ? "gap-1.5 px-3 text-[length:var(--t-2xs)] font-medium whitespace-nowrap"
-                : "w-9 max-md:w-11 touch:w-11",
-            )}
-          >
-            <ChevronDown className="size-4 shrink-0" aria-hidden="true" />
-            {hasNewResponse && <span>새 응답</span>}
-          </button>
+          <div className="min-w-0 overflow-hidden">
+            <button
+              type="button"
+              data-testid="scroll-to-bottom-button"
+              data-has-new={hasNewResponse ? "true" : undefined}
+              aria-label={hasNewResponse ? "새 응답 · 맨 아래로 이동" : "맨 아래로 이동"}
+              aria-hidden={!showScroll}
+              disabled={!showScroll}
+              tabIndex={showScroll ? 0 : -1}
+              onClick={onScrollToBottom}
+              className={cn(
+                "nara-focus-inset inline-flex h-9 shrink-0 items-center justify-center rounded-full bg-[var(--s2)] text-[var(--fg)] shadow-[var(--lift-1)] transition-[padding,background-color] duration-[var(--dur-2)] ease-out hover:bg-[var(--hov)] motion-reduce:transition-none max-md:h-11 touch:h-11",
+                hasNewResponse
+                  ? "gap-1.5 px-3 text-[length:var(--t-2xs)] font-medium whitespace-nowrap"
+                  : "w-9 max-md:w-11 touch:w-11",
+              )}
+            >
+              <ChevronDown className="size-4 shrink-0" aria-hidden="true" />
+              {hasNewResponse && <span>새 응답</span>}
+            </button>
+          </div>
         </div>
       )}
     </div>

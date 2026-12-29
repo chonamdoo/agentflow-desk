@@ -1922,14 +1922,14 @@ fun AgentFlowAppShell(
                                 SessionCompactAction(
                                     enabled = canMutateSession && projectSessionState.session != null,
                                     blockedReason = sessionActionBlockedReason,
-                                    isCompacting = sessionParityState.isCompacting,
-                                    noticeMessage = sessionParityState.noticeMessage,
-                                    errorMessage = sessionParityState.compactError,
+                                    isCompacting = projectSessionState.compaction.phase == com.agentflow.mobile.viewmodel.SessionCompactionPhase.BUSY,
+                                    noticeMessage = null,
+                                    errorMessage = null,
                                     showNotices = false,
                                     onCompact = {
-                                        sessionParityViewModel.compactSession {
-                                            projectSessionViewModel.refresh()
-                                        }
+                                        projectSessionViewModel.requestManualCompact(
+                                            writable = canMutateSession,
+                                        )
                                     },
                                 )
                             },
@@ -1943,9 +1943,9 @@ fun AgentFlowAppShell(
                             },
                             onRetryCompact = {
                                 if (canMutateSession && !sessionOffline && projectSessionState.session != null) {
-                                    sessionParityViewModel.compactSession {
-                                        projectSessionViewModel.refresh()
-                                    }
+                                    projectSessionViewModel.retryCompaction(
+                                        writable = canMutateSession,
+                                    )
                                 }
                             },
                             swarmPlanSlot = if (

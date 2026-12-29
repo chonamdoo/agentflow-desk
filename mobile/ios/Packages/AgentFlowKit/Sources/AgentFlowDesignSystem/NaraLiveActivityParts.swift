@@ -357,6 +357,7 @@ public struct NaraLiveActivityScrollDock: View {
         .frame(maxWidth: .infinity, alignment: .center)
         .allowsHitTesting(pillState != .hidden || scrollVisible)
         .animation(animation, value: scrollVisible)
+        .animation(animation, value: hasNewResponse)
         .animation(animation, value: pillState != .hidden)
     }
 }

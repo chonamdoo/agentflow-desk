@@ -1368,14 +1368,15 @@ public struct ProjectSessionView: View {
 
     nonisolated private static func mappedCompactionPhase(
         for state: ProjectSessionState,
-        isTurnInFlight: Bool
+        isTurnInFlight: Bool,
+        disconnected: Bool
     ) -> NaraCompactionPhase? {
         if let entry = state.compactionStatusBySessionId[state.sessionId] {
             switch entry.phase {
             case .idle:
                 return nil
             case .busy:
-                return .busy
+                return disconnected ? .interrupted(message: nil) : .busy
             case .done:
                 return isTurnInFlight ? nil : .done
             case .failed(let message):
@@ -3129,7 +3130,8 @@ public struct ProjectSessionView: View {
                 }
                 if let compactionPhase = Self.mappedCompactionPhase(
                     for: state,
-                    isTurnInFlight: isTurnInFlight
+                    isTurnInFlight: isTurnInFlight,
+                    disconnected: disconnected
                 ) {
                     let canRetryCompact = !disconnected
                         && canCompose

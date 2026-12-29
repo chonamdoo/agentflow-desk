@@ -2015,9 +2015,9 @@ export function BotWorkspace({
   const botScrollStickRef = useRef(true);
   const [botAwayFromEnd, setBotAwayFromEnd] = useState(false);
   const [botHasNewResponse, setBotHasNewResponse] = useState(false);
-  const lastBotSeenRef = useRef<{ key: string; count: number; tailId: string | undefined }>({
+  const botHasNewResponseRef = useRef(false);
+  const lastBotSeenRef = useRef<{ key: string; tailId: string | undefined }>({
     key: "",
-    count: 0,
     tailId: undefined,
   });
   const [botScrollEl, setBotScrollEl] = useState<HTMLElement | null>(null);
@@ -4638,6 +4638,7 @@ export function BotWorkspace({
     const onScroll = () => {
       botScrollStickRef.current = Math.abs(distanceToEnd()) < 48;
       if (botScrollStickRef.current) {
+        botHasNewResponseRef.current = false;
         setBotHasNewResponse(false);
       }
       if (botRailRafRef.current !== null) return;
@@ -4676,6 +4677,7 @@ export function BotWorkspace({
           content: contentEl,
           distanceToEnd,
           isFollowing: () => botScrollStickRef.current,
+          hasNewResponse: () => botHasNewResponseRef.current,
           onChange: setBotAwayFromEnd,
         })
       : () => {};
@@ -4702,6 +4704,7 @@ export function BotWorkspace({
       setBotScrollEl(null);
       setBotContentEl(null);
       setBotAwayFromEnd(false);
+      botHasNewResponseRef.current = false;
       setBotHasNewResponse(false);
     };
   }, [activeBot?.botId, activeBotConversationId, activeRoom?.roomId, selectedView, setActiveBotTurnId]);
@@ -4720,13 +4723,18 @@ export function BotWorkspace({
     const tailId = streamingMessageId ?? lastMessageId;
     const prev = lastBotSeenRef.current;
     if (prev.key !== scopeKey) {
-      lastBotSeenRef.current = { key: scopeKey, count: messageCount, tailId };
+      lastBotSeenRef.current = { key: scopeKey, tailId };
+      botHasNewResponseRef.current = false;
       setBotHasNewResponse(false);
     } else {
-      const grew = messageCount > prev.count || (tailId !== undefined && tailId !== prev.tailId);
-      lastBotSeenRef.current = { key: scopeKey, count: messageCount, tailId };
-      if (grew && !botScrollStickRef.current) {
+      const tailChanged = tailId !== undefined && prev.tailId !== undefined && tailId !== prev.tailId;
+      if (tailId !== undefined) {
+        lastBotSeenRef.current = { key: scopeKey, tailId };
+      }
+      if (tailChanged && !botScrollStickRef.current) {
+        botHasNewResponseRef.current = true;
         setBotHasNewResponse(true);
+        botScrollEl?.dispatchEvent(new Event("scroll"));
       }
     }
     if (!botScrollStickRef.current) return;
@@ -4757,6 +4765,7 @@ export function BotWorkspace({
     liveProgressPhase,
     liveProgressLabel,
     sendBusy,
+    botScrollEl,
     scrollBotChatToBottom,
   ]);
 
@@ -6358,6 +6367,7 @@ export function BotWorkspace({
             const scrollEl = listEl && botChatScroller(listEl);
             if (!scrollEl) return;
             botScrollStickRef.current = true;
+            botHasNewResponseRef.current = false;
             setBotHasNewResponse(false);
             jumpToEnd(scrollEl, scrollBotChatToBottom);
           }}

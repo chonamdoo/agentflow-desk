@@ -86,7 +86,6 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNo
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
-import com.agentflow.mobile.core.model.CompactCommand
 import com.agentflow.mobile.core.designsystem.components.nara.LocalTurnJumpBookmarkStore
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTurnJumpRail
 import com.agentflow.mobile.core.designsystem.components.nara.extractSessionTurnJumpItems
@@ -148,6 +147,7 @@ import com.agentflow.mobile.ui.components.ServerRunPermission
 import com.agentflow.mobile.viewmodel.LiveSurfaceUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionQueueActions
 import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
+import com.agentflow.mobile.viewmodel.SessionCompactionPhase
 import com.agentflow.mobile.viewmodel.ProjectSessionStarterActions
 import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
@@ -1010,31 +1010,24 @@ fun ProjectSessionScreen(
                 ),
         )
         }
-        val sameParitySession = parityState.sessionId == state.sessionId
-        val activeCompactionNotice = state.composerNotice?.takeIf {
-            it == CompactCommand.PENDING_NOTICE ||
-                it == CompactCommand.REQUESTED_NOTICE ||
-                it == CompactCommand.FAILED_NOTICE
-        }
-        val compactionPhase = when {
-            (sameParitySession && parityState.isCompacting) || activeCompactionNotice == CompactCommand.PENDING_NOTICE ->
-                NaraCompactionPhase.BUSY
-            (sameParitySession && parityState.compactError != null) || activeCompactionNotice == CompactCommand.FAILED_NOTICE ->
-                NaraCompactionPhase.FAILED
-            (sameParitySession && parityState.lastCompactReceipt != null) || activeCompactionNotice == CompactCommand.REQUESTED_NOTICE ->
-                NaraCompactionPhase.DONE
-            else -> NaraCompactionPhase.IDLE
+        val compactionPhase = when (state.compaction.phase) {
+            SessionCompactionPhase.IDLE -> NaraCompactionPhase.IDLE
+            SessionCompactionPhase.BUSY ->
+                if (effectiveOffline) NaraCompactionPhase.INTERRUPTED else NaraCompactionPhase.BUSY
+            SessionCompactionPhase.DONE -> NaraCompactionPhase.DONE
+            SessionCompactionPhase.FAILED -> NaraCompactionPhase.FAILED
+            SessionCompactionPhase.INTERRUPTED -> NaraCompactionPhase.INTERRUPTED
         }
         if (compactionPhase != NaraCompactionPhase.IDLE) {
             val canRetryCompact = !effectiveOffline &&
                 canSendRole &&
                 session?.isArchived != true &&
                 !isTurnActive &&
-                !(sameParitySession && parityState.isCompacting) &&
+                state.compaction.phase != SessionCompactionPhase.BUSY &&
                 onRetryCompact != null
             NaraCompactionStatusBar(
                 phase = compactionPhase,
-                errorMessage = parityState.compactError.takeIf { sameParitySession },
+                errorMessage = state.compaction.error,
                 canRetry = canRetryCompact,
                 retryBlockedReason = when {
                     effectiveOffline -> "연결이 끊겨 지금은 다시 시도할 수 없어요."
@@ -1358,7 +1351,7 @@ fun ProjectSessionScreen(
                         )
                     }
                 }
-                state.composerNotice != null && activeCompactionNotice == null -> {
+                state.composerNotice != null -> {
                     {
                         NoticeBox(
                             title = "문맥 압축",

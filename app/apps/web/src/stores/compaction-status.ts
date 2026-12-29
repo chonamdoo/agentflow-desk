@@ -8,14 +8,16 @@ export interface CompactionStatusEntry {
   readonly requestSeq: number;
   readonly error: string | null;
   readonly focus: string | null;
+  readonly anchorTurnId: string | null;
 }
 
 export interface CompactionStatusState {
   bySession: Record<string, CompactionStatusEntry>;
   nextSeq: number;
   begin: (sessionId: string, focus?: string | null) => number;
-  succeed: (sessionId: string, requestSeq: number) => void;
+  succeed: (sessionId: string, requestSeq: number, anchorTurnId?: string | null) => void;
   fail: (sessionId: string, requestSeq: number, error: string) => void;
+  recordRefusal: (sessionId: string, error: string) => void;
   interrupt: (sessionId: string, requestSeq?: number) => void;
   dismiss: (sessionId: string) => void;
   resetAll: () => void;
@@ -26,6 +28,7 @@ const IDLE_ENTRY: CompactionStatusEntry = {
   requestSeq: 0,
   error: null,
   focus: null,
+  anchorTurnId: null,
 };
 
 export const useCompactionStatusStore = create<CompactionStatusState>()((set, get) => ({
@@ -42,12 +45,13 @@ export const useCompactionStatusStore = create<CompactionStatusState>()((set, ge
           requestSeq: seq,
           error: null,
           focus: focus ?? null,
+          anchorTurnId: null,
         },
       },
     }));
     return seq;
   },
-  succeed: (sessionId, requestSeq) => {
+  succeed: (sessionId, requestSeq, anchorTurnId = null) => {
     set((state) => {
       const current = state.bySession[sessionId];
       if (!current || current.requestSeq !== requestSeq) return state;
@@ -58,6 +62,7 @@ export const useCompactionStatusStore = create<CompactionStatusState>()((set, ge
             ...current,
             phase: "done",
             error: null,
+            anchorTurnId: anchorTurnId ?? null,
           },
         },
       };
@@ -78,6 +83,22 @@ export const useCompactionStatusStore = create<CompactionStatusState>()((set, ge
         },
       };
     });
+  },
+  recordRefusal: (sessionId, error) => {
+    const seq = get().nextSeq;
+    set((state) => ({
+      nextSeq: seq + 1,
+      bySession: {
+        ...state.bySession,
+        [sessionId]: {
+          phase: "failed",
+          requestSeq: seq,
+          error: error || null,
+          focus: state.bySession[sessionId]?.focus ?? null,
+          anchorTurnId: null,
+        },
+      },
+    }));
   },
   interrupt: (sessionId, requestSeq) => {
     set((state) => {
@@ -106,12 +127,31 @@ export const useCompactionStatusStore = create<CompactionStatusState>()((set, ge
   resetAll: () => set({ bySession: {} }),
 }));
 
+export function latestTurnIdOf(
+  transcript: TranscriptState | undefined,
+  threadId: string | null | undefined,
+): string | null {
+  if (!transcript || !threadId) return null;
+  const turnIds = transcript.threads[threadId]?.turnIds;
+  return turnIds && turnIds.length > 0 ? (turnIds[turnIds.length - 1] ?? null) : null;
+}
+
 export function resolveEffectiveCompactionStatus(
   entry: CompactionStatusEntry | undefined,
   transcript: TranscriptState | undefined,
   threadId: string | null | undefined,
+  offline = false,
 ): CompactionStatusEntry {
-  if (entry && entry.phase === "busy") return entry;
+  if (entry && entry.phase === "busy") {
+    return offline ? { ...entry, phase: "interrupted" } : entry;
+  }
+
+  if (entry && entry.phase === "done") {
+    const latestTurnId = latestTurnIdOf(transcript, threadId);
+    if (latestTurnId && entry.anchorTurnId !== null && latestTurnId !== entry.anchorTurnId) {
+      return IDLE_ENTRY;
+    }
+  }
 
   if (transcript && threadId) {
     const turnIds = transcript.threads[threadId]?.turnIds ?? [];
@@ -121,10 +161,11 @@ export function resolveEffectiveCompactionStatus(
       const isLastTurn = i === turnIds.length - 1;
       if (turn.status === "running") {
         return {
-          phase: "busy",
+          phase: offline ? "interrupted" : "busy",
           requestSeq: entry?.requestSeq ?? 0,
           error: null,
           focus: entry?.focus ?? null,
+          anchorTurnId: entry?.anchorTurnId ?? null,
         };
       }
       if (!isLastTurn) break;
@@ -137,6 +178,7 @@ export function resolveEffectiveCompactionStatus(
           requestSeq: entry?.requestSeq ?? 0,
           error: turn.error?.message ?? entry?.error ?? null,
           focus: entry?.focus ?? null,
+          anchorTurnId: entry?.anchorTurnId ?? null,
         };
       }
       if (turn.status === "interrupted") {
@@ -145,6 +187,7 @@ export function resolveEffectiveCompactionStatus(
           requestSeq: entry?.requestSeq ?? 0,
           error: turn.error?.message ?? entry?.error ?? null,
           focus: entry?.focus ?? null,
+          anchorTurnId: entry?.anchorTurnId ?? null,
         };
       }
       if (turn.status === "completed") {
@@ -153,6 +196,7 @@ export function resolveEffectiveCompactionStatus(
           requestSeq: entry?.requestSeq ?? 0,
           error: null,
           focus: entry?.focus ?? null,
+          anchorTurnId: turn.id,
         };
       }
       break;

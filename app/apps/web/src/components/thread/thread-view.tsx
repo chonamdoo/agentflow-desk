@@ -443,8 +443,14 @@ export function ThreadView({
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const compactEntry = useCompactionStatusStore((s) => s.bySession[sessionId]);
   const compactionStatus = useMemo(
-    () => resolveEffectiveCompactionStatus(compactEntry, visibleTranscript ?? undefined, threadId),
-    [compactEntry, threadId, visibleTranscript],
+    () =>
+      resolveEffectiveCompactionStatus(
+        compactEntry,
+        visibleTranscript ?? undefined,
+        threadId,
+        offline,
+      ),
+    [compactEntry, offline, threadId, visibleTranscript],
   );
   const liveSurfaces = useLiveSurfaceSession(sessionId);
   const [syncedSessionId, setSyncedSessionId] = useState(sessionId);

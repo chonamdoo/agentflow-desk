@@ -1,6 +1,8 @@
 package com.agentflow.mobile.ui.components
 
+import android.animation.ValueAnimator
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -42,6 +44,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraMotionPaused
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -74,11 +77,13 @@ internal class ScrollToEndTracker(
         private set
 
     private var awayFromEnd = false
+    private var lastDistanceFromEnd = 0f
     private var enabled = false
     private var viewport = Rect.Zero
     private val decisions = mutableMapOf<Any, Rect>()
 
     fun scrolled(distanceFromEnd: Float) {
+        lastDistanceFromEnd = distanceFromEnd
         if (distanceFromEnd >= revealDistance) awayFromEnd = true
         if (distanceFromEnd <= hideDistance) {
             awayFromEnd = false
@@ -88,11 +93,15 @@ internal class ScrollToEndTracker(
     }
 
     fun markNewResponse() {
-        if (awayFromEnd) hasNewResponse = true
+        if (lastDistanceFromEnd > hideDistance) {
+            hasNewResponse = true
+            refresh()
+        }
     }
 
     fun clearNewResponse() {
         hasNewResponse = false
+        refresh()
     }
 
     fun setEnabled(next: Boolean) {
@@ -112,7 +121,8 @@ internal class ScrollToEndTracker(
 
     private fun refresh() {
         val covered = viewport.bottom - coveredHeight
-        isShown = enabled && awayFromEnd && viewport.height >= minimumViewport &&
+        val far = awayFromEnd || (hasNewResponse && lastDistanceFromEnd > hideDistance)
+        isShown = enabled && far && viewport.height >= minimumViewport &&
             decisions.values.none { it.bottom > covered && it.top < viewport.bottom }
     }
 }
@@ -177,12 +187,14 @@ internal fun ScrollToEndPill(
     hasNewResponse: Boolean = false,
 ) {
     val tokens = AgentFlowTokens.colors
+    val motionPaused = LocalNaraMotionPaused.current || !ValueAnimator.areAnimatorsEnabled()
+    val fadeSpec = if (motionPaused) snap<Float>() else tween(AgentFlowDuration.dur2Ms)
     val surface = if (tokens.isDark) tokens.s2 else tokens.s1
     val shape = RoundedCornerShape(AgentFlowRadius.pill)
     AnimatedVisibility(
         visible = visible,
-        enter = fadeIn(tween(AgentFlowDuration.dur2Ms)),
-        exit = fadeOut(tween(AgentFlowDuration.dur2Ms)),
+        enter = fadeIn(fadeSpec),
+        exit = fadeOut(fadeSpec),
         modifier = modifier.padding(bottom = ScrollToEndMetrics.bottomInset),
     ) {
         Box(

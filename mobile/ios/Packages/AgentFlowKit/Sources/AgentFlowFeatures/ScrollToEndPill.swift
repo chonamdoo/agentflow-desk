@@ -13,11 +13,13 @@ final class ScrollToEndTracker {
     @ObservationIgnored var jump: (@MainActor () -> Void)?
     @ObservationIgnored private var isEnabled = true
     @ObservationIgnored private var isAwayFromEnd = false
+    @ObservationIgnored private var lastDistanceFromEnd: CGFloat = 0
     @ObservationIgnored private var viewportHeight: CGFloat = 0
     @ObservationIgnored private var pillFrame = CGRect.null
     @ObservationIgnored private var decisionFrames: [String: CGRect] = [:]
 
     func scrolled(distanceFromEnd: CGFloat, viewportHeight: CGFloat) {
+        self.lastDistanceFromEnd = distanceFromEnd
         self.viewportHeight = viewportHeight
         if distanceFromEnd >= Self.revealDistance {
             isAwayFromEnd = true
@@ -29,13 +31,15 @@ final class ScrollToEndTracker {
     }
 
     func markNewResponse() {
-        guard isAwayFromEnd, !hasNewResponse else { return }
-        hasNewResponse = true
+        guard lastDistanceFromEnd > Self.hideDistance else { return }
+        if !hasNewResponse { hasNewResponse = true }
+        refresh()
     }
 
     func clearNewResponse() {
         guard hasNewResponse else { return }
         hasNewResponse = false
+        refresh()
     }
 
     func pillMoved(to frame: CGRect) {
@@ -59,14 +63,16 @@ final class ScrollToEndTracker {
 
     func reset() {
         isAwayFromEnd = false
+        lastDistanceFromEnd = 0
         hasNewResponse = false
         viewportHeight = 0
         refresh()
     }
 
     private func refresh() {
+        let far = isAwayFromEnd || (hasNewResponse && lastDistanceFromEnd > Self.hideDistance)
         let next = isEnabled
-            && isAwayFromEnd
+            && far
             && viewportHeight >= Self.minimumViewportHeight
             && !decisionFrames.values.contains { $0.intersects(pillFrame) }
         if next != isShown { isShown = next }

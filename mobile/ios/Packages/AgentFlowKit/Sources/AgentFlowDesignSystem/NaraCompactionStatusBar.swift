@@ -94,7 +94,7 @@ public struct NaraCompactionStatusBar: View {
                         .padding(.horizontal, AgentFlowSpace.u2)
                         .accessibilityIdentifier(Self.errorTextIdentifier)
                 } else if !showRetry, isExpanded {
-                    Text("이전 대화를 요약해 다음 답변에 사용해요. 대화 기록과 작성 중인 글은 그대로 남아요.")
+                    Text("이전 대화를 요약해 다음 답변부터 사용해요. 대화 기록과 작성 중인 글은 그대로 남아요.")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                         .multilineTextAlignment(.center)
@@ -121,8 +121,8 @@ public struct NaraCompactionStatusBar: View {
     private var statusLabel: String {
         switch phase {
         case .idle: return ""
-        case .busy: return "대화 압축 중"
-        case .done: return "대화 압축 완료"
+        case .busy: return "대화 압축 요청 중"
+        case .done: return "압축 준비됨 · 다음 답변부터 적용"
         case .failed: return "대화를 압축하지 못했어요"
         case .interrupted: return "대화 압축이 중단됐어요"
         }

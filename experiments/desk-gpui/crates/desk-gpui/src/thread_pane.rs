@@ -2608,6 +2608,7 @@ enum CompactionPhase {
 struct CompactionStatusState {
     request_seq: u64,
     phase: CompactionPhase,
+    expanded: bool,
 }
 
 pub fn resolve_floating_dock_mode(
@@ -2831,7 +2832,6 @@ pub struct ThreadPane {
     compact_pending_sessions: HashMap<String, u64>,
     compact_pending_seq: u64,
     compact_status_sessions: HashMap<String, CompactionStatusState>,
-    compact_status_expanded: bool,
     pub compaction_policy_pending: bool,
     pub compaction_threshold_draft_percent: Option<u8>,
     compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
@@ -3180,7 +3180,6 @@ impl ThreadPane {
             compact_pending_sessions: HashMap::new(),
             compact_pending_seq: 0,
             compact_status_sessions: HashMap::new(),
-            compact_status_expanded: false,
             compaction_policy_pending: false,
             compaction_threshold_draft_percent: None,
             compact_suggestion_dismissed_sessions: std::collections::VecDeque::new(),
@@ -4978,9 +4977,9 @@ impl ThreadPane {
             CompactionStatusState {
                 request_seq,
                 phase: CompactionPhase::Busy,
+                expanded: false,
             },
         );
-        self.compact_status_expanded = false;
         self.error_message = None;
         cx.notify();
         handler(session_id, request_seq);
@@ -5011,7 +5010,11 @@ impl ThreadPane {
             };
             self.compact_status_sessions.insert(
                 session_id.to_string(),
-                CompactionStatusState { request_seq, phase },
+                CompactionStatusState {
+                    request_seq,
+                    phase,
+                    expanded: false,
+                },
             );
         }
         cx.notify();
@@ -5028,14 +5031,26 @@ impl ThreadPane {
             self.display_lang,
             crate::ui_components::nara::NaraDisplayLang::Ko
         );
+        let disconnected = self.send_connection().is_none();
         let (icon_name, icon_color, label, error_detail, is_retryable) = match &status.phase {
+            CompactionPhase::Busy if disconnected => (
+                IconName::Stop,
+                palette.fg3,
+                if is_ko {
+                    "대화 압축이 중단됐어요"
+                } else {
+                    "Compaction interrupted"
+                },
+                None,
+                true,
+            ),
             CompactionPhase::Busy => (
                 IconName::Refresh,
                 palette.fg2,
                 if is_ko {
-                    "대화 압축 중"
+                    "대화 압축 요청 중"
                 } else {
-                    "Compacting conversation"
+                    "Requesting compaction"
                 },
                 None,
                 false,
@@ -5044,9 +5059,9 @@ impl ThreadPane {
                 IconName::Check,
                 palette.done,
                 if is_ko {
-                    "대화 압축 완료"
+                    "압축 준비됨 · 다음 답변부터 적용"
                 } else {
-                    "Conversation compacted"
+                    "Compaction queued · applies next reply"
                 },
                 None,
                 false,
@@ -5076,11 +5091,11 @@ impl ThreadPane {
         };
         let can_retry = is_retryable && self.can_retry_manual_compact();
         let detail_text = if is_ko {
-            "이전 대화를 요약해 다음 답변에 사용해요. 대화 기록과 작성 중인 글은 그대로 남아요."
+            "이전 대화를 요약해 다음 답변부터 사용해요. 대화 기록과 작성 중인 글은 그대로 남아요."
         } else {
             "Older messages are summarized for the next reply. Your history and draft stay intact."
         };
-        let expanded = self.compact_status_expanded;
+        let expanded = status.expanded;
         let action_el = if is_retryable {
             div()
                 .id("thread-compaction-retry")
@@ -5113,8 +5128,12 @@ impl ThreadPane {
                 .cursor_pointer()
                 .hover(|s| s.bg(rgba(palette.hov)))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.compact_status_expanded = !this.compact_status_expanded;
-                    cx.notify();
+                    if let Some(sid) = this.session_id.as_deref()
+                        && let Some(entry) = this.compact_status_sessions.get_mut(sid)
+                    {
+                        entry.expanded = !entry.expanded;
+                        cx.notify();
+                    }
                 }))
                 .child(icon_svg(
                     if expanded {
@@ -6425,6 +6444,11 @@ impl ThreadPane {
                             .child(if is_ko { "새 응답" } else { "New reply" }),
                     )
                 });
+            let target_w = if has_unread {
+                space::S8U + space::S8U
+            } else {
+                space::S8U
+            };
             div()
                 .flex_shrink_0()
                 .h(px(space::S8U))
@@ -6438,12 +6462,9 @@ impl ThreadPane {
                     Animation::new(crate::theme::motion::DUR_2)
                         .with_easing(crate::theme::motion::spring_ease_out),
                     move |this, delta| {
-                        let base = this.ml(px(gap_px * delta)).opacity(delta);
-                        if has_unread {
-                            base
-                        } else {
-                            base.w(px(space::S8U * delta))
-                        }
+                        this.ml(px(gap_px * delta))
+                            .w(px(target_w * delta))
+                            .opacity(delta)
                     },
                 )
         });
@@ -10099,6 +10120,14 @@ impl ThreadPane {
             model_selection,
         });
         if let Some(intent) = self.outbox.capture(content) {
+            if let Some(sid) = self.session_id.as_deref()
+                && self
+                    .compact_status_sessions
+                    .get(sid)
+                    .is_some_and(|s| !matches!(s.phase, CompactionPhase::Busy))
+            {
+                self.compact_status_sessions.remove(sid);
+            }
             self.followup_state.clear();
             self.dispatch_send(intent, cx);
         }

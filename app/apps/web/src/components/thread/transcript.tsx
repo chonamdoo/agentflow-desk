@@ -149,8 +149,8 @@ export function Transcript({
   const onHasNewResponseChangeRef = useRef(onHasNewResponseChange);
   onHasNewResponseChangeRef.current = onHasNewResponseChange;
   const stick = useRef(true);
+  const hasNewResponseRef = useRef(false);
   const lastSeenThreadRef = useRef<string | null>(null);
-  const lastSeenRowCountRef = useRef(0);
   const lastSeenTailKeyRef = useRef<string | null>(null);
   const suppressAutoloadRef = useRef(false);
   const railRafRef = useRef<number | null>(null);
@@ -272,6 +272,7 @@ export function Transcript({
             content,
             distanceToEnd: () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight,
             isFollowing: () => stick.current,
+            hasNewResponse: () => hasNewResponseRef.current,
             onChange: (next) => {
               setAwayFromEnd(next);
               onAwayFromEndChangeRef.current?.(next);
@@ -368,6 +369,7 @@ export function Transcript({
   };
 
   const updateHasNewResponse = useCallback((next: boolean) => {
+    hasNewResponseRef.current = next;
     setHasNewResponse((prev) => {
       if (prev === next) return prev;
       onHasNewResponseChangeRef.current?.(next);
@@ -380,17 +382,18 @@ export function Transcript({
     const tailKey = rows.at(-1)?.key ?? null;
     if (lastSeenThreadRef.current !== threadKey) {
       lastSeenThreadRef.current = threadKey;
-      lastSeenRowCountRef.current = rows.length;
       lastSeenTailKeyRef.current = tailKey;
       updateHasNewResponse(false);
     } else {
-      const grew =
-        rows.length > lastSeenRowCountRef.current ||
-        (tailKey !== null && tailKey !== lastSeenTailKeyRef.current);
-      lastSeenRowCountRef.current = rows.length;
-      lastSeenTailKeyRef.current = tailKey;
-      if (grew && !stick.current) {
+      const prevTailKey = lastSeenTailKeyRef.current;
+      const tailChanged = tailKey !== null && prevTailKey !== null && tailKey !== prevTailKey;
+      if (tailKey !== null) {
+        lastSeenTailKeyRef.current = tailKey;
+      }
+      if (tailChanged && !stick.current) {
         updateHasNewResponse(true);
+        const el = scrollRef.current;
+        if (el) el.dispatchEvent(new Event("scroll"));
       }
     }
     if (stick.current && total > 0) {
