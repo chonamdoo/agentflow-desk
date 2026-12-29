@@ -29,7 +29,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
-        expect: Some(|| sv(&["결정 1건이 기다립니다", "파일 수정 승인"])),
+        expect: Some(|| sv(&["대기 1건", "파일 수정 승인"])),
         min_nodes: None,
     },
     GalleryEntry {
@@ -56,7 +56,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
-        expect: Some(|| sv(&["결정 4건이 기다립니다", "병합 검토", "스펙 승인", "코딩"])),
+        expect: Some(|| sv(&["대기 4건", "병합 검토", "스펙 승인", "코딩"])),
         min_nodes: None,
     },
     GalleryEntry {
@@ -67,12 +67,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
-        expect: Some(|| {
-            sv(&[
-                "결정 1건이 기다립니다",
-                "서버 연결이 일시적으로 중단되었습니다.",
-            ])
-        }),
+        expect: Some(|| sv(&["대기 1건", "서버 연결이 일시적으로 중단되었습니다."])),
         min_nodes: None,
     },
     GalleryEntry {
@@ -83,7 +78,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
-        expect: Some(|| sv(&["결정 1건이 기다립니다", LONG_TITLE])),
+        expect: Some(|| sv(&["대기 1건", LONG_TITLE])),
         min_nodes: None,
     },
     GalleryEntry {

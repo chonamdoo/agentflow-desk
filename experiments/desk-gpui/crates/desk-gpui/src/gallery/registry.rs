@@ -104,6 +104,12 @@ screens! {
         frame: Center,
         required: [Typical],
     },
+    SettingsOverlay => {
+        key: "overlay.settings",
+        entries: fixtures::settings_overlay::ENTRIES,
+        frame: Modal,
+        required: [Typical],
+    },
     SettingsUpdates => {
         key: "settings.updates",
         entries: fixtures::settings_updates::ENTRIES,

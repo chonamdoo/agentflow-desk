@@ -16,7 +16,7 @@ const LONG_DISCOVERY_ERR: &str = "https://models.internal.example.com/v1/provide
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ModelPicker, SOURCES;
     "typical", Typical, typical, || sv(&["Claude", "Claude Opus 4.5", "생각하는 정도"]), None;
     "empty", Empty, empty, || sv(&["Codex", "모델 목록을 불러오는 중..."]), None;
-    "dense", Dense, dense, || sv(&["Claude", "Codex", "Gemini", "생각하는 정도"]), None;
+    "dense", Dense, dense, || sv(&["Claude", "id:gallery-model-popover-101", "id:gallery-model-popover-102", "생각하는 정도"]), None;
     "blocked", Blocked, blocked, || sv(&["진행 중인 대화는 현재 프로바이더 모델만 변경 가능"]), None;
     "long-text", LongText, long_text, || sv(&["Custom Gateway", LONG_DISCOVERY_ERR]), None;
 );
