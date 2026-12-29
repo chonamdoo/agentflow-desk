@@ -4314,7 +4314,10 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
         Some(db_auth_gen),
         chrono::Utc::now(),
     );
-    let verification_state = stored
+    let isolated_dir =
+        account.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
+    let account_caps = crate::providers::account_capabilities_for_provider_id(provider_kind);
+    let raw_verification_state = stored
         .map(AccountProbeSnapshot::effective_verification_state)
         .unwrap_or_else(|| {
             crate::account_auth_runtime::AccountVerificationState::from_legacy_auth_state(
@@ -4322,7 +4325,14 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
             )
             .as_str()
         });
-    let account_caps = crate::providers::account_capabilities_for_provider_id(provider_kind);
+    let verification_state = if isolated_dir
+        && (!account_caps.isolated_multi_profile || !account_caps.identity_verification)
+        && raw_verification_state == "verified"
+    {
+        "unsupported"
+    } else {
+        raw_verification_state
+    };
     let raw_isolation_status = stored
         .and_then(|s| s.isolation_status.as_deref())
         .unwrap_or_else(|| {
@@ -4332,10 +4342,9 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
                 "unverified"
             }
         });
-    let isolation_status = if account.get("profileIsolation").and_then(Value::as_str)
-        == Some("isolated_dir")
+    let isolation_status = if isolated_dir
         && !account_caps.isolated_multi_profile
-        && raw_isolation_status == "isolated_verified"
+        && matches!(raw_isolation_status, "isolated_verified" | "unverified")
     {
         "unsupported"
     } else {
@@ -9634,7 +9643,7 @@ exit 1
             "agy-stale".to_string(),
             super::AccountProbeSnapshot {
                 auth_state: "unknown".to_string(),
-                verification_state: Some("unverified".to_string()),
+                verification_state: Some("verified".to_string()),
                 isolation_status: Some("isolated_verified".to_string()),
                 identity_source: Some("none".to_string()),
                 quota_status: Some("manual_only".to_string()),
@@ -9661,6 +9670,7 @@ exit 1
         });
         let wrapped = super::wrap_provider_account_with_status(account, &status_ctx);
         assert_eq!(wrapped["status"]["isolationStatus"], "unsupported");
+        assert_eq!(wrapped["status"]["verificationState"], "unsupported");
         assert_eq!(
             wrapped["accountCapabilities"]["isolatedMultiProfile"],
             false
@@ -9674,5 +9684,17 @@ exit 1
             wrapped["accountCapabilities"]["perAccountUsageSource"],
             false
         );
+
+        let unprobed = json!({
+            "id": "agy-unprobed",
+            "providerKind": "agy",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/agy-unprobed",
+            "enabled": true,
+            "archivedAt": serde_json::Value::Null,
+        });
+        let wrapped_unprobed = super::wrap_provider_account_with_status(unprobed, &status_ctx);
+        assert_eq!(wrapped_unprobed["status"]["isolationStatus"], "unsupported");
     }
 }

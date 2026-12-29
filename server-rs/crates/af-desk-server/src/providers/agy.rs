@@ -83,6 +83,32 @@ pub(crate) fn process_agy_auth_records() -> &'static AgyProvenanceUsageCache {
     GLOBAL_AGY_QUOTA_CACHE.provenance()
 }
 
+pub(crate) fn clear_agy_account_state_in(
+    cache: &AgyProvenanceUsageCache,
+    data_dir: &Path,
+    account_id: &str,
+) {
+    let trimmed = account_id.trim();
+    let is_single_normal_segment = {
+        let mut comps = Path::new(trimmed).components();
+        matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
+    };
+    let has_isolated_profile_dir = is_single_normal_segment
+        && std::fs::symlink_metadata(data_dir.join("profiles").join(trimmed))
+            .is_ok_and(|meta| meta.file_type().is_dir());
+    if has_isolated_profile_dir {
+        cache.bump_generation(trimmed);
+        return;
+    }
+    if !trimmed.is_empty() && trimmed != crate::agy_account::AGY_HOST_SHARED_CACHE_KEY {
+        cache.bump_generation(trimmed);
+    }
+    cache.bump_generation(crate::agy_account::AGY_HOST_SHARED_CACHE_KEY);
+}
+
 /// ACP sandbox and policy resolution produced by `AgyAdapter::permission_plan`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcpPermission {
@@ -394,13 +420,13 @@ impl ProviderAdapter for AgyAdapter {
                 auth_state: "needs_login".to_string(),
                 last_checked_at: af_desk_db::write::now_iso(),
                 error_message: Some(if isolated {
-                    "격리 프로필 다중 로그인 검증이 완료되지 않았습니다 (이 컴퓨터에서 연결 확인)"
+                    "격리 프로필 다중 로그인 검증이 완료되지 않았습니다. 이 컴퓨터에서 연결을 확인하거나 격리 로그인 명령을 복사해 다시 로그인해 주세요."
                         .to_string()
                 } else {
                     "Antigravity 로그인이 필요합니다".to_string()
                 }),
                 quota_status: Some("manual_only".to_string()),
-                verification_state: Some("needs_login".to_string()),
+                verification_state: Some(assessment.verification_state.as_str().to_string()),
                 isolation_status,
                 identity_source,
                 failure_class: Some("cli_auth_expired".to_string()),
@@ -474,10 +500,8 @@ impl ProviderAdapter for AgyAdapter {
         )
     }
 
-    fn clear_account_state(&self, _data_dir: &Path, account_id: &str) {
-        GLOBAL_AGY_QUOTA_CACHE
-            .provenance()
-            .bump_generation(account_id);
+    fn clear_account_state(&self, data_dir: &Path, account_id: &str) {
+        clear_agy_account_state_in(GLOBAL_AGY_QUOTA_CACHE.provenance(), data_dir, account_id);
     }
 
     fn build_login_command_payload(
@@ -2626,10 +2650,16 @@ done\n"
             .expect("agy route probe outcome")
             .snapshot;
         assert_eq!(uninit.auth_state, "needs_login");
-        assert_eq!(uninit.verification_state.as_deref(), Some("needs_login"));
+        assert_eq!(uninit.verification_state.as_deref(), Some("unsupported"));
         assert_eq!(uninit.isolation_status.as_deref(), Some("unsupported"));
         assert_eq!(uninit.identity_source.as_deref(), Some("none"));
         assert_eq!(uninit.quota_status.as_deref(), Some("manual_only"));
+        assert!(
+            uninit
+                .error_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("격리 로그인 명령"))
+        );
 
         let profile = data_dir.join("profiles/agy-iso-a");
         let state = crate::agy_account::isolated_acp_home(&profile)
@@ -2735,45 +2765,81 @@ done\n"
         assert!(args.iter().any(|v| v == "--gemini-dir"));
         assert!(args.iter().any(|v| v == "--app-data-dir"));
 
-        let cache = super::process_agy_auth_records();
-        let id_a = format!("agy-clear-a-{nanos}");
-        let id_b = format!("agy-clear-b-{nanos}");
-        let before_a = cache.current_generation(&id_a);
-        let before_b = cache.current_generation(&id_b);
+        let cache = super::AgyProvenanceUsageCache::default();
+        let id_a = "agy-iso-1".to_string();
+        let id_b = "agy-iso-2".to_string();
+        let profile_b = data_dir.join("profiles/agy-iso-2");
+        fs::create_dir_all(&profile_b).unwrap();
+        let host_key = crate::agy_account::AGY_HOST_SHARED_CACHE_KEY;
         cache.acp_sessions().record_connected(
-            &format!("sess-a-{nanos}"),
+            "sess-a",
             crate::agy_account::AgyAcpConnectionBinding {
                 account_id: id_a.clone(),
-                auth_generation: before_a,
+                auth_generation: 0,
                 profile_fingerprint: "fp-a".to_string(),
                 identity: None,
             },
             Some("resume-a".to_string()),
         );
         cache.acp_sessions().record_connected(
-            &format!("sess-b-{nanos}"),
+            "sess-b",
             crate::agy_account::AgyAcpConnectionBinding {
                 account_id: id_b.clone(),
-                auth_generation: before_b,
+                auth_generation: 0,
                 profile_fingerprint: "fp-b".to_string(),
                 identity: None,
             },
             Some("resume-b".to_string()),
         );
-
-        super::AgyAdapter.clear_account_state(&data_dir, &id_a);
-        assert_eq!(cache.current_generation(&id_a), before_a + 1);
-        assert_eq!(cache.current_generation(&id_b), before_b);
-        assert!(
-            cache
-                .acp_sessions()
-                .is_session_invalidated(&format!("sess-a-{nanos}"), &id_a)
+        cache.acp_sessions().record_connected(
+            "sess-host",
+            crate::agy_account::AgyAcpConnectionBinding {
+                account_id: host_key.to_string(),
+                auth_generation: 0,
+                profile_fingerprint: "fp-host".to_string(),
+                identity: None,
+            },
+            Some("resume-host".to_string()),
         );
+
+        super::clear_agy_account_state_in(&cache, &data_dir, &id_a);
+        assert_eq!(cache.current_generation(&id_a), 1);
+        assert_eq!(cache.current_generation(&id_b), 0);
+        assert_eq!(cache.current_generation(host_key), 0);
+        assert!(cache.acp_sessions().is_session_invalidated("sess-a", &id_a));
+        assert!(!cache.acp_sessions().is_session_invalidated("sess-b", &id_b));
         assert!(
             !cache
                 .acp_sessions()
-                .is_session_invalidated(&format!("sess-b-{nanos}"), &id_b)
+                .is_session_invalidated("sess-host", host_key)
         );
+
+        let colliding_dir = data_dir.join("profiles/default:agy");
+        fs::create_dir_all(&colliding_dir).unwrap();
+        super::clear_agy_account_state_in(&cache, &data_dir, "default:agy");
+        assert_eq!(cache.current_generation("default:agy"), 1);
+        assert_eq!(cache.current_generation(host_key), 0);
+        fs::remove_dir_all(&colliding_dir).unwrap();
+
+        super::clear_agy_account_state_in(&cache, &data_dir, "default:agy");
+        assert_eq!(cache.current_generation("default:agy"), 2);
+        assert_eq!(cache.current_generation(host_key), 1);
+        assert!(
+            cache
+                .acp_sessions()
+                .is_session_invalidated("sess-host", host_key)
+        );
+
+        super::clear_agy_account_state_in(&cache, &data_dir, "legacy:agy");
+        assert_eq!(cache.current_generation("legacy:agy"), 1);
+        assert_eq!(cache.current_generation(host_key), 2);
+
+        super::clear_agy_account_state_in(&cache, &data_dir, "my-agy-host");
+        assert_eq!(cache.current_generation("my-agy-host"), 1);
+        assert_eq!(cache.current_generation(host_key), 3);
+
+        super::clear_agy_account_state_in(&cache, &data_dir, "..");
+        assert_eq!(cache.current_generation(host_key), 4);
 
         let _ = fs::remove_dir_all(&root);
     }
