@@ -893,12 +893,27 @@ impl ServerState {
                 if let Ok(mut guard) = batch3_state.env.isolated_home.lock() {
                     *guard = Some(home.clone());
                 }
-                ModelDiscoveryCache::new_with_isolation(
-                    data_dir.as_deref(),
-                    Some(home),
-                    Some(bin_dir.display().to_string()),
-                    disable_live,
-                )
+                #[cfg(any(test, feature = "test-support"))]
+                if !disable_live && let Some(dir) = data_dir.as_deref() {
+                    ModelDiscoveryCache::new_with_isolated_live_enabled(dir, home, &bin_dir)
+                } else {
+                    ModelDiscoveryCache::new_with_isolation(
+                        data_dir.as_deref(),
+                        Some(home),
+                        Some(bin_dir.display().to_string()),
+                        true,
+                    )
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                {
+                    let _ = disable_live;
+                    ModelDiscoveryCache::new_with_isolation(
+                        data_dir.as_deref(),
+                        Some(home),
+                        Some(bin_dir.display().to_string()),
+                        true,
+                    )
+                }
             }
             None => ModelDiscoveryCache::new(data_dir.as_deref()),
         });
