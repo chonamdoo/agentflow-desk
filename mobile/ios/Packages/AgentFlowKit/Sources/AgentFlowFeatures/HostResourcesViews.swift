@@ -147,6 +147,8 @@ public struct HostResourcesSheetView: View {
     private let hostIdentity: String?
     private let onSnooze: (HostPressureSnoozeChoice) -> Void
     private let onShowAgain: () -> Void
+    private let onSwitchHost: (() -> Void)?
+    private let onOpenServer: ((HostLocalServer) -> Void)?
     private let onClose: () -> Void
 
     private let now: Date
@@ -158,6 +160,8 @@ public struct HostResourcesSheetView: View {
         now: Date = Date(),
         onSnooze: @escaping (HostPressureSnoozeChoice) -> Void,
         onShowAgain: @escaping () -> Void,
+        onSwitchHost: (() -> Void)? = nil,
+        onOpenServer: ((HostLocalServer) -> Void)? = nil,
         onClose: @escaping () -> Void
     ) {
         self.state = state
@@ -166,6 +170,8 @@ public struct HostResourcesSheetView: View {
         self.now = now
         self.onSnooze = onSnooze
         self.onShowAgain = onShowAgain
+        self.onSwitchHost = onSwitchHost
+        self.onOpenServer = onOpenServer
         self.onClose = onClose
     }
 
@@ -179,7 +185,8 @@ public struct HostResourcesSheetView: View {
                 if let hostIdentity {
                     NaraRow(
                         title: hostIdentity,
-                        trailingText: state.isOffline ? "연결 끊김" : nil
+                        trailingText: state.isOffline ? "연결 끊김" : (onSwitchHost != nil ? "전환" : nil),
+                        action: onSwitchHost
                     ) {
                         Image(systemName: "laptopcomputer")
                             .font(.system(size: AgentFlowComponentSize.iconMd))
@@ -208,7 +215,8 @@ public struct HostResourcesSheetView: View {
                 }
                 HostServersSectionView(
                     servers: state.servers,
-                    currentProjectId: currentProjectId
+                    currentProjectId: currentProjectId,
+                    onOpenServer: onOpenServer
                 )
             }
             .padding(.top, AgentFlowSpace.u2)
@@ -244,17 +252,25 @@ public struct HostResourcesSheetView: View {
 
 public struct HostServersSectionView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
     private let servers: [HostLocalServer]
     private let currentProjectId: String?
+    private let onOpenServer: ((HostLocalServer) -> Void)?
+    private let onOpenLiveSurface: (() -> Void)?
     @State private var userExpanded: Bool?
     @State private var showAll = false
+    @State private var loopbackNoticeServer: HostLocalServer?
 
     public init(
         servers: [HostLocalServer],
-        currentProjectId: String?
+        currentProjectId: String?,
+        onOpenServer: ((HostLocalServer) -> Void)? = nil,
+        onOpenLiveSurface: (() -> Void)? = nil
     ) {
         self.servers = servers
         self.currentProjectId = currentProjectId
+        self.onOpenServer = onOpenServer
+        self.onOpenLiveSurface = onOpenLiveSurface
     }
 
     public var body: some View {
@@ -318,6 +334,17 @@ public struct HostServersSectionView: View {
                     ForEach(overflowSlice) { server in
                         serverRow(server, palette: palette)
                     }
+                    if let loopbackNoticeServer {
+                        NaraNote(
+                            message: "휴대폰에서는 로컬 주소를 바로 열 수 없어요",
+                            reason: "\(HostResourcesFormatter.formatServerAddress(loopbackNoticeServer)) 서버는 실행 중인 컴퓨터나 실행 화면에서 열어 주세요.",
+                            tone: .neutral,
+                            actionTitle: NaraCopy.closeAction,
+                            actionIdentifier: "host-server-loopback-note-close",
+                            onAction: { self.loopbackNoticeServer = nil }
+                        )
+                        .accessibilityIdentifier("host-server-loopback-note")
+                    }
                 }
             }
         }
@@ -330,11 +357,33 @@ public struct HostServersSectionView: View {
         let hasCurrentProjectContext = !(currentProjectId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let isCurrent = HostResourcesFormatter.isCurrentProjectServer(server, currentProjectId: currentProjectId)
         let otherProjectTrailing = hasCurrentProjectContext && !isCurrent ? "다른 프로젝트" : nil
+        let targetURL = HostResourcesFormatter.serverOpenURL(server)
+        let remoteURL = HostResourcesFormatter.remoteOpenURL(server)
+        let isLoopback = targetURL.map(HostResourcesFormatter.isLoopbackURL) ?? HostResourcesFormatter.isLoopbackHost(server.host)
+        let rowAction: (() -> Void)? = {
+            if let onOpenServer {
+                return { onOpenServer(server) }
+            }
+            if let remoteURL {
+                return { openURL(remoteURL) }
+            }
+            if isLoopback {
+                if let onOpenLiveSurface {
+                    return {
+                        loopbackNoticeServer = nil
+                        onOpenLiveSurface()
+                    }
+                }
+                return { loopbackNoticeServer = server }
+            }
+            return nil
+        }()
 
         NaraRow(
             title: HostResourcesFormatter.formatServerAddress(server),
             subtitle: HostResourcesFormatter.formatServerSubtitle(server),
-            trailingText: otherProjectTrailing
+            trailingText: otherProjectTrailing,
+            action: rowAction
         ) {
             Image(systemName: "folder")
                 .font(.system(size: AgentFlowComponentSize.iconMd))
@@ -353,16 +402,23 @@ public struct HostResourcesSheetHostView: View {
     private let store: HostResourcesStore
     private let currentProjectId: String?
     private let hostIdentity: String?
+    private let onSwitchHost: (() -> Void)?
+    private let onOpenServer: ((HostLocalServer) -> Void)?
     @State private var presentsSheet = false
+    @State private var pendingSwitchHost = false
 
     public init(
         store: HostResourcesStore,
         currentProjectId: String?,
-        hostIdentity: String? = nil
+        hostIdentity: String? = nil,
+        onSwitchHost: (() -> Void)? = nil,
+        onOpenServer: ((HostLocalServer) -> Void)? = nil
     ) {
         self.store = store
         self.currentProjectId = currentProjectId
         self.hostIdentity = hostIdentity
+        self.onSwitchHost = onSwitchHost
+        self.onOpenServer = onOpenServer
     }
 
     public var body: some View {
@@ -396,6 +452,10 @@ public struct HostResourcesSheetHostView: View {
                 if store.state.isSheetOpen {
                     store.send(.closeSheet)
                 }
+                if pendingSwitchHost {
+                    pendingSwitchHost = false
+                    onSwitchHost?()
+                }
             }) {
                 HostResourcesSheetView(
                     state: store.state,
@@ -403,7 +463,15 @@ public struct HostResourcesSheetHostView: View {
                     hostIdentity: hostIdentity,
                     onSnooze: { store.send(.snoozePressure($0)) },
                     onShowAgain: { store.send(.showPressureAgain) },
+                    onSwitchHost: onSwitchHost == nil ? nil : {
+                        pendingSwitchHost = true
+                        presentsSheet = false
+                        sheetCoordinator?.dismissSheet(id: Self.sheetId)
+                        store.send(.closeSheet)
+                    },
+                    onOpenServer: onOpenServer,
                     onClose: {
+                        pendingSwitchHost = false
                         presentsSheet = false
                         sheetCoordinator?.dismissSheet(id: Self.sheetId)
                         store.send(.closeSheet)
