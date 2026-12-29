@@ -243,6 +243,50 @@ pub enum RateLimitObservationSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
+pub enum QuotaOrigin {
+    Measured,
+    Shared,
+    Stale,
+    Zero,
+    Unknown,
+}
+
+impl QuotaOrigin {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Measured => "measured",
+            Self::Shared => "shared",
+            Self::Stale => "stale",
+            Self::Zero => "zero",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaScope {
+    Account,
+    SharedHost,
+    SharedAccountPool,
+    Unknown,
+}
+
+impl QuotaScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Account => "account",
+            Self::SharedHost => "shared_host",
+            Self::SharedAccountPool => "shared_account_pool",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
 pub enum UsageValidity {
     Fresh,
     Stale,

@@ -265,8 +265,8 @@ pub use settings::{
 pub use usage::{
     AfRunUsageBreakdown, AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, HeadroomEligibility,
     HeadroomQueryMode, HeadroomReason, HeadroomState, LimitingWindowSummary, NewTaskHeadroom,
-    NewTaskHeadroomQuery, NewTaskHeadroomSelection, ProviderHeadroomCandidate,
-    RateLimitObservationSource, RateLimitWindowStatus, SessionCompactionPolicySummary,
+    NewTaskHeadroomQuery, NewTaskHeadroomSelection, ProviderHeadroomCandidate, QuotaOrigin,
+    QuotaScope, RateLimitObservationSource, RateLimitWindowStatus, SessionCompactionPolicySummary,
     SessionContextUsageSummary, UsageHeadroomValidationError, UsageValidity,
 };
 pub use workbench::{RestoreFilesRequest, RestoreFilesResponse};
