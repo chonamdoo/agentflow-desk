@@ -829,11 +829,11 @@ private fun FloatingDockTabItem(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = AgentFlowDockMetrics.tabMinHeight)
+                .testTag(if (selected) "agentflow-tab-pill-selected" else "agentflow-tab-pill")
                 .clip(itemShape)
                 .background(pillBackground, itemShape)
                 .then(focusRing)
-                .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s0_5u)
-                .testTag(if (selected) "agentflow-tab-pill-selected" else "agentflow-tab-pill"),
+                .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s0_5u),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {

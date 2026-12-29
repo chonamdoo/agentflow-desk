@@ -13,7 +13,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -35,6 +41,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
 import androidx.compose.runtime.collectAsState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLayoutFoldState
 import com.agentflow.mobile.core.designsystem.components.nara.NaraQuestionDock
@@ -398,8 +405,128 @@ class NaraWave3QuestionAndResponsiveUiTest {
         assertTrue(composerBounds.bottom <= 320.dp)
         assertTrue(submitBounds.bottom <= 320.dp)
         assertTrue(inputBounds.bottom <= 320.dp)
+        assertTrue(composerBounds.height >= 48.dp)
+        assertTrue(inputBounds.height >= 48.dp)
+        assertTrue(submitBounds.height >= 48.dp)
         compose.onNodeWithTag("nara-question-submit-ime-1").assertIsDisplayed()
         compose.onNodeWithTag("nara-question-text-ime-1-q").assertIsDisplayed()
+    }
+
+    @Test
+    @Config(qualifiers = "w390dp-h844dp-xhdpi")
+    fun questionDockInputTargetOuterPaddingFocusesAndNextPillMatchesApprovedBoundsInLightAndDark() {
+        val multiSource = A2UiExpressQuestionParser.parseFlatJson(
+            Json.parseToJsonElement(
+                """
+                {
+                  "version":"1.0","root":"root",
+                  "components":[
+                    {"id":"root","component":"Card","child":"c1"},
+                    {"id":"c1","component":"Column","children":["q1","q2","send"]},
+                    {"id":"q1","component":"ChoicePicker","label":"첫 질문","options":[{"id":"a1","label":"하나"}],"value":{"@path":"/q1"}},
+                    {"id":"q2","component":"ChoicePicker","label":"둘째 질문","options":[{"id":"b1","label":"둘"}],"value":{"@path":"/q2"}},
+                    {"id":"send","component":"Button","label":"보내기","action":{"event":{"name":"choice.submit","context":{}}}}
+                  ],"dataModel":{"q1":"","q2":""}
+                }
+                """.trimIndent(),
+            ).jsonObject,
+            sourceKey = "bounds-1",
+            blockId = "bounds-1",
+        )!!
+        var darkTheme by mutableStateOf(false)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                var dockState by remember { mutableStateOf(NaraQuestionDockState(multiSource)) }
+                Box(Modifier.size(width = 390.dp, height = 844.dp)) {
+                    NaraQuestionDock(
+                        state = dockState,
+                        onStateChange = { dockState = it },
+                        onSubmit = {},
+                    )
+                }
+            }
+        }
+        for (dark in listOf(false, true)) {
+            darkTheme = dark
+            compose.waitForIdle()
+            val composer = compose.onNodeWithTag("nara-question-composer-bounds-1").getUnclippedBoundsInRoot()
+            val textField = compose.onNodeWithTag("nara-question-text-bounds-1-q1")
+            val inputBounds = textField.getUnclippedBoundsInRoot()
+            val submitBounds = compose.onNodeWithTag("nara-question-submit-bounds-1").getUnclippedBoundsInRoot()
+            val submitBgBounds = compose.onNodeWithTag("nara-question-submit-bg-bounds-1", useUnmergedTree = true).getUnclippedBoundsInRoot()
+            assertTrue("composer height >= 48dp (actual=${composer.height})", composer.height >= 48.dp)
+            assertTrue("input height >= 48dp (actual=${inputBounds.height})", inputBounds.height >= 48.dp)
+            assertEquals(composer.top.value, inputBounds.top.value, 0.5f)
+            assertEquals(composer.bottom.value, inputBounds.bottom.value, 0.5f)
+            assertTrue("submit touch height >= 48dp (actual=${submitBounds.height})", submitBounds.height >= 48.dp)
+            assertTrue("submit touch width >= 84dp (actual=${submitBounds.width})", submitBounds.width >= 84.dp)
+            assertEquals(80f, submitBgBounds.width.value, 0.5f)
+            assertEquals(40f, submitBgBounds.height.value, 0.5f)
+            textField.performTouchInput { click(Offset(width / 2f, 4f)) }
+            compose.waitForIdle()
+            textField.assertIsFocused()
+            compose.onNodeWithTag("nara-question-option-bounds-1-a1").performClick()
+            compose.waitForIdle()
+            textField.performTouchInput { click(Offset(4f, height / 2f)) }
+            compose.waitForIdle()
+            textField.assertIsFocused()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w568dp-h320dp-land-xhdpi")
+    fun largeFontQuestionDockKeepsOptionsInputAndFooterUnclippedInCompactLandscape() {
+        val multiSource = A2UiExpressQuestionParser.parseFlatJson(
+            Json.parseToJsonElement(
+                """
+                {
+                  "version":"1.0","root":"root",
+                  "components":[
+                    {"id":"root","component":"Card","child":"c1"},
+                    {"id":"c1","component":"Column","children":["q1","q2","send"]},
+                    {"id":"q1","component":"ChoicePicker","label":"낮은 가로 선택","options":[
+                      {"id":"a1","label":"하나"},{"id":"a2","label":"둘"},{"id":"a3","label":"셋"}
+                    ],"value":{"@path":"/q1"}},
+                    {"id":"q2","component":"ChoicePicker","label":"둘째 질문","options":[{"id":"b1","label":"둘"}],"value":{"@path":"/q2"}},
+                    {"id":"send","component":"Button","label":"보내기","action":{"event":{"name":"choice.submit","context":{}}}}
+                  ],"dataModel":{"q1":"","q2":""}
+                }
+                """.trimIndent(),
+            ).jsonObject,
+            sourceKey = "lg-land",
+            blockId = "lg-land",
+        )!!
+        compose.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, fontScale = 1.5f)) {
+                AgentFlowTheme(darkTheme = false) {
+                    var dockState by remember { mutableStateOf(NaraQuestionDockState(multiSource)) }
+                    Box(Modifier.size(width = 568.dp, height = 320.dp)) {
+                        NaraQuestionDock(
+                            state = dockState,
+                            onStateChange = { dockState = it },
+                            onSubmit = {},
+                            availableHeight = 320.dp,
+                        )
+                    }
+                }
+            }
+        }
+        val options = compose.onNodeWithTag("nara-question-options-lg-land").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val composer = compose.onNodeWithTag("nara-question-composer-lg-land").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val footer = compose.onNodeWithTag("nara-question-footer-lg-land").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val submit = compose.onNodeWithTag("nara-question-submit-lg-land").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val submitBg = compose.onNodeWithTag("nara-question-submit-bg-lg-land", useUnmergedTree = true).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val textField = compose.onNodeWithTag("nara-question-text-lg-land-q1")
+        val textBounds = textField.getUnclippedBoundsInRoot()
+        assertTrue("options=${options.height} < 48dp", options.height >= 48.dp)
+        assertTrue("composer=${composer.height} < 48dp", composer.height >= 48.dp)
+        assertTrue("text=${textBounds.height} < 48dp", textBounds.height >= 48.dp)
+        assertTrue("composer.top=${composer.top} < options.bottom=${options.bottom}", composer.top >= options.bottom - 0.5.dp)
+        assertTrue("footer.bottom=${footer.bottom} > 320dp", footer.bottom <= 320.dp)
+        assertTrue("submit.bottom=${submit.bottom} > 320dp", submit.bottom <= 320.dp)
+        assertTrue("submitBg=${submitBg.width}x${submitBg.height}", submitBg.height >= 40.dp && submitBg.width >= 80.dp)
+        assertTrue("submit.height=${submit.height} < 48dp", submit.height >= 48.dp)
     }
 
     @Test
@@ -455,7 +582,8 @@ class NaraWave3QuestionAndResponsiveUiTest {
         val submitBounds = compose.onNodeWithTag("nara-question-submit-ime-130").getUnclippedBoundsInRoot()
         assertTrue(composerBounds.bottom <= 130.dp)
         assertTrue(submitBounds.bottom <= 130.dp)
-        assertTrue(submitBounds.height >= 40.dp)
+        assertTrue(composerBounds.height >= 48.dp)
+        assertTrue(submitBounds.height >= 48.dp)
         assertTrue(composerBounds.right <= submitBounds.left)
         compose.onNodeWithTag("nara-question-submit-ime-130").assertIsDisplayed()
         textField.assertIsDisplayed()

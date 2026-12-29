@@ -4,6 +4,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -31,16 +34,24 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -317,6 +328,12 @@ fun NaraQuestionDock(
         val isWideFrame = maxWidth >= AgentFlowComponentSize.composerMaxWidth
         val resolvedPad = if (isWideFrame) NaraQuestionDockMetrics.desktopHorizontalPadding else horizontalPad
         val inputWellBg = if (tokens.isDark) tokens.sunk else tokens.bg
+        val inputShape = RoundedCornerShape(AgentFlowRadius.md)
+        var isInputFocused by remember { mutableStateOf(false) }
+        val inputFocusRequester = remember { FocusRequester() }
+        DisposableEffect(state.safeIndex) {
+            onDispose { isInputFocused = false }
+        }
         val notice = state.noticeMessage
         val hasOtherText = question.allowFreeText && state.currentTypedText.trim().isNotEmpty()
         val triggerAdvanceOrSubmit = {
@@ -522,24 +539,31 @@ fun NaraQuestionDock(
                     else -> state.primaryActionLabel
                 }
                 val renderInputBox: @Composable (Modifier) -> Unit = { boxModifier ->
+                    val inputBorder = when {
+                        isInputFocused && controlsEnabled -> Modifier.border(AgentFlowBorder.focus, tokens.ring, inputShape)
+                        !tokens.isDark -> Modifier.border(AgentFlowBorder.hairline, tokens.line2, inputShape)
+                        else -> Modifier
+                    }
                     Box(
                         modifier = boxModifier
-                            .heightIn(min = NaraQuestionDockMetrics.collapsedBarMinHeight)
-                            .clip(RoundedCornerShape(AgentFlowRadius.md))
-                            .background(inputWellBg)
-                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
-                            .testTag("nara-question-composer-$keyPrefix"),
+                            .heightIn(min = NaraTouchMetrics.touchTarget)
+                            .testTag("nara-question-composer-$keyPrefix")
+                            .clip(inputShape)
+                            .background(inputWellBg, inputShape)
+                            .then(inputBorder)
+                            .pointerInput(controlsEnabled, inputFocusRequester) {
+                                if (controlsEnabled) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                        val up = waitForUpOrCancellation(pass = PointerEventPass.Initial)
+                                        if (up != null && (up.position - down.position).getDistance() <= viewConfiguration.touchSlop) {
+                                            runCatching { inputFocusRequester.requestFocus() }
+                                        }
+                                    }
+                                }
+                            },
                         contentAlignment = Alignment.CenterStart,
                     ) {
-                        if (state.currentTypedText.isEmpty()) {
-                            Text(
-                                text = NaraQuestionDockCopy.PLACEHOLDER_FREE_TEXT_WITH_OPTIONS,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = tokens.fg4,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
                         key(state.safeIndex) {
                             BasicTextField(
                                 value = state.currentTypedText,
@@ -556,6 +580,9 @@ fun NaraQuestionDock(
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .heightIn(min = NaraTouchMetrics.touchTarget)
+                                    .focusRequester(inputFocusRequester)
+                                    .onFocusChanged { isInputFocused = it.isFocused }
                                     .semantics {
                                         contentDescription = NaraQuestionDockCopy.OTHER_ANSWER_LABEL
                                     }
@@ -566,6 +593,26 @@ fun NaraQuestionDock(
                                             "nara-question-text-$keyPrefix-${question.id}"
                                         },
                                     ),
+                                decorationBox = { innerTextField ->
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = NaraTouchMetrics.touchTarget)
+                                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+                                        contentAlignment = Alignment.CenterStart,
+                                    ) {
+                                        if (state.currentTypedText.isEmpty()) {
+                                            Text(
+                                                text = NaraQuestionDockCopy.PLACEHOLDER_FREE_TEXT_WITH_OPTIONS,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = tokens.fg4,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        innerTextField()
+                                    }
+                                },
                             )
                         }
                     }
@@ -596,6 +643,8 @@ fun NaraQuestionDock(
                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                             color = tokens.fg2,
                             maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -685,8 +734,10 @@ fun NaraQuestionDock(
                 }
 
                 val sideBySide = isTightLandscape && question.allowFreeText
+                val ultraCompact = resolvedHeight <= NaraQuestionDockMetrics.collapsedBarMinHeight * 3.5f
                 val dockVerticalPad = when {
-                    sideBySide -> AgentFlowSpacing.s1u
+                    ultraCompact -> AgentFlowSpacing.zero
+                    sideBySide -> AgentFlowSpacing.s0_5u
                     isCompactNow -> AgentFlowSpacing.s1_5u
                     else -> AgentFlowSpacing.s2_5u
                 }
@@ -725,7 +776,7 @@ fun NaraQuestionDock(
                                 )
                             }
                         } else {
-                            val bottomPadPx = AgentFlowSpacing.s0_5u.roundToPx()
+                            val bottomPadPx = if (ultraCompact) 0 else AgentFlowSpacing.s0_5u.roundToPx()
                             val inputPlaceable = measurables[0].measure(
                                 Constraints(minWidth = maxW, maxWidth = maxW),
                             )
