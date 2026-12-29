@@ -221,8 +221,23 @@ function withoutSkipped(ids: readonly string[], skipped: readonly string[]): str
 export function createHttpClient(origin: string, opts: HttpClientOptions = {}): CodeDenClient {
   let socket: RealtimeSocket | undefined;
   let continuityLifecycle = new RemoteContinuityLifecycle({ hostId: origin });
+  let revokedSawUnauthorized = false;
   const isPermissionRevocation = (status: 401 | 403, code?: string) =>
     status === 401 || code === "token_revoked";
+  const revokeContinuity = () => {
+    continuityLifecycle.onPermissionRevoked();
+    revokedSawUnauthorized = useConnectionStore.getState().auth === "unauthorized";
+  };
+  const recoverContinuityIfReauthenticated = () => {
+    if (
+      continuityLifecycle.snapshot().revoked &&
+      revokedSawUnauthorized &&
+      useConnectionStore.getState().auth === "ok"
+    ) {
+      continuityLifecycle = new RemoteContinuityLifecycle({ hostId: origin });
+      revokedSawUnauthorized = false;
+    }
+  };
   const fileCache = new Map<
     string,
     { at: number; epoch: number; accountScope: string | null; list: SessionFileList }
@@ -232,7 +247,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     getConnectionId: () => socket?.getConnectionId() ?? null,
     onAuthLoss: (status, code) => {
       if (isPermissionRevocation(status, code)) {
-        continuityLifecycle.onPermissionRevoked();
+        revokeContinuity();
       }
       fileCache.clear();
       clearSnapshotCoalesce(client);
@@ -245,7 +260,6 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
   socket = new RealtimeSocket(`${wsBase}/ws`, {
     getContinuityLifecycle: () => continuityLifecycle,
     onAuthRevoked: (reason) => {
-      continuityLifecycle.onPermissionRevoked();
       fileCache.clear();
       clearSnapshotCoalesce(client);
       useTranscriptsStore.getState().clearSubagentControls();
@@ -254,6 +268,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       } else {
         useConnectionStore.getState().setAuth("unauthorized");
       }
+      revokeContinuity();
     },
     checkRevoked: async () => {
       const locked = () => useConnectionStore.getState().auth === "unauthorized";
@@ -325,6 +340,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
             useConnectionStore.getState().auth !== "unauthorized"
           ) {
             continuityLifecycle = new RemoteContinuityLifecycle({ hostId: origin });
+            revokedSawUnauthorized = false;
             continuityLifecycle.updateAvailability({ capabilities: snapshot.capabilities });
           }
         } else if (
@@ -374,6 +390,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         ...(opts?.clientMessageId ? { clientMessageId: opts.clientMessageId } : {}),
         ...(opts?.serviceTier !== undefined ? { serviceTier: opts.serviceTier } : {}),
       };
+      recoverContinuityIfReauthenticated();
       const requestLifecycle = continuityLifecycle;
       const token = requestLifecycle.captureRequestToken();
       const registration = requestLifecycle.registerMutation(
@@ -398,7 +415,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
           registration.mutationKey,
         );
       } catch (err) {
-        if (err instanceof ApiRequestError && err.status === 0) {
+        if (!(err instanceof ApiRequestError) || err.status === 0) {
           requestLifecycle.markMutationUnknown(registration.mutationKey);
         } else {
           requestLifecycle.releaseInFlightMutation(registration.mutationKey);
@@ -791,7 +808,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         onUnauthorized: opts.onUnauthorized,
         onAuthLoss: (status, code) => {
           if (isPermissionRevocation(status, code)) {
-            continuityLifecycle.onPermissionRevoked();
+            revokeContinuity();
           }
           fileCache.clear();
           liveSocket.clearConnectionId();

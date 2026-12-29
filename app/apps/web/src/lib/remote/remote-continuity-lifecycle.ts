@@ -99,7 +99,8 @@ export interface MutationRegistrationResult {
     | "stale_permission_epoch"
     | "read_not_mutation"
     | "duplicate_in_flight"
-    | "duplicate_settled";
+    | "duplicate_settled"
+    | "unknown_outcome_pending";
   readonly autoRetryAllowed: false;
   readonly idempotencyContractExists: boolean;
   readonly zeroRttForbidden: boolean;
@@ -497,7 +498,16 @@ export class RemoteContinuityLifecycle {
         zeroRttForbidden,
       };
     }
-    this.unknownOutcomeMutations.delete(key);
+    if (idempotencyContractExists && this.unknownOutcomeMutations.has(key)) {
+      return {
+        accepted: false,
+        mutationKey: key,
+        reason: "unknown_outcome_pending",
+        autoRetryAllowed: false,
+        idempotencyContractExists,
+        zeroRttForbidden,
+      };
+    }
     this.inFlightMutations.set(key, {
       operation,
       connectionEpoch: token ? token.connectionEpoch : this.connectionEpoch,

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHttpClient } from "../src/lib/api/http-client";
 import { RealtimeSocket } from "../src/lib/api/realtime-socket";
 import { RemoteContinuityLifecycle } from "../src/lib/remote/remote-continuity-lifecycle";
+import { useConnectionStore } from "../src/stores/connection";
 
 interface FakeSocket {
   readyState: number;
@@ -14,10 +15,11 @@ interface FakeSocket {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  useConnectionStore.getState().setAuth("ok");
 });
 
 describe("RemoteContinuityLifecycle wiring regressions", () => {
-  it("blocks duplicate and revoked sendMessage before fetch while keeping readonly 403 unrevoked", async () => {
+  it("blocks duplicate, unknown-outcome, and revoked sendMessage before fetch, keeps readonly 403 unrevoked, and recovers after unauthorized to ok", async () => {
     const fetchMock = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", fetchMock);
     const client = createHttpClient("https://host-r2.example");
@@ -58,6 +60,12 @@ describe("RemoteContinuityLifecycle wiring regressions", () => {
         clientMessageId: "lost-1",
       }),
     ).rejects.toThrow();
+    await expect(
+      client.sendMessage("sess-1", { text: "lost" }, "send", {
+        clientMessageId: "lost-1",
+      }),
+    ).rejects.toMatchObject({ status: 409, code: "unknown_outcome_pending" });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
 
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify({ error: { code: "unauthorized", message: "expired" } }), {
@@ -76,6 +84,13 @@ describe("RemoteContinuityLifecycle wiring regressions", () => {
       }),
     ).rejects.toMatchObject({ status: 401, code: "revoked" });
     expect(fetchMock).toHaveBeenCalledTimes(5);
+
+    useConnectionStore.getState().setAuth("ok");
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    await client.sendMessage("sess-1", { text: "after-relogin" }, "send", {
+      clientMessageId: "auth-3",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(6);
   });
 
   it("resets sub.seq on server_restarted so subsequent events cannot re-pollute lastWsSeq", () => {

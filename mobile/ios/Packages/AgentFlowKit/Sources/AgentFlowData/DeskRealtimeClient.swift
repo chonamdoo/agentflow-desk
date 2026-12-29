@@ -979,6 +979,7 @@ public final class DeskRealtimeHub: @unchecked Sendable {
     private var connectionToken: UInt64 = 0
     private var activeSocket: (any DeskWebSocketConnection)?
     private var activeEndpoint: EndpointKey?
+    private var lastBoundEndpoint: EndpointKey?
     private var activeBackoffWaiter: DeskBackoffWaiter?
     private var reconnectState = DeskRealtimeReconnectState()
     private var isConnected = false
@@ -1322,16 +1323,19 @@ public final class DeskRealtimeHub: @unchecked Sendable {
                 guard runGeneration == generation, hubEpoch == connectEpoch, !subscribers.isEmpty else {
                     return nil
                 }
-                let endpointChanged = activeEndpoint != nil && activeEndpoint != endpoint
-                if endpointChanged {
-                    reconnectState = DeskRealtimeReconnectState()
+                let endpointChangedFromLast = lastBoundEndpoint != nil && lastBoundEndpoint != endpoint
+                if endpointChangedFromLast {
+                    if activeEndpoint != endpoint {
+                        reconnectState = DeskRealtimeReconnectState()
+                    }
                     activeContinuity.onHostSwitched(to: endpoint.profileId)
                     activeContinuity = RemoteContinuityLifecycle(hostId: endpoint.profileId)
-                } else if activeEndpoint == nil && !activeContinuity.snapshot().revoked {
+                } else if lastBoundEndpoint == nil && !activeContinuity.snapshot().revoked {
                     if activeContinuity.snapshot().hostId != endpoint.profileId {
                         activeContinuity.onHostSwitched(to: endpoint.profileId)
                     }
                 }
+                lastBoundEndpoint = endpoint
                 activeEndpoint = endpoint
                 activeSocket = socket
                 connectionToken &+= 1

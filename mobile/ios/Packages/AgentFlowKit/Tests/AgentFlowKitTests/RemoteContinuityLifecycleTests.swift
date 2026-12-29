@@ -206,5 +206,29 @@ final class RemoteContinuityLifecycleTests: XCTestCase {
         XCTAssertTrue(client.continuityLifecycle === injected)
         XCTAssertTrue(client.continuityLifecycle.snapshot().revoked)
         client.hub.unsubscribe(sub2)
+
+        try await profileStore.saveProfile(profile, bearerToken: "tok-a-repaired")
+        let sub3 = client.hub.subscribe(requiresStrictSubscribeSend: false) { _ in }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(client.continuityLifecycle === injected)
+        XCTAssertFalse(client.continuityLifecycle.snapshot().revoked)
+        XCTAssertEqual(client.continuityLifecycle.snapshot().hostId, "host-a")
+        client.continuityLifecycle.onPermissionRevoked(nowMs: 2_000)
+        client.invalidateHub()
+        client.hub.unsubscribe(sub3)
+
+        let hostB = RemoteHostProfile(
+            id: "host-b",
+            label: "Host B",
+            baseURL: URL(string: "https://host-b.ts.net")!,
+            scope: .standard
+        )
+        try await profileStore.saveProfile(hostB, bearerToken: "tok-b")
+        _ = try await profileStore.selectProfile(id: hostB.id)
+        let sub4 = client.hub.subscribe(requiresStrictSubscribeSend: false) { _ in }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(client.continuityLifecycle.snapshot().revoked)
+        XCTAssertEqual(client.continuityLifecycle.snapshot().hostId, "host-b")
+        client.hub.unsubscribe(sub4)
     }
 }

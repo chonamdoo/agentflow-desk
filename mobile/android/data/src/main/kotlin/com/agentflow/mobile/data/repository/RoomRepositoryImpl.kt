@@ -142,6 +142,36 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
         }
     }
 
+    private fun revokeContinuityForHost(
+        hostId: String,
+        baseUrl: String,
+        pairedAtEpochMs: Long,
+    ) {
+        synchronized(activeContinuityLock) {
+            val existing = activeContinuity
+            val normalizedBase = baseUrl.trim().trimEnd('/')
+            val nextIdentity = BoundHostIdentity(
+                hostId = hostId,
+                normalizedBaseUrl = normalizedBase,
+                pairedAtEpochMs = pairedAtEpochMs,
+            )
+            if (existing != null && activeHostIdentity == nextIdentity) {
+                if (!existing.snapshot().revoked) {
+                    existing.revokePermission()
+                }
+                return
+            }
+            existing?.switchHost(nextHostId = hostId)
+            val revoked = RemoteContinuityLifecycle(
+                initialHostId = hostId,
+                initialHostBaseUrl = baseUrl,
+            ).also { it.revokePermission() }
+            activeContinuity = revoked
+            activeHostIdentity = nextIdentity
+            realtimeClient.setContinuityListener(revoked)
+        }
+    }
+
     override fun observeEvents(): Flow<DeskRealtimeEvent> =
         observeStream(includeDisconnects = false, publishConnectionId = false)
 
@@ -183,13 +213,13 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
                 if (key.expired) {
                     return@flatMapLatest if (includeDisconnects) {
                         flow {
-                            bindContinuityForHost(profile.id, profile.baseUrl, profile.pairedAtEpochMs).revokePermission()
+                            revokeContinuityForHost(profile.id, profile.baseUrl, profile.pairedAtEpochMs)
                             realtimeClient.clearConnectionId()
                             emit(DeskRealtimeEvent.PersonalAccessRevoked(System.currentTimeMillis()))
                         }
                     } else {
                         flow {
-                            bindContinuityForHost(profile.id, profile.baseUrl, profile.pairedAtEpochMs).revokePermission()
+                            revokeContinuityForHost(profile.id, profile.baseUrl, profile.pairedAtEpochMs)
                             realtimeClient.clearConnectionId()
                         }
                     }
