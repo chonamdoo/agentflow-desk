@@ -2396,7 +2396,7 @@ class ProjectSessionViewModel internal constructor(
         }
     }
 
-    fun sendFollowup(prompt: String) {
+    fun sendFollowup(prompt: String, providers: ProviderDirectory = ProviderDirectory()) {
         val trimmed = prompt.trim()
         val current = mutableState.value
         if (trimmed.isEmpty() ||
@@ -2409,7 +2409,7 @@ class ProjectSessionViewModel internal constructor(
         }
         followupsRevision += 1L
         mutableState.value = current.copy(inputText = trimmed, followups = null)
-        sendMessage()
+        sendMessage(providers)
     }
 
     fun sendMessage(providers: ProviderDirectory = ProviderDirectory()) {

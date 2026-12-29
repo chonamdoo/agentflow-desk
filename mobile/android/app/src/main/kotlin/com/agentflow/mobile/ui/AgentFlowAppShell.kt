@@ -122,6 +122,7 @@ import com.agentflow.mobile.ui.screens.ProjectDrawer
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.ui.screens.approvalCard
 import com.agentflow.mobile.ui.screens.botApprovalCards
+import com.agentflow.mobile.ui.screens.confirmedApprovalIds
 import com.agentflow.mobile.ui.screens.hasAuthoritativeApprovals
 import com.agentflow.mobile.ui.screens.outboundSendReadState
 import com.agentflow.mobile.ui.screens.resolveApprovalDetailReadState
@@ -662,14 +663,17 @@ fun AgentFlowAppShell(
     val currentKey = backStack.lastOrNull() ?: AppDestination.Home
     val unread = NotificationProjection.project(snapshot?.notifications.orEmpty(), NotificationFilter.ALL, lastRead).unreadCount
     val approvalsAuthoritative = homeState.hasAuthoritativeApprovals()
-    val visibleBoardCards = remember(snapshot?.boardCards, approvalsAuthoritative) {
-        visibleBoardCards(snapshot?.boardCards.orEmpty(), approvalsAuthoritative)
+    val confirmedIds = remember(snapshot?.approvalFeedState, approvalsAuthoritative) {
+        snapshot?.confirmedApprovalIds(approvalsAuthoritative)
     }
-    val visibleApprovals = remember(snapshot?.approvals, approvalsAuthoritative) {
-        visibleApprovals(snapshot?.approvals.orEmpty(), approvalsAuthoritative)
+    val visibleBoardCards = remember(snapshot?.boardCards, confirmedIds) {
+        visibleBoardCards(snapshot?.boardCards.orEmpty(), confirmedIds)
     }
-    val pendingConfirmCount = remember(snapshot?.boardCards, approvalsAuthoritative) {
-        visiblePendingConfirmCount(snapshot?.boardCards.orEmpty(), approvalsAuthoritative)
+    val visibleApprovals = remember(snapshot?.approvals, confirmedIds) {
+        visibleApprovals(snapshot?.approvals.orEmpty(), confirmedIds)
+    }
+    val pendingConfirmCount = remember(snapshot?.boardCards, confirmedIds) {
+        visiblePendingConfirmCount(snapshot?.boardCards.orEmpty(), confirmedIds)
     }
     val activeHost = homeState.activeHost
     val connected = activeHost != null
@@ -1863,7 +1867,7 @@ fun AgentFlowAppShell(
                             onAddAttachment = projectSessionViewModel::addAttachment,
                             onRemoveAttachment = projectSessionViewModel::removeAttachment,
                             onAttachmentError = projectSessionViewModel::reportAttachmentError,
-                            onSendMessage = { projectSessionViewModel.sendMessage(snapshot?.providers ?: ProviderDirectory()) },
+                            onSendMessage = { projectSessionViewModel.sendMessage(providerDirectory) },
                             onChoiceSelected = projectSessionViewModel::submitChoice,
                             onInterrupt = { projectSessionViewModel.interruptTurn(key.sessionId) },
                             onLoadModels = projectSessionViewModel::loadModels,
@@ -1934,7 +1938,7 @@ fun AgentFlowAppShell(
                             onSendSideChat = projectSessionViewModel::sendSideChatQuestion,
                             followupsEnabled = prefs.followUps && (snapshot?.followupsEnabled ?: true),
                             followupsSendOnClick = snapshot?.followupsSendOnClick ?: false,
-                            onSendFollowup = projectSessionViewModel::sendFollowup,
+                            onSendFollowup = { projectSessionViewModel.sendFollowup(it, providerDirectory) },
                             onTogglePin = if (pinAllowed && (cachedMatch?.second ?: projectSessionState.session)?.let(::isPinEligible) == true) {
                                 {
                                     val target = cachedMatch?.second ?: projectSessionState.session

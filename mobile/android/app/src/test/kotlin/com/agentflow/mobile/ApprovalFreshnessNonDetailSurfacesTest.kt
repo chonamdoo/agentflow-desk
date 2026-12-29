@@ -224,7 +224,22 @@ class ApprovalFreshnessNonDetailSurfacesTest {
         assertEquals(listOf(working), retryingAttention?.cards)
         assertEquals("작업 1", retryingAttention?.badgeText)
 
-        val resolvedOnOtherDevice = snapshot(emptyList(), listOf(working))
+        val next = approval.copy(approvalId = "apr-remote-2", cardId = "apr:apr-remote-2")
+        val partial = snapshot(listOf(approval, next), listOf(working), ApprovalFeedState.Loaded(listOf(next)))
+        state = HomeReducer.reduce(state, HomeUiIntent.SnapshotLoaded(partial)).state
+        assertEquals(1, state.visiblePendingConfirmCount())
+        assertEquals(listOf(next), state.visibleBotApprovals("bot-slack"))
+        val currentAttention = HomeBriefingHelpers.buildAttentionSection(
+            contentState = HomeContentState.from(state),
+            pendingConfirmCount = state.visiblePendingConfirmCount(),
+            pendingQaCount = 0,
+            nowMs = nowMs,
+            approvalsAuthoritative = state.hasAuthoritativeApprovals(),
+        )
+        assertEquals(listOf(next.approvalId), currentAttention?.cards?.mapNotNull { it.approvalId })
+        assertEquals("확인 1 · 작업 1", currentAttention?.badgeText)
+
+        val resolvedOnOtherDevice = partial.copy(approvalFeedState = ApprovalFeedState.Loaded(emptyList()))
         state = HomeReducer.reduce(state, HomeUiIntent.SnapshotLoaded(resolvedOnOtherDevice)).state
         assertEquals(ApprovalScreenReadState.Authoritative, state.approvalReadState())
         assertTrue(state.hasAuthoritativeApprovals())

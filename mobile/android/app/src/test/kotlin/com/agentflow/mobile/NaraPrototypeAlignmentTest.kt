@@ -194,7 +194,6 @@ class NaraPrototypeAlignmentTest {
             ),
         )
         val boardCards = DeskMappers.mapBoard(null, emptyList(), nowMs, inbox = inbox)
-        assertEquals(2, visiblePendingConfirmCount(boardCards, approvalsAuthoritative = true))
         val snapshot = DeskSnapshot(
             serverVersion = "1",
             generatedAt = "2026-12-28T00:00:00Z",
@@ -208,6 +207,7 @@ class NaraPrototypeAlignmentTest {
             orchestratorSessionId = null,
             approvalFeedState = ApprovalFeedState.Loaded(emptyList()),
         )
+        assertEquals(2, HomeUiState(activeHost = host, snapshot = snapshot).visiblePendingConfirmCount())
         var selectedFilter by mutableStateOf(BoardFilter.ALL)
         compose.setContent {
             AgentFlowTheme(darkTheme = true) {

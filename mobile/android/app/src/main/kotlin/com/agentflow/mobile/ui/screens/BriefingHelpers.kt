@@ -414,10 +414,10 @@ object HomeBriefingHelpers {
     ): HomeAttentionSectionModel? {
         val loaded = contentState as? HomeContentState.Loaded ?: return null
         val snapshot = loaded.snapshot
-        val showApprovals = approvalsAuthoritative && snapshot.isApprovalFeedAuthoritative
-        val shownBoardCards = visibleBoardCards(snapshot.boardCards, showApprovals)
-        val shownApprovals = visibleApprovals(snapshot.approvals, showApprovals)
-        val effectivePendingConfirmCount = if (showApprovals) pendingConfirmCount else 0
+        val confirmedIds = snapshot.confirmedApprovalIds(approvalsAuthoritative)
+        val shownBoardCards = visibleBoardCards(snapshot.boardCards, confirmedIds)
+        val shownApprovals = visibleApprovals(snapshot.approvals, confirmedIds)
+        val effectivePendingConfirmCount = if (confirmedIds != null) pendingConfirmCount else 0
         val activeCards = shownBoardCards.filter {
             BoardProjection.isAttention(it) || it.cardState == CardState.WORKING
         }

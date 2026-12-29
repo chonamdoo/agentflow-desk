@@ -37,6 +37,7 @@ import com.agentflow.mobile.ui.screens.ApprovalScreen
 import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.resolveApprovalDetailReadState
 import com.agentflow.mobile.ui.screens.titleKo
+import com.agentflow.mobile.ui.screens.visiblePendingConfirmCount
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -209,9 +210,11 @@ class ApprovalEmptyErrorParityTest {
         composeRule.onNodeWithText("저장된 승인 요청").assertDoesNotExist()
         home.value = home.value.after(HomeUiIntent.SnapshotLoaded(confirmed))
         composeRule.onNodeWithText("저장된 승인 요청").performScrollTo().assertIsDisplayed()
+        assertEquals(2, home.value.visiblePendingConfirmCount())
         composeRule.onAllNodesWithText("승인 요청은 최신 상태를 받은 뒤 다시 표시합니다.").assertCountEquals(0)
         home.value = home.value.after(HomeUiIntent.SnapshotLoaded(emptySnapshot().copy(boardCards = confirmed.boardCards)))
         composeRule.onNodeWithText("저장된 승인 요청").assertDoesNotExist()
+        assertEquals(1, home.value.visiblePendingConfirmCount())
         composeRule.onNodeWithText("승인 요청은 최신 상태를 받은 뒤 다시 표시합니다.").assertDoesNotExist()
         home.value = home.value.after(HomeUiIntent.SnapshotLoaded(emptySnapshot().copy(boardCards = listOf(task))))
         composeRule.onAllNodesWithText("저장된 승인 요청").assertCountEquals(0)

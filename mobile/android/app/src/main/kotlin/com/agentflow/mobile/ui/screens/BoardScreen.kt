@@ -175,10 +175,8 @@ fun BoardScreen(
     val approvalReadState = state.approvalReadState()
     val countsAvailable = approvalReadState is ApprovalScreenReadState.Authoritative
     val feed = snapshot?.approvalFeedState
-    val confirmedFeed = (feed as? ApprovalFeedState.Loaded)?.takeIf { countsAvailable }
-    val shownCards = remember(snapshot?.boardCards, confirmedFeed) {
-        val ids = confirmedFeed?.items.orEmpty().mapTo(mutableSetOf()) { it.approvalId }
-        snapshot?.boardCards?.filter { it.approvalId == null || it.approvalId in ids }
+    val shownCards = remember(snapshot?.boardCards, feed, countsAvailable) {
+        snapshot?.let { visibleBoardCards(it.boardCards, it.confirmedApprovalIds(countsAvailable)) }
     }
     val hidesStaleApprovals = !countsAvailable && snapshot?.boardCards?.any { it.approvalId != null } == true
     val view = shownCards?.let { BoardProjection.project(it, state.filter) }
