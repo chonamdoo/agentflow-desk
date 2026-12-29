@@ -1274,7 +1274,13 @@ impl LiveSurfaceSessionManager {
         req: CreateLiveSurfaceRequest,
         caller_can_control: bool,
     ) -> LiveSurfaceResult<LiveSurfaceSummary> {
-        self.create_surface_with_state(session_id, req, caller_can_control, LiveSurfaceState::Live)
+        self.create_surface_with_state(
+            session_id,
+            req,
+            caller_can_control,
+            LiveSurfaceState::Live,
+            None,
+        )
     }
 
     pub fn create_surface_starting(
@@ -1288,6 +1294,23 @@ impl LiveSurfaceSessionManager {
             req,
             caller_can_control,
             LiveSurfaceState::Starting,
+            None,
+        )
+    }
+
+    pub fn create_surface_starting_with_alias(
+        self: &Arc<Self>,
+        session_id: &str,
+        req: CreateLiveSurfaceRequest,
+        caller_can_control: bool,
+        alias_target_id: Option<&str>,
+    ) -> LiveSurfaceResult<LiveSurfaceSummary> {
+        self.create_surface_with_state(
+            session_id,
+            req,
+            caller_can_control,
+            LiveSurfaceState::Starting,
+            alias_target_id,
         )
     }
 
@@ -1297,6 +1320,7 @@ impl LiveSurfaceSessionManager {
         req: CreateLiveSurfaceRequest,
         caller_can_control: bool,
         initial_state: LiveSurfaceState,
+        alias_target_id: Option<&str>,
     ) -> LiveSurfaceResult<LiveSurfaceSummary> {
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(LiveSurfaceError::service_unavailable(
@@ -1307,6 +1331,13 @@ impl LiveSurfaceSessionManager {
         req.validate()
             .map_err(|msg| LiveSurfaceError::bad_request(LIVE_SURFACE_ERROR_INVALID_INPUT, msg))?;
         let device_key = DeviceClaimKey::from_request(&req);
+        let alias_key = alias_target_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && req.kind != LiveSurfaceKind::Unknown)
+            .map(|id| DeviceClaimKey {
+                kind: req.kind,
+                target_id: id.to_ascii_lowercase(),
+            });
         let surface_id = format!("surf-{}-{}", req.kind.as_str(), Uuid::new_v4().simple());
         let slot = Arc::new(LiveSurfaceSlot::new(
             surface_id.clone(),
@@ -1340,6 +1371,14 @@ impl LiveSurfaceSessionManager {
             }
             let mut claims = mutex_lock(&self.device_claims);
             if let Some(ref key) = device_key
+                && claims.contains_key(key)
+            {
+                return Err(LiveSurfaceError::conflict(
+                    LIVE_SURFACE_ERROR_IN_USE,
+                    LIVE_SURFACE_IN_USE_MESSAGE,
+                ));
+            }
+            if let Some(ref key) = alias_key
                 && claims.contains_key(key)
             {
                 return Err(LiveSurfaceError::conflict(
@@ -1422,7 +1461,8 @@ impl LiveSurfaceSessionManager {
                 "Resolved device identifier is required.",
             ));
         }
-        let slot = self.get_slot(surface_id).ok_or_else(|| {
+        let map = read_lock(&self.surfaces);
+        let slot = map.get(surface_id).ok_or_else(|| {
             LiveSurfaceError::not_found("live_surface_not_found", "Live surface not found")
         })?;
         let mut claims = mutex_lock(&self.device_claims);
@@ -2968,5 +3008,57 @@ mod tests {
         mgr.delete_surface_async(&other_surf.surface_id)
             .await
             .unwrap();
+
+        let alias_owner = mgr
+            .create_surface_starting(
+                "sess-owner",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("avd:Booting_Race".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(10),
+                    url: None,
+                },
+                true,
+            )
+            .unwrap();
+        let alias_conflict = mgr
+            .create_surface_starting_with_alias(
+                "sess-steal",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("emulator-5560".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(10),
+                    url: None,
+                },
+                true,
+                Some("avd:Booting_Race"),
+            )
+            .unwrap_err();
+        assert_eq!(alias_conflict.code, LIVE_SURFACE_ERROR_IN_USE);
+        assert!(mgr.has_device_claim(LiveSurfaceKind::Android, "avd:Booting_Race"));
+        assert!(!mgr.has_device_claim(LiveSurfaceKind::Android, "emulator-5560"));
+
+        let (removed_slot, removed_key) = {
+            let mut map = write_lock(&mgr.surfaces);
+            let slot = map.remove(&alias_owner.surface_id).unwrap();
+            let key = write_lock(&slot.inner).device_key.take();
+            (slot, key)
+        };
+        assert!(!removed_slot.current_state().is_terminal());
+        let race_err = mgr
+            .upgrade_device_claim(&alias_owner.surface_id, "emulator-5560")
+            .unwrap_err();
+        assert_eq!(race_err.status, StatusCode::NOT_FOUND);
+        assert!(!mgr.has_device_claim(LiveSurfaceKind::Android, "emulator-5560"));
+        mgr.finalize_surface_close(
+            &removed_slot,
+            removed_key,
+            "surface_deleted",
+            "Live surface closed.",
+        );
+        assert!(!mgr.has_device_claim(LiveSurfaceKind::Android, "avd:Booting_Race"));
+        assert!(!mgr.has_device_claim(LiveSurfaceKind::Android, "emulator-5560"));
     }
 }

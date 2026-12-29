@@ -378,6 +378,7 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
         return unavailable_response(kind_cap, reason, ctx.csp_host, ctx.skip_csp);
     }
     let mut wait_for_android_boot = false;
+    let mut android_alias_target_id: Option<String> = None;
     match req.kind {
         LiveSurfaceKind::Chrome => {
             if let Some(raw_url) = req.url.take() {
@@ -424,8 +425,21 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
                         "Invalid Android AVD device ID",
                     );
                 };
+                let avd_claim_id = serial.to_owned();
+                if ctx
+                    .state
+                    .live_surfaces
+                    .has_device_claim(LiveSurfaceKind::Android, &avd_claim_id)
+                {
+                    return ctx.err(
+                        StatusCode::CONFLICT,
+                        LIVE_SURFACE_ERROR_IN_USE,
+                        LIVE_SURFACE_IN_USE_MESSAGE,
+                    );
+                }
                 match qa_mobile::find_running_android_avd_serial(avd, &adb_path).await {
                     Ok(Some((existing_serial, boot_completed))) => {
+                        android_alias_target_id = Some(avd_claim_id);
                         req.target_id = Some(existing_serial);
                         wait_for_android_boot = !boot_completed;
                     }
@@ -474,16 +488,20 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
                 if serial.starts_with("emulator-")
                     && ctx.state.live_surfaces.has_any_android_avd_claim()
                     && let Some(avd) = qa_mobile::avd_name_with_adb(serial, &adb_path).await
-                    && ctx
+                {
+                    let avd_claim_id = format!("avd:{avd}");
+                    if ctx
                         .state
                         .live_surfaces
-                        .has_device_claim(LiveSurfaceKind::Android, &format!("avd:{avd}"))
-                {
-                    return ctx.err(
-                        StatusCode::CONFLICT,
-                        LIVE_SURFACE_ERROR_IN_USE,
-                        LIVE_SURFACE_IN_USE_MESSAGE,
-                    );
+                        .has_device_claim(LiveSurfaceKind::Android, &avd_claim_id)
+                    {
+                        return ctx.err(
+                            StatusCode::CONFLICT,
+                            LIVE_SURFACE_ERROR_IN_USE,
+                            LIVE_SURFACE_IN_USE_MESSAGE,
+                        );
+                    }
+                    android_alias_target_id = Some(avd_claim_id);
                 }
             }
         }
@@ -520,11 +538,12 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
     }
     let target_id = req.target_id.clone();
     let initial_url = req.url.clone();
-    match ctx
-        .state
-        .live_surfaces
-        .create_surface_starting(session_id, req, true)
-    {
+    match ctx.state.live_surfaces.create_surface_starting_with_alias(
+        session_id,
+        req,
+        true,
+        android_alias_target_id.as_deref(),
+    ) {
         Ok(summary) => {
             ctx.state
                 .live_surface_bridges

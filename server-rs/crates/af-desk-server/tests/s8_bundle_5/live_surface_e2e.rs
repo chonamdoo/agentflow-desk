@@ -6061,3 +6061,107 @@ async fn windowless_android_avd_boots_streams_dedupes_and_preserves_device_on_cl
     let _ = fs::remove_dir_all(&tool_dir);
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn second_avd_request_during_boot_cannot_steal_existing_owner_claim_e2e() {
+    let h = TestHarness::start("bridge-android-boot-race").await;
+    let owner_auth = format!("Bearer {TOKEN}");
+    let tool_dir = temp_dir("bridge-android-boot-race-bin");
+    let adb_devices = tool_dir.join("adb_devices.txt");
+    let adb_boot = tool_dir.join("adb_boot.txt");
+    let emu_log = tool_dir.join("emu.log");
+    let fake_emu = tool_dir.join("emulator");
+    let fake_adb = tool_dir.join("adb");
+
+    fs::write(&adb_devices, "List of devices attached\n").expect("devices");
+    fs::write(&adb_boot, "0\n").expect("boot");
+    write_executable(
+        &fake_emu,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-list-avds\" ]; then\n  printf 'Pixel_BootRace\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+            emu_log.display()
+        ),
+    );
+    write_executable(
+        &fake_adb,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"devices\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ] && [ \"$5\" = \"name\" ]; then\n  printf 'Pixel_BootRace\\nOK\\n'\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ] && [ \"$4\" = \"getprop\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 0\n",
+            adb_devices.display(),
+            adb_boot.display()
+        ),
+    );
+
+    let bridges = &h.server.state().batch3_state.live_surface_bridges;
+    bridges.set_test_tool_path("adb", Some(fake_adb));
+    bridges.set_test_tool_path("emulator", Some(fake_emu));
+
+    let (status_a, created_a) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "avd:Pixel_BootRace",
+            "viewerMode": "docked",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(status_a, StatusCode::CREATED, "{created_a}");
+    let surf_a_id = created_a["surfaceId"]
+        .as_str()
+        .expect("surf A id")
+        .to_string();
+
+    fs::write(
+        &adb_devices,
+        "List of devices attached\nemulator-5558 device model:Pixel_BootRace\n",
+    )
+    .expect("update devices");
+
+    let (status_b, body_b) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "avd:Pixel_BootRace",
+            "viewerMode": "docked",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(status_b, StatusCode::CONFLICT, "{body_b}");
+
+    let (get_a_status, _) = http_json(
+        h.server.port(),
+        Method::GET,
+        &format!("/api/live-surfaces/{surf_a_id}"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(get_a_status, StatusCode::OK);
+
+    let (del_status, _) = http_json(
+        h.server.port(),
+        Method::DELETE,
+        &format!("/api/live-surfaces/{surf_a_id}"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(del_status, StatusCode::OK);
+    let _ = fs::remove_dir_all(&tool_dir);
+    h.shutdown().await;
+}

@@ -202,6 +202,47 @@ async fn mobile_input(platform: &str, id: &str, body: &[u8]) -> QaResult<Reply> 
     Ok(Reply::ok(json!({"ok": true, "isAfRunDone": false})))
 }
 
+fn boot_response_payload(
+    platform: Platform,
+    id: &str,
+    windowless: bool,
+    outcome: AndroidAvdBootOutcome,
+) -> Value {
+    let mut payload = json!({
+        "ok": true,
+        "platform": platform.name(),
+        "deviceId": id,
+        "booting": !matches!(outcome, AndroidAvdBootOutcome::AlreadyRunning { .. }),
+        "isAfRunDone": false,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        match outcome {
+            AndroidAvdBootOutcome::Launched => {
+                if windowless {
+                    obj.insert("windowless".to_string(), Value::Bool(true));
+                }
+            }
+            AndroidAvdBootOutcome::AlreadyRunning { serial } => {
+                obj.insert("alreadyRunning".to_string(), Value::Bool(true));
+                if !serial.is_empty() {
+                    obj.insert("serial".to_string(), Value::String(serial));
+                }
+            }
+            AndroidAvdBootOutcome::AlreadyBooting { serial } => {
+                obj.insert("alreadyRunning".to_string(), Value::Bool(false));
+                obj.insert("alreadyBooting".to_string(), Value::Bool(true));
+                if !serial.is_empty() {
+                    obj.insert("serial".to_string(), Value::String(serial));
+                }
+            }
+            AndroidAvdBootOutcome::Cancelled => {
+                obj.insert("booting".to_string(), Value::Bool(false));
+            }
+        }
+    }
+    payload
+}
+
 async fn mobile_boot(platform: &str, id: &str, body: &[u8]) -> QaResult<Reply> {
     let platform = Platform::parse(platform)?;
     let windowless = if body.iter().all(u8::is_ascii_whitespace) {
@@ -217,32 +258,9 @@ async fn mobile_boot(platform: &str, id: &str, body: &[u8]) -> QaResult<Reply> {
         AndroidBootMode::Normal
     };
     let outcome = mobile::boot_with_mode(platform, id, mode).await?;
-    let mut payload = json!({
-        "ok": true,
-        "platform": platform.name(),
-        "deviceId": id,
-        "booting": !matches!(outcome, AndroidAvdBootOutcome::AlreadyRunning { .. }),
-        "isAfRunDone": false,
-    });
-    if windowless && let Some(obj) = payload.as_object_mut() {
-        obj.insert("windowless".to_string(), Value::Bool(true));
-    }
-    match outcome {
-        AndroidAvdBootOutcome::AlreadyRunning { serial } => {
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert("alreadyRunning".to_string(), Value::Bool(true));
-                obj.insert("serial".to_string(), Value::String(serial));
-            }
-        }
-        AndroidAvdBootOutcome::AlreadyBooting { serial } => {
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert("alreadyRunning".to_string(), Value::Bool(true));
-                obj.insert("serial".to_string(), Value::String(serial));
-            }
-        }
-        AndroidAvdBootOutcome::Launched => {}
-    }
-    Ok(Reply::ok(payload))
+    Ok(Reply::ok(boot_response_payload(
+        platform, id, windowless, outcome,
+    )))
 }
 
 async fn mobile_shutdown(platform: &str, id: &str) -> QaResult<Reply> {
@@ -618,6 +636,42 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(ios_windowless.status, StatusCode::BAD_REQUEST);
+
+        let already_running = boot_response_payload(
+            Platform::Android,
+            "avd:Medium_Phone",
+            true,
+            AndroidAvdBootOutcome::AlreadyRunning {
+                serial: "emulator-5554".to_string(),
+            },
+        );
+        assert_eq!(already_running["booting"], false);
+        assert_eq!(already_running["alreadyRunning"], true);
+        assert!(already_running.get("windowless").is_none());
+        assert_eq!(already_running["serial"], "emulator-5554");
+
+        let already_booting = boot_response_payload(
+            Platform::Android,
+            "avd:Medium_Phone",
+            true,
+            AndroidAvdBootOutcome::AlreadyBooting {
+                serial: String::new(),
+            },
+        );
+        assert_eq!(already_booting["booting"], true);
+        assert_eq!(already_booting["alreadyRunning"], false);
+        assert_eq!(already_booting["alreadyBooting"], true);
+        assert!(already_booting.get("windowless").is_none());
+        assert!(already_booting.get("serial").is_none());
+
+        let launched_windowless = boot_response_payload(
+            Platform::Android,
+            "avd:Medium_Phone",
+            true,
+            AndroidAvdBootOutcome::Launched,
+        );
+        assert_eq!(launched_windowless["booting"], true);
+        assert_eq!(launched_windowless["windowless"], true);
 
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

@@ -21,6 +21,7 @@ pub use af_desk_core::qa_tooling::{device_tooling_present, ios_input_tooling_pre
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const AVD_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const AVD_LAUNCH_COOLDOWN: Duration = Duration::from_secs(30);
 const AXE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_INPUT_TEXT_BYTES: usize = 4096;
 const MAX_HIERARCHY_NODES: usize = 512;
@@ -1596,6 +1597,84 @@ pub enum AndroidAvdBootOutcome {
     AlreadyRunning { serial: String },
     AlreadyBooting { serial: String },
     Launched,
+    Cancelled,
+}
+
+struct PendingAvdLaunch {
+    launched_at: std::time::Instant,
+    child: Option<tokio::process::Child>,
+}
+
+fn pending_avd_launches() -> &'static StdMutex<HashMap<String, PendingAvdLaunch>> {
+    static PENDING: OnceLock<StdMutex<HashMap<String, PendingAvdLaunch>>> = OnceLock::new();
+    PENDING.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn clear_pending_android_avd(avd: &str) {
+    if let Ok(mut guard) = pending_avd_launches().lock() {
+        guard.remove(avd);
+    }
+}
+
+pub fn poll_pending_android_avd_failure(avd: &str) -> Option<String> {
+    let mut guard = pending_avd_launches().lock().ok()?;
+    let entry = guard.get_mut(avd)?;
+    if let Some(child) = entry.child.as_mut() {
+        match child.try_wait() {
+            Ok(Some(status)) if !status.success() => {
+                guard.remove(avd);
+                return Some(format!(
+                    "Android emulator exited with {status} before finishing boot."
+                ));
+            }
+            Ok(Some(_)) => {
+                entry.child = None;
+            }
+            Ok(None) | Err(_) => {}
+        }
+    }
+    None
+}
+
+fn is_pending_android_avd_active(avd: &str) -> bool {
+    if poll_pending_android_avd_failure(avd).is_some() {
+        return false;
+    }
+    let Ok(mut guard) = pending_avd_launches().lock() else {
+        return false;
+    };
+    let Some(entry) = guard.get(avd) else {
+        return false;
+    };
+    if entry.launched_at.elapsed() >= AVD_LAUNCH_COOLDOWN && entry.child.is_none() {
+        guard.remove(avd);
+        return false;
+    }
+    true
+}
+
+fn record_pending_android_avd(avd: &str, child: tokio::process::Child) {
+    if let Ok(mut guard) = pending_avd_launches().lock() {
+        guard.insert(
+            avd.to_owned(),
+            PendingAvdLaunch {
+                launched_at: std::time::Instant::now(),
+                child: Some(child),
+            },
+        );
+    }
+}
+
+async fn wait_cancel(cancel_rx: Option<&mut tokio::sync::watch::Receiver<bool>>) {
+    let Some(rx) = cancel_rx else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if *rx.borrow() || rx.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -1698,24 +1777,78 @@ pub async fn boot_android_avd_with_tools(
     adb_path: &Path,
     emulator_path: &Path,
 ) -> QaResult<AndroidAvdBootOutcome> {
+    boot_android_avd_cancellable(avd, mode, adb_path, emulator_path, None).await
+}
+
+pub async fn boot_android_avd_cancellable(
+    avd: &str,
+    mode: AndroidBootMode,
+    adb_path: &Path,
+    emulator_path: &Path,
+    mut cancel_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
+) -> QaResult<AndroidAvdBootOutcome> {
     if !valid_avd_name(avd) {
         return Err(QaError::invalid("Invalid Android AVD device ID"));
     }
-    let _guard = android_boot_lock().lock().await;
-    if let Some((serial, boot_completed)) = find_running_android_avd_serial(avd, adb_path).await? {
-        return Ok(if boot_completed {
-            AndroidAvdBootOutcome::AlreadyRunning { serial }
-        } else {
-            AndroidAvdBootOutcome::AlreadyBooting { serial }
+    if cancel_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
+        return Ok(AndroidAvdBootOutcome::Cancelled);
+    }
+    let _guard = tokio::select! {
+        biased;
+        () = wait_cancel(cancel_rx.as_deref_mut()) => {
+            return Ok(AndroidAvdBootOutcome::Cancelled);
+        }
+        guard = android_boot_lock().lock() => guard,
+    };
+    if cancel_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
+        return Ok(AndroidAvdBootOutcome::Cancelled);
+    }
+    let running_probe = tokio::select! {
+        biased;
+        () = wait_cancel(cancel_rx.as_deref_mut()) => {
+            return Ok(AndroidAvdBootOutcome::Cancelled);
+        }
+        res = find_running_android_avd_serial(avd, adb_path) => res,
+    };
+    match running_probe {
+        Ok(Some((serial, boot_completed))) => {
+            clear_pending_android_avd(avd);
+            return Ok(if boot_completed {
+                AndroidAvdBootOutcome::AlreadyRunning { serial }
+            } else {
+                AndroidAvdBootOutcome::AlreadyBooting { serial }
+            });
+        }
+        Ok(None) => {}
+        Err(err) => {
+            if mode == AndroidBootMode::MirrorWindowless {
+                return Err(err);
+            }
+        }
+    }
+    if is_pending_android_avd_active(avd) {
+        return Ok(AndroidAvdBootOutcome::AlreadyBooting {
+            serial: String::new(),
         });
     }
-    let available = list_android_avds_with_emulator(emulator_path).await?;
-    if !available.iter().any(|name| name == avd) {
-        return Err(QaError::new(
-            hyper::StatusCode::NOT_FOUND,
-            "device_not_found",
-            "Android virtual device not found",
-        ));
+    if mode == AndroidBootMode::MirrorWindowless {
+        let available = tokio::select! {
+            biased;
+            () = wait_cancel(cancel_rx.as_deref_mut()) => {
+                return Ok(AndroidAvdBootOutcome::Cancelled);
+            }
+            res = list_android_avds_with_emulator(emulator_path) => res?,
+        };
+        if !available.iter().any(|name| name == avd) {
+            return Err(QaError::new(
+                hyper::StatusCode::NOT_FOUND,
+                "device_not_found",
+                "Android virtual device not found",
+            ));
+        }
+    }
+    if cancel_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
+        return Ok(AndroidAvdBootOutcome::Cancelled);
     }
     let args = build_android_emulator_args(avd, mode);
     let mut cmd = Command::new(emulator_path);
@@ -1727,7 +1860,7 @@ pub async fn boot_android_avd_with_tools(
         .kill_on_drop(false);
     #[cfg(unix)]
     cmd.process_group(0);
-    let _child = cmd.spawn().map_err(|err| {
+    let child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             QaError::unavailable(
                 Capability::QaMobileTooling,
@@ -1738,6 +1871,7 @@ pub async fn boot_android_avd_with_tools(
             QaError::browser("Could not launch Android emulator")
         }
     })?;
+    record_pending_android_avd(avd, child);
     Ok(AndroidAvdBootOutcome::Launched)
 }
 
@@ -2658,6 +2792,133 @@ Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,Ani
         );
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(std::fs::read_to_string(&emu_log).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_cooldown_normal_fallback_cancel_and_early_exit_behave_safely() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn write_exec(path: &Path, body: &str) {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!("qa-mobile-avd-edge-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let emu_log = dir.join("emu.log");
+        let fake_emu = dir.join("emulator");
+        let fake_adb_empty = dir.join("adb_empty");
+        let fake_adb_slow = dir.join("adb_slow");
+        let missing_adb = dir.join("adb_missing");
+        let fail_emu = dir.join("emulator_fail");
+
+        write_exec(
+            &fake_emu,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-list-avds\" ]; then\n  printf 'Pending_AVD\\nNormal_NoAdb_AVD\\nCancel_AVD\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+                emu_log.display()
+            ),
+        );
+        write_exec(
+            &fake_adb_empty,
+            "#!/bin/sh\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\n'\n  exit 0\nfi\nexit 0\n",
+        );
+        write_exec(
+            &fake_adb_slow,
+            "#!/bin/sh\nsleep 2\nprintf 'List of devices attached\\n'\nexit 0\n",
+        );
+        write_exec(
+            &fail_emu,
+            "#!/bin/sh\nif [ \"$1\" = \"-list-avds\" ]; then\n  printf 'Fail_Fast_AVD\\n'\n  exit 0\nfi\nexit 7\n",
+        );
+
+        let first = boot_android_avd_with_tools(
+            "Pending_AVD",
+            AndroidBootMode::MirrorWindowless,
+            &fake_adb_empty,
+            &fake_emu,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, AndroidAvdBootOutcome::Launched);
+        let second = boot_android_avd_with_tools(
+            "Pending_AVD",
+            AndroidBootMode::MirrorWindowless,
+            &fake_adb_empty,
+            &fake_emu,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            second,
+            AndroidAvdBootOutcome::AlreadyBooting {
+                serial: String::new()
+            }
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            std::fs::read_to_string(&emu_log).unwrap().lines().count(),
+            1
+        );
+        clear_pending_android_avd("Pending_AVD");
+
+        std::fs::write(&emu_log, "").unwrap();
+        let normal_no_adb = boot_android_avd_with_tools(
+            "Normal_NoAdb_AVD",
+            AndroidBootMode::Normal,
+            &missing_adb,
+            &fake_emu,
+        )
+        .await
+        .unwrap();
+        assert_eq!(normal_no_adb, AndroidAvdBootOutcome::Launched);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            std::fs::read_to_string(&emu_log).unwrap().trim(),
+            "-avd Normal_NoAdb_AVD"
+        );
+        clear_pending_android_avd("Normal_NoAdb_AVD");
+
+        std::fs::write(&emu_log, "").unwrap();
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let cancel_sender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = tx.send(true);
+        });
+        let cancelled = boot_android_avd_cancellable(
+            "Cancel_AVD",
+            AndroidBootMode::MirrorWindowless,
+            &fake_adb_slow,
+            &fake_emu,
+            Some(&mut rx),
+        )
+        .await
+        .unwrap();
+        cancel_sender.await.unwrap();
+        assert_eq!(cancelled, AndroidAvdBootOutcome::Cancelled);
+        assert!(std::fs::read_to_string(&emu_log).unwrap().is_empty());
+
+        let failed_launch = boot_android_avd_with_tools(
+            "Fail_Fast_AVD",
+            AndroidBootMode::MirrorWindowless,
+            &fake_adb_empty,
+            &fail_emu,
+        )
+        .await
+        .unwrap();
+        assert_eq!(failed_launch, AndroidAvdBootOutcome::Launched);
+        let mut saw_failure = None;
+        for _ in 0..20 {
+            if let Some(msg) = poll_pending_android_avd_failure("Fail_Fast_AVD") {
+                saw_failure = Some(msg);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(saw_failure.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
