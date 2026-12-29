@@ -18,6 +18,43 @@ const OFFSET = 24;
 const MOBILE_OFFSET = 16;
 /** Space between a lifted toast and the top of the composer. */
 const GAP = 8;
+const COMPACT_TOP_MIN_CLEARANCE = 156;
+
+export interface ToasterLayout extends Pick<ToasterProps, "position" | "offset" | "mobileOffset"> {
+  compactTop: boolean;
+}
+
+export function toasterLayout(
+  composer: ComposerBounds | null,
+  question: ComposerBounds | null = null,
+): ToasterLayout {
+  if (!question) {
+    return { position: "bottom-right", compactTop: false, ...toasterOffsets(composer) };
+  }
+  const obstacleTop = Math.min(composer?.top ?? question.top, question.top);
+  const obstacleLeft = Math.min(composer?.left ?? question.left, question.left);
+  const obstacleRight = Math.max(composer?.right ?? question.right, question.right);
+  const columnLeft = question.viewportWidth - OFFSET - TOAST_WIDTH;
+  const beside = obstacleRight <= columnLeft || obstacleLeft >= columnLeft + TOAST_WIDTH;
+  if (beside) {
+    return { position: "bottom-right", compactTop: false };
+  }
+  if (obstacleTop >= COMPACT_TOP_MIN_CLEARANCE) {
+    const lifted = Math.max(0, question.viewportHeight - obstacleTop) + GAP;
+    return {
+      position: "bottom-right",
+      compactTop: false,
+      mobileOffset: { bottom: Math.max(MOBILE_OFFSET, lifted) },
+      offset: { bottom: Math.max(OFFSET, lifted) },
+    };
+  }
+  return {
+    position: "top-right",
+    compactTop: true,
+    offset: { top: 0, right: 0 },
+    mobileOffset: { top: 0, left: 0, right: 0 },
+  };
+}
 
 /**
  * The toaster's bottom offsets that keep toasts clear of the composer (§13), for toasts in the
@@ -39,9 +76,8 @@ export function toasterOffsets(
   };
 }
 
-function measure(box: HTMLElement): ComposerBounds | null {
+export function measureElementBounds(box: HTMLElement): ComposerBounds | null {
   const r = box.getBoundingClientRect();
-  // A hidden composer (no layout box) is not on screen.
   if (r.width === 0 || r.height === 0) return null;
   return {
     top: Math.round(r.top),
@@ -50,6 +86,10 @@ function measure(box: HTMLElement): ComposerBounds | null {
     viewportWidth: window.innerWidth,
     viewportHeight: window.innerHeight,
   };
+}
+
+function measure(box: HTMLElement): ComposerBounds | null {
+  return measureElementBounds(box);
 }
 
 /**

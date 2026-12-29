@@ -30,12 +30,17 @@ export interface AttentionSyncOptions {
   pendingToolApprovalsFetchSeq?: number;
 }
 
+export interface VisibleQuestionTarget {
+  sessionId: string;
+  requestId: string;
+}
+
 export interface Attention {
   /** The snapshot or the tab's focus changed: update the favicon, title and sticky toasts. */
   sync(snapshot: Snapshot, focused: boolean, opts?: AttentionSyncOptions): void;
   /** A live event arrived. `snapshot` is the cache after the event was applied. */
   onEvent(env: EventEnvelope, snapshot: Snapshot): void;
-  setActiveSession(sessionId: string | null): void;
+  setVisibleQuestion(target: VisibleQuestionTarget | null): void;
   beginPendingFetch(): number;
   reconcilePending(): void;
   reset(): void;
@@ -57,7 +62,7 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
   let known: Set<string> | null = null;
   let pendingSeeded = false;
   let lastFocused = true;
-  let activeSessionId: string | null = null;
+  let visibleQuestion: VisibleQuestionTarget | null = null;
   let lastCacheUpdatedAt = 0;
   let reconnectCacheFloor: number | null = null;
   let fetchSeq = 0;
@@ -65,7 +70,10 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
   let reconnectFetchFloor: number | null = null;
   /** Items with a sticky toast, and the event seq that raised it. */
   const toasts = new Map<string, number>();
-  const toastMeta = new Map<string, { sessionId: string | null; kind: InboxItem["kind"] }>();
+  const toastMeta = new Map<
+    string,
+    { sessionId: string | null; requestId: string | null; kind: InboxItem["kind"] }
+  >();
   const liveApprovals = new Map<
     string,
     {
@@ -97,8 +105,14 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
     effects.dismissToast(itemId);
   };
 
-  const isSuppressedQuestionToast = (item: Pick<InboxItem, "kind" | "sessionId">): boolean =>
-    item.kind === "question" && activeSessionId !== null && item.sessionId === activeSessionId;
+  const isSuppressedQuestionToast = (
+    item: Pick<InboxItem, "kind" | "sessionId" | "requestId">,
+  ): boolean =>
+    item.kind === "question" &&
+    visibleQuestion !== null &&
+    item.sessionId === visibleQuestion.sessionId &&
+    Boolean(item.requestId) &&
+    item.requestId === visibleQuestion.requestId;
 
   const projectIdFor = (snapshot: Snapshot, sessionId: string): string | null =>
     snapshot.sessions.find((s) => s.id === sessionId)?.projectId ?? null;
@@ -117,7 +131,11 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
       const offerNotifications = offerItemId === null && effects.canOfferNotifications();
       if (offerNotifications) offerItemId = item.id;
       toasts.set(item.id, raisedAt);
-      toastMeta.set(item.id, { sessionId: item.sessionId ?? null, kind: item.kind });
+      toastMeta.set(item.id, {
+        sessionId: item.sessionId ?? null,
+        requestId: item.requestId ?? null,
+        kind: item.kind,
+      });
       effects.showToast(item, { offerNotifications });
     }
   };
@@ -151,7 +169,11 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
       const suppressed = item
         ? isSuppressedQuestionToast(item)
         : meta !== undefined &&
-          isSuppressedQuestionToast({ kind: meta.kind, sessionId: meta.sessionId });
+          isSuppressedQuestionToast({
+            kind: meta.kind,
+            sessionId: meta.sessionId,
+            requestId: meta.requestId,
+          });
       if (
         suppressed ||
         (item ? item.status !== "open" : snapshot.seq >= raisedAt && !liveApprovals.has(itemId))
@@ -245,7 +267,11 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
         const offerNotifications = offerItemId === null && effects.canOfferNotifications();
         if (offerNotifications) offerItemId = item.id;
         toasts.set(item.id, env.seq);
-        toastMeta.set(item.id, { sessionId: item.sessionId ?? null, kind: item.kind });
+        toastMeta.set(item.id, {
+          sessionId: item.sessionId ?? null,
+          requestId: item.requestId ?? null,
+          kind: item.kind,
+        });
         effects.showToast(item, { offerNotifications });
         return;
       }
@@ -286,11 +312,15 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
       }
     },
 
-    setActiveSession(sessionId) {
-      activeSessionId = sessionId;
-      if (!sessionId) return;
+    setVisibleQuestion(target) {
+      visibleQuestion = target;
+      if (!target) return;
       for (const [itemId, meta] of [...toastMeta.entries()]) {
-        if (meta.kind === "question" && meta.sessionId === sessionId) {
+        if (
+          meta.kind === "question" &&
+          meta.sessionId === target.sessionId &&
+          meta.requestId === target.requestId
+        ) {
           dismiss(itemId);
         }
       }
@@ -324,7 +354,7 @@ export function createAttention(effects: AttentionEffects, opts: AttentionOption
       cacheApprovals.clear();
       resolvedApprovals.clear();
       toastMeta.clear();
-      activeSessionId = null;
+      visibleQuestion = null;
       offerItemId = null;
       effects.setFavicon(false);
       effects.setBadge?.(0);

@@ -1,7 +1,12 @@
 import { act, render } from "@testing-library/react";
 import { useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { type ComposerBounds, toasterOffsets, useComposerBounds } from "@/lib/toast-placement";
+import {
+  type ComposerBounds,
+  toasterLayout,
+  toasterOffsets,
+  useComposerBounds,
+} from "@/lib/toast-placement";
 import { useUiStore } from "@/stores/ui";
 
 /** A composer whose box spans `left`..`right` and starts `height` px above the viewport bottom. */
@@ -42,6 +47,52 @@ describe("toast placement around the composer", () => {
   it("never brings toasts closer to the edge than the defaults", () => {
     const offscreen = composer([390, 844], { left: 12, right: 378, height: -40 });
     expect(toasterOffsets(offscreen).mobileOffset).toEqual({ bottom: 16 });
+  });
+
+  it("moves toasts to compact top bar when a question card leaves too little space above it", () => {
+    const c = composer([280, 280], { left: 8, right: 272, height: 96 });
+    const q: ComposerBounds = {
+      top: 52,
+      left: 12,
+      right: 268,
+      viewportWidth: 280,
+      viewportHeight: 280,
+    };
+    expect(toasterLayout(c, q)).toEqual({
+      position: "top-right",
+      compactTop: true,
+      offset: { top: 0, right: 0 },
+      mobileOffset: { top: 0, left: 0, right: 0 },
+    });
+  });
+
+  it("lifts toasts above the question card when vertical clearance allows", () => {
+    const c = composer([390, 844], { left: 8, right: 382, height: 112 });
+    const q: ComposerBounds = {
+      top: 400,
+      left: 8,
+      right: 382,
+      viewportWidth: 390,
+      viewportHeight: 844,
+    };
+    expect(toasterLayout(c, q)).toEqual({
+      position: "bottom-right",
+      compactTop: false,
+      mobileOffset: { bottom: 452 },
+      offset: { bottom: 452 },
+    });
+  });
+
+  it("keeps corner toasts beside both composer and question card on wide desktop", () => {
+    const c = composer([1440, 900], { left: 278, right: 958, height: 120 });
+    const q: ComposerBounds = {
+      top: 386,
+      left: 278,
+      right: 958,
+      viewportWidth: 1440,
+      viewportHeight: 900,
+    };
+    expect(toasterLayout(c, q)).toEqual({ position: "bottom-right", compactTop: false });
   });
 });
 
