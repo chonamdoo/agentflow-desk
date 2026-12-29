@@ -3554,15 +3554,37 @@ fn sidebar_select(task_pane: &Entity<TaskListPane>, cx: &mut App, selection: Sid
     task_pane.update(cx, |pane, _| pane.active_selection = selection);
 }
 
+fn sidebar_split_threshold(
+    task_pane: &Entity<TaskListPane>,
+    probe: &ProbeMap,
+    window: &mut Window,
+    cx: &mut App,
+) -> (f32, f32, f32) {
+    sidebar_reset(task_pane, cx);
+    let tall = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    let nav = tall.get("sidebar-primary-nav");
+    let body_h = px_f(tall.get("sidebar-footer").origin.y) - px_f(nav.origin.y);
+    let chrome_h = px_f(tall.outer.size.height) - body_h;
+    let nav_h = px_f(nav.size.height);
+    let threshold = chrome_h + nav_h + sidebar_scroll::LIST_MIN_HEIGHT_PX;
+    (chrome_h, nav_h, threshold)
+}
+
 fn check_sidebar_region_matrix(
     task_pane: &Entity<TaskListPane>,
     probe: &ProbeMap,
+    short_h: f32,
     theme: ThemeMode,
     window: &mut Window,
     cx: &mut App,
     failures: &mut Vec<String>,
 ) {
-    for (height, expect_split) in [(900.0f32, true), (600.0f32, true), (360.0f32, false)] {
+    for (height, expect_split) in [
+        (900.0f32, true),
+        (600.0f32, true),
+        (360.0f32, true),
+        (short_h, false),
+    ] {
         let case = format!("sidebar_scroll {SIDEBAR_W:.0}x{height:.0} ({theme:?})");
         sidebar_reset(task_pane, cx);
         let top = sidebar_draw(task_pane, probe, height, 3, window, cx);
@@ -3787,18 +3809,12 @@ fn check_sidebar_threshold(
     cx: &mut App,
     failures: &mut Vec<String>,
 ) {
-    sidebar_reset(task_pane, cx);
-    let tall = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
-    let nav = tall.get("sidebar-primary-nav");
-    let body_h = px_f(tall.get("sidebar-footer").origin.y) - px_f(nav.origin.y);
-    let chrome_h = px_f(tall.outer.size.height) - body_h;
-    let threshold = chrome_h + px_f(nav.size.height) + sidebar_scroll::LIST_MIN_HEIGHT_PX;
+    let (chrome_h, nav_h, threshold) = sidebar_split_threshold(task_pane, probe, window, cx);
     for (height, expect_split) in [(threshold + 2.0, true), (threshold - 2.0, false)] {
         sidebar_reset(task_pane, cx);
         let frame = sidebar_draw(task_pane, probe, height, 3, window, cx);
         println!(
-            "[sidebar_scroll] threshold {height:.1} ({theme:?}): nav_h={:.1} chrome_h={chrome_h:.1} split={}",
-            px_f(nav.size.height),
+            "[sidebar_scroll] threshold {height:.1} ({theme:?}): nav_h={nav_h:.1} chrome_h={chrome_h:.1} split={}",
             frame.is_split()
         );
         if frame.is_split() != expect_split {
@@ -3832,6 +3848,7 @@ fn check_sidebar_no_overflow(
 }
 
 fn check_sidebar_stale_frame_clip(
+    short_h: f32,
     theme: ThemeMode,
     window: &mut Window,
     cx: &mut App,
@@ -3843,15 +3860,15 @@ fn check_sidebar_stale_frame_clip(
     };
     let probe = new_probe();
     let task_pane = new_sidebar_scroll_pane(cx, theme, &probe, sidebar_scroll_fixture);
-    let cold = sidebar_draw(&task_pane, &probe, 360.0, 1, window, cx);
+    let cold = sidebar_draw(&task_pane, &probe, short_h, 1, window, cx);
     sidebar_draw(&task_pane, &probe, 900.0, 3, window, cx);
     task_pane.update(cx, |pane, _| {
         pane.filter_composer.replace_text_in_range(None, "대화");
     });
-    sidebar_draw(&task_pane, &probe, 360.0, 3, window, cx);
+    sidebar_draw(&task_pane, &probe, short_h, 3, window, cx);
     task_pane.update(cx, |pane, _| pane.filter_composer.clear());
-    let after_search = sidebar_draw(&task_pane, &probe, 360.0, 1, window, cx);
-    let settled = sidebar_draw(&task_pane, &probe, 360.0, 3, window, cx);
+    let after_search = sidebar_draw(&task_pane, &probe, short_h, 1, window, cx);
+    let settled = sidebar_draw(&task_pane, &probe, short_h, 3, window, cx);
     for (label, frame) in [("cold start", &cold), ("after search", &after_search)] {
         let footer_top = px_f(frame.get("sidebar-footer").origin.y);
         if px_f(frame.get("sidebar-scroll-region-clip").size.height) <= 0.0 {
@@ -3861,11 +3878,16 @@ fn check_sidebar_stale_frame_clip(
             continue;
         }
         println!(
-            "[sidebar_scroll] stale frame {label} 360 ({theme:?}): split={} region_b={:.1} visible_b={:.1} footer_t={footer_top:.1}",
+            "[sidebar_scroll] stale frame {label} {short_h:.1} ({theme:?}): split={} region_b={:.1} visible_b={:.1} footer_t={footer_top:.1}",
             frame.is_split(),
             bottom_of(frame.get("sidebar-scroll-region")),
             visible_bottom(frame)
         );
+        if bottom_of(frame.get("sidebar-scroll-region")) <= footer_top + EPS {
+            failures.push(format!(
+                "sidebar_scroll stale frame {label} ({theme:?}): fixture does not exercise footer clipping"
+            ));
+        }
         if visible_bottom(frame) > footer_top + EPS {
             failures.push(format!(
                 "sidebar_scroll stale frame {label} ({theme:?}): list paints to {:.1}, below footer top {footer_top:.1}",
@@ -3883,18 +3905,19 @@ fn check_sidebar_stale_frame_clip(
 fn check_sidebar_mode_switch(
     task_pane: &Entity<TaskListPane>,
     probe: &ProbeMap,
+    short_h: f32,
     theme: ThemeMode,
     window: &mut Window,
     cx: &mut App,
     failures: &mut Vec<String>,
 ) {
     sidebar_reset(task_pane, cx);
-    sidebar_draw(task_pane, probe, 360.0, 3, window, cx);
+    sidebar_draw(task_pane, probe, short_h, 3, window, cx);
     task_pane.update(cx, |pane, _| pane.sidebar_scroll.scroll_to_bottom());
-    let short_end = sidebar_draw(task_pane, probe, 360.0, 3, window, cx);
+    let short_end = sidebar_draw(task_pane, probe, short_h, 3, window, cx);
     let grown = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
     println!(
-        "[sidebar_scroll] mode switch 360->900 ({theme:?}): offset {:.1} -> {:.1}",
+        "[sidebar_scroll] mode switch {short_h:.1}->900 ({theme:?}): offset {:.1} -> {:.1}",
         short_end.offset_y, grown.offset_y
     );
     if short_end.offset_y > -EPS || grown.offset_y.abs() > EPS || !grown.is_split() {
@@ -3908,11 +3931,11 @@ fn check_sidebar_mode_switch(
     sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
     sidebar_select(task_pane, cx, SidebarSelection::Room("r7".to_string()));
     sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
-    let shrunk = sidebar_draw(task_pane, probe, 360.0, 4, window, cx);
+    let shrunk = sidebar_draw(task_pane, probe, short_h, 4, window, cx);
     let room = shrunk.get("sidebar-room-last");
     let region = shrunk.get("sidebar-scroll-region");
     println!(
-        "[sidebar_scroll] mode switch reveal 900->360 ({theme:?}): split={} last_room=({:.1}..{:.1}) region=({:.1}..{:.1})",
+        "[sidebar_scroll] mode switch reveal 900->{short_h:.1} ({theme:?}): split={} last_room=({:.1}..{:.1}) region=({:.1}..{:.1})",
         shrunk.is_split(),
         px_f(room.origin.y),
         bottom_of(room),
@@ -4289,13 +4312,15 @@ fn measure_sidebar_scroll_regions(
 ) {
     let probe = new_probe();
     let task_pane = new_sidebar_scroll_pane(cx, theme, &probe, sidebar_scroll_fixture);
-    check_sidebar_region_matrix(&task_pane, &probe, theme, window, cx, failures);
+    let (_, _, threshold) = sidebar_split_threshold(&task_pane, &probe, window, cx);
+    let short_h = threshold - 2.0;
+    check_sidebar_region_matrix(&task_pane, &probe, short_h, theme, window, cx, failures);
     check_sidebar_threshold(&task_pane, &probe, theme, window, cx, failures);
-    check_sidebar_mode_switch(&task_pane, &probe, theme, window, cx, failures);
+    check_sidebar_mode_switch(&task_pane, &probe, short_h, theme, window, cx, failures);
     check_sidebar_reveal(&task_pane, &probe, theme, window, cx, failures);
     check_sidebar_shows_a_restored_session(&probe, theme, window, cx, failures);
     check_sidebar_no_overflow(theme, window, cx, failures);
-    check_sidebar_stale_frame_clip(theme, window, cx, failures);
+    check_sidebar_stale_frame_clip(threshold - 32.0, theme, window, cx, failures);
     check_sidebar_pinned_and_bot_label_widths(theme, window, cx, failures);
 }
 
