@@ -38,6 +38,7 @@ export function FlowDetailDialog({
   const { lang } = useI18n();
   const locale = lang === "ko" ? "ko" : "en";
   const queryClient = useQueryClient();
+  const latestStatusById = new Map(steps.map((step) => [step.id, step.status]));
   const [draftSteps, setDraftSteps] = useState<SessionFlowStep[]>(() =>
     steps.map((step) => ({ ...step })),
   );
@@ -88,7 +89,8 @@ export function FlowDetailDialog({
         </DialogHeader>
         <ol className="flex flex-col gap-[var(--s2u)]">
           {draftSteps.map((step, index) => {
-            const state = mapFlowStatusToState(step.status);
+            const status = latestStatusById.get(step.id) ?? step.status;
+            const state = mapFlowStatusToState(status);
             const isHuman = step.ownerKind === "human";
             const ownerDisplay =
               isHuman && isDefaultHumanFlowName(step.ownerName)
@@ -116,7 +118,7 @@ export function FlowDetailDialog({
                 <span className="min-w-0 flex-1 truncate text-[length:var(--t-ui)] text-[var(--fg)]">
                   {step.label}
                 </span>
-                {step.status === "waiting_human" && (
+                {status === "waiting_human" && (
                   <span className="shrink-0 text-[length:var(--t-3xs)] text-[var(--needs)]">
                     {locale === "ko" ? "사람 확인 대기" : "Waiting for you"}
                   </span>
@@ -185,6 +187,7 @@ export function FlowDetailDialog({
               onClick={() => {
                 const cleaned = draftSteps.map((step) => ({
                   ...step,
+                  status: latestStatusById.get(step.id) ?? step.status,
                   ownerName: step.ownerName.trim(),
                 }));
                 mutation.mutate(cleaned);

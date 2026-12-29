@@ -83,7 +83,7 @@ export function HostLocationRow({
   const currentBackend = currentProject?.execution?.backend ?? "local";
   const canSwitchBackend = !viewOnly && !offline;
   const extraBackends = (backendsQuery.data?.backends ?? []).filter(
-    (backend) => !(local && backend.id === "local" && currentBackend === "local"),
+    (backend) => (backend.id ?? backend.backend) !== "local",
   );
   const remoteRunners = runners.filter((runner) => !runner.home);
   const triggerClass = cn(

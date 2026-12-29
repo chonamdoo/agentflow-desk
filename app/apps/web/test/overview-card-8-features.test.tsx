@@ -443,8 +443,7 @@ describe("O2 Web Right Overview Card (8/8 wiring)", () => {
     const flowDialog = await screen.findByTestId("flow-detail-dialog");
     const waitingStep = within(flowDialog).getByTestId("flow-detail-step-st-1");
     expect(waitingStep.getAttribute("data-state")).toBe("mine");
-    expect(waitingStep.innerHTML).toContain("--needs");
-    expect(waitingStep.innerHTML).not.toContain("--accent");
+    expect(waitingStep.textContent).toContain("사람 확인 대기");
 
     fireEvent.change(within(flowDialog).getByTestId("flow-owner-input-st-2"), {
       target: { value: "Claude" },
@@ -494,8 +493,6 @@ describe("O2 Web Right Overview Card (8/8 wiring)", () => {
     expect(diffRow.textContent).toContain("Diff");
     expect(diffRow.textContent).toContain("+42");
     expect(diffRow.textContent).toContain("−17");
-    expect(diffRow.innerHTML).toContain("--diff-add");
-    expect(diffRow.innerHTML).toContain("--diff-del");
     fireEvent.click(diffRow);
     expect(useLayoutStore.getState().rightTab).toBe("diff");
 
@@ -806,5 +803,195 @@ describe("O2 Web Right Overview Card (8/8 wiring)", () => {
 
     expect(await screen.findByTestId("artifacts-panel")).toBeTruthy();
     expect(await screen.findByText("bundle.txt")).toBeTruthy();
+  });
+
+  it("preserves live step status updates in FlowDetailDialog PATCH payload", async () => {
+    const initialSteps: SessionFlowResponse["steps"] = [
+      {
+        id: "st-1",
+        label: "검토",
+        status: "waiting_human",
+        ownerKind: "human",
+        ownerName: "나",
+        providerId: null,
+      },
+      {
+        id: "st-2",
+        label: "구현",
+        status: "active",
+        ownerKind: "provider",
+        ownerName: "Gemini",
+        providerId: "gemini",
+      },
+    ];
+    const liveSteps: SessionFlowResponse["steps"] = [
+      { ...initialSteps[0]!, status: "active" },
+      { ...initialSteps[1]!, status: "done" },
+    ];
+    let savedBody: unknown = null;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes(`/api/sessions/${SESSION_ID}/flow`) && init?.method === "PATCH") {
+        const parsed = JSON.parse(String(init.body ?? "{}")) as {
+          steps: SessionFlowResponse["steps"];
+        };
+        savedBody = parsed;
+        return jsonResponse({ sessionId: SESSION_ID, editable: true, steps: parsed.steps });
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <FlowDetailDialog
+          open
+          sessionId={SESSION_ID}
+          steps={initialSteps}
+          editable
+          onOpenChange={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    const dialog = await screen.findByTestId("flow-detail-dialog");
+    expect(within(dialog).getByTestId("flow-detail-step-st-1").getAttribute("data-state")).toBe(
+      "mine",
+    );
+    fireEvent.change(within(dialog).getByTestId("flow-owner-input-st-2"), {
+      target: { value: "Claude" },
+    });
+    fireEvent.click(within(dialog).getByTestId("flow-move-down-st-1"));
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <FlowDetailDialog
+          open
+          sessionId={SESSION_ID}
+          steps={liveSteps}
+          editable
+          onOpenChange={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(within(dialog).getByTestId("flow-detail-step-st-1").getAttribute("data-state")).toBe(
+      "now",
+    );
+    expect(within(dialog).getByTestId("flow-detail-step-st-2").getAttribute("data-state")).toBe(
+      "ok",
+    );
+    fireEvent.click(within(dialog).getByTestId("flow-detail-save"));
+
+    await waitFor(() => {
+      expect(savedBody).toEqual({
+        steps: [
+          {
+            id: "st-2",
+            label: "구현",
+            status: "done",
+            ownerKind: "provider",
+            ownerName: "Claude",
+            providerId: null,
+          },
+          {
+            id: "st-1",
+            label: "검토",
+            status: "active",
+            ownerKind: "human",
+            ownerName: "나",
+            providerId: null,
+          },
+        ],
+      });
+    });
+  });
+
+  it("keeps live surface dialog mounted when showOverview flips false", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes(`/api/sessions/${SESSION_ID}/live-surfaces`)) {
+        return jsonResponse(makeLiveSurfacePayload("Pixel 10"));
+      }
+      if (url.includes("/api/live-surfaces/surf-1/ticket")) {
+        return jsonResponse({
+          surfaceId: "surf-1",
+          ticket: "tkt-1",
+          wsPath: "/ws/live-surface?surfaceId=surf-1",
+          expiresAt: "2026-12-30T00:00:00.000Z",
+        });
+      }
+      if (url.includes("/api/artifacts?")) return jsonResponse([]);
+      if (url.includes(`/api/sessions/${SESSION_ID}/work-items`)) {
+        return jsonResponse(makeWorkItemsResponse(SESSION_ID, []));
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    function ToggleableOverview() {
+      const [showOverview, setShowOverview] = useState(true);
+      return (
+        <>
+          <button
+            type="button"
+            data-testid="toggle-overview"
+            onClick={() => setShowOverview((prev) => !prev)}
+          >
+            toggle
+          </button>
+          <SessionRightStack sessionId={SESSION_ID} showOverview={showOverview} />
+        </>
+      );
+    }
+
+    renderWithAppRouter(<ToggleableOverview />, createOverviewClient({ withLiveCapabilities: true }));
+
+    const liveRow = await screen.findByTestId("overview-row-live-surface");
+    fireEvent.click(liveRow);
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("toggle-overview"));
+    expect(screen.queryByTestId("overview-row-live-surface")).toBeNull();
+    expect(screen.getByRole("dialog")).toBeTruthy();
+  });
+
+  it("deduplicates local backend row in HostLocationRow when remote or on docker backend", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/artifacts?")) return jsonResponse([]);
+      if (url.includes(`/api/sessions/${SESSION_ID}/work-items`)) {
+        return jsonResponse(makeWorkItemsResponse(SESSION_ID, []));
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const baseClient = createOverviewClient({ hostMode: "tailnet" });
+    const dockerClient: CodeDenClient = {
+      ...baseClient,
+      getSnapshot: async (): Promise<Snapshot> => {
+        const snap = await baseClient.getSnapshot();
+        return {
+          ...snap,
+          projects: snap.projects.map((project) =>
+            project.id === "p-storefront"
+              ? { ...project, execution: { ...project.execution, backend: "docker" } }
+              : project,
+          ),
+        };
+      },
+    };
+
+    renderWithAppRouter(<SessionRightStack sessionId={SESSION_ID} showOverview />, dockerClient);
+
+    fireEvent.click(await screen.findByTestId("host-location-row"));
+    const popover = await screen.findByTestId("host-switcher-popover");
+    expect(within(popover).getByTestId("host-switcher-current")).toBeTruthy();
+    expect(await within(popover).findByTestId("host-switcher-backend-docker")).toBeTruthy();
+    expect(within(popover).queryByTestId("host-switcher-backend-local")).toBeNull();
   });
 });

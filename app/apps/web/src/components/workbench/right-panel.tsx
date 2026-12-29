@@ -462,7 +462,8 @@ export function SessionRightStack({
   const pressureKind = offline ? null : resolveHostPressureKind(hostResources);
   const showHostSection = showOverview && !offline && (pressureKind !== null || hostServersLoaded);
   const activePip = pip && pip.sessionId === sessionId ? pip : null;
-  if (!showOverview && !activePip) return null;
+  const showStack = showOverview || Boolean(activePip);
+  if (!showStack && !liveSurfaces.dialog) return null;
 
   const hostHeaderContent = (
     <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
@@ -481,33 +482,35 @@ export function SessionRightStack({
 
   return (
     <>
-      <NaraRightStack className={className}>
-        {showOverview && (
-          <NaraOverviewCard
-            headerContent={hostHeaderContent}
-            sections={sections}
-            expandLabel={(count) =>
-              locale === "ko" ? `더 보기 (${count})` : `Show more (${count})`
-            }
-            collapseLabel={locale === "ko" ? "접기" : "Collapse"}
-          />
-        )}
-        {activePip && (
-          <NaraPip
-            item={activePip}
-            lang={locale}
-            collapsed={pipCollapsed}
-            wide={pipWide}
-            onToggleCollapse={togglePipCollapsed}
-            onToggleWide={togglePipWide}
-            onExpand={() => {
-              clearPip();
-              openRightTab("browser");
-            }}
-            onClose={clearPip}
-          />
-        )}
-      </NaraRightStack>
+      {showStack && (
+        <NaraRightStack className={className}>
+          {showOverview && (
+            <NaraOverviewCard
+              headerContent={hostHeaderContent}
+              sections={sections}
+              expandLabel={(count) =>
+                locale === "ko" ? `더 보기 (${count})` : `Show more (${count})`
+              }
+              collapseLabel={locale === "ko" ? "접기" : "Collapse"}
+            />
+          )}
+          {activePip && (
+            <NaraPip
+              item={activePip}
+              lang={locale}
+              collapsed={pipCollapsed}
+              wide={pipWide}
+              onToggleCollapse={togglePipCollapsed}
+              onToggleWide={togglePipWide}
+              onExpand={() => {
+                clearPip();
+                openRightTab("browser");
+              }}
+              onClose={clearPip}
+            />
+          )}
+        </NaraRightStack>
+      )}
       {showOverview && flowDialogOpen && flowSteps.length >= 2 && (
         <FlowDetailDialog
           key={sessionId}
