@@ -34,6 +34,7 @@ public enum NaraUsageFormatters {
 
 public struct NaraUsageSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraIsCompactLandscape) private var isCompactLandscape
     private let store: UsageStore
     private let connection: ConnectionStore?
     private let isOnline: Bool
@@ -67,16 +68,25 @@ public struct NaraUsageSheetView: View {
         let hasActiveFilter = selectedHostId != nil || selectedProvider != nil
 
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                header(
-                    palette: palette,
-                    hasActiveFilter: hasActiveFilter,
-                    hostOptions: hostOptions,
-                    providerOptions: providerOptions
-                )
-                NaraUsageTabs(selection: $selectedTab, compact: false)
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, AgentFlowSpace.u3)
+            VStack(alignment: .leading, spacing: isCompactLandscape ? AgentFlowSpace.u1 : AgentFlowSpace.u2) {
+                if isCompactLandscape {
+                    compactLandscapeHeader(
+                        palette: palette,
+                        hasActiveFilter: hasActiveFilter,
+                        hostOptions: hostOptions,
+                        providerOptions: providerOptions
+                    )
+                } else {
+                    header(
+                        palette: palette,
+                        hasActiveFilter: hasActiveFilter,
+                        hostOptions: hostOptions,
+                        providerOptions: providerOptions
+                    )
+                    NaraUsageTabs(selection: $selectedTab, compact: false)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, AgentFlowSpace.u3)
+                }
                 if isFilterExpanded {
                     NaraUsageFilterChips(
                         hostOptions: hostOptions,
@@ -89,7 +99,7 @@ public struct NaraUsageSheetView: View {
             }
             .padding(.top, AgentFlowSpace.u1)
             .padding(.bottom, AgentFlowSpace.u1)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: isCompactLandscape ? 720 : .infinity, alignment: .leading)
             .background(palette.bg)
 
             ScrollView {
@@ -133,11 +143,12 @@ public struct NaraUsageSheetView: View {
                 .padding(.horizontal, AgentFlowSpace.u4)
                 .padding(.top, AgentFlowSpace.u1)
                 .padding(.bottom, AgentFlowSpace.u6)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: isCompactLandscape ? 720 : .infinity, alignment: .leading)
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("nara-usage-sheet")
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.bg.ignoresSafeArea())
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
@@ -145,6 +156,44 @@ public struct NaraUsageSheetView: View {
         .onDisappear {
             isFilterExpanded = false
         }
+    }
+
+    @ViewBuilder
+    private func compactLandscapeHeader(
+        palette: AgentFlowPalette,
+        hasActiveFilter: Bool,
+        hostOptions: [NaraUsageFilterOption],
+        providerOptions: [NaraUsageFilterOption]
+    ) -> some View {
+        HStack(spacing: AgentFlowSpace.u2) {
+            Button(action: onClose) {
+                Image(systemName: "chevron.backward")
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                    .foregroundStyle(palette.fg)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("뒤로")
+            .accessibilityIdentifier("nara-usage-back")
+            Text("사용량")
+                .font(AgentFlowFont.title.weight(.semibold))
+                .foregroundStyle(palette.fg)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityAddTraits(.isHeader)
+            NaraUsageTabs(selection: $selectedTab, compact: true)
+                .frame(maxWidth: .infinity)
+            filterButton(
+                palette: palette,
+                hasActiveFilter: hasActiveFilter,
+                hostOptions: hostOptions,
+                providerOptions: providerOptions
+            )
+        }
+        .padding(.horizontal, AgentFlowSpace.u2)
+        .frame(minHeight: AgentFlowLayout.phoneHeaderHeight)
     }
 
     @ViewBuilder
@@ -298,30 +347,45 @@ public struct NaraUsageContentView: View {
         let activeHostId = connection?.state.activeProfile?.id
         let activeHostLabel = connection?.state.activeProfile?.label
         let hostMatchesFilter = selectedHostId == nil || selectedHostId == activeHostId
+        let requiresRepair = connection?.state.requiresRepair == true
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             if showsEmbeddedTabBar {
                 NaraUsageTabs(selection: $selectedTab)
             }
-            if !isOnline {
+            if requiresRepair {
+                NaraNote(
+                    message: NaraCopy.connectionExpired,
+                    tone: .failed
+                )
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("nara-usage-connection-expired")
+            } else if !isOnline {
                 NaraNote(
                     message: "연결이 끊겨서 마지막으로 받은 값을 보여 줘요.",
                     reason: "연결되면 다시 잴 수 있어요.",
-                    tone: .offline
+                    tone: .offline,
+                    actionTitle: state.overview == nil ? NaraCopy.retryAction : nil,
+                    actionIdentifier: state.overview == nil ? "usage-retry-button" : nil,
+                    onAction: state.overview == nil ? { store.send(.load) } : nil
                 )
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("nara-usage-offline-note")
             }
             if state.overview == nil, state.isLoading {
                 ProgressView()
                     .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg * 2)
             } else if state.overview == nil, let error = state.errorMessage {
-                NaraNote(
-                    message: "사용량을 불러오지 못했어요",
-                    reason: error,
-                    tone: .failed,
-                    actionTitle: NaraCopy.retryAction,
-                    actionIdentifier: "usage-retry-button",
-                    onAction: { store.send(.load) }
-                )
+                if !requiresRepair && isOnline {
+                    NaraNote(
+                        message: "사용량을 불러오지 못했어요",
+                        reason: error,
+                        tone: .failed,
+                        actionTitle: NaraCopy.retryAction,
+                        actionIdentifier: "usage-retry-button",
+                        onAction: { store.send(.load) }
+                    )
+                }
             } else if let overview = state.overview {
                 switch selectedTab {
                 case .limits:
@@ -329,7 +393,7 @@ public struct NaraUsageContentView: View {
                         overview: overview,
                         hostLabel: activeHostLabel,
                         hostMatchesFilter: hostMatchesFilter,
-                        hasRefreshError: state.errorMessage != nil
+                        hasRefreshError: state.errorMessage != nil && !requiresRepair
                     )
                 case .cost:
                     metricsContent(
@@ -337,7 +401,7 @@ public struct NaraUsageContentView: View {
                         isTokens: false,
                         hostLabel: activeHostLabel,
                         hostMatchesFilter: hostMatchesFilter,
-                        hasRefreshError: state.errorMessage != nil
+                        hasRefreshError: state.errorMessage != nil && !requiresRepair
                     )
                 case .tokens:
                     metricsContent(
@@ -345,11 +409,11 @@ public struct NaraUsageContentView: View {
                         isTokens: true,
                         hostLabel: activeHostLabel,
                         hostMatchesFilter: hostMatchesFilter,
-                        hasRefreshError: state.errorMessage != nil
+                        hasRefreshError: state.errorMessage != nil && !requiresRepair
                     )
                 }
                 refreshRow(overview: overview, isLoading: state.isLoading)
-            } else {
+            } else if !requiresRepair && isOnline {
                 NaraNote(
                     message: "아직 확인된 사용량이 없어요",
                     reason: "연결된 컴퓨터에서 사용량 정보를 받으면 여기에 보여 줘요.",
@@ -824,6 +888,13 @@ public struct NaraUsageContentView: View {
                     Text("가격을 모르는 모델은 합계에서 뺐어요.")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
+                }
+                if Dictionary(grouping: overview.providerSummaries, by: { $0.provider.lowercased() })
+                    .values.contains(where: { Set($0.map(\.accountId)).count > 1 }) {
+                    Text("계정별 토큰·비용 집계는 아직 서버에서 제공되지 않아요.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityIdentifier("nara-usage-account-breakdown-unavailable")
                 }
                 if !isTokens && overview.billedBySubscription {
                     Text("구독은 API 값으로 셈했어요.")

@@ -60,6 +60,7 @@ public struct BoardView: View {
     private let connection: ConnectionStore
     private let unreadCount: Int
     private let estopActive: Bool
+    private let hasShellConnectionBanner: Bool
     private let onOpenCard: (BoardCard) -> Void
     private let onOpenNotifications: () -> Void
     private let onOpenHalt: () -> Void
@@ -74,6 +75,7 @@ public struct BoardView: View {
         connection: ConnectionStore,
         unreadCount: Int,
         estopActive: Bool,
+        hasShellConnectionBanner: Bool = false,
         onOpenCard: @escaping (BoardCard) -> Void,
         onOpenNotifications: @escaping () -> Void,
         onOpenHalt: @escaping () -> Void,
@@ -85,6 +87,7 @@ public struct BoardView: View {
         self.connection = connection
         self.unreadCount = unreadCount
         self.estopActive = estopActive
+        self.hasShellConnectionBanner = hasShellConnectionBanner
         self.onOpenCard = onOpenCard
         self.onOpenNotifications = onOpenNotifications
         self.onOpenHalt = onOpenHalt
@@ -162,7 +165,7 @@ public struct BoardView: View {
                             actionIdentifier: "board-pair-button",
                             onAction: onPair
                         )
-                    } else if let error = state.errorMessage {
+                    } else if let error = state.errorMessage, !hasShellConnectionBanner {
                         NaraNote(
                             message: "확인 목록을 불러오지 못했습니다",
                             reason: error,

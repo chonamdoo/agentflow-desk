@@ -66,11 +66,13 @@ struct HomeTopChrome: View {
     var onChooseProject: (() -> Void)?
     var projectFocus: AccessibilityFocusState<Bool>.Binding?
     var targetDisabled = false
+    var suppressConnectionStatusButton = false
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let pillTint = palette.color(for: pillState.tone)
-        let showsStatusButton = estopActive || pillState.tone == .needs || pillState.tone == .failed
+        let showsStatusButton = estopActive
+            || (!suppressConnectionStatusButton && (pillState.tone == .needs || pillState.tone == .failed))
         let cleanSubtitle = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         HStack(spacing: AgentFlowSpace.u1) {
             if layoutTier == .phone {
@@ -245,12 +247,6 @@ struct HomeStartSection: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("home-start-title")
-                Text(HomeStartCopy.subtitle)
-                    .font(.system(size: AgentFlowLegacySpace.v15, weight: .regular))
-                    .foregroundStyle(palette.fg3)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("home-start-subtitle")
             }
             .frame(maxWidth: .infinity)
 
@@ -974,6 +970,7 @@ struct HomeQuickAccessSheet: View {
                 Text("Nara")
                     .font(.system(size: AgentFlowLegacySpace.v15, weight: .semibold))
                     .foregroundStyle(palette.fg)
+                    .lineLimit(1)
                 Spacer()
                 if showsClose {
                     Button {
@@ -991,6 +988,9 @@ struct HomeQuickAccessSheet: View {
             }
             .padding(.leading, AgentFlowSpace.u2)
             .frame(minHeight: AgentFlowLayout.phoneHeaderHeight)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("home-drawer-header")
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                     if workspaceAvailable {
@@ -1096,32 +1096,6 @@ struct HomeQuickAccessSheet: View {
                             }
                         }
                     }
-                    if toolsExpanded {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(matchingItems.filter { HomeQuickAccessItem.tools.contains($0.id) }) { item in
-                                entry(item, palette: palette, muted: true)
-                            }
-                            if let onOpenAppUpdates, showsUpdates {
-                                Button(action: onOpenAppUpdates) {
-                                    HStack(spacing: AgentFlowSpace.u3) {
-                                        Image(systemName: "arrow.down.to.line")
-                                            .frame(width: AgentFlowComponentSize.iconLg)
-                                            .foregroundStyle(palette.fg3)
-                                        Text("앱 업데이트")
-                                            .foregroundStyle(palette.fg3)
-                                        Spacer()
-                                        Text(availableUpdateVersion.map { "새 버전 \($0)" } ?? "v\(installedVersion)")
-                                            .font(AgentFlowFont.xxs)
-                                            .foregroundStyle(palette.fg3)
-                                    }
-                                    .frame(minHeight: AgentFlowComponentSize.controlLg)
-                                    .contentShape(Rectangle())
-                                }
-                                .accessibilityIdentifier("quick-access-app-updates")
-                            }
-                        }
-                        .padding(.top, AgentFlowSpace.u1)
-                    }
                     if !groups.visibleProjects.isEmpty {
                         SectionHeading(text: "프로젝트 · \(groups.visibleProjects.count)개")
                         ForEach(groups.visibleProjects) { project in
@@ -1175,72 +1149,109 @@ struct HomeQuickAccessSheet: View {
                             }
                         }
                     }
+                    Divider()
+                        .padding(.vertical, AgentFlowSpace.u2)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Button {
+                            toolsExpanded.toggle()
+                        } label: {
+                            HStack(spacing: AgentFlowSpace.u3) {
+                                Image(systemName: "square.grid.2x2")
+                                    .frame(width: AgentFlowComponentSize.iconLg)
+                                    .foregroundStyle(palette.fg3)
+                                Text("작업 도구")
+                                    .foregroundStyle(palette.fg3)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 0)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityIdentifier("home-drawer-tools-toggle")
+                        if toolsExpanded {
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(matchingItems.filter { HomeQuickAccessItem.tools.contains($0.id) }) { item in
+                                    entry(item, palette: palette, muted: true)
+                                }
+                                if let onOpenAppUpdates, showsUpdates {
+                                    Button(action: onOpenAppUpdates) {
+                                        HStack(spacing: AgentFlowSpace.u3) {
+                                            Image(systemName: "arrow.down.to.line")
+                                                .frame(width: AgentFlowComponentSize.iconLg)
+                                                .foregroundStyle(palette.fg3)
+                                            Text("앱 업데이트")
+                                                .foregroundStyle(palette.fg3)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text(availableUpdateVersion.map { "새 버전 \($0)" } ?? "v\(installedVersion)")
+                                                .font(AgentFlowFont.xxs)
+                                                .foregroundStyle(palette.fg3)
+                                                .lineLimit(1)
+                                        }
+                                        .frame(minHeight: AgentFlowComponentSize.controlLg)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .accessibilityIdentifier("quick-access-app-updates")
+                                }
+                            }
+                        }
+                        MobileSubscriptionServices(
+                            selected: selectedAccount,
+                            compact: true,
+                            singleLine: true,
+                            onReport: { onSelect(.usage) }
+                        )
+                        Button { onSelect(.search) } label: {
+                            HStack(spacing: AgentFlowSpace.u3) {
+                                Image(systemName: "magnifyingglass")
+                                    .frame(width: AgentFlowComponentSize.iconLg)
+                                    .foregroundStyle(palette.fg3)
+                                Text("검색")
+                                    .foregroundStyle(palette.fg3)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 0)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("전체 검색")
+                        .keyboardShortcut("k")
+                        .accessibilityIdentifier("home-drawer-search")
+                    }
                 }
-                .padding(.bottom, AgentFlowSpace.u8)
+                .padding(.bottom, AgentFlowSpace.u4)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .scrollDismissesKeyboard(.interactively)
             .naraScrollEdgeFade(surface: drawerSurface, showsTop: false, showsBottom: true, bottomHeight: AgentFlowSpace.u4)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("home-drawer-scroll")
             Divider()
-            VStack(alignment: .leading, spacing: 0) {
-                if let halt = items.first(where: { $0.id == .halt }) {
-                    entry(halt, palette: palette, muted: true)
+            Button { onSelect(.settings) } label: {
+                HStack(spacing: AgentFlowSpace.u3) {
+                    Image(systemName: "gearshape")
+                        .frame(width: AgentFlowComponentSize.iconLg)
+                        .foregroundStyle(palette.fg3)
+                    Text("설정")
+                        .foregroundStyle(palette.fg3)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
                 }
-                Button {
-                    toolsExpanded.toggle()
-                } label: {
-                    HStack(spacing: AgentFlowSpace.u3) {
-                        Image(systemName: "square.grid.2x2")
-                            .frame(width: AgentFlowComponentSize.iconLg)
-                            .foregroundStyle(palette.fg3)
-                        Text("작업 도구")
-                            .foregroundStyle(palette.fg3)
-                        Spacer(minLength: 0)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .accessibilityIdentifier("home-drawer-tools-toggle")
-                MobileSubscriptionServices(
-                    selected: selectedAccount,
-                    compact: true,
-                    singleLine: true,
-                    onReport: { onSelect(.usage) }
-                )
-                Button { onSelect(.settings) } label: {
-                    HStack(spacing: AgentFlowSpace.u3) {
-                        Image(systemName: "gearshape")
-                            .frame(width: AgentFlowComponentSize.iconLg)
-                            .foregroundStyle(palette.fg3)
-                        Text("설정")
-                            .foregroundStyle(palette.fg3)
-                        Spacer(minLength: 0)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .accessibilityIdentifier("home-drawer-settings")
-                Button { onSelect(.search) } label: {
-                    HStack(spacing: AgentFlowSpace.u3) {
-                        Image(systemName: "magnifyingglass")
-                            .frame(width: AgentFlowComponentSize.iconLg)
-                            .foregroundStyle(palette.fg3)
-                        Text("검색")
-                            .foregroundStyle(palette.fg3)
-                        Spacer(minLength: 0)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .accessibilityLabel("전체 검색")
-                .keyboardShortcut("k")
-                .accessibilityIdentifier("home-drawer-search")
+                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+                .contentShape(Rectangle())
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("home-drawer-settings")
         }
         .font(AgentFlowFont.ui)
         .buttonStyle(.plain)
         .foregroundStyle(palette.fg)
         .padding(.horizontal, AgentFlowSpace.u3)
         .padding(.top, AgentFlowSpace.u1)
+        .padding(.bottom, AgentFlowSpace.u1)
     }
 
     @ViewBuilder
