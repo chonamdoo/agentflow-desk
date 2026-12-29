@@ -248,6 +248,7 @@ public struct NaraLiveActivityScrollDock: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let state: NaraLiveActivityState
     private let isScrolledUp: Bool
+    private let hasNewResponse: Bool
     private let isKeyboardVisible: Bool
     private let isHiddenByDock: Bool
     private let onOpenDevices: () -> Void
@@ -257,6 +258,7 @@ public struct NaraLiveActivityScrollDock: View {
     public init(
         state: NaraLiveActivityState,
         isScrolledUp: Bool,
+        hasNewResponse: Bool = false,
         isKeyboardVisible: Bool = false,
         isHiddenByDock: Bool = false,
         onOpenDevices: @escaping () -> Void,
@@ -265,6 +267,7 @@ public struct NaraLiveActivityScrollDock: View {
     ) {
         self.state = state
         self.isScrolledUp = isScrolledUp
+        self.hasNewResponse = hasNewResponse
         self.isKeyboardVisible = isKeyboardVisible
         self.isHiddenByDock = isHiddenByDock
         self.onOpenDevices = onOpenDevices
@@ -311,25 +314,35 @@ public struct NaraLiveActivityScrollDock: View {
                     }
                     if scrollVisible {
                         Button(action: onScrollToBottom) {
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
-                                .foregroundStyle(palette.fg)
-                                .frame(
-                                    width: AgentFlowComponentSize.composerButton,
-                                    height: AgentFlowComponentSize.composerButton
-                                )
-                                .background(Circle().fill(palette.lift))
-                                .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                                .shadow(
-                                    color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.08),
-                                    radius: 8,
-                                    x: 0,
-                                    y: 2
-                                )
-                                .contentShape(Circle())
+                            HStack(spacing: AgentFlowSpace.u1) {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                                    .foregroundStyle(palette.fg)
+                                if hasNewResponse {
+                                    Text("새 응답")
+                                        .font(AgentFlowFont.xxs)
+                                        .fontWeight(.medium)
+                                        .foregroundStyle(palette.fg)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, hasNewResponse ? AgentFlowSpace.u3 : 0)
+                            .frame(
+                                minWidth: AgentFlowComponentSize.composerButton,
+                                minHeight: AgentFlowComponentSize.composerButton
+                            )
+                            .background(Capsule().fill(palette.lift))
+                            .overlay(Capsule().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                            .shadow(
+                                color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.08),
+                                radius: 8,
+                                x: 0,
+                                y: 2
+                            )
+                            .contentShape(Capsule())
                         }
                         .buttonStyle(TactilePillButtonStyle())
-                        .accessibilityLabel(NaraCopy.scrollToEnd)
+                        .accessibilityLabel(hasNewResponse ? "새 응답 · \(NaraCopy.scrollToEnd)" : NaraCopy.scrollToEnd)
                         .accessibilityIdentifier(Self.scrollButtonIdentifier)
                         .transition(
                             .scale(scale: 0.6, anchor: .leading)
@@ -344,6 +357,7 @@ public struct NaraLiveActivityScrollDock: View {
         .frame(maxWidth: .infinity, alignment: .center)
         .allowsHitTesting(pillState != .hidden || scrollVisible)
         .animation(animation, value: scrollVisible)
+        .animation(animation, value: hasNewResponse)
         .animation(animation, value: pillState != .hidden)
     }
 }

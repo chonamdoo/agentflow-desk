@@ -193,6 +193,23 @@ data class SessionFailoverNotice(
     val afterMessageId: String?,
 )
 
+enum class SessionCompactionPhase {
+    IDLE,
+    BUSY,
+    DONE,
+    FAILED,
+    INTERRUPTED,
+}
+
+@Immutable
+data class SessionCompactionUiState(
+    val phase: SessionCompactionPhase = SessionCompactionPhase.IDLE,
+    val error: String? = null,
+    val focus: String? = null,
+    val requestSeq: Long = 0L,
+    val anchorMessageId: String? = null,
+)
+
 @Immutable
 data class ProjectSessionUiState(
     val sessionId: String = "",
@@ -240,6 +257,7 @@ data class ProjectSessionUiState(
     val automaticReturns: ImmutableList<AutomaticReturn> = persistentListOf(),
     val reloadCount: Int = 0,
     val composerNotice: String? = null,
+    val compaction: SessionCompactionUiState = SessionCompactionUiState(),
     val limitState: SessionLimitState? = null,
     val limitCheckedAtEpochMs: Long? = null,
     val turnTiming: TurnTiming? = null,
@@ -478,6 +496,8 @@ class ProjectSessionViewModel internal constructor(
     private var nextSendId: Long = 0L
     private var activeSendId: Long? = null
     private val compactingSessionIds = mutableSetOf<String>()
+    private val compactionBySession = mutableMapOf<String, SessionCompactionUiState>()
+    private var compactRequestSeq: Long = 0L
     private var interruptGeneration: Long = 0L
     private var loadGeneration: Long = 0L
     private var freshEpoch = 0
@@ -794,6 +814,7 @@ class ProjectSessionViewModel internal constructor(
         workItemsSessionEpoch += 1L
         pendingCreateFingerprint = null
         pendingCreateIdempotencyKey = null
+        compactionBySession.clear()
         mutableState.value = ProjectSessionUiState()
     }
 
@@ -934,6 +955,7 @@ class ProjectSessionViewModel internal constructor(
                 isLoading = true,
                 recall = restoredRecall,
                 subagents = resetSubagents,
+                compaction = compactionBySession[sessionId] ?: SessionCompactionUiState(),
             )
         }
         mutableState.value = mutableState.value.copy(
@@ -2409,7 +2431,17 @@ class ProjectSessionViewModel internal constructor(
             requestCompact(current, sentText, compactFocus, providers)
             return
         }
-        if (current.composerNotice != null) mutableState.value = current.copy(composerNotice = null)
+        val clearNotice = current.composerNotice != null
+        val clearCompaction =
+            current.compaction.phase != SessionCompactionPhase.IDLE &&
+                current.compaction.phase != SessionCompactionPhase.BUSY
+        if (clearNotice || clearCompaction) {
+            if (clearCompaction) compactionBySession.remove(current.sessionId)
+            mutableState.value = current.copy(
+                composerNotice = if (clearNotice) null else current.composerNotice,
+                compaction = if (clearCompaction) SessionCompactionUiState() else current.compaction,
+            )
+        }
         val pending = mutableState.value
         val selectedRef = pending.starter.selectedIssueRef
         if (selectedRef == null) {
@@ -2417,6 +2449,47 @@ class ProjectSessionViewModel internal constructor(
             return
         }
         revalidateSelectedIssueAndSend(pending, selectedRef)
+    }
+
+    fun requestManualCompact(focus: String? = null, writable: Boolean = true) {
+        val current = mutableState.value
+        val sessionId = current.sessionId
+        if (sessionId.isBlank()) return
+        val normalizedFocus = focus?.trim().orEmpty()
+        val host = hostRepository?.activeProfile?.value
+        val effectiveWritable = writable && host != null && MobileScope.isMobileOwner(host.scope)
+        val repository = compactRepository
+        if (!effectiveWritable || host == null || repository == null) {
+            val message = if (!effectiveWritable) {
+                CompactCommand.READ_ONLY_REFUSAL
+            } else {
+                CompactCommand.FAILED_NOTICE
+            }
+            val failed = SessionCompactionUiState(
+                phase = SessionCompactionPhase.FAILED,
+                error = message,
+                focus = normalizedFocus.takeIf { it.isNotEmpty() },
+                requestSeq = ++compactRequestSeq,
+            )
+            compactionBySession[sessionId] = failed
+            mutableState.value = current.copy(compaction = failed)
+            return
+        }
+        launchCompaction(
+            current = current,
+            host = host,
+            repository = repository,
+            sessionId = sessionId,
+            focus = normalizedFocus,
+            sentText = null,
+        )
+    }
+
+    fun retryCompaction(writable: Boolean = true) {
+        val current = mutableState.value
+        val existing = current.compaction
+        if (existing.phase != SessionCompactionPhase.FAILED && existing.phase != SessionCompactionPhase.INTERRUPTED) return
+        requestManualCompact(focus = existing.focus, writable = writable)
     }
 
     private fun requestCompact(
@@ -2440,33 +2513,91 @@ class ProjectSessionViewModel internal constructor(
             mutableState.value = current.copy(composerNotice = refusal ?: CompactCommand.FAILED_NOTICE)
             return
         }
+        launchCompaction(
+            current = current,
+            host = host,
+            repository = repository,
+            sessionId = sessionId,
+            focus = focus,
+            sentText = sentText,
+        )
+    }
+
+    private fun launchCompaction(
+        current: ProjectSessionUiState,
+        host: com.agentflow.mobile.core.model.HostProfile,
+        repository: SessionParityRepository,
+        sessionId: String,
+        focus: String,
+        sentText: String?,
+    ) {
         if (!compactingSessionIds.add(sessionId)) return
         val hostSessionKey = currentHostSessionKey(sessionId)
-        mutableState.value = current.copy(composerNotice = CompactCommand.PENDING_NOTICE, errorMessage = null)
+        val requestSeq = ++compactRequestSeq
+        val busyState = SessionCompactionUiState(
+            phase = SessionCompactionPhase.BUSY,
+            error = null,
+            focus = focus.takeIf { it.isNotEmpty() },
+            requestSeq = requestSeq,
+        )
+        compactionBySession[sessionId] = busyState
+        mutableState.value = current.copy(
+            composerNotice = null,
+            compaction = busyState,
+            errorMessage = null,
+        )
         viewModelScope.launch {
             val result = try {
                 repository.compactSession(host, sessionId, focus.takeIf { it.isNotEmpty() })
             } finally {
                 compactingSessionIds.remove(sessionId)
             }
-            result.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            val thrown = result.exceptionOrNull()
+            if (thrown is CancellationException) {
+                if (compactionBySession[sessionId]?.requestSeq == requestSeq) {
+                    val interrupted = busyState.copy(phase = SessionCompactionPhase.INTERRUPTED)
+                    compactionBySession[sessionId] = interrupted
+                    if (mutableState.value.sessionId == sessionId) {
+                        mutableState.value = mutableState.value.copy(compaction = interrupted)
+                    }
+                }
+                throw thrown
+            }
             if (currentHostSessionKey(sessionId) != hostSessionKey) return@launch
+            if (compactionBySession[sessionId]?.requestSeq != requestSeq) return@launch
             val latest = mutableState.value
+            val nextState = if (result.isSuccess) {
+                val anchorId = if (latest.sessionId == sessionId) {
+                    latest.messages.lastOrNull()?.messageId
+                } else {
+                    null
+                }
+                busyState.copy(
+                    phase = SessionCompactionPhase.DONE,
+                    error = null,
+                    anchorMessageId = anchorId,
+                )
+            } else {
+                busyState.copy(
+                    phase = SessionCompactionPhase.FAILED,
+                    error = thrown?.message?.takeIf { it.isNotBlank() } ?: CompactCommand.FAILED_NOTICE,
+                )
+            }
+            compactionBySession[sessionId] = nextState
             if (latest.sessionId != sessionId) {
-                val saved = draftsBySessionId[sessionId]
-                if (result.isSuccess && saved != null && saved.composer.text.trim() == sentText) {
-                    val cleared = saved.copy(composer = saved.composer.copy(text = ""))
-                    if (cleared.hasContent) draftsBySessionId[sessionId] = cleared else draftsBySessionId.remove(sessionId)
+                if (sentText != null) {
+                    val saved = draftsBySessionId[sessionId]
+                    if (result.isSuccess && saved != null && saved.composer.text.trim() == sentText) {
+                        val cleared = saved.copy(composer = saved.composer.copy(text = ""))
+                        if (cleared.hasContent) draftsBySessionId[sessionId] = cleared else draftsBySessionId.remove(sessionId)
+                    }
                 }
                 return@launch
             }
             mutableState.value = latest.copy(
-                inputText = if (result.isSuccess && latest.inputText.trim() == sentText) "" else latest.inputText,
-                composerNotice = if (result.isSuccess) {
-                    CompactCommand.REQUESTED_NOTICE
-                } else {
-                    result.exceptionOrNull()?.message ?: CompactCommand.FAILED_NOTICE
-                },
+                inputText = if (sentText != null && result.isSuccess && latest.inputText.trim() == sentText) "" else latest.inputText,
+                composerNotice = null,
+                compaction = nextState,
             )
             saveCurrentSessionDraft()
             if (result.isSuccess && visibleSessionId == sessionId) {
