@@ -17,12 +17,53 @@ public struct LiveSurfaceDevice: Decodable, Sendable, Equatable, Hashable {
         ["device", "booted", "ready"].contains(state.lowercased())
     }
 
+    public var isAvdTarget: Bool {
+        platform == .android && Self.isAndroidAvdId(deviceId)
+    }
+
     public var isVirtual: Bool {
         Self.isVirtual(kind: platform, deviceId: deviceId)
     }
 
+    public static func androidAvdName(_ raw: String?) -> String? {
+        guard let raw, raw.hasPrefix("avd:") else { return nil }
+        let name = String(raw.dropFirst(4))
+        guard !name.isEmpty, name.utf8.count <= 128,
+              let first = name.utf8.first,
+              (first >= 0x30 && first <= 0x39) || (first >= 0x41 && first <= 0x5A) || (first >= 0x61 && first <= 0x7A) else {
+            return nil
+        }
+        let valid = name.utf8.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39)
+                || (byte >= 0x41 && byte <= 0x5A)
+                || (byte >= 0x61 && byte <= 0x7A)
+                || byte == 0x2D || byte == 0x5F || byte == 0x2E
+        }
+        return valid ? name : nil
+    }
+
+    public static func isAndroidAvdId(_ raw: String?) -> Bool {
+        androidAvdName(raw) != nil
+    }
+
+    public static func canShutdown(kind: LiveSurfaceKind, deviceId: String?) -> Bool {
+        guard let deviceId = deviceId?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceId.isEmpty else {
+            return false
+        }
+        switch kind {
+        case .android:
+            return deviceId.hasPrefix("emulator-") && !deviceId.contains("/") && !deviceId.contains("..")
+        case .ios:
+            return UUID(uuidString: deviceId) != nil
+        case .chrome, .unknown:
+            return false
+        }
+    }
+
     public static func isVirtual(kind: LiveSurfaceKind, deviceId: String?) -> Bool {
-        kind != .android || deviceId?.hasPrefix("emulator-") == true
+        guard kind == .android else { return true }
+        guard let deviceId else { return false }
+        return deviceId.hasPrefix("emulator-") || isAndroidAvdId(deviceId)
     }
 }
 
@@ -36,15 +77,55 @@ public enum LiveSurfaceDeviceList: Sendable, Equatable {
         return []
     }
 
-    public func device(for surface: LiveSurfaceSummary) -> LiveSurfaceDevice? {
+    public func runningDevice(forAvdName avdName: String) -> LiveSurfaceDevice? {
         devices.first {
+            $0.platform == .android
+                && $0.isRunning
+                && $0.deviceId.hasPrefix("emulator-")
+                && $0.name.caseInsensitiveCompare(avdName) == .orderedSame
+        }
+    }
+
+    public func device(for surface: LiveSurfaceSummary) -> LiveSurfaceDevice? {
+        if surface.kind == .android, let avdName = LiveSurfaceDevice.androidAvdName(surface.displayName) {
+            if let running = runningDevice(forAvdName: avdName) {
+                return running
+            }
+        }
+        return devices.first {
             $0.platform == surface.kind
                 && $0.deviceId.caseInsensitiveCompare(surface.displayName) == .orderedSame
         }
     }
 
+    public func runningSerial(for surface: LiveSurfaceSummary) -> String? {
+        switch surface.kind {
+        case .android:
+            if surface.displayName.hasPrefix("emulator-") {
+                return surface.displayName
+            }
+            if let device = device(for: surface), device.isRunning, device.deviceId.hasPrefix("emulator-") {
+                return device.deviceId
+            }
+            return nil
+        case .ios:
+            if UUID(uuidString: surface.displayName) != nil {
+                return surface.displayName
+            }
+            if let device = device(for: surface), device.isRunning, UUID(uuidString: device.deviceId) != nil {
+                return device.deviceId
+            }
+            return nil
+        case .chrome, .unknown:
+            return nil
+        }
+    }
+
     public func name(of surface: LiveSurfaceSummary) -> String {
         if let device = device(for: surface) { return device.name }
+        if surface.kind == .android, let avdName = LiveSurfaceDevice.androidAvdName(surface.displayName) {
+            return avdName
+        }
         if surface.kind == .ios, UUID(uuidString: surface.displayName) != nil { return surface.kind.labelKo }
         return surface.displayName
     }
@@ -62,19 +143,22 @@ public struct LiveSurfaceChoice: Identifiable, Sendable, Equatable {
     public let targetId: String?
     public let name: String
     public let availability: Availability
+    public let requiresBoot: Bool
 
     public init(
         kind: LiveSurfaceKind,
         surfaceId: String? = nil,
         targetId: String? = nil,
         name: String,
-        availability: Availability
+        availability: Availability,
+        requiresBoot: Bool = false
     ) {
         self.kind = kind
         self.surfaceId = surfaceId
         self.targetId = targetId
         self.name = name
         self.availability = availability
+        self.requiresBoot = requiresBoot
     }
 
     public var id: String {
@@ -93,7 +177,22 @@ public struct LiveSurfaceChoice: Identifiable, Sendable, Equatable {
         if surface.surfaceId == surfaceId { return true }
         guard kind != .chrome else { return true }
         guard let targetId else { return false }
-        return surface.displayName.caseInsensitiveCompare(targetId) == .orderedSame
+        if surface.displayName.caseInsensitiveCompare(targetId) == .orderedSame {
+            return true
+        }
+        if kind == .android,
+           let targetAvd = LiveSurfaceDevice.androidAvdName(targetId),
+           let surfaceAvd = LiveSurfaceDevice.androidAvdName(surface.displayName),
+           targetAvd.caseInsensitiveCompare(surfaceAvd) == .orderedSame {
+            return true
+        }
+        if kind == .android,
+           let surfaceAvd = LiveSurfaceDevice.androidAvdName(surface.displayName),
+           !targetId.hasPrefix("avd:"),
+           name.caseInsensitiveCompare(surfaceAvd) == .orderedSame {
+            return true
+        }
+        return false
     }
 
     public static func all(
@@ -112,7 +211,10 @@ public struct LiveSurfaceChoice: Identifiable, Sendable, Equatable {
                 ))
             }
             let watchable = surfaces.filter {
-                $0.kind == kind && !$0.state.isTerminal && devices.device(for: $0)?.isVirtual != false
+                $0.kind == kind
+                    && !$0.state.isTerminal
+                    && devices.device(for: $0)?.isVirtual != false
+                    && (kind != .android || !$0.displayName.hasPrefix("avd:") || LiveSurfaceDevice.isAndroidAvdId($0.displayName))
             }
             let opened = watchable.map { surface in
                 LiveSurfaceChoice(
@@ -132,13 +234,42 @@ public struct LiveSurfaceChoice: Identifiable, Sendable, Equatable {
                     ? [LiveSurfaceChoice(kind: kind, name: kind.labelKo, availability: .closed)]
                     : opened
             }
-            let closed = devices.devices
+            let running = devices.devices
                 .filter { $0.platform == kind && $0.isRunning && $0.isVirtual }
-                .filter { device in !opened.contains { $0.targetId == device.deviceId } }
+                .filter { device in
+                    !opened.contains {
+                        $0.targetId?.caseInsensitiveCompare(device.deviceId) == .orderedSame
+                            || (kind == .android && $0.name.caseInsensitiveCompare(device.name) == .orderedSame)
+                    }
+                }
                 .map {
                     LiveSurfaceChoice(kind: kind, targetId: $0.deviceId, name: $0.name, availability: .closed)
                 }
-            let known = opened + closed
+            let bootableAvds = kind == .android
+                ? devices.devices
+                    .filter { $0.platform == .android && !$0.isRunning && $0.isAvdTarget }
+                    .filter { device in
+                        let avdName = LiveSurfaceDevice.androidAvdName(device.deviceId) ?? device.name
+                        let alreadyOpen = opened.contains {
+                            $0.targetId?.caseInsensitiveCompare(device.deviceId) == .orderedSame
+                                || $0.name.caseInsensitiveCompare(avdName) == .orderedSame
+                        }
+                        let alreadyRunning = running.contains {
+                            $0.name.caseInsensitiveCompare(avdName) == .orderedSame
+                        }
+                        return !alreadyOpen && !alreadyRunning
+                    }
+                    .map {
+                        LiveSurfaceChoice(
+                            kind: .android,
+                            targetId: $0.deviceId,
+                            name: $0.name,
+                            availability: .closed,
+                            requiresBoot: true
+                        )
+                    }
+                : []
+            let known = opened + running + bootableAvds
             guard known.isEmpty else { return known }
             switch devices {
             case .loading:
@@ -160,9 +291,34 @@ public enum LiveSurfaceOpenCopy {
     public static let devicesFailed = "켜진 기기를 확인하지 못했어요. 새로 고친 뒤 다시 눌러 주세요."
     public static let openFailed = "화면을 열지 못했어요. 다시 눌러 주세요."
     public static let replaced = "다른 실행 화면을 열어서 이 화면은 닫았어요."
+    public static let bootTimeout = "Android 에뮬레이터 부팅 시간이 초과됐어요. 다시 시도해 주세요."
+    public static let deviceBooting = "Android 에뮬레이터를 켜는 중이에요. 잠시 후 다시 눌러 주세요."
+    public static let deviceNotFound = "Android 가상 기기를 찾지 못했어요. 목록을 새로 고쳐 주세요."
+    public static let powerOffFailed = "기기 전원을 끄지 못했어요."
+    public static let powerOffSucceeded = "기기의 전원을 껐어요."
 
     public static func noRunningDevice(_ kind: LiveSurfaceKind) -> String {
         "켜진 \(kind.labelKo)가 없어요. 컴퓨터에서 먼저 켜 주세요."
+    }
+
+    public static func reasonMessage(code: String?) -> String? {
+        guard let code = code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !code.isEmpty else {
+            return nil
+        }
+        switch code {
+        case LiveSurfaceContract.errorInUse:
+            return "다른 대화에서 이 기기를 쓰고 있어요. 그 대화에서 닫으면 열 수 있어요."
+        case LiveSurfaceContract.errorDeviceNotFound:
+            return deviceNotFound
+        case LiveSurfaceContract.errorBootTimeout:
+            return bootTimeout
+        case LiveSurfaceContract.errorDeviceBooting:
+            return deviceBooting
+        case LiveSurfaceContract.errorInvalidTargetId:
+            return "선택한 기기를 확인할 수 없어요. 목록을 새로 고쳐 주세요."
+        default:
+            return nil
+        }
     }
 
     public static func unavailable(kind: LiveSurfaceKind, reason: String?) -> String {
@@ -197,6 +353,12 @@ public enum LiveSurfaceOpenCopy {
                 return "다른 대화에서 이 기기를 쓰고 있어요. 그 대화에서 닫으면 열 수 있어요."
             case LiveSurfaceContract.errorCapabilityUnavailable:
                 return unavailable(kind: kind, reason: capabilities.unavailableReason(kind: kind))
+            case LiveSurfaceContract.errorDeviceNotFound:
+                return deviceNotFound
+            case LiveSurfaceContract.errorBootTimeout:
+                return bootTimeout
+            case LiveSurfaceContract.errorDeviceBooting:
+                return deviceBooting
             case "live_surface_limit_exceeded":
                 return "열어 둔 화면이 너무 많아요. 하나를 닫고 다시 열어 주세요."
             case "session_archived", "project_archived":
@@ -205,7 +367,8 @@ public enum LiveSurfaceOpenCopy {
                 return "대화를 찾지 못해서 화면을 열 수 없어요."
             case LiveSurfaceContract.errorForbidden, LiveSurfaceContract.errorMobileReadonly:
                 return readonlyClosed
-            case LiveSurfaceContract.errorInvalidInput where kind != .chrome:
+            case LiveSurfaceContract.errorInvalidInput where kind != .chrome,
+                 LiveSurfaceContract.errorInvalidTargetId where kind != .chrome:
                 return noRunningDevice(kind)
             default:
                 return openFailed

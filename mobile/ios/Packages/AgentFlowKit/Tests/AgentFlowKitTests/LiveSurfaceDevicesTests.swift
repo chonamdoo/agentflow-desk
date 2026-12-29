@@ -91,12 +91,15 @@ private final class Gate: @unchecked Sendable {
     }
 }
 
-private final class DeskStub: LiveSurfaceClientProtocol, @unchecked Sendable {
+private final class DeskStub: LiveSurfaceClientProtocol, LiveSurfaceDevicePowerClientProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var open: [LiveSurfaceSummary]
     private var created: [LiveSurfaceCreateRequest] = []
     private var opened: [(id: String, socket: QuietSocket)] = []
     private var deleted: [String] = []
+    private var shutDown: [(LiveSurfaceKind, String)] = []
+    private var deviceEntries: [LiveSurfaceDevice]
+    private var shutdownFailure: DomainError?
     private let refusal: DomainError?
     private let goneIds: Set<String>
     private let ignoresCancel: Bool
@@ -107,7 +110,9 @@ private final class DeskStub: LiveSurfaceClientProtocol, @unchecked Sendable {
 
     init(
         open: [LiveSurfaceSummary] = [],
+        deviceEntries: [LiveSurfaceDevice] = devices,
         refusal: DomainError? = nil,
+        shutdownFailure: DomainError? = nil,
         latest: LiveSurfaceCapabilities = allTools,
         canControl: Bool = true,
         goneIds: Set<String> = [],
@@ -116,18 +121,25 @@ private final class DeskStub: LiveSurfaceClientProtocol, @unchecked Sendable {
         self.goneIds = goneIds
         self.ignoresCancel = ignoresCancel
         self.open = open
+        self.deviceEntries = deviceEntries
         self.refusal = refusal
+        self.shutdownFailure = shutdownFailure
         self.latest = latest
         self.canControl = canControl
     }
 
     var requests: [LiveSurfaceCreateRequest] { lock.withLock { created } }
     var deletions: [String] { lock.withLock { deleted } }
+    var shutdowns: [(LiveSurfaceKind, String)] { lock.withLock { shutDown } }
     var sockets: [(id: String, socket: QuietSocket)] { lock.withLock { opened } }
 
     func fetchCapabilities() async throws -> LiveSurfaceCapabilities { lock.withLock { latest } }
 
     func closeAll() { lock.withLock { open = [] } }
+
+    func setDevices(_ next: [LiveSurfaceDevice]) { lock.withLock { deviceEntries = next } }
+
+    func setShutdownFailure(_ next: DomainError?) { lock.withLock { shutdownFailure = next } }
 
     func report(_ next: LiveSurfaceCapabilities) { lock.withLock { latest = next } }
 
@@ -157,6 +169,13 @@ private final class DeskStub: LiveSurfaceClientProtocol, @unchecked Sendable {
         }
     }
 
+    func shutdownDevice(platform: LiveSurfaceKind, deviceId: String) async throws {
+        try lock.withLock {
+            if let shutdownFailure { throw shutdownFailure }
+            shutDown.append((platform, deviceId))
+        }
+    }
+
     func issueTicket(surfaceId: String) async throws -> LiveSurfaceTicketResponse {
         await ticketing.pass()
         if goneIds.contains(surfaceId) {
@@ -169,7 +188,7 @@ private final class DeskStub: LiveSurfaceClientProtocol, @unchecked Sendable {
         )
     }
 
-    func listDevices() async throws -> [LiveSurfaceDevice] { devices }
+    func listDevices() async throws -> [LiveSurfaceDevice] { lock.withLock { deviceEntries } }
 
     func webSocketURL(surfaceId: String, ticket: String) async -> URL? {
         URL(string: "wss://desk.tail.ts.net/ws/live-surface?surfaceId=\(surfaceId)")
@@ -382,8 +401,9 @@ final class LiveSurfaceDevicesTests: XCTestCase {
             XCTAssertEqual(view.headActions(surface: item, isReadonly: false, isDisconnected: false).map(\.id), ["live-surface-key-home"])
         }
         let menu = view.overflowActions(surface: forged, isReadonly: false, isDisconnected: false)
-        XCTAssertEqual(menu.map(\.label), ["화면 새로고침", "화면 회전", "앱 전환", "글자 입력", "기기 전환", "기기 종료"])
-        XCTAssertEqual(menu[4].choices.map(\.label), ["iPhone 17", "Pixel 10", "Chrome"])
+        XCTAssertEqual(menu.map(\.label), ["화면 새로고침", "화면 회전", "앱 전환", "글자 입력", "기기 전환", "미러링 종료", "전원 종료"])
+        XCTAssertEqual(menu[4].choices.map(\.label), ["iPhone 17", "Pixel 10", "Tablet", "Chrome"])
+        XCTAssertEqual(menu[4].choices[2].detail, "Android 에뮬레이터 · 꺼짐 · 켜기")
 
         await model.load(sessionId: "s-1", contextKey: "desk", scope: .readonly, capabilities: allTools, client: stub)
         await model.openDevices(client: stub)
@@ -428,7 +448,9 @@ final class LiveSurfaceDevicesTests: XCTestCase {
     func testOpensAndSwitchesOneDeviceAtATime() async throws {
         let stub = DeskStub()
         let model = await loaded(stub)
-        XCTAssertEqual(model.choices.map(\.name), ["Pixel 10", "iPhone 17", "Chrome"])
+        XCTAssertEqual(model.choices.map(\.name), ["Pixel 10", "Tablet", "iPhone 17", "Chrome"])
+        XCTAssertEqual(model.choices[1].requiresBoot, true)
+        XCTAssertEqual(model.statusText(of: model.choices[1]), "꺼짐 · 켜기")
 
         await model.open(try choice(model, .android), client: stub)
         await waitForScreen("Android 연결") { stub.sockets.count == 1 }
@@ -619,6 +641,162 @@ final class LiveSurfaceDevicesTests: XCTestCase {
         XCTAssertEqual(unclaimedModel.statusToast, "넘겨받기를 누르면 직접 다룰 수 있어요")
         XCTAssertFalse(unclaimedStub.sockets.first?.socket.types().contains("swipe") ?? false)
         unclaimedModel.close()
+    }
+
+    func testStoppedAvdChoicesAreExplicitlyBootableAndExcludeInvalidIds() async throws {
+        for invalid in ["", "avd:", "avd:-flag", "avd:../escape", "avd:a b", "avd:foo:bar", personalPhone, "192.168.0.7:5555"] {
+            XCTAssertFalse(LiveSurfaceDevice.isVirtual(kind: .android, deviceId: invalid), invalid)
+        }
+        for valid in ["emulator-5554", "avd:Pixel_Mirror", "avd:Pixel_API_35.1"] {
+            XCTAssertTrue(LiveSurfaceDevice.isVirtual(kind: .android, deviceId: valid), valid)
+        }
+        let stoppedOnly = [
+            LiveSurfaceDevice(platform: .android, deviceId: "avd:Pixel_Mirror", name: "Pixel_Mirror", state: "stopped"),
+            LiveSurfaceDevice(platform: .android, deviceId: personalPhone, name: "SM_S921N", state: "device"),
+            LiveSurfaceDevice(platform: .android, deviceId: "avd:-bad", name: "Bad", state: "stopped")
+        ]
+        let stub = DeskStub(deviceEntries: stoppedOnly)
+        let model = await loaded(stub)
+        XCTAssertTrue(stub.requests.isEmpty)
+        let androidChoice = try choice(model, .android)
+        XCTAssertEqual(androidChoice.targetId, "avd:Pixel_Mirror")
+        XCTAssertTrue(androidChoice.requiresBoot)
+        XCTAssertEqual(model.statusText(of: androidChoice), "꺼짐 · 켜기")
+        XCTAssertFalse(model.choices.contains { $0.targetId == personalPhone || $0.targetId == "avd:-bad" })
+
+        await model.open(androidChoice, client: stub)
+        XCTAssertEqual(stub.requests, [LiveSurfaceCreateRequest(kind: .android, targetId: "avd:Pixel_Mirror")])
+        XCTAssertEqual(model.activeDeviceName, "Pixel_Mirror")
+        model.close()
+    }
+
+    func testAvdReusesAlreadyRunningEmulatorAndResolvesSerial() async throws {
+        let initial = [
+            LiveSurfaceDevice(platform: .android, deviceId: "avd:Pixel_Mirror", name: "Pixel_Mirror", state: "stopped"),
+            LiveSurfaceDevice(platform: .android, deviceId: "emulator-5554", name: "Pixel_Mirror", state: "device")
+        ]
+        let stub = DeskStub(deviceEntries: initial)
+        let model = await loaded(stub)
+        let androidChoices = model.choices.filter { $0.kind == .android }
+        XCTAssertEqual(androidChoices.count, 1)
+        XCTAssertEqual(androidChoices[0].targetId, "emulator-5554")
+        XCTAssertFalse(androidChoices[0].requiresBoot)
+        model.close()
+
+        let stoppedStub = DeskStub(deviceEntries: [
+            LiveSurfaceDevice(platform: .android, deviceId: "avd:Tablet", name: "Tablet", state: "stopped")
+        ])
+        let bootModel = await loaded(stoppedStub)
+        let tabletChoice = try choice(bootModel, .android)
+        stoppedStub.setDevices([
+            LiveSurfaceDevice(platform: .android, deviceId: "emulator-5556", name: "Tablet", state: "device")
+        ])
+        await bootModel.open(tabletChoice, client: stoppedStub)
+        XCTAssertEqual(stoppedStub.requests, [LiveSurfaceCreateRequest(kind: .android, targetId: "emulator-5556")])
+        XCTAssertEqual(bootModel.deviceList.runningSerial(for: try XCTUnwrap(bootModel.activeSurface)), "emulator-5556")
+        bootModel.close()
+
+        let upgradedList = LiveSurfaceDeviceList.loaded([
+            LiveSurfaceDevice(platform: .android, deviceId: "emulator-5558", name: "Pixel_Mirror", state: "device")
+        ])
+        let avdSurface = LiveSurfaceSummary(surfaceId: "s-avd", sessionId: "s-1", kind: .android, state: .live, displayName: "avd:Pixel_Mirror")
+        XCTAssertEqual(upgradedList.name(of: avdSurface), "Pixel_Mirror")
+        XCTAssertEqual(upgradedList.runningSerial(for: avdSurface), "emulator-5558")
+    }
+
+    func testBootFailuresReleaseOnCloseAndPreserveDraft() async throws {
+        let cases: [(String, String)] = [
+            (LiveSurfaceContract.errorDeviceNotFound, LiveSurfaceOpenCopy.deviceNotFound),
+            (LiveSurfaceContract.errorBootTimeout, LiveSurfaceOpenCopy.bootTimeout),
+            (LiveSurfaceContract.errorDeviceBooting, LiveSurfaceOpenCopy.deviceBooting),
+            (LiveSurfaceContract.errorInvalidTargetId, LiveSurfaceOpenCopy.noRunningDevice(.android))
+        ]
+        for (code, expected) in cases {
+            let stub = DeskStub(refusal: .serverRefused(code: code, message: "err"))
+            let model = await loaded(stub)
+            await model.open(try choice(model, .android), client: stub)
+            XCTAssertEqual(model.errorMessage, expected, code)
+            XCTAssertEqual(model.presentation, .devices, code)
+            model.close()
+        }
+
+        let starting = LiveSurfaceSummary(
+            surfaceId: "s-boot", sessionId: "s-1", kind: .android, state: .starting, displayName: "avd:Tablet",
+            actions: LiveSurfaceActionCapabilities(tap: true, swipe: true, unicodeText: true, home: true, back: true, enter: true),
+            controlEpoch: 1, controlOwner: .agent, canControl: true
+        )
+        let stub = DeskStub(open: [starting], deviceEntries: [
+            LiveSurfaceDevice(platform: .android, deviceId: "avd:Tablet", name: "Tablet", state: "stopped")
+        ])
+        let model = await loaded(stub)
+        await model.open(try choice(model, .android), client: stub)
+        XCTAssertEqual(model.statusDot, .reconnecting)
+        model.handleServerEvent(.state(
+            surfaceId: "s-boot", state: .error, generation: 1, lastFrameAt: nil,
+            pauseReason: nil, reasonCode: LiveSurfaceContract.errorBootTimeout, message: "timeout"
+        ))
+        XCTAssertEqual(model.errorMessage, LiveSurfaceOpenCopy.bootTimeout)
+        XCTAssertEqual(model.statusDot, .disconnected)
+        model.close()
+
+        let liveAndroid = surface("s-live", .android, name: "emulator-5554")
+        let closeStub = DeskStub(open: [liveAndroid])
+        let closeModel = await loaded(closeStub)
+        await closeModel.open(try choice(closeModel, .android), client: closeStub)
+        await waitForScreen("연결됨") { closeStub.sockets.first?.socket.isReceiving == true }
+        closeModel.handleServerEvent(ready(liveAndroid))
+        closeModel.toggleControl()
+        closeModel.handleServerEvent(.controlChanged(
+            surfaceId: "s-live", controlEpoch: 2, controlOwner: .user, controlOwnerLabel: nil, canControl: true, previousEpoch: 1
+        ))
+        closeModel.textInputDraft = "보존할 초안"
+        XCTAssertTrue(closeModel.holdsLocalControlLease)
+        closeModel.closeOverlay(client: closeStub)
+        XCTAssertFalse(closeModel.holdsLocalControlLease)
+        XCTAssertEqual(closeModel.textInputDraft, "보존할 초안")
+        XCTAssertTrue(closeStub.deletions.isEmpty)
+        XCTAssertTrue(closeStub.shutdowns.isEmpty)
+        await waitForScreen("제어권 해제") { closeStub.sockets[0].socket.types().contains("control.release") }
+        await waitForScreen("구독 해제") { closeStub.sockets[0].socket.isCancelled }
+        closeModel.close()
+    }
+
+    func testPowerOffRequiresSeparateConfirmationAndGuardsUnsupportedTargets() async throws {
+        XCTAssertFalse(LiveSurfaceDevice.canShutdown(kind: .android, deviceId: "avd:Tablet"))
+        XCTAssertFalse(LiveSurfaceDevice.canShutdown(kind: .android, deviceId: personalPhone))
+        XCTAssertFalse(LiveSurfaceDevice.canShutdown(kind: .chrome, deviceId: nil))
+        XCTAssertTrue(LiveSurfaceDevice.canShutdown(kind: .android, deviceId: "emulator-5554"))
+        XCTAssertTrue(LiveSurfaceDevice.canShutdown(kind: .ios, deviceId: simulatorId))
+
+        let android = surface("s-a", .android, name: "emulator-5554")
+        let stub = DeskStub(open: [android, surface("s-c", .chrome, name: "Chrome")])
+        let model = await loaded(stub)
+        await model.open(try choice(model, .chrome), client: stub)
+        XCTAssertFalse(model.canPowerOffActiveDevice(client: stub))
+
+        await model.open(try choice(model, .android), client: stub)
+        XCTAssertTrue(model.canPowerOffActiveDevice(client: stub))
+        model.requestPowerOffConfirmation(client: stub)
+        XCTAssertNotNil(model.powerOffAlert)
+        model.cancelPowerOff()
+        XCTAssertNil(model.powerOffAlert)
+        XCTAssertTrue(stub.shutdowns.isEmpty)
+
+        stub.setShutdownFailure(.serverRefused(code: "http_500", message: "boom"))
+        model.requestPowerOffConfirmation(client: stub)
+        await model.confirmPowerOff(client: stub)
+        XCTAssertEqual(model.errorMessage, LiveSurfaceOpenCopy.powerOffFailed)
+        XCTAssertTrue(model.surfaces.contains { $0.surfaceId == "s-a" })
+
+        stub.setShutdownFailure(nil)
+        model.requestPowerOffConfirmation(client: stub)
+        await model.confirmPowerOff(client: stub)
+        XCTAssertEqual(stub.shutdowns.count, 1)
+        XCTAssertEqual(stub.shutdowns[0].0, .android)
+        XCTAssertEqual(stub.shutdowns[0].1, "emulator-5554")
+        XCTAssertEqual(stub.deletions, ["s-a"])
+        XCTAssertFalse(model.surfaces.contains { $0.surfaceId == "s-a" })
+        model.close()
     }
 }
 #endif

@@ -92,7 +92,7 @@ public struct LiveSurfaceDevicesView: View {
                                     action: { open(choice) },
                                     leading: { icon(choice.kind, palette: palette) }
                                 )
-                                .disabled(viewModel.openingChoice != nil)
+                                .disabled(choice.unavailableReason != nil || viewModel.openingChoice != nil)
                                 .accessibilityIdentifier("live-surface-device-\(choice.id)")
                             }
                         }
@@ -136,6 +136,7 @@ public struct LiveSurfaceDevicesView: View {
 
     private func tile(_ choice: LiveSurfaceChoice, palette: AgentFlowPalette) -> some View {
         let isBlocked = choice.unavailableReason != nil
+        let isDimmed = isBlocked || choice.requiresBoot
         let isOpening = viewModel.openingChoice?.id == choice.id
         let status = viewModel.statusText(of: choice)
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
@@ -149,6 +150,7 @@ public struct LiveSurfaceDevicesView: View {
                             ProgressView()
                         } else {
                             icon(choice.kind, palette: palette)
+                                .opacity(isDimmed ? AgentFlowOpacity.disabled : 1)
                         }
                     }
                     .frame(maxWidth: .infinity, minHeight: AgentFlowSpace.u9 * 2, maxHeight: AgentFlowSpace.u9 * 2)
