@@ -557,6 +557,7 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await expect(banner).toContainText("만료");
   await expect(banner.getByTestId("host-disconnect-retry")).toHaveCount(0);
   await expect(banner.locator(".animate-spin")).toHaveCount(0);
+  await expect(page.locator("[data-sonner-toast]")).toHaveCount(0);
   await page.waitForTimeout(300);
   expect(sendAttempts, "reauth-required must not auto-retry sends").toBe(1);
   expect(
@@ -592,6 +593,7 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   const startHeader = startRoot.locator('[data-chat-header="true"]');
   await expect(startRoot).toBeVisible();
   await expect(banner).toHaveAttribute("data-state", "reauth-required");
+  await expect(page.locator("[data-sonner-toast]")).toHaveCount(0);
 
   for (const size of [
     { width: 280, height: 240 },

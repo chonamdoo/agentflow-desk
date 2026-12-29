@@ -4,12 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
 import { StatusDot } from "@/components/common/status-dot";
 import { HostDisconnectBanner, HostModeBanner } from "@/components/shell/host-mode-banner";
-import { createFetcher } from "@/lib/api/http";
+import { ApiRequestError, createFetcher } from "@/lib/api/http";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { probeHostHealth, startHostHeartbeat } from "@/lib/host-connection";
 import { useLivePollInterval } from "@/lib/live-poll";
 import { listLiveSurfaces } from "@/lib/live-surface-api";
+import { isDuplicateHostReauthError } from "@/lib/offline-guard";
 import { startRealtime } from "@/lib/realtime";
 import {
   captureConnectionResponseGuard,
@@ -759,5 +760,26 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
     } finally {
       useConnectionStore.setState({ auth: "unknown", draftScope: null, hostOriginExpired: false });
     }
+  });
+
+  it("suppresses duplicate send-failure toasts only when hostOriginExpired is active for reauth or offline errors", () => {
+    const forbiddenHost = new ApiRequestError(403, "forbidden_host", "Forbidden host");
+    const forbiddenOrigin = new ApiRequestError(403, "forbidden_origin", "Forbidden origin");
+    const offline = new ApiRequestError(0, "offline", "You are offline.");
+    const serverErr = new ApiRequestError(500, "internal", "boom");
+
+    useConnectionStore.setState({ disconnected: true, hostOriginExpired: false });
+    expect(isDuplicateHostReauthError()).toBe(false);
+    expect(isDuplicateHostReauthError(forbiddenHost)).toBe(false);
+    expect(isDuplicateHostReauthError(forbiddenOrigin)).toBe(false);
+    expect(isDuplicateHostReauthError(offline)).toBe(false);
+    expect(isDuplicateHostReauthError(serverErr)).toBe(false);
+
+    act(() => useConnectionStore.getState().markHostOriginExpired(Date.now()));
+    expect(isDuplicateHostReauthError()).toBe(true);
+    expect(isDuplicateHostReauthError(forbiddenHost)).toBe(true);
+    expect(isDuplicateHostReauthError(offline)).toBe(true);
+    expect(isDuplicateHostReauthError(forbiddenOrigin)).toBe(false);
+    expect(isDuplicateHostReauthError(serverErr)).toBe(false);
   });
 });

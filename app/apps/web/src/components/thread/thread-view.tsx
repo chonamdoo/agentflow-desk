@@ -66,6 +66,7 @@ import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
   isClientDisconnected,
+  isDuplicateHostReauthError,
   offlineActionErrorMessage,
   useClientDisconnected,
 } from "@/lib/offline-guard";
@@ -336,6 +337,7 @@ function useFollowupSender({
         failedIdsRef.current.delete(key);
       }
       if (reportAccountUnavailable(queryClient, sessionId, accountId, e)) return;
+      if (isDuplicateHostReauthError(e)) return;
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: () => {
@@ -347,7 +349,9 @@ function useFollowupSender({
     sendPrompt: (prompt: string) => {
       if (sendInFlightRef.current || send.isPending) return;
       if (isClientDisconnected()) {
-        toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+        if (!isDuplicateHostReauthError()) {
+          toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+        }
         return;
       }
       const key = `${sessionId}\0${prompt}`;
@@ -809,6 +813,7 @@ export function ThreadView({
       if (currentScopeKeyRef.current === targetScopeKey) {
         setQuestionError({ scopeKey: targetScopeKey, message: e.message });
       }
+      if (isDuplicateHostReauthError(e)) return;
       toast.error("Couldn't send your answer", { description: e.message });
     },
     onSettled: (_data, _error, { targetScopeKey }) => {
@@ -879,6 +884,7 @@ export function ThreadView({
       if (currentScopeKeyRef.current === targetScopeKey) {
         setQuestionError({ scopeKey: targetScopeKey, message: e.message });
       }
+      if (isDuplicateHostReauthError(e)) return;
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: (_data, _error, { targetScopeKey }) => {
@@ -1000,6 +1006,7 @@ export function ThreadView({
       void queryClient.invalidateQueries({ queryKey: ["session", targetSessionId] });
     },
     onError: (e) => {
+      if (isDuplicateHostReauthError(e)) return;
       toast.error(t("composer.stopError"), { description: e.message });
     },
   });

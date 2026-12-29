@@ -53,6 +53,7 @@ import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
   isClientDisconnected,
+  isDuplicateHostReauthError,
   offlineActionErrorMessage,
   useClientDisconnected,
 } from "@/lib/offline-guard";
@@ -341,6 +342,7 @@ export function StartComposer({
       } else {
         clearFailedDraftSend(targetDraftKey, clientMessageId);
       }
+      if (isDuplicateHostReauthError(e)) return;
       toast.error(t("role.sendError"), { description: e.message });
     },
   });
@@ -387,7 +389,7 @@ export function StartComposer({
     onError: (e, { epoch, deferClear }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
       if (!deferClear) restore?.(e);
-      if (!wasHomeProjectErrorShownInline(e)) {
+      if (!wasHomeProjectErrorShownInline(e) && !isDuplicateHostReauthError(e)) {
         toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
       }
     },
@@ -519,7 +521,9 @@ export function StartComposer({
       return;
     }
     if (isClientDisconnected()) {
-      toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+      if (!isDuplicateHostReauthError()) {
+        toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+      }
       return;
     }
     const retryKey = draftSendFingerprint(submittedDraft);
@@ -548,7 +552,9 @@ export function StartComposer({
       if (!allowed || !isMounted || !isSameTarget || isAuthLocked || !isOnline) {
         inFlightDraftKeysRef.current.delete(targetDraftKey);
         if (allowed && isMounted && isSameTarget && !isAuthLocked && !isOnline) {
-          toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+          if (!isDuplicateHostReauthError()) {
+            toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+          }
         }
         return;
       }
