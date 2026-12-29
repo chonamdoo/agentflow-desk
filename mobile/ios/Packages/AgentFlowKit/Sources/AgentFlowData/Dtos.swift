@@ -2843,6 +2843,8 @@ extension DtoMapper {
             : "\(entry.turnId ?? "turn")-\(entry.position ?? 0)"
         let turnId = entry.turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanTurnId = (turnId?.isEmpty == false) ? turnId : nil
+        let threadId = entry.threadId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanThreadId = (threadId?.isEmpty == false) ? threadId : nil
         let rawClientId = obj["clientMessageId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         let clientMessageId = (rawClientId?.isEmpty == false) ? rawClientId : nil
         let createdAt = entry.createdAt?.date ?? entry.updatedAt?.date
@@ -2903,6 +2905,7 @@ extension DtoMapper {
                 ?? SideChatDeliveryStatus(wire: obj["sideChatDelivery"]?.objectValue?["deliveryStatus"]?.stringValue)
             return ProjectSessionMessage(
                 id: id,
+                threadId: cleanThreadId,
                 turnId: cleanTurnId,
                 clientMessageId: clientMessageId,
                 role: .assistant,
