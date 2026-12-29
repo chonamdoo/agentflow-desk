@@ -2135,6 +2135,28 @@ impl EncryptedRemoteSessionHub {
         Ok(())
     }
 
+    pub fn rollback_open_ws_stream(&mut self, session: &VerifiedRemoteSession, stream_id: u32) {
+        if let Some(entry) = self.sessions.get_mut(session.connection_id())
+            && entry.session == *session
+        {
+            if entry
+                .streams
+                .get(&stream_id)
+                .is_some_and(|s| !s.closed && s.kind == StreamKind::Ws)
+            {
+                entry.streams.remove(&stream_id);
+            }
+            entry.prune_closed_channels();
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_stream_count(&self, session: &VerifiedRemoteSession) -> usize {
+        self.sessions
+            .get(session.connection_id())
+            .map_or(0, ActiveSessionEntry::open_stream_count)
+    }
+
     pub fn authorize_tunnel_http_open(
         &self,
         session: &VerifiedRemoteSession,
@@ -2174,8 +2196,13 @@ impl EncryptedRemoteSessionHub {
         let sanitized_headers = build_sanitized_headers_from_pairs(&open.headers)?;
         let (path, query) = validate_and_split_target(&Method::GET, &open.target)?;
         let normalized_path = normalize_remote_path(&path).to_owned();
-        if !matches!(normalized_path.as_str(), "/ws" | "/ws/live-surface") {
-            return Err(RemoteIngressError::ForbiddenRoute("ws_path_not_allowed"));
+        if normalized_path != "/ws" {
+            let reason = if normalized_path == "/ws/live-surface" {
+                "ws_path_not_supported_over_tunnel"
+            } else {
+                "ws_path_not_allowed"
+            };
+            return Err(RemoteIngressError::ForbiddenRoute(reason));
         }
         check_remote_route_policy(&Method::GET, &normalized_path, session.permission_scope())?;
         enforce_project_scope(session, &normalized_path, query.as_deref())?;
@@ -4089,19 +4116,28 @@ mod tests {
             parse_sse_last_event_id("/api/bots/bot-1/computer/stream/", Some("g:9")).unwrap(),
             SseResumeCursor::Global { global_seq: 9 }
         );
-        for ws_target in ["/ws/", "/ws/live-surface/"] {
-            let ws_open = TunnelWsOpen {
-                target: ws_target.to_owned(),
-                headers: vec![],
-                from_seq: None,
-            };
-            assert!(
-                fx.hub
-                    .authorize_tunnel_ws_open(&session, HostMode::Normal, &ws_open, 1_000)
-                    .is_ok(),
-                "expected {ws_target} to be allowed"
-            );
-        }
+        let ws_open = TunnelWsOpen {
+            target: "/ws/".to_owned(),
+            headers: vec![],
+            from_seq: None,
+        };
+        assert!(
+            fx.hub
+                .authorize_tunnel_ws_open(&session, HostMode::Normal, &ws_open, 1_000)
+                .is_ok(),
+            "expected /ws/ to be allowed"
+        );
+        let ws_live_open = TunnelWsOpen {
+            target: "/ws/live-surface/".to_owned(),
+            headers: vec![],
+            from_seq: None,
+        };
+        assert_eq!(
+            fx.hub
+                .authorize_tunnel_ws_open(&session, HostMode::Normal, &ws_live_open, 1_000)
+                .unwrap_err(),
+            RemoteIngressError::ForbiddenRoute("ws_path_not_supported_over_tunnel")
+        );
 
         assert_eq!(
             enforce_body_project_scope(&session, br#"{"project":{"projectId":"proj-b"}}"#)
@@ -4392,12 +4428,12 @@ mod tests {
             headers: vec![],
             from_seq: None,
         };
-        let (ws_live_path, ws_live_query, _, _) = fx
-            .hub
-            .authorize_tunnel_ws_open(&session, HostMode::Normal, &ws_live_open, 1_000)
-            .unwrap();
-        assert_eq!(ws_live_path, "/ws/live-surface");
-        assert_eq!(ws_live_query.as_deref(), Some("surfaceId=s1"));
+        assert_eq!(
+            fx.hub
+                .authorize_tunnel_ws_open(&session, HostMode::Normal, &ws_live_open, 1_000)
+                .unwrap_err(),
+            RemoteIngressError::ForbiddenRoute("ws_path_not_supported_over_tunnel")
+        );
 
         let sse_open = TunnelSseOpen {
             target: "/api/bots/bot-1/computer/stream/?projectId=proj-a".to_owned(),
@@ -4451,6 +4487,72 @@ mod tests {
             }
             other => panic!("expected SseOpen, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rejected_ws_live_surface_opens_do_not_consume_stream_quota() {
+        let mut fx = TestFixture::new(true, REMOTE_SCOPE_MOBILE_STANDARD, vec!["proj-a"], 1_000);
+        let (session, _) = fx
+            .connect(HostMode::Normal, "conn-ws-quota", 1, 42, 1_000)
+            .unwrap();
+        let live_payload = serde_json::to_vec(&TunnelWsOpen {
+            target: "/ws/live-surface?surfaceId=s1".to_owned(),
+            headers: vec![],
+            from_seq: None,
+        })
+        .unwrap();
+        let other_payload = serde_json::to_vec(&TunnelWsOpen {
+            target: "/ws/unsupported".to_owned(),
+            headers: vec![],
+            from_seq: None,
+        })
+        .unwrap();
+
+        let attempts = MAX_OPEN_STREAMS_PER_SESSION as u32 + 20;
+        for i in 0..attempts {
+            let payload = if i % 2 == 0 {
+                live_payload.clone()
+            } else {
+                other_payload.clone()
+            };
+            let frame =
+                RemoteInnerFrame::new(RemoteFrameKind::WsOpen, 0, 1 + i, 1 + i as u64, payload)
+                    .unwrap();
+            let err = fx
+                .hub
+                .parse_and_validate_inner_frame(&session, HostMode::Normal, &frame, 1_000)
+                .unwrap_err();
+            assert!(matches!(err, RemoteIngressError::ForbiddenRoute(_)));
+        }
+
+        let entry = fx.hub.sessions.get("conn-ws-quota").unwrap();
+        assert_eq!(entry.open_stream_count(), 0);
+        assert!(entry.streams.is_empty());
+        assert!(entry.closed_stream_order.is_empty());
+
+        let valid_payload = serde_json::to_vec(&TunnelWsOpen {
+            target: "/ws?fromSeq=0".to_owned(),
+            headers: vec![],
+            from_seq: Some(0),
+        })
+        .unwrap();
+        let valid_frame = RemoteInnerFrame::new(
+            RemoteFrameKind::WsOpen,
+            0,
+            10_000,
+            attempts as u64 + 1,
+            valid_payload,
+        )
+        .unwrap();
+        let validated = fx
+            .hub
+            .parse_and_validate_inner_frame(&session, HostMode::Normal, &valid_frame, 1_000)
+            .unwrap();
+        assert!(matches!(validated, ValidatedTunnelFrame::WsOpen { .. }));
+        assert_eq!(fx.hub.open_stream_count(&session), 1);
+
+        fx.hub.rollback_open_ws_stream(&session, 10_000);
+        assert_eq!(fx.hub.open_stream_count(&session), 0);
     }
 
     #[test]

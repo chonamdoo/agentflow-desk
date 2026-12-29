@@ -4176,6 +4176,13 @@ pub async fn dispatch_encrypted_remote_http_request(
     dispatch_and_apply_lifecycle(args, &state).await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncryptedRemoteWsEvent {
+    Text(String),
+    Binary(Vec<u8>),
+    Closed(Option<u16>),
+}
+
 pub struct EncryptedRemoteWsSession {
     stream_id: u32,
     path: String,
@@ -4183,6 +4190,8 @@ pub struct EncryptedRemoteWsSession {
     subscription: crate::auth::SessionSubscription,
     ws: tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
     task: Option<tokio::task::JoinHandle<()>>,
+    close_code: Option<u16>,
+    closed: bool,
 }
 
 impl EncryptedRemoteWsSession {
@@ -4196,6 +4205,10 @@ impl EncryptedRemoteWsSession {
 
     pub const fn from_seq(&self) -> Option<u64> {
         self.from_seq
+    }
+
+    pub const fn close_code(&self) -> Option<u16> {
+        self.close_code
     }
 
     pub fn is_active(&self) -> bool {
@@ -4215,7 +4228,7 @@ impl EncryptedRemoteWsSession {
         use futures_util::SinkExt;
         use tokio_tungstenite::tungstenite::Message;
 
-        if !self.subscription.is_active() {
+        if self.closed || !self.subscription.is_active() {
             return Err(crate::encrypted_remote_ingress::RemoteIngressError::SessionClosed);
         }
         self.ws
@@ -4224,26 +4237,76 @@ impl EncryptedRemoteWsSession {
             .map_err(|_| crate::encrypted_remote_ingress::RemoteIngressError::SessionClosed)
     }
 
-    pub async fn recv_text(&mut self) -> Option<String> {
+    async fn drain_close_event(&mut self) -> Option<EncryptedRemoteWsEvent> {
         use futures_util::StreamExt;
         use tokio_tungstenite::tungstenite::Message;
 
-        let sub = &mut self.subscription;
-        let ws = &mut self.ws;
-        loop {
-            let cancelled = async {
-                if sub.is_active() {
-                    let _ = sub.wait_revoked().await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let code = loop {
+            match tokio::time::timeout_at(deadline, self.ws.next()).await {
+                Ok(Some(Ok(Message::Close(frame)))) => {
+                    break frame.map(|f| u16::from(f.code));
                 }
-            };
-            tokio::select! {
+                Ok(Some(Ok(_))) => continue,
+                Ok(Some(Err(_))) | Ok(None) | Err(_) => break None,
+            }
+        };
+        self.close_code = code;
+        self.closed = true;
+        Some(EncryptedRemoteWsEvent::Closed(code))
+    }
+
+    pub async fn next_event(&mut self) -> Option<EncryptedRemoteWsEvent> {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        if self.closed {
+            return None;
+        }
+        if !self.subscription.is_active() {
+            return self.drain_close_event().await;
+        }
+        loop {
+            let sub = &mut self.subscription;
+            let ws = &mut self.ws;
+            let outcome = tokio::select! {
                 biased;
-                () = cancelled => return None,
-                incoming = ws.next() => match incoming {
-                    Some(Ok(Message::Text(text))) => return Some(text.to_string()),
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
-                    _ => continue,
-                },
+                () = async {
+                    if sub.is_active() {
+                        let _ = sub.wait_revoked().await;
+                    }
+                } => None,
+                incoming = ws.next() => Some(incoming),
+            };
+            match outcome {
+                None => return self.drain_close_event().await,
+                Some(Some(Ok(Message::Text(text)))) => {
+                    return Some(EncryptedRemoteWsEvent::Text(text.to_string()));
+                }
+                Some(Some(Ok(Message::Binary(bin)))) => {
+                    return Some(EncryptedRemoteWsEvent::Binary(bin.to_vec()));
+                }
+                Some(Some(Ok(Message::Close(frame)))) => {
+                    let code = frame.map(|f| u16::from(f.code));
+                    self.close_code = code;
+                    self.closed = true;
+                    return Some(EncryptedRemoteWsEvent::Closed(code));
+                }
+                Some(Some(Err(_))) | Some(None) => {
+                    self.closed = true;
+                    return Some(EncryptedRemoteWsEvent::Closed(self.close_code));
+                }
+                Some(Some(Ok(_))) => continue,
+            }
+        }
+    }
+
+    pub async fn recv_text(&mut self) -> Option<String> {
+        loop {
+            match self.next_event().await? {
+                EncryptedRemoteWsEvent::Text(text) => return Some(text),
+                EncryptedRemoteWsEvent::Binary(_) => continue,
+                EncryptedRemoteWsEvent::Closed(_) => return None,
             }
         }
     }
@@ -4261,6 +4324,24 @@ impl Drop for EncryptedRemoteWsSession {
     fn drop(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
+        }
+    }
+}
+
+struct WsOpenRollbackGuard<'a> {
+    state: &'a ServerState,
+    session: &'a crate::encrypted_remote_ingress::VerifiedRemoteSession,
+    stream_id: u32,
+    armed: bool,
+}
+
+impl Drop for WsOpenRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut hub) = self.state.encrypted_remote_hub.lock() {
+            hub.rollback_open_ws_stream(self.session, self.stream_id);
         }
     }
 }
@@ -4291,6 +4372,13 @@ pub async fn dispatch_encrypted_remote_ws_open(
         return Err(RemoteIngressError::InvalidFrame(
             "expected_ws_open".to_owned(),
         ));
+    };
+
+    let mut rollback_guard = WsOpenRollbackGuard {
+        state: &state,
+        session: &session,
+        stream_id,
+        armed: true,
     };
 
     check_host_mode_for_tunnel_session(state.host_state.current_mode())?;
@@ -4405,6 +4493,7 @@ pub async fn dispatch_encrypted_remote_ws_open(
         }
     });
 
+    rollback_guard.armed = false;
     Ok(EncryptedRemoteWsSession {
         stream_id,
         path: normalized_path.to_owned(),
@@ -4412,6 +4501,8 @@ pub async fn dispatch_encrypted_remote_ws_open(
         subscription,
         ws: client_ws,
         task: Some(task),
+        close_code: None,
+        closed: false,
     })
 }
 
@@ -7073,6 +7164,19 @@ mod tests {
         let hello: serde_json::Value = serde_json::from_str(&hello_raw).unwrap();
         assert_eq!(hello["type"], "hello");
 
+        let registered_bad_frame =
+            RemoteInnerFrame::new(RemoteFrameKind::WsOpen, 0, 11, 2, ws_open_json.clone()).unwrap();
+        {
+            let mut hub = state.encrypted_remote_hub.lock().unwrap();
+            hub.parse_and_validate_inner_frame(
+                &gen1,
+                HostMode::Normal,
+                &registered_bad_frame,
+                now_ms,
+            )
+            .unwrap();
+            assert_eq!(hub.open_stream_count(&gen1), 2);
+        }
         let mut bad_headers = HeaderMap::new();
         bad_headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
         let bad_hdr_err = match dispatch_encrypted_remote_ws_open(
@@ -7095,6 +7199,14 @@ mod tests {
             bad_hdr_err,
             RemoteIngressError::ForbiddenHeader("connection")
         ));
+        assert_eq!(
+            state
+                .encrypted_remote_hub
+                .lock()
+                .unwrap()
+                .open_stream_count(&gen1),
+            1
+        );
 
         let live_err = match dispatch_encrypted_remote_ws_open(
             Arc::clone(&state),
@@ -7113,6 +7225,14 @@ mod tests {
             Err(err) => err,
         };
         assert!(matches!(live_err, RemoteIngressError::ForbiddenRoute(_)));
+        assert_eq!(
+            state
+                .encrypted_remote_hub
+                .lock()
+                .unwrap()
+                .open_stream_count(&gen1),
+            1
+        );
 
         let (_h2, gen2) = {
             let mut hub = state.encrypted_remote_hub.lock().unwrap();
@@ -7122,6 +7242,13 @@ mod tests {
             .await
             .expect("cutover must cancel previous generation ws");
         assert!(!ws1.is_active());
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), ws1.next_event())
+                .await
+                .expect("cutover close event timeout"),
+            Some(EncryptedRemoteWsEvent::Closed(Some(4001)))
+        );
+        assert_eq!(ws1.close_code(), Some(4001));
         assert!(ws1.send_text(r#"{"type":"ping"}"#).await.is_err());
 
         let stale_err = match dispatch_encrypted_remote_ws_open(
@@ -7172,6 +7299,13 @@ mod tests {
             .await
             .expect("revocation must cancel ws2");
         assert!(!ws2.is_active());
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), ws2.next_event())
+                .await
+                .expect("revocation close event timeout"),
+            Some(EncryptedRemoteWsEvent::Closed(Some(4001)))
+        );
+        assert_eq!(ws2.close_code(), Some(4001));
 
         ws1.close().await;
         ws2.close().await;
