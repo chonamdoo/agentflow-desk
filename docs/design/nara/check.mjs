@@ -1951,6 +1951,7 @@ const usage = async ([device, width, height, light]) => {
   return count;
 };
 
+const inputLine = JSON.parse(readFileSync(new URL("../../../design/tokens/colors.json", import.meta.url))).tokens.find(t => t.id === "line");
 const fresh = async (device, width, height, light, touch) => {
   const errors = [];
   const page = await newPage(width, touch ? { hasTouch: true, isMobile: true } : {});
@@ -1959,14 +1960,23 @@ const fresh = async (device, width, height, light, touch) => {
   await page.goto(`${page0}?bare=1`);
   await page.addStyleTag({ content: "*{animation-name:none!important}" });
   await page.evaluate(spacingSource);
-  await page.evaluate(([d, l, source]) => {
+  await page.evaluate(([d, l, source, color]) => {
     window.CHECK = eval(`(${source})`);
+    const probe = document.body.appendChild(document.createElement("span"));
+    probe.style.color = color;
+    const edge = getComputedStyle(probe).color;
+    probe.remove();
     window.box = e => e.getBoundingClientRect();
     window.$$ = q => [...document.querySelectorAll(`.f ${q}`)];
     window.lines = (roots, nested = true) => (nested ? roots.flatMap(r => [r, ...r.querySelectorAll("*")]) : roots).filter(e => {
       if (e.closest("svg") || e.matches("i")) return false;
       const s = getComputedStyle(e), clear = c => /^rgba\(\d+, \d+, \d+, 0\)$/.test(c), side = k => parseFloat(s[`border${k}Width`]) > 0 && s[`border${k}Style`] !== "none" && !clear(s[`border${k}Color`]);
       const ring = s.boxShadow !== "none" && s.boxShadow.split(/,(?![^(]*\))/).some(x => { const [, , blur, spread] = (x.replace(/[a-z]+\([^)]*\)/, "").match(/-?[\d.]+(?=px)/g) || []).map(Number); return blur === 0 && spread !== 0 && !clear(x.match(/[a-z]+\([^)]*\)/)?.[0] || ""); });
+      if (e.matches(".comp:not(.qsi)")) {
+        return e.dataset.part !== "input" || e.dataset.theme !== (l ? "light" : "dark")
+          || s.borderStyle !== "none" || s.boxShadow !== "none" || s.outlineStyle !== "solid"
+          || s.outlineWidth !== "1px" || s.outlineOffset !== "-1px" || s.outlineColor !== edge;
+      }
       return ["Top", "Right", "Bottom", "Left"].some(side) || ring || s.outlineStyle !== "none" && !e.matches(":focus-visible");
     }).map(e => String(e.className || e.tagName));
     window.wide = () => {
@@ -1979,7 +1989,7 @@ const fresh = async (device, width, height, light, touch) => {
     };
     window.show = (qt, more = {}) => { S.dev = d; S.light = l; HD.sxgo(SIT.findIndex(x => x.qt === qt)); S.dev = d; S.light = l; Object.assign(S, more); draw(); };
     window.plain = (more = {}) => { reset(); S.dev = d; S.light = l; S.tab = "job"; S.job = "J05"; S.mo = 1; Object.assign(S, more); draw(); };
-  }, [device, light, measure.toString()]);
+  }, [device, light, measure.toString(), inputLine[light ? "light" : "dark"].web]);
   return [page, errors];
 };
 
@@ -3390,7 +3400,7 @@ const groups = {
   model: async () => `모델과 옵션 창 ${await sum(modelViews.flatMap(v => [0, 1].map(l => models([...v, l]))))}번 확인, 새 대화와 시작한 대화 같음, 넘침 0px, 방패는 전체 허용만`,
   usage: async () => `사용량 창과 앱 아이콘 ${await sum(usageViews.flatMap(v => [0, 1].map(l => usage([...v, l]))))}번 확인, 한도·비용·토큰, 휴대폰은 AI마다 카드 하나와 알약 탭과 접는 거르기, 속도, 마지막 값 알림, 테두리 없음, 겹침 0px, 넘침 0px, 빨간색은 0% 남음만, 두 테마 같은 아이콘`,
   question: async () => { const [n] = await Promise.all([sum(questionViews.flatMap(([d, w, h, t = 0]) => [0, 1].map(l => question([d, w, h, t, l])))), contract()]); return `질문 카드 ${n}번 확인, 화면 ${questionViews.length}가지와 두 테마, 하나·여러 개 고르기, 접고 펴기, 키보드, 보내는 값, README의 예와 같음, 넘침 0px, 테두리 없음`; },
-  tiers: async () => `폭에 따른 틀 ${await sum(tierViews.map(tiers))}번 확인, 세 단·두 단·한 단, 서랍, 옆 칸 접고 되돌리기, 넘침 0px, 테두리 없음`,
+  tiers: async () => `폭에 따른 틀 ${await sum(tierViews.map(tiers))}번 확인, 세 단·두 단·한 단, 서랍, 옆 칸 접고 되돌리기, 넘침 0px, 공통 입력창에만 안쪽 선 1px`,
   lists: async () => { await Promise.all([listStates(0), listStates(1)]); return "왼쪽 목록 상태와 부품 강조 통과"; },
   suggestions: async () => { await suggestions(); return "추천 문구 통과"; },
   load: async () => { await Promise.all([...devices.map(firstLoad), widened()]); return "막 연 화면 통과"; },
