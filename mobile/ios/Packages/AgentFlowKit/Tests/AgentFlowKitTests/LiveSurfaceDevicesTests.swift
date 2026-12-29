@@ -1032,5 +1032,59 @@ final class LiveSurfaceDevicesTests: XCTestCase {
         XCTAssertEqual(stub.requests, [LiveSurfaceCreateRequest(kind: .android, targetId: "emulator-5554")])
         model.close()
     }
+
+    func testFastBoot404UnknownBootReasonAndUnloadedForbiddenCopy() async throws {
+        XCTAssertEqual(
+            LiveSurfaceOpenCopy.bootBlockedReason("Some future English restriction"),
+            LiveSurfaceOpenCopy.genericBootBlocked
+        )
+        XCTAssertEqual(
+            LiveSurfaceOpenCopy.bootBlockedReason(nil),
+            LiveSurfaceOpenCopy.genericBootBlocked
+        )
+        XCTAssertEqual(
+            LiveSurfaceOpenCopy.bootBlockedReason("Project-scoped mobile sessions cannot boot or shut down shared host devices."),
+            LiveSurfaceOpenCopy.scopedBootForbidden
+        )
+
+        let starting = LiveSurfaceSummary(
+            surfaceId: "s-fast-fail", sessionId: "s-1", kind: .android, state: .starting, displayName: "avd:Tablet",
+            actions: LiveSurfaceActionCapabilities(tap: true, swipe: true, unicodeText: true, home: true, back: true, enter: true),
+            controlEpoch: 1, controlOwner: .agent, canControl: true
+        )
+        let fastFailStub = DeskStub(
+            open: [starting],
+            deviceEntries: [LiveSurfaceDevice(platform: .android, deviceId: "avd:Tablet", name: "Tablet", state: "stopped")],
+            goneIds: ["s-fast-fail"]
+        )
+        let fastFailModel = await loaded(fastFailStub)
+        await fastFailModel.open(try choice(fastFailModel, .android), client: fastFailStub)
+        await waitForScreen("빠른 부팅 실패 404") { fastFailModel.presentation == .devices && fastFailModel.errorMessage != nil }
+        XCTAssertEqual(fastFailModel.errorMessage, LiveSurfaceOpenCopy.bootFailed)
+        XCTAssertFalse(fastFailModel.isAuthRevoked)
+        fastFailModel.close()
+
+        let iosForbiddenStub = DeskStub(
+            deviceEntries: [],
+            refusal: .serverRefused(code: LiveSurfaceContract.errorForbidden, message: "Project-scoped mobile sessions must specify an explicit booted iOS simulator UDID.")
+        )
+        let iosModel = await loaded(iosForbiddenStub)
+        let implicitIos = LiveSurfaceChoice(kind: .ios, targetId: nil, name: "iOS 시뮬레이터", availability: .closed)
+        await iosModel.open(implicitIos, client: iosForbiddenStub)
+        XCTAssertEqual(iosModel.errorMessage, LiveSurfaceOpenCopy.explicitIosRequired)
+        XCTAssertFalse(iosModel.isAuthRevoked)
+        iosModel.close()
+
+        let avdForbiddenStub = DeskStub(
+            deviceEntries: [],
+            refusal: .serverRefused(code: LiveSurfaceContract.errorForbidden, message: "forbidden")
+        )
+        let avdModel = await loaded(avdForbiddenStub)
+        let directAvd = LiveSurfaceChoice(kind: .android, targetId: "avd:Tablet", name: "Tablet", availability: .closed)
+        await avdModel.open(directAvd, client: avdForbiddenStub)
+        XCTAssertEqual(avdModel.errorMessage, LiveSurfaceOpenCopy.scopedBootForbidden)
+        XCTAssertFalse(avdModel.isAuthRevoked)
+        avdModel.close()
+    }
 }
 #endif

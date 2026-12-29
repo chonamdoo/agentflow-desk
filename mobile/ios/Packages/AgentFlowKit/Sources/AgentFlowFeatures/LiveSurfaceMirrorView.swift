@@ -865,7 +865,10 @@ public final class LiveSurfaceMirrorViewModel {
                 return candidate.displayName.caseInsensitiveCompare(resolvedTargetId) == .orderedSame
             }) {
                 openingChoice = nil
-                show(existing, reopening: canReopen && !isReadonly ? choice : nil, client: client)
+                let isBootingAvd = existing.state == .starting
+                    && existing.kind == .android
+                    && LiveSurfaceDevice.isAndroidAvdId(existing.displayName)
+                show(existing, reopening: canReopen && !isReadonly && !isBootingAvd ? choice : nil, client: client)
                 return
             }
             guard !isReadonly else {
@@ -914,9 +917,25 @@ public final class LiveSurfaceMirrorViewModel {
             if case DomainError.unauthorized = error {
                 isAuthRevoked = true
             }
-            if choice.requiresBoot && !isReadonly && Self.isPowerOffPolicyDeniedError(error) {
-                failOpening(LiveSurfaceOpenCopy.scopedBootForbidden)
-                return
+            if !isReadonly && Self.isPowerOffPolicyDeniedError(error) {
+                if case DomainError.serverRefused(_, let serverMessage) = error {
+                    if serverMessage.localizedCaseInsensitiveContains("explicit booted iOS simulator UDID") {
+                        failOpening(LiveSurfaceOpenCopy.explicitIosRequired)
+                        return
+                    }
+                    if serverMessage.localizedCaseInsensitiveContains("project-scoped mobile sessions cannot boot") {
+                        failOpening(LiveSurfaceOpenCopy.scopedBootForbidden)
+                        return
+                    }
+                }
+                if choice.requiresBoot || LiveSurfaceDevice.isAndroidAvdId(choice.targetId) {
+                    failOpening(LiveSurfaceOpenCopy.scopedBootForbidden)
+                    return
+                }
+                if choice.kind == .ios && choice.targetId == nil {
+                    failOpening(LiveSurfaceOpenCopy.explicitIosRequired)
+                    return
+                }
             }
             failOpening(LiveSurfaceOpenCopy.failure(kind: choice.kind, error: error, capabilities: capabilities))
         }
@@ -1223,7 +1242,19 @@ public final class LiveSurfaceMirrorViewModel {
                             await self.open(choice, client: client, canReopen: false)
                             return
                         }
-                        let message = revoked ? "이 실행 화면을 볼 권한이 없어요." : "실행 화면이 종료되었어요."
+                        let currentSurface = self.surfaces.first { $0.surfaceId == surfaceId }
+                        let message: String
+                        if revoked {
+                            message = "이 실행 화면을 볼 권한이 없어요."
+                        } else if let mapped = LiveSurfaceOpenCopy.reasonMessage(code: currentSurface?.reasonCode) {
+                            message = mapped
+                        } else if self.activeSurfaceId == surfaceId, let priorError = self.errorMessage, !priorError.isEmpty {
+                            message = priorError
+                        } else if currentSurface?.state == .starting && currentSurface?.kind == .android && LiveSurfaceDevice.isAndroidAvdId(currentSurface?.displayName) && Self.isAlreadyClosedError(error) {
+                            message = LiveSurfaceOpenCopy.bootFailed
+                        } else {
+                            message = "실행 화면이 종료되었어요."
+                        }
                         await self.handleTerminalDisconnect(
                             surfaceId: surfaceId,
                             authRevoked: revoked,

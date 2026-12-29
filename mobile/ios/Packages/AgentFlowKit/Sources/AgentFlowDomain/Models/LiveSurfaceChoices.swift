@@ -343,18 +343,23 @@ public enum LiveSurfaceOpenCopy {
     public static let powerOffSucceeded = "기기의 전원을 껐어요."
     public static let powerOffForbidden = "이 연결에서는 기기 전원을 끌 수 없어요."
     public static let scopedBootForbidden = "이 연결에서는 꺼진 기기를 켤 수 없어요. 이미 켜진 기기만 연결할 수 있어요."
+    public static let explicitIosRequired = "이 연결에서는 기기를 직접 지정해야 열 수 있어요. 목록을 새로 고친 뒤 다시 선택해 주세요."
+    public static let genericBootBlocked = "이 기기는 지금 켤 수 없어요."
     public static let ambiguousDevice = "이름이 같은 Android 에뮬레이터가 여러 대예요. 목록을 새로 고쳐 기기를 직접 골라 주세요."
     public static let deviceIdentityUnknown = "실행 중인 Android 에뮬레이터를 확인하지 못했어요. 목록을 새로 고쳐 주세요."
     public static let deviceShuttingDown = "Android 에뮬레이터의 전원을 끄는 중이에요. 잠시 후 다시 시도해 주세요."
 
     public static func bootBlockedReason(_ raw: String?) -> String {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return genericBootBlocked
+        }
+        if trimmed.localizedCaseInsensitiveContains("project-scoped mobile sessions cannot boot") {
             return scopedBootForbidden
         }
         let hasHangul = trimmed.unicodeScalars.contains { scalar in
             (0xAC00...0xD7AF).contains(scalar.value)
         }
-        return hasHangul ? trimmed : scopedBootForbidden
+        return hasHangul ? trimmed : genericBootBlocked
     }
 
     public static func noRunningDevice(_ kind: LiveSurfaceKind) -> String {
