@@ -10,6 +10,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -75,7 +76,7 @@ class SpacingTokensLayoutRealServerE2eTest {
             composeRule.waitForIdle()
             if (capturePrefix.isNotEmpty()) capture("$capturePrefix-bots")
 
-            composeRule.onAllNodesWithText("프로젝트").onFirst().assertIsDisplayed().performClick()
+            composeRule.onAllNodes(hasContentDescription("프로젝트")).onFirst().assertIsDisplayed().performClick()
             waitForText("프로젝트 추가", timeoutMs = 15_000L)
             composeRule.waitForIdle()
             val projectsRoot = composeRule.onRoot().fetchSemanticsNode().boundsInRoot

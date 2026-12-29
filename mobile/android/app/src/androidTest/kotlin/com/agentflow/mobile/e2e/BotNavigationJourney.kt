@@ -3,6 +3,7 @@ package com.agentflow.mobile.e2e
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.ComposeTestRule
@@ -15,7 +16,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 
 internal fun ComposeTestRule.openBotsFromDrawer() {
-    val home = hasText("홈") and isSelectable()
+    val home = hasContentDescription("대화") and isSelectable()
     waitUntil(timeoutMillis = 20_000L) { onAllNodes(home).fetchSemanticsNodes().isNotEmpty() }
     onNode(home).assertIsDisplayed().performClick()
     waitUntil(timeoutMillis = 10_000L) { onAllNodesWithTag("home-drawer-button").fetchSemanticsNodes().isNotEmpty() }

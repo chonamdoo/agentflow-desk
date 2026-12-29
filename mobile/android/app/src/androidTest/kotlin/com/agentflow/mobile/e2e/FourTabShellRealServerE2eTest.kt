@@ -12,6 +12,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -98,8 +99,10 @@ class FourTabShellRealServerE2eTest {
                 if (!clicked) Thread.sleep(300L)
             }
 
-            waitForText("확인", 20_000L)
-            composeRule.onAllNodesWithText("확인").onFirst().performClick()
+            composeRule.waitUntil(timeoutMillis = 20_000L) {
+                composeRule.onAllNodes(hasContentDescription("확인")).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onAllNodesWithContentDescription("확인").onFirst().performClick()
             composeRule.waitForIdle()
             val confirmTopBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
             composeRule.onAllNodesWithContentDescription("설정").assertCountEquals(1)
@@ -110,7 +113,7 @@ class FourTabShellRealServerE2eTest {
             verifyChannelJourney()
             verifyWorkflowJourney()
             verifySettingsLayer()
-            composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
+            composeRule.onAllNodesWithContentDescription("프로젝트").onFirst().performClick()
             composeRule.waitForIdle()
             val projectsTopBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
             val searchBounds = composeRule.onNodeWithContentDescription("프로젝트 검색")

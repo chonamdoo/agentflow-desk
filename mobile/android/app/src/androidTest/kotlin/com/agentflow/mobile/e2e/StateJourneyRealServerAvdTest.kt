@@ -316,9 +316,11 @@ class StateJourneyRealServerAvdTest {
 
             assertTrue(
                 "All 3 bottom tabs must appear after pairing",
-                waitForNode("홈", 20_000L) &&
-                    waitForNode("확인", 20_000L) &&
-                    waitForNode("프로젝트", 20_000L),
+                waitForCondition(20_000L) {
+                    composeRule.onAllNodes(hasContentDescription("대화")).fetchSemanticsNodes().isNotEmpty() &&
+                        composeRule.onAllNodes(hasContentDescription("확인")).fetchSemanticsNodes().isNotEmpty() &&
+                        composeRule.onAllNodes(hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
+                },
             )
             assertTrue("Home must show connected status", waitForNode("연결됨", 15_000L))
             assertNoPairingPromptVisible()
@@ -416,7 +418,12 @@ class StateJourneyRealServerAvdTest {
 
             finishAllMainActivities()
             launchMainActivity(Intent(context, MainActivity::class.java))
-            assertTrue("Cold restoration must preserve paired tabs without pairing re-entry", waitForNode("홈", 20_000L))
+            assertTrue(
+                "Cold restoration must preserve paired tabs without pairing re-entry",
+                waitForCondition(20_000L) {
+                    composeRule.onAllNodes(hasContentDescription("대화")).fetchSemanticsNodes().isNotEmpty()
+                },
+            )
             assertNoPairingPromptVisible()
             composeRule.openBotsFromDrawer()
             assertTrue(

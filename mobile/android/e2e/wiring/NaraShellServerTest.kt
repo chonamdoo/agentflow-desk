@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
@@ -89,9 +90,9 @@ class NaraShellServerTest : WiringServerCase() {
                 ) {}
             }
         }
-        compose.onNodeWithText("대화").assertIsDisplayed()
-        compose.onNodeWithText("확인").assertIsDisplayed()
-        compose.onNodeWithText("프로젝트").assertIsDisplayed()
+        compose.onNodeWithContentDescription("대화").assertIsDisplayed()
+        compose.onNodeWithContentDescription("확인").assertIsDisplayed()
+        compose.onNodeWithContentDescription("프로젝트").assertIsDisplayed()
         compose.onNodeWithText(NaraReconnectionCopy.DEFAULT_EXPIRED).assertIsDisplayed()
         compose.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()
         assertEquals(true, reconnected)

@@ -10,6 +10,7 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -57,8 +58,10 @@ class DeepLinkRecreationRealServerE2eTest {
             val initialActivity = launchMainActivity(launchIntent)
             completeInitialPairing()
 
-            waitForText("프로젝트", timeoutMs = 20_000L)
-            composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
+            composeRule.waitUntil(timeoutMillis = 20_000L) {
+                composeRule.onAllNodes(hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onAllNodes(hasContentDescription("프로젝트")).onFirst().performClick()
             composeRule.waitForIdle()
 
             waitForScrollableText(expectedProject, timeoutMs = 20_000L)
@@ -123,7 +126,9 @@ class DeepLinkRecreationRealServerE2eTest {
 
         try {
             val activity = launchMainActivity(launcherIntent)
-            waitForText("프로젝트", timeoutMs = 20_000L)
+            composeRule.waitUntil(timeoutMillis = 20_000L) {
+                composeRule.onAllNodes(hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
+            }
             assertNoPairingPromptVisible()
 
             runOnMain {
@@ -140,13 +145,17 @@ class DeepLinkRecreationRealServerE2eTest {
             composeRule.onAllNodesWithText("1 / 4").onFirst().assertIsDisplayed()
 
             scrollToAndClick("뒤로")
-            waitForText("프로젝트", timeoutMs = 15_000L)
+            composeRule.waitUntil(timeoutMillis = 15_000L) {
+                composeRule.onAllNodes(hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
+            }
             assertNoPairingPromptVisible()
 
             val currentBeforeRecreate = requireNotNull(currentResumedMainActivity())
             recreateAndWaitForNewActivity(currentBeforeRecreate)
 
-            waitForText("프로젝트", timeoutMs = 15_000L)
+            composeRule.waitUntil(timeoutMillis = 15_000L) {
+                composeRule.onAllNodes(hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
+            }
             assertNoPairingPromptVisible()
         } finally {
             finishAllMainActivities()

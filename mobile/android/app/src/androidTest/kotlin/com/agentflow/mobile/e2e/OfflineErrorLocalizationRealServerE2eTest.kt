@@ -10,6 +10,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -61,7 +62,13 @@ class OfflineErrorLocalizationRealServerE2eTest {
             completeInitialPairing()
             logSafeScreen("after_pairing_home")
 
-            assertTrue("Bottom tabs must appear after pairing", waitForNode("홈", 20_000L) && waitForNode("프로젝트", 20_000L))
+            assertTrue(
+                "Bottom tabs must appear after pairing",
+                waitForCondition(20_000L) {
+                    composeRule.onAllNodes(hasContentDescription("대화")).fetchSemanticsNodes().isNotEmpty() &&
+                        composeRule.onAllNodes(hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
+                },
+            )
 
             composeRule.openBotsFromDrawer()
             composeRule.waitForIdle()
@@ -98,9 +105,14 @@ class OfflineErrorLocalizationRealServerE2eTest {
 
             Espresso.pressBack()
             composeRule.waitForIdle()
-            assertTrue("Must return to bottom tab bar before opening 프로젝트 tab (labels=${safeVisibleLabels()})", waitForNode("프로젝트", 10_000L))
+            assertTrue(
+                "Must return to bottom tab bar before opening 프로젝트 tab (labels=${safeVisibleLabels()})",
+                waitForCondition(10_000L) {
+                    composeRule.onAllNodes(hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
+                },
+            )
 
-            composeRule.onAllNodesWithText("프로젝트").onFirst().assertIsDisplayed().performClick()
+            composeRule.onAllNodes(hasContentDescription("프로젝트")).onFirst().assertIsDisplayed().performClick()
             composeRule.waitForIdle()
             logSafeScreen("after_projects_tab_click")
             assertTrue(

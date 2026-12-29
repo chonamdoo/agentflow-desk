@@ -8,6 +8,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -117,7 +118,9 @@ class NotificationDeepLinkRealServerE2eTest {
                     Thread.sleep(300L)
                 }
             }
-            waitForText("홈", timeoutMs = 20_000L)
+            composeRule.waitUntil(timeoutMillis = 20_000L) {
+                composeRule.onAllNodes(hasContentDescription("대화")).fetchSemanticsNodes().isNotEmpty()
+            }
 
             dispatchDeepLink(activity, context, approvalUri)
             waitForTag("notif-deeplink-lock-overlay", timeoutMs = 15_000L)

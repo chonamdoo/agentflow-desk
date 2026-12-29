@@ -19,6 +19,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasStateDescription
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -239,7 +240,7 @@ class ShellNavigationTest {
         compose.onNodeWithTag("detail").assertExists()
         compose.onAllNodes(isSelectable()).assertCountEquals(0)
         compose.runOnIdle { route.value = AppDestination.Bots }
-        compose.onNode(isSelectable() and hasText("봇")).assertIsSelected()
+        compose.onNode(isSelectable() and hasContentDescription("봇")).assertIsSelected()
         compose.runOnIdle { route.value = AppDestination.Settings() }
         compose.onAllNodes(isSelectable()).assertCountEquals(0)
     }
@@ -256,7 +257,7 @@ class ShellNavigationTest {
         assertEquals(4, tabs.size)
         assertTrue(tabs.all { it.top > screen.center.y && it.top == tabs.first().top })
         assertTrue(tabs.sumOf { it.width.toDouble() } > screen.width * 0.8)
-        compose.onNode(hasStateDescription("대기 중 2건") and hasText("확인")).assertIsDisplayed()
+        compose.onNode(hasStateDescription("대기 중 2건") and hasContentDescription("확인")).assertIsDisplayed()
         compose.onAllNodesWithText("2").assertCountEquals(0)
     }
 
@@ -279,9 +280,9 @@ class ShellNavigationTest {
             }
         }
         compose.onAllNodes(isSelectable()).assertCountEquals(if (tablet) 4 else 3)
-        compose.onAllNodesWithText("봇").assertCountEquals(if (tablet) 1 else 0)
+        compose.onAllNodes(isSelectable() and hasContentDescription("봇")).assertCountEquals(if (tablet) 1 else 0)
         compose.onNodeWithText("2", useUnmergedTree = true).assertIsDisplayed()
-        val target = compose.onNode(isSelectable() and hasText("프로젝트"))
+        val target = compose.onNode(isSelectable() and hasContentDescription("프로젝트"))
         target.assertIsDisplayed().performClick()
         target.assertIsSelected()
         for (tool in listOf(
@@ -310,13 +311,13 @@ class ShellNavigationTest {
         compose.runOnIdle { stack.dispatchShell(ShellAction.Back) }
         target.assertIsDisplayed().assertIsSelected()
         if (tablet) {
-            compose.onNodeWithText("봇").performClick().assertIsSelected().performClick()
+            compose.onNodeWithContentDescription("봇").performClick().assertIsSelected().performClick()
         } else {
             compose.runOnIdle { stack.dispatchShell(ShellAction.Open(AppDestination.Bots)) }
         }
         compose.onAllNodes(isSelectable()).assertCountEquals(if (tablet) 4 else 0)
         restore.emulateSavedInstanceStateRestore()
-        if (tablet) compose.onNodeWithText("봇").assertIsSelected()
+        if (tablet) compose.onNodeWithContentDescription("봇").assertIsSelected()
         compose.runOnIdle {
             assertEquals(listOf(AppDestination.Projects(), AppDestination.Bots), stack)
             stack.dispatchShell(ShellAction.Back)

@@ -2827,29 +2827,24 @@ fun AgentFlowAppShell(
                     val usageStateHolder = rememberSaveableStateHolder()
                     BackHandler(enabled = showBudgetDetail) { showBudgetDetail = false }
                     key(activeHost?.id) {
+                        val usageOffline = !homeState.authExpired && activeHost != null && (homeState.isHostOffline || homeState.connectionLost)
                         if (showBudgetDetail) {
-                            Column(modifier = Modifier.fillMaxSize()) {
-                                if (homeState.authExpired) {
-                                    NaraReconnectionNote(
-                                        draftCleared = false,
-                                        onReconnect = { push(AppDestination.Pairing) },
-                                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
-                                    )
-                                }
-                                UsageScreen(
-                                    usageState,
-                                    nowMs,
-                                    refreshUsageAndHost,
-                                    onBack = { showBudgetDetail = false },
-                                    onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Usage),
-                                    onBudget = if (activeHost != null && allowEdit) {
-                                        { limit -> workspace.apply(activeHost, com.agentflow.mobile.domain.repository.WorkspaceEdit.DailyAlert(limit)) }
-                                    } else null,
-                                    saveScope = workspace.mutationScope,
-                                    onBudgetSaveFailure = workspace::reportBudgetSaveError,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
+                            UsageScreen(
+                                usageState,
+                                nowMs,
+                                refreshUsageAndHost,
+                                onBack = { showBudgetDetail = false },
+                                onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Usage),
+                                onBudget = if (activeHost != null && allowEdit && !homeState.authExpired && !usageOffline) {
+                                    { limit -> workspace.apply(activeHost, com.agentflow.mobile.domain.repository.WorkspaceEdit.DailyAlert(limit)) }
+                                } else null,
+                                saveScope = workspace.mutationScope,
+                                onBudgetSaveFailure = workspace::reportBudgetSaveError,
+                                isUnpaired = activeHost == null,
+                                authExpired = homeState.authExpired,
+                                isOffline = usageOffline,
+                                onOpenPairing = { push(AppDestination.Pairing) },
+                            )
                         } else {
                             usageStateHolder.SaveableStateProvider("usage-sheet") {
                                 com.agentflow.mobile.ui.components.NaraUsageSheet(
@@ -2859,7 +2854,7 @@ fun AgentFlowAppShell(
                                     nowEpochMs = nowMs,
                                     isRefreshing = usageRefreshing,
                                     refreshError = usageRefreshError,
-                                    isOffline = !homeState.authExpired && (homeState.isHostOffline || homeState.connectionLost),
+                                    isOffline = usageOffline,
                                     authExpired = homeState.authExpired,
                                     onOpenPairing = { push(AppDestination.Pairing) },
                                     onRefresh = refreshUsageAndHost,

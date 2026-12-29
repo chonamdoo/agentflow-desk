@@ -11,6 +11,7 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -63,7 +64,9 @@ class RoomWorkspaceFooterRealServerE2eTest {
             completeInitialPairing()
             logSafeScreen("after_pairing_home")
 
-            waitForText("홈", timeoutMs = 20_000L)
+            composeRule.waitUntil(timeoutMillis = 20_000L) {
+                composeRule.onAllNodes(hasContentDescription("대화")).fetchSemanticsNodes().isNotEmpty()
+            }
             composeRule.openBotsFromDrawer()
             composeRule.waitForIdle()
 
@@ -77,7 +80,7 @@ class RoomWorkspaceFooterRealServerE2eTest {
             composeRule.onAllNodesWithTag("room-workspace-footer").assertCountEquals(0)
             Log.i("RoomFooterE2E", "stage=hidden_room_verified room=$hiddenRoomName")
 
-            composeRule.onAllNodesWithText("봇").onFirst().performClick()
+            composeRule.onAllNodesWithContentDescription("봇").onFirst().performClick()
             composeRule.waitForIdle()
 
             openRoomFromBotsTab(visibleRoomName)
