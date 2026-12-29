@@ -147,6 +147,35 @@ export const ExternalBotsCapabilitiesSchema = z.strictObject({
 });
 export type ExternalBotsCapabilities = z.infer<typeof ExternalBotsCapabilitiesSchema>;
 
+export const REMOTE_RELAY_CONNECTION_STATES = [
+  "disabled",
+  "blocked_host_mode",
+  "connecting",
+  "connected",
+  "reconnecting",
+  "rejected",
+  "stopped",
+] as const;
+export const RemoteRelayConnectionStateSchema = z.enum(REMOTE_RELAY_CONNECTION_STATES);
+export type RemoteRelayConnectionState = z.infer<typeof RemoteRelayConnectionStateSchema>;
+
+export const REMOTE_RELAY_DEFAULT_SCOPE = "mobile:readonly" as const;
+
+export const RemoteRelayCapabilitiesSchema = z.strictObject({
+  enabled: z.boolean(),
+  connected: z.boolean(),
+  state: RemoteRelayConnectionStateSchema,
+  defaultScope: z.literal(REMOTE_RELAY_DEFAULT_SCOPE),
+  readOnlyDefault: z.boolean(),
+  optInDefaultOff: z.boolean(),
+  requiresVerifiedSession: z.boolean(),
+  activeSessions: z.number().int().nonnegative(),
+  supportsHostMode: z.boolean(),
+  krOnly: z.boolean(),
+  lastErrorCode: z.string().min(1).optional(),
+});
+export type RemoteRelayCapabilities = z.infer<typeof RemoteRelayCapabilitiesSchema>;
+
 export const ConnectionsCapabilitiesResponseSchema = z.strictObject({
   channels: z
     .array(ChannelCapabilitiesSchema)
@@ -161,6 +190,7 @@ export const ConnectionsCapabilitiesResponseSchema = z.strictObject({
     }),
   mcp: McpConnectionsCapabilitiesSchema,
   externalBots: ExternalBotsCapabilitiesSchema,
+  remoteRelay: RemoteRelayCapabilitiesSchema.optional(),
 });
 export type ConnectionsCapabilitiesResponse = z.infer<typeof ConnectionsCapabilitiesResponseSchema>;
 
