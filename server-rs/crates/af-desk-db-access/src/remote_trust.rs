@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use af_protocol::hybrid_worker::{
     CloudWebTaskLease, FixedCloudExecutor, FixedMacExecutor, HybridWorkerError,
-    OwnerApprovedCloudPlan, OwnerApprovedPlan, WorkerTaskLease,
+    OwnerApprovedCloudPlan, OwnerApprovedPlan, WorkerTaskLease, validate_evidence_budgets,
 };
 use af_protocol::remote::{
     ApprovedDeviceRecord, KeyProtectionLevel, REMOTE_MAX_PROJECT_IDS, REMOTE_MAX_SCOPE_LEN,
@@ -294,6 +294,59 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
                 "ALTER TABLE remote_work_leases ADD COLUMN owned_paths_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(owned_paths_json) AND json_type(owned_paths_json) = 'array');",
             )?;
         }
+        let tickets_ddl: Option<String> = tx
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'remote_resumption_tickets'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if tickets_ddl.is_some_and(|ddl| !ddl.contains("'cloud_web_check'")) {
+            tx.execute_batch(
+                "CREATE TABLE remote_resumption_tickets_new (
+                    host_id TEXT NOT NULL,
+                    ticket_id_sha256 TEXT NOT NULL CHECK (
+                        length(ticket_id_sha256) = 64 AND ticket_id_sha256 NOT GLOB '*[^0-9a-f]*'
+                    ),
+                    host_key_epoch INTEGER NOT NULL CHECK (host_key_epoch >= 1),
+                    device_id TEXT NOT NULL,
+                    device_key_epoch INTEGER NOT NULL CHECK (device_key_epoch >= 1),
+                    permission_epoch INTEGER NOT NULL CHECK (permission_epoch >= 1),
+                    role TEXT NOT NULL CHECK (
+                        role IN (
+                            'mobile_readonly',
+                            'mobile_standard',
+                            'desktop_attach',
+                            'qa_node',
+                            'worker_build',
+                            'cloud_web_check'
+                        )
+                    ),
+                    issued_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > issued_at_ms),
+                    state TEXT NOT NULL CHECK (state IN ('issued', 'consumed', 'revoked')),
+                    consumed_at_ms INTEGER,
+                    revoked_at_ms INTEGER,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (host_id, ticket_id_sha256),
+                    FOREIGN KEY (host_id, device_id) REFERENCES remote_device_permissions(host_id, device_id) ON DELETE RESTRICT
+                );
+                INSERT INTO remote_resumption_tickets_new(
+                    host_id, ticket_id_sha256, host_key_epoch, device_id, device_key_epoch,
+                    permission_epoch, role, issued_at_ms, expires_at_ms, state,
+                    consumed_at_ms, revoked_at_ms, updated_at_ms
+                )
+                SELECT
+                    host_id, ticket_id_sha256, host_key_epoch, device_id, device_key_epoch,
+                    permission_epoch, role, issued_at_ms, expires_at_ms, state,
+                    consumed_at_ms, revoked_at_ms, updated_at_ms
+                FROM remote_resumption_tickets;
+                DROP TABLE remote_resumption_tickets;
+                ALTER TABLE remote_resumption_tickets_new RENAME TO remote_resumption_tickets;
+                CREATE INDEX IF NOT EXISTS idx_remote_resumption_tickets_device_state
+                    ON remote_resumption_tickets(host_id, device_id, state);",
+            )?;
+        }
         Ok(())
     })
 }
@@ -354,12 +407,16 @@ pub struct RecordRemoteWorkLeaseEvidenceInput<'a> {
     pub coordinator_host_id: &'a str,
     pub auth_session_id: &'a str,
     pub node_id: &'a str,
+    pub node_key_epoch: u64,
     pub artifact_rel_path: &'a str,
     pub file_bytes: u64,
     pub file_sha256: &'a str,
     pub chunk_count: u32,
     pub commit_sha: &'a str,
     pub bundle_sha256: &'a str,
+    pub reservation_job_used_bytes: u64,
+    pub reservation_total_used_bytes: u64,
+    pub available_free_bytes: u64,
     pub recorded_at_ms: u64,
 }
 
@@ -3381,16 +3438,126 @@ impl crate::AccessDb<'_> {
         &self,
         input: RecordRemoteWorkLeaseEvidenceInput<'_>,
     ) -> Result<RemoteWorkLeaseEvidenceRow, DbError> {
+        let recorded_at_ms = input.recorded_at_ms;
+        self.record_remote_work_lease_evidence_with_clock(input, || recorded_at_ms)
+    }
+
+    pub fn record_remote_work_lease_evidence_with_clock(
+        &self,
+        input: RecordRemoteWorkLeaseEvidenceInput<'_>,
+        now_fn: impl FnOnce() -> u64,
+    ) -> Result<RemoteWorkLeaseEvidenceRow, DbError> {
         validate_id(input.host_id, "hostId")?;
         validate_id(input.lease_id, "leaseId")?;
         validate_id(input.upload_id, "uploadId")?;
+        validate_id(input.node_id, "nodeId")?;
         validate_sha256_lower(input.file_sha256, "fileSha256")?;
         validate_sha256_lower(input.bundle_sha256, "bundleSha256")?;
         let file_bytes_i = to_i64(input.file_bytes, "fileBytes")?;
         let chunk_count_i = i64::from(input.chunk_count);
-        let recorded_i = to_i64(input.recorded_at_ms, "recordedAtMs")?;
-        self.with_conn(|conn| {
+        let outcome: Result<RemoteWorkLeaseEvidenceRow, DbError> = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let now_ms = now_fn();
+                let now_i = to_i64(now_ms, "nowMs")?;
+                let device = get_device_on_conn(tx, input.host_id, input.node_id)?
+                    .ok_or_else(|| not_found("device_not_found", "Worker node not found"))?;
+                if device.revoked_at_ms.is_some() {
+                    return Err(forbidden(
+                        "device_revoked",
+                        "Remote device has been revoked",
+                    ));
+                }
+                if device.device_key_epoch != input.node_key_epoch {
+                    return Err(forbidden(
+                        "device_epoch_mismatch",
+                        "Remote device key epoch does not match current epoch",
+                    ));
+                }
+                let lease = get_lease_on_conn(tx, input.host_id, input.lease_id)?
+                    .ok_or_else(|| not_found("lease_not_found", "Work lease not found"))?;
+                if lease.target_node_id != input.node_id {
+                    return Err(forbidden(
+                        "lease_node_mismatch",
+                        "Work lease is assigned to a different node",
+                    ));
+                }
+                if lease.commit_sha != input.commit_sha {
+                    return Err(forbidden(
+                        "commit_sha_mismatch",
+                        "Evidence commitSha does not match approved lease commitSha",
+                    ));
+                }
+                if lease.bundle_sha256 != input.bundle_sha256 {
+                    return Err(forbidden(
+                        "bundle_sha_mismatch",
+                        "Evidence bundleSha256 does not match approved lease bundleSha256",
+                    ));
+                }
+                if !matches!(lease.state.as_str(), "leased" | "running") {
+                    return Err(conflict(
+                        "stale_lease",
+                        format!("Cannot record evidence for lease in state {}", lease.state),
+                    ));
+                }
+                if device.expires_at_ms.is_some_and(|exp| now_ms >= exp) {
+                    let _ = invalidate_active_lease_on_conn(
+                        tx,
+                        &lease,
+                        "device_expired",
+                        input.node_id,
+                        now_ms,
+                    )?;
+                    return Ok(Err(gone(
+                        "device_expired",
+                        "Remote device approval has expired",
+                    )));
+                }
+                if lease.stop_requested {
+                    let _ = invalidate_active_lease_on_conn(
+                        tx,
+                        &lease,
+                        "stop_requested",
+                        input.node_id,
+                        now_ms,
+                    )?;
+                    return Ok(Err(conflict(
+                        "stop_requested",
+                        "Evidence rejected because stop was requested for this lease",
+                    )));
+                }
+                if now_ms >= lease.expires_at_ms {
+                    let _ = transition_expired_lease_on_conn(
+                        tx,
+                        &lease,
+                        "lease_expired",
+                        input.node_id,
+                        now_ms,
+                    )?;
+                    return Ok(Err(conflict(
+                        "lease_expired",
+                        "Work lease expired before evidence upload",
+                    )));
+                }
+                let plan_row = get_plan_on_conn(tx, input.host_id, &lease.plan_id)?
+                    .ok_or_else(|| not_found("plan_not_found", "Approved plan not found"))?;
+                if let Err(err) = verify_row_lease_authority_on_conn(
+                    tx,
+                    input.host_id,
+                    &lease,
+                    &plan_row.project_id,
+                    &lease.session_id,
+                    Some(input.node_key_epoch),
+                    now_ms,
+                ) {
+                    let _ = invalidate_active_lease_on_conn(
+                        tx,
+                        &lease,
+                        "authority_revoked",
+                        input.node_id,
+                        now_ms,
+                    )?;
+                    return Ok(Err(err));
+                }
                 if let Some(prev) = tx
                     .query_row(
                         "SELECT host_id, lease_id, upload_id, coordinator_host_id, auth_session_id,
@@ -3408,27 +3575,63 @@ impl crate::AccessDb<'_> {
                         && prev.file_bytes == input.file_bytes
                         && prev.node_id == input.node_id
                     {
-                        return Ok(prev);
+                        return Ok(Ok(prev));
                     }
-                    return Err(conflict(
+                    return Ok(Err(conflict(
                         "evidence_upload_conflict",
                         "Evidence uploadId already recorded with different metadata.",
-                    ));
+                    )));
                 }
-                if let Some(prev_sha) = tx
+                if let Some(prev) = tx
                     .query_row(
-                        "SELECT file_sha256 FROM remote_work_lease_evidence
+                        "SELECT host_id, lease_id, upload_id, coordinator_host_id, auth_session_id,
+                                node_id, artifact_rel_path, file_bytes, file_sha256, chunk_count,
+                                commit_sha, bundle_sha256, recorded_at_ms
+                         FROM remote_work_lease_evidence
                          WHERE host_id = ?1 AND lease_id = ?2 AND artifact_rel_path = ?3 LIMIT 1",
                         params![input.host_id, input.lease_id, input.artifact_rel_path],
-                        |r| r.get::<_, String>(0),
+                        map_lease_evidence_row,
                     )
                     .optional()?
-                    && prev_sha != input.file_sha256
                 {
-                    return Err(conflict(
+                    if prev.file_sha256 == input.file_sha256
+                        && prev.file_bytes == input.file_bytes
+                        && prev.node_id == input.node_id
+                    {
+                        return Ok(Ok(prev));
+                    }
+                    return Ok(Err(conflict(
                         "artifact_conflict",
                         "Evidence path already recorded with a different digest.",
-                    ));
+                    )));
+                }
+                let job_used: i64 = tx.query_row(
+                    "SELECT COALESCE(SUM(file_bytes), 0) FROM remote_work_lease_evidence
+                     WHERE host_id = ?1 AND lease_id = ?2",
+                    params![input.host_id, input.lease_id],
+                    |r| r.get(0),
+                )?;
+                let total_active: i64 = tx.query_row(
+                    "SELECT COALESCE(SUM(e.file_bytes), 0)
+                     FROM remote_work_lease_evidence e
+                     INNER JOIN remote_work_leases l
+                       ON l.host_id = e.host_id AND l.lease_id = e.lease_id
+                     WHERE e.host_id = ?1
+                       AND l.state IN ('leased', 'running')
+                       AND l.expires_at_ms > ?2",
+                    params![input.host_id, now_i],
+                    |r| r.get(0),
+                )?;
+                if let Err(err) = validate_evidence_budgets(
+                    input.file_bytes,
+                    from_i64(job_used).max(input.reservation_job_used_bytes),
+                    from_i64(total_active).max(input.reservation_total_used_bytes),
+                    input.available_free_bytes,
+                ) {
+                    return Ok(Err(DbError::InsufficientStorage {
+                        code: "evidence_budget_exceeded",
+                        message: err.to_string(),
+                    }));
                 }
                 tx.execute(
                     "INSERT INTO remote_work_lease_evidence(
@@ -3449,10 +3652,10 @@ impl crate::AccessDb<'_> {
                         chunk_count_i,
                         input.commit_sha,
                         input.bundle_sha256,
-                        recorded_i,
+                        now_i,
                     ],
                 )?;
-                tx.query_row(
+                let row = tx.query_row(
                     "SELECT host_id, lease_id, upload_id, coordinator_host_id, auth_session_id,
                             node_id, artifact_rel_path, file_bytes, file_sha256, chunk_count,
                             commit_sha, bundle_sha256, recorded_at_ms
@@ -3460,10 +3663,11 @@ impl crate::AccessDb<'_> {
                      WHERE host_id = ?1 AND lease_id = ?2 AND upload_id = ?3 LIMIT 1",
                     params![input.host_id, input.lease_id, input.upload_id],
                     map_lease_evidence_row,
-                )
-                .map_err(DbError::from)
+                )?;
+                Ok(Ok(row))
             })
-        })
+        })?;
+        outcome
     }
 
     pub fn list_remote_work_lease_evidence(
@@ -3644,12 +3848,26 @@ impl crate::AccessDb<'_> {
         node_key_epoch: u64,
         now_ms: u64,
     ) -> Result<RemoteWorkLeaseRow, DbError> {
+        self.start_remote_work_lease_with_clock(host_id, lease_id, node_id, node_key_epoch, || {
+            now_ms
+        })
+    }
+
+    pub fn start_remote_work_lease_with_clock(
+        &self,
+        host_id: &str,
+        lease_id: &str,
+        node_id: &str,
+        node_key_epoch: u64,
+        now_fn: impl FnOnce() -> u64,
+    ) -> Result<RemoteWorkLeaseRow, DbError> {
         validate_id(host_id, "hostId")?;
         validate_id(lease_id, "leaseId")?;
         validate_id(node_id, "nodeId")?;
-        let now_i = to_i64(now_ms, "nowMs")?;
         let outcome: Result<RemoteWorkLeaseRow, DbError> = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let now_ms = now_fn();
+                let now_i = to_i64(now_ms, "nowMs")?;
                 let device = get_device_on_conn(tx, host_id, node_id)?
                     .ok_or_else(|| not_found("device_not_found", "Worker node not found"))?;
                 if device.revoked_at_ms.is_some() {
@@ -3778,6 +3996,15 @@ impl crate::AccessDb<'_> {
         &self,
         input: SubmitRemoteWorkLeaseResultInput<'_>,
     ) -> Result<SubmitRemoteWorkLeaseResultOutcome, DbError> {
+        let now_ms = input.now_ms;
+        self.submit_remote_work_lease_result_with_clock(input, || now_ms)
+    }
+
+    pub fn submit_remote_work_lease_result_with_clock(
+        &self,
+        input: SubmitRemoteWorkLeaseResultInput<'_>,
+        now_fn: impl FnOnce() -> u64,
+    ) -> Result<SubmitRemoteWorkLeaseResultOutcome, DbError> {
         validate_id(input.host_id, "hostId")?;
         validate_id(input.lease_id, "leaseId")?;
         validate_id(input.expected_session_id, "sessionId")?;
@@ -3790,11 +4017,12 @@ impl crate::AccessDb<'_> {
                 "Remote work lease result cannot assert run.done",
             ));
         }
-        let now_i = to_i64(input.now_ms, "nowMs")?;
         let passed_i = i64::from(input.passed);
         let outcome: Result<SubmitRemoteWorkLeaseResultOutcome, DbError> =
             self.with_conn(|conn| {
                 with_write_tx(conn, |tx| {
+                    let now_ms = now_fn();
+                    let now_i = to_i64(now_ms, "nowMs")?;
                     let device = get_device_on_conn(tx, input.host_id, input.node_id)?
                         .ok_or_else(|| not_found("device_not_found", "Worker node not found"))?;
                     if device.revoked_at_ms.is_some() {
@@ -3823,14 +4051,14 @@ impl crate::AccessDb<'_> {
                             "Work lease does not belong to the expected origin session",
                         ));
                     }
-                    if device.expires_at_ms.is_some_and(|exp| input.now_ms >= exp) {
+                    if device.expires_at_ms.is_some_and(|exp| now_ms >= exp) {
                         if matches!(lease.state.as_str(), "leased" | "running") {
                             let _ = invalidate_active_lease_on_conn(
                                 tx,
                                 &lease,
                                 "device_expired",
                                 input.node_id,
-                                input.now_ms,
+                                now_ms,
                             )?;
                             insert_lease_response_ignore_on_conn(
                                 tx,
@@ -3857,7 +4085,7 @@ impl crate::AccessDb<'_> {
                                 &lease,
                                 "stop_requested",
                                 input.node_id,
-                                input.now_ms,
+                                now_ms,
                             )?;
                             insert_lease_response_ignore_on_conn(
                                 tx,
@@ -3876,13 +4104,13 @@ impl crate::AccessDb<'_> {
                                 "Result rejected because stop was requested for this lease",
                             )));
                         }
-                        if input.now_ms >= lease.expires_at_ms {
+                        if now_ms >= lease.expires_at_ms {
                             let _ = transition_expired_lease_on_conn(
                                 tx,
                                 &lease,
                                 "lease_expired",
                                 input.node_id,
-                                input.now_ms,
+                                now_ms,
                             )?;
                             insert_lease_response_ignore_on_conn(
                                 tx,
@@ -3910,14 +4138,14 @@ impl crate::AccessDb<'_> {
                             &plan_row.project_id,
                             &lease.session_id,
                             Some(input.node_key_epoch),
-                            input.now_ms,
+                            now_ms,
                         ) {
                             let _ = invalidate_active_lease_on_conn(
                                 tx,
                                 &lease,
                                 "authority_revoked",
                                 input.node_id,
-                                input.now_ms,
+                                now_ms,
                             )?;
                             insert_lease_response_ignore_on_conn(
                                 tx,
@@ -4074,7 +4302,7 @@ impl crate::AccessDb<'_> {
                             actor: input.node_id,
                             response_id: Some(input.response_id),
                             result_sha256: Some(input.result_sha256),
-                            occurred_at_ms: input.now_ms,
+                            occurred_at_ms: now_ms,
                         },
                     )?;
                     let updated = get_lease_on_conn(tx, input.host_id, input.lease_id)?

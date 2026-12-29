@@ -2550,3 +2550,338 @@ async fn remote_work_evidence_budget_release_and_auto_sweep() {
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn remote_work_r2_idempotent_reissue_cross_lane_403_and_atomic_evidence() {
+    let (root, server) = spawn_isolated_server("r2-fixes").await;
+    let state = server.state();
+    let port = state.auth.port;
+    let db = state.db.as_ref().expect("db");
+    seed_session(&state, SESSION_ID, PROJECT_ID);
+
+    let start = now_ms();
+    let mut cluster = RemoteWorkTestCluster::setup(db, HOST_ID, PROJECT_ID, start);
+    let qa_sess = cluster.qa_session.clone();
+    let cloud_sess = cluster.cloud_session.clone();
+    let qa_node_id = cluster.qa_node_id.clone();
+    let cloud_node_id = cluster.cloud_node_id.clone();
+    let owner_device_id = cluster.owner_device_id.clone();
+
+    let enabled_hub = std::mem::replace(
+        &mut cluster.hub,
+        af_desk_server::encrypted_remote_ingress::EncryptedRemoteSessionHub::disabled(HOST_ID, 1)
+            .unwrap(),
+    );
+    *state.encrypted_remote_hub.lock().unwrap() = enabled_hub;
+
+    let mut qa_caps = SignedWorkerCapabilities {
+        worker_node_id: qa_node_id.clone(),
+        host_key_epoch: 1,
+        role: WorkerNodeRole::MacQaNode,
+        capabilities: vec![WorkerCapabilityTag::IosSimulator],
+        allowed_executors: vec![FixedMacExecutor::IosSimulatorQa],
+        issued_at_ms: start.saturating_sub(1_000),
+        expires_at_ms: start.saturating_add(120_000),
+        signature: RedactedBytes(vec![0u8; af_protocol::REMOTE_P256_SIG_LEN]),
+    };
+    cluster.sign_qa_caps(&mut qa_caps);
+    let (status, _) = remote_http(
+        &state,
+        &qa_sess,
+        Method::POST,
+        "/api/qa-node/capabilities",
+        Some(&serde_json::to_value(&qa_caps).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut cloud_caps = SignedCloudCapabilities {
+        worker_node_id: cloud_node_id.clone(),
+        host_key_epoch: 1,
+        role: WorkerNodeRole::CloudSandbox,
+        capabilities: vec![WorkerCapabilityTag::WebE2e],
+        allowed_executors: vec![FixedCloudExecutor::CloudWebE2e],
+        issued_at_ms: start.saturating_sub(1_000),
+        expires_at_ms: start.saturating_add(120_000),
+        signature: RedactedBytes(vec![0u8; af_protocol::REMOTE_P256_SIG_LEN]),
+    };
+    cluster.sign_cloud_caps(&mut cloud_caps);
+    let (status, _) = remote_http(
+        &state,
+        &cloud_sess,
+        Method::POST,
+        "/api/cloud-web/capabilities",
+        Some(&serde_json::to_value(&cloud_caps).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut mac_plan = make_plan(&owner_device_id, start, "plan-r2-mac");
+    cluster.sign_plan(&mut mac_plan);
+    let mut mac_lease = make_lease(LeaseSpec {
+        lease_id: "lease-r2-idem-mac",
+        target_node_id: &qa_node_id,
+        request_id: "req-r2-idem-mac",
+        platform: "ios",
+        attempt: 1,
+        plan_id: "plan-r2-mac",
+        slice_id: "slice-r2-idem-mac",
+        executor: FixedMacExecutor::IosSimulatorQa,
+        issued_at_ms: start.saturating_sub(500),
+        expires_at_ms: start.saturating_add(60_000),
+    });
+    cluster.sign_lease(&mut mac_lease);
+    let mac_req = json!({
+        "projectId": PROJECT_ID,
+        "sessionId": SESSION_ID,
+        "plan": mac_plan,
+        "lease": mac_lease,
+        "ownedPaths": ["src/r2-idem/**"],
+        "requiredCapabilities": ["ios_simulator"],
+    });
+    let (status, body1) = owner_http(port, "POST", "/api/remote-work/leases", Some(&mac_req)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body2) = owner_http(port, "POST", "/api/remote-work/leases", Some(&mac_req)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body1["lease"]["leaseId"], body2["lease"]["leaseId"]);
+
+    let mut cloud_plan = OwnerApprovedCloudPlan {
+        plan_id: "plan-r2-cloud".to_owned(),
+        project_id: PROJECT_ID.to_owned(),
+        plan_sha: PLAN_SHA.to_owned(),
+        estop_epoch: 0,
+        allowed_executors: vec![FixedCloudExecutor::CloudWebE2e],
+        allowed_commit_sha: COMMIT_SHA.to_owned(),
+        owner_device_id: owner_device_id.clone(),
+        owner_key_epoch: 1,
+        issued_at_ms: start.saturating_sub(1_000),
+        expires_at_ms: start.saturating_add(120_000),
+        signature: RedactedBytes(vec![0u8; af_protocol::REMOTE_P256_SIG_LEN]),
+    };
+    cluster.sign_cloud_plan(&mut cloud_plan);
+    let mut cloud_lease = CloudWebTaskLease {
+        lease_id: "lease-r2-idem-cloud".to_owned(),
+        coordinator_host_id: HOST_ID.to_owned(),
+        coordinator_key_epoch: 1,
+        target_node_id: cloud_node_id.clone(),
+        request_id: "req-r2-idem-cloud".to_owned(),
+        platform: "web".to_owned(),
+        attempt: 1,
+        plan_id: "plan-r2-cloud".to_owned(),
+        plan_sha: PLAN_SHA.to_owned(),
+        slice_id: "slice-r2-idem-cloud".to_owned(),
+        executor: FixedCloudExecutor::CloudWebE2e,
+        commit_sha: COMMIT_SHA.to_owned(),
+        bundle_sha256: BUNDLE_SHA.to_owned(),
+        bundle_max_bytes: 4096,
+        issued_at_ms: start.saturating_sub(500),
+        expires_at_ms: start.saturating_add(60_000),
+        pm_host_signature: RedactedBytes(vec![0u8; af_protocol::REMOTE_P256_SIG_LEN]),
+    };
+    cluster.sign_cloud_lease(&mut cloud_lease);
+    let cloud_req = json!({
+        "projectId": PROJECT_ID,
+        "sessionId": SESSION_ID,
+        "plan": cloud_plan,
+        "lease": cloud_lease,
+        "ownedPaths": ["app/r2-idem/**"],
+        "requiredCapabilities": ["web_e2e"],
+    });
+    let (status, cbody1) = owner_http(
+        port,
+        "POST",
+        "/api/remote-work/cloud-leases",
+        Some(&cloud_req),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, cbody2) = owner_http(
+        port,
+        "POST",
+        "/api/remote-work/cloud-leases",
+        Some(&cloud_req),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(cbody1["lease"]["leaseId"], cbody2["lease"]["leaseId"]);
+
+    let mut cross_cloud_lease = cloud_lease.clone();
+    cross_cloud_lease.lease_id = "lease-cross-mac-plan".to_owned();
+    cross_cloud_lease.plan_id = "plan-r2-mac".to_owned();
+    cross_cloud_lease.request_id = "req-cross-mac-plan".to_owned();
+    cross_cloud_lease.slice_id = "slice-cross-mac-plan".to_owned();
+    cluster.sign_cloud_lease(&mut cross_cloud_lease);
+    let (status, body) = owner_http(
+        port,
+        "POST",
+        "/api/remote-work/cloud-leases",
+        Some(&json!({
+            "projectId": PROJECT_ID,
+            "sessionId": SESSION_ID,
+            "lease": cross_cloud_lease,
+            "ownedPaths": ["app/cross/**"],
+            "requiredCapabilities": ["web_e2e"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "dual_signature_rejected");
+
+    let mut cross_mac_lease = mac_lease.clone();
+    cross_mac_lease.lease_id = "lease-cross-cloud-plan".to_owned();
+    cross_mac_lease.plan_id = "plan-r2-cloud".to_owned();
+    cross_mac_lease.request_id = "req-cross-cloud-plan".to_owned();
+    cross_mac_lease.slice_id = "slice-cross-cloud-plan".to_owned();
+    cluster.sign_lease(&mut cross_mac_lease);
+    let (status, body) = owner_http(
+        port,
+        "POST",
+        "/api/remote-work/leases",
+        Some(&json!({
+            "projectId": PROJECT_ID,
+            "sessionId": SESSION_ID,
+            "lease": cross_mac_lease,
+            "ownedPaths": ["src/cross/**"],
+            "requiredCapabilities": ["ios_simulator"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "dual_signature_rejected");
+
+    let make_ev_payload = |upload_id: &str, rel_path: &str, file_bytes: u64, sha: &str| {
+        let resv = EvidenceUploadReservation {
+            upload_id: upload_id.to_owned(),
+            lease_id: "lease-r2-idem-mac".to_owned(),
+            coordinator_host_id: HOST_ID.to_owned(),
+            auth_session_id: qa_sess.connection_id().to_owned(),
+            node_id: qa_node_id.clone(),
+            artifact_rel_path: rel_path.to_owned(),
+            file_bytes,
+            job_used_bytes: 0,
+            total_used_bytes: 0,
+            available_free_bytes: HYBRID_EVIDENCE_MIN_FREE_BYTES + 1024,
+        };
+        let ch = ChunkedEvidenceHeader {
+            upload_id: upload_id.to_owned(),
+            lease_id: "lease-r2-idem-mac".to_owned(),
+            coordinator_host_id: HOST_ID.to_owned(),
+            auth_session_id: qa_sess.connection_id().to_owned(),
+            node_id: qa_node_id.clone(),
+            artifact_rel_path: rel_path.to_owned(),
+            total_file_bytes: file_bytes,
+            chunk_index: 0,
+            total_chunks: 1,
+            chunk_bytes: file_bytes as u32,
+            chunk_sha256: sha.to_owned(),
+            file_sha256: sha.to_owned(),
+        };
+        json!({ "reservation": resv, "chunkHeader": ch })
+    };
+
+    let (status, ev1) = remote_http(
+        &state,
+        &qa_sess,
+        Method::POST,
+        "/api/qa-node/leases/lease-r2-idem-mac/evidence",
+        Some(&make_ev_payload("u-dup-1", "shot.png", 100, EVIDENCE_SHA)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, ev2) = remote_http(
+        &state,
+        &qa_sess,
+        Method::POST,
+        "/api/qa-node/leases/lease-r2-idem-mac/evidence",
+        Some(&make_ev_payload("u-dup-2", "shot.png", 100, EVIDENCE_SHA)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ev1["evidence"]["uploadId"], ev2["evidence"]["uploadId"]);
+
+    let (status, _) = remote_http(
+        &state,
+        &qa_sess,
+        Method::POST,
+        "/api/qa-node/leases/lease-r2-idem-mac/evidence",
+        Some(&make_ev_payload("u-dup-3", "shot.png", 100, RESULT_SHA_2)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let seed_limit = af_protocol::hybrid_worker::HYBRID_EVIDENCE_MAX_JOB_BYTES - 150;
+    db.with_conn(|conn| {
+        conn.execute(
+            &format!(
+                "UPDATE remote_work_lease_evidence SET file_bytes = {seed_limit}
+                 WHERE host_id = ?1 AND lease_id = 'lease-r2-idem-mac' AND upload_id = 'u-dup-1'"
+            ),
+            [HOST_ID],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let p_a = make_ev_payload("u-race-a", "race-a.bin", 100, EVIDENCE_SHA);
+    let p_b = make_ev_payload("u-race-b", "race-b.bin", 100, RESULT_SHA_2);
+    let (res_a, res_b) = tokio::join!(
+        remote_http(
+            &state,
+            &qa_sess,
+            Method::POST,
+            "/api/qa-node/leases/lease-r2-idem-mac/evidence",
+            Some(&p_a),
+        ),
+        remote_http(
+            &state,
+            &qa_sess,
+            Method::POST,
+            "/api/qa-node/leases/lease-r2-idem-mac/evidence",
+            Some(&p_b),
+        ),
+    );
+    let mut statuses = [res_a.0, res_b.0];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::INSUFFICIENT_STORAGE],
+        "responses: a={:?}, b={:?}",
+        res_a,
+        res_b
+    );
+
+    let (status, _) = remote_http(
+        &state,
+        &qa_sess,
+        Method::POST,
+        "/api/qa-node/leases/lease-r2-idem-mac/ack",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = owner_http(
+        port,
+        "POST",
+        "/api/remote-work/leases/lease-r2-idem-mac/stop",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, stopped_ev) = remote_http(
+        &state,
+        &qa_sess,
+        Method::POST,
+        "/api/qa-node/leases/lease-r2-idem-mac/evidence",
+        Some(&make_ev_payload(
+            "u-after-stop",
+            "stop.bin",
+            64,
+            EVIDENCE_SHA,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stopped_ev["error"]["code"], "stop_requested");
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

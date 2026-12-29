@@ -259,6 +259,14 @@ impl DeskDb {
         AccessDb(&self.handle).record_remote_work_lease_evidence(input)
     }
 
+    pub fn record_remote_work_lease_evidence_with_clock(
+        &self,
+        input: RecordRemoteWorkLeaseEvidenceInput<'_>,
+        now_fn: impl FnOnce() -> u64,
+    ) -> Result<RemoteWorkLeaseEvidenceRow, crate::DbError> {
+        AccessDb(&self.handle).record_remote_work_lease_evidence_with_clock(input, now_fn)
+    }
+
     pub fn list_remote_work_lease_evidence(
         &self,
         host_id: &str,
@@ -353,11 +361,36 @@ impl DeskDb {
         )
     }
 
+    pub fn start_remote_work_lease_with_clock(
+        &self,
+        host_id: &str,
+        lease_id: &str,
+        node_id: &str,
+        node_key_epoch: u64,
+        now_fn: impl FnOnce() -> u64,
+    ) -> Result<RemoteWorkLeaseRow, crate::DbError> {
+        AccessDb(&self.handle).start_remote_work_lease_with_clock(
+            host_id,
+            lease_id,
+            node_id,
+            node_key_epoch,
+            now_fn,
+        )
+    }
+
     pub fn submit_remote_work_lease_result(
         &self,
         input: SubmitRemoteWorkLeaseResultInput<'_>,
     ) -> Result<SubmitRemoteWorkLeaseResultOutcome, crate::DbError> {
         AccessDb(&self.handle).submit_remote_work_lease_result(input)
+    }
+
+    pub fn submit_remote_work_lease_result_with_clock(
+        &self,
+        input: SubmitRemoteWorkLeaseResultInput<'_>,
+        now_fn: impl FnOnce() -> u64,
+    ) -> Result<SubmitRemoteWorkLeaseResultOutcome, crate::DbError> {
+        AccessDb(&self.handle).submit_remote_work_lease_result_with_clock(input, now_fn)
     }
 
     pub fn request_remote_work_lease_stop(

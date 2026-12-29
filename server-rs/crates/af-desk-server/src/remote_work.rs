@@ -11,7 +11,7 @@ use af_protocol::hybrid_worker::{
     ChunkedEvidenceHeader, CloudWebTaskLease, EvidenceUploadReservation, HYBRID_QA_IS_AF_RUN_DONE,
     OwnerApprovedCloudPlan, OwnerApprovedPlan, SignedCloudCapabilities, SignedWorkerCapabilities,
     WorkerCapabilityTag, WorkerTaskLease, parse_qa_completion_payload_strict,
-    validate_evidence_budgets, validate_lower_sha256,
+    validate_lower_sha256,
 };
 use af_protocol::validate_remote_identifier;
 use bytes::Bytes;
@@ -116,6 +116,10 @@ fn db_err_to_triple(err: DbError) -> ErrTriple {
         DbError::Conflict { code, message } => (StatusCode::CONFLICT, code, message),
         DbError::Forbidden { code, message } => (StatusCode::FORBIDDEN, code, message),
         DbError::InvalidInput { code, message } => (StatusCode::BAD_REQUEST, code, message),
+        DbError::Gone { code, message } => (StatusCode::GONE, code, message),
+        DbError::InsufficientStorage { code, message } => {
+            (StatusCode::INSUFFICIENT_STORAGE, code, message)
+        }
         other => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "db_error",
@@ -208,7 +212,7 @@ fn classify_handshake_error(msg: &str) -> (StatusCode, &'static str) {
         || msg.contains("host_key_epoch_mismatch")
         || msg.contains("executor_not_allowed_for_scope")
         || msg.contains("node_scope_not_executable")
-        || msg.contains("plan_lane_mismatch")
+        || msg.contains("executor_lane_mismatch")
     {
         (StatusCode::FORBIDDEN, "dual_signature_rejected")
     } else {
@@ -354,6 +358,7 @@ fn check_db_scope_conflicts(
     db: &af_desk_db::DeskDb,
     host_id: &str,
     project_id: &str,
+    candidate_lease_id: &str,
     candidate_paths: &[String],
     now_ms: u64,
 ) -> Result<(), ErrTriple> {
@@ -369,7 +374,9 @@ fn check_db_scope_conflicts(
         .list_remote_work_leases(host_id, None)
         .map_err(db_err_to_triple)?;
     for active in leases {
-        if !matches!(active.state.as_str(), "leased" | "running") {
+        if active.lease_id == candidate_lease_id
+            || !matches!(active.state.as_str(), "leased" | "running")
+        {
             continue;
         }
         let same_project = plans
@@ -941,7 +948,14 @@ async fn handle_owner_remote_work(
                 &req.required_capabilities,
                 now_ms,
             )?;
-            check_db_scope_conflicts(&db, &host_id, &req.project_id, &owned_paths, now_ms)?;
+            check_db_scope_conflicts(
+                &db,
+                &host_id,
+                &req.project_id,
+                &req.lease.lease_id,
+                &owned_paths,
+                now_ms,
+            )?;
 
             let (plan_row, lease_row) = match req.plan.as_ref() {
                 Some(plan) => hub
@@ -1046,7 +1060,14 @@ async fn handle_owner_remote_work(
                 &req.required_capabilities,
                 now_ms,
             )?;
-            check_db_scope_conflicts(&db, &host_id, &req.project_id, &owned_paths, now_ms)?;
+            check_db_scope_conflicts(
+                &db,
+                &host_id,
+                &req.project_id,
+                &req.lease.lease_id,
+                &owned_paths,
+                now_ms,
+            )?;
 
             let (plan_row, lease_row) = match req.plan.as_ref() {
                 Some(plan) => hub
@@ -1595,12 +1616,12 @@ async fn handle_worker_lane(
                     now_ms,
                 )?;
                 let lease = db
-                    .start_remote_work_lease(
+                    .start_remote_work_lease_with_clock(
                         &host_id,
                         &lease_id,
                         session.device_id(),
                         session.device_key_epoch(),
-                        now_ms,
+                        current_unix_ms,
                     )
                     .map_err(db_err_to_triple)?;
                 let ev = db
@@ -1657,16 +1678,6 @@ async fn handle_worker_lane(
                     is_cloud_lane,
                     now_ms,
                 )?;
-                if !matches!(lease.state.as_str(), "leased" | "running")
-                    || lease.stop_requested
-                    || now_ms >= lease.expires_at_ms
-                {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        "stale_lease",
-                        "Evidence upload requires an active unexpired lease.".to_owned(),
-                    ));
-                }
                 if let Some(ref commit) = req.commit_sha
                     && commit != &lease.commit_sha
                 {
@@ -1686,9 +1697,6 @@ async fn handle_worker_lane(
                             .to_owned(),
                     ));
                 }
-                let usage = db
-                    .remote_work_evidence_usage_bytes(&host_id, &lease_id, now_ms)
-                    .map_err(db_err_to_triple)?;
                 let evidence = match (req.reservation.as_ref(), req.chunk_header.as_ref()) {
                     (Some(resv), chunk_opt) => {
                         if resv.lease_id != lease_id
@@ -1705,19 +1713,6 @@ async fn handle_worker_lane(
                         }
                         resv.validate_budgets().map_err(|e| {
                             (StatusCode::BAD_REQUEST, "invalid_request", e.to_string())
-                        })?;
-                        validate_evidence_budgets(
-                            resv.file_bytes,
-                            usage.job_used_bytes.max(resv.job_used_bytes),
-                            usage.total_active_used_bytes.max(resv.total_used_bytes),
-                            resv.available_free_bytes,
-                        )
-                        .map_err(|e| {
-                            (
-                                StatusCode::INSUFFICIENT_STORAGE,
-                                "evidence_budget_exceeded",
-                                e.to_string(),
-                            )
                         })?;
                         let mut file_sha = String::new();
                         let mut chunk_count = 1u32;
@@ -1753,21 +1748,28 @@ async fn handle_worker_lane(
                                 "Evidence reservation requires chunkHeader.fileSha256.".to_owned(),
                             ));
                         }
-                        db.record_remote_work_lease_evidence(RecordRemoteWorkLeaseEvidenceInput {
-                            host_id: &host_id,
-                            lease_id: &lease_id,
-                            upload_id: &resv.upload_id,
-                            coordinator_host_id: &host_id,
-                            auth_session_id: session.connection_id(),
-                            node_id: session.device_id(),
-                            artifact_rel_path: &resv.artifact_rel_path,
-                            file_bytes: resv.file_bytes,
-                            file_sha256: &file_sha,
-                            chunk_count,
-                            commit_sha: &lease.commit_sha,
-                            bundle_sha256: &lease.bundle_sha256,
-                            recorded_at_ms: now_ms,
-                        })
+                        db.record_remote_work_lease_evidence_with_clock(
+                            RecordRemoteWorkLeaseEvidenceInput {
+                                host_id: &host_id,
+                                lease_id: &lease_id,
+                                upload_id: &resv.upload_id,
+                                coordinator_host_id: &host_id,
+                                auth_session_id: session.connection_id(),
+                                node_id: session.device_id(),
+                                node_key_epoch: session.device_key_epoch(),
+                                artifact_rel_path: &resv.artifact_rel_path,
+                                file_bytes: resv.file_bytes,
+                                file_sha256: &file_sha,
+                                chunk_count,
+                                commit_sha: &lease.commit_sha,
+                                bundle_sha256: &lease.bundle_sha256,
+                                reservation_job_used_bytes: resv.job_used_bytes,
+                                reservation_total_used_bytes: resv.total_used_bytes,
+                                available_free_bytes: resv.available_free_bytes,
+                                recorded_at_ms: now_ms,
+                            },
+                            current_unix_ms,
+                        )
                         .map_err(db_err_to_triple)?
                     }
                     _ => {
@@ -1987,18 +1989,21 @@ async fn handle_worker_lane(
                 }
                 let expected_session = existing.session_id.clone();
                 let outcome = db
-                    .submit_remote_work_lease_result(SubmitRemoteWorkLeaseResultInput {
-                        host_id: &host_id,
-                        lease_id: &lease_id,
-                        expected_session_id: &expected_session,
-                        node_id: session.device_id(),
-                        node_key_epoch: session.device_key_epoch(),
-                        response_id: &response_id,
-                        result_sha256: &result_sha256,
-                        passed,
-                        is_af_run_done: false,
-                        now_ms,
-                    })
+                    .submit_remote_work_lease_result_with_clock(
+                        SubmitRemoteWorkLeaseResultInput {
+                            host_id: &host_id,
+                            lease_id: &lease_id,
+                            expected_session_id: &expected_session,
+                            node_id: session.device_id(),
+                            node_key_epoch: session.device_key_epoch(),
+                            response_id: &response_id,
+                            result_sha256: &result_sha256,
+                            passed,
+                            is_af_run_done: false,
+                            now_ms,
+                        },
+                        current_unix_ms,
+                    )
                     .map_err(db_err_to_triple)?;
                 let ev = db
                     .list_remote_work_lease_evidence(&host_id, &lease_id)
