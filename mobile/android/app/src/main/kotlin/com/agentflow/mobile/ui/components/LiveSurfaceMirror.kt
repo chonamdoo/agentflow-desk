@@ -260,6 +260,11 @@ internal fun LiveSurfaceMirrorContent(
     var moreOpen by remember(active.surfaceId) { mutableStateOf(false) }
     var confirmPowerOff by remember(active.surfaceId) { mutableStateOf(false) }
     var isRotated by remember(active.surfaceId) { mutableStateOf(false) }
+    LaunchedEffect(active.surfaceId, active.state, state.isDisconnected) {
+        if (state.isDisconnected || active.state == LiveSurfaceState.ERROR || active.state == LiveSurfaceState.ENDED) {
+            confirmPowerOff = false
+        }
+    }
     var textFieldValue by remember(active.surfaceId) {
         mutableStateOf(TextFieldValue(state.textInputDraft, TextRange(state.textInputDraft.length)))
     }

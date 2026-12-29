@@ -225,6 +225,15 @@ class LiveSurfaceContractAndRepoTest {
             assertTrue(repo.shutdownDevice(LiveSurfaceKind.ANDROID, "emulator-5554").isSuccess)
             val shutdownReq = server.takeRequest()
             assertEquals("POST /api/qa/mobile/devices/android/emulator-5554/shutdown", "${shutdownReq.method} ${shutdownReq.path}")
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"devices":[{"platform":"ios","deviceId":"8010C576-41B5-4C64-BA6C-8D3CE304109B","name":"iPhone 17","state":"Booted"},{"platform":"ios","deviceId":"9010C576-41B5-4C64-BA6C-8D3CE304109B","name":"Old iPhone","state":"Shutdown"},{"platform":"ios","deviceId":"booted","name":"Alias","state":"Booted"},{"platform":"android","deviceId":"emulator-5554","name":"Pixel 8","state":"device"}]}""",
+                ),
+            )
+            val iosTargets = repo.listIosTargets().getOrThrow()
+            assertEquals(listOf("8010C576-41B5-4C64-BA6C-8D3CE304109B"), iosTargets.map { it.id })
+            assertEquals(listOf(false), iosTargets.map { it.isStopped })
         } finally {
             server.shutdown()
         }

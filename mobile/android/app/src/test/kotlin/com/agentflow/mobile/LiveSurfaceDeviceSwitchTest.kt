@@ -59,6 +59,7 @@ class LiveSurfaceDeviceSwitchTest {
         var pauses = 0
         var resumes = 0
         var targets = listOf(LiveSurfaceTarget("emulator-5554", "Pixel 8"))
+        var iosTargets = listOf(LiveSurfaceTarget("8010C576-41B5-4C64-BA6C-8D3CE304109B", "iPhone 17"))
         var createError: Throwable? = null
         var shutdownError: Throwable? = null
         val shutdownCalls = mutableListOf<Pair<LiveSurfaceKind, String>>()
@@ -93,6 +94,11 @@ class LiveSurfaceDeviceSwitchTest {
         override suspend fun listAndroidTargets(): Result<List<LiveSurfaceTarget>> {
             targetGate?.await()
             return Result.success(targets)
+        }
+
+        override suspend fun listIosTargets(): Result<List<LiveSurfaceTarget>> {
+            targetGate?.await()
+            return Result.success(iosTargets)
         }
 
         override suspend fun shutdownDevice(kind: LiveSurfaceKind, targetId: String): Result<Unit> {
@@ -166,7 +172,7 @@ class LiveSurfaceDeviceSwitchTest {
 
         vm.openKind(LiveSurfaceKind.IOS)
         runCurrent()
-        assertEquals(LiveSurfaceKind.IOS to null, desk.created.last())
+        assertEquals(LiveSurfaceKind.IOS to "8010C576-41B5-4C64-BA6C-8D3CE304109B", desk.created.last())
         assertEquals("s-ios", vm.state.value.activeSurfaceId)
         assertNull(vm.frameBytes.value)
         assertTrue("s-android" in desk.closedStreams)
@@ -473,18 +479,27 @@ class LiveSurfaceDeviceSwitchTest {
     }
 
     @Test
-    fun switchFailureReasonSurvivesWhenThePreviousScreenIsGoneToo() = runVmTest {
+    fun switchFailureKeepsExistingMirrorControlAndDraftIntact() = runVmTest {
         val desk = Desk(listOf(surface(LiveSurfaceKind.CHROME)))
         val vm = attached(desk)
         vm.openOverlay()
         runCurrent()
         goLive(desk, "s-chrome")
+        vm.claimControl()
+        desk.listener.onControlChanged("s-chrome", 2L, LiveSurfaceControlOwner.USER, "나", true)
+        runCurrent()
+        vm.setTextInputOpen(true)
+        vm.editTextDraft("전환 실패 후 유지")
+
         desk.createError = LiveSurfaceHttpException(409, "conflict", code = "in_use")
         desk.ticketError = LiveSurfaceHttpException(404, "연결 표를 받지 못했습니다 (HTTP 404)")
         vm.openKind(LiveSurfaceKind.ANDROID)
         runCurrent()
-        assertFalse(vm.state.value.isOpen)
-        assertTrue(vm.state.value.pickerOpen)
+        assertTrue(vm.state.value.isOpen)
+        assertEquals("s-chrome", vm.state.value.activeSurfaceId)
+        assertTrue(vm.state.value.holdsLocalControlLease)
+        assertEquals("전환 실패 후 유지", vm.state.value.textInputDraft)
+        assertTrue(desk.closedStreams.isEmpty())
         assertTrue(vm.state.value.openFailure.orEmpty().startsWith("Android 에뮬레이터 화면을 다른 작업에서"))
         vm.detachSession()
     }
@@ -752,6 +767,18 @@ class LiveSurfaceDeviceSwitchTest {
         )
         assertTrue(vm.state.value.isOpen)
         assertEquals("s-android", vm.state.value.activeSurfaceId)
+        assertTrue(vm.state.value.holdsLocalControlLease)
+        assertEquals("유지할 초안", vm.state.value.textInputDraft)
+
+        desk.createError = LiveSurfaceHttpException(403, "readonly", code = "mobile_readonly")
+        vm.openKind(LiveSurfaceKind.IOS, "8010C576-41B5-4C64-BA6C-8D3CE304109B")
+        runCurrent()
+        assertEquals(
+            "이 휴대폰은 보기만 할 수 있어요. 화면은 허용한 컴퓨터에서 열어 주세요.",
+            vm.state.value.openFailure,
+        )
+        assertTrue(vm.state.value.holdsLocalControlLease)
+        assertEquals("유지할 초안", vm.state.value.textInputDraft)
 
         desk.createError = null
         desk.surfaces = listOf(surface(LiveSurfaceKind.CHROME))
@@ -787,6 +814,45 @@ class LiveSurfaceDeviceSwitchTest {
         assertTrue(vm.state.value.isOpen)
         assertEquals("s-chrome", vm.state.value.activeSurfaceId)
         assertEquals("크롬 초안", vm.state.value.textInputDraft)
+        vm.detachSession()
+    }
+
+    @Test
+    fun multipleBootedIosSimulatorsAskExplicitUdidAndShutdownCleansOnlyTargetMirror() = runVmTest {
+        val chrome = surface(LiveSurfaceKind.CHROME)
+        val android = surface(LiveSurfaceKind.ANDROID).copy(displayName = "emulator-5554")
+        val desk = Desk(listOf(android, chrome))
+        desk.iosTargets = listOf(
+            LiveSurfaceTarget("8010C576-41B5-4C64-BA6C-8D3CE304109B", "iPhone 17"),
+            LiveSurfaceTarget("9010C576-41B5-4C64-BA6C-8D3CE304109B", "iPhone Air"),
+        )
+        val vm = attached(desk)
+        vm.openOverlay("s-android")
+        runCurrent()
+        goLive(desk, "s-android")
+
+        vm.openKind(LiveSurfaceKind.IOS)
+        runCurrent()
+        assertTrue(vm.state.value.pickerOpen)
+        assertEquals(LiveSurfaceKind.IOS, vm.state.value.targetChoicesKind)
+        assertEquals(2, vm.state.value.targetChoices.size)
+        assertTrue(desk.created.isEmpty())
+
+        vm.openKind(LiveSurfaceKind.IOS, "9010C576-41B5-4C64-BA6C-8D3CE304109B")
+        runCurrent()
+        assertEquals(LiveSurfaceKind.IOS to "9010C576-41B5-4C64-BA6C-8D3CE304109B", desk.created.single())
+
+        vm.openOverlay("s-android")
+        runCurrent()
+        goLive(desk, "s-android")
+        desk.surfaces = listOf(chrome)
+        vm.shutdownDevice("s-android")
+        runCurrent()
+        assertEquals(listOf(LiveSurfaceKind.ANDROID to "emulator-5554"), desk.shutdownCalls)
+        assertEquals(listOf("s-android"), desk.deleted)
+        assertEquals("기기 전원을 껐어요.", vm.state.value.noticeMessage)
+        assertEquals("s-chrome", vm.state.value.activeSurfaceId)
+        assertTrue(vm.state.value.isOpen)
         vm.detachSession()
     }
 

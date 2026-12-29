@@ -60,7 +60,10 @@ class LiveSurfaceDeviceServerTest : WiringServerCase() {
             "root=\${0%/bin/*}",
             "case \"\$*\" in",
             "  'devices -l')",
-            "    printf 'List of devices attached\\nemulator-5554 device product:sdk model:Pixel_8\\n'",
+            "    printf 'List of devices attached\\n'",
+            "    if [ ! -e \"\$root/emulator5554.killed\" ]; then",
+            "      printf 'emulator-5554 device product:sdk model:Pixel_8\\n'",
+            "    fi",
             "    if [ -e \"\$root/avd.pixel_mirror.running\" ]; then",
             "      printf 'emulator-5556 device product:sdk model:Pixel_Mirror\\n'",
             "    fi",
@@ -72,12 +75,22 @@ class LiveSurfaceDeviceServerTest : WiringServerCase() {
             "  *'screencap -p') exec /bin/cat \"\$root/frame.png\" ;;",
             "  *'emu kill')",
             "    printf '%s\\n' \"\$*\" >> \"\$root/emu_kill.log\"",
-            "    case \"\$*\" in *emulator-5556*) rm -f \"\$root/avd.pixel_mirror.running\" ;; esac",
+            "    case \"\$*\" in",
+            "      *emulator-5554*) touch \"\$root/emulator5554.killed\" ;;",
+            "      *emulator-5556*) rm -f \"\$root/avd.pixel_mirror.running\" ;;",
+            "    esac",
             "    ;;",
             "  *) exit 1 ;;",
             "esac",
         )
-        script(File(root, "bin/xcrun"), "exit 1")
+        script(
+            File(root, "bin/xcrun"),
+            "root=\${0%/bin/*}",
+            "if [ \"\$1\" = \"simctl\" ] && [ \"\$2\" = \"list\" ] && [ \"\$3\" = \"devices\" ] && [ -e \"\$root/ios.simctl.json\" ]; then",
+            "  exec /bin/cat \"\$root/ios.simctl.json\"",
+            "fi",
+            "exit 1",
+        )
         script(
             File(root, "bin/emulator"),
             "root=\${0%/bin/*}",
@@ -385,6 +398,51 @@ class LiveSurfaceDeviceServerTest : WiringServerCase() {
         compose.runOnIdle { scopedVm.stopSurface(scopedSurfaceId) }
         await { scopedVm.state.value.surfaceOfKind(LiveSurfaceKind.ANDROID) == null }
         assertFalse(killLog.exists())
+
+        val bootedUdid = "8010C576-41B5-4C64-BA6C-8D3CE304109B"
+        val iosJson = File(root, "ios.simctl.json").apply {
+            writeText(
+                """{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18-0":[{"udid":"$bootedUdid","name":"iPhone 17","state":"Booted","isAvailable":true},{"udid":"9010C576-41B5-4C64-BA6C-8D3CE304109B","name":"iPhone Off","state":"Shutdown","isAvailable":true}]}}""",
+            )
+        }
+        script(
+            File(root, "bin/xcrun"),
+            "root=\${0%/bin/*}",
+            "if [ \"\$1\" = \"simctl\" ] && [ \"\$2\" = \"list\" ] && [ \"\$3\" = \"devices\" ]; then",
+            "  exec /bin/cat \"\$root/ios.simctl.json\"",
+            "fi",
+            "if [ \"\$1\" = \"simctl\" ] && [ \"\$2\" = \"io\" ]; then",
+            "  exec /bin/cat \"\$root/frame.png\"",
+            "fi",
+            "exit 0",
+        )
+        if (System.getProperty("os.name").orEmpty().startsWith("Mac")) {
+            await { capabilities(scopedToken, MobileScope.MOBILE_STANDARD).ios == LiveCapabilityState.Available }
+            val scopedIosTargets = runBlocking { scopedRepo.listIosTargets() }.getOrThrow()
+            assertEquals(listOf(bootedUdid), scopedIosTargets.map { it.id })
+            val directNullIos = runBlocking {
+                scopedRepo.createSurface(scopedSession, LiveSurfaceKind.IOS, null)
+            }.exceptionOrNull() as LiveSurfaceHttpException
+            assertEquals(403, directNullIos.statusCode)
+            val explicitIosCreated = runBlocking {
+                scopedRepo.createSurface(scopedSession, LiveSurfaceKind.IOS, bootedUdid)
+            }.getOrThrow()
+            assertEquals(LiveSurfaceKind.IOS, explicitIosCreated.kind)
+            runBlocking { scopedRepo.deleteSurface(explicitIosCreated.surfaceId) }.getOrThrow()
+        }
+        assertTrue(iosJson.delete())
+
+        val ownerShutdownSession = createSession("무제한 전원 종료")
+        val ownerShutdownVm = phone(token, MobileScope.MOBILE_STANDARD, ownerShutdownSession, capabilities(token, MobileScope.MOBILE_STANDARD))
+        compose.runOnIdle { ownerShutdownVm.openKind(LiveSurfaceKind.ANDROID, "emulator-5554") }
+        await { ownerShutdownVm.showsFrames() }
+        val shutdownSurfaceId = requireNotNull(ownerShutdownVm.state.value.activeSurfaceId)
+        compose.runOnIdle { ownerShutdownVm.shutdownDevice(shutdownSurfaceId) }
+        await { !ownerShutdownVm.state.value.isOpen && ownerShutdownVm.state.value.surfaceOfKind(LiveSurfaceKind.ANDROID) == null }
+        assertTrue(killLog.exists())
+        assertTrue(killLog.readText().contains("emulator-5554 emu kill"))
+        assertEquals("기기 전원을 껐어요.", ownerShutdownVm.state.value.noticeMessage)
+        assertNull(ownerShutdownVm.state.value.errorMessage)
         assertTrue(avdList.delete())
     }
 }

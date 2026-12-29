@@ -120,7 +120,11 @@ internal fun ColumnScope.LiveSurfacePickerContent(
         }
         if (state.targetChoices.isNotEmpty()) {
             Text(
-                text = "어떤 에뮬레이터를 열까요?",
+                text = if (state.targetChoicesKind == LiveSurfaceKind.IOS) {
+                    "어떤 iOS 시뮬레이터를 열까요?"
+                } else {
+                    "어떤 에뮬레이터를 열까요?"
+                },
                 style = MaterialTheme.typography.titleSmall,
                 color = tokens.fg,
             )
@@ -159,7 +163,7 @@ internal fun ColumnScope.LiveSurfacePickerContent(
                     subtitle = subtitle,
                     trailing = trailing,
                     onClick = if (state.openingKind == null && !target.isBootBlocked) {
-                        { onOpenKind(LiveSurfaceKind.ANDROID, target.id) }
+                        { onOpenKind(state.targetChoicesKind, target.id) }
                     } else {
                         null
                     },

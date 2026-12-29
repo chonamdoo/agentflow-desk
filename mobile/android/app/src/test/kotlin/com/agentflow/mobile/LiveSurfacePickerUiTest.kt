@@ -178,6 +178,33 @@ class LiveSurfacePickerUiTest {
     }
 
     @Test
+    fun iosSimulatorChoicesDispatchesIosKindAndExplicitUdid() {
+        val picked = mutableListOf<Pair<LiveSurfaceKind, String?>>()
+        val iosPicker = LiveSurfaceUiState(
+            sessionId = "sess-1",
+            capabilities = ALL_LIVE_CAPABILITIES,
+            isReadOnly = false,
+            pickerOpen = true,
+            targetChoicesKind = LiveSurfaceKind.IOS,
+            targetChoices = persistentListOf(
+                LiveSurfaceTarget("8010C576-41B5-4C64-BA6C-8D3CE304109B", "iPhone 17"),
+            ),
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Surface(modifier = Modifier.fillMaxSize(), color = AgentFlowTokens.colors.bg) {
+                    Column(Modifier.padding(AgentFlowSpacing.s4u)) {
+                        LiveSurfacePickerContent(state = iosPicker, onOpenKind = { kind, id -> picked += kind to id })
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("어떤 iOS 시뮬레이터를 열까요?").assertIsDisplayed()
+        compose.onNodeWithTag("live-surface-target-8010C576-41B5-4C64-BA6C-8D3CE304109B").performClick()
+        assertEquals(listOf(LiveSurfaceKind.IOS to "8010C576-41B5-4C64-BA6C-8D3CE304109B"), picked)
+    }
+
+    @Test
     fun pickerFitsAt320dpInBothThemes() = checkPicker(320)
 
     @Test

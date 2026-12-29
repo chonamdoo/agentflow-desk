@@ -114,6 +114,24 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
             .sortedBy { it.isStopped }
     }
 
+    override suspend fun listIosTargets(): Result<List<LiveSurfaceTarget>> = runCatchingSuspend {
+        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        val response = api.listMobileDevices()
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            throw httpFailure(response, "iOS 시뮬레이터 목록을 불러오지 못했습니다")
+        }
+        body.devices
+            .filter {
+                it.platform == LiveSurfaceKind.IOS.wire &&
+                    it.state.equals(IOS_BOOTED_STATE, ignoreCase = true) &&
+                    IOS_UDID_REGEX.matches(it.deviceId)
+            }
+            .map { LiveSurfaceTarget(id = it.deviceId, name = it.name.ifBlank { it.deviceId }, isStopped = false) }
+            .distinctBy { it.id }
+    }
+
     override suspend fun shutdownDevice(kind: LiveSurfaceKind, targetId: String): Result<Unit> = runCatchingSuspend {
         if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
         val allowed = (kind == LiveSurfaceKind.ANDROID && targetId.startsWith(ANDROID_EMULATOR_PREFIX)) ||
@@ -299,6 +317,7 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
     private companion object {
         const val ANDROID_READY_STATE = "device"
         const val ANDROID_STOPPED_STATE = "stopped"
+        const val IOS_BOOTED_STATE = "booted"
         const val ANDROID_EMULATOR_PREFIX = "emulator-"
         const val ANDROID_AVD_PREFIX = "avd:"
         const val MAX_AVD_NAME_LENGTH = 128

@@ -103,6 +103,9 @@ fun liveSurfaceOpenErrorText(
         code == "session_archived" || code == "project_archived" -> "보관한 대화에서는 화면을 열 수 없어요."
         code == "live_surface_limit_exceeded" -> "열린 화면이 너무 많아요. 하나를 닫은 뒤 다시 눌러 주세요."
         statusCode == 401 -> "컴퓨터와 다시 연결해 주세요."
+        code == "mobile_readonly" -> "이 휴대폰은 보기만 할 수 있어요. 화면은 허용한 컴퓨터에서 열어 주세요."
+        statusCode == 403 && !isReadOnly && kind == LiveSurfaceKind.IOS ->
+            "프로젝트로 범위가 제한된 휴대폰은 켜진 iOS 시뮬레이터를 직접 골라야 해요. 목록을 새로고침한 뒤 다시 선택해 주세요."
         statusCode == 403 && !isReadOnly ->
             "프로젝트로 범위가 제한된 휴대폰은 새 기기를 켤 수 없어요. 이미 켜진 허용 기기만 선택하거나 허용된 컴퓨터에서 켜 주세요."
         statusCode == 403 -> "이 휴대폰은 보기만 할 수 있어요. 화면은 허용한 컴퓨터에서 열어 주세요."
