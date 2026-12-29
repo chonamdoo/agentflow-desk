@@ -2454,7 +2454,7 @@ class ProjectSessionViewModel internal constructor(
     fun requestManualCompact(providers: ProviderDirectory, focus: String? = null, writable: Boolean = true) {
         val current = mutableState.value
         val sessionId = current.sessionId
-        if (sessionId.isBlank()) return
+        if (sessionId.isBlank() || sessionId in compactingSessionIds) return
         val normalizedFocus = focus?.trim().orEmpty()
         val host = hostRepository?.activeProfile?.value
         val refusal = CompactCommand.refusal(

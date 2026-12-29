@@ -567,6 +567,9 @@ class MobileAccountManagementAndCompactViewModelTest {
             vm.sendMessage(directory())
             runCurrent()
             assertEquals(SessionCompactionPhase.BUSY, vm.state.value.compaction.phase)
+            val pending = vm.state.value.compaction
+            vm.requestManualCompact(directory(supportsCompact = false))
+            assertEquals(pending, vm.state.value.compaction)
             assertEquals("/compact $focus", vm.state.value.inputText)
             assertNull(vm.state.value.composerNotice)
             gate.complete(Unit)

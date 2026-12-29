@@ -187,7 +187,14 @@ class ApprovalEmptyErrorParityTest {
                         onOpenNotifications = {},
                         onOpenHalt = {},
                         onOpenCard = {},
-                        onRetry = { home.value = home.value.after(HomeUiIntent.Reconnect, HomeUiIntent.Refresh) },
+                        onRetry = {
+                            val state = home.value
+                            home.value = if (state.isHostOffline) {
+                                state.after(HomeUiIntent.Reconnect, HomeUiIntent.Refresh)
+                            } else {
+                                state.after(HomeUiIntent.Refresh)
+                            }
+                        },
                         onOpenPairing = {},
                     )
                 }
