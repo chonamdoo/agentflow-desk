@@ -158,18 +158,6 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
                         onAllWork = {},
                         lastReadEpochMs = lastReadEpochMs,
                     )
-                    "bots" -> BotCatalogScreen(
-                        state = BotCatalogUiState(),
-                        installedBots = snapshot.bots.toImmutableList(),
-                        scope = device.host.scope,
-                        estopActive = snapshot.estop.active,
-                        hostMode = HostMode.NORMAL,
-                        onSelectCategory = {},
-                        onRetry = {},
-                        onToggleBotPaused = { _, _ -> },
-                        onOpenBot = {},
-                        onBack = {},
-                    )
                     else -> RoomThreadScreen(
                         state = RoomThreadUiState(roomId = createdRoom.roomId, room = createdRoom),
                         installedBots = snapshot.bots.toImmutableList(),
@@ -205,12 +193,6 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         compose.onNodeWithContentDescription("프로젝트 목록").assertIsDisplayed()
         compose.onNodeWithContentDescription("뒤로").assertDoesNotExist()
 
-        compose.runOnIdle { screenMode = "bots" }
-        compose.onNodeWithTag("nara-part-head").assertIsDisplayed()
-        compose.onNodeWithText("편집 봇").assertIsDisplayed()
-        compose.onNodeWithText("검토 봇").assertIsDisplayed()
-        compose.onAllNodesWithText(CardState.IDLE.labelKo).assertCountEquals(2)
-
         compose.runOnIdle { screenMode = "room" }
         compose.onAllNodesWithText("영상 편집 방").assertCountEquals(1)
         compose.onNodeWithContentDescription("멤버 편집").performClick()
@@ -218,6 +200,45 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         val submitBounds = compose.onNode(hasText("변경 사항 저장") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
         val submitHeight = submitBounds.bottom - submitBounds.top
         assertTrue("Expected submit button >= 44.dp tall, got $submitHeight", submitHeight >= 44.dp)
+    }
+
+    @Test
+    fun realServerBotCatalogListsInstalledStatusOnlyWithoutPauseAction() {
+        call("POST", "/api/bots", """{"botId":"bot-catalog-a","slug":"bot-catalog-a","displayName":"편집 봇","role":"ops","agentHarness":"claude"}""")
+        call("POST", "/api/bots", """{"botId":"bot-catalog-b","slug":"bot-catalog-b","displayName":"검토 봇","role":"ops","agentHarness":"claude"}""")
+        val device = Device(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD.wire)
+        val snapshot = runBlocking { device.snapshots.fetchSnapshot().getOrThrow() }
+        assertTrue(snapshot.bots.any { it.botId == "bot-catalog-a" })
+        assertTrue(snapshot.bots.any { it.botId == "bot-catalog-b" })
+        val openedBots = mutableListOf<String>()
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                BotCatalogScreen(
+                    state = BotCatalogUiState(),
+                    installedBots = snapshot.bots.toImmutableList(),
+                    scope = device.host.scope,
+                    estopActive = snapshot.estop.active,
+                    hostMode = HostMode.NORMAL,
+                    onSelectCategory = {},
+                    onRetry = {},
+                    onOpenBot = { openedBots.add(it) },
+                    onBack = {},
+                )
+            }
+        }
+
+        compose.onNodeWithTag("nara-part-head").assertIsDisplayed()
+        compose.onNodeWithText("목록에서는 상태만 표시합니다").assertIsDisplayed()
+        compose.onNodeWithText("편집 봇").assertIsDisplayed()
+        compose.onNodeWithText("검토 봇").assertIsDisplayed()
+        compose.onAllNodesWithText(CardState.IDLE.labelKo).assertCountEquals(2)
+        compose.onAllNodesWithText("설정 열기").assertCountEquals(2)
+        compose.onNodeWithText("이 봇 멈추기").assertDoesNotExist()
+        compose.onNodeWithText("다시 켜기").assertDoesNotExist()
+        compose.onNodeWithText("삭제").assertDoesNotExist()
+        compose.onNodeWithText("편집 봇").performClick()
+        compose.runOnIdle { assertEquals(listOf("bot-catalog-a"), openedBots) }
     }
 
     @Test
