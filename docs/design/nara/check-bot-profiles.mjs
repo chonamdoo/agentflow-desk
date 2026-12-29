@@ -29,11 +29,20 @@ try {
       const toggle = frame.getByRole("switch", { name, exact: true });
       await toggle.waitFor();
       assert.ok(await toggle.isDisabled());
+      assert.equal(await toggle.getAttribute("aria-checked"), "false");
     }
   };
   await scene("botImport", { platform: "web" });
   await button("다음").click();
   await locked();
+  for (const template of ["코드 리뷰", "회의 정리", "자료 조사"]) {
+    await scene("newbot", { platform: "web" });
+    await frame.locator(".bbChoices button").filter({ hasText: template }).first().click();
+    await button("다음").click();
+    await locked();
+    await button("검토하기").click();
+    assert.doesNotMatch(await frame.locator(".bbCard").innerText(), /웹페이지 읽기|브라우저 조작/);
+  }
   await scene("botConfig", { platform: "mac" });
   await locked();
   const nameField = frame.getByPlaceholder("봇 이름");
