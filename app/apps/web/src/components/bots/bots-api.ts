@@ -44,6 +44,7 @@ import type {
 } from "@/generated/contracts";
 import { serverOrigin } from "@/lib/api";
 import { parseRoomOwnerCardsBoundary, RoomOwnerCardWireSchema } from "@/lib/decision-queries";
+import { normalizeDaysOfWeek } from "@/lib/schedule-calendar";
 import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
 import { answerModelLabel, readBotAnswer } from "./bot-answer";
 import { type BotCardItem, type CardTicketDispatch, isStoppedRunCard } from "./bot-cards";
@@ -292,7 +293,7 @@ function mapApiRoutineToEditorItem(r: BotApiRoutineRow) {
     ...(r.scheduleMode ? { scheduleMode: r.scheduleMode } : {}),
     ...(r.timezone ? { timezone: r.timezone } : {}),
     ...(r.timeOfDay ? { timeOfDay: r.timeOfDay } : {}),
-    ...(Array.isArray(r.daysOfWeek) ? { daysOfWeek: r.daysOfWeek } : {}),
+    ...(Array.isArray(r.daysOfWeek) ? { daysOfWeek: normalizeDaysOfWeek(r.daysOfWeek) } : {}),
     ...(typeof r.dayOfMonth === "number" ? { dayOfMonth: r.dayOfMonth } : {}),
     ...(typeof r.intervalMinutes === "number" ? { intervalMinutes: r.intervalMinutes } : {}),
     ...(typeof r.intervalHours === "number" ? { intervalHours: r.intervalHours } : {}),
@@ -348,7 +349,7 @@ export interface BotApiRoutineRow {
     | null;
   readonly timezone?: string | null;
   readonly timeOfDay?: string | null;
-  readonly daysOfWeek?: readonly string[] | null;
+  readonly daysOfWeek?: readonly (string | number)[] | null;
   readonly dayOfMonth?: number | null;
   readonly intervalMinutes?: number | null;
   readonly intervalHours?: number | null;

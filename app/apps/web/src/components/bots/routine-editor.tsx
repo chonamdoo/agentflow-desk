@@ -2,7 +2,7 @@ import type { RoutineSafeDryRunResult } from "@codeden/contracts";
 import { QueryClientContext } from "@tanstack/react-query";
 import { type ReactNode, useContext, useMemo, useRef, useState } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import { cronError, localTimezone, nextRuns } from "@/lib/cron";
+import { cronError, localTimezone, nextRuns, timezoneOffsetMinutes } from "@/lib/cron";
 import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { scheduleCalendarKey } from "@/lib/schedule-calendar";
@@ -97,19 +97,38 @@ const COMMON_TIMEZONES = [
 ] as const;
 
 const STRICT_TIME_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
+const UTC_OFFSET_RE = /^UTC([+-])(\d{2}):(\d{2})$/i;
 
 const MAX_INTERVAL_MINUTES = 365 * 24 * 60;
 const MAX_INTERVAL_HOURS = 365 * 24;
 
-function isValidTimezone(tz: string): boolean {
+function toIntlTimeZone(tz: string): string | null {
   const trimmed = tz.trim();
-  if (!trimmed) return false;
+  if (!trimmed) return null;
+  const offsetMatch = UTC_OFFSET_RE.exec(trimmed);
+  if (offsetMatch) {
+    const hours = Number.parseInt(offsetMatch[2] ?? "0", 10);
+    const mins = Number.parseInt(offsetMatch[3] ?? "0", 10);
+    const total = hours * 60 + mins;
+    if (mins > 59 || total > 14 * 60) return null;
+    const candidate = `${offsetMatch[1]}${offsetMatch[2]}:${offsetMatch[3]}`;
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: candidate });
+      return candidate;
+    } catch {
+      return null;
+    }
+  }
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
-    return true;
+    return trimmed;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function isValidTimezone(tz: string): boolean {
+  return toIntlTimeZone(tz) !== null;
 }
 
 export function normalizeRoutineTimezone(
@@ -121,12 +140,32 @@ export function normalizeRoutineTimezone(
   return isValidTimezone(fallback) ? fallback : "UTC";
 }
 
-function nextIntervalRuns(stepMinutes: number, count: number, after: Date = new Date()): Date[] {
+function nextIntervalRuns(
+  stepMinutes: number,
+  timezone: string,
+  count: number,
+  after: Date = new Date(),
+): Date[] {
   const stepMs = Math.max(1, Math.trunc(stepMinutes)) * 60_000;
+  const intlTz = toIntlTimeZone(timezone) ?? "UTC";
+  const offsetMs = timezoneOffsetMinutes(intlTz, after) * 60_000;
   const startMs = after.getTime() + 1;
-  const rem = ((startMs % stepMs) + stepMs) % stepMs;
-  const firstMs = rem === 0 ? startMs : startMs + (stepMs - rem);
+  const shiftedStart = startMs + offsetMs;
+  const rem = ((shiftedStart % stepMs) + stepMs) % stepMs;
+  const firstShifted = rem === 0 ? shiftedStart : shiftedStart + (stepMs - rem);
+  const firstMs = firstShifted - offsetMs;
   return Array.from({ length: count }, (_, idx) => new Date(firstMs + idx * stepMs));
+}
+
+function parseCronFixedTime(cron: string | null | undefined): string | null {
+  if (!cron) return null;
+  const fields = cron.trim().split(/\s+/);
+  if (fields.length !== 5) return null;
+  const m = Number.parseInt(fields[0] ?? "", 10);
+  const h = Number.parseInt(fields[1] ?? "", 10);
+  if (!/^\d+$/.test(fields[0] ?? "") || !/^\d+$/.test(fields[1] ?? "")) return null;
+  if (h < 0 || h > 23 || m < 0 || m > 59) return null;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
 }
 
 export function formatRoutineNextRun(
@@ -135,7 +174,7 @@ export function formatRoutineNextRun(
   lang?: "ko" | "en",
 ): string | null {
   if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) return null;
-  const tz = normalizeRoutineTimezone(timezone);
+  const tz = toIntlTimeZone(normalizeRoutineTimezone(timezone)) ?? "UTC";
   const locale = (lang ?? useLocaleStore.getState().language) === "en" ? "en-US" : "ko-KR";
   return new Intl.DateTimeFormat(locale, {
     timeZone: tz,
@@ -230,32 +269,37 @@ export function RoutineDraftForm({
     ? "run_once_on_wake"
     : "skip";
 
-  const [titleDraft, setTitleDraft] = useState(initialRoutine?.name ?? "");
-  const [promptDraft, setPromptDraft] = useState(initialRoutine?.promptMd ?? "");
-  const [scheduleMode, setScheduleMode] = useState<RoutineScheduleMode>(
-    initialRoutine
-      ? (initialRoutine.scheduleMode ?? (initialRoutine.cron ? "custom" : "daily"))
-      : "daily",
-  );
-  const [timezoneDraft, setTimezoneDraft] = useState(() =>
-    normalizeRoutineTimezone(initialRoutine?.timezone, defaultTz),
-  );
-  const [timeDraft, setTimeDraft] = useState(initialRoutine?.timeOfDay ?? "09:00");
-  const [daysOfWeek, setDaysOfWeek] = useState<string[]>(
+  const initialMode: RoutineScheduleMode = initialRoutine
+    ? (initialRoutine.scheduleMode ?? (initialRoutine.cron ? "custom" : "daily"))
+    : "daily";
+  const initialTz = normalizeRoutineTimezone(initialRoutine?.timezone, defaultTz);
+  const initialTime =
+    initialRoutine?.timeOfDay ?? parseCronFixedTime(initialRoutine?.cron) ?? "09:00";
+  const initialDays =
     initialRoutine?.daysOfWeek && initialRoutine.daysOfWeek.length > 0
       ? [...initialRoutine.daysOfWeek]
-      : mode === "create"
-        ? ["mon", "tue", "wed", "thu", "fri"]
-        : ["mon", "wed", "fri"],
-  );
-  const [dayOfMonth, setDayOfMonth] = useState(initialRoutine?.dayOfMonth ?? 1);
-  const [intervalUnit, setIntervalUnit] = useState<"minutes" | "hours">(
-    initialRoutine?.intervalHours ? "hours" : "minutes",
-  );
-  const [intervalValue, setIntervalValue] = useState(
-    initialRoutine?.intervalHours ?? initialRoutine?.intervalMinutes ?? 15,
-  );
-  const [customCron, setCustomCron] = useState(initialRoutine?.cron ?? "0 9 * * 1-5");
+      : ["mon", "tue", "wed", "thu", "fri"];
+  const initialDom = initialRoutine?.dayOfMonth ?? 1;
+  const initialIntervalUnit: "minutes" | "hours" = initialRoutine?.intervalHours
+    ? "hours"
+    : "minutes";
+  const initialIntervalValue =
+    initialRoutine?.intervalHours ?? initialRoutine?.intervalMinutes ?? 15;
+  const initialCron = initialRoutine?.cron ?? "0 9 * * 1-5";
+  const initialQuietEnabled = Boolean(initialRoutine?.quietHours);
+  const initialQuietStart = initialRoutine?.quietHours?.start ?? "22:00";
+  const initialQuietEnd = initialRoutine?.quietHours?.end ?? "07:00";
+
+  const [titleDraft, setTitleDraft] = useState(initialRoutine?.name ?? "");
+  const [promptDraft, setPromptDraft] = useState(initialRoutine?.promptMd ?? "");
+  const [scheduleMode, setScheduleMode] = useState<RoutineScheduleMode>(initialMode);
+  const [timezoneDraft, setTimezoneDraft] = useState(initialTz);
+  const [timeDraft, setTimeDraft] = useState(initialTime);
+  const [daysOfWeek, setDaysOfWeek] = useState<string[]>(initialDays);
+  const [dayOfMonth, setDayOfMonth] = useState(initialDom);
+  const [intervalUnit, setIntervalUnit] = useState<"minutes" | "hours">(initialIntervalUnit);
+  const [intervalValue, setIntervalValue] = useState(initialIntervalValue);
+  const [customCron, setCustomCron] = useState(initialCron);
   const [missedPolicy, setMissedPolicy] = useState<"skip" | "run_once_on_wake" | "catch_up">(
     initialRoutine?.missedPolicy || defaultMissedPolicy,
   );
@@ -266,13 +310,30 @@ export function RoutineDraftForm({
   const [overlapPolicy, setOverlapPolicy] = useState<"skip" | "queue" | "run_anyway">(
     initialRoutine?.overlapPolicy ?? "skip",
   );
-  const [quietEnabled, setQuietEnabled] = useState(Boolean(initialRoutine?.quietHours));
-  const [quietStart, setQuietStart] = useState(initialRoutine?.quietHours?.start ?? "22:00");
-  const [quietEnd, setQuietEnd] = useState(initialRoutine?.quietHours?.end ?? "07:00");
+  const [quietEnabled, setQuietEnabled] = useState(initialQuietEnabled);
+  const [quietStart, setQuietStart] = useState(initialQuietStart);
+  const [quietEnd, setQuietEnd] = useState(initialQuietEnd);
   const [workflowId, setWorkflowId] = useState(initialRoutine?.workflowId ?? "");
   const [deepDrill, setDeepDrill] = useState(false);
   const lastSaidRef = useRef({ title: "", promptMd: "" });
   const [localError, setLocalError] = useState<string | null>(null);
+  const intlTimeZone = toIntlTimeZone(timezoneDraft);
+  const sameDays =
+    daysOfWeek.length === initialDays.length && daysOfWeek.every((d) => initialDays.includes(d));
+  const scheduleChanged =
+    mode === "create" ||
+    scheduleMode !== initialMode ||
+    timezoneDraft !== initialTz ||
+    timeDraft.trim() !== initialTime.trim() ||
+    !sameDays ||
+    dayOfMonth !== initialDom ||
+    intervalUnit !== initialIntervalUnit ||
+    intervalValue !== initialIntervalValue ||
+    customCron.trim() !== initialCron.trim();
+  const quietChanged =
+    mode === "create" ||
+    quietEnabled !== initialQuietEnabled ||
+    (quietEnabled && (quietStart !== initialQuietStart || quietEnd !== initialQuietEnd));
 
   const previewCron = computePreviewCron({
     scheduleMode,
@@ -284,7 +345,7 @@ export function RoutineDraftForm({
     customCron,
   });
 
-  const tzValid = isValidTimezone(timezoneDraft);
+  const tzValid = intlTimeZone !== null;
   const intervalMinutesTotal =
     scheduleMode === "interval"
       ? intervalUnit === "minutes"
@@ -298,14 +359,14 @@ export function RoutineDraftForm({
     intervalValue >= 1 &&
     intervalValue <= intervalMax;
   const nextPreviewRuns = useMemo(() => {
-    if (!tzValid) return [];
+    if (!intlTimeZone) return [];
     if (scheduleMode === "interval") {
       if (!intervalValid) return [];
-      return nextIntervalRuns(intervalMinutesTotal, 3);
+      return nextIntervalRuns(intervalMinutesTotal, intlTimeZone, 3);
     }
     if (!previewCron) return [];
-    return nextRuns(previewCron, timezoneDraft, 3);
-  }, [intervalMinutesTotal, intervalValid, previewCron, scheduleMode, timezoneDraft, tzValid]);
+    return nextRuns(previewCron, intlTimeZone, 3);
+  }, [intervalMinutesTotal, intervalValid, intlTimeZone, previewCron, scheduleMode]);
 
   const tzChoices = useMemo(() => {
     const set = new Set<string>([defaultTz, ...COMMON_TIMEZONES]);
@@ -348,52 +409,79 @@ export function RoutineDraftForm({
     if (!tzValid) {
       return { error: "유효한 시간대를 선택해 주세요." as const };
     }
-    if (scheduleMode === "daily" || scheduleMode === "weekly" || scheduleMode === "monthly") {
-      if (!parseStrictTimeOfDay(timeDraft)) {
-        return { error: "실행 시각을 HH:MM 형식(00:00~23:59)으로 입력해 주세요." as const };
+    if (scheduleChanged) {
+      if (scheduleMode === "daily" || scheduleMode === "weekly" || scheduleMode === "monthly") {
+        if (!parseStrictTimeOfDay(timeDraft)) {
+          return { error: "실행 시각을 HH:MM 형식(00:00~23:59)으로 입력해 주세요." as const };
+        }
+      }
+      if (scheduleMode === "weekly" && daysOfWeek.length === 0) {
+        return { error: "실행 요일을 하나 이상 선택해 주세요." as const };
+      }
+      if (scheduleMode === "monthly" && (dayOfMonth < 1 || dayOfMonth > 31)) {
+        return { error: "매월 일자는 1~31 사이로 입력해 주세요." as const };
+      }
+      if (scheduleMode === "interval") {
+        const max = intervalUnit === "minutes" ? MAX_INTERVAL_MINUTES : MAX_INTERVAL_HOURS;
+        if (!Number.isInteger(intervalValue) || intervalValue < 1 || intervalValue > max) {
+          return { error: `반복 간격은 1~${max} 사이 정수로 입력해 주세요.` as const };
+        }
+      }
+      if (scheduleMode === "custom") {
+        if (
+          !customCron.trim() ||
+          !intlTimeZone ||
+          cronError(customCron.trim(), intlTimeZone) !== null
+        ) {
+          return { error: "Cron 표현식을 확인해 주세요." as const };
+        }
       }
     }
-    if (scheduleMode === "weekly" && daysOfWeek.length === 0) {
-      return { error: "실행 요일을 하나 이상 선택해 주세요." as const };
-    }
-    if (scheduleMode === "monthly" && (dayOfMonth < 1 || dayOfMonth > 31)) {
-      return { error: "매월 일자는 1~31 사이로 입력해 주세요." as const };
-    }
-    if (scheduleMode === "interval") {
-      const max = intervalUnit === "minutes" ? MAX_INTERVAL_MINUTES : MAX_INTERVAL_HOURS;
-      if (!Number.isInteger(intervalValue) || intervalValue < 1 || intervalValue > max) {
-        return { error: `반복 간격은 1~${max} 사이 정수로 입력해 주세요.` as const };
-      }
-    }
-    if (scheduleMode === "custom") {
-      if (!customCron.trim() || cronError(customCron.trim(), timezoneDraft) !== null) {
-        return { error: "Cron 표현식을 확인해 주세요." as const };
-      }
-    }
+    const quietTz = initialRoutine?.quietHours
+      ? initialRoutine.quietHours.timezone
+      : !UTC_OFFSET_RE.test(timezoneDraft.trim())
+        ? timezoneDraft
+        : undefined;
     const payload: BotRoutineMutationInput & {
       readonly title: string;
       readonly deepDrill?: boolean;
     } = {
       title: cleanTitle,
-      ...(promptDraft.trim() ? { promptMd: promptDraft.trim() } : {}),
-      scheduleMode,
-      timezone: timezoneDraft,
-      ...(scheduleMode === "daily" || scheduleMode === "weekly" || scheduleMode === "monthly"
-        ? { timeOfDay: timeDraft.trim() }
+      ...(mode === "edit"
+        ? { promptMd: promptDraft.trim() }
+        : promptDraft.trim()
+          ? { promptMd: promptDraft.trim() }
+          : {}),
+      ...(scheduleChanged
+        ? {
+            scheduleMode,
+            timezone: timezoneDraft,
+            ...(scheduleMode === "daily" || scheduleMode === "weekly" || scheduleMode === "monthly"
+              ? { timeOfDay: timeDraft.trim() }
+              : {}),
+            ...(scheduleMode === "weekly" ? { daysOfWeek } : {}),
+            ...(scheduleMode === "monthly" ? { dayOfMonth } : {}),
+            ...(scheduleMode === "interval"
+              ? intervalUnit === "minutes"
+                ? { intervalMinutes: intervalValue, intervalHours: 0 }
+                : { intervalHours: intervalValue, intervalMinutes: 0 }
+              : {}),
+            ...(scheduleMode === "custom" ? { cron: customCron.trim() } : {}),
+          }
         : {}),
-      ...(scheduleMode === "weekly" ? { daysOfWeek } : {}),
-      ...(scheduleMode === "monthly" ? { dayOfMonth } : {}),
-      ...(scheduleMode === "interval"
-        ? intervalUnit === "minutes"
-          ? { intervalMinutes: intervalValue }
-          : { intervalHours: intervalValue }
-        : {}),
-      ...(scheduleMode === "custom" ? { cron: customCron.trim() } : {}),
       missedPolicy: effectiveMissedPolicy,
       overlapPolicy,
-      quietHours: quietEnabled
-        ? { start: quietStart, end: quietEnd, timezone: timezoneDraft }
-        : null,
+      ...(quietChanged
+        ? {
+            quietHours: quietEnabled
+              ? {
+                  start: quietStart,
+                  end: quietEnd,
+                  ...(quietTz ? { timezone: quietTz } : {}),
+                }
+              : null,
+          }
+        : {}),
       workflowId: workflowId.trim() || null,
       ...(mode === "create" && deepDrill ? { deepDrill } : {}),
     };
@@ -499,6 +587,7 @@ export function RoutineDraftForm({
             <label className="flex flex-col gap-1">
               <span className="font-semibold text-muted-foreground">단위</span>
               <select
+                data-testid="routine-interval-unit"
                 value={intervalUnit}
                 onChange={(e) => setIntervalUnit(e.target.value as "minutes" | "hours")}
                 className={AF_INPUT_CLASS}
@@ -809,6 +898,8 @@ export function RoutineEditor({
 
   const blockedByGuard = estopActive || bootHold;
   const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const disconnected = useClientDisconnected();
+  const writeLocked = viewOnly || disconnected;
 
   const openCreator = () => {
     setEditingId(null);
@@ -935,13 +1026,23 @@ export function RoutineEditor({
         <button
           type="button"
           data-testid="routine-create-btn"
-          disabled={viewOnly}
+          disabled={writeLocked}
           onClick={openCreator}
           className={`${AF_BTN_ACTION} px-2.5 py-1 text-[length:var(--t-2xs)]`}
         >
           + 새 스케줄 만들기
         </button>
       </div>
+
+      {disconnected ? (
+        <div
+          data-testid="routine-offline-banner"
+          style={toneSurfaceStyle()}
+          className="rounded-[var(--r-md)] px-3 py-2 text-[length:var(--t-2xs)] text-[var(--needs,var(--status-waiting))]"
+        >
+          {offlineActionErrorMessage()}
+        </div>
+      ) : null}
 
       {bootHold ? (
         <div
@@ -1041,7 +1142,7 @@ export function RoutineEditor({
                 <button
                   type="button"
                   data-testid={`routine-test-run-${routine.routineId}`}
-                  disabled={viewOnly || isDryRunning || blockedByGuard}
+                  disabled={writeLocked || isDryRunning || blockedByGuard}
                   onClick={() => {
                     void handleSafeDryRun(routine.routineId);
                   }}
@@ -1052,7 +1153,7 @@ export function RoutineEditor({
                 <button
                   type="button"
                   data-testid={`routine-edit-btn-${routine.routineId}`}
-                  disabled={viewOnly && !isEditing}
+                  disabled={writeLocked && !isEditing}
                   onClick={() => (isEditing ? setEditingId(null) : openEditor(routine))}
                   className={`${AF_BTN_SECONDARY} px-2 py-1 text-[length:var(--t-2xs)]`}
                 >
@@ -1063,7 +1164,7 @@ export function RoutineEditor({
                     type="button"
                     data-testid={`routine-toggle-${routine.routineId}`}
                     aria-label={isPaused ? `Enable ${routine.name}` : `Pause ${routine.name}`}
-                    disabled={viewOnly || isToggling || (blockedByGuard && isPaused)}
+                    disabled={writeLocked || isToggling || (blockedByGuard && isPaused)}
                     onClick={() => {
                       void handleToggle(routine.routineId, !isPaused);
                     }}
@@ -1075,7 +1176,7 @@ export function RoutineEditor({
                 <button
                   type="button"
                   data-testid={`routine-delete-btn-${routine.routineId}`}
-                  disabled={viewOnly && confirmDeleteId !== routine.routineId}
+                  disabled={writeLocked && confirmDeleteId !== routine.routineId}
                   onClick={() =>
                     setConfirmDeleteId(
                       confirmDeleteId === routine.routineId ? null : routine.routineId,
@@ -1102,7 +1203,7 @@ export function RoutineEditor({
                   <button
                     type="button"
                     data-testid={`routine-confirm-delete-${routine.routineId}`}
-                    disabled={viewOnly || isDeleting}
+                    disabled={writeLocked || isDeleting}
                     onClick={() => void handleDelete(routine.routineId)}
                     className={`${AF_BTN_ACTION} px-2 py-0.5 text-[length:var(--t-2xs)]`}
                   >

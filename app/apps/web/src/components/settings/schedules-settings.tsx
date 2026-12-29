@@ -170,14 +170,22 @@ export function SchedulesSettings({
   });
 
   const estopActive = statusQuery.data === true;
-  const statusUnavailable = statusQuery.isError;
+  const statusError = statusQuery.isError;
+  const statusUnavailable = statusQuery.isPending || statusQuery.isError;
   const blockedByGuard = estopActive || bootHold;
   const bots = botsQuery.data ?? [];
   const routines = calendarQuery.data?.routines ?? [];
+  const selectedBotMissing =
+    selectedBotId !== "" &&
+    !botsQuery.isLoading &&
+    !botsQuery.isError &&
+    !bots.some((b) => b.botId === selectedBotId);
   const effectiveSelectedBotId =
     selectedBotId && bots.some((b) => b.botId === selectedBotId)
       ? selectedBotId
-      : (bots[0]?.botId ?? "");
+      : selectedBotMissing
+        ? ""
+        : (bots[0]?.botId ?? "");
 
   const calendarItem = selectedRef
     ? (routines.find(
@@ -397,7 +405,7 @@ export function SchedulesSettings({
           </p>
         ) : null}
 
-        {statusUnavailable ? (
+        {statusError ? (
           <div
             data-part="note"
             data-tone="failed"
@@ -502,13 +510,30 @@ export function SchedulesSettings({
                     {bots.length === 0 ? (
                       <option value="">{isKo ? "선택 가능한 봇 없음" : "No bots available"}</option>
                     ) : (
-                      bots.map((bot) => (
-                        <option key={bot.botId} value={bot.botId}>
-                          {bot.displayName}
-                        </option>
-                      ))
+                      <>
+                        {selectedBotMissing ? (
+                          <option value="">
+                            {isKo ? "선택한 봇을 다시 골라 주세요" : "Select an available bot"}
+                          </option>
+                        ) : null}
+                        {bots.map((bot) => (
+                          <option key={bot.botId} value={bot.botId}>
+                            {bot.displayName}
+                          </option>
+                        ))}
+                      </>
                     )}
                   </select>
+                  {selectedBotMissing ? (
+                    <span
+                      data-testid="settings-schedule-bot-missing"
+                      className="text-[length:var(--t-2xs)] text-[var(--failed,var(--status-failed))]"
+                    >
+                      {isKo
+                        ? "이전 담당 봇이 목록에서 사라졌습니다. 다시 선택해 주세요."
+                        : "The previously selected bot is no longer available. Please choose another."}
+                    </span>
+                  ) : null}
                 </label>
               }
             />

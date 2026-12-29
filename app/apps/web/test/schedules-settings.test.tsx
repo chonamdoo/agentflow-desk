@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RoutineEditor } from "@/components/bots/routine-editor";
 import { SchedulesSettings } from "@/components/settings/schedules-settings";
+import { ScheduleCalendarRoutineSchema } from "@/lib/schedule-calendar";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -429,12 +430,14 @@ describe("SchedulesSettings (#4288)", () => {
       );
       expect(patch?.body).toMatchObject({
         title: "수정된 점검",
-        intervalMinutes: 90,
         missedPolicy: "catch_up",
         overlapPolicy: "queue",
-        quietHours: { start: "22:00", end: "07:00" },
         workflowId: "wf-1",
       });
+      expect(patch?.body).not.toHaveProperty("timezone");
+      expect(patch?.body).not.toHaveProperty("quietHours");
+      expect(patch?.body).not.toHaveProperty("intervalMinutes");
+      expect(patch?.body).not.toHaveProperty("daysOfWeek");
     });
 
     act(() => useConnectionStore.setState({ disconnected: true }));
@@ -476,6 +479,220 @@ describe("SchedulesSettings (#4288)", () => {
     expect(
       (screen.getByTestId("settings-schedules-create-btn") as HTMLButtonElement).disabled,
     ).toBe(true);
+  });
+
+  it("parses numeric daysOfWeek from mobile clients and preserves UTC+05:30, interval unit switches, empty prompt clears, and weekly schedules without daysOfWeek", async () => {
+    const parsed = ScheduleCalendarRoutineSchema.parse({
+      routineId: "rt-mobile",
+      botId: "bot-alpha",
+      botName: "알파 봇",
+      title: "모바일 주간",
+      scheduleMode: "weekly",
+      daysOfWeek: [1, 3, 5, 7],
+      scheduleSummary: "매주 월·수·금·일 09:00",
+      timezone: "UTC+05:30",
+      paused: true,
+      state: "paused",
+      nextRunAtMs: null,
+    });
+    expect(parsed.daysOfWeek).toEqual(["mon", "wed", "fri", "sun"]);
+
+    const server = setupServer([
+      {
+        routineId: "rt-weekly-empty",
+        botId: "bot-alpha",
+        botName: "알파 봇",
+        title: "요일 미지정 주간",
+        promptMd: "지울 지침",
+        scheduleMode: "weekly",
+        timeOfDay: "08:15",
+        daysOfWeek: null,
+        cron: "15 8 * * 1-5",
+        scheduleSummary: "매주 평일 08:15",
+        timezone: "UTC+05:30",
+        paused: true,
+        state: "paused",
+        nextRunAtMs: null,
+      },
+    ]);
+
+    renderWithClient(
+      <SchedulesSettings initialBotId="bot-alpha" initialRoutineId="rt-weekly-empty" />,
+      undefined,
+      { withRouter: true },
+    );
+
+    await waitFor(() =>
+      expect(
+        (screen.getByTestId("settings-schedule-detail-edit") as HTMLButtonElement).disabled,
+      ).toBe(false),
+    );
+    fireEvent.click(screen.getByTestId("settings-schedule-detail-edit"));
+    expect((screen.getByTestId("routine-timezone-select") as HTMLSelectElement).value).toBe(
+      "UTC+05:30",
+    );
+    fireEvent.change(screen.getByTestId("routine-title-input"), {
+      target: { value: "제목만 수정" },
+    });
+    fireEvent.change(screen.getByTestId("routine-prompt-input"), {
+      target: { value: "" },
+    });
+    fireEvent.click(screen.getByTestId("routine-save-btn"));
+    await waitFor(() => {
+      const patch = server.requests.find(
+        (r) => r.method === "PATCH" && r.path === "/api/bots/bot-alpha/routines/rt-weekly-empty",
+      );
+      expect(patch?.body).toMatchObject({
+        title: "제목만 수정",
+        promptMd: "",
+      });
+      expect(patch?.body).not.toHaveProperty("daysOfWeek");
+      expect(patch?.body).not.toHaveProperty("timezone");
+      expect(patch?.body).not.toHaveProperty("timeOfDay");
+    });
+
+    await waitFor(() =>
+      expect(
+        (screen.getByTestId("settings-schedule-detail-edit") as HTMLButtonElement).disabled,
+      ).toBe(false),
+    );
+    fireEvent.click(screen.getByTestId("settings-schedule-detail-edit"));
+    fireEvent.change(screen.getByTestId("routine-time-input"), { target: { value: "10:00" } });
+    fireEvent.click(screen.getByTestId("routine-save-btn"));
+    await waitFor(() => {
+      const patches = server.requests.filter(
+        (r) => r.method === "PATCH" && r.path === "/api/bots/bot-alpha/routines/rt-weekly-empty",
+      );
+      expect(patches.at(-1)?.body).toMatchObject({
+        timeOfDay: "10:00",
+        timezone: "UTC+05:30",
+      });
+    });
+
+    await waitFor(() =>
+      expect(
+        (screen.getByTestId("settings-schedule-detail-edit") as HTMLButtonElement).disabled,
+      ).toBe(false),
+    );
+    fireEvent.click(screen.getByTestId("settings-schedule-detail-edit"));
+    fireEvent.change(screen.getByTestId("routine-mode-select"), { target: { value: "interval" } });
+    fireEvent.change(screen.getByTestId("routine-interval-unit"), { target: { value: "hours" } });
+    fireEvent.change(screen.getByTestId("routine-interval-value"), { target: { value: "2" } });
+    fireEvent.click(screen.getByTestId("routine-save-btn"));
+    await waitFor(() => {
+      const patches = server.requests.filter(
+        (r) => r.method === "PATCH" && r.path === "/api/bots/bot-alpha/routines/rt-weekly-empty",
+      );
+      expect(patches.at(-1)?.body).toMatchObject({
+        scheduleMode: "interval",
+        intervalHours: 2,
+        intervalMinutes: 0,
+      });
+    });
+  });
+
+  it("aligns interval preview to timezone offset (Asia/Seoul 2h -> even hours) and locks RoutineEditor offline", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-28T15:30:00Z"));
+      renderWithClient(
+        <RoutineEditor
+          botId="bot-alpha"
+          routines={[{ routineId: "rt-1", name: "점검", triggerKind: "cron", paused: true }]}
+          onToggleRoutine={vi.fn()}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("routine-create-btn"));
+      fireEvent.change(screen.getByTestId("routine-timezone-select"), {
+        target: { value: "Asia/Seoul" },
+      });
+      fireEvent.change(screen.getByTestId("routine-mode-select"), {
+        target: { value: "interval" },
+      });
+      fireEvent.change(screen.getByTestId("routine-interval-unit"), { target: { value: "hours" } });
+      fireEvent.change(screen.getByTestId("routine-interval-value"), { target: { value: "2" } });
+      expect(screen.getByTestId("routine-next-runs-preview").textContent).toContain("02:00");
+      expect(screen.getByTestId("routine-next-runs-preview").textContent).toContain("04:00");
+      expect(screen.getByTestId("routine-next-runs-preview").textContent).toContain("06:00");
+
+      act(() => useConnectionStore.setState({ disconnected: true }));
+      expect(screen.getByTestId("routine-offline-banner")).toBeTruthy();
+      expect((screen.getByTestId("routine-create-btn") as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByTestId("routine-toggle-rt-1") as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByTestId("routine-test-run-rt-1") as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears selected bot instead of silently falling back when the bot disappears on refetch", async () => {
+    const bots = [
+      {
+        botId: "bot-a",
+        slug: "bot-a",
+        displayName: "봇 A",
+        kind: "specialist",
+        role: "a",
+        soulSha256: "a".repeat(64),
+        autonomyLevel: 0,
+        execTier: 1,
+        policyEpoch: 1,
+        state: "active",
+      },
+      {
+        botId: "bot-b",
+        slug: "bot-b",
+        displayName: "봇 B",
+        kind: "specialist",
+        role: "b",
+        soulSha256: "b".repeat(64),
+        autonomyLevel: 0,
+        execTier: 1,
+        policyEpoch: 1,
+        state: "active",
+      },
+    ];
+    let currentBots = [...bots];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://127.0.0.1:4317");
+      if (url.pathname === "/api/bots") return json({ bots: currentBots });
+      if (url.pathname === "/api/bots/status") return json({ estop: false });
+      if (url.pathname === "/api/schedules/calendar") {
+        return json({
+          timezone: "Asia/Seoul",
+          startMs: Date.now() - 86_400_000,
+          endMs: Date.now() + 7 * 86_400_000,
+          routines: [],
+          occurrences: [],
+          upcoming: [],
+        });
+      }
+      return json({});
+    });
+
+    const { queryClient } = renderWithClient(<SchedulesSettings />, undefined, {
+      withRouter: true,
+    });
+    await screen.findByTestId("settings-schedules-empty");
+    fireEvent.click(screen.getByTestId("settings-schedules-create-btn"));
+    fireEvent.change(screen.getByTestId("settings-schedule-bot-select"), {
+      target: { value: "bot-b" },
+    });
+
+    currentBots = bots.slice(0, 1);
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ["settings", "schedules", "bots"] });
+    });
+
+    expect(await screen.findByTestId("settings-schedule-bot-missing")).toBeTruthy();
+    expect((screen.getByTestId("settings-schedule-bot-select") as HTMLSelectElement).value).toBe(
+      "",
+    );
+    fireEvent.change(screen.getByTestId("routine-title-input"), { target: { value: "테스트" } });
+    fireEvent.click(screen.getByTestId("routine-save-btn"));
+    expect((await screen.findByRole("alert")).textContent).toContain("담당 봇을 선택");
   });
 
   it("validates empty weekdays on weekly schedule in RoutineEditor", async () => {

@@ -2,6 +2,51 @@ import { z } from "zod";
 import { isMockMode, serverOrigin } from "@/lib/api";
 import { ApiRequestError, createFetcher } from "@/lib/api/http";
 
+const DOW_KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
+const DOW_ALIASES: Readonly<Record<string, string>> = {
+  "0": "sun",
+  "1": "mon",
+  "2": "tue",
+  "3": "wed",
+  "4": "thu",
+  "5": "fri",
+  "6": "sat",
+  "7": "sun",
+  sun: "sun",
+  sunday: "sun",
+  mon: "mon",
+  monday: "mon",
+  tue: "tue",
+  tues: "tue",
+  tuesday: "tue",
+  wed: "wed",
+  wednesday: "wed",
+  thu: "thu",
+  thur: "thu",
+  thurs: "thu",
+  thursday: "thu",
+  fri: "fri",
+  friday: "fri",
+  sat: "sat",
+  saturday: "sat",
+};
+
+export function normalizeDaysOfWeek(raw: readonly (string | number)[]): string[] {
+  const out: string[] = [];
+  for (const item of raw) {
+    let key: string | undefined;
+    if (typeof item === "number") {
+      if (Number.isInteger(item) && item >= 0 && item <= 7) {
+        key = DOW_KEYS[item === 7 ? 0 : item];
+      }
+    } else if (typeof item === "string") {
+      key = DOW_ALIASES[item.trim().toLowerCase()];
+    }
+    if (key && !out.includes(key)) out.push(key);
+  }
+  return out;
+}
+
 export const ScheduleCalendarRoutineSchema = z.object({
   routineId: z.string(),
   botId: z.string(),
@@ -10,7 +55,10 @@ export const ScheduleCalendarRoutineSchema = z.object({
   promptMd: z.string().nullish(),
   scheduleMode: z.string().nullish(),
   timeOfDay: z.string().nullish(),
-  daysOfWeek: z.array(z.string()).nullish(),
+  daysOfWeek: z
+    .array(z.union([z.string(), z.number()]))
+    .nullish()
+    .transform((v) => (v == null ? v : normalizeDaysOfWeek(v))),
   dayOfMonth: z.number().nullish(),
   cron: z.string().nullish(),
   scheduleSummary: z.string(),

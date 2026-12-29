@@ -212,6 +212,21 @@ test("settings schedules real-server create paused, preserve existing fields on 
     expect(seedRes.ok(), await seedRes.text()).toBe(true);
     const existingRoutineId = ((await seedRes.json()) as { routine: { routineId: string } }).routine
       .routineId;
+    const mobileWeeklyRes = await page.request.post(`${server.url}/api/bots/sched-alpha/routines`, {
+      headers,
+      data: {
+        title: "모바일 주간 일정",
+        scheduleMode: "weekly",
+        timeOfDay: "08:15",
+        daysOfWeek: [1, 3, 5],
+        timezone: "Asia/Seoul",
+        promptMd: "모바일에서 만든 일정",
+        paused: true,
+      },
+    });
+    expect(mobileWeeklyRes.ok(), await mobileWeeklyRes.text()).toBe(true);
+    const mobileWeeklyId = ((await mobileWeeklyRes.json()) as { routine: { routineId: string } })
+      .routine.routineId;
 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/settings/schedules`);
@@ -220,6 +235,9 @@ test("settings schedules real-server create paused, preserve existing fields on 
     await expect(existingRow).toBeVisible();
     await expect(existingRow).toContainText("활성");
     await expect(existingRow.getByRole("button")).toHaveCount(0);
+    await expect(page.getByTestId(`settings-schedule-row-${mobileWeeklyId}`)).toContainText(
+      "모바일 주간 일정",
+    );
 
     await page.getByTestId("settings-schedules-create-btn").click();
     await page.getByTestId("settings-schedule-bot-select").selectOption("sched-beta");
