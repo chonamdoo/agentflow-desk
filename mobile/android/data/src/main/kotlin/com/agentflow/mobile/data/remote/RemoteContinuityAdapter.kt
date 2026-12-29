@@ -339,41 +339,28 @@ class EncryptedRemoteNetworkObserver(
     }
 
     fun stop() {
-        val hasWork = synchronized(deliveryLock) {
-            synchronized(lock) {
-                if (!started && activeHandle == null && pendingCloseHandles.isEmpty()) {
-                    false
-                } else {
-                    if (observerGeneration < ULong.MAX_VALUE) {
-                        observerGeneration += 1uL
-                    }
-                    started = false
-                    activePaths.clear()
-                    val handle = activeHandle
-                    if (handle != null) {
-                        pendingCloseHandles += handle
-                        activeHandle = null
-                    }
-                    true
-                }
-            }
-        }
-        if (hasWork) {
-            try {
-                drainPendingHandles()?.let { throw it }
-            } finally {
-                onStopped()
-            }
-        }
+        stopOrClose(markClosed = false)
+    }
+
+    internal fun stopAndInvoke(beforeDrain: (Boolean) -> Unit) {
+        stopOrClose(markClosed = false, beforeDrain = beforeDrain)
     }
 
     override fun close() {
+        stopOrClose(markClosed = true)
+    }
+
+    private fun stopOrClose(markClosed: Boolean, beforeDrain: (Boolean) -> Unit = {}) {
+        var stoppedError: Throwable? = null
         val hasWork = synchronized(deliveryLock) {
-            synchronized(lock) {
-                if (closed && activeHandle == null && pendingCloseHandles.isEmpty()) {
+            val transition = synchronized(lock) {
+                val alreadyDone = if (markClosed) closed else !started
+                if (alreadyDone && activeHandle == null && pendingCloseHandles.isEmpty()) {
                     false
                 } else {
-                    closed = true
+                    if (markClosed) {
+                        closed = true
+                    }
                     started = false
                     if (observerGeneration < ULong.MAX_VALUE) {
                         observerGeneration += 1uL
@@ -387,14 +374,24 @@ class EncryptedRemoteNetworkObserver(
                     true
                 }
             }
+            try {
+                if (transition) {
+                    onStopped()
+                }
+                beforeDrain(transition)
+            } catch (t: Throwable) {
+                stoppedError = t
+            }
+            transition
         }
         if (hasWork) {
-            try {
-                drainPendingHandles()?.let { throw it }
-            } finally {
-                onStopped()
+            val closeError = drainPendingHandles()
+            if (closeError != null) {
+                stoppedError?.let { closeError.addSuppressed(it) }
+                throw closeError
             }
         }
+        stoppedError?.let { throw it }
     }
 
     private fun drainPendingHandles(): Throwable? {
@@ -1238,28 +1235,11 @@ class RemoteRouteController(
 
     fun validateWrite(generation: ULong, txDeltaBytes: Long = 0L, nowMs: Long) {
         synchronized(stateLock) {
-            if (revoked) {
-                throw RemoteContinuityException.DeviceRevoked()
+            if (attachedToAdapter.get()) {
+                throw IllegalStateException("route_controller_attached_to_adapter")
             }
-            if (activeGeneration == 0uL) {
-                throw RemoteContinuityException.RouteUnavailable()
-            }
-            if (generation != activeGeneration) {
-                throw RemoteContinuityException.StaleGeneration(activeGeneration, generation)
-            }
-            if (nowMs < 0L || nowMs < clock.highWaterNowMs) {
-                throw RemoteContinuityException.ClockRollback(nowMs, clock.highWaterNowMs)
-            }
-            clock.highWaterNowMs = nowMs
-            val preCheck = evaluateRekeyLocked(nowMs)
-            if (preCheck != null) {
-                throw RemoteContinuityException.RekeyRequired(preCheck)
-            }
-            txBytes = saturatingAddNonNegative(txBytes, txDeltaBytes)
-            val postCheck = evaluateRekeyLocked(nowMs)
-            if (postCheck != null) {
-                throw RemoteContinuityException.RekeyRequired(postCheck)
-            }
+            validateWriteClockAndRekeyLocked(generation, txDeltaBytes, nowMs)
+            commitWriteBytesLocked(txDeltaBytes)
         }
     }
 
@@ -2179,10 +2159,12 @@ class RemoteContinuityAdapter(
                 disconnect(RemoteDisconnectReason.TRANSPORT_LOST, nowMs = nowMs)
             }
         } catch (t: Throwable) {
-            routeController.onTransportLost = null
             if (claimedCursor) cursorStore.releaseAdapterClaim()
             if (claimedTicket) ticketStore.releaseAdapterClaim()
-            if (claimedRoute) routeController.releaseAdapterClaim()
+            if (claimedRoute) {
+                routeController.onTransportLost = null
+                routeController.releaseAdapterClaim()
+            }
             if (claimedPin) pinStore.releaseAdapterClaim()
             throw t
         }
@@ -2232,6 +2214,9 @@ class RemoteContinuityAdapter(
     val permissionEpoch: ULong
         get() = synchronized(lock) { currentPermissionEpoch }
 
+    internal val currentDisconnectRevision: Long
+        get() = synchronized(lock) { disconnectRevision }
+
     val currentHighWaterMs: Long
         get() = synchronized(lock) { sharedClock.highWaterNowMs }
 
@@ -2255,9 +2240,14 @@ class RemoteContinuityAdapter(
     }
 
     fun stop() {
-        try {
-            observer?.stop()
-        } finally {
+        val obs = observer
+        if (obs != null) {
+            obs.stopAndInvoke { transitioned ->
+                if (!transitioned && !obs.isRunning) {
+                    routeController.resetLanDwell()
+                }
+            }
+        } else {
             routeController.resetLanDwell()
         }
     }
@@ -2630,6 +2620,10 @@ class RemoteContinuityAdapter(
                 }
                 if (disconnectRevision != initialDisconnectRevision) {
                     throw RemoteContinuityException.RouteUnavailable()
+                }
+                val currentGeneration = routeController.currentGeneration
+                if (currentGeneration != 0uL && currentGeneration != generation) {
+                    throw RemoteContinuityException.StaleGeneration(currentGeneration, generation)
                 }
                 val currentEpochs = validateActiveSessionAndEpochsLocked()
                 if (currentEpochs != expectedEpochs) {

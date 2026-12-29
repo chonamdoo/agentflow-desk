@@ -876,6 +876,11 @@ class RemoteContinuityAdapterTest {
         assertThrows(RemoteContinuityException.RekeyRequired::class.java) {
             controller.validateWrite(gen2, txDeltaBytes = 40L, nowMs = 4_000L)
         }
+        assertNull(controller.evaluateRekey(nowMs = 4_500L))
+        assertEquals(
+            RemoteRekeyReason.BYTE_LIMIT_REACHED,
+            controller.recordReceive(gen2, rxDeltaBytes = 100L, nowMs = 4_800L),
+        )
         assertThrows(RemoteContinuityException.RekeyRequired::class.java) {
             controller.trySwitchToCandidate(
                 RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 0uL, 0uL, 0uL, resetsRekeyWindow = false),
@@ -1354,6 +1359,11 @@ class RemoteContinuityAdapterTest {
         assertEquals("host-1", adapter1.currentBinding().hostId)
         val consumed = adapter1.resume(ticket1.ticketId, RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 0uL, 0uL, 1uL), true, nowMs = 1_100L)
         assertTrue(consumed > 0uL)
+        val revisionBeforeLoss = adapter1.currentDisconnectRevision
+        adapter1.routeController.handleTransportLost(nowMs = 1_200L)
+        assertEquals(LogicalSessionState.DISCONNECTED, adapter1.sessionState)
+        assertEquals(PhysicalSocketState.DOWN, adapter1.socketState)
+        assertEquals(revisionBeforeLoss + 1L, adapter1.currentDisconnectRevision)
     }
 
     @Test
@@ -2222,5 +2232,170 @@ class RemoteContinuityAdapterTest {
         assertEquals(LogicalSessionState.DISCONNECTED, adapter.sessionState)
         assertEquals(PhysicalSocketState.DOWN, adapter.socketState)
         assertNull(adapter.routeController.currentActiveEpochs)
+    }
+
+    @Test
+    fun validateWritePostPersistChecksGenerationBeforeEpochInvalidation() {
+        val otherKey = generateP256KeyPair()
+        val otherSec1 = HostKeyCrypto.encodeP256PublicKeySec1(otherKey.public as ECPublicKey)
+        val otherNoise = noiseKey(91)
+        val hook = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
+        lateinit var adapter: RemoteContinuityAdapter
+        val ticketStore = ResumeTicketStore(
+            persistHighWaterMs = {
+                hook.getAndSet(null)?.invoke()
+            },
+        )
+        adapter = RemoteContinuityAdapter(
+            isEncryptedRemoteEnabled = true,
+            routeController = RemoteRouteController(rekeyAfterMs = 10_000L, rekeyAfterBytes = 100L),
+            ticketStore = ticketStore,
+            initialHostId = "h-gen",
+            initialDeviceId = "d-gen",
+            initialHostKeyEpoch = 1uL,
+            initialDeviceEpoch = 1uL,
+            initialPermissionEpoch = 1uL,
+            cursorStore = RemoteCursorStore(initialPermissionEpoch = 1uL),
+        )
+        val oldGen = adapter.cutover(
+            RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL),
+            nowMs = 1_000L,
+        )
+        var newGen = 0uL
+        hook.set {
+            adapter.pinStore.pinInitial(HostPin("h-gen", 2uL, otherSec1, otherNoise))
+            newGen = adapter.cutover(
+                RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 2uL, 1uL, 1uL, resetsRekeyWindow = true),
+                nowMs = 1_100L,
+            )
+        }
+        assertThrows(RemoteContinuityException.StaleGeneration::class.java) {
+            adapter.validateWrite(oldGen, txDeltaBytes = 10L, nowMs = 1_050L)
+        }
+        assertNull(hook.get())
+        assertTrue(newGen > oldGen)
+        assertEquals(LogicalSessionState.ACTIVE, adapter.sessionState)
+        assertEquals(PhysicalSocketState.CONNECTED, adapter.socketState)
+        assertEquals(2uL, adapter.routeController.currentActiveEpochs?.hostKeyEpoch)
+        adapter.validateWrite(newGen, txDeltaBytes = 10L, nowMs = 1_200L)
+    }
+
+    @Test
+    fun delayedObserverStopResetsDwellBeforeNewerStartCanAcquire() {
+        var nowMs = 1_000L
+        val callbacks = mutableListOf<RemoteNetworkPathCallback>()
+        val dwellObservedAtClose = java.util.concurrent.atomic.AtomicLong(-1L)
+        lateinit var adapter: RemoteContinuityAdapter
+        val provider = object : RemoteNetworkPathProvider {
+            override fun register(callback: RemoteNetworkPathCallback): RemoteNetworkObserverHandle {
+                callbacks += callback
+                val idx = callbacks.size - 1
+                return object : RemoteNetworkObserverHandle {
+                    override fun close() {
+                        if (idx == 0) {
+                            dwellObservedAtClose.set(adapter.routeController.lanDwellMs(nowMs))
+                        }
+                    }
+                }
+            }
+        }
+        adapter = RemoteContinuityAdapter(
+            isEncryptedRemoteEnabled = true,
+            pathProvider = provider,
+            clockMs = { nowMs },
+        )
+        assertTrue(adapter.start())
+        callbacks[0].onPathChanged(RemoteNetworkPath(RemoteNetworkPathKind.WIFI, true, true, 1L))
+        nowMs = 3_500L
+        assertEquals(2_500L, adapter.routeController.lanDwellMs(nowMs))
+
+        adapter.stop()
+        assertEquals(0L, dwellObservedAtClose.get())
+
+        val onStoppedEntered = CountDownLatch(1)
+        val allowOnStoppedExit = CountDownLatch(1)
+        val restartAttemptFinished = CountDownLatch(1)
+        val restartResult = AtomicBoolean(false)
+        val raceCallbacks = mutableListOf<RemoteNetworkPathCallback>()
+        val raceController = RemoteRouteController(lanDwellThresholdMs = 2_000L)
+        lateinit var raceObserver: EncryptedRemoteNetworkObserver
+        val raceProvider = object : RemoteNetworkPathProvider {
+            override fun register(callback: RemoteNetworkPathCallback): RemoteNetworkObserverHandle {
+                raceCallbacks += callback
+                return object : RemoteNetworkObserverHandle {
+                    override fun close() {}
+                }
+            }
+        }
+        raceObserver = EncryptedRemoteNetworkObserver(
+            provider = raceProvider,
+            onStopped = {
+                raceController.resetLanDwell()
+                onStoppedEntered.countDown()
+                assertTrue(allowOnStoppedExit.await(5, TimeUnit.SECONDS))
+            },
+            onPathEvent = { path ->
+                raceController.recordNetworkPath(path, nowMs)
+            },
+        )
+        assertTrue(raceObserver.start())
+        raceCallbacks[0].onPathChanged(RemoteNetworkPath(RemoteNetworkPathKind.WIFI, true, true, 10L))
+        nowMs = 6_000L
+        assertEquals(2_500L, raceController.lanDwellMs(nowMs))
+
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val stopFuture = executor.submit { raceObserver.stop() }
+            assertTrue(onStoppedEntered.await(5, TimeUnit.SECONDS))
+            val startFuture = executor.submit {
+                val started = raceObserver.start()
+                restartResult.set(started)
+                if (started) {
+                    raceCallbacks[1].onPathChanged(RemoteNetworkPath(RemoteNetworkPathKind.WIFI, true, true, 11L))
+                }
+                restartAttemptFinished.countDown()
+            }
+            assertFalse(restartAttemptFinished.await(150, TimeUnit.MILLISECONDS))
+            allowOnStoppedExit.countDown()
+            stopFuture.get(5, TimeUnit.SECONDS)
+            startFuture.get(5, TimeUnit.SECONDS)
+            assertTrue(restartResult.get())
+            nowMs = 8_500L
+            assertEquals(2_500L, raceController.lanDwellMs(nowMs))
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun routeControllerValidateWriteGuardsAttachedAndDoesNotPreCreditRejectedBytes() {
+        val adapter = RemoteContinuityAdapter(
+            isEncryptedRemoteEnabled = true,
+            initialHostId = "h-rc",
+            initialDeviceId = "d-rc",
+            initialPermissionEpoch = 1uL,
+            cursorStore = RemoteCursorStore(initialPermissionEpoch = 1uL),
+        )
+        val attachedGen = adapter.cutover(
+            RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 0uL, 0uL, 1uL),
+            nowMs = 1_000L,
+        )
+        val attachedError = assertThrows(IllegalStateException::class.java) {
+            adapter.routeController.validateWrite(attachedGen, txDeltaBytes = 10L, nowMs = 1_100L)
+        }
+        assertEquals("route_controller_attached_to_adapter", attachedError.message)
+
+        val standalone = RemoteRouteController(rekeyAfterMs = 10_000L, rekeyAfterBytes = 100L)
+        val gen = standalone.trySwitchToCandidate(
+            RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 0uL, 0uL, 0uL),
+            nowMs = 1_000L,
+        )
+        standalone.validateWrite(gen, txDeltaBytes = 60L, nowMs = 1_100L)
+        val rejected = assertThrows(RemoteContinuityException.RekeyRequired::class.java) {
+            standalone.validateWrite(gen, txDeltaBytes = 50L, nowMs = 1_200L)
+        }
+        assertEquals(RemoteRekeyReason.BYTE_LIMIT_REACHED, rejected.reason)
+        assertNull(standalone.evaluateRekey(nowMs = 1_250L))
+        standalone.validateWrite(gen, txDeltaBytes = 30L, nowMs = 1_300L)
     }
 }
