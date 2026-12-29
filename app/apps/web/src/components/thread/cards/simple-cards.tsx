@@ -38,6 +38,7 @@ import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
   isClientDisconnected,
+  isDuplicateHostReauthError,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
 import { useProjectArchived, useSession, useSetupStatus, useSnapshotData } from "@/lib/queries";
@@ -336,6 +337,7 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
         reportAccountUnavailable(queryClient, sessionId, verifiedSession?.accountId ?? null, error)
       )
         return;
+      if (isDuplicateHostReauthError(error)) return;
       toast.error(t("role.sendError"), { description: error.message });
     },
   });
@@ -529,6 +531,7 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
         retryClientMessageIdRef.current = null;
       }
       if (reportAccountUnavailable(queryClient, sessionId, session?.accountId ?? null, e)) return;
+      if (isDuplicateHostReauthError(e)) return;
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: () => {
@@ -538,7 +541,9 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
   const handleRetry = () => {
     if (retryInFlightRef.current || retry.isPending) return;
     if (isClientDisconnected()) {
-      toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+      if (!isDuplicateHostReauthError()) {
+        toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+      }
       return;
     }
     const existing = retryClientMessageIdRef.current;

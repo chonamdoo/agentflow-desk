@@ -37,3 +37,12 @@ export function offlineActionErrorMessage(lang?: UiLanguage): string {
 export function createOfflineApiError(lang?: UiLanguage): ApiRequestError {
   return new ApiRequestError(0, "offline", offlineActionErrorMessage(lang));
 }
+
+export function isDuplicateHostReauthError(error?: unknown): boolean {
+  if (!useConnectionStore.getState().hostOriginExpired) return false;
+  if (error === undefined) return true;
+  return (
+    error instanceof ApiRequestError &&
+    (error.code === "forbidden_host" || error.code === "offline")
+  );
+}

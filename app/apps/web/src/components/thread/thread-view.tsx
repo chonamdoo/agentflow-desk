@@ -66,6 +66,7 @@ import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
   isClientDisconnected,
+  isDuplicateHostReauthError,
   offlineActionErrorMessage,
   useClientDisconnected,
 } from "@/lib/offline-guard";
@@ -336,6 +337,7 @@ function useFollowupSender({
         failedIdsRef.current.delete(key);
       }
       if (reportAccountUnavailable(queryClient, sessionId, accountId, e)) return;
+      if (isDuplicateHostReauthError(e)) return;
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: () => {
@@ -347,7 +349,9 @@ function useFollowupSender({
     sendPrompt: (prompt: string) => {
       if (sendInFlightRef.current || send.isPending) return;
       if (isClientDisconnected()) {
-        toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+        if (!isDuplicateHostReauthError()) {
+          toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+        }
         return;
       }
       const key = `${sessionId}\0${prompt}`;
@@ -809,6 +813,7 @@ export function ThreadView({
       if (currentScopeKeyRef.current === targetScopeKey) {
         setQuestionError({ scopeKey: targetScopeKey, message: e.message });
       }
+      if (isDuplicateHostReauthError(e)) return;
       toast.error("Couldn't send your answer", { description: e.message });
     },
     onSettled: (_data, _error, { targetScopeKey }) => {
@@ -879,6 +884,7 @@ export function ThreadView({
       if (currentScopeKeyRef.current === targetScopeKey) {
         setQuestionError({ scopeKey: targetScopeKey, message: e.message });
       }
+      if (isDuplicateHostReauthError(e)) return;
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: (_data, _error, { targetScopeKey }) => {
@@ -1000,6 +1006,7 @@ export function ThreadView({
       void queryClient.invalidateQueries({ queryKey: ["session", targetSessionId] });
     },
     onError: (e) => {
+      if (isDuplicateHostReauthError(e)) return;
       toast.error(t("composer.stopError"), { description: e.message });
     },
   });
@@ -1036,25 +1043,29 @@ export function ThreadView({
           <div className="flex h-[calc(var(--sz-control-lg)+var(--s2u))] shrink-0 items-center border-b border-[var(--line)] bg-[var(--paper)] px-[var(--s4u)] max-md:h-[calc(var(--sz-control-lg)+var(--s3u))]">
             <Skeleton className="h-[var(--s4u)] w-40" />
           </div>
-          <TranscriptSkeleton />
+          <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
+            <TranscriptSkeleton />
+          </div>
         </div>
       );
     }
     return (
-      <EmptyState
-        icon={<Sparkles />}
-        title={t(lookupFailed ? "thread.lookupFailed" : "thread.notFound")}
-        className="flex-1"
-        action={
-          <Button asChild size="lg">
-            <Link to="/search" search={{}} replace>
-              {t("search.title")}
-            </Link>
-          </Button>
-        }
-      >
-        {t("thread.searchHint")}
-      </EmptyState>
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
+        <EmptyState
+          icon={<Sparkles />}
+          title={t(lookupFailed ? "thread.lookupFailed" : "thread.notFound")}
+          className="my-auto shrink-0"
+          action={
+            <Button asChild size="lg">
+              <Link to="/search" search={{}} replace>
+                {t("search.title")}
+              </Link>
+            </Button>
+          }
+        >
+          {t("thread.searchHint")}
+        </EmptyState>
+      </div>
     );
   }
 
@@ -1067,7 +1078,7 @@ export function ThreadView({
 
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin"
+      className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin overscroll-y-contain"
       data-composer-surface={session.role === "orchestrator" ? "home" : "session"}
       data-retained-transcripts={retainedTranscriptCount}
     >
@@ -1098,9 +1109,15 @@ export function ThreadView({
         </div>
       )}
       {error ? (
-        <EmptyState icon={<Sparkles />} title="Couldn't load this session" className="flex-1">
-          {error.message}
-        </EmptyState>
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
+          <EmptyState
+            icon={<Sparkles />}
+            title="Couldn't load this session"
+            className="my-auto shrink-0"
+          >
+            {error.message}
+          </EmptyState>
+        </div>
       ) : hasItems && visibleTranscript && threadId ? (
         <Transcript
           key={history ? focusItemId : "live"}
@@ -1157,11 +1174,14 @@ export function ThreadView({
           )}
         </div>
       ) : isLoading || !transcript || !threadId ? (
-        <div className="flex-1">
+        <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
           <TranscriptSkeleton />
         </div>
       ) : (
-        <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin">
+        <div
+          data-thread-empty-scroll="true"
+          className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin"
+        >
           {empty}
           {requestCards && (
             <div className="mx-auto w-full max-w-[680px] px-6 pb-6 max-md:px-4">{requestCards}</div>

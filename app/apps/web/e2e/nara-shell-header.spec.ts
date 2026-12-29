@@ -444,5 +444,204 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
       expect(await part.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
     }
   }
+  const shortSizes = [
+    { width: 320, height: 290 },
+    { width: 320, height: 320 },
+    { width: 320, height: 380 },
+    { width: 320, height: 413 },
+    { width: 344, height: 330 },
+    { width: 667, height: 200 },
+    { width: 667, height: 320 },
+    { width: 1024, height: 300 },
+  ] as const;
+  const input = page.locator(".message-body");
+  const attach = page.locator(".message-attach");
+  const send = page.locator("[data-composer-submit]");
+  const assertBannerAndComposerInView = async (
+    label: string,
+    targetBanner: typeof banner,
+    targetHeader: ReturnType<Page["locator"]>,
+    size: { width: number; height: number },
+    theme: "light" | "dark",
+  ) => {
+    const bannerBox = await targetBanner.boundingBox();
+    const headerBox = await targetHeader.boundingBox();
+    expect(bannerBox, `${label} banner box at ${size.width}x${size.height} ${theme}`).not.toBeNull();
+    expect(headerBox, `${label} header box at ${size.width}x${size.height} ${theme}`).not.toBeNull();
+    if (bannerBox && headerBox) {
+      expect(bannerBox.y, `${label} banner top at ${size.width}x${size.height} ${theme}`).toBeGreaterThanOrEqual(-0.5);
+      expect(
+        bannerBox.y + bannerBox.height,
+        `${label} banner bottom <= header top at ${size.width}x${size.height} ${theme}`,
+      ).toBeLessThanOrEqual(headerBox.y + 0.5);
+      const bannerText = targetBanner.locator("div > span").first();
+      const textBox = await bannerText.boundingBox();
+      expect(textBox, `${label} banner text box at ${size.width}x${size.height} ${theme}`).not.toBeNull();
+      if (textBox) {
+        expect(textBox.y, `${label} banner text top`).toBeGreaterThanOrEqual(bannerBox.y - 0.5);
+        expect(textBox.y + textBox.height, `${label} banner text bottom`).toBeLessThanOrEqual(
+          bannerBox.y + bannerBox.height + 0.5,
+        );
+      }
+      expect(
+        await bannerText.evaluate((el) => el.scrollHeight - el.clientHeight),
+        `${label} banner text height overflow at ${size.width}x${size.height} ${theme}`,
+      ).toBeLessThanOrEqual(1);
+    }
+    for (const [name, locator] of [
+      ["input", input],
+      ["attach", attach],
+      ["send", send],
+    ] as const) {
+      const box = await locator.boundingBox();
+      expect(box, `${label} ${name} box at ${size.width}x${size.height} ${theme}`).not.toBeNull();
+      if (box) {
+        expect(box.y, `${label} ${name} top at ${size.width}x${size.height} ${theme}`).toBeGreaterThanOrEqual(-0.5);
+        expect(
+          box.y + box.height,
+          `${label} ${name} bottom at ${size.width}x${size.height} ${theme}`,
+        ).toBeLessThanOrEqual(size.height + 0.5);
+      }
+    }
+    if (size.height <= 380) {
+      const htmlOverscrollY = await page.evaluate(
+        () => getComputedStyle(document.documentElement).overscrollBehaviorY,
+      );
+      expect(htmlOverscrollY, `${label} html overscroll-y at ${size.width}x${size.height}`).toBe("none");
+    }
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+      `${label} overflowX at ${size.width}x${size.height} ${theme}`,
+    ).toBeLessThanOrEqual(0);
+  };
+
+  for (const theme of ["light", "dark"] as const) {
+    await page.evaluate((nextTheme) => {
+      document.documentElement.classList.toggle("dark", nextTheme === "dark");
+      document.documentElement.setAttribute("data-theme", nextTheme);
+    }, theme);
+    for (const size of shortSizes) {
+      await page.setViewportSize(size);
+      await page.evaluate(
+        () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+      );
+      await assertBannerAndComposerInView("offline", banner, header, size, theme);
+    }
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const recoveryHeartbeat = page.waitForResponse((res) => res.url().endsWith("/health") && res.ok());
   await page.context().setOffline(false);
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await (await recoveryHeartbeat).finished();
+  await expect(banner).toHaveCount(0);
+
+  const draftText = "재인증 초안 보존 확인";
+  let sendAttempts = 0;
+  await page.route(`**/api/sessions/${created.sessionId}/messages`, async (route) => {
+    if (route.request().method() === "POST") {
+      sendAttempts += 1;
+      await route.fulfill({
+        status: 403,
+        contentType: "text/plain; charset=UTF-8",
+        body: "Forbidden host",
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await input.click();
+  await page.keyboard.type(draftText);
+  await send.click();
+  await expect(banner).toHaveAttribute("data-state", "reauth-required");
+  await expect(banner).toContainText("만료");
+  await expect(banner.getByTestId("host-disconnect-retry")).toHaveCount(0);
+  await expect(banner.locator(".animate-spin")).toHaveCount(0);
+  await expect(page.locator("[data-sonner-toast]")).toHaveCount(0);
+  await page.waitForTimeout(300);
+  expect(sendAttempts, "reauth-required must not auto-retry sends").toBe(1);
+  expect(
+    await input.evaluate((el) =>
+      el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement
+        ? el.value
+        : el.getAttribute("data-serialized-value") ?? el.textContent ?? "",
+    ),
+  ).toContain(draftText);
+
+  for (const theme of ["light", "dark"] as const) {
+    await page.evaluate((nextTheme) => {
+      document.documentElement.classList.toggle("dark", nextTheme === "dark");
+      document.documentElement.setAttribute("data-theme", nextTheme);
+    }, theme);
+    for (const size of [
+      { width: 320, height: 290 },
+      { width: 667, height: 200 },
+      { width: 1024, height: 300 },
+    ] as const) {
+      await page.setViewportSize(size);
+      await page.evaluate(
+        () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+      );
+      await assertBannerAndComposerInView("reauth-session", banner, header, size, theme);
+    }
+  }
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.locator('[data-testid="app-sidebar"] a[href="/new"]').click();
+  const startRoot = page.getByTestId("role-chat-start");
+  const starters = page.getByTestId("role-chat-starters");
+  const startHeader = startRoot.locator('[data-chat-header="true"]');
+  await expect(startRoot).toBeVisible();
+  await expect(banner).toHaveAttribute("data-state", "reauth-required");
+  await expect(page.locator("[data-sonner-toast]")).toHaveCount(0);
+
+  for (const size of [
+    { width: 280, height: 240 },
+    { width: 320, height: 220 },
+    { width: 320, height: 240 },
+    { width: 320, height: 290 },
+    { width: 667, height: 200 },
+    { width: 1024, height: 300 },
+  ] as const) {
+    await page.setViewportSize(size);
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    );
+    const startersHeight = await starters.evaluate((el) => el.clientHeight);
+    expect(startersHeight, `starters clientHeight at ${size.width}x${size.height}`).toBeGreaterThanOrEqual(44);
+    const firstStarter = starters.locator("button").first();
+    if ((await firstStarter.count()) > 0) {
+      await firstStarter.click({ trial: true });
+    }
+    if (size.height >= 290 || size.width >= 667) {
+      await assertBannerAndComposerInView("reauth-new", banner, startHeader, size, "dark");
+    } else {
+      await startRoot.evaluate((el) => {
+        el.scrollTop = el.scrollHeight;
+      });
+      await page.evaluate(
+        () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+      );
+      for (const [name, locator] of [
+        ["input", input],
+        ["attach", attach],
+        ["send", send],
+      ] as const) {
+        const box = await locator.boundingBox();
+        expect(box, `reauth-new scrolled ${name} box at ${size.width}x${size.height}`).not.toBeNull();
+        if (box) {
+          expect(box.y).toBeGreaterThanOrEqual(-0.5);
+          expect(box.y + box.height).toBeLessThanOrEqual(size.height + 0.5);
+        }
+      }
+      await startRoot.evaluate((el) => {
+        el.scrollTop = 0;
+      });
+      const bannerBox = await banner.boundingBox();
+      expect(bannerBox?.y ?? -1).toBeGreaterThanOrEqual(-0.5);
+    }
+  }
+  expect(sendAttempts, "navigating to /new must not auto-send").toBe(1);
+  await page.unroute(`**/api/sessions/${created.sessionId}/messages`);
+  await page.setViewportSize({ width: 1440, height: 900 });
 });

@@ -33,6 +33,7 @@ import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
   isClientDisconnected,
+  isDuplicateHostReauthError,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
 import { isGeneralProject } from "@/lib/project-mode";
@@ -735,6 +736,7 @@ export function SessionComposer({
         reportAccountUnavailable(queryClient, targetSessionId, targetSession.accountId ?? null, e)
       )
         return;
+      if (isDuplicateHostReauthError(e)) return;
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: (_d, _e, { sessionId: targetSessionId }) => {
@@ -782,7 +784,7 @@ export function SessionComposer({
       if (epoch !== getComposerDraftAuthEpoch()) return;
       if (!deferClear) restore?.(e);
       onSendErrorRef.current?.(e);
-      if (!wasHomeProjectErrorShownInline(e)) {
+      if (!wasHomeProjectErrorShownInline(e) && !isDuplicateHostReauthError(e)) {
         toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
       }
     },
@@ -799,7 +801,10 @@ export function SessionComposer({
       }
       return client.interrupt(targetSessionId);
     },
-    onError: (e) => toast.error(t("composer.stopError"), { description: e.message }),
+    onError: (e) => {
+      if (isDuplicateHostReauthError(e)) return;
+      toast.error(t("composer.stopError"), { description: e.message });
+    },
     onSettled: (_d, _e, targetSessionId) => {
       inFlightStopSessionsRef.current.delete(targetSessionId);
     },
@@ -1017,7 +1022,9 @@ export function SessionComposer({
       return;
     }
     if (isClientDisconnected()) {
-      toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+      if (!isDuplicateHostReauthError()) {
+        toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+      }
       return;
     }
     const prevCompaction = useCompactionStatusStore.getState().bySession[targetSessionId];
@@ -1050,7 +1057,9 @@ export function SessionComposer({
       if (!allowed || !isMounted || !isSameTarget || isAuthLocked || !isOnline) {
         inFlightSendSessionsRef.current.delete(targetSessionId);
         if (allowed && isMounted && isSameTarget && !isAuthLocked && !isOnline) {
-          toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+          if (!isDuplicateHostReauthError()) {
+            toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+          }
         }
         return;
       }
@@ -1089,7 +1098,9 @@ export function SessionComposer({
     const targetSessionId = session.id;
     if (inFlightStopSessionsRef.current.has(targetSessionId) || stop.isPending) return;
     if (isClientDisconnected()) {
-      toast.error(t("composer.stopError"), { description: offlineActionErrorMessage(lang) });
+      if (!isDuplicateHostReauthError()) {
+        toast.error(t("composer.stopError"), { description: offlineActionErrorMessage(lang) });
+      }
       return;
     }
     inFlightStopSessionsRef.current.add(targetSessionId);
