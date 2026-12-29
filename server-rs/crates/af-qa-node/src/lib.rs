@@ -9,5 +9,6 @@ pub mod hybrid_runtime;
 pub mod journal;
 pub mod probe;
 pub mod process_identity;
+pub mod remote_transport;
 pub mod runner;
 pub mod transport;

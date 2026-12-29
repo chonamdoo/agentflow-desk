@@ -302,6 +302,10 @@ pub const CODEX_INSTALL_METHODS: &[super::CliInstallMethodSpec] = &[
 ];
 
 impl ProviderAdapter for CodexAdapter {
+    const RUNTIME_SAFE_ARGS: &'static [super::runtime_settings::AllowedArgRule] = &[
+        super::runtime_settings::AllowedArgRule::Enum("--color", &["always", "never", "auto"]),
+        super::runtime_settings::AllowedArgRule::Bool("--skip-git-repo-check"),
+    ];
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport =
         OrchestrationTransport::AppServerJsonRpc;

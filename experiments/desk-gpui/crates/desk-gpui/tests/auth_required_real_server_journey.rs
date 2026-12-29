@@ -1965,7 +1965,7 @@ async fn run_connected_journey(
         Duration::from_secs(10),
         |cx| {
             app.read_with(cx, |a, cx| {
-                a.center_mode == crate::CenterMode::Settings
+                a.settings_open
                     && a.settings_page
                         == crate::SettingsPage::Native(crate::settings_pane::SettingsTab::Models)
                     && a.provider_accounts_state.login_command.is_some()

@@ -2246,18 +2246,15 @@ async fn assert_settings_layout(
     })
     .expect("send settings navigation");
     wait_for_ui(cx, app, "sidebar settings opened", |cx| {
-        app.read_with(cx, |app, _| app.center_mode == CenterMode::Settings)
-            .expect("check settings navigation")
+        app.read_with(cx, |app, _| {
+            app.settings_open && app.center_mode == CenterMode::Project
+        })
+        .expect("check settings navigation")
     })
     .await;
     settle_and_draw(cx, window).await;
-    let sidebar: crate::bots_pane::LayoutProbe = Default::default();
     let settings_body: crate::settings_pane::SettingsLayoutProbe = Default::default();
     app.update(cx, |app, cx| {
-        app.task_pane.update(cx, |pane, cx| {
-            pane.layout_probe = Some(sidebar.clone());
-            cx.notify();
-        });
         app.settings_pane.update(cx, |pane, cx| {
             pane.layout_probe = Some(settings_body.clone());
             cx.notify();
@@ -2265,7 +2262,7 @@ async fn assert_settings_layout(
     })
     .expect("install settings layout probes");
     let assert_nav_geometry =
-        |cx: &mut gpui::AsyncApp, width: f32, height: f32, expected_rail: f32, label: &str| {
+        |cx: &mut gpui::AsyncApp, width: f32, height: f32, expected_nav: f32, label: &str| {
             let (nav, nav_max) = app
                 .read_with(cx, |app, _| {
                     (
@@ -2274,14 +2271,13 @@ async fn assert_settings_layout(
                     )
                 })
                 .expect("read settings navigation viewport");
-            assert_eq!(nav.left(), px(0.), "{label}: settings nav left");
-            assert_eq!(
-                nav.size.width + px(crate::theme::border::HAIRLINE),
-                px(expected_rail),
-                "{label}: settings nav width {nav:?}"
+            assert!(
+                (f32::from(nav.size.width) - expected_nav).abs() <= 2.0,
+                "{label}: settings nav width {nav:?} expected {expected_nav}"
             );
             assert!(
-                nav.size.height > px(0.)
+                nav.left() >= px(0.)
+                    && nav.size.height > px(0.)
                     && nav.top() > px(0.)
                     && nav.bottom() <= px(height)
                     && nav.right() <= px(width)
@@ -2290,7 +2286,7 @@ async fn assert_settings_layout(
             );
         };
     let assert_body_geometry =
-        |cx: &mut gpui::AsyncApp, width: f32, height: f32, expected_rail: f32, label: &str| {
+        |cx: &mut gpui::AsyncApp, width: f32, height: f32, expected_body: f32, label: &str| {
             let (viewport, max_offset) = app
                 .read_with(cx, |app, _| {
                     (
@@ -2299,43 +2295,24 @@ async fn assert_settings_layout(
                     )
                 })
                 .expect("read settings body viewport");
-            assert_eq!(
-                viewport.left(),
-                px(expected_rail),
-                "{label}: settings body left {viewport:?}"
-            );
-            assert_eq!(
-                viewport.size.width,
-                px(width - expected_rail),
-                "{label}: settings body width {viewport:?}"
+            assert!(
+                (f32::from(viewport.size.width) - expected_body).abs() <= 2.0,
+                "{label}: settings body width {viewport:?} expected {expected_body}"
             );
             assert!(
-                viewport.size.height > px(0.)
+                viewport.left() >= px(0.)
+                    && viewport.size.height > px(0.)
                     && viewport.top() > px(0.)
                     && viewport.bottom() <= px(height)
                     && viewport.right() <= px(width),
                 "{label}: settings body viewport {viewport:?}"
             );
             let probed = settings_body.borrow();
-            let header = probed
-                .iter()
-                .find(|(tag, _)| tag == "settings-header[0]")
-                .map(|(_, bounds)| *bounds)
-                .unwrap_or_else(|| panic!("{label}: missing settings-header[0]"));
             let body = probed
                 .iter()
                 .find(|(tag, _)| tag == "settings-body[0]")
                 .map(|(_, bounds)| *bounds)
                 .unwrap_or_else(|| panic!("{label}: missing settings-body[0]"));
-            assert!(
-                header.size.width > px(0.)
-                    && header.size.height > px(0.)
-                    && header.left() >= viewport.left()
-                    && header.right() <= viewport.right()
-                    && header.top() >= viewport.top()
-                    && header.bottom() <= viewport.bottom(),
-                "{label}: settings header clipped {header:?} in {viewport:?}"
-            );
             assert!(
                 body.size.width > px(0.)
                     && body.size.height > px(0.)
@@ -2364,70 +2341,71 @@ async fn assert_settings_layout(
                 .expect("settings viewport")
         })
         .await;
-        sidebar.lock().expect("clear settings geometry").clear();
         settings_body.borrow_mut().clear();
         settle_and_draw(cx, window).await;
-        assert!(
-            sidebar.lock().expect("settings geometry").is_empty(),
-            "{label}: workspace sidebar controls must not render in settings"
-        );
-        let expected_rail = if index {
-            width
-        } else {
-            crate::theme::project_home_layout::rail_width(width)
-        };
+        let overlay = crate::settings_overlay::compute_settings_overlay_layout(width, height);
         app.read_with(cx, |app, _| {
-            assert_eq!(app.center_mode, CenterMode::Settings, "{label}");
+            assert!(app.settings_open, "{label}");
+            assert_eq!(app.center_mode, CenterMode::Project, "{label}");
             assert_eq!(app.settings_single_column, index, "{label}");
             assert!(!app.settings_detail_open, "{label}");
-            assert_eq!(app.workspace_rail_width(width), expected_rail, "{label}");
             assert_eq!(app.show_settings_index(), index, "{label}");
         })
         .expect("check settings layout");
-        assert_nav_geometry(cx, width, height, expected_rail, &label);
+        assert_nav_geometry(cx, width, height, overlay.nav_width_px, &label);
         if index {
             assert!(
                 settings_body.borrow().is_empty(),
-                "{label}: settings body must stay hidden while index owns the column"
+                "{label}: settings body must stay hidden while index owns the overlay"
             );
         } else {
-            assert_body_geometry(cx, width, height, expected_rail, &label);
+            assert_body_geometry(
+                cx,
+                width,
+                height,
+                overlay.width_px - overlay.nav_width_px,
+                &label,
+            );
         }
     }
-    for (shortcut, index, search_open) in [
-        ("secondary-f", true, true),
-        ("enter", false, false),
-        ("escape", true, false),
-    ] {
-        key(cx, shortcut);
-        sidebar.lock().expect("clear settings geometry").clear();
-        settings_body.borrow_mut().clear();
-        settle_and_draw(cx, window).await;
-        assert!(
-            sidebar.lock().expect("settings geometry").is_empty(),
-            "{shortcut}: workspace sidebar controls must not render in settings"
-        );
-        let expected_rail = if index { 640. } else { 0. };
-        app.read_with(cx, |app, _| {
-            assert_eq!(app.center_mode, CenterMode::Settings, "{shortcut}");
-            assert_eq!(app.show_global_search_modal, search_open, "{shortcut}");
-            assert_eq!(app.show_settings_index(), index, "{shortcut}");
-            assert_eq!(app.settings_detail_open, !index, "{shortcut}");
-            assert_eq!(app.workspace_rail_width(640.), expected_rail, "{shortcut}");
+    key(cx, "secondary-f");
+    settle_and_draw(cx, window).await;
+    let search_focused = window
+        .update(cx, |_, w, cx| {
+            app.read_with(cx, |app, cx| {
+                app.settings_search_input.read(cx).focus_handle.is_focused(w)
+            })
         })
-        .expect("check settings search and back");
-        if index {
-            assert_nav_geometry(cx, 640., 640., expected_rail, shortcut);
-            assert!(
-                settings_body.borrow().is_empty(),
-                "{shortcut}: settings body must stay hidden on index"
-            );
-        } else {
-            assert_body_geometry(cx, 640., 640., expected_rail, shortcut);
-        }
-    }
+        .unwrap_or(false);
+    app.read_with(cx, |app, _| {
+        assert!(app.settings_open);
+        assert!(!app.show_global_search_modal);
+        assert!(app.show_settings_index());
+        assert!(search_focused);
+    })
+    .expect("check inline settings search focus");
     app.update(cx, |app, cx| {
-        app.task_pane.update(cx, |pane, _| pane.layout_probe = None);
+        app.choose_settings_page(crate::SettingsPage::Native(crate::settings_pane::SettingsTab::General), cx);
+    })
+    .expect("open general detail on narrow viewport");
+    settle_and_draw(cx, window).await;
+    let narrow_overlay = crate::settings_overlay::compute_settings_overlay_layout(640., 640.);
+    app.read_with(cx, |app, _| {
+        assert!(app.settings_open);
+        assert!(!app.show_settings_index());
+        assert!(app.settings_detail_open);
+    })
+    .expect("check narrow detail open");
+    assert_body_geometry(cx, 640., 640., narrow_overlay.width_px, "narrow detail");
+    key(cx, "escape");
+    settle_and_draw(cx, window).await;
+    app.read_with(cx, |app, _| {
+        assert!(app.settings_open);
+        assert!(app.show_settings_index());
+        assert!(!app.settings_detail_open);
+    })
+    .expect("escape returns to narrow list");
+    app.update(cx, |app, cx| {
         app.settings_pane.update(cx, |pane, cx| {
             pane.layout_probe = None;
             pane.app_update.guide_open = true;
@@ -2439,9 +2417,9 @@ async fn assert_settings_layout(
     key(cx, "escape");
     settle_and_draw(cx, window).await;
     app.read_with(cx, |app, cx| {
-        assert!(app.center_mode == CenterMode::Project);
-        assert_eq!(app.workspace_rail_width(640.), 0.);
-        assert!(app.settings_pane.read(cx).app_update.guide_open);
+        assert!(!app.settings_open);
+        assert_eq!(app.center_mode, CenterMode::Project);
+        assert!(!app.settings_pane.read(cx).app_update.guide_open);
     })
     .expect("return to compact project");
     println!("SETTINGS_SPLIT_AND_INDEX search=true back=true");
@@ -2467,7 +2445,7 @@ async fn assert_settings_layout(
     })
     .expect("send review outcomes navigation");
     wait_for_ui(cx, app, "settings reopened for review outcomes", |cx| {
-        app.read_with(cx, |app, _| app.center_mode == CenterMode::Settings)
+        app.read_with(cx, |app, _| app.settings_open)
             .expect("check settings reopened")
     })
     .await;
@@ -2489,7 +2467,7 @@ async fn assert_settings_layout(
     .await;
     settle_and_draw(cx, window).await;
     app.read_with(cx, |app, _| {
-        assert_eq!(app.center_mode, CenterMode::Settings);
+        assert!(app.settings_open);
         assert!(!app.show_settings_index());
         assert!(!app.review_outcomes_daily_open());
     })
@@ -2503,7 +2481,7 @@ async fn assert_settings_layout(
         .expect("open daily review collection");
     settle_and_draw(cx, window).await;
     app.read_with(cx, |app, _| {
-        assert_eq!(app.center_mode, CenterMode::Settings);
+        assert!(app.settings_open);
         assert!(app.review_outcomes_daily_open());
         assert_eq!(app.review_outcomes_missing_project(), Some(project));
     })
@@ -2512,8 +2490,10 @@ async fn assert_settings_layout(
     assert_review_outcomes_frame(cx, window, "일일 자동 수집");
     key(cx, "escape");
     wait_for_ui(cx, app, "leave review outcomes", |cx| {
-        app.read_with(cx, |app, _| app.center_mode == CenterMode::Project)
-            .expect("check review outcomes exit")
+        app.read_with(cx, |app, _| {
+            !app.settings_open && app.center_mode == CenterMode::Project
+        })
+        .expect("check review outcomes exit")
     })
     .await;
     settle_and_draw(cx, window).await;

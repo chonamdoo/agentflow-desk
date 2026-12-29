@@ -63,6 +63,7 @@ pub mod qa_browser;
 pub mod realtime;
 pub mod recall;
 pub mod remote_continuity;
+pub mod remote_continuity_lifecycle;
 pub mod resilience;
 pub mod rooms;
 pub mod routine_framing;
@@ -417,6 +418,15 @@ pub use remote_continuity::{
     ResumeTicketRecord, ResumeTicketStore, RouteController, RoutePathKind,
     SEC1_UNCOMPRESSED_PREFIX, ServerWorkState, can_auto_retry, format_ag_ui_cursor,
     format_global_cursor, host_key_rotation_transcript, parse_strict_sse_cursor,
+};
+pub use remote_continuity_lifecycle::{
+    BackgroundReturnOutcome, BackgroundReturnReason, DisconnectLifecycleOutcome,
+    LifecycleRequestToken, MutationRegistrationResult, MutationRejectionReason,
+    NetworkChangeLifecycleOutcome, REMOTE_ENCRYPTED_CAPABILITY_ID, ReadRecoveryPlan,
+    RemoteContinuityLifecycle, RemoteContinuityLifecycleSnapshot, RemoteNetworkLifecycleKind,
+    RemoteRelayLifecycleState, ResponseDisposition, ResponseRejectionReason,
+    RevocationLifecycleOutcome, is_encrypted_remote_capability_available,
+    is_encrypted_remote_exposure_allowed,
 };
 pub use resilience::{
     CacheClassification, CacheObservation, CacheSection, CacheUsage, PromptCacheMonitor,

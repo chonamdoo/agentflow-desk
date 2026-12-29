@@ -165,6 +165,18 @@ pub async fn authorize(req: GuardedRequest<'_>) -> Result<Authorized, Box<Respon
     if !scope.is_restricted() || !req.path.starts_with("/api/") {
         return pass(scope, false);
     }
+    if let crate::auth::IngressMode::EncryptedRemote { session } = req.ingress_mode
+        && ((session.permission_scope() == crate::encrypted_remote_ingress::REMOTE_SCOPE_QA_NODE
+            && req.path.starts_with("/api/qa-node/"))
+            || (session.permission_scope()
+                == crate::encrypted_remote_ingress::REMOTE_SCOPE_WORKER_BUILD
+                && req.path.starts_with("/api/workers/"))
+            || (session.permission_scope()
+                == crate::encrypted_remote_ingress::REMOTE_SCOPE_CLOUD_WEB_CHECK
+                && req.path.starts_with("/api/cloud-web/")))
+    {
+        return pass(scope, false);
+    }
     let is_read = matches!(req.parts.method, Method::GET | Method::HEAD);
     if !is_read
         && let crate::auth::IngressMode::EncryptedRemote { session } = req.ingress_mode

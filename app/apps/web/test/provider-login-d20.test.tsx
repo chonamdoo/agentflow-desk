@@ -1569,4 +1569,98 @@ describe("remote owner login dialog", () => {
       view.unmount();
     }
   });
+
+  it("offers post-verification rename action only after verified connection", () => {
+    const onClose = vi.fn();
+    const onRename = vi.fn();
+    const { client: unverifiedClient } = remoteClient("codex", {
+      state: "succeeded",
+      verificationState: "unverified",
+    });
+    const unverifiedView = renderWithClient(
+      <ProviderLoginDialog
+        accountId="acc-codex-1"
+        hostKind="local_mac"
+        loginSessionSupported
+        viewOnly={false}
+        startOutcome={{
+          kind: "session",
+          session: remoteSession("acc-codex-1", {
+            state: "succeeded",
+            verificationState: "unverified",
+          }),
+        }}
+        onStartAttempt={vi.fn()}
+        onClose={onClose}
+        onProbe={vi.fn()}
+        onVerified={vi.fn()}
+        onRename={onRename}
+        formatError={(_e, fb) => fb}
+      />,
+      unverifiedClient,
+    );
+    expect(screen.queryByTestId("login-session-rename-btn")).toBeNull();
+    unverifiedView.unmount();
+
+    const { client: verifiedClient } = remoteClient("codex", {
+      state: "succeeded",
+      verificationState: "verified",
+    });
+    renderWithClient(
+      <ProviderLoginDialog
+        accountId="acc-codex-1"
+        hostKind="local_mac"
+        loginSessionSupported
+        viewOnly={false}
+        startOutcome={{
+          kind: "session",
+          session: remoteSession("acc-codex-1", {
+            state: "succeeded",
+            verificationState: "verified",
+          }),
+        }}
+        onStartAttempt={vi.fn()}
+        onClose={onClose}
+        onProbe={vi.fn()}
+        onVerified={vi.fn()}
+        onRename={onRename}
+        formatError={(_e, fb) => fb}
+      />,
+      verifiedClient,
+    );
+    expectButtonBudget();
+    fireEvent.click(screen.getByTestId("login-session-rename-btn"));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onRename).toHaveBeenCalledExactlyOnceWith("acc-codex-1");
+  });
+
+  it("hides post-verification rename action in viewOnly mode", () => {
+    const { client } = remoteClient("codex", {
+      state: "succeeded",
+      verificationState: "verified",
+    });
+    renderWithClient(
+      <ProviderLoginDialog
+        accountId="acc-codex-1"
+        hostKind="local_mac"
+        loginSessionSupported
+        viewOnly
+        startOutcome={{
+          kind: "session",
+          session: remoteSession("acc-codex-1", {
+            state: "succeeded",
+            verificationState: "verified",
+          }),
+        }}
+        onStartAttempt={vi.fn()}
+        onClose={vi.fn()}
+        onProbe={vi.fn()}
+        onVerified={vi.fn()}
+        onRename={vi.fn()}
+        formatError={(_e, fb) => fb}
+      />,
+      client,
+    );
+    expect(screen.queryByTestId("login-session-rename-btn")).toBeNull();
+  });
 });

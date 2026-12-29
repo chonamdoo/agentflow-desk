@@ -24,11 +24,9 @@ export interface BotListOverviewProps {
   readonly retrying?: boolean;
   readonly estopActive: boolean;
   readonly viewOnly: boolean;
-  readonly resumingBotId?: string | null;
   readonly onRetry: () => void;
   readonly onSelectBot: (botId: string) => void;
   readonly onSelectRoom: (roomId: string) => void;
-  readonly onResumeBot: (botId: string) => void;
   readonly onOpenCreateBot: () => void;
 }
 
@@ -86,11 +84,9 @@ export function BotListOverview({
   retrying = false,
   estopActive,
   viewOnly,
-  resumingBotId = null,
   onRetry,
   onSelectBot,
   onSelectRoom,
-  onResumeBot,
   onOpenCreateBot,
 }: BotListOverviewProps) {
   const router = useRouter({ warn: false });
@@ -129,35 +125,46 @@ export function BotListOverview({
                 </div>
               </div>
             ) : null}
-            {pausedBots.map((bot) => (
-              <div
-                key={`paused-${bot.botId}`}
-                data-testid={`bots-attention-paused-${bot.botId}`}
-                className="flex min-h-[var(--sz-control-lg)] items-center gap-[var(--s3u)] px-[var(--s2u)] py-[var(--s2u)]"
-              >
-                <BotAvatar bot={bot} size={28} state="PAUSED" ground="var(--bg)" />
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-[length:var(--t-body)] font-medium text-fg">
-                    멈춘 봇: {bot.name}
-                  </div>
-                  <div className="truncate text-[length:var(--t-ui)] text-fg3">
-                    다시 켜면 이어서 해요
-                  </div>
-                </div>
-                <Button
+            {pausedBots.map((bot) => {
+              const rowContent = (
+                <>
+                  <BotAvatar bot={bot} size={28} state="PAUSED" ground="var(--bg)" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[length:var(--t-body)] font-medium text-fg">
+                      멈춘 봇: {bot.name}
+                    </span>
+                    <span className="block truncate text-[length:var(--t-ui)] text-fg3">
+                      일시정지 · 봇 설정에서 다시 켜요
+                    </span>
+                  </span>
+                  <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-fg3" />
+                </>
+              );
+              if (hasRouter) {
+                return (
+                  <Link
+                    key={`paused-${bot.botId}`}
+                    to="/bots/$botId"
+                    params={{ botId: bot.botId }}
+                    data-testid={`bots-attention-paused-${bot.botId}`}
+                    className={ROW_BASE_CLASS}
+                  >
+                    {rowContent}
+                  </Link>
+                );
+              }
+              return (
+                <button
+                  key={`paused-${bot.botId}`}
                   type="button"
-                  variant="outline"
-                  size="sm"
-                  data-testid={`bots-attention-resume-${bot.botId}`}
-                  disabled={viewOnly || estopActive || resumingBotId === bot.botId}
-                  pending={resumingBotId === bot.botId}
-                  onClick={() => onResumeBot(bot.botId)}
-                  className="shrink-0 px-[var(--s2_5u)] max-md:min-h-[var(--sz-control-lg)]"
+                  data-testid={`bots-attention-paused-${bot.botId}`}
+                  onClick={() => onSelectBot(bot.botId)}
+                  className={ROW_BASE_CLASS}
                 >
-                  다시 켜기
-                </Button>
-              </div>
-            ))}
+                  {rowContent}
+                </button>
+              );
+            })}
             {needsYouCards.map((card) => {
               const summary = formatActionDescriptorSummary(card.descriptor);
               const matchedBot = botsById.get(card.botId);

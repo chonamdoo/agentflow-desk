@@ -633,8 +633,11 @@ impl DeskApp {
         )
     }
 
-    fn right_drawer_open(&self) -> bool {
-        self.active_right_panel() != ActiveRightPanel::None || self.is_workflow_drawer_visible()
+    fn right_drawer_hides_overview(&self) -> bool {
+        matches!(
+            self.active_right_panel(),
+            ActiveRightPanel::DiffOrBrowser | ActiveRightPanel::ImagePreview
+        ) || self.is_workflow_drawer_visible()
     }
 
     pub(super) fn overview_open(&self, viewport_width: f32, viewport_height: f32) -> bool {
@@ -642,11 +645,23 @@ impl DeskApp {
             self.center_mode,
             self.project_tab,
             self.show_target_switcher_menu,
-            self.right_drawer_open(),
+            self.right_drawer_hides_overview(),
             self.overview_override,
             viewport_width,
             viewport_height,
         )
+    }
+
+    fn overview_toggle_blocked_by_narrow_mirror(
+        &self,
+        viewport_width: f32,
+        viewport_height: f32,
+    ) -> bool {
+        self.active_right_panel() == ActiveRightPanel::LiveSurface
+            && crate::ui_components::nara::NaraDesktopTier::from_viewport(
+                viewport_width,
+                viewport_height,
+            ) != crate::ui_components::nara::NaraDesktopTier::Wide
     }
 
     pub(super) fn toggle_overview(
@@ -655,9 +670,16 @@ impl DeskApp {
         viewport_height: f32,
         cx: &mut Context<Self>,
     ) {
+        if self.overview_toggle_blocked_by_narrow_mirror(viewport_width, viewport_height) {
+            return;
+        }
         let next = !self.overview_open(viewport_width, viewport_height);
-        if next {
+        let live_surface_active = self.active_right_panel() == ActiveRightPanel::LiveSurface;
+        if next && !live_surface_active {
             self.close_right_drawers(cx);
+            self.narrow_start_rail_expanded = false;
+            self.nara_fold.set_left_drawer_open(false);
+        } else if next {
             self.narrow_start_rail_expanded = false;
             self.nara_fold.set_left_drawer_open(false);
         }
@@ -823,6 +845,8 @@ impl DeskApp {
             }
         }
         let overview_open = self.overview_open(viewport_width, self.last_viewport_height);
+        let overview_toggle_blocked = self
+            .overview_toggle_blocked_by_narrow_mirror(viewport_width, self.last_viewport_height);
         div()
             .flex()
             .flex_shrink_0()
@@ -851,11 +875,18 @@ impl DeskApp {
                     UiCopyKey::ShellRightPanel.text(lang),
                     palette,
                 )
-                .when(overview_open, |button| button.bg(rgba(palette.sel)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let vh = f32::from(window.viewport_size().height);
-                    this.toggle_overview(viewport_width, vh, cx);
-                })),
+                .when(overview_toggle_blocked, |button| {
+                    button.opacity(crate::theme::opacity::DISABLED)
+                })
+                .when(overview_open && !overview_toggle_blocked, |button| {
+                    button.bg(rgba(palette.sel))
+                })
+                .when(!overview_toggle_blocked, |button| {
+                    button.on_click(cx.listener(move |this, _, window, cx| {
+                        let vh = f32::from(window.viewport_size().height);
+                        this.toggle_overview(viewport_width, vh, cx);
+                    }))
+                }),
             )
             .child(ChoiceMenu {
                 id: "header-more",

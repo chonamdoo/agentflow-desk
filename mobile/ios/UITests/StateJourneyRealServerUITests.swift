@@ -71,8 +71,8 @@ final class StateJourneyRealServerUITests: XCTestCase {
         let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", name)).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 10))
         row.tap()
-        let pause = app.buttons["bot-pause-resume-button"]
-        XCTAssertTrue(pause.waitForExistence(timeout: 10))
+        let settings = app.buttons["bot-settings-button"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
         let chip = app.buttons["bot-deep-drill-toggle"]
         let composer = app.descendants(matching: .any)["bot-composer-field"].firstMatch
         XCTAssertTrue(chip.waitForExistence(timeout: 8))
@@ -86,12 +86,16 @@ final class StateJourneyRealServerUITests: XCTestCase {
         composer.tap()
         composer.typeText(draft)
         XCTAssertTrue(send.isEnabled)
+        settings.tap()
+        let pause = app.buttons["bot-pause-resume-button"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 5))
         pause.tap()
         let confirm = app.buttons["멈추기"].firstMatch
         XCTAssertTrue(confirm.waitForExistence(timeout: 3))
         confirm.tap()
         let paused = app.descendants(matching: .any).matching(NSPredicate(format: "label == '상태 일시정지'")).firstMatch
         XCTAssertTrue(paused.waitForExistence(timeout: 10))
+        app.buttons["닫기"].firstMatch.tap()
         XCTAssertTrue(app.descendants(matching: .any)["bot-composer-paused"].waitForExistence(timeout: 4))
         XCTAssertFalse(send.isEnabled)
         XCTAssertFalse(composer.isEnabled)
@@ -100,9 +104,12 @@ final class StateJourneyRealServerUITests: XCTestCase {
         attachment.name = "paused-bot"
         attachment.lifetime = .keepAlways
         add(attachment)
+        settings.tap()
+        XCTAssertTrue(pause.waitForExistence(timeout: 5))
         pause.tap()
         let idle = app.descendants(matching: .any).matching(NSPredicate(format: "label == '상태 쉬는 중'")).firstMatch
         XCTAssertTrue(idle.waitForExistence(timeout: 10))
+        app.buttons["닫기"].firstMatch.tap()
         XCTAssertTrue(composer.isEnabled)
         XCTAssertTrue(send.isEnabled)
         XCTAssertEqual(composer.value as? String, draft)

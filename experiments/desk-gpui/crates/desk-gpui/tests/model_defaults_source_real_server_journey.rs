@@ -876,7 +876,7 @@ pub fn run() {
                 wait_for_ui(cx, "setup navigates to native model settings", |cx| {
                     app_entity
                         .read_with(cx, |app, _| {
-                            app.center_mode == CenterMode::Settings
+                            app.settings_open
                                 && app.settings_page == SettingsPage::Native(SettingsTab::Models)
                         })
                         .unwrap_or(false)

@@ -375,6 +375,101 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
         XCTAssertNil(pushedUsageScreen.element("nara-usage-offline-note"))
         XCTAssertFalse(pushedUsageScreen.isEnabled("nara-usage-refresh"))
 
+        let staleOverview = UsageOverview(
+            rangeFrom: "2026-12-27",
+            rangeTo: "2026-12-28",
+            timezone: "Asia/Seoul",
+            totalCostUsd: 1.0,
+            averagePerDayUsd: 0.5,
+            dailyUsd: [0.5, 0.5],
+            dailyLabels: ["2026-12-27", "2026-12-28"],
+            billedBySubscription: false,
+            limits: [
+                UsageLimitWindow(
+                    id: "codex-5h",
+                    label: "5시간",
+                    status: .ok,
+                    usedPercent: 40,
+                    resetsAt: nil,
+                    provider: "codex",
+                    providerDisplayName: "Codex",
+                    accountId: "acct-1",
+                    accountLabel: "기본",
+                    stale: true
+                )
+            ],
+            budgets: [],
+            totalTokens: 500
+        )
+        let staleUsage = UsageStore(
+            initialState: UsageState(overview: staleOverview, isLoading: false, errorMessage: nil),
+            reducer: UsageReducer()
+        ) { _, _ in }
+        let staleSuppressedScreen = HostedScreen(
+            UsageView(
+                store: staleUsage,
+                connection: onlineConnection,
+                isOnline: true,
+                hasShellConnectionBanner: true,
+                onPair: {}
+            )
+            .frame(width: 390, height: 700)
+        )
+        defer { staleSuppressedScreen.close() }
+        XCTAssertNil(staleSuppressedScreen.element("nara-usage-stale-banner"))
+        XCTAssertFalse(staleSuppressedScreen.isEnabled("nara-usage-refresh"))
+
+        let staleVisibleScreen = HostedScreen(
+            UsageView(
+                store: staleUsage,
+                connection: onlineConnection,
+                isOnline: true,
+                hasShellConnectionBanner: false,
+                onPair: {}
+            )
+            .frame(width: 390, height: 700)
+        )
+        defer { staleVisibleScreen.close() }
+        XCTAssertNotNil(staleVisibleScreen.element("nara-usage-stale-banner"))
+        XCTAssertTrue(staleVisibleScreen.shows("집 Mac 한도를 새로고침하지 못했어요. 마지막으로 확인한 값을 보여 줘요."))
+
+        var hostRetryTapped = false
+        let sheetHostReconnecting = HostedScreen(
+            NaraUsageSheetView(
+                store: staleUsage,
+                connection: onlineConnection,
+                isOnline: true,
+                hostLinkPhase: .reconnecting,
+                hostLinkName: "집 Mac",
+                onRetryConnection: { hostRetryTapped = true },
+                onClose: {}
+            )
+            .frame(width: 390, height: 700)
+        )
+        defer { sheetHostReconnecting.close() }
+        XCTAssertNotNil(sheetHostReconnecting.element("connection-offline-note"))
+        XCTAssertNil(sheetHostReconnecting.element("nara-usage-stale-banner"))
+        XCTAssertFalse(sheetHostReconnecting.isEnabled("nara-usage-refresh"))
+
+        let sheetHostFailed = HostedScreen(
+            NaraUsageSheetView(
+                store: staleUsage,
+                connection: onlineConnection,
+                isOnline: true,
+                hostLinkPhase: .failed,
+                hostLinkName: "집 Mac",
+                onRetryConnection: { hostRetryTapped = true },
+                onClose: {}
+            )
+            .frame(width: 390, height: 700)
+        )
+        defer { sheetHostFailed.close() }
+        XCTAssertNotNil(sheetHostFailed.element("connection-offline-note"))
+        XCTAssertTrue(sheetHostFailed.press("connection-offline-retry"))
+        XCTAssertTrue(hostRetryTapped)
+        XCTAssertNil(sheetHostFailed.element("nara-usage-stale-banner"))
+        XCTAssertFalse(sheetHostFailed.isEnabled("nara-usage-refresh"))
+
         let pushedUsageServerError = HostedScreen(
             UsageView(
                 store: failedUsage,

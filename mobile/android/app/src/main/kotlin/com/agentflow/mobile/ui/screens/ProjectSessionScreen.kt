@@ -588,10 +588,10 @@ fun ProjectSessionScreen(
             val active = ls.activeSurface
             NaraLiveActivityDevice(
                 label = when {
-                    ls.isReconnecting -> "다시 연결 중 · ${active?.displayName ?: "기기"}"
-                    ls.isDisconnected -> "연결 끊김 · ${active?.displayName ?: "기기"}"
+                    ls.isReconnecting -> "다시 연결 중 · ${com.agentflow.mobile.core.model.formatLiveSurfaceDisplayName(active?.displayName, "기기")}"
+                    ls.isDisconnected -> "연결 끊김 · ${com.agentflow.mobile.core.model.formatLiveSurfaceDisplayName(active?.displayName, "기기")}"
                     ls.surfaces.size > 1 -> "기기 ${ls.surfaces.size}대 열림"
-                    else -> active?.displayName ?: "기기 1대"
+                    else -> com.agentflow.mobile.core.model.formatLiveSurfaceDisplayName(active?.displayName, "기기 1대")
                 },
                 count = ls.surfaces.size,
                 isReconnecting = ls.isReconnecting,
