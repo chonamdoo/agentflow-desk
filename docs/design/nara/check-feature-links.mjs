@@ -1109,12 +1109,110 @@ try {
         if (platform === "phone" && device === "web" && size === "667x200") {
           await pf.getByTestId("turn-rail-mobile-trigger").click();
           await pf.locator(".jumpIndex").waitFor();
-          await index.keyboard.press("Escape");
+          await waitFrames(pf);
+          await pf.getByTestId("turn-rail-mobile-close").click();
+          await pf.locator(".jumpIndex").waitFor({ state: "hidden" });
+          assert.equal(await pf.locator(".threadDock,.other").count(), 0, `jump close no thread ${size} ${theme}`);
+          await pf.getByTestId("turn-rail-mobile-trigger").click();
+          await pf.locator(".jumpIndex").waitFor();
+          await pf.locator(".jumpIndex button").first().press("Escape");
           await pf.locator(".jumpIndex").waitFor({ state: "hidden" });
           await pf.getByRole("button", { name: "확인", exact: true }).click();
           await pf.getByRole("button", { name: "대화", exact: true }).click();
           assert.equal(await msg.inputValue(), "일반 초안 1\n일반 초안 2", `post-submit tab draft ${theme}`);
         }
+        if (platform === "phone" && size === "280x280" && (device === "web" || layout === "a")) {
+          const isA = layout === "a";
+          await pf.getByTestId("turn-rail-mobile-trigger").click();
+          await pf.locator(".jumpIndex").waitFor();
+          await waitFrames(pf);
+          const jHits = await pf.locator("body").evaluate(b => {
+            const d = b.ownerDocument;
+            return [".jumpIndex .between .line button:first-child", ".jumpIndex [data-testid=\"turn-rail-filter-bookmarked\"]", ".jumpIndex [data-testid=\"turn-rail-mobile-close\"]"].every(sel => {
+              const el = d.querySelector(sel), r = el.getBoundingClientRect();
+              const h = d.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return !!(h && (h === el || el.contains(h)));
+            });
+          });
+          assert.equal(jHits, true, `jump top hits ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
+          await pf.getByTestId("turn-rail-mobile-close").click();
+          await pf.locator(".jumpIndex").waitFor({ state: "hidden" });
+          assert.equal(await pf.locator(".threadDock,.other").count(), 0, `jump close no thread ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
+          await pf.getByTestId("turn-rail-mobile-trigger").click();
+          await pf.locator(".jumpIndex").waitFor();
+          await pf.locator(".indexedQuestion button").first().click();
+          await pf.getByTestId("turn-rail-back-btn").waitFor();
+          await pf.locator("body").evaluate(async b => {
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const ar = b.ownerDocument.querySelector(".activityRow");
+            if (ar) await Promise.all(ar.getAnimations({ subtree: true }).map(a => a.finished.catch(() => {})));
+          });
+          const dynOk = await pf.locator("body").evaluate((b, isAndroid) => {
+            const d = b.ownerDocument, minHit = isAndroid ? 48 : 44;
+            const back = d.querySelector("[data-testid=\"turn-rail-back-btn\"]");
+            const svg = back && back.querySelector("svg");
+            const sr = svg && svg.getBoundingClientRect();
+            const sels = ["button[aria-label=\"메뉴\"]", "button[data-testid=\"turn-rail-mobile-trigger\"]", "button[data-testid=\"turn-rail-back-btn\"]", ".mirDock button:first-child", ".mirDock button:last-child", "button[title=\"스레드\"]"];
+            if (d.querySelector(".activityRow[data-away=\"true\"]")) sels.push(".activityRow .latestAction");
+            const rs = sels.map(s => [d.querySelector(s), d.querySelector(s).getBoundingClientRect()]);
+            const hitsOk = rs.every(([el, r]) => {
+              const h = d.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return r.width >= minHit - 0.5 && r.height >= minHit - 0.5 && !!(h && (h === el || el.contains(h)));
+            });
+            const noOv = rs.every(([, a], i) => rs.every(([, b2], j) => i >= j || !(Math.min(a.right, b2.right) - Math.max(a.left, b2.left) > 1 && Math.min(a.bottom, b2.bottom) - Math.max(a.top, b2.top) > 1)));
+            return { svgOk: !!(svg && sr && sr.width >= 12 && getComputedStyle(svg).display !== "none"), hitsOk, noOv, logOk: d.querySelector(".historyLog").getBoundingClientRect().height >= 30 };
+          }, isA);
+          assert.deepEqual(dynOk, { svgOk: true, hitsOk: true, noOv: true, logOk: true }, `back+away bar ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
+          await pf.getByTestId("turn-rail-back-btn").click();
+          await pf.getByTestId("turn-rail-back-btn").waitFor({ state: "detached" });
+          await pf.locator(".historyLog").evaluate(el => { el.scrollTop = 0; });
+          await pf.locator(".activityRow[data-away=\"true\"]").waitFor();
+          await pf.locator("body").evaluate(async b => {
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const ar = b.ownerDocument.querySelector(".activityRow");
+            if (ar) await Promise.all(ar.getAnimations({ subtree: true }).map(a => a.finished.catch(() => {})));
+          });
+          const upOk = await pf.locator("body").evaluate((b, isAndroid) => {
+            const d = b.ownerDocument, minHit = isAndroid ? 48 : 44;
+            const rs = ["button[aria-label=\"메뉴\"]", "button[data-testid=\"turn-rail-mobile-trigger\"]", ".mirDock button:first-child", ".mirDock button:last-child", ".activityRow .latestAction", "button[title=\"스레드\"]"].map(s => [d.querySelector(s), d.querySelector(s).getBoundingClientRect()]);
+            return rs.every(([el, r]) => {
+              const h = d.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return r.width >= minHit - 0.5 && r.height >= minHit - 0.5 && !!(h && (h === el || el.contains(h)));
+            }) && rs.every(([, a], i) => rs.every(([, b2], j) => i >= j || !(Math.min(a.right, b2.right) - Math.max(a.left, b2.left) > 1 && Math.min(a.bottom, b2.bottom) - Math.max(a.top, b2.top) > 1)));
+          }, isA);
+          assert.equal(upOk, true, `scrollUp bar ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
+          await pf.locator(".activityRow .latestAction").click();
+          await pf.locator(".activityRow[data-away=\"false\"]").waitFor();
+        }
+      }
+      for (const [platform, device, layout, size] of [
+        ["phone", "web", "b", "280x280"],
+        ["phone", null, "a", "280x280"],
+        ["phone", "web", "b", "667x200"],
+      ]) {
+        const rq = { screen: "reading", platform, layout, size, theme };
+        if (device) rq.device = device;
+        const rUrl = new URL("Nara-설정-비교.html", catalog);
+        rUrl.search = new URLSearchParams(rq).toString();
+        await index.goto(rUrl.href);
+        const rf = index.frameLocator("iframe");
+        await rf.locator(".activityRow[data-away=\"true\"] .latestSlot[data-unread=\"true\"]").waitFor();
+        await rf.locator("body").evaluate(async b => {
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const ar = b.ownerDocument.querySelector(".activityRow");
+          if (ar) await Promise.all(ar.getAnimations({ subtree: true }).map(a => a.finished.catch(() => {})));
+        });
+        const unreadOk = await rf.locator("body").evaluate((b, isAndroid) => {
+          const d = b.ownerDocument, minHit = isAndroid ? 48 : 44;
+          const rs = ["button[aria-label=\"메뉴\"]", "button[data-testid=\"turn-rail-mobile-trigger\"]", ".mirDock button:first-child", ".mirDock button:last-child", ".activityRow .latestAction", "button[title=\"스레드\"]"].map(s => [d.querySelector(s), d.querySelector(s).getBoundingClientRect()]);
+          return d.querySelector(".historyLog").getBoundingClientRect().height >= 30
+            && rs.every(([el, r]) => {
+              const h = d.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return r.width >= minHit - 0.5 && r.height >= minHit - 0.5 && !!(h && (h === el || el.contains(h)));
+            })
+            && rs.every(([, a], i) => rs.every(([, b2], j) => i >= j || !(Math.min(a.right, b2.right) - Math.max(a.left, b2.left) > 1 && Math.min(a.bottom, b2.bottom) - Math.max(a.top, b2.top) > 1)));
+        }, layout === "a");
+        assert.equal(unreadOk, true, `reading unread ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
       }
       for (const [platform, device, layout, w] of [
         ["phone", "web", "b", 280],
