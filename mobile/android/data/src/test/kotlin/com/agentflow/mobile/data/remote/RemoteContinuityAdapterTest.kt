@@ -1829,4 +1829,398 @@ class RemoteContinuityAdapterTest {
         assertEquals(0, adapter.ticketStore.activeCount)
         assertEquals(1, adapter.ticketStore.consumedCount)
     }
+
+    @Test
+    fun attachedRouteControllerBlocksDirectSwitchSyncsTransportLostAndRejectsDesyncedEpochs() {
+        val disabledAdapter = RemoteContinuityAdapter(
+            isEncryptedRemoteEnabled = false,
+            initialHostId = "h-guard",
+            initialDeviceId = "d-guard",
+            initialHostKeyEpoch = 1uL,
+            initialDeviceEpoch = 1uL,
+            initialPermissionEpoch = 1uL,
+            cursorStore = RemoteCursorStore(initialPermissionEpoch = 1uL),
+        )
+        assertThrows(IllegalStateException::class.java) {
+            disabledAdapter.routeController.trySwitchToCandidate(
+                RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL),
+                nowMs = 1_000L,
+            )
+        }
+        assertEquals(0uL, disabledAdapter.routeController.currentGeneration)
+        assertEquals(LogicalSessionState.DISCONNECTED, disabledAdapter.sessionState)
+
+        val persisted = mutableListOf<Long>()
+        val triggerDirectLost = AtomicBoolean(false)
+        lateinit var adapter: RemoteContinuityAdapter
+        val ticketStore = ResumeTicketStore(
+            persistHighWaterMs = { watermark ->
+                if (triggerDirectLost.getAndSet(false) && watermark == 3_000L) {
+                    adapter.routeController.handleTransportLost(3_000L)
+                }
+                persisted += watermark
+            },
+        )
+        adapter = RemoteContinuityAdapter(
+            isEncryptedRemoteEnabled = true,
+            ticketStore = ticketStore,
+            initialHostId = "h-guard",
+            initialDeviceId = "d-guard",
+            initialHostKeyEpoch = 1uL,
+            initialDeviceEpoch = 1uL,
+            initialPermissionEpoch = 1uL,
+            cursorStore = RemoteCursorStore(initialPermissionEpoch = 1uL),
+        )
+        val gen1 = adapter.cutover(RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL), nowMs = 1_000L)
+        assertThrows(IllegalStateException::class.java) {
+            adapter.routeController.trySwitchToCandidate(
+                RemoteRouteCandidate(RemoteRouteKind.P2P, true, true, 9uL, 9uL, 9uL),
+                nowMs = 1_100L,
+            )
+        }
+        assertEquals(gen1, adapter.routeController.currentGeneration)
+        assertEquals(RemoteSessionEpochs(1uL, 1uL, 1uL), adapter.routeController.currentActiveEpochs)
+
+        adapter.routeController.handleTransportLost(2_000L)
+        assertEquals(LogicalSessionState.DISCONNECTED, adapter.sessionState)
+        assertEquals(PhysicalSocketState.DOWN, adapter.socketState)
+        assertNull(adapter.routeController.currentActiveEpochs)
+        assertEquals(2_000L, persisted.last())
+
+        val ticket = adapter.issueResumeTicket("t-direct-lost", nowMs = 2_500L)
+        triggerDirectLost.set(true)
+        assertThrows(RemoteContinuityException.RouteUnavailable::class.java) {
+            adapter.resume(
+                ticketId = ticket.ticketId,
+                candidate = RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL),
+                newNoiseHandshakeCompleted = true,
+                nowMs = 3_000L,
+            )
+        }
+        assertEquals(LogicalSessionState.DISCONNECTED, adapter.sessionState)
+        assertEquals(1, adapter.ticketStore.activeCount)
+
+        val gen2 = adapter.cutover(RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL), nowMs = 4_000L)
+        assertTrue(gen2 > gen1)
+        val nullEpochGen = adapter.routeController.commitSwitchLocked(
+            RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL),
+            nowMs = 4_100L,
+            epochs = null,
+        )
+        assertThrows(RemoteContinuityException.RouteUnavailable::class.java) {
+            adapter.validateWrite(nullEpochGen, txDeltaBytes = 1L, nowMs = 4_200L)
+        }
+        assertEquals(LogicalSessionState.DISCONNECTED, adapter.sessionState)
+
+        adapter.cutover(RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL), nowMs = 4_300L)
+        val mismatchEpochGen = adapter.routeController.commitSwitchLocked(
+            RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL),
+            nowMs = 4_400L,
+            epochs = RemoteSessionEpochs(1uL, 9uL, 1uL),
+        )
+        assertThrows(RemoteContinuityException.TicketBindingMismatch::class.java) {
+            adapter.validateWrite(mismatchEpochGen, txDeltaBytes = 1L, nowMs = 4_500L)
+        }
+        assertEquals(LogicalSessionState.DISCONNECTED, adapter.sessionState)
+    }
+
+    @Test
+    fun validateWriteRechecksStateAfterPersistAndDoesNotCreditBytesOnFailure() {
+        val otherKey = generateP256KeyPair()
+        val otherSec1 = HostKeyCrypto.encodeP256PublicKeySec1(otherKey.public as ECPublicKey)
+        val otherNoise = noiseKey(77)
+
+        val failPersist = AtomicBoolean(false)
+        val hook = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
+        lateinit var adapter: RemoteContinuityAdapter
+        val ticketStore = ResumeTicketStore(
+            persistHighWaterMs = {
+                hook.getAndSet(null)?.invoke()
+                if (failPersist.get()) {
+                    throw IllegalStateException("write_persist_failed")
+                }
+            },
+        )
+        adapter = RemoteContinuityAdapter(
+            isEncryptedRemoteEnabled = true,
+            routeController = RemoteRouteController(rekeyAfterMs = 10_000L, rekeyAfterBytes = 100L),
+            ticketStore = ticketStore,
+            initialHostId = "h-vw",
+            initialDeviceId = "d-vw",
+            initialHostKeyEpoch = 1uL,
+            initialDeviceEpoch = 1uL,
+            initialPermissionEpoch = 1uL,
+            cursorStore = RemoteCursorStore(initialPermissionEpoch = 1uL),
+        )
+        val gen = adapter.cutover(RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL), nowMs = 1_000L)
+
+        failPersist.set(true)
+        assertThrows(IllegalStateException::class.java) {
+            adapter.validateWrite(gen, txDeltaBytes = 60L, nowMs = 1_100L)
+        }
+        failPersist.set(false)
+        adapter.validateWrite(gen, txDeltaBytes = 60L, nowMs = 1_200L)
+
+        hook.set { adapter.disconnect(RemoteDisconnectReason.TRANSPORT_LOST, nowMs = 1_300L) }
+        assertThrows(RemoteContinuityException.RouteUnavailable::class.java) {
+            adapter.validateWrite(gen, txDeltaBytes = 10L, nowMs = 1_300L)
+        }
+        assertNull(hook.get())
+
+        val gen2 = adapter.cutover(RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL, resetsRekeyWindow = true), nowMs = 2_000L)
+        hook.set { adapter.routeController.recordNetworkPath(RemoteNetworkPath(RemoteNetworkPathKind.CELLULAR, true, true, 9L), 12_000L) }
+        assertThrows(RemoteContinuityException.RekeyRequired::class.java) {
+            adapter.validateWrite(gen2, txDeltaBytes = 10L, nowMs = 2_100L)
+        }
+        assertNull(hook.get())
+
+        val gen3 = adapter.cutover(RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL, resetsRekeyWindow = true), nowMs = 13_000L)
+        hook.set { adapter.cutover(RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL), nowMs = 13_100L) }
+        assertThrows(RemoteContinuityException.StaleGeneration::class.java) {
+            adapter.validateWrite(gen3, txDeltaBytes = 10L, nowMs = 13_050L)
+        }
+        assertNull(hook.get())
+        val gen4 = adapter.routeController.currentGeneration
+        hook.set { adapter.pinStore.pinInitial(HostPin("h-vw", 5uL, otherSec1, otherNoise)) }
+        assertThrows(RemoteContinuityException.HostEpochDowngrade::class.java) {
+            adapter.validateWrite(gen4, txDeltaBytes = 10L, nowMs = 13_200L)
+        }
+        assertNull(hook.get())
+        assertEquals(LogicalSessionState.DISCONNECTED, adapter.sessionState)
+
+        val gen5 = adapter.cutover(RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 5uL, 1uL, 1uL, resetsRekeyWindow = true), nowMs = 14_000L)
+        hook.set { adapter.updatePermissionEpoch(newPermissionEpoch = 2uL) }
+        assertThrows(RemoteContinuityException.PermissionRecheckRequired::class.java) {
+            adapter.validateWrite(gen5, txDeltaBytes = 10L, nowMs = 14_100L)
+        }
+        assertNull(hook.get())
+        adapter.completePermissionRecheck(2uL)
+
+        val gen6 = adapter.cutover(RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 5uL, 1uL, 2uL, resetsRekeyWindow = true), nowMs = 15_000L)
+        hook.set { adapter.disconnect(RemoteDisconnectReason.DEVICE_REVOKED, nowMs = 15_100L) }
+        assertThrows(RemoteContinuityException.DeviceRevoked::class.java) {
+            adapter.validateWrite(gen6, txDeltaBytes = 10L, nowMs = 15_100L)
+        }
+        assertNull(hook.get())
+    }
+
+    @Test
+    fun persistFailureOrDisconnectLeavesNoZombieTicketOrActiveSessionInIssueAndCutover() {
+        val failStandalone = AtomicBoolean(true)
+        val standaloneStore = ResumeTicketStore(
+            persistHighWaterMs = {
+                if (failStandalone.get()) {
+                    throw IllegalStateException("disk_full")
+                }
+            },
+        )
+        val binding = ResumeTicketBinding("h-ic", "d-ic", 1uL, 1uL, 1uL)
+        assertThrows(IllegalStateException::class.java) {
+            standaloneStore.issue(ResumeTicket("t-standalone-fail", binding, 1_000L, 61_000L), nowMs = 1_000L)
+        }
+        assertEquals(0, standaloneStore.activeCount)
+        failStandalone.set(false)
+        standaloneStore.issue(ResumeTicket("t-standalone-fail", binding, 1_000L, 61_000L), nowMs = 1_000L)
+        assertEquals(1, standaloneStore.activeCount)
+
+        val failAdapter = AtomicBoolean(false)
+        val hook = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
+        val probeExecutor = Executors.newSingleThreadExecutor()
+        try {
+            lateinit var adapter: RemoteContinuityAdapter
+            val adapterTicketStore = ResumeTicketStore(
+                persistHighWaterMs = {
+                    hook.getAndSet(null)?.invoke()
+                    if (failAdapter.get()) {
+                        val observedState = probeExecutor.submit<LogicalSessionState> {
+                            adapter.sessionState
+                        }.get(5, TimeUnit.SECONDS)
+                        assertEquals(LogicalSessionState.DISCONNECTED, observedState)
+                        throw IllegalStateException("adapter_disk_full")
+                    }
+                },
+            )
+            adapter = RemoteContinuityAdapter(
+                isEncryptedRemoteEnabled = true,
+                ticketStore = adapterTicketStore,
+                initialHostId = "h-ic",
+                initialDeviceId = "d-ic",
+                initialHostKeyEpoch = 1uL,
+                initialDeviceEpoch = 1uL,
+                initialPermissionEpoch = 1uL,
+                cursorStore = RemoteCursorStore(initialPermissionEpoch = 1uL),
+            )
+
+            failAdapter.set(true)
+            assertThrows(IllegalStateException::class.java) {
+                adapter.issueResumeTicket("t-zombie", nowMs = 2_000L)
+            }
+            assertEquals(0, adapter.ticketStore.activeCount)
+            assertThrows(IllegalStateException::class.java) {
+                adapter.cutover(RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL), nowMs = 2_100L)
+            }
+            assertEquals(LogicalSessionState.DISCONNECTED, adapter.sessionState)
+            assertEquals(PhysicalSocketState.DOWN, adapter.socketState)
+            assertEquals(0uL, adapter.routeController.currentGeneration)
+
+            failAdapter.set(false)
+            hook.set { adapter.disconnect(RemoteDisconnectReason.TRANSPORT_LOST, nowMs = 2_200L) }
+            assertThrows(RemoteContinuityException.RouteUnavailable::class.java) {
+                adapter.issueResumeTicket("t-zombie", nowMs = 2_200L)
+            }
+            assertEquals(0, adapter.ticketStore.activeCount)
+
+            hook.set { adapter.disconnect(RemoteDisconnectReason.TRANSPORT_LOST, nowMs = 2_300L) }
+            assertThrows(RemoteContinuityException.RouteUnavailable::class.java) {
+                adapter.cutover(RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL), nowMs = 2_300L)
+            }
+            assertEquals(LogicalSessionState.DISCONNECTED, adapter.sessionState)
+            assertEquals(0uL, adapter.routeController.currentGeneration)
+
+            val issued = adapter.issueResumeTicket("t-zombie", nowMs = 2_400L)
+            assertEquals("t-zombie", issued.ticketId)
+            assertEquals(1, adapter.ticketStore.activeCount)
+            val gen = adapter.cutover(RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL), nowMs = 2_500L)
+            assertTrue(gen > 0uL)
+            assertEquals(LogicalSessionState.ACTIVE, adapter.sessionState)
+        } finally {
+            probeExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun ticketStoreClearAllPreservesUnexpiredConsumedHistoryAndPrunesExpiredEntries() {
+        val store = ResumeTicketStore(maxTtlMs = 60_000L, maxConsumedHistory = 4)
+        val binding = ResumeTicketBinding("h-clr", "d-clr", 1uL, 1uL, 1uL)
+
+        store.issue(ResumeTicket("t-exp", binding, 1_000L, 5_000L), nowMs = 1_000L)
+        store.consume("t-exp", binding, newNoiseHandshakeCompleted = true, nowMs = 1_100L)
+        store.issue(ResumeTicket("t-live", binding, 1_000L, 60_000L), nowMs = 1_200L)
+        store.consume("t-live", binding, newNoiseHandshakeCompleted = true, nowMs = 1_300L)
+        store.issue(ResumeTicket("t-active", binding, 10_000L, 65_000L), nowMs = 10_000L)
+
+        store.clearAll()
+        assertEquals(0, store.activeCount)
+        assertEquals(1, store.consumedCount)
+        assertThrows(RemoteContinuityException.TicketAlreadyConsumed::class.java) {
+            store.issue(ResumeTicket("t-live", binding, 10_000L, 60_000L), nowMs = 10_100L)
+        }
+        assertThrows(RemoteContinuityException.TicketAlreadyConsumed::class.java) {
+            store.consume("t-live", binding, newNoiseHandshakeCompleted = true, nowMs = 10_200L)
+        }
+    }
+
+    @Test
+    fun observerStopResetsLanDwellEvenWhenHandleCloseFails() {
+        val failNextClose = AtomicBoolean(false)
+        val callbacks = mutableListOf<RemoteNetworkPathCallback>()
+        val provider = object : RemoteNetworkPathProvider {
+            override fun register(callback: RemoteNetworkPathCallback): RemoteNetworkObserverHandle {
+                callbacks += callback
+                return object : RemoteNetworkObserverHandle {
+                    override fun close() {
+                        if (failNextClose.getAndSet(false)) {
+                            throw IllegalStateException("close_failed")
+                        }
+                    }
+                }
+            }
+        }
+        var nowMs = 1_000L
+        val adapter = RemoteContinuityAdapter(
+            isEncryptedRemoteEnabled = true,
+            pathProvider = provider,
+            clockMs = { nowMs },
+        )
+        assertTrue(adapter.start())
+        callbacks[0].onPathChanged(RemoteNetworkPath(RemoteNetworkPathKind.WIFI, true, true, 1L))
+        nowMs = 3_500L
+        assertEquals(2_500L, adapter.routeController.lanDwellMs(nowMs))
+
+        adapter.stop()
+        assertEquals(0L, adapter.routeController.lanDwellMs(nowMs))
+        assertTrue(adapter.start())
+        assertThrows(RemoteContinuityException.LanDwellIncomplete::class.java) {
+            adapter.cutover(RemoteRouteCandidate(RemoteRouteKind.LAN, true, true, 0uL, 0uL, 0uL), nowMs = nowMs)
+        }
+
+        callbacks[1].onPathChanged(RemoteNetworkPath(RemoteNetworkPathKind.WIFI, true, true, 2L))
+        nowMs = 6_000L
+        assertEquals(2_500L, adapter.routeController.lanDwellMs(nowMs))
+        failNextClose.set(true)
+        assertThrows(IllegalStateException::class.java) {
+            adapter.observer?.stop()
+        }
+        assertEquals(0L, adapter.routeController.lanDwellMs(nowMs))
+    }
+
+    @Test
+    fun encodeP256PublicKeySec1ValidatesCurveParamsAndOnCurvePoint() {
+        val validKey = generateP256KeyPair().public as ECPublicKey
+        val p256Params = validKey.params
+        val alteredParams = ECParameterSpec(
+            p256Params.curve,
+            p256Params.generator,
+            p256Params.order,
+            p256Params.cofactor + 1,
+        )
+        val wrongParamsKey = object : ECPublicKey {
+            override fun getW(): ECPoint = validKey.w
+            override fun getParams(): ECParameterSpec = alteredParams
+            override fun getAlgorithm(): String = "EC"
+            override fun getFormat(): String = "X.509"
+            override fun getEncoded(): ByteArray = ByteArray(0)
+        }
+        assertThrows(RemoteContinuityException.InvalidKey::class.java) {
+            HostKeyCrypto.encodeP256PublicKeySec1(wrongParamsKey)
+        }
+
+        val offCurveKey = object : ECPublicKey {
+            override fun getW(): ECPoint = ECPoint(BigInteger.ONE, BigInteger.valueOf(2L))
+            override fun getParams(): ECParameterSpec = p256Params
+            override fun getAlgorithm(): String = "EC"
+            override fun getFormat(): String = "X.509"
+            override fun getEncoded(): ByteArray = ByteArray(0)
+        }
+        assertThrows(RemoteContinuityException.InvalidKey::class.java) {
+            HostKeyCrypto.encodeP256PublicKeySec1(offCurveKey)
+        }
+    }
+
+    @Test
+    fun recordReceiveEnforcesLiveAuthoritativeEpochsAndRouteControllerEpochSync() {
+        val otherKey = generateP256KeyPair()
+        val otherSec1 = HostKeyCrypto.encodeP256PublicKeySec1(otherKey.public as ECPublicKey)
+        val otherNoise = noiseKey(88)
+        val adapter = RemoteContinuityAdapter(
+            isEncryptedRemoteEnabled = true,
+            initialHostId = "h-rx",
+            initialDeviceId = "d-rx",
+            initialHostKeyEpoch = 1uL,
+            initialDeviceEpoch = 1uL,
+            initialPermissionEpoch = 1uL,
+            cursorStore = RemoteCursorStore(initialPermissionEpoch = 1uL),
+        )
+        val gen = adapter.cutover(RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL), nowMs = 1_000L)
+        assertNull(adapter.recordReceive(gen, rxDeltaBytes = 128L, nowMs = 1_100L))
+
+        val nullEpochGen = adapter.routeController.commitSwitchLocked(
+            RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL),
+            nowMs = 1_200L,
+            epochs = null,
+        )
+        assertThrows(RemoteContinuityException.RouteUnavailable::class.java) {
+            adapter.recordReceive(nullEpochGen, rxDeltaBytes = 16L, nowMs = 1_300L)
+        }
+        assertEquals(LogicalSessionState.DISCONNECTED, adapter.sessionState)
+
+        val gen2 = adapter.cutover(RemoteRouteCandidate(RemoteRouteKind.RELAY, true, true, 1uL, 1uL, 1uL), nowMs = 1_400L)
+        adapter.pinStore.pinInitial(HostPin("h-rx", 4uL, otherSec1, otherNoise))
+        assertThrows(RemoteContinuityException.HostEpochDowngrade::class.java) {
+            adapter.recordReceive(gen2, rxDeltaBytes = 16L, nowMs = 1_500L)
+        }
+        assertEquals(LogicalSessionState.DISCONNECTED, adapter.sessionState)
+        assertEquals(PhysicalSocketState.DOWN, adapter.socketState)
+        assertNull(adapter.routeController.currentActiveEpochs)
+    }
 }

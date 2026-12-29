@@ -201,6 +201,7 @@ class AndroidConnectivityManagerPathProvider(
 class EncryptedRemoteNetworkObserver(
     private val provider: RemoteNetworkPathProvider,
     private val isStartAllowed: () -> Boolean = { true },
+    private val onStopped: () -> Unit = {},
     private val onPathEvent: (RemoteNetworkPath) -> Unit,
 ) : Closeable {
 
@@ -358,7 +359,11 @@ class EncryptedRemoteNetworkObserver(
             }
         }
         if (hasWork) {
-            drainPendingHandles()?.let { throw it }
+            try {
+                drainPendingHandles()?.let { throw it }
+            } finally {
+                onStopped()
+            }
         }
     }
 
@@ -384,7 +389,11 @@ class EncryptedRemoteNetworkObserver(
             }
         }
         if (hasWork) {
-            drainPendingHandles()?.let { throw it }
+            try {
+                drainPendingHandles()?.let { throw it }
+            } finally {
+                onStopped()
+            }
         }
     }
 
@@ -510,6 +519,39 @@ object HostKeyCrypto {
         }
         val x = BigInteger(1, sec1.copyOfRange(1, 33))
         val y = BigInteger(1, sec1.copyOfRange(33, 65))
+        validatePointOnP256(x, y)
+        val keySpec = ECPublicKeySpec(ECPoint(x, y), p256Spec)
+        val keyFactory = KeyFactory.getInstance("EC")
+        return keyFactory.generatePublic(keySpec) as ECPublicKey
+    }
+
+    fun encodeP256PublicKeySec1(publicKey: ECPublicKey): ByteArray {
+        val params = publicKey.params
+            ?: throw RemoteContinuityException.InvalidKey("p256_params_mismatch")
+        validateP256Params(params)
+        val point = publicKey.w
+        if (point == null || point == ECPoint.POINT_INFINITY) {
+            throw RemoteContinuityException.InvalidKey("p256_point_infinity")
+        }
+        validatePointOnP256(point.affineX, point.affineY)
+        val out = ByteArray(REMOTE_P256_PUBLIC_KEY_LENGTH)
+        out[0] = 0x04.toByte()
+        writeFixedUnsigned(point.affineX, out, 1, REMOTE_P256_COORD_LENGTH)
+        writeFixedUnsigned(point.affineY, out, 33, REMOTE_P256_COORD_LENGTH)
+        return out
+    }
+
+    private fun validateP256Params(params: ECParameterSpec) {
+        if (params.curve != p256Spec.curve ||
+            params.generator != p256Spec.generator ||
+            params.order != p256Spec.order ||
+            params.cofactor != p256Spec.cofactor
+        ) {
+            throw RemoteContinuityException.InvalidKey("p256_params_mismatch")
+        }
+    }
+
+    private fun validatePointOnP256(x: BigInteger, y: BigInteger) {
         val curve = p256Spec.curve
         val field = curve.field as ECFieldFp
         val p = field.p
@@ -524,21 +566,6 @@ object HostKeyCrypto {
         if (lhs != rhs) {
             throw RemoteContinuityException.InvalidKey("p256_not_on_curve")
         }
-        val keySpec = ECPublicKeySpec(ECPoint(x, y), p256Spec)
-        val keyFactory = KeyFactory.getInstance("EC")
-        return keyFactory.generatePublic(keySpec) as ECPublicKey
-    }
-
-    fun encodeP256PublicKeySec1(publicKey: ECPublicKey): ByteArray {
-        val point = publicKey.w
-        if (point == ECPoint.POINT_INFINITY) {
-            throw RemoteContinuityException.InvalidKey("p256_point_infinity")
-        }
-        val out = ByteArray(REMOTE_P256_PUBLIC_KEY_LENGTH)
-        out[0] = 0x04.toByte()
-        writeFixedUnsigned(point.affineX, out, 1, REMOTE_P256_COORD_LENGTH)
-        writeFixedUnsigned(point.affineY, out, 33, REMOTE_P256_COORD_LENGTH)
-        return out
     }
 
     fun verifyP256RawSignature(
@@ -1003,6 +1030,7 @@ class RemoteRouteController(
     internal var stateLock: Any = Any()
     @Volatile
     internal var clock: RemoteMonotonicClock = RemoteMonotonicClock(initialHighWaterMs)
+    internal var onTransportLost: ((Long) -> Unit)? = null
     private var revoked: Boolean = false
     private var nextGeneration: ULong = 0uL
     private var activeGeneration: ULong = 0uL
@@ -1073,16 +1101,26 @@ class RemoteRouteController(
     }
 
     fun handleTransportLost(nowMs: Long) {
-        synchronized(stateLock) {
-            if (nowMs >= 0L && nowMs >= clock.highWaterNowMs) {
-                clock.highWaterNowMs = nowMs
+        val callback = synchronized(stateLock) {
+            if (attachedToAdapter.get()) {
+                onTransportLost ?: throw IllegalStateException("route_controller_attached_to_adapter")
+            } else {
+                handleTransportLostLocked(nowMs)
+                null
             }
-            lanStableSinceMs = null
-            lanStableNetworkId = null
-            activeGeneration = 0uL
-            activeRoute = null
-            activeEpochs = null
         }
+        callback?.invoke(nowMs)
+    }
+
+    internal fun handleTransportLostLocked(nowMs: Long) {
+        if (nowMs >= 0L && nowMs >= clock.highWaterNowMs) {
+            clock.highWaterNowMs = nowMs
+        }
+        lanStableSinceMs = null
+        lanStableNetworkId = null
+        activeGeneration = 0uL
+        activeRoute = null
+        activeEpochs = null
     }
 
     internal fun invalidateActiveRouteLocked() {
@@ -1093,6 +1131,9 @@ class RemoteRouteController(
 
     fun trySwitchToCandidate(candidate: RemoteRouteCandidate, nowMs: Long): ULong =
         synchronized(stateLock) {
+            if (attachedToAdapter.get()) {
+                throw IllegalStateException("route_controller_attached_to_adapter")
+            }
             validateAndAdvanceClockForSwitchLocked(nowMs)
             validateCandidateLocked(candidate, nowMs)
             commitSwitchLocked(candidate, nowMs)
@@ -1159,6 +1200,40 @@ class RemoteRouteController(
             rxBytes = 0L
         }
         return activeGeneration
+    }
+
+    internal fun validateWriteClockAndRekeyLocked(
+        generation: ULong,
+        txDeltaBytes: Long,
+        nowMs: Long,
+    ): Long {
+        if (revoked) {
+            throw RemoteContinuityException.DeviceRevoked()
+        }
+        if (activeGeneration == 0uL) {
+            throw RemoteContinuityException.RouteUnavailable()
+        }
+        if (generation != activeGeneration) {
+            throw RemoteContinuityException.StaleGeneration(activeGeneration, generation)
+        }
+        if (nowMs < 0L || nowMs < clock.highWaterNowMs) {
+            throw RemoteContinuityException.ClockRollback(nowMs, clock.highWaterNowMs)
+        }
+        clock.highWaterNowMs = nowMs
+        val preCheck = evaluateRekeyLocked(nowMs)
+        if (preCheck != null) {
+            throw RemoteContinuityException.RekeyRequired(preCheck)
+        }
+        val candidateTxBytes = saturatingAddNonNegative(txBytes, txDeltaBytes)
+        val postCheck = evaluateRekeyLocked(nowMs, txBytesOverride = candidateTxBytes)
+        if (postCheck != null) {
+            throw RemoteContinuityException.RekeyRequired(postCheck)
+        }
+        return clock.highWaterNowMs
+    }
+
+    internal fun commitWriteBytesLocked(txDeltaBytes: Long) {
+        txBytes = saturatingAddNonNegative(txBytes, txDeltaBytes)
     }
 
     fun validateWrite(generation: ULong, txDeltaBytes: Long = 0L, nowMs: Long) {
@@ -1232,7 +1307,11 @@ class RemoteRouteController(
         }
     }
 
-    private fun evaluateRekeyLocked(nowMs: Long): RemoteRekeyReason? {
+    private fun evaluateRekeyLocked(
+        nowMs: Long,
+        txBytesOverride: Long = txBytes,
+        rxBytesOverride: Long = rxBytes,
+    ): RemoteRekeyReason? {
         val started = sessionStartedAtMs ?: return null
         if (nowMs < 0L || started < 0L || nowMs < started) {
             return RemoteRekeyReason.CLOCK_ROLLBACK
@@ -1241,7 +1320,7 @@ class RemoteRouteController(
         if (elapsed >= rekeyAfterMs) {
             return RemoteRekeyReason.TIME_LIMIT_REACHED
         }
-        if (txBytes >= rekeyAfterBytes || rxBytes >= rekeyAfterBytes) {
+        if (txBytesOverride >= rekeyAfterBytes || rxBytesOverride >= rekeyAfterBytes) {
             return RemoteRekeyReason.BYTE_LIMIT_REACHED
         }
         return null
@@ -1360,30 +1439,55 @@ class ResumeTicketStore(
     }
 
     fun issue(ticket: ResumeTicket, nowMs: Long) {
-        var pendingPersist: Long? = null
+        var persistedNow: Long? = null
         var pendingError: RemoteContinuityException? = null
         synchronized(stateLock) {
-            try {
-                pendingPersist = issueLocked(ticket, nowMs)
-            } catch (ex: RemoteContinuityException) {
-                pendingPersist = clock.highWaterNowMs
-                pendingError = ex
+            if (revoked) {
+                throw RemoteContinuityException.DeviceRevoked()
+            }
+            HostKeyCrypto.validateIdentifier(ticket.ticketId, "ticketId")
+            val rollback = advanceClockLocked(nowMs)
+            persistedNow = clock.highWaterNowMs
+            if (rollback != null) {
+                pendingError = rollback
+            } else {
+                try {
+                    validateIssueLocked(ticket, persistedNow!!)
+                } catch (ex: RemoteContinuityException) {
+                    pendingError = ex
+                }
             }
         }
-        flushHighWater(pendingPersist)
+        flushHighWater(persistedNow)
         pendingError?.let { throw it }
+        var confirmedWatermark = persistedNow!!
+        while (true) {
+            var nextWatermarkToFlush: Long? = null
+            val committed = synchronized(stateLock) {
+                val currentNow = clock.highWaterNowMs
+                validateIssueLocked(ticket, currentNow)
+                if (currentNow > confirmedWatermark) {
+                    nextWatermarkToFlush = currentNow
+                    null
+                } else {
+                    commitIssueLocked(ticket)
+                    true
+                }
+            }
+            if (committed != null) {
+                return
+            }
+            val flushTarget = nextWatermarkToFlush!!
+            flushHighWater(flushTarget)
+            confirmedWatermark = flushTarget
+        }
     }
 
-    internal fun issueLocked(ticket: ResumeTicket, nowMs: Long): Long {
+    internal fun validateIssueLocked(ticket: ResumeTicket, effectiveNow: Long) {
         if (revoked) {
             throw RemoteContinuityException.DeviceRevoked()
         }
         HostKeyCrypto.validateIdentifier(ticket.ticketId, "ticketId")
-        val rollback = advanceClockLocked(nowMs)
-        if (rollback != null) {
-            throw rollback
-        }
-        val effectiveNow = clock.highWaterNowMs
         validateTicketWindowLocked(ticket, effectiveNow)
         if (ticket.ticketId in consumedHistory || ticket.ticketId in activeTickets) {
             throw RemoteContinuityException.TicketAlreadyConsumed()
@@ -1395,12 +1499,14 @@ class ResumeTicketStore(
         if (nextTicketInstanceId == Long.MAX_VALUE) {
             throw RemoteContinuityException.TicketCapacityExceeded()
         }
+    }
+
+    internal fun commitIssueLocked(ticket: ResumeTicket) {
         nextTicketInstanceId += 1L
         activeTickets[ticket.ticketId] = IssuedTicketSnapshot(
             instanceId = nextTicketInstanceId,
             ticket = ticket,
         )
-        return effectiveNow
     }
 
     fun consume(
@@ -1578,7 +1684,7 @@ class ResumeTicketStore(
     fun clearAll() {
         synchronized(stateLock) {
             activeTickets.clear()
-            consumedHistory.clear()
+            pruneExpiredConsumedLocked(clock.highWaterNowMs)
         }
     }
 
@@ -2069,7 +2175,11 @@ class RemoteContinuityAdapter(
             ticketStore.authoritativeBindingProvider = {
                 currentBindingLocked()
             }
+            routeController.onTransportLost = { nowMs ->
+                disconnect(RemoteDisconnectReason.TRANSPORT_LOST, nowMs = nowMs)
+            }
         } catch (t: Throwable) {
+            routeController.onTransportLost = null
             if (claimedCursor) cursorStore.releaseAdapterClaim()
             if (claimedTicket) ticketStore.releaseAdapterClaim()
             if (claimedRoute) routeController.releaseAdapterClaim()
@@ -2085,6 +2195,9 @@ class RemoteContinuityAdapter(
                 synchronized(lock) {
                     isEncryptedRemoteEnabled && deviceTrustState != DeviceTrustState.REVOKED
                 }
+            },
+            onStopped = {
+                routeController.resetLanDwell()
             },
             onPathEvent = { path ->
                 handleObservedNetworkPath(path)
@@ -2142,7 +2255,11 @@ class RemoteContinuityAdapter(
     }
 
     fun stop() {
-        observer?.stop()
+        try {
+            observer?.stop()
+        } finally {
+            routeController.resetLanDwell()
+        }
     }
 
     fun markJobRunning(jobId: String, bookmark: String) {
@@ -2219,15 +2336,19 @@ class RemoteContinuityAdapter(
     ): ResumeTicket {
         require(ttlMs > 0L)
         HostKeyCrypto.validateIdentifier(ticketId, "ticketId")
-        var pendingPersist: Long? = null
+        var persistedNow: Long? = null
         var pendingError: RemoteContinuityException? = null
-        val issued = synchronized(lock) {
+        var initialDisconnectRevision: Long = 0L
+        val candidateTicket = synchronized(lock) {
             requireEnabledAndActiveLocked()
             if (cursorStore.isPermissionRecheckRequired) {
                 throw RemoteContinuityException.PermissionRecheckRequired()
             }
+            if (disconnectRevision == Long.MAX_VALUE) {
+                throw RemoteContinuityException.RouteUnavailable()
+            }
             val rollback = ticketStore.advanceClockLocked(nowMs)
-            pendingPersist = sharedClock.highWaterNowMs
+            persistedNow = sharedClock.highWaterNowMs
             if (rollback != null) {
                 pendingError = rollback
                 return@synchronized null
@@ -2245,26 +2366,57 @@ class RemoteContinuityAdapter(
                     issuedAtMs = effectiveNow,
                     expiresAtMs = effectiveNow + ttlMs,
                 )
-                pendingPersist = ticketStore.issueLocked(ticket, nowMs = effectiveNow)
+                ticketStore.validateIssueLocked(ticket, effectiveNow)
+                initialDisconnectRevision = disconnectRevision
                 ticket
             } catch (ex: RemoteContinuityException) {
-                pendingPersist = sharedClock.highWaterNowMs
+                persistedNow = sharedClock.highWaterNowMs
                 pendingError = ex
                 null
             }
         }
-        ticketStore.flushHighWater(pendingPersist)
+        ticketStore.flushHighWater(persistedNow)
         pendingError?.let { throw it }
-        return issued ?: throw RemoteContinuityException.TicketExpired()
+        val ticket = candidateTicket ?: throw RemoteContinuityException.TicketExpired()
+        var confirmedWatermark = persistedNow!!
+        while (true) {
+            var nextWatermarkToFlush: Long? = null
+            val committed = synchronized(lock) {
+                requireEnabledAndActiveLocked()
+                if (cursorStore.isPermissionRecheckRequired) {
+                    throw RemoteContinuityException.PermissionRecheckRequired()
+                }
+                if (disconnectRevision != initialDisconnectRevision) {
+                    throw RemoteContinuityException.RouteUnavailable()
+                }
+                validateBindingMatchesLocked(ticket.binding)
+                val commitNow = sharedClock.highWaterNowMs
+                ticketStore.validateIssueLocked(ticket, commitNow)
+                if (commitNow > confirmedWatermark) {
+                    nextWatermarkToFlush = commitNow
+                    null
+                } else {
+                    ticketStore.commitIssueLocked(ticket)
+                    ticket
+                }
+            }
+            if (committed != null) {
+                return committed
+            }
+            val flushTarget = nextWatermarkToFlush!!
+            ticketStore.flushHighWater(flushTarget)
+            confirmedWatermark = flushTarget
+        }
     }
 
     fun activateSession(candidate: RemoteRouteCandidate, nowMs: Long = clockMs()): ULong =
         cutover(candidate, nowMs)
 
     fun cutover(candidate: RemoteRouteCandidate, nowMs: Long = clockMs()): ULong {
-        var pendingPersist: Long? = null
+        var persistedNow: Long? = null
         var pendingError: RemoteContinuityException? = null
-        val gen = synchronized(lock) {
+        var initialDisconnectRevision: Long = 0L
+        synchronized(lock) {
             if (deviceTrustState == DeviceTrustState.REVOKED) {
                 throw RemoteContinuityException.DeviceRevoked()
             }
@@ -2274,26 +2426,60 @@ class RemoteContinuityAdapter(
             if (cursorStore.isPermissionRecheckRequired) {
                 throw RemoteContinuityException.PermissionRecheckRequired()
             }
+            if (disconnectRevision == Long.MAX_VALUE) {
+                throw RemoteContinuityException.RouteUnavailable()
+            }
             try {
                 routeController.validateAndAdvanceClockForSwitchLocked(nowMs)
-                pendingPersist = sharedClock.highWaterNowMs
+                persistedNow = sharedClock.highWaterNowMs
+                initialDisconnectRevision = disconnectRevision
                 validateCandidateEpochsLocked(candidate)
-                routeController.validateCandidateLocked(candidate, sharedClock.highWaterNowMs)
-                val epochs = currentAuthoritativeEpochsLocked()
-                val switched = routeController.commitSwitchLocked(candidate, sharedClock.highWaterNowMs, epochs)
-                activeSessionEpochs = epochs
-                logicalSessionState = LogicalSessionState.ACTIVE
-                physicalSocketState = PhysicalSocketState.CONNECTED
-                switched
+                routeController.validateCandidateLocked(candidate, persistedNow!!)
             } catch (ex: RemoteContinuityException) {
-                pendingPersist = sharedClock.highWaterNowMs
+                persistedNow = sharedClock.highWaterNowMs
                 pendingError = ex
-                0uL
             }
         }
-        ticketStore.flushHighWater(pendingPersist)
+        ticketStore.flushHighWater(persistedNow)
         pendingError?.let { throw it }
-        return gen
+        var confirmedWatermark = persistedNow!!
+        while (true) {
+            var nextWatermarkToFlush: Long? = null
+            val switched = synchronized(lock) {
+                if (deviceTrustState == DeviceTrustState.REVOKED) {
+                    throw RemoteContinuityException.DeviceRevoked()
+                }
+                if (!isEncryptedRemoteEnabled) {
+                    throw RemoteContinuityException.Disabled()
+                }
+                if (cursorStore.isPermissionRecheckRequired) {
+                    throw RemoteContinuityException.PermissionRecheckRequired()
+                }
+                if (disconnectRevision != initialDisconnectRevision) {
+                    throw RemoteContinuityException.RouteUnavailable()
+                }
+                val commitNow = sharedClock.highWaterNowMs
+                validateCandidateEpochsLocked(candidate)
+                routeController.validateCandidateLocked(candidate, commitNow)
+                if (commitNow > confirmedWatermark) {
+                    nextWatermarkToFlush = commitNow
+                    null
+                } else {
+                    val epochs = currentAuthoritativeEpochsLocked()
+                    val gen = routeController.commitSwitchLocked(candidate, commitNow, epochs)
+                    activeSessionEpochs = epochs
+                    logicalSessionState = LogicalSessionState.ACTIVE
+                    physicalSocketState = PhysicalSocketState.CONNECTED
+                    gen
+                }
+            }
+            if (switched != null) {
+                return switched
+            }
+            val flushTarget = nextWatermarkToFlush!!
+            ticketStore.flushHighWater(flushTarget)
+            confirmedWatermark = flushTarget
+        }
     }
 
     fun resume(
@@ -2400,8 +2586,10 @@ class RemoteContinuityAdapter(
         txDeltaBytes: Long = 0L,
         nowMs: Long = clockMs(),
     ) {
-        var pendingPersist: Long? = null
+        var persistedNow: Long? = null
         var pendingError: RemoteContinuityException? = null
+        var initialDisconnectRevision: Long = 0L
+        var initialEpochs: RemoteSessionEpochs? = null
         synchronized(lock) {
             if (deviceTrustState == DeviceTrustState.REVOKED) {
                 throw RemoteContinuityException.DeviceRevoked()
@@ -2413,34 +2601,58 @@ class RemoteContinuityAdapter(
                 throw RemoteContinuityException.PermissionRecheckRequired()
             }
             try {
-                val epochs = activeSessionEpochs
-                    ?: throw RemoteContinuityException.RouteUnavailable()
-                val currentEpochs = currentAuthoritativeEpochsLocked()
-                if (epochs != currentEpochs) {
-                    invalidateSessionAndRouteLocked()
-                    if (epochs.hostKeyEpoch < currentEpochs.hostKeyEpoch) {
-                        throw RemoteContinuityException.HostEpochDowngrade(currentEpochs.hostKeyEpoch, epochs.hostKeyEpoch)
-                    }
-                    if (epochs.hostKeyEpoch != currentEpochs.hostKeyEpoch) {
-                        throw RemoteContinuityException.HostKeyMismatch("epoch_mismatch")
-                    }
-                    if (epochs.deviceEpoch != currentEpochs.deviceEpoch) {
-                        throw RemoteContinuityException.TicketBindingMismatch("deviceEpoch")
-                    }
-                    throw RemoteContinuityException.PermissionEpochMismatch(
-                        currentEpochs.permissionEpoch,
-                        epochs.permissionEpoch,
-                    )
+                if (disconnectRevision == Long.MAX_VALUE) {
+                    throw RemoteContinuityException.RouteUnavailable()
                 }
-                routeController.validateWrite(generation, txDeltaBytes, nowMs)
-                pendingPersist = sharedClock.highWaterNowMs
+                initialEpochs = validateActiveSessionAndEpochsLocked()
+                initialDisconnectRevision = disconnectRevision
+                persistedNow = routeController.validateWriteClockAndRekeyLocked(generation, txDeltaBytes, nowMs)
             } catch (ex: RemoteContinuityException) {
-                pendingPersist = sharedClock.highWaterNowMs
+                persistedNow = sharedClock.highWaterNowMs
                 pendingError = ex
             }
         }
-        ticketStore.flushHighWater(pendingPersist)
+        ticketStore.flushHighWater(persistedNow)
         pendingError?.let { throw it }
+        val expectedEpochs = initialEpochs ?: throw RemoteContinuityException.RouteUnavailable()
+        var confirmedWatermark = persistedNow!!
+        while (true) {
+            var nextWatermarkToFlush: Long? = null
+            val committed = synchronized(lock) {
+                if (deviceTrustState == DeviceTrustState.REVOKED) {
+                    throw RemoteContinuityException.DeviceRevoked()
+                }
+                if (!isEncryptedRemoteEnabled) {
+                    throw RemoteContinuityException.Disabled()
+                }
+                if (cursorStore.isPermissionRecheckRequired) {
+                    throw RemoteContinuityException.PermissionRecheckRequired()
+                }
+                if (disconnectRevision != initialDisconnectRevision) {
+                    throw RemoteContinuityException.RouteUnavailable()
+                }
+                val currentEpochs = validateActiveSessionAndEpochsLocked()
+                if (currentEpochs != expectedEpochs) {
+                    invalidateSessionAndRouteLocked()
+                    throwEpochMismatch(expected = currentEpochs, actual = expectedEpochs)
+                }
+                val commitNow = sharedClock.highWaterNowMs
+                routeController.validateWriteClockAndRekeyLocked(generation, txDeltaBytes, commitNow)
+                if (commitNow > confirmedWatermark) {
+                    nextWatermarkToFlush = commitNow
+                    null
+                } else {
+                    routeController.commitWriteBytesLocked(txDeltaBytes)
+                    true
+                }
+            }
+            if (committed != null) {
+                return
+            }
+            val flushTarget = nextWatermarkToFlush!!
+            ticketStore.flushHighWater(flushTarget)
+            confirmedWatermark = flushTarget
+        }
     }
 
     fun recordReceive(
@@ -2458,6 +2670,7 @@ class RemoteContinuityAdapter(
                 throw RemoteContinuityException.Disabled()
             }
             try {
+                validateActiveSessionAndEpochsLocked()
                 val res = routeController.recordReceive(generation, rxDeltaBytes, nowMs)
                 pendingPersist = sharedClock.highWaterNowMs
                 res
@@ -2485,7 +2698,7 @@ class RemoteContinuityAdapter(
                     if (deviceTrustState != DeviceTrustState.REVOKED) {
                         logicalSessionState = LogicalSessionState.DISCONNECTED
                     }
-                    routeController.handleTransportLost(nowMs)
+                    routeController.handleTransportLostLocked(nowMs)
                     pendingPersist = sharedClock.highWaterNowMs
                     RemoteDisconnectOutcome(
                         reason = reason,
@@ -2577,6 +2790,64 @@ class RemoteContinuityAdapter(
             deviceEpoch = currentDeviceEpoch,
             permissionEpoch = currentPermissionEpoch,
         )
+
+    private fun validateActiveSessionAndEpochsLocked(): RemoteSessionEpochs {
+        val epochs = activeSessionEpochs
+            ?: throw RemoteContinuityException.RouteUnavailable()
+        val currentEpochs = currentAuthoritativeEpochsLocked()
+        if (epochs != currentEpochs) {
+            invalidateSessionAndRouteLocked()
+            throwEpochMismatch(expected = currentEpochs, actual = epochs)
+        }
+        val routeEpochs = routeController.currentActiveEpochs
+        if (routeEpochs == null) {
+            invalidateSessionAndRouteLocked()
+            throw RemoteContinuityException.RouteUnavailable()
+        }
+        if (routeEpochs != epochs) {
+            invalidateSessionAndRouteLocked()
+            throwEpochMismatch(expected = epochs, actual = routeEpochs)
+        }
+        return epochs
+    }
+
+    private fun validateBindingMatchesLocked(expected: ResumeTicketBinding) {
+        val current = currentBindingLocked()
+        if (expected.hostId != current.hostId) {
+            throw RemoteContinuityException.TicketBindingMismatch("hostId")
+        }
+        if (expected.deviceId != current.deviceId) {
+            throw RemoteContinuityException.TicketBindingMismatch("deviceId")
+        }
+        if (expected.hostKeyEpoch != current.hostKeyEpoch) {
+            throw RemoteContinuityException.HostEpochDowngrade(current.hostKeyEpoch, expected.hostKeyEpoch)
+        }
+        if (expected.deviceEpoch != current.deviceEpoch) {
+            throw RemoteContinuityException.TicketBindingMismatch("deviceEpoch")
+        }
+        if (expected.permissionEpoch != current.permissionEpoch) {
+            throw RemoteContinuityException.PermissionEpochMismatch(current.permissionEpoch, expected.permissionEpoch)
+        }
+    }
+
+    private fun throwEpochMismatch(
+        expected: RemoteSessionEpochs,
+        actual: RemoteSessionEpochs,
+    ): Nothing {
+        if (actual.hostKeyEpoch < expected.hostKeyEpoch) {
+            throw RemoteContinuityException.HostEpochDowngrade(expected.hostKeyEpoch, actual.hostKeyEpoch)
+        }
+        if (actual.hostKeyEpoch != expected.hostKeyEpoch) {
+            throw RemoteContinuityException.HostKeyMismatch("epoch_mismatch")
+        }
+        if (actual.deviceEpoch != expected.deviceEpoch) {
+            throw RemoteContinuityException.TicketBindingMismatch("deviceEpoch")
+        }
+        throw RemoteContinuityException.PermissionEpochMismatch(
+            expected.permissionEpoch,
+            actual.permissionEpoch,
+        )
+    }
 
     private fun validateCandidateEpochsLocked(candidate: RemoteRouteCandidate) {
         val authoritative = currentAuthoritativeEpochsLocked()
