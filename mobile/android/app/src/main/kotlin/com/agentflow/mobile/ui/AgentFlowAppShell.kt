@@ -2642,6 +2642,7 @@ fun AgentFlowAppShell(
                         },
                         onOpenReference = { push(AppDestination.Reference(it)) },
                         onOpenPairing = { push(AppDestination.Pairing) },
+                        onOpenApprovals = { selectTab(TopLevelTab.APPROVALS) },
                         onSignOut = settingsViewModel::signOut,
                         hosts = connectionState.profiles,
                         hostsBusy = connectionState.isBusy,

@@ -42,6 +42,7 @@ import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -63,10 +64,12 @@ class UnifiedConnections3TabTest {
         private val toolsList: List<CatalogTool> = emptyList(),
         private val installsList: List<InstalledTool> = emptyList(),
         private val connectorsList: List<ConnectorHealthSummary> = emptyList(),
+        private val toolsFailure: Throwable? = null,
     ) : Workspace {
         override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> =
             Result.failure(UnsupportedOperationException())
-        override suspend fun catalog(host: HostProfile): Result<List<CatalogTool>> = Result.success(toolsList)
+        override suspend fun catalog(host: HostProfile): Result<List<CatalogTool>> =
+            toolsFailure?.let { Result.failure(it) } ?: Result.success(toolsList)
         override suspend fun installs(host: HostProfile): Result<List<InstalledTool>> = Result.success(installsList)
         override suspend fun connectors(host: HostProfile): Result<List<ConnectorHealthSummary>> = Result.success(connectorsList)
         override suspend fun tickets(host: HostProfile): Result<List<ChannelTicket>> = Result.success(emptyList())
@@ -92,12 +95,7 @@ class UnifiedConnections3TabTest {
     )
 
     @Test
-    fun threeTabsAndDesktopOnlyNoticeContractAreConsistent() {
-        assertEquals(listOf("도구", "채널", "외부 봇"), ConnectionTab.entries.map { it.label })
-        ConnectionTab.entries.forEach { tab ->
-            assertTrue(hasDesktopOnlyNotice(tab))
-        }
-        assertEquals("새 연결과 자격 증명 설정은 Mac에서 할 수 있어요", ConnectionsCopy.DESKTOP_ONLY_NOTICE)
+    fun mcpBotScopeLabelFormatsZeroAndSelectedCounts() {
         assertEquals("모든 허용된 봇", mcpBotScopeLabel(0))
         assertEquals("모든 허용된 봇", mcpBotScopeLabel(emptyList()))
         assertEquals("선택한 봇만 (2개)", mcpBotScopeLabel(2))
@@ -105,13 +103,39 @@ class UnifiedConnections3TabTest {
     }
 
     @Test
-    fun channelCapabilitiesDistinguishGmailImapAndThreadsHonestly() {
+    fun channelCapabilitiesDistinguishGmailScopesImapAndThreadsHonestly() {
         val gmail = channelCapabilityFor(ExternalConnectorKind.GMAIL)
         assertEquals("읽기 · 검색 · 승인 후 답장 발송", gmail.summaryKo)
         assertTrue(gmail.canRead)
         assertTrue(gmail.canSearch)
         assertTrue(gmail.canApproveSend)
         assertTrue(gmail.supportsOutboundSend)
+
+        val gmailReadOnlyAccount = ConnectorHealthSummary(
+            id = "gmail-ro",
+            kind = ExternalConnectorKind.GMAIL,
+            label = "읽기 Gmail",
+            transportMode = "oauth_polling",
+            state = ExternalConnectorState.CONNECTED,
+            hasCredentials = true,
+            scopes = persistentListOf("openid", "https://www.googleapis.com/auth/gmail.readonly"),
+        )
+        val gmailReadOnly = channelCapabilityFor(ExternalConnectorKind.GMAIL, gmailReadOnlyAccount)
+        assertEquals("읽기 · 검색 전용 · 발송 권한 없음", gmailReadOnly.summaryKo)
+        assertTrue(gmailReadOnly.canRead)
+        assertTrue(gmailReadOnly.canSearch)
+        assertFalse(gmailReadOnly.canApproveSend)
+        assertFalse(gmailReadOnly.supportsOutboundSend)
+        assertFalse(canApproveOutgoingSend(ServiceEntry("Gmail", ServiceGroup.MAIL, account = gmailReadOnlyAccount, kind = ExternalConnectorKind.GMAIL)))
+
+        val gmailSendAccount = gmailReadOnlyAccount.copy(
+            id = "gmail-rw",
+            scopes = persistentListOf("https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.send"),
+        )
+        val gmailSend = channelCapabilityFor(ExternalConnectorKind.GMAIL, gmailSendAccount)
+        assertEquals("읽기 · 검색 · 승인 후 답장 발송", gmailSend.summaryKo)
+        assertTrue(gmailSend.canApproveSend)
+        assertTrue(canApproveOutgoingSend(ServiceEntry("Gmail", ServiceGroup.MAIL, account = gmailSendAccount, kind = ExternalConnectorKind.GMAIL)))
 
         val imap = channelCapabilityFor(ExternalConnectorKind.IMAP_SMTP)
         assertEquals("읽기 전용 · SMTP 발송 미지원", imap.summaryKo)
@@ -138,7 +162,7 @@ class UnifiedConnections3TabTest {
     }
 
     @Test
-    fun expiredChannelPreservesBotAndRoomSettingsCopy() {
+    fun authExpiryAndDisconnectedFilterDoNotOverlapOrMisclassifyConnected() {
         val expired = ConnectorHealthSummary(
             id = "g-exp",
             kind = ExternalConnectorKind.GMAIL,
@@ -148,13 +172,47 @@ class UnifiedConnections3TabTest {
             hasCredentials = false,
             lastError = "token expired",
         )
+        val connectedWithStaleError = expired.copy(
+            id = "g-stale",
+            state = ExternalConnectorState.CONNECTED,
+            hasCredentials = true,
+            lastError = "401 unauthorized",
+        )
+        val connectedMissingCredentials = expired.copy(
+            id = "g-nocred",
+            state = ExternalConnectorState.CONNECTED,
+            hasCredentials = false,
+            lastError = null,
+        )
+        val disconnectedExpired = expired.copy(
+            id = "g-disc-exp",
+            state = ExternalConnectorState.DISCONNECTED,
+            hasCredentials = false,
+            lastError = "token expired",
+        )
+        val disconnectedPlain = expired.copy(
+            id = "g-disc-plain",
+            state = ExternalConnectorState.DISCONNECTED,
+            hasCredentials = false,
+            lastError = null,
+        )
         val healthy = expired.copy(state = ExternalConnectorState.CONNECTED, hasCredentials = true, lastError = null)
+
         assertTrue(isChannelAuthExpired(expired))
         assertEquals("다시 로그인 필요", channelStatusLabel(expired))
         assertEquals("기존 봇과 방 설정은 유지돼요", channelPreservedSettingsNote(expired))
+        assertFalse(isChannelAuthExpired(connectedWithStaleError))
+        assertEquals("연결됨", channelStatusLabel(connectedWithStaleError))
+        assertTrue(isChannelAuthExpired(connectedMissingCredentials))
         assertFalse(isChannelAuthExpired(healthy))
         assertEquals("연결됨", channelStatusLabel(healthy))
         assertNull(channelPreservedSettingsNote(healthy))
+
+        val entries = serviceEntries(emptyList(), emptyList(), listOf(disconnectedExpired, disconnectedPlain))
+        assertEquals(listOf("account:g-disc-exp"), DirectoryFilter(state = "다시 로그인 필요").apply(entries).map { it.key })
+        val disconnectedKeys = DirectoryFilter(state = "미연결").apply(entries).map { it.key }
+        assertTrue(disconnectedKeys.contains("account:g-disc-plain"))
+        assertFalse(disconnectedKeys.contains("account:g-disc-exp"))
     }
 
     @Test
@@ -206,6 +264,16 @@ class UnifiedConnections3TabTest {
                 transportMode = "oauth_polling",
                 state = ExternalConnectorState.CONNECTED,
                 hasCredentials = true,
+                scopes = persistentListOf("https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.send"),
+            ),
+            ConnectorHealthSummary(
+                id = "gmail-ro",
+                kind = ExternalConnectorKind.GMAIL,
+                label = "읽기 메일",
+                transportMode = "oauth_polling",
+                state = ExternalConnectorState.CONNECTED,
+                hasCredentials = true,
+                scopes = persistentListOf("https://www.googleapis.com/auth/gmail.readonly"),
             ),
             ConnectorHealthSummary(
                 id = "imap-1",
@@ -272,6 +340,7 @@ class UnifiedConnections3TabTest {
         compose.onNodeWithText("연결").assertIsDisplayed()
         compose.onNodeWithTag("connections-desktop-only-notice").assertIsDisplayed()
         compose.onNodeWithText("새 연결과 자격 증명 설정은 Mac에서 할 수 있어요").assertIsDisplayed()
+        compose.onNodeWithText("이 기기에서는 상태 확인과 발송 승인·보류만 할 수 있어요. 새 연결과 연결 해제는 Mac에서 할 수 있어요.").assertIsDisplayed()
         compose.onAllNodes(isToggleable()).assertCountEquals(0)
 
         listOf(
@@ -281,6 +350,9 @@ class UnifiedConnections3TabTest {
         ).forEach { tag ->
             compose.onNodeWithTag(tag).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
         }
+        compose.onNodeWithTag("connections-tab-tools").assert(hasText("도구"))
+        compose.onNodeWithTag("connections-tab-channels").assert(hasText("채널"))
+        compose.onNodeWithTag("connections-tab-external-bots").assert(hasText("외부 봇"))
 
         compose.onNode(hasScrollToIndexAction())
             .performScrollToNode(hasTestTag("connections-entry-install:i-1"))
@@ -295,6 +367,10 @@ class UnifiedConnections3TabTest {
         compose.onAllNodes(isToggleable()).assertCountEquals(0)
 
         compose.onNode(hasScrollToIndexAction())
+            .performScrollToNode(hasTestTag("connections-entry-account:gmail-ro"))
+        compose.onNodeWithTag("connections-entry-account:gmail-ro", useUnmergedTree = true)
+            .assert(hasAnyDescendant(hasText("읽기 · 검색 전용 · 발송 권한 없음")))
+        compose.onNode(hasScrollToIndexAction())
             .performScrollToNode(hasTestTag("connections-entry-account:gmail-1"))
         compose.onNodeWithText("읽기 · 검색 · 승인 후 답장 발송").assertIsDisplayed()
         compose.onNodeWithTag("connections-entry-account:gmail-1").performClick()
@@ -307,6 +383,8 @@ class UnifiedConnections3TabTest {
         compose.onNodeWithText("Gmail · 개인 메일").assertIsDisplayed()
         compose.onNodeWithTag("connections-detail-summary").assertIsDisplayed()
         compose.onNodeWithText("발송 승인·보류 보기").assertIsDisplayed()
+        compose.onNodeWithTag("connections-detail-revoke-mac-only").assertIsDisplayed()
+        compose.onAllNodesWithText("연결을 해제할까요?").assertCountEquals(0)
     }
 
     @Test
@@ -440,5 +518,55 @@ class UnifiedConnections3TabTest {
             .performClick()
         compose.waitForIdle()
         assertEquals("ext-1", revokedId)
+    }
+
+    @Test
+    fun externalBotsWithoutRevokeCallbackAndErrorRetryRespectHonestCopyAnd48dpTarget() {
+        val externalBots = listOf(
+            ExternalBotEntry(
+                id = "ext-ro",
+                name = "조회 봇",
+                connected = true,
+                allowedRoomCount = 1,
+            ),
+        )
+        val vm = WorkspaceViewModel(
+            FakeWorkspace(toolsFailure = IllegalStateException("서버 응답 오류")),
+            DevicePrefs(RuntimeEnvironment.getApplication()),
+        )
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Surface(Modifier.fillMaxSize(), color = AgentFlowTokens.colors.bg) {
+                    ConnectionBrowser(
+                        host = hostProfile(),
+                        workspace = vm,
+                        projects = emptyList(),
+                        bots = emptyList(),
+                        pair = {},
+                        devices = {},
+                        close = {},
+                        modifier = Modifier.fillMaxSize(),
+                        externalBots = externalBots,
+                        onRevokeExternalBot = null,
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        compose.onNode(hasScrollToIndexAction())
+            .performScrollToNode(hasTestTag("connections-tools-error"))
+        compose.onNode(hasText("다시 시도") and hasAnyAncestor(hasTestTag("connections-tools-error")))
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("connections-tabs"))
+        compose.onNodeWithTag("connections-tab-external-bots").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("connections-external-bot-ext-ro", useUnmergedTree = true)
+            .assert(hasAnyDescendant(hasText(ConnectionsCopy.REVOKE_DESKTOP_ONLY_BODY)))
+        compose.onAllNodesWithText("연결 해제").assertCountEquals(0)
+        compose.onNodeWithTag("nara-part-alert").assertDoesNotExist()
     }
 }

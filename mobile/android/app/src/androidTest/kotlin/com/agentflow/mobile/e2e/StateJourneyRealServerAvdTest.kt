@@ -14,6 +14,7 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -201,22 +202,26 @@ class StateJourneyRealServerAvdTest {
                 waitForText("확인", 15_000L)
                 composeRule.onNode(isSelectable() and hasText("확인")).performClick()
                 composeRule.onNodeWithContentDescription("설정").assertIsDisplayed().performClick()
-                waitForScrollableText("연결 · 채널", 10_000L)
-                scrollToAndClick("연결 · 채널")
-                waitForText("MCP · 소셜 연결", 10_000L)
-                listOf("관리", "도구 찾기", "채널 찾기", "계정 찾기", "MCP 추가", "다시 연결").forEach {
-                    composeRule.onNode(hasText(it)).performScrollTo().assertIsDisplayed()
+                waitForScrollableText("도구 · 채널 · 외부 봇 상태", 10_000L)
+                scrollToAndClick("도구 · 채널 · 외부 봇 상태")
+                waitForText("외부 봇", 10_000L)
+                listOf(
+                    "connections-tab-tools" to "도구",
+                    "connections-tab-channels" to "채널",
+                    "connections-tab-external-bots" to "외부 봇",
+                ).forEach { (tag, tabLabel) ->
+                    composeRule.onNodeWithTag(tag).assertIsDisplayed().assert(hasText(tabLabel))
                 }
-                scrollToAndClick("관리")
-                waitForText("연결 탐색", 10_000L)
+                composeRule.onNodeWithTag("connections-tab-channels").performClick()
                 val account = "Gmail · $label"
                 waitForScrollableText(account, 15_000L)
-                scrollToAndClick("연결 관리")
-                waitForScrollableText(account, 15_000L)
                 scrollToAndClick(account)
-                waitForScrollableText("다시 연결", 10_000L)
-                scrollToAndClick("다시 연결")
-                waitForText("데스크톱에서 대상 계정의 인증을 확인한 뒤 다시 연결하세요.", 5_000L)
+                waitForScrollableText("새 연결과 자격 증명 설정은 Mac에서 할 수 있어요", 10_000L)
+                composeRule.onNodeWithTag("connections-detail-revoke-mac-only").assertIsDisplayed()
+                composeRule.onNodeWithContentDescription("뒤로").assertIsDisplayed().performClick()
+                composeRule.onNodeWithTag("connections-tab-external-bots").performClick()
+                waitForText("연결된 외부 봇이 없어요", 10_000L)
+                composeRule.onNodeWithContentDescription("뒤로").assertIsDisplayed().performClick()
             }
         } finally {
             assertEquals(200, rawCall(server, owner, "DELETE", "/api/connectors/$connectorId").status)

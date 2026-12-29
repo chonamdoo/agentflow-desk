@@ -229,6 +229,7 @@ data class ConnectorHealthSummary(
     val state: ExternalConnectorState,
     val hasCredentials: Boolean,
     val accountLabel: String? = null,
+    val scopes: ImmutableList<String> = persistentListOf(),
     val boundBotCount: Int = 0,
     val lastInboundAtEpochMs: Long? = null,
     val lastOutboundAtEpochMs: Long? = null,

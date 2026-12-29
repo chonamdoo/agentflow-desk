@@ -433,6 +433,7 @@ object DeskMappers {
         state = ExternalConnectorState.fromWire(dto.state),
         hasCredentials = dto.hasCredentials,
         accountLabel = dto.accountLabel?.takeIf { it.isNotBlank() },
+        scopes = dto.scopes.map { it.trim() }.filter { it.isNotEmpty() }.toImmutableList(),
         boundBotCount = dto.boundBotCount,
         lastInboundAtEpochMs = parseInstantMs(dto.lastInboundAt),
         lastOutboundAtEpochMs = parseInstantMs(dto.lastOutboundAt),

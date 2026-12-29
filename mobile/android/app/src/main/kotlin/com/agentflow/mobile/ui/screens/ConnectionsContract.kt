@@ -14,10 +14,11 @@ internal enum class ConnectionTab(val label: String, val testTag: String) {
 internal object ConnectionsCopy {
     const val SCREEN_TITLE = "연결"
     const val DESKTOP_ONLY_NOTICE = "새 연결과 자격 증명 설정은 Mac에서 할 수 있어요"
-    const val DESKTOP_ONLY_ACTION_HINT = "이 기기에서는 상태 확인, 발송 승인·보류, 연결 해제 요청만 할 수 있어요."
+    const val DESKTOP_ONLY_ACTION_HINT = "이 기기에서는 상태 확인과 발송 승인·보류만 할 수 있어요. 새 연결과 연결 해제는 Mac에서 할 수 있어요."
     const val MCP_ALL_PERMITTED_BOTS = "모든 허용된 봇"
     const val MCP_SELECTED_BOTS_PREFIX = "선택한 봇만"
     const val GMAIL_CAPABILITY = "읽기 · 검색 · 승인 후 답장 발송"
+    const val GMAIL_READ_ONLY_CAPABILITY = "읽기 · 검색 전용 · 발송 권한 없음"
     const val IMAP_CAPABILITY = "읽기 전용 · SMTP 발송 미지원"
     const val THREADS_CAPABILITY = "초안 전용"
     const val MESSENGER_CAPABILITY = "수신 · 승인 후 발송"
@@ -27,7 +28,7 @@ internal object ConnectionsCopy {
     const val EXTERNAL_BOT_CAPABILITY = "읽기 전용 · 도구 실행 꺼짐"
     const val EXTERNAL_BOT_POLICY_BODY = "외부 봇은 허용된 대화방의 메시지만 읽고 답장해요. 도구 실행과 파일 변경은 꺼져 있어요."
     const val EXTERNAL_BOT_EMPTY_TITLE = "연결된 외부 봇이 없어요"
-    const val EXTERNAL_BOT_EMPTY_BODY = "외부 봇 연결과 참여 키 발급은 Mac에서 할 수 있어요. 연결되면 상태 확인과 연결 해제를 여기에서 진행할 수 있어요."
+    const val EXTERNAL_BOT_EMPTY_BODY = "외부 봇 연결, 참여 키 발급, 상태 관리는 Mac에서 설정할 수 있어요. 모바일 조회와 연결 해제 기능은 아직 연결되지 않았어요."
     const val REVOKE_ACTION = "연결 해제"
     const val REVOKE_CONFIRM_TITLE = "연결을 해제할까요?"
     const val REVOKE_CONFIRM_BODY = "이 기기에서 연결 해제를 요청해요. 자격 증명 삭제와 차단은 Mac에서 동기화된 뒤 반영돼요."
@@ -54,15 +55,44 @@ internal fun mcpBotScopeLabel(botCount: Int): String =
 internal fun mcpBotScopeLabel(targetBotIds: List<String>): String =
     mcpBotScopeLabel(targetBotIds.size)
 
-internal fun channelCapabilityFor(kind: ExternalConnectorKind): ChannelCapability = when (kind) {
-    ExternalConnectorKind.GMAIL -> ChannelCapability(
-        summaryKo = ConnectionsCopy.GMAIL_CAPABILITY,
-        canRead = true,
-        canSearch = true,
-        canDraft = true,
-        canApproveSend = true,
-        supportsOutboundSend = true,
-    )
+private val gmailSendScopes = setOf(
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.compose",
+    "https://www.googleapis.com/auth/gmail.modify",
+    "gmail.send",
+)
+
+internal fun gmailHasSendPermission(account: ConnectorHealthSummary?): Boolean {
+    if (account == null || account.scopes.isEmpty()) return true
+    return account.scopes.any { scope ->
+        val normalized = scope.trim().lowercase(Locale.ROOT)
+        normalized in gmailSendScopes || normalized.startsWith("https://mail.google.com")
+    }
+}
+
+internal fun channelCapabilityFor(
+    kind: ExternalConnectorKind,
+    account: ConnectorHealthSummary? = null,
+): ChannelCapability = when (kind) {
+    ExternalConnectorKind.GMAIL -> if (gmailHasSendPermission(account)) {
+        ChannelCapability(
+            summaryKo = ConnectionsCopy.GMAIL_CAPABILITY,
+            canRead = true,
+            canSearch = true,
+            canDraft = true,
+            canApproveSend = true,
+            supportsOutboundSend = true,
+        )
+    } else {
+        ChannelCapability(
+            summaryKo = ConnectionsCopy.GMAIL_READ_ONLY_CAPABILITY,
+            canRead = true,
+            canSearch = true,
+            canDraft = false,
+            canApproveSend = false,
+            supportsOutboundSend = false,
+        )
+    }
     ExternalConnectorKind.IMAP_SMTP -> ChannelCapability(
         summaryKo = ConnectionsCopy.IMAP_CAPABILITY,
         canRead = true,
@@ -126,9 +156,8 @@ internal fun isChannelAuthExpired(account: ConnectorHealthSummary?): Boolean {
         ExternalConnectorState.ERROR -> !account.hasCredentials || hasAuthError
         ExternalConnectorState.RECONNECTING -> !account.hasCredentials || hasAuthError
         ExternalConnectorState.PAUSED -> hasAuthError
-        ExternalConnectorState.CONNECTED,
-        ExternalConnectorState.DISCONNECTED,
-        -> hasAuthError
+        ExternalConnectorState.CONNECTED -> !account.hasCredentials
+        ExternalConnectorState.DISCONNECTED -> hasAuthError
     }
 }
 
@@ -142,9 +171,8 @@ internal fun channelPreservedSettingsNote(account: ConnectorHealthSummary?): Str
     if (isChannelAuthExpired(account)) ConnectionsCopy.EXPIRED_CHANNEL_PRESERVED else null
 
 internal fun canApproveOutgoingSend(entry: ServiceEntry): Boolean {
-    val kind = entry.account?.kind ?: entry.kind ?: return false
-    if (entry.account == null) return false
-    return channelCapabilityFor(kind).canApproveSend
+    val account = entry.account ?: return false
+    return channelCapabilityFor(account.kind, account).canApproveSend
 }
 
 internal fun hasDesktopOnlyNotice(tab: ConnectionTab): Boolean = when (tab) {

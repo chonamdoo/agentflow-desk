@@ -98,7 +98,7 @@ internal data class ServiceEntry(
         ?: "kind:" + kind?.name
 
     val resolvedKind: ExternalConnectorKind? = account?.kind ?: kind
-    val capability: ChannelCapability? = resolvedKind?.let(::channelCapabilityFor)
+    val capability: ChannelCapability? = resolvedKind?.let { channelCapabilityFor(it, account) }
     val authExpired: Boolean = isChannelAuthExpired(account)
     val preservedSettingsNote: String? = channelPreservedSettingsNote(account)
     val botScopeLabel: String? = install?.let { mcpBotScopeLabel(it.botCount) }
@@ -177,7 +177,7 @@ internal data class DirectoryFilter(
                     "조치 필요" -> entry.attention
                     "다시 로그인 필요" -> entry.authExpired
                     "미연결", "미설치" -> entry.install == null &&
-                        (entry.account == null || entry.account.state == ExternalConnectorState.DISCONNECTED)
+                        (entry.account == null || (entry.account.state == ExternalConnectorState.DISCONNECTED && !entry.authExpired))
                     "설치됨" -> entry.install != null
                     else -> true
                 } && when (source) {
@@ -676,21 +676,25 @@ internal fun ConnectionBrowser(
                     }
                     if (tools?.isFailure == true) {
                         item(key = "tools-error") {
-                            NaraNote(
+                            ConnectionRowCard(
                                 title = "도구 목록을 불러오지 못했어요",
-                                reason = connectionFailure(tools?.exceptionOrNull()),
+                                subtitle = connectionFailure(tools?.exceptionOrNull()),
+                                statusText = "오류",
                                 actionLabel = "다시 시도",
-                                onAction = { refresh++ },
+                                onActionClick = { refresh++ },
+                                modifier = Modifier.testTag("connections-tools-error"),
                             )
                         }
                     }
                     if (installs?.isFailure == true) {
                         item(key = "installs-error") {
-                            NaraNote(
+                            ConnectionRowCard(
                                 title = "설치 상태를 불러오지 못했어요",
-                                reason = connectionFailure(installs?.exceptionOrNull()),
+                                subtitle = connectionFailure(installs?.exceptionOrNull()),
+                                statusText = "오류",
                                 actionLabel = "다시 시도",
-                                onAction = { refresh++ },
+                                onActionClick = { refresh++ },
+                                modifier = Modifier.testTag("connections-installs-error"),
                             )
                         }
                     }
@@ -774,11 +778,13 @@ internal fun ConnectionBrowser(
                     }
                     if (accounts?.isFailure == true) {
                         item(key = "channels-error") {
-                            NaraNote(
+                            ConnectionRowCard(
                                 title = "채널 상태를 불러오지 못했어요",
-                                reason = connectionFailure(accounts?.exceptionOrNull()),
+                                subtitle = connectionFailure(accounts?.exceptionOrNull()),
+                                statusText = "오류",
                                 actionLabel = "다시 시도",
-                                onAction = { refresh++ },
+                                onActionClick = { refresh++ },
+                                modifier = Modifier.testTag("connections-channels-error"),
                             )
                         }
                     }
@@ -891,8 +897,15 @@ internal fun ConnectionBrowser(
                                 title = bot.name,
                                 subtitle = "${bot.permissionLabel} · ${bot.roomSummaryLabel}",
                                 statusText = bot.statusLabel,
-                                actionLabel = ConnectionsCopy.REVOKE_ACTION,
-                                onActionClick = { revokeTarget = bot },
+                                secondaryNote = if (onRevokeExternalBot == null) {
+                                    ConnectionsCopy.REVOKE_DESKTOP_ONLY_BODY
+                                } else null,
+                                actionLabel = if (onRevokeExternalBot != null) {
+                                    ConnectionsCopy.REVOKE_ACTION
+                                } else null,
+                                onActionClick = if (onRevokeExternalBot != null) {
+                                    { revokeTarget = bot }
+                                } else null,
                                 modifier = Modifier.testTag("connections-external-bot-${bot.id}"),
                             )
                         }
@@ -902,39 +915,27 @@ internal fun ConnectionBrowser(
         }
     }
 
-    revokeTarget?.let { target ->
-        NaraAlert(
-            spec = NaraAlertSpec(
-                title = ConnectionsCopy.REVOKE_CONFIRM_TITLE,
-                body = if (onRevokeExternalBot != null) {
-                    "${target.name}: ${ConnectionsCopy.REVOKE_CONFIRM_BODY}"
-                } else {
-                    "${target.name}: ${ConnectionsCopy.REVOKE_DESKTOP_ONLY_BODY}"
-                },
-                confirmLabel = if (onRevokeExternalBot != null) ConnectionsCopy.REVOKE_ACTION else "확인",
-                cancelLabel = "취소",
-                onConfirm = {
-                    if (onRevokeExternalBot != null) {
-                        onRevokeExternalBot(target.id)
-                        revokeNotice = "${target.name} 연결 해제를 요청했어요."
-                    } else {
-                        revokeNotice = ConnectionsCopy.REVOKE_DESKTOP_ONLY_BODY
-                    }
-                    revokeTarget = null
-                },
-                onDismiss = { revokeTarget = null },
-            ),
-            onConfirm = {
-                if (onRevokeExternalBot != null) {
-                    onRevokeExternalBot(target.id)
-                    revokeNotice = "${target.name} 연결 해제를 요청했어요."
-                } else {
-                    revokeNotice = ConnectionsCopy.REVOKE_DESKTOP_ONLY_BODY
-                }
+    if (onRevokeExternalBot != null) {
+        revokeTarget?.let { target ->
+            val confirmRevoke = {
+                onRevokeExternalBot(target.id)
+                revokeNotice = "${target.name} 연결 해제를 요청했어요."
                 revokeTarget = null
-            },
-            onDismiss = { revokeTarget = null },
-        )
+            }
+            val dismissRevoke = { revokeTarget = null }
+            NaraAlert(
+                spec = NaraAlertSpec(
+                    title = ConnectionsCopy.REVOKE_CONFIRM_TITLE,
+                    body = "${target.name}: ${ConnectionsCopy.REVOKE_CONFIRM_BODY}",
+                    confirmLabel = ConnectionsCopy.REVOKE_ACTION,
+                    cancelLabel = "취소",
+                    onConfirm = confirmRevoke,
+                    onDismiss = dismissRevoke,
+                ),
+                onConfirm = confirmRevoke,
+                onDismiss = dismissRevoke,
+            )
+        }
     }
 }
 
@@ -950,8 +951,6 @@ private fun ConnectionDetail(
 ) {
     var project by remember { mutableStateOf<String?>(null) }
     var bot by remember { mutableStateOf<String?>(null) }
-    var showRevokeConfirm by remember { mutableStateOf(false) }
-    var actionNote by remember { mutableStateOf<String?>(null) }
     val projectName = projects.firstOrNull { it.projectId == project }?.name ?: "대화"
     val botName = bots.firstOrNull { it.botId == bot }?.displayName ?: "연결 안 함"
     BackHandler { close() }
@@ -1021,6 +1020,15 @@ private fun ConnectionDetail(
                         }
                     }
                 }
+                entry.resolvedKind == ExternalConnectorKind.GMAIL && entry.account != null && !entry.canApproveSend -> {
+                    item {
+                        ConnectionRowCard(
+                            title = ConnectionsCopy.GMAIL_READ_ONLY_CAPABILITY,
+                            subtitle = ConnectionsCopy.READ_ONLY_CHANNEL_HINT,
+                            modifier = Modifier.testTag("connections-detail-gmail-readonly"),
+                        )
+                    }
+                }
                 entry.resolvedKind == ExternalConnectorKind.IMAP_SMTP -> {
                     item {
                         ConnectionRowCard(
@@ -1048,43 +1056,15 @@ private fun ConnectionDetail(
                 }
             } else {
                 item {
-                    SecondaryActionButton(
-                        label = ConnectionsCopy.REVOKE_ACTION,
-                        onClick = { showRevokeConfirm = true },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = NaraTouchMetrics.touchTarget)
-                            .testTag("connections-detail-revoke"),
+                    ConnectionRowCard(
+                        title = ConnectionsCopy.REVOKE_ACTION,
+                        subtitle = ConnectionsCopy.REVOKE_DESKTOP_ONLY_BODY,
+                        statusText = "Mac 전용",
+                        modifier = Modifier.testTag("connections-detail-revoke-mac-only"),
                     )
-                }
-            }
-            if (!actionNote.isNullOrBlank()) {
-                item {
-                    NaraNote(title = actionNote.orEmpty(), icon = DsIcons.Info)
                 }
             }
             item { DesktopOnlyConnectionsNotice() }
         }
-    }
-
-    if (showRevokeConfirm) {
-        NaraAlert(
-            spec = NaraAlertSpec(
-                title = ConnectionsCopy.REVOKE_CONFIRM_TITLE,
-                body = "${entry.title}: ${ConnectionsCopy.REVOKE_DESKTOP_ONLY_BODY}",
-                confirmLabel = "확인",
-                cancelLabel = "취소",
-                onConfirm = {
-                    actionNote = ConnectionsCopy.REVOKE_DESKTOP_ONLY_BODY
-                    showRevokeConfirm = false
-                },
-                onDismiss = { showRevokeConfirm = false },
-            ),
-            onConfirm = {
-                actionNote = ConnectionsCopy.REVOKE_DESKTOP_ONLY_BODY
-                showRevokeConfirm = false
-            },
-            onDismiss = { showRevokeConfirm = false },
-        )
     }
 }

@@ -10,6 +10,7 @@ import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -186,25 +187,32 @@ class FourTabShellRealServerE2eTest {
     }
 
     private fun verifyChannelJourney() {
-        openSettingsPage("연결 · 채널")
-        composeRule.onNodeWithText("채널 찾기").performScrollTo().performClick()
-        composeRule.onNodeWithText("연결 탐색").assertIsDisplayed()
-        composeRule.onNodeWithText("전체").performScrollTo().performClick()
-        composeRule.onNodeWithText("승인 티켓").performScrollTo().performClick()
+        composeRule.onNodeWithContentDescription("설정").performClick()
+        composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("연결") and hasClickAction())
+        composeRule.onNode(hasText("연결") and hasClickAction()).performScrollTo().performClick()
+        composeRule.onNodeWithTag("connections-tab-tools").assertIsDisplayed()
+        composeRule.onNodeWithTag("connections-tab-channels").assertIsDisplayed()
+        composeRule.onNodeWithTag("connections-tab-external-bots").assertIsDisplayed()
+        composeRule.onNodeWithTag("connections-tab-channels").performClick()
+        composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("승인 티켓"))
+        composeRule.onNodeWithText("승인 티켓").performClick()
         val preview = "예시 티켓 · 사용 전 · 실제 코드는 발급하지 않았습니다."
         composeRule.onNodeWithText("발급 미리보기").performScrollTo().performClick()
         composeRule.onNodeWithText(preview).performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("예시 티켓 폐기").performScrollTo().performClick()
         composeRule.onNodeWithText("발급 미리보기").assertIsDisplayed()
         composeRule.onNodeWithText(preview).assertDoesNotExist()
-        composeRule.onNodeWithText("외부 수신").performScrollTo().performClick()
+        composeRule.onNodeWithContentDescription("뒤로").assertIsDisplayed().performClick()
+        composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("외부 수신"))
+        composeRule.onNodeWithText("외부 수신").performClick()
         composeRule.onNodeWithText("웹훅 및 테스트").performScrollTo().assertIsDisplayed()
         composeRule.waitUntil(10_000L) {
             hasAnyText("선택한 채널에 웹훅 연결이 없습니다.") ||
                 composeRule.onAllNodesWithText("서명 확인은 데스크톱에서 진행하세요.", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNodeWithText("연결 · 채널").assertIsDisplayed().performClick()
-        composeRule.onNodeWithText("설정").assertIsDisplayed().performClick()
+        composeRule.onNodeWithContentDescription("뒤로").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("connections-tab-external-bots").assertIsDisplayed().performClick()
+        composeRule.onNodeWithContentDescription("뒤로").assertIsDisplayed().performClick()
         leaveSettingsIndex()
     }
 
