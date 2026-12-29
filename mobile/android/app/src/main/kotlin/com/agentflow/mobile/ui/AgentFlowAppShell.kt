@@ -409,6 +409,7 @@ fun AgentFlowAppShell(
         settingsViewModel.realtimeEvents.collect { event ->
             schedulesViewModel.onRealtimeEvent(event)
             botParityViewModel.onRealtimeEvent(event)
+            sessionOverviewViewModel.onRealtimeEvent(event)
             when (event) {
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.InboxChanged,
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.SessionDeleted,
@@ -941,13 +942,18 @@ fun AgentFlowAppShell(
         activeHost?.id,
         activeHost?.displayName,
         activeHost?.baseUrl,
+        activeHost?.environmentId,
+        activeHost?.scope,
         activeHost?.pairedAtEpochMs,
         activeSessionId,
         homeState.authExpired,
+        hostResourcesOffline,
     ) {
         sessionOverviewViewModel.bindSession(
             host = activeHost?.takeUnless { homeState.authExpired },
             sessionId = activeSessionId,
+            offline = hostResourcesOffline,
+            revoked = homeState.authExpired,
         )
     }
     var overviewInitialSyncSkipped by remember(activeSessionId) { mutableStateOf(true) }
@@ -1854,6 +1860,27 @@ fun AgentFlowAppShell(
                         ) {
                             ServiceTierSaveCoordinator()
                         }
+                        val htmlPreviewEnabled = !homeState.authExpired &&
+                            !sessionOffline &&
+                            !sessionOverviewState.isOffline &&
+                            !sessionOverviewState.isRevoked &&
+                            sessionOverviewState.sessionId == key.sessionId
+                        val htmlArtifactsByItem = remember(
+                            htmlPreviewEnabled,
+                            key.sessionId,
+                            sessionOverviewState.data.artifacts,
+                        ) {
+                            if (htmlPreviewEnabled) {
+                                com.agentflow.mobile.core.model.SessionHtmlArtifacts.groupByItemId(
+                                    artifacts = sessionOverviewState.data.artifacts,
+                                    sessionId = key.sessionId,
+                                )
+                            } else {
+                                emptyMap()
+                            }
+                        }
+                        val htmlPreviewScopeKey =
+                            "${sessionOverviewState.hostKey.orEmpty()}|${sessionOverviewState.htmlPreviewEpoch}|${key.sessionId}"
                         ProjectSessionScreen(
                             state = projectSessionState,
                             scope = if (sessionSynced) sessionPermissionScope else MobileScope.MOBILE_READONLY.wire,
@@ -1863,6 +1890,14 @@ fun AgentFlowAppShell(
                             isOffline = sessionOffline,
                             sessionSynced = sessionSynced,
                             focusItemId = key.focusItemId,
+                            htmlArtifactsByItem = htmlArtifactsByItem,
+                            htmlPreviewsByArtifactId = if (htmlPreviewEnabled) {
+                                sessionOverviewState.htmlPreviewsByArtifactId
+                            } else {
+                                emptyMap()
+                            },
+                            htmlPreviewScopeKey = htmlPreviewScopeKey,
+                            htmlPreviewEnabled = htmlPreviewEnabled,
                             onEditInput = projectSessionViewModel::editInput,
                             onAddAttachment = projectSessionViewModel::addAttachment,
                             onRemoveAttachment = projectSessionViewModel::removeAttachment,

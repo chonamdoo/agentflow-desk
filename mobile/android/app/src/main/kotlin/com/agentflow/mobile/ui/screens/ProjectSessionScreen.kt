@@ -127,6 +127,8 @@ import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.SecretRequestLock
+import com.agentflow.mobile.core.model.SessionArtifactSummary
+import com.agentflow.mobile.core.model.SessionHtmlArtifacts
 import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.appendQuotedReply
@@ -148,6 +150,7 @@ import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.ui.components.ServerRunPermission
 import com.agentflow.mobile.viewmodel.LiveSurfaceUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionQueueActions
+import com.agentflow.mobile.viewmodel.SessionHtmlPreviewState
 import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
 import com.agentflow.mobile.viewmodel.SessionCompactionPhase
 import com.agentflow.mobile.viewmodel.ProjectSessionStarterActions
@@ -299,6 +302,10 @@ fun ProjectSessionScreen(
     onQuestionDockExpandedChanged: (Boolean) -> Unit = {},
     onUpdateQuestionDockState: ((String, NaraQuestionDockState) -> Unit)? = null,
     onExpressQuestionSubmitted: ((A2UiExpressBlockKey) -> Unit)? = null,
+    htmlArtifactsByItem: Map<String, List<SessionArtifactSummary>> = emptyMap(),
+    htmlPreviewsByArtifactId: Map<String, SessionHtmlPreviewState> = emptyMap(),
+    htmlPreviewScopeKey: String = "",
+    htmlPreviewEnabled: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -331,6 +338,14 @@ fun ProjectSessionScreen(
     val effectiveOffline = isOffline ||
         state.isConnectionLost ||
         (!authExpired && HomeBriefingHelpers.isConnectivityError(state.errorMessage))
+    val canShowHtmlPreviews = htmlPreviewEnabled &&
+        !authExpired &&
+        !effectiveOffline &&
+        !state.isDeleted &&
+        !isInaccessible &&
+        state.sessionId.isNotBlank()
+    val effectiveHtmlArtifactsByItem = if (canShowHtmlPreviews) htmlArtifactsByItem else emptyMap()
+    val effectiveHtmlPreviewsByArtifactId = if (canShowHtmlPreviews) htmlPreviewsByArtifactId else emptyMap()
     val lockReason = resolveProjectSessionComposerLockReason(
         scope = scope,
         estopActive = estopActive,
@@ -863,6 +878,29 @@ fun ProjectSessionScreen(
                         }
                         val answerActionEnabled = canSendRole && session?.isArchived != true && !state.isDeleted
                         val messageItem = state.messages[index]
+                        val itemHtmlArtifacts = if (
+                            canShowHtmlPreviews &&
+                            messageItem.role == BotChatRole.ASSISTANT &&
+                            !messageItem.isError
+                        ) {
+                            effectiveHtmlArtifactsByItem[messageItem.messageId].orEmpty().filter { artifact ->
+                                artifact.itemId == messageItem.messageId &&
+                                    SessionHtmlArtifacts.isAttributedHtmlTurnArtifact(
+                                        artifact = artifact,
+                                        sessionId = state.sessionId,
+                                        threadId = messageItem.threadId,
+                                    )
+                            }
+                        } else {
+                            emptyList()
+                        }
+                        val isEmptyInterruptedAnchor = messageItem.role == BotChatRole.ASSISTANT &&
+                            !messageItem.isError &&
+                            messageItem.content.isBlank() &&
+                            messageItem.genuiBlocks.isEmpty() &&
+                            messageItem.toolCalls.isEmpty() &&
+                            itemHtmlArtifacts.isEmpty()
+                        if (!isEmptyInterruptedAnchor) {
                         val hiddenBlockIds = buildSet {
                             if (index == state.lastSentMessageIndex && dockedExpressBlockId != null) {
                                 add(dockedExpressBlockId)
@@ -910,7 +948,11 @@ fun ProjectSessionScreen(
                             } else {
                                 null
                             },
+                            htmlArtifacts = itemHtmlArtifacts,
+                            htmlPreviewsByArtifactId = effectiveHtmlPreviewsByArtifactId,
+                            htmlPreviewScopeKey = htmlPreviewScopeKey,
                         )
+                        }
                     }
                     state.messages[index].toolCalls.forEach { SessionToolCallCard(it) }
                     state.failoverNotice?.takeIf { it.afterMessageId == state.messages[index].messageId }
@@ -1819,6 +1861,9 @@ internal fun SessionMessageRow(
     onRestoreUnsent: ((String) -> Unit)? = null,
     onFollowUpQuote: ((String) -> Unit)? = null,
     onSideChatQuote: ((String) -> Unit)? = null,
+    htmlArtifacts: List<SessionArtifactSummary> = emptyList(),
+    htmlPreviewsByArtifactId: Map<String, SessionHtmlPreviewState> = emptyMap(),
+    htmlPreviewScopeKey: String = "",
 ) {
     val tokens = AgentFlowTokens.colors
     when {
@@ -2059,6 +2104,16 @@ internal fun SessionMessageRow(
                     if (!isHidden) {
                         SessionChoiceBlock(block = block, onSubmit = onChoiceSubmit)
                     }
+                }
+                if (htmlArtifacts.isNotEmpty()) {
+                    SessionHtmlArtifactCards(
+                        sessionId = sessionId,
+                        threadId = message.threadId,
+                        itemId = message.messageId,
+                        artifacts = htmlArtifacts,
+                        previewsByArtifactId = htmlPreviewsByArtifactId,
+                        scopeKey = htmlPreviewScopeKey,
+                    )
                 }
             }
         }
