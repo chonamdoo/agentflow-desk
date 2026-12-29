@@ -1421,6 +1421,13 @@ pub(crate) fn is_session_archived_state(archived_at: Option<&str>, status: &str)
     archived_at.is_some() || status.eq_ignore_ascii_case("archived")
 }
 
+fn is_pinned_only_patch(patch: &Value, policy_meta: Option<&SessionPolicyMetaPatch>) -> bool {
+    policy_meta.is_none()
+        && patch
+            .as_object()
+            .is_some_and(|obj| obj.len() == 1 && obj.contains_key("pinned"))
+}
+
 pub(crate) fn ensure_session_mutable(
     conn: &Connection,
     session_id: &str,
@@ -3750,11 +3757,17 @@ impl DeskDb {
                     .unwrap_or(current.plan_mode);
                 let account_changed = account_id != prev_account_id;
                 let clear_resume = provider_changed || account_changed;
+                let bump_updated_at = !is_pinned_only_patch(
+                    &patch_clone,
+                    policy_meta_owned.as_ref(),
+                );
                 tx.execute(
                     "UPDATE sessions SET title = ?2, status = ?3, provider = ?4, account_id = ?5, \
                      model = ?6, effort = ?7, autonomy = ?8, progress = ?9, plan_mode = ?10, \
                      resume_token = CASE WHEN ?11 != 0 THEN NULL ELSE resume_token END, \
-                     start_meta = ?12, updated_at = ?13, pinned_at = ?14, service_tier = ?15 WHERE id = ?1",
+                     start_meta = ?12, \
+                     updated_at = CASE WHEN ?16 != 0 THEN ?13 ELSE updated_at END, \
+                     pinned_at = ?14, service_tier = ?15 WHERE id = ?1",
                     params![
                         sid,
                         title,
@@ -3770,7 +3783,8 @@ impl DeskDb {
                         start_meta,
                         now,
                         pinned_at,
-                        service_tier
+                        service_tier,
+                        i64::from(bump_updated_at)
                     ],
                 )?;
                 if clear_resume {
@@ -11252,17 +11266,65 @@ mod tests {
         assert!(projectless.pinned_at.is_none());
         assert!(project_bound.pinned_at.is_none());
 
+        let (tie_a, _) = db
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": "/tmp"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create tie_a");
+        let (tie_b, _) = db
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": "/tmp"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create tie_b");
+
+        let newer_ts = "2026-12-02T00:00:00.000Z";
+        let older_ts = "2026-12-01T00:00:00.000Z";
+        let tie_ts = "2026-11-30T00:00:00.000Z";
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+                params![project_bound.id, newer_ts],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+                params![projectless.id, older_ts],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+                params![tie_a.id, tie_ts],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+                params![tie_b.id, tie_ts],
+            )?;
+            Ok(())
+        })
+        .expect("seed session updated_at");
+
         let (pinned, seq) = db
             .update_session(&projectless.id, &json!({ "pinned": true }))
             .expect("pin projectless");
         let first_ts = pinned.pinned_at.clone().expect("pinned_at set");
         assert!(chrono::DateTime::parse_from_rfc3339(&first_ts).is_ok());
+        assert_eq!(pinned.updated_at, older_ts);
         assert!(seq > 0);
 
-        let (re_pinned, _) = db
+        let (re_pinned, re_pin_seq) = db
             .update_session(&projectless.id, &json!({ "pinned": true }))
             .expect("re-pin idempotent");
         assert_eq!(re_pinned.pinned_at.as_deref(), Some(first_ts.as_str()));
+        assert_eq!(re_pinned.updated_at, older_ts);
+        assert!(re_pin_seq > seq);
 
         let invalid = db
             .update_session(&projectless.id, &json!({ "pinned": "yes" }))
@@ -11274,16 +11336,61 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(
+            db.get_session(&projectless.id)
+                .expect("after invalid")
+                .updated_at,
+            older_ts
+        );
 
-        let (unpinned, _) = db
+        let (unpinned, unpin_seq) = db
             .update_session(&projectless.id, &json!({ "pinned": false }))
             .expect("unpin");
         assert!(unpinned.pinned_at.is_none());
+        assert_eq!(unpinned.updated_at, older_ts);
+        assert!(unpin_seq > re_pin_seq);
+
+        let (re_unpinned, re_unpin_seq) = db
+            .update_session(&projectless.id, &json!({ "pinned": false }))
+            .expect("duplicate unpin");
+        assert!(re_unpinned.pinned_at.is_none());
+        assert_eq!(re_unpinned.updated_at, older_ts);
+        assert!(re_unpin_seq > unpin_seq);
+
+        let (tie_pinned, _) = db
+            .update_session(&tie_b.id, &json!({ "pinned": true }))
+            .expect("pin tie_b");
+        assert_eq!(tie_pinned.updated_at, tie_ts);
+        let (tie_unpinned, _) = db
+            .update_session(&tie_b.id, &json!({ "pinned": false }))
+            .expect("unpin tie_b");
+        assert!(tie_unpinned.pinned_at.is_none());
+        assert_eq!(tie_unpinned.updated_at, tie_ts);
+        assert_eq!(
+            db.get_session(&tie_a.id).expect("get tie_a").updated_at,
+            tie_ts
+        );
+
+        let (edited, edit_seq) = db
+            .update_session(&tie_b.id, &json!({ "title": "Edited tie_b" }))
+            .expect("edit tie_b");
+        assert!(edit_seq > re_unpin_seq);
+        assert!(edited.updated_at.as_str() > newer_ts);
+
+        let (edited_and_pinned, _) = db
+            .update_session(
+                &tie_a.id,
+                &json!({ "pinned": true, "title": "Edited and pinned tie_a" }),
+            )
+            .expect("edit and pin tie_a");
+        assert!(edited_and_pinned.pinned_at.is_some());
+        assert!(edited_and_pinned.updated_at.as_str() > newer_ts);
 
         let (pb_pinned, _) = db
             .update_session(&project_bound.id, &json!({ "pinned": true }))
             .expect("pin project_bound");
         assert!(pb_pinned.pinned_at.is_some());
+        assert_eq!(pb_pinned.updated_at, newer_ts);
 
         let (archived, _) = db
             .set_session_archived(&project_bound.id, true)
