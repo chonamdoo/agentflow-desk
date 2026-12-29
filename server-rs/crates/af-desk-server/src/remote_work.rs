@@ -514,6 +514,29 @@ fn lease_json(
     })
 }
 
+pub(crate) fn is_qa_worker_heartbeat(ctx: &Batch2Context<'_>) -> bool {
+    let IngressMode::EncryptedRemote { session } = ctx.ingress_mode else {
+        return false;
+    };
+    if !ctx.body.is_empty() {
+        let Ok(Value::Object(fields)) = serde_json::from_slice(ctx.body) else {
+            return false;
+        };
+        if fields.contains_key("online") {
+            return true;
+        }
+        if fields.keys().any(|key| key != "nodeId") {
+            return false;
+        }
+    }
+    ctx.server_state.as_ref().is_some_and(|server| {
+        server
+            .encrypted_remote_hub
+            .lock()
+            .is_ok_and(|hub| hub.get_worker_capability(session.device_id()).is_some())
+    })
+}
+
 pub async fn handle(
     method: &Method,
     path: &str,

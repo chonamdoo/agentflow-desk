@@ -1408,6 +1408,10 @@ async fn encrypted_remote_qa_node_enforces_lifecycle_routes_and_scope_boundaries
 
     for other_sess in [&sess_mobile_std, &sess_mobile_ro, &sess_desk, &sess_worker] {
         for (method, path) in [
+            (Method::GET, "/api/qa-node/status"),
+            (Method::POST, "/api/qa-node/capabilities"),
+            (Method::GET, "/api/qa-node/leases"),
+            (Method::POST, "/api/qa-node/leases/lease-1/ack"),
             (Method::POST, "/api/qa-node/claim"),
             (Method::POST, "/api/qa-node/register"),
             (Method::POST, "/api/qa-node/jobs/req-enc-a/android/1/report"),
@@ -1432,9 +1436,9 @@ async fn encrypted_remote_qa_node_enforces_lifecycle_routes_and_scope_boundaries
     }
 
     for (method, path) in [
-        (Method::GET, "/api/qa-node/status"),
-        (Method::POST, "/api/qa-node/capabilities"),
-        (Method::GET, "/api/qa-node/leases"),
+        (Method::POST, "/api/qa-node/status"),
+        (Method::GET, "/api/qa-node/capabilities"),
+        (Method::POST, "/api/qa-node/leases"),
         (Method::GET, "/api/qa-node/requests"),
         (Method::GET, "/api/qa-node/claim"),
         (Method::GET, "/api/qa-node/jobs/req-enc-a/android/1/report"),
