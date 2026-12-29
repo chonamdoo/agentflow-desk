@@ -5000,6 +5000,9 @@ impl DiffPane {
                 }),
             },
             fallback_body,
+            |text, palette, scroll| {
+                render_markdown_preview(text, palette, scroll).into_any_element()
+            },
         );
 
         render_fill_column_clip().child(

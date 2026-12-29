@@ -453,6 +453,26 @@ macro_rules! supported_providers {
                     ),+
                 }
             }
+
+            #[cfg(any(test, feature = "test-support"))]
+            pub async fn probe_quota_isolated(
+                self,
+                data_dir: &Path,
+                home: &Path,
+                bin_dir: &Path,
+                account: Option<&Value>,
+            ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
+                match self {
+                    $(
+                        $(#[$meta])*
+                        SupportedProvider::$variant => {
+                            $adapter
+                                .probe_quota_isolated(data_dir, home, bin_dir, account)
+                                .await
+                        }
+                    ),+
+                }
+            }
         }
     };
 }
@@ -2102,6 +2122,17 @@ pub trait QuotaProbe {
         env_path: Option<&str>,
         account: Option<&Value>,
     ) -> impl Future<Output = Option<Vec<crate::cli_turn_types::CliRateLimitWindow>>> + Send;
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn probe_quota_isolated(
+        &self,
+        _data_dir: &Path,
+        _home: &Path,
+        _bin_dir: &Path,
+        _account: Option<&Value>,
+    ) -> impl Future<Output = Option<Vec<crate::cli_turn_types::CliRateLimitWindow>>> + Send {
+        async { None }
+    }
 }
 
 pub struct PostUpdateAuthCheckInput {

@@ -235,13 +235,19 @@ for raw in sys.stdin:
         elif behavior == "snf_always_fail_second":
             emit({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32002,"message":"session not found"}}}})
         else:
-            emit({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":f"{{session_prefix}}-{{n}}","modes":{{"currentModeId":"plan","availableModes":[{{"id":"plan"}}]}},"models":{{"currentModelId":"gemini-4-neon","availableModels":[{{"modelId":"gemini-4-neon"}}]}}}}}})
+            emit({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":f"{{session_prefix}}-{{n}}","modes":{{"currentModeId":"plan","availableModes":[{{"id":"default"}},{{"id":"plan"}}]}},"models":{{"currentModelId":"gemini-4-neon","availableModels":[{{"modelId":"gemini-4-neon"}}]}}}}}})
     elif method == "session/new":
         if behavior == "snf_always_fail_second" and n >= 2:
             emit({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32002,"message":"session not found"}}}})
         else:
-            emit({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":f"{{session_prefix}}-{{n}}","modes":{{"currentModeId":"plan","availableModes":[{{"id":"plan"}}]}},"models":{{"currentModelId":"gemini-4-neon","availableModels":[{{"modelId":"gemini-4-neon"}}]}}}}}})
-    elif method in ("session/set_mode", "session/set_config_option", "session/close"):
+            emit({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":f"{{session_prefix}}-{{n}}","modes":{{"currentModeId":"plan","availableModes":[{{"id":"default"}},{{"id":"plan"}}]}},"models":{{"currentModelId":"gemini-4-neon","availableModels":[{{"modelId":"gemini-4-neon"}}]}}}}}})
+    elif method == "session/set_mode":
+        mode_id = msg.get("params", {{}}).get("modeId")
+        if mode_id in ("default", "plan"):
+            emit({{"jsonrpc":"2.0","id":mid,"result":{{"currentModeId":mode_id}}}})
+        else:
+            emit({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32602,"message":"unsupported mode"}}}})
+    elif method in ("session/set_config_option", "session/close"):
         emit({{"jsonrpc":"2.0","id":mid,"result":{{}}}})
     elif method == "session/prompt":
         sid = msg["params"].get("sessionId", f"{{session_prefix}}-{{n}}")

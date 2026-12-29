@@ -83,6 +83,17 @@ impl Registry {
         Ok(registry)
     }
 
+    pub fn cached_aliases<'a>(
+        db: &DeskDb,
+        cache: &'a std::cell::OnceCell<Self>,
+    ) -> Result<&'a Self, DbError> {
+        if let Some(view) = cache.get() {
+            return Ok(view);
+        }
+        let loaded = Self::aliases(db)?;
+        Ok(cache.get_or_init(|| loaded))
+    }
+
     pub fn verified_public_id(db: &DeskDb, stored: &str) -> Result<Option<String>, DbError> {
         let Some(dir) = db.data_dir() else {
             return Ok(None);
@@ -288,7 +299,15 @@ impl Registry {
     }
 
     pub fn events(db: &DeskDb, events: &mut [af_desk_db::EventRecord]) -> Result<(), DbError> {
-        let mut registry: Option<Self> = None;
+        let aliases = std::cell::OnceCell::new();
+        Self::events_with_aliases(db, events, &aliases)
+    }
+
+    pub fn events_with_aliases(
+        db: &DeskDb,
+        events: &mut [af_desk_db::EventRecord],
+        aliases: &std::cell::OnceCell<Self>,
+    ) -> Result<(), DbError> {
         for event in events {
             let payload = &mut event.payload;
             let field = match event.event_type.as_str() {
@@ -321,10 +340,7 @@ impl Registry {
                 "artifact.created" => "/artifact/projectId",
                 _ => continue,
             };
-            let view = match &registry {
-                Some(view) => view,
-                None => registry.insert(Self::aliases(db)?),
-            };
+            let view = Self::cached_aliases(db, aliases)?;
             if view.public.is_empty() {
                 break;
             }

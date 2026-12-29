@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -50,6 +52,10 @@ impl TempRepo {
         &self.0
     }
 
+    fn write_shared_parts_fixture(&self) {
+        support::write_shared_parts_fixture(self.path());
+    }
+
     fn git(&self, args: &[&str]) {
         let out = Command::new("git")
             .current_dir(&self.0)
@@ -83,10 +89,11 @@ impl Drop for TempRepo {
 }
 
 fn run_cli(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_af-adr-lint"))
-        .args(args)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-adr-lint"));
+    cmd.args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    support::clear_ds_guard_disable_envs(&mut cmd)
         .output()
         .expect("run af-adr-lint")
 }
@@ -308,6 +315,7 @@ fn fails_closed_when_base_ref_is_missing() {
 fn enforces_strict_branch_diff_staged_mode_and_cli_exit_codes() {
     let repo = TempRepo::new("branch-diff");
     repo.git(&["init", "-b", "main"]);
+    repo.write_shared_parts_fixture();
     let panel = "app/apps/web/src/components/bots/panel.tsx";
     repo.write(panel, "export const P = () => <div>ok</div>;\n");
     repo.git(&["add", "."]);
@@ -646,6 +654,9 @@ fn af_boundaries_enforces_qa_imports_and_disable_to_fail_and_cli() {
 
     let ts = "it.only('x', () => {});\nit.skip('y', () => {});\n";
     let repo = git_repo("af-cli-disable", "app/apps/server/test/t.test.ts", ts);
+    repo.write_shared_parts_fixture();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "ds fixture"]);
     let app = repo.path().join("app");
     for r in [R::NoFocusedTest, R::NoUnreasonedTestSkip] {
         let (mut on, mut off_v) = (Vec::new(), Vec::new());
@@ -668,6 +679,7 @@ fn af_boundaries_enforces_qa_imports_and_disable_to_fail_and_cli() {
             && e.contains("no-focused-test")
             && e.contains("no-unreasoned-test-skip")
     );
+    support::assert_no_ds_violations(&e);
 }
 
 #[test]
@@ -804,6 +816,7 @@ fn r2_neon_fixes_asi_for_of_chained_utf8_shell_skipif_and_type_ns() {
 fn repo_guards_block_server_rs_to_desk_gpui_deps_across_sections_and_cli() {
     let repo = TempRepo::new("server-rs-dep-guard");
     repo.git(&["init", "-b", "main"]);
+    repo.write_shared_parts_fixture();
     repo.write(
         "server-rs/Cargo.toml",
         "[workspace]\nmembers = [\"crates/af-desk-server\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
@@ -1146,6 +1159,7 @@ fn bot_walls_surface2_r2_regression_prefilter_escapes_imports_asi_and_templates(
 fn bot_walls_enforced_by_repo_guards_base_staged_and_rule_disabling() {
     let repo = TempRepo::new("bot-walls-e2e");
     repo.git(&["init", "-b", "main"]);
+    repo.write_shared_parts_fixture();
     repo.write(
         "Cargo.toml",
         "[workspace]\nmembers = [\"crates/demo\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
@@ -1734,6 +1748,7 @@ fn bot_walls_comparisons_and_opt_generic_calls_are_clean() {
 fn bot_walls_changed_mode_ignores_test_dir_web_manifests() {
     let repo = TempRepo::new("bot-walls-test-manifests");
     repo.git(&["init", "-b", "main"]);
+    repo.write_shared_parts_fixture();
     repo.write("app/package.json", "{\"name\":\"web\"}\n");
     repo.git(&["add", "."]);
     repo.git(&["commit", "-m", "base"]);

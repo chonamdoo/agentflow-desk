@@ -26,6 +26,7 @@ export function generate(root) {
   const tracked = new Set(files)
   const packages = files.filter(path => /^app\/(?:packages|apps)\/[^/]+\/package\.json$/.test(path))
     .map(path => [JSON.parse(readFileSync(join(root,path),'utf8')).name,dirname(path)+'/']).filter(([name]) => typeof name==='string' && name)
+  const packageTargets = new Map()
   const resolve = (from, spec) => {
     const bare = spec.split('?')[0]
     const base = bare.startsWith('.') ? posix.normalize(posix.join(posix.dirname(from),bare))
@@ -35,7 +36,10 @@ export function generate(root) {
       if (!owner) return []
       const inner = bare.slice(owner[0].length+1)
       const exact = inner && ['','src/'].flatMap(lead => extensions.map(ending => owner[1]+lead+inner+ending)).find(path => tracked.has(path))
-      return exact ? [exact] : files.filter(path => path.startsWith(owner[1]) && !covered(path))
+      if (exact) return [exact]
+      const prefix = owner[1]
+      if (!packageTargets.has(prefix)) packageTargets.set(prefix,files.filter(path => path.startsWith(prefix) && !covered(path)))
+      return packageTargets.get(prefix)
     }
     const found = extensions.map(ending => base+ending).find(path => tracked.has(path))
     return found ? [found] : null

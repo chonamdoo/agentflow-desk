@@ -405,10 +405,11 @@ fun AgentFlowAppShell(
             homeViewModel.activePinOverridesForHost = { emptyMap() }
         }
     }
-    LaunchedEffect(settingsViewModel, schedulesViewModel, botParityViewModel) {
+    LaunchedEffect(settingsViewModel, schedulesViewModel, botParityViewModel, sessionOverviewViewModel) {
         settingsViewModel.realtimeEvents.collect { event ->
             schedulesViewModel.onRealtimeEvent(event)
             botParityViewModel.onRealtimeEvent(event)
+            sessionOverviewViewModel.onRealtimeEvent(event)
             when (event) {
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.InboxChanged,
                 is com.agentflow.mobile.core.model.DeskRealtimeEvent.SessionDeleted,
@@ -941,13 +942,18 @@ fun AgentFlowAppShell(
         activeHost?.id,
         activeHost?.displayName,
         activeHost?.baseUrl,
+        activeHost?.environmentId,
+        activeHost?.scope,
         activeHost?.pairedAtEpochMs,
         activeSessionId,
         homeState.authExpired,
+        hostResourcesOffline,
     ) {
         sessionOverviewViewModel.bindSession(
             host = activeHost?.takeUnless { homeState.authExpired },
             sessionId = activeSessionId,
+            offline = hostResourcesOffline,
+            revoked = homeState.authExpired,
         )
     }
     var overviewInitialSyncSkipped by remember(activeSessionId) { mutableStateOf(true) }
@@ -1749,14 +1755,17 @@ fun AgentFlowAppShell(
                                 Lifecycle.Event.ON_START -> {
                                     projectSessionViewModel.setVisible(key.sessionId, true, key.focusItemId)
                                     liveSurfaceViewModel.onAppForegrounded()
+                                    sessionOverviewViewModel.setForeground(true)
                                 }
                                 Lifecycle.Event.ON_STOP -> {
                                     projectSessionViewModel.setVisible(key.sessionId, false)
                                     liveSurfaceViewModel.onAppBackgrounded()
+                                    sessionOverviewViewModel.setForeground(false)
                                 }
                                 else -> Unit
                             }
                         }
+                        sessionOverviewViewModel.setForeground(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
                         lifecycle.addObserver(observer)
                         onDispose {
                             lifecycle.removeObserver(observer)
@@ -1769,6 +1778,16 @@ fun AgentFlowAppShell(
                     val sessionOffline = homeState.isHostOffline ||
                         projectSessionState.isConnectionLost ||
                         (!homeState.authExpired && HomeBriefingHelpers.isConnectivityError(projectSessionState.errorMessage))
+                    val sessionInaccessible = projectSessionState.errorMessage != null &&
+                        com.agentflow.mobile.ui.screens.isInaccessibleSessionError(
+                            projectSessionState.errorHttpStatus,
+                            projectSessionState.errorCode,
+                        )
+                    LaunchedEffect(key.sessionId, sessionOffline, projectSessionState.isDeleted, sessionInaccessible) {
+                        sessionOverviewViewModel.setSessionAccessible(
+                            !(sessionOffline || projectSessionState.isDeleted || sessionInaccessible),
+                        )
+                    }
                     ReadFinishedAnswers(
                         screen = key.sessionId,
                         conversation = key.sessionId,
@@ -1854,6 +1873,27 @@ fun AgentFlowAppShell(
                         ) {
                             ServiceTierSaveCoordinator()
                         }
+                        val htmlPreviewEnabled = !homeState.authExpired &&
+                            !sessionOffline &&
+                            !sessionOverviewState.isOffline &&
+                            !sessionOverviewState.isRevoked &&
+                            sessionOverviewState.sessionId == key.sessionId
+                        val htmlArtifactsByItem = remember(
+                            htmlPreviewEnabled,
+                            key.sessionId,
+                            sessionOverviewState.data.artifacts,
+                        ) {
+                            if (htmlPreviewEnabled) {
+                                com.agentflow.mobile.core.model.SessionHtmlArtifacts.groupByItemId(
+                                    artifacts = sessionOverviewState.data.artifacts,
+                                    sessionId = key.sessionId,
+                                )
+                            } else {
+                                emptyMap()
+                            }
+                        }
+                        val htmlPreviewScopeKey =
+                            "${sessionOverviewState.hostKey.orEmpty()}|${sessionOverviewState.htmlPreviewEpoch}|${key.sessionId}"
                         ProjectSessionScreen(
                             state = projectSessionState,
                             scope = if (sessionSynced) sessionPermissionScope else MobileScope.MOBILE_READONLY.wire,
@@ -1863,6 +1903,14 @@ fun AgentFlowAppShell(
                             isOffline = sessionOffline,
                             sessionSynced = sessionSynced,
                             focusItemId = key.focusItemId,
+                            htmlArtifactsByItem = htmlArtifactsByItem,
+                            htmlPreviewsByArtifactId = if (htmlPreviewEnabled) {
+                                sessionOverviewState.htmlPreviewsByArtifactId
+                            } else {
+                                emptyMap()
+                            },
+                            htmlPreviewScopeKey = htmlPreviewScopeKey,
+                            htmlPreviewEnabled = htmlPreviewEnabled,
                             onEditInput = projectSessionViewModel::editInput,
                             onAddAttachment = projectSessionViewModel::addAttachment,
                             onRemoveAttachment = projectSessionViewModel::removeAttachment,

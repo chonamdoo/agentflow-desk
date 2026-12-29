@@ -1657,6 +1657,7 @@ pub fn render_file_viewer(
     scroll: &ScrollHandle,
     callbacks: FileViewerCallbacks,
     fallback_body: Option<AnyElement>,
+    render_markdown_preview: impl FnOnce(&str, &'static ThemePalette, &ScrollHandle) -> AnyElement,
 ) -> Div {
     let mut root = div()
         .flex_1()
@@ -1805,12 +1806,15 @@ pub fn render_file_viewer(
                 .child(lang.text("파일을 선택해 주세요.", "Select a file to view."))
                 .into_any_element()
         }),
-        FileViewerLoadState::Ready => match meta {
-            Some(m) => {
-                render_ready_body(m, state, palette, lang, scroll, &callbacks, fallback_body)
-            }
-            None => div().into_any_element(),
-        },
+        FileViewerLoadState::Ready => render_ready_body(
+            state,
+            palette,
+            lang,
+            scroll,
+            &callbacks,
+            fallback_body,
+            render_markdown_preview,
+        ),
     };
 
     root.child(body)
@@ -2161,14 +2165,17 @@ fn render_notice_card(
 }
 
 fn render_ready_body(
-    meta: &FileMetaResponse,
     state: &FileViewerState,
     palette: &'static ThemePalette,
     lang: NaraDisplayLang,
     scroll: &ScrollHandle,
     callbacks: &FileViewerCallbacks,
     fallback_body: Option<AnyElement>,
+    render_markdown_preview: impl FnOnce(&str, &'static ThemePalette, &ScrollHandle) -> AnyElement,
 ) -> AnyElement {
+    let Some(meta) = state.meta.as_ref() else {
+        return div().into_any_element();
+    };
     if !meta.previewable && !is_executable_file(meta) && meta.viewer_kind != ViewerKind::Binary {
         return render_metadata_card(meta, palette, lang, state, callbacks).into_any_element();
     }
@@ -2326,7 +2333,7 @@ fn render_ready_body(
         ViewerKind::Markdown => {
             let text = state.text_content.as_deref().unwrap_or("");
             if state.active_tab == FileViewerTab::Preview {
-                crate::diff_pane::render_markdown_preview(text, palette, scroll).into_any_element()
+                render_markdown_preview(text, palette, scroll)
             } else {
                 render_code_lines(
                     text,

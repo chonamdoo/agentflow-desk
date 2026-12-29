@@ -286,6 +286,13 @@ open class StubApiService : AgentFlowApiService {
         host: HostBinding,
         artifactId: String,
     ): Response<okhttp3.ResponseBody> = unused()
+    override suspend fun getArtifactHtmlPreview(
+        host: HostBinding,
+        artifactId: String,
+        view: String,
+        sessionId: String,
+        itemId: String,
+    ): Response<JsonObject> = unused()
 
     private fun <T> unused(): T = throw UnsupportedOperationException("endpoint not used by this test")
 }

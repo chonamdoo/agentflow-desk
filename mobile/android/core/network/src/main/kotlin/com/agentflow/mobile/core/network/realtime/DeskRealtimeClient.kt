@@ -347,6 +347,25 @@ object DeskRealtimeEventParser {
                 DeskRealtimeEvent.BotPageUpdated(botId, pageId, timestampMs)
             }
 
+            "artifact.created" -> {
+                val artifactObj = payload["artifact"] as? JsonObject
+                val artifactId = artifactObj?.optionalString("id")
+                    ?: payload.optionalString("artifactId")
+                    ?: payload.optionalString("id")
+                    ?: return null
+                val projectId = artifactObj?.optionalString("projectId")
+                    ?: payload.optionalString("projectId")
+                val sessionId = artifactObj?.optionalString("sessionId")
+                    ?: payload.optionalString("sessionId")
+                    ?: envelopeSessionId
+                DeskRealtimeEvent.ArtifactCreated(
+                    artifactId = artifactId,
+                    projectId = projectId,
+                    sessionId = sessionId,
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
             "bot.chat.progress" -> DeskRealtimeEvent.BotChatProgress(
                 botId = payload.optionalString("botId").orEmpty(),
                 conversationId = payload.optionalString("conversationId").orEmpty(),

@@ -335,12 +335,23 @@ interface AgentFlowApiService {
         @Path("id") sessionId: String,
     ): Response<SessionFlowResponseDto>
 
+    @Headers("Cache-Control: no-store")
     @GET("/api/artifacts")
     suspend fun getTurnArtifacts(
         @Tag host: HostBinding,
         @Query("sessionId") sessionId: String,
         @Query("origin") origin: String = "turn",
     ): Response<List<ArtifactResponseDto>>
+
+    @Headers("Cache-Control: no-store")
+    @GET("/api/artifacts/{id}")
+    suspend fun getArtifactHtmlPreview(
+        @Tag host: HostBinding,
+        @Path("id") artifactId: String,
+        @Query("view") view: String = "html-preview",
+        @Query("sessionId") sessionId: String,
+        @Query("itemId") itemId: String,
+    ): Response<JsonObject>
 
     @Streaming
     @GET("/api/artifacts/{id}")

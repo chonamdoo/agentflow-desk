@@ -21,3 +21,4 @@
 
 - 비공개 키·서명 인증서·토큰 파일은 읽거나 옮기거나 커밋하지 않는다(루트 `AGENTS.md` §3).
 - Android XML/Kotlin 및 Swift 테스트에서 `skip`·린트 억제(`@Suppress`, `@Ignore`)와 외부 경쟁 제품명 사용을 금지한다.
+- 기기 없는 Android 단위·iOS 패키지 선별 검사는 루트 [`../README.md#local-dev-check`](../README.md#local-dev-check)에 따라 `python3 tools/dev-check.py --parallel --wait 60`으로 실행하고, 기기·공유 자원·전체 시험은 단독 실행한다.

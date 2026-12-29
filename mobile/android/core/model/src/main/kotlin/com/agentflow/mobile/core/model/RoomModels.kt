@@ -489,6 +489,14 @@ sealed interface DeskRealtimeEvent {
     ) : DeskRealtimeEvent
 
     @Immutable
+    data class ArtifactCreated(
+        val artifactId: String,
+        val projectId: String?,
+        val sessionId: String?,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
     data class BotChatProgress(
         val botId: String,
         val conversationId: String,

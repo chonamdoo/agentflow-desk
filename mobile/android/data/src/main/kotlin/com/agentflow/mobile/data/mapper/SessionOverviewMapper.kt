@@ -1,5 +1,8 @@
 package com.agentflow.mobile.data.mapper
 
+import com.agentflow.mobile.core.model.ArtifactHtmlPreview
+import com.agentflow.mobile.core.model.HtmlPreviewNode
+import com.agentflow.mobile.core.model.HtmlResultPreview
 import com.agentflow.mobile.core.model.SessionArtifactSummary
 import com.agentflow.mobile.core.model.SessionDiffSummary
 import com.agentflow.mobile.core.model.SessionFlowSnapshot
@@ -8,6 +11,7 @@ import com.agentflow.mobile.core.model.SessionFlowStepState
 import com.agentflow.mobile.core.model.SessionGithubIssueSummary
 import com.agentflow.mobile.core.model.SessionGithubLinks
 import com.agentflow.mobile.core.model.SessionGithubPrSummary
+import com.agentflow.mobile.core.model.SessionHtmlArtifacts
 import com.agentflow.mobile.core.model.SessionOverviewFormatter
 import com.agentflow.mobile.core.network.dto.ArtifactResponseDto
 import com.agentflow.mobile.core.network.dto.DiffResultDto
@@ -15,12 +19,34 @@ import com.agentflow.mobile.core.network.dto.SessionFlowResponseDto
 import com.agentflow.mobile.core.network.dto.SessionGithubResponseDto
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 
 object SessionOverviewMapper {
     private val json = Json {
         ignoreUnknownKeys = true
         coerceInputValues = true
     }
+    private val nonNegativeIntRegex = Regex("^[0-9]+$")
+    private val artifactPreviewKeys = setOf(
+        "artifactId",
+        "sessionId",
+        "itemId",
+        "title",
+        "rawSource",
+        "htmlPreview",
+    )
+    private val htmlPreviewRequiredKeys = setOf("schema", "supported", "nodes", "strippedCount")
+    private val htmlPreviewAllowedKeys = htmlPreviewRequiredKeys + setOf("truncated", "unsupportedReason")
+    private val headingNodeKeys = setOf("kind", "level", "text")
+    private val textNodeKeys = setOf("kind", "text")
+    private val listNodeKeys = setOf("kind", "ordered", "items")
+    private val tableNodeRequiredKeys = setOf("kind", "headers", "rows")
+    private val tableNodeAllowedKeys = tableNodeRequiredKeys + setOf("caption")
+    private val dividerNodeKeys = setOf("kind")
 
     fun mapFlow(dto: SessionFlowResponseDto?): SessionFlowSnapshot {
         val steps = dto?.steps.orEmpty()
@@ -66,8 +92,164 @@ object SessionOverviewMapper {
                         path = dto.path,
                         serverFlag = dto.isExecutable,
                     ),
+                    sha256 = dto.sha256?.trim()?.takeIf { it.isNotEmpty() },
+                    projectId = dto.projectId?.trim()?.takeIf { it.isNotEmpty() },
+                    sessionId = dto.sessionId?.trim()?.takeIf { it.isNotEmpty() },
+                    threadId = dto.threadId?.trim()?.takeIf { it.isNotEmpty() },
+                    itemId = dto.itemId?.trim()?.takeIf { it.isNotEmpty() },
                 )
             }
+
+    fun parseArtifactHtmlPreview(
+        obj: JsonObject?,
+        expectedArtifactId: String,
+        expectedSessionId: String,
+        expectedItemId: String,
+    ): ArtifactHtmlPreview? {
+        if (obj == null) return null
+        if (obj.keys != artifactPreviewKeys) return null
+        val artifactId = obj.strictString("artifactId") ?: return null
+        val sessionId = obj.strictString("sessionId") ?: return null
+        val itemId = obj.strictString("itemId") ?: return null
+        val title = obj.strictString("title") ?: return null
+        val rawSource = obj.strictString("rawSource") ?: return null
+        if (artifactId != expectedArtifactId || sessionId != expectedSessionId || itemId != expectedItemId) {
+            return null
+        }
+        if (rawSource.contains('\u0000')) return null
+        if (rawSource.toByteArray(Charsets.UTF_8).size > SessionHtmlArtifacts.MAX_PREVIEW_BYTES) {
+            return null
+        }
+        val previewObj = obj["htmlPreview"] as? JsonObject ?: return null
+        val htmlPreview = parseStrictHtmlResultPreview(previewObj) ?: return null
+        return ArtifactHtmlPreview(
+            artifactId = artifactId,
+            sessionId = sessionId,
+            itemId = itemId,
+            title = title,
+            rawSource = rawSource,
+            htmlPreview = htmlPreview,
+        )
+    }
+
+    private fun parseStrictHtmlResultPreview(obj: JsonObject): HtmlResultPreview? {
+        if (!obj.keys.containsAll(htmlPreviewRequiredKeys)) return null
+        if (!htmlPreviewAllowedKeys.containsAll(obj.keys)) return null
+        val schema = obj.strictString("schema") ?: return null
+        if (schema != SessionHtmlArtifacts.SCHEMA_VERSION) return null
+        val supported = obj.strictBoolean("supported") ?: return null
+        val strippedCount = obj.strictNonNegativeInt("strippedCount") ?: return null
+        val truncated = if (obj.containsKey("truncated")) {
+            obj.strictBoolean("truncated") ?: return null
+        } else {
+            false
+        }
+        val unsupportedReason = if (obj.containsKey("unsupportedReason")) {
+            obj.strictString("unsupportedReason") ?: return null
+        } else {
+            null
+        }
+        val nodesArray = obj["nodes"] as? JsonArray ?: return null
+        val nodes = ArrayList<HtmlPreviewNode>(nodesArray.size)
+        for (element in nodesArray) {
+            val node = parseStrictHtmlPreviewNode(element) ?: return null
+            nodes.add(node)
+        }
+        return HtmlResultPreview(
+            schema = schema,
+            supported = supported,
+            nodes = nodes,
+            strippedCount = strippedCount,
+            truncated = truncated,
+            unsupportedReason = unsupportedReason,
+        )
+    }
+
+    private fun parseStrictHtmlPreviewNode(element: JsonElement): HtmlPreviewNode? {
+        val obj = element as? JsonObject ?: return null
+        return when (obj.strictString("kind")) {
+            "heading" -> {
+                if (obj.keys != headingNodeKeys) return null
+                val level = obj.strictNonNegativeInt("level") ?: return null
+                if (level !in 1..6) return null
+                val text = obj.strictString("text") ?: return null
+                HtmlPreviewNode.Heading(level = level, text = text)
+            }
+            "paragraph" -> {
+                if (obj.keys != textNodeKeys) return null
+                HtmlPreviewNode.Paragraph(text = obj.strictString("text") ?: return null)
+            }
+            "quote" -> {
+                if (obj.keys != textNodeKeys) return null
+                HtmlPreviewNode.Quote(text = obj.strictString("text") ?: return null)
+            }
+            "code" -> {
+                if (obj.keys != textNodeKeys) return null
+                HtmlPreviewNode.Code(text = obj.strictString("text") ?: return null)
+            }
+            "list" -> {
+                if (obj.keys != listNodeKeys) return null
+                val ordered = obj.strictBoolean("ordered") ?: return null
+                val items = obj.strictStringList("items") ?: return null
+                HtmlPreviewNode.ListBlock(ordered = ordered, items = items)
+            }
+            "table" -> {
+                if (!obj.keys.containsAll(tableNodeRequiredKeys)) return null
+                if (!tableNodeAllowedKeys.containsAll(obj.keys)) return null
+                val caption = if (obj.containsKey("caption")) {
+                    obj.strictString("caption") ?: return null
+                } else {
+                    null
+                }
+                val headers = obj.strictStringList("headers") ?: return null
+                val rowsArray = obj["rows"] as? JsonArray ?: return null
+                val rows = ArrayList<List<String>>(rowsArray.size)
+                for (rowEl in rowsArray) {
+                    val cellsArray = rowEl as? JsonArray ?: return null
+                    val cells = cellsArray.strictStrings() ?: return null
+                    rows.add(cells)
+                }
+                HtmlPreviewNode.Table(caption = caption, headers = headers, rows = rows)
+            }
+            "divider" -> {
+                if (obj.keys != dividerNodeKeys) return null
+                HtmlPreviewNode.Divider
+            }
+            else -> null
+        }
+    }
+
+    private fun JsonObject.strictString(key: String): String? {
+        val primitive = this[key] as? JsonPrimitive ?: return null
+        return if (primitive.isString) primitive.content else null
+    }
+
+    private fun JsonObject.strictBoolean(key: String): Boolean? {
+        val primitive = this[key] as? JsonPrimitive ?: return null
+        return if (!primitive.isString) primitive.booleanOrNull else null
+    }
+
+    private fun JsonObject.strictNonNegativeInt(key: String): Int? {
+        val primitive = this[key] as? JsonPrimitive ?: return null
+        if (primitive.isString) return null
+        if (!nonNegativeIntRegex.matches(primitive.content)) return null
+        return primitive.content.toLongOrNull()?.takeIf { it in 0L..Int.MAX_VALUE.toLong() }?.toInt()
+    }
+
+    private fun JsonObject.strictStringList(key: String): List<String>? {
+        val array = this[key] as? JsonArray ?: return null
+        return array.strictStrings()
+    }
+
+    private fun JsonArray.strictStrings(): List<String>? {
+        val result = ArrayList<String>(size)
+        for (element in this) {
+            val primitive = element as? JsonPrimitive ?: return null
+            if (!primitive.isString) return null
+            result.add(primitive.content)
+        }
+        return result
+    }
 
     fun mapGithub(dto: SessionGithubResponseDto?): SessionGithubLinks {
         val issue = dto?.issue?.takeIf { it.number > 0 }?.let {

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -70,10 +72,11 @@ impl Drop for TempRepo {
 }
 
 fn run_cli(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_af-adr-lint"))
-        .args(args)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-adr-lint"));
+    cmd.args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    support::clear_ds_guard_disable_envs(&mut cmd)
         .output()
         .expect("run af-adr-lint")
 }
@@ -343,6 +346,7 @@ fn repo_walk_staged_mode_and_cli_enforce_bots_extensions_and_ledger_guards() {
         "app/apps/server/src/mutator.ts",
         "import { chmodSync } from \"node:fs\";\nchmodSync(\".agent-flow/runs/r1/run.lock\", 0o600);\n",
     );
+    support::write_shared_parts_fixture(repo.path());
     repo.git(&["add", "."]);
     repo.git(&["commit", "-m", "base"]);
 
@@ -393,4 +397,5 @@ fn repo_walk_staged_mode_and_cli_enforce_bots_extensions_and_ledger_guards() {
     assert!(stderr.contains("no-direct-af-import-in-bots"));
     assert!(stderr.contains("no-extension-process-or-core-import"));
     assert!(stderr.contains("no-direct-af-ledger-write"));
+    support::assert_no_ds_violations(&stderr);
 }

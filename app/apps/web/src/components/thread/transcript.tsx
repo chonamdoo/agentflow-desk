@@ -80,6 +80,7 @@ export function Transcript({
   hiddenDecisionBlockIds,
   hiddenDecisionBlocksByMessage,
   hideTurnRail = false,
+  disableDesktopFallback = false,
   className,
   contentClassName,
 }: {
@@ -102,6 +103,7 @@ export function Transcript({
   hiddenDecisionBlockIds?: ReadonlySet<string>;
   hiddenDecisionBlocksByMessage?: ReadonlyMap<string, ReadonlySet<string>>;
   hideTurnRail?: boolean;
+  disableDesktopFallback?: boolean;
   className?: string;
   contentClassName?: string;
 }) {
@@ -186,6 +188,7 @@ export function Transcript({
   // The row opened from search while it is highlighted, and the item it was opened for.
   const [focus, setFocus] = useState<{ key: string } | null>(null);
   const focusedItem = useRef<string | null>(null);
+  const lastClientHeightRef = useRef(0);
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
   const focusItemIdRef = useRef(focusItemId);
@@ -270,6 +273,7 @@ export function Transcript({
   const attachScroller = useCallback(
     (scroller: HTMLDivElement) => {
       scrollRef.current = scroller;
+      lastClientHeightRef.current = scroller.clientHeight;
       setScrollEl(scroller);
       const content = contentRef.current;
       const stopObserving = content
@@ -511,6 +515,7 @@ export function Transcript({
           loadingEarlier={Boolean(earlier?.loading)}
           scrollElement={scrollEl}
           contentElement={contentEl}
+          disableDesktopFallback={disableDesktopFallback}
           onJump={scrollToMessage}
           announcement={railAnnouncement}
         />
@@ -521,7 +526,12 @@ export function Transcript({
         className="min-h-0 flex-1 overflow-y-auto scroll-thin [scrollbar-gutter:stable]"
         onScroll={(e) => {
           const el = e.currentTarget;
-          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
+          const prevClientHeight = lastClientHeightRef.current;
+          lastClientHeightRef.current = el.clientHeight;
+          const shrank = prevClientHeight > 0 && el.clientHeight < prevClientHeight;
+          if (!shrank || !stick.current) {
+            stick.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
+          }
           if (stick.current) {
             suppressAutoloadRef.current = false;
             updateHasNewResponse(false);

@@ -133,19 +133,24 @@ sh tools/lint-diff.sh --staged
   python3 -c 'import runpy; runpy.run_path("tools/dev-check.py")["print_metrics_summary"](days=7)'
   ```
 
-저장소 루트에서 아래 명령을 사용합니다. 서로 다른 터미널에서 독립적인 Rust와 웹 시험을 함께 실행할 때 양쪽에 `--parallel`을 붙입니다.
+저장소 루트에서 아래 명령을 사용합니다. 기기가 필요 없는 독립 선별 검사(범위 지정 Rust, 웹, Android 단위 시험, iOS 패키지 시험)를 함께 실행할 때는 양쪽에 `--parallel --wait 60`을 붙입니다.
 
 ```sh
-python3 tools/dev-check.py --parallel server -p af-protocol --test a2ui_express_contract
-python3 tools/dev-check.py --parallel web test/browser-viewport.test.ts
-python3 tools/dev-check.py android :core:designsystem:testDebugUnitTest
-python3 tools/dev-check.py ios
+python3 tools/dev-check.py --parallel --wait 60 server -p af-protocol --test a2ui_express_contract
+python3 tools/dev-check.py --parallel --wait 60 web test/browser-viewport.test.ts
+python3 tools/dev-check.py --parallel --wait 60 android :core:designsystem:testDebugUnitTest
+python3 tools/dev-check.py --parallel --wait 60 ios
 python3 tools/dev-check.py server --workspace
 python3 tools/dev-check.py changed
 python3 tools/dev-check.py changed main
 python3 tools/dev-check.py changed-full
 python3 tools/dev-check.py changed-full main
 ```
+
+- 기기 없는 Android·iOS 선별 검사에 `--parallel`을 빼면 단독 실행으로 입장합니다. 실측(Rust `1.101.0`)에서 이 경우 병렬 GPUI·서버 선별이 120초 이상 대기했고, 단독 전체 시험 입장도 60초에 `admission` 만료됐습니다.
+- `--parallel --wait 60`은 기기·공유 자원을 쓰지 않는 독립 선별 검사에만 붙입니다(`server`/`gpui`의 `--lib`·글로브 없는 `--test`, `server-check`의 명시적 `-p`/`--package`, `web`/`web-shared`, 기기·설치·`cAT` 인수가 없는 `android`, `swift test` 패키지 시험인 `ios`).
+- 기존 슬롯(Rust 최대 4건·별도 `client` 최대 2건), 메모리 압력(`pressure() == 1`일 때만 공유 입장), 경로 경합(`CARGO_TARGET_DIR`·작업 폴더별 플랫폼 잠금, `ios`는 작업 폴더가 달라도 전체 1건 직렬화) 규칙은 그대로 유지합니다.
+- 기기·에뮬레이터(`connected`·`deviceCheck`·`allDevicesCheck`·`install`·`uninstall`·`cAT`), 외부 포트·서버·공유 캐시, 전체 서버 시험(`server --workspace`, `changed-full`, `bash tools/server-tests.sh`)은 단독 실행합니다.
 
 - `changed`는 작업 중에 씁니다. 기준 브랜치(기본 `origin/main`)와 작업 트리 사이에서 바뀐 파일을 보고, 관련 클라이언트 시험과 바뀐 기능의 서버 시험만 순서대로 실행합니다. 첫 실패에서 멈춥니다. 전체 시험은 병합 직전에 묶음당 한 번 돌립니다. 다른 기능이 깨진 것은 병합 직전에야 드러납니다.
   - `server-rs/`가 바뀌지 않으면 서버 명령을 돌리지 않습니다.
@@ -225,7 +230,7 @@ bash tools/server-tests.sh verify
 - `nested`에는 이미 만든 시험 실행 파일 목록(`server.binaries.json`, `other.binaries.json`)을 `AFDESK_TEST_BINARIES`에 `:`로 이어 넘깁니다. `server` 빌드가 실패하면 `other.binaries.json`만 넘깁니다.
 - `run`은 첫 빌드 전에 작업 폴더의 git tree 해시를 계산해 `nested`에만 `AFDESK_TEST_BINARIES_TREE`로 넘깁니다. 무시 규칙에 걸리지 않는 새 파일은 `git add`하지 않아도 해시에 들어갑니다. index 복사본과 임시 객체 폴더를 써서 진짜 index와 작업 폴더는 바꾸지 않습니다. 계산에 실패하면 빌드 전에 실패합니다.
 - `nested` 시험이 부르는 `cargo`는 `target/nested`를 씁니다. 처음 한 번은 의존성까지 새로 빌드합니다. `target/plain`도 같습니다.
-- `run`은 시험 전에 `desk-skills`, `af-journey-runner`, `qa-node`를 만들어 임시 폴더에 복사하고 `AFDESK_DESK_SKILLS_BIN`, `AFDESK_JOURNEY_RUNNER_BIN`, `AFDESK_QA_NODE_BIN`으로 시험에 넘깁니다. 이미 값이 있으면 그 파일을 씁니다.
+- `run`은 시험 전에 `desk-skills`, `af-journey-runner`, `qa-node`, `af-skill-eval-loop`를 만들어 임시 폴더에 복사하고 `AFDESK_DESK_SKILLS_BIN`, `AFDESK_JOURNEY_RUNNER_BIN`, `AFDESK_QA_NODE_BIN`, `AF_SKILL_EVAL_LOOP_BIN`으로 시험에 넘깁니다. 이미 값이 있으면 그 파일을 씁니다.
 - 시험 중에 `cargo`를 부르는 `settings_effect_gate`, `release_audit_gate`, `prebuilt_test_binaries`는 `nested`에서 실행하고, 결과는 `junit-nested.xml`에 남깁니다. 시험이 쓰는 실행 파일이 새로 필요하면 `tools/server-tests.sh`의 `TEST_BINS`에 추가하고 시험은 환경 변수로 받으세요.
 - `af-desk-server`에 `test-support` 말고 다른 기능을 켜는 시험 줄(다른 패키지는 `--features`가 있는 줄)은 다른 시험과 기능이 섞이지 않게 `nested` 뒤에서 `cargo test`로 한 줄씩 따로 돌립니다. 실행한 시험이 0건이면 실패하고, `list`와 `verify`에도 `[features: …]`로 나옵니다.
 - `af-desk-server`와 `af-desk-db`의 통합 시험 파일은 각 크레이트의 `tests/suite/all.rs`에 적은 대로 실행 파일 하나(`all`)에 합쳐 빌드합니다. `af-desk-server`는 목록에 없는 파일을 따로 빌드하고 `cargo test --test <파일>`을 그대로 씁니다. `af-desk-db`는 `autotests = false`로 `all` 단일 바이너리만 빌드하므로 `cargo test -p af-desk-db --test all -- <모듈>::`으로 돌리고, 새 `--exact` 시험 파일을 추가하려면 `server-rs/crates/af-desk-db/Cargo.toml`의 `[[test]]` 항목과 `tools/check-adr-ci.sh`의 `--test <이름>`을 함께 추가해야 합니다.

@@ -104,6 +104,8 @@ const EXPECTED_IDS: &[&str] = &[
     "providers.openai_responses",
     "providers.google_generate_content",
     "bots.memory_restore_review",
+    "bots.project_improvement",
+    "bots.project_improvement_handoff",
     "personal_assist.connector_read",
     "personal_assist.web_read",
     "personal_assist.web_handoff",
@@ -669,6 +671,10 @@ async fn t1_snapshot_capabilities_list_every_capability_id() {
     );
     assert_eq!(
         items["sessions.inline_reports"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+    assert_eq!(
+        items["remote.encrypted"],
         json!({ "state": "unavailable", "reason": "disabled" })
     );
     assert_eq!(items["agent_config.diff"], json!({ "state": "available" }));

@@ -62,13 +62,29 @@ if [ "${1:-}" = "acp" ]; then
   done
   exit 0
 fi
+prev=
+last=
+has_input_format=
+has_dash_dash=
+for arg in "$@"; do
+  prev=$last
+  last=$arg
+  case "$arg" in
+    --input-format) has_input_format=1 ;;
+    --) has_dash_dash=1 ;;
+  esac
+done
 prompt_on_stdin=
 case " $* " in
   *" exec "*" - ") prompt_on_stdin=1 ;;
-  " -p "*)
-    if [ "$#" -eq 1 ]; then prompt_on_stdin=1; else case "$2" in --*) prompt_on_stdin=1 ;; esac; fi
-    for arg in "$@"; do case "$arg" in --|--input-format) prompt_on_stdin= ;; esac; done ;;
 esac
+if [ -z "$has_input_format" ] && [ -z "$has_dash_dash" ]; then
+  if [ "${1:-}" = "-p" ]; then
+    if [ "$#" -eq 1 ]; then prompt_on_stdin=1; else case "$2" in --*) prompt_on_stdin=1 ;; esac; fi
+  elif [ "$last" = "-p" ] && [ "$prev" != "--system-prompt" ]; then
+    prompt_on_stdin=1
+  fi
+fi
 if [ -n "$prompt_on_stdin" ]; then
   cat > "$base.part"
   if [ ! -s "$base.part" ]; then

@@ -6549,6 +6549,43 @@ fn set_default_provider(env: &BuildEnv, provider: Option<&str>) {
         .expect("set project default provider");
 }
 
+fn seed_legacy_default_provider(env: &BuildEnv, provider: &str) {
+    let before = env
+        .db()
+        .get_project(&env.pid)
+        .expect("read project before rejected default provider")
+        .default_provider;
+    let err = env
+        .db()
+        .update_project(&env.pid, &json!({ "defaultProvider": provider }))
+        .expect_err("unregistered defaultProvider must be rejected");
+    assert!(
+        matches!(
+            err,
+            af_desk_db::DbError::InvalidInput {
+                code: "unknown_provider",
+                ..
+            }
+        ),
+        "unexpected error for {provider}: {err:?}"
+    );
+    let after = env
+        .db()
+        .get_project(&env.pid)
+        .expect("read project after rejected default provider")
+        .default_provider;
+    assert_eq!(after, before);
+    env.db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE projects SET default_provider = ?1 WHERE id = ?2",
+                af_desk_db::rusqlite::params![provider, &env.pid],
+            )?;
+            Ok(())
+        })
+        .expect("seed legacy unregistered default provider");
+}
+
 fn set_provider_settings(env: &BuildEnv, patch: Value) {
     env.db()
         .patch_settings_json(&env.root.join("data"), &json!({ "providers": patch }))
@@ -6595,7 +6632,11 @@ async fn factory_unsupported_provider_starts_nothing() {
     assert!(!refused.is_empty());
     refused.push((UNSEEN_PROVIDER, "unknown_provider"));
     for (provider, code) in refused {
-        set_default_provider(&env, Some(provider));
+        if code == "unknown_provider" {
+            seed_legacy_default_provider(&env, provider);
+        } else {
+            set_default_provider(&env, Some(provider));
+        }
         assert_eq!(env.pass().await.builds_started, 0);
         assert!(env.starts().is_empty(), "{provider} must not start");
         let row = env.item(740);
@@ -6798,7 +6839,7 @@ async fn worker_refusal_inbox_deduped() {
         json!({ "dailyBudgetUsd": 20.0, "maxConcurrentBuilds": 4 }),
     )
     .await;
-    set_default_provider(&env, Some(UNSEEN_PROVIDER));
+    seed_legacy_default_provider(&env, UNSEEN_PROVIDER);
     for number in [745, 746] {
         env.gh.upsert_issue(
             &env.repo,
@@ -6818,7 +6859,7 @@ async fn worker_refusal_inbox_deduped() {
     env.pass().await;
     assert!(get_inbox(&env, "open").await.is_empty());
 
-    set_default_provider(&env, Some("another-unseen-provider"));
+    seed_legacy_default_provider(&env, "another-unseen-provider");
     env.pass().await;
     let open = get_inbox(&env, "open").await;
     assert_eq!(open.len(), 1, "{open:?}");
@@ -6835,7 +6876,7 @@ async fn worker_refusal_inbox_deduped() {
     assert!(get_inbox(&env, "open").await.is_empty());
     assert_eq!(factory_status(&env).await["workerRefusal"], Value::Null);
     env.gh.set_viewer_login(Ok("maintainer".to_string()));
-    set_default_provider(&env, Some("third-unseen-provider"));
+    seed_legacy_default_provider(&env, "third-unseen-provider");
     env.pass().await;
     assert_eq!(get_inbox(&env, "open").await.len(), 1);
 
@@ -6856,7 +6897,7 @@ async fn worker_refusal_inbox_deduped() {
 #[tokio::test]
 async fn paused_factory_keeps_the_pause_reason_and_does_not_judge_the_worker() {
     let env = BuildEnv::new("worker-paused", json!({ "dailyBudgetUsd": 20.0 })).await;
-    set_default_provider(&env, Some(UNSEEN_PROVIDER));
+    seed_legacy_default_provider(&env, UNSEEN_PROVIDER);
     env.gh
         .upsert_issue(&env.repo, issue(747, "maintainer", "Paused", 1_764_892_810));
     env.af.set_cost(
@@ -6879,7 +6920,7 @@ async fn paused_factory_keeps_the_pause_reason_and_does_not_judge_the_worker() {
 async fn paused_factory_clears_a_refusal_that_no_longer_applies() {
     let env =
         BuildEnv::new_with_db_inbox("worker-paused-clear", json!({ "dailyBudgetUsd": 20.0 })).await;
-    set_default_provider(&env, Some(UNSEEN_PROVIDER));
+    seed_legacy_default_provider(&env, UNSEEN_PROVIDER);
     env.gh
         .upsert_issue(&env.repo, issue(748, "maintainer", "Paused", 1_764_892_810));
     env.pass().await;
@@ -6924,7 +6965,7 @@ async fn an_item_waiting_for_plan_approval_is_not_refused_yet() {
         json!({ "dailyBudgetUsd": 20.0, "specApproval": true }),
     )
     .await;
-    set_default_provider(&env, Some(UNSEEN_PROVIDER));
+    seed_legacy_default_provider(&env, UNSEEN_PROVIDER);
     env.gh
         .upsert_issue(&env.repo, issue(749, "maintainer", "Plan", 1_764_892_810));
     env.pass().await;

@@ -1298,6 +1298,7 @@ object DeskMappers {
                     mapped.copy(
                         messageId = uniqueId,
                         turnId = item.turnId.takeIf { it.isNotBlank() },
+                        threadId = item.threadId.takeIf { it.isNotBlank() },
                     )
                 }
             }
@@ -1558,10 +1559,13 @@ object DeskMappers {
                     obj["content"].primitiveContentOrNull(),
                     outputObj?.get("text").primitiveContentOrNull(),
                 )
+                val itemStatus = obj["status"].primitiveContentOrNull()?.trim()?.lowercase().orEmpty()
+                val isInterruptedFilesAnchor =
+                    id.startsWith("interrupted-files:") && itemStatus in setOf("cancelled", "canceled")
                 val content = formatSessionMessageContent(
                     text = text,
                     attachmentsElement = obj["attachments"] ?: outputObj?.get("attachments"),
-                ) ?: return null
+                ) ?: if (isInterruptedFilesAnchor) "" else return null
                 val coreBlocks = GenUiActivityMapper.evaluateCoreBlocks(SESSION_BLOCK_SOURCE, id, obj, createdAtEpochMs)
                 ProjectSessionMessage(
                     messageId = id,
@@ -1570,6 +1574,11 @@ object DeskMappers {
                     createdAtEpochMs = createdAtEpochMs,
                     genuiBlocks = coreBlocks.map { it.result }.toImmutableList(),
                     renderedFenceIndices = coreBlocks.filter { it.stripFence }.map { it.fenceIndex }.toImmutableList(),
+                    turnState = if (isInterruptedFilesAnchor) {
+                        com.agentflow.mobile.core.model.SessionMessageTurnState.CANCELLED
+                    } else {
+                        turnState
+                    },
                 )
             }
             "error" -> {
