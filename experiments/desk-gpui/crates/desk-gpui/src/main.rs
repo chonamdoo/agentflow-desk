@@ -99,6 +99,7 @@ pub(crate) mod schedule_pane;
 pub(crate) mod secret_request_card;
 pub(crate) mod selectable_text;
 pub(crate) mod server_host;
+pub(crate) mod session_html_view;
 pub(crate) mod session_question_card;
 pub(crate) mod settings_code_review;
 pub(crate) mod settings_overlay;
@@ -5194,6 +5195,13 @@ impl DeskApp {
             let thread_open_url_tx = backend.ui_tx.clone();
             pane.on_open_loopback_url = Some(Arc::new(move |url| {
                 let _ = thread_open_url_tx.try_send(BackendMsg::OpenQaBrowserUrl(url));
+            }));
+            let thread_html_preview_tx = backend.ui_tx.clone();
+            pane.on_load_session_html_preview = Some(Arc::new(move |requests| {
+                for req in requests {
+                    let _ = thread_html_preview_tx
+                        .try_send(BackendMsg::LoadSessionHtmlPreview(req));
+                }
             }));
             pane.set_context_callbacks(
                 Arc::new(move || {
@@ -12434,6 +12442,7 @@ impl DeskApp {
                 });
                 self.thread_pane.update(cx, |pane, cx| {
                     pane.reset_work_items_for_server_change();
+                    pane.session_html.wipe();
                     cx.notify();
                 });
                 self.sync_thread_work_items_writable(cx);
@@ -15040,6 +15049,55 @@ impl DeskApp {
                 {
                     self.refresh_overview_session_data_in_place(&active_sid, cx);
                 }
+            }
+            BackendMsg::LoadSessionHtmlPreview(request) => {
+                let Some(client) = self.backend.current_desk_client() else {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.session_html.wipe();
+                        cx.notify();
+                    });
+                    return;
+                };
+                let conn_gen = self.backend.connection_generation();
+                if self.backend.draft_connection_scope(conn_gen).as_deref()
+                    != Some(request.scope.connection_scope.as_str())
+                    || self.active_session_id.as_deref() != Some(request.scope.session_id.as_str())
+                {
+                    return;
+                }
+                let aid = request.artifact_id.clone();
+                let sid = request.scope.session_id.clone();
+                let iid = request.item_id.clone();
+                let read = self.backend.runtime.spawn(async move {
+                    client
+                        .get_artifact_html_preview(&aid, &sid, &iid)
+                        .await
+                        .map_err(|err| match err {
+                            desk_protocol::DeskError::HttpStatus { status, .. } => Some(status),
+                            _ => None,
+                        })
+                });
+                cx.spawn(async move |this, cx| {
+                    let Ok(result) = read.await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |app, cx| {
+                        if app.backend.connection_generation() != conn_gen
+                            || app.backend.draft_connection_scope(conn_gen).as_deref()
+                                != Some(request.scope.connection_scope.as_str())
+                            || app.active_session_id.as_deref()
+                                != Some(request.scope.session_id.as_str())
+                        {
+                            return;
+                        }
+                        app.thread_pane.update(cx, |pane, cx| {
+                            if pane.apply_session_html_preview_result(&request, result) {
+                                cx.notify();
+                            }
+                        });
+                    });
+                })
+                .detach();
             }
             BackendMsg::SessionTurnProgress {
                 session_id,
@@ -25448,6 +25506,7 @@ impl DeskApp {
             }
         } else if self.sync_turn_bookmark_profile(None) {
             self.thread_pane.update(cx, |pane, cx| {
+                pane.session_html.wipe();
                 pane.close_turn_rail(cx);
                 pane.sync_turn_rail(cx);
             });
@@ -25469,6 +25528,12 @@ impl DeskApp {
             let bound = project_home_starters::DraftConnectionScope::Bound(scope_id.clone());
             let mut drafts = std::mem::take(&mut self.project_home_drafts);
             let cleared = self.thread_pane.update(cx, |pane, cx| {
+                if pane
+                    .session_html
+                    .wipe_if_connection_scope_changed(Some(scope_id.as_ref()))
+                {
+                    cx.notify();
+                }
                 let cleared = drafts.on_connection_scope_changed(
                     bound.clone(),
                     &mut pane.composer,
@@ -25523,6 +25588,7 @@ impl DeskApp {
             });
         } else if self.sync_turn_bookmark_profile(None) {
             self.thread_pane.update(cx, |pane, cx| {
+                pane.session_html.wipe();
                 pane.close_turn_rail(cx);
                 pane.sync_turn_rail(cx);
             });

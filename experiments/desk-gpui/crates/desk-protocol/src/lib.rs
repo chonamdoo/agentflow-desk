@@ -190,10 +190,11 @@ pub use bots::{
     should_replace_bot_message,
 };
 pub use client::{
-    DeskClient, FactorySettings, SelfImprovementLesson, SelfImprovementProjectState,
-    SelfImprovementProposal, SelfImprovementProposalExport, SelfImprovementSettings,
-    SessionArtifactRecord, SessionFlowResponse, SessionFlowStep, SessionGithubIssueRef,
-    SessionGithubResponse, SessionTranscriptExport,
+    ArtifactHtmlPreviewResponse, DeskClient, FactorySettings, SelfImprovementLesson,
+    SelfImprovementProjectState, SelfImprovementProposal, SelfImprovementProposalExport,
+    SelfImprovementSettings, SessionArtifactRecord, SessionFlowResponse, SessionFlowStep,
+    SessionGithubIssueRef, SessionGithubResponse, SessionTranscriptExport,
+    is_attributed_html_turn_artifact,
 };
 pub use computer::{
     ActiveComputerSessionDto, BotComputerEventStream, BotComputerStreamEvent,
