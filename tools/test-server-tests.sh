@@ -39,6 +39,7 @@ HELPER_BINS=(
   "af-skills-mcp desk-skills AFDESK_DESK_SKILLS_BIN af-skills-sync/tests/common/mod.rs"
   "af-journey-runner af-journey-runner AFDESK_JOURNEY_RUNNER_BIN af-desk-server/tests/qa_codemode_mcp_e2e.rs"
   "af-qa-node qa-node AFDESK_QA_NODE_BIN af-desk-server/tests/s8_bundle_5/qa_node_report_evidence_real_node_e2e.rs"
+  "af-desk-tools af-skill-eval-loop AF_SKILL_EVAL_LOOP_BIN af-desk-server/tests/oncall_repro_e2e.rs"
 )
 for entry in "${HELPER_BINS[@]}"; do
   read -r pkg binary variable helper <<< "$entry"
@@ -292,7 +293,7 @@ case "$command" in
         echo "sccache run-$group wrapper=${RUSTC_WRAPPER+set}:${RUSTC_WRAPPER:-}" >> "$FAKE_DIR/calls"
         echo "template $group ${AFDESK_TEST_DB_TEMPLATE_DIR:-} $(ls -ld "${AFDESK_TEST_DB_TEMPLATE_DIR:-}" 2>/dev/null | cut -c1-10)" >> "$FAKE_DIR/calls"
         [ -z "${AFDESK_SERVER_BIN:-}" ] || [ ! -f "$AFDESK_SERVER_BIN" ] || echo "bin-exists $group" >> "$FAKE_DIR/calls"
-        for variable in AFDESK_DESK_SKILLS_BIN AFDESK_JOURNEY_RUNNER_BIN AFDESK_QA_NODE_BIN; do
+        for variable in AFDESK_DESK_SKILLS_BIN AFDESK_JOURNEY_RUNNER_BIN AFDESK_QA_NODE_BIN AF_SKILL_EVAL_LOOP_BIN; do
           value="${!variable:-}"
           holds=""
           [ ! -x "$value" ] || holds="$(cat "$value")"
@@ -777,7 +778,7 @@ fail() {
 }
 
 RUNNER_ENV=(env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN
-  -u AFDESK_DESK_SKILLS_BIN -u AFDESK_JOURNEY_RUNNER_BIN -u AFDESK_QA_NODE_BIN
+  -u AFDESK_DESK_SKILLS_BIN -u AFDESK_JOURNEY_RUNNER_BIN -u AFDESK_QA_NODE_BIN -u AF_SKILL_EVAL_LOOP_BIN
   -u AF_SERVER_TESTS_NESTED_JOBS
   -u SERVER_TEST_THREADS_SERVER -u SERVER_TEST_THREADS_OTHER -u SERVER_TEST_THREADS_NESTED
   -u SERVER_TESTS_STOP_SECONDS -u SERVER_TESTS_TARGET_SECONDS -u AFDESK_TEST_BINARIES -u AFDESK_TEST_BINARIES_TREE
@@ -1143,7 +1144,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
   no_cargo_test
   has "$CALLS" "build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server"
   lacks "$CALLS" "build --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin af-desk-server --features"
-  for name in desk-skills af-journey-runner qa-node metadata; do
+  for name in desk-skills af-journey-runner qa-node af-skill-eval-loop metadata; do
     before "$name" build-server
   done
   before build-server run-server
@@ -1395,7 +1396,7 @@ af-desk-tools::settings_effect_gate effect_test' ] || fail "nested group: $(ran_
     run_ok "$variable=/given/$binary" "${run[@]}" run
     lacks "$CALLS" "--bin $binary "
     has "$CALLS" "helper server $variable=/given/$binary "
-    [ "$(grep -c '^build ' "$CALLS")" = 3 ] || fail "other binaries must still be built"
+    [ "$(grep -c '^build ' "$CALLS")" = 4 ] || fail "other binaries must still be built"
 
     for broken in FAKE_FAIL_BUILD FAKE_NO_ARTIFACT; do
       CASE="$binary build gives nothing ($broken)"
