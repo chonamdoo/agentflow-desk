@@ -213,15 +213,19 @@ struct SettingsHub: View {
     let router: AppRouter
     @State private var query = ""
     @State private var page: DeskPreference?
+    @State private var secondaryPage: DeskPreference?
     @State private var loader = SettingsModelLoader()
     @State private var retry = 0
     @FocusState private var searchFocused: Bool
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
 
+    private let initialPage: DeskPreference?
+
     init(settings: SettingsView, router: AppRouter, initialPage: DeskPreference? = nil) {
         self.settings = settings
         self.router = router
+        self.initialPage = initialPage
         _page = State(initialValue: initialPage)
     }
 
@@ -236,6 +240,20 @@ struct SettingsHub: View {
         )
         let palette = AgentFlowPalette.resolved(for: scheme)
         let isSearching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if initialPage == .connectors, page == .connectors {
+            UnifiedConnectionsView(
+                connection: connection,
+                bots: settings.bots,
+                fallbackInstalls: settings.mcpInstalls,
+                fallbackConnectors: settings.connectors,
+                fallbackError: settings.connectorsError,
+                onBack: router.closeSettings,
+                onOpenDevices: { secondaryPage = .device }
+            )
+            .navigationDestination(item: $secondaryPage) { detail in
+                destinationView(for: detail, images: images, request: request)
+            }
+        } else {
         VStack(spacing: 0) {
             HStack(spacing: AgentFlowSpace.u1) {
                 AgentFlowCircleIconButton(
@@ -389,21 +407,49 @@ struct SettingsHub: View {
         .toolbar(.hidden, for: .navigationBar)
         #endif
         .navigationDestination(item: $page) { detail in
+            destinationView(for: detail, images: images, request: request)
+        }
+        .onChange(of: request, initial: true) { _, next in loadModels(for: next) }
+        }
+    }
+
+    @ViewBuilder
+    private func destinationView(
+        for detail: DeskPreference,
+        images: ImagePreferences,
+        request: SettingsModelLoader.Request
+    ) -> some View {
+        if detail == .connectors {
+            UnifiedConnectionsView(
+                connection: settings.connection,
+                bots: settings.bots,
+                fallbackInstalls: settings.mcpInstalls,
+                fallbackConnectors: settings.connectors,
+                fallbackError: settings.connectorsError,
+                onBack: {
+                    if initialPage == .connectors {
+                        router.closeSettings()
+                    } else {
+                        page = nil
+                    }
+                },
+                onOpenDevices: { page = .device }
+            )
+        } else {
             settings.focused(
                 on: detail,
                 router: router,
                 images: images,
                 onSelectPage: { page = $0 }
             )
-                .navigationBarBackButtonHidden(false)
-                .toolbar { SettingsCloseAction(close: router.closeSettings) }
-                .onChange(of: request, initial: true) { _, next in loadModels(for: next) }
-                .onKeyPress(.escape) {
-                    page = nil
-                    return .handled
-                }
+            .navigationBarBackButtonHidden(false)
+            .toolbar { SettingsCloseAction(close: router.closeSettings) }
+            .onChange(of: request, initial: true) { _, next in loadModels(for: next) }
+            .onKeyPress(.escape) {
+                page = nil
+                return .handled
+            }
         }
-        .onChange(of: request, initial: true) { _, next in loadModels(for: next) }
     }
 
     private func loadModels(for request: SettingsModelLoader.Request) {

@@ -411,7 +411,7 @@ public enum UserFacingCopy {
         case "discord": return "Discord"
         case "whatsapp": return "WhatsApp"
         case "gmail": return "Gmail"
-        case "imap_smtp": return "IMAP / SMTP"
+        case "imap_smtp": return "IMAP"
         case "x": return "X"
         case "threads": return "Threads"
         case "linkedin": return "LinkedIn"

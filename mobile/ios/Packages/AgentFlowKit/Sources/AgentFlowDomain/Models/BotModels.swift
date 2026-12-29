@@ -1404,7 +1404,7 @@ public struct ConnectorHealthSummary: Identifiable, Codable, Sendable, Equatable
         case "polling": return "롱폴링"
         case "webhook": return "웹훅"
         case "oauth_polling": return "OAuth 동기화"
-        case "imap_smtp": return "IMAP/SMTP"
+        case "imap_smtp": return "IMAP (읽기 전용)"
         case "oauth_rest": return "OAuth API"
         default: return transportMode
         }

@@ -199,15 +199,15 @@ public struct SettingsView: View {
     @Environment(\.settingsBodyObserver) private var bodyObserver
     #endif
     let connection: ConnectionStore
-    private let bots: BotsStore?
+    let bots: BotsStore?
     private let projects: ProjectsStore?
     private let accountFailover: AccountFailoverStore?
     private let estopActive: Bool
     private let reviewConfigClient: (any ReviewConfigClientProtocol)?
     private let recallClient: (any ConversationRecallClientProtocol)?
-    private let mcpInstalls: [McpInstallSummary]
-    private let connectors: [ConnectorHealthSummary]
-    private let connectorsError: String?
+    let mcpInstalls: [McpInstallSummary]
+    let connectors: [ConnectorHealthSummary]
+    let connectorsError: String?
     private let onOpenQa: (() -> Void)?
     private let onOpenHealthStudio: (() -> Void)?
     private let onQuietHoursChanged: (() -> Void)?
@@ -216,7 +216,7 @@ public struct SettingsView: View {
     private let onOpenCapabilities: () -> Void
     private let onOpenResultCodes: () -> Void
     private let onOpenDesignReference: (DesignReference) -> Void
-    private let onPair: () -> Void
+    let onPair: () -> Void
     @State private var actionRelay: SettingsActionRelay
     private var controls: PreferenceControls?
 

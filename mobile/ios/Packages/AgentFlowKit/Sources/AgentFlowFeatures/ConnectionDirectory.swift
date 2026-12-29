@@ -303,8 +303,10 @@ struct ChannelIndex {
 
         var summary: String {
             switch self {
-            case .channel(let item): "\(item.label) · \(item.transportLabelKo)"
-            case .installed(let item): "\(item.transport) · 연결된 봇 \(item.targetBotIds.count)개"
+            case .channel(let item):
+                "\(item.label) · \(ChannelCapability.resolve(kind: item.kind).summaryKo)"
+            case .installed(let item):
+                "\(item.transport) · \(McpBotScope.resolve(targetBotIds: item.targetBotIds).labelKo)"
             case .tool, .service: detail
             }
         }
@@ -599,7 +601,7 @@ private struct ChannelBrowser: View {
             let accounts = try await client.channelAccounts()
             guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection) else { return }
             nextRows += accounts.map(ChannelIndex.Entry.channel)
-            let services = ["Gmail", "Slack", "Discord", "Telegram", "WhatsApp", "IMAP / SMTP", "Threads", "LinkedIn", "X"]
+            let services = ["Gmail", "Slack", "Discord", "Telegram", "WhatsApp", "IMAP", "Threads", "LinkedIn", "X"]
             nextRows += services.filter { name in !accounts.contains { $0.kindDisplayKo == name } }.map(ChannelIndex.Entry.service)
         } catch {
             guard loadGeneration == generation, scope == DirectoryScope(connection.state), request.accepts(connection, error: error) else { return }
@@ -779,9 +781,9 @@ private struct ChannelDetails: View {
                 }
             case .installed(let item):
                 LabeledContent("버전", value: item.pinnedVersion.isEmpty ? "미확인" : item.pinnedVersion)
-                LabeledContent("연결된 봇", value: String(item.targetBotIds.count))
+                LabeledContent("적용 봇", value: McpBotScope.resolve(targetBotIds: item.targetBotIds).labelKo)
                 LabeledContent("검사", value: item.lastTestOk.map { $0 ? "통과" : "실패" } ?? "미점검")
-                Text("설치한 도구의 권한은 데스크톱에서 관리하세요.")
+                Text(UnifiedConnectionsPolicy.desktopOnlyNotice)
             case .channel(let item):
                 LabeledContent("연결 방식", value: item.transportLabelKo)
                 LabeledContent("연결된 봇", value: String(item.boundBotCount))
