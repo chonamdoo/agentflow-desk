@@ -1,18 +1,27 @@
+use std::ops::Range;
+
 use desk_protocol::{
-    ChannelCapabilities, ConnectionsCapabilitiesResponse, ExternalConnectorKind,
-    ExternalConnectorStatus, ExternalPairedBotView, IssuedExternalBotPairingCodeResponse,
-    PairedBotAvailability,
+    ChannelCapabilities, ConnectionsCapabilitiesResponse, ExternalBotTokenPairResponse,
+    ExternalConnectorKind, ExternalConnectorStatus, ExternalPairedBotView,
+    IssuedExternalBotPairingCodeResponse, PairExternalBotRequest, PairedBotAvailability,
+    PairedBotGrantType, PairedBotToolPolicy, PairedBotWriteMode,
 };
 use gpui::{
-    App, Div, FocusHandle, FontWeight, Hsla, InteractiveElement, KeyDownEvent, ParentElement,
-    SharedString, Stateful, Styled, Window, div, prelude::*, px, rgb, rgba,
+    App, Bounds, ClipboardItem, Context, Div, Element, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    SharedString, Stateful, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, div,
+    prelude::*, px, rgb, rgba, size,
 };
 
+use crate::composer::ComposerBuffer;
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemePalette, border, danger_pill_colors, opacity, radius, space,
-    status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, border, danger_pill_colors, dim, opacity, radius,
+    space, status_pill, type_scale,
 };
-use crate::ui_components::render_secondary_button_frame;
+use crate::ui_components::{
+    render_primary_button, render_secondary_button_frame, render_sunk_toggle_group,
+};
 
 pub const EXTERNAL_BOT_SECURITY_CONTRACT: &str = "읽기 전용 · 도구 실행 꺼짐";
 pub const GMAIL_CAPABILITY_LABEL: &str = "읽기 · 검색 · 초안 · 승인 후 답장 발송";
@@ -150,20 +159,414 @@ pub enum ExternalBotsLoadState {
     Error(String),
 }
 
+const PAIRED_BOT_MIN_ID_LEN: usize = 2;
+const PAIRED_BOT_MAX_ID_LEN: usize = 32;
+const PAIRED_BOT_MAX_DISPLAY_NAME_LEN: usize = 64;
+const PAIRED_BOT_MAX_ROLE_LEN: usize = 64;
+const PAIRED_BOT_MAX_CODE_LEN: usize = 256;
+const PAIRED_BOT_MAX_PROVIDER_ID_LEN: usize = 64;
+const PAIRED_BOT_MAX_ENDPOINT_URL_LEN: usize = 512;
+const PAIRED_BOT_RESERVED_IDS: &[&str] = &["owner", "all", "system"];
+const DEFAULT_PAIR_ROLE: &str = "보조";
+const DEFAULT_PAIR_PROVIDER_ID: &str = "muse_ai";
+
+pub const EXTERNAL_BOT_PROVIDER_OPTIONS: [(&str, &str); 3] = [
+    ("muse_ai", "뮤즈 스튜디오"),
+    ("pickle", "피클"),
+    ("external_paired", "외부 연결"),
+];
+
+pub fn external_bot_provider_label(provider_id: &str) -> String {
+    match provider_id.trim() {
+        "muse_ai" | "muse" => "뮤즈 스튜디오".to_string(),
+        "pickle" => "피클".to_string(),
+        "external_paired" => "외부 연결".to_string(),
+        other if !other.is_empty() => other.to_string(),
+        _ => "외부 연결".to_string(),
+    }
+}
+
+pub fn format_external_bot_error_ko(code: &str) -> Option<&'static str> {
+    match code {
+        "feature_disabled" => Some("외부 봇 연결 기능이 아직 꺼져 있어요."),
+        "local_confirmation_required" => {
+            Some("이 기기에서 직접 연 관리자 화면에서만 실행할 수 있어요.")
+        }
+        "pairing_code_invalid" => Some("연결 코드가 올바르지 않아요. 다시 확인해 주세요."),
+        "pairing_code_expired" => Some("연결 코드가 만료됐어요. 새 코드를 발급해 주세요."),
+        "pairing_code_consumed" => Some("이미 사용한 연결 코드예요. 새 코드를 발급해 주세요."),
+        "too_many_attempts" => {
+            Some("시도 횟수가 너무 많아요. 잠시 뒤 새 코드로 다시 시도해 주세요.")
+        }
+        "pkce_invalid" => Some("연결 보안 확인 값이 올바르지 않아요. 다시 시도해 주세요."),
+        "bot_id_taken" => Some("이미 같은 ID로 연결된 외부 봇이 있어요."),
+        "bot_not_found" => Some("연결된 외부 봇을 찾을 수 없어요."),
+        "bot_revoked" => Some(
+            "이미 연결이 해제된 외부 봇이에요. 다시 연결하려면 이 봇 ID로 새 코드를 발급해 주세요.",
+        ),
+        "bot_id_mismatch" => Some("연결 코드에 지정된 봇 ID와 입력한 봇 ID가 달라요."),
+        "cache_full" => Some("대기 중인 연결 요청이 너무 많아요. 잠시 뒤 다시 시도해 주세요."),
+        "secret_leak_detected" => {
+            Some("허용되지 않는 주소나 민감한 정보가 들어 있어 요청을 막았어요.")
+        }
+        "validation_failed" => Some(
+            "입력한 봇 정보를 다시 확인해 주세요. 봇 ID는 영문 소문자로 시작하는 2~32자여야 해요.",
+        ),
+        "invalid_config" => Some("제공 서비스나 주소 형식이 올바르지 않아요."),
+        "invalid_response" => {
+            Some("서버 응답 형식을 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.")
+        }
+        "write_mode_escalation" | "tool_policy_escalation" | "host_access_escalation" => {
+            Some("외부 봇은 읽기 전용 · 도구 실행 꺼짐 · 호스트 접근 차단으로만 연결할 수 있어요.")
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExternalBotsActionMode {
+    #[default]
+    IssueCode,
+    RegisterWithCode,
+}
+
+impl ExternalBotsActionMode {
+    pub const ALL: [Self; 2] = [Self::IssueCode, Self::RegisterWithCode];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::IssueCode => "참여 코드 발급",
+            Self::RegisterWithCode => "코드로 등록",
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::IssueCode => "external-bots-mode-issue",
+            Self::RegisterWithCode => "external-bots-mode-register",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalBotPairField {
+    IssueTargetBotId,
+    PairBotId,
+    PairDisplayName,
+    PairRole,
+    PairEndpointUrl,
+    PairCode,
+}
+
+impl ExternalBotPairField {
+    pub const REGISTER_ORDER: [Self; 5] = [
+        Self::PairBotId,
+        Self::PairDisplayName,
+        Self::PairRole,
+        Self::PairEndpointUrl,
+        Self::PairCode,
+    ];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::IssueTargetBotId => 0,
+            Self::PairBotId => 1,
+            Self::PairDisplayName => 2,
+            Self::PairRole => 3,
+            Self::PairEndpointUrl => 4,
+            Self::PairCode => 5,
+        }
+    }
+
+    const fn id(self) -> &'static str {
+        match self {
+            Self::IssueTargetBotId => "external-bot-target-id-input",
+            Self::PairBotId => "external-bot-pair-id-input",
+            Self::PairDisplayName => "external-bot-pair-name-input",
+            Self::PairRole => "external-bot-pair-role-input",
+            Self::PairEndpointUrl => "external-bot-pair-endpoint-input",
+            Self::PairCode => "external-bot-pair-code-input",
+        }
+    }
+
+    const fn is_monospace(self) -> bool {
+        matches!(
+            self,
+            Self::IssueTargetBotId | Self::PairBotId | Self::PairCode
+        )
+    }
+
+    fn next_in_register_form(self, reverse: bool) -> Self {
+        let Some(pos) = Self::REGISTER_ORDER.iter().position(|f| *f == self) else {
+            return self;
+        };
+        let len = Self::REGISTER_ORDER.len();
+        let next = if reverse {
+            (pos + len - 1) % len
+        } else {
+            (pos + 1) % len
+        };
+        Self::REGISTER_ORDER[next]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalBotPairFormDraft {
+    pub issue_target_bot_id: String,
+    pub code: String,
+    pub bot_id: String,
+    pub display_name: String,
+    pub role: String,
+    pub provider_id: String,
+    pub endpoint_url: String,
+}
+
+impl Default for ExternalBotPairFormDraft {
+    fn default() -> Self {
+        Self {
+            issue_target_bot_id: String::new(),
+            code: String::new(),
+            bot_id: String::new(),
+            display_name: String::new(),
+            role: DEFAULT_PAIR_ROLE.to_string(),
+            provider_id: DEFAULT_PAIR_PROVIDER_ID.to_string(),
+            endpoint_url: String::new(),
+        }
+    }
+}
+
+impl ExternalBotPairFormDraft {
+    pub fn field_value(&self, field: ExternalBotPairField) -> &str {
+        match field {
+            ExternalBotPairField::IssueTargetBotId => &self.issue_target_bot_id,
+            ExternalBotPairField::PairBotId => &self.bot_id,
+            ExternalBotPairField::PairDisplayName => &self.display_name,
+            ExternalBotPairField::PairRole => &self.role,
+            ExternalBotPairField::PairEndpointUrl => &self.endpoint_url,
+            ExternalBotPairField::PairCode => &self.code,
+        }
+    }
+
+    pub fn set_field_value(&mut self, field: ExternalBotPairField, value: String) {
+        match field {
+            ExternalBotPairField::IssueTargetBotId => self.issue_target_bot_id = value,
+            ExternalBotPairField::PairBotId => self.bot_id = value,
+            ExternalBotPairField::PairDisplayName => self.display_name = value,
+            ExternalBotPairField::PairRole => self.role = value,
+            ExternalBotPairField::PairEndpointUrl => self.endpoint_url = value,
+            ExternalBotPairField::PairCode => self.code = value,
+        }
+    }
+
+    pub fn clear_registration_fields(&mut self) {
+        self.code.clear();
+        self.bot_id.clear();
+        self.display_name.clear();
+        self.role = DEFAULT_PAIR_ROLE.to_string();
+        self.provider_id = DEFAULT_PAIR_PROVIDER_ID.to_string();
+        self.endpoint_url.clear();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExternalBotPairConfirmation {
+    pub code: String,
+    pub bot_id: String,
+    pub display_name: String,
+    pub role: String,
+    pub provider_id: String,
+    pub endpoint_url: Option<String>,
+    pub is_reconnect: bool,
+    pub allowed_room_ids: Option<Vec<String>>,
+}
+
+impl std::fmt::Debug for ExternalBotPairConfirmation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalBotPairConfirmation")
+            .field("code", &"[REDACTED]")
+            .field("bot_id", &self.bot_id)
+            .field("display_name", &self.display_name)
+            .field("role", &self.role)
+            .field("provider_id", &self.provider_id)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("is_reconnect", &self.is_reconnect)
+            .field("allowed_room_ids", &self.allowed_room_ids)
+            .finish()
+    }
+}
+
+impl ExternalBotPairConfirmation {
+    pub fn to_request(&self) -> PairExternalBotRequest {
+        PairExternalBotRequest {
+            grant_type: PairedBotGrantType::Pairing,
+            code: Some(self.code.clone()),
+            refresh_token: None,
+            bot_id: self.bot_id.clone(),
+            display_name: Some(self.display_name.clone()),
+            role: Some(self.role.clone()),
+            avatar: None,
+            color: None,
+            code_verifier: None,
+            code_challenge_s256: None,
+            provider_id: Some(self.provider_id.clone()),
+            endpoint_url: self.endpoint_url.clone(),
+        }
+    }
+}
+
+fn validate_bot_id_format(raw: &str) -> Result<(), &'static str> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < PAIRED_BOT_MIN_ID_LEN || bytes.len() > PAIRED_BOT_MAX_ID_LEN {
+        return Err(
+            "입력한 봇 정보를 다시 확인해 주세요. 봇 ID는 영문 소문자로 시작하는 2~32자여야 해요.",
+        );
+    }
+    if !bytes[0].is_ascii_lowercase()
+        || !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        return Err(
+            "입력한 봇 정보를 다시 확인해 주세요. 봇 ID는 영문 소문자로 시작하는 2~32자여야 해요.",
+        );
+    }
+    if PAIRED_BOT_RESERVED_IDS.contains(&raw) {
+        return Err("예약된 봇 ID는 사용할 수 없어요. 다른 ID를 입력해 주세요.");
+    }
+    Ok(())
+}
+
+fn validate_bounded_display_text(
+    value: &str,
+    max_chars: usize,
+    err: &'static str,
+) -> Result<(), &'static str> {
+    if value.is_empty() || value.chars().count() > max_chars || value.chars().any(char::is_control)
+    {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn validate_provider_id_format(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > PAIRED_BOT_MAX_PROVIDER_ID_LEN
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        return Err("제공 서비스나 주소 형식이 올바르지 않아요.");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    let bare = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower);
+    bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare == "::1"
+        || bare == "0:0:0:0:0:0:0:1"
+        || bare == "0.0.0.0"
+        || bare == "127.0.0.1"
+        || bare.starts_with("127.")
+}
+
+fn validate_optional_endpoint_url(raw: &str) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > PAIRED_BOT_MAX_ENDPOINT_URL_LEN || trimmed.chars().any(char::is_control) {
+        return Err("제공 서비스나 주소 형식이 올바르지 않아요.");
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err("연결 주소는 https://로 시작하는 주소만 입력할 수 있어요.");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("제공 서비스나 주소 형식이 올바르지 않아요.");
+    }
+    let host = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return Err("제공 서비스나 주소 형식이 올바르지 않아요.");
+        };
+        let suffix = &authority[end + 1..];
+        if !suffix.is_empty() {
+            let Some(port) = suffix.strip_prefix(':') else {
+                return Err("제공 서비스나 주소 형식이 올바르지 않아요.");
+            };
+            if port.is_empty() || port.parse::<u16>().ok().is_none_or(|p| p == 0) {
+                return Err("제공 서비스나 주소 형식이 올바르지 않아요.");
+            }
+        }
+        &authority[..=end]
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || port.parse::<u16>().ok().is_none_or(|p| p == 0) {
+            return Err("제공 서비스나 주소 형식이 올바르지 않아요.");
+        }
+        h
+    } else {
+        authority
+    };
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return Err("제공 서비스나 주소 형식이 올바르지 않아요.");
+    }
+    if is_loopback_host(host) {
+        return Err("허용되지 않는 주소나 민감한 정보가 들어 있어 요청을 막았어요.");
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn validate_pairing_code_format(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > PAIRED_BOT_MAX_CODE_LEN
+        || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err("연결 코드가 올바르지 않아요. 다시 확인해 주세요.");
+    }
+    Ok(trimmed.to_string())
+}
+
+fn verify_read_only_security_locks(resp: &ExternalBotTokenPairResponse) -> bool {
+    let host_safe = resp.host_access.is_empty() || resp.host_access == "no_host_access";
+    let lock_host_safe = resp.security_locks.host_access.is_empty()
+        || resp.security_locks.host_access == "no_host_access";
+    resp.write_mode == PairedBotWriteMode::ReadOnly
+        && resp.tool_policy == PairedBotToolPolicy::NoTools
+        && resp.security_locks.write_mode == PairedBotWriteMode::ReadOnly
+        && resp.security_locks.tool_policy == PairedBotToolPolicy::NoTools
+        && resp.security_locks.read_only
+        && resp.security_locks.no_tools
+        && resp.security_locks.no_host_access
+        && host_safe
+        && lock_host_safe
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExternalBotsHubState {
     pub capabilities: Option<ConnectionsCapabilitiesResponse>,
     pub capabilities_error: Option<String>,
     pub bots_state: ExternalBotsLoadState,
+    pub action_mode: ExternalBotsActionMode,
     pub issued_code: Option<IssuedExternalBotPairingCodeResponse>,
     pub code_copied: bool,
+    pub pair_form: ExternalBotPairFormDraft,
+    pub confirm_pair: Option<ExternalBotPairConfirmation>,
     pub pairing_busy: bool,
+    pub pair_busy: bool,
     pub revoking_bot_id: Option<String>,
     pub confirm_revoke_bot_id: Option<String>,
     pub selected_room_ids: Vec<String>,
     pub capabilities_req_seq: u64,
     pub external_bots_req_seq: u64,
     pub pairing_issue_req_seq: u64,
+    pub pair_req_seq: u64,
     pub revoke_req_seq: u64,
     pub action_error: Option<String>,
     pub action_notice: Option<String>,
@@ -174,11 +577,13 @@ impl ExternalBotsHubState {
         let next_caps_seq = self.capabilities_req_seq.wrapping_add(1);
         let next_bots_seq = self.external_bots_req_seq.wrapping_add(1);
         let next_pairing_seq = self.pairing_issue_req_seq.wrapping_add(1);
+        let next_pair_seq = self.pair_req_seq.wrapping_add(1);
         let next_revoke_seq = self.revoke_req_seq.wrapping_add(1);
         *self = Self::default();
         self.capabilities_req_seq = next_caps_seq;
         self.external_bots_req_seq = next_bots_seq;
         self.pairing_issue_req_seq = next_pairing_seq;
+        self.pair_req_seq = next_pair_seq;
         self.revoke_req_seq = next_revoke_seq;
     }
 
@@ -190,6 +595,7 @@ impl ExternalBotsHubState {
     pub fn begin_capabilities_load(&mut self) -> u64 {
         self.capabilities = None;
         self.capabilities_error = None;
+        self.confirm_pair = None;
         self.confirm_revoke_bot_id = None;
         self.next_capabilities_req_seq()
     }
@@ -204,6 +610,11 @@ impl ExternalBotsHubState {
         self.pairing_issue_req_seq
     }
 
+    pub fn next_pair_req_seq(&mut self) -> u64 {
+        self.pair_req_seq = self.pair_req_seq.wrapping_add(1);
+        self.pair_req_seq
+    }
+
     pub fn next_revoke_req_seq(&mut self) -> u64 {
         self.revoke_req_seq = self.revoke_req_seq.wrapping_add(1);
         self.revoke_req_seq
@@ -211,13 +622,125 @@ impl ExternalBotsHubState {
 
     pub fn begin_pairing_code_issue(&mut self) -> u64 {
         self.pairing_busy = true;
+        self.confirm_pair = None;
         self.action_error = None;
         self.action_notice = None;
         self.next_pairing_issue_req_seq()
     }
 
+    pub fn set_action_mode(&mut self, mode: ExternalBotsActionMode) {
+        if self.action_mode != mode {
+            self.action_mode = mode;
+            self.confirm_pair = None;
+            self.action_error = None;
+        }
+    }
+
+    pub fn update_pair_field(&mut self, field: ExternalBotPairField, value: String) {
+        if self.pair_form.field_value(field) == value {
+            return;
+        }
+        self.pair_form.set_field_value(field, value);
+        if field != ExternalBotPairField::IssueTargetBotId {
+            self.confirm_pair = None;
+        }
+        self.action_error = None;
+    }
+
+    pub fn set_pair_provider(&mut self, provider_id: &str) {
+        let trimmed = provider_id.trim();
+        if self.pair_form.provider_id != trimmed {
+            self.pair_form.provider_id = trimmed.to_string();
+            self.confirm_pair = None;
+            self.action_error = None;
+        }
+    }
+
+    pub fn reset_pair_form(&mut self) {
+        self.pair_form.clear_registration_fields();
+        self.confirm_pair = None;
+        self.action_error = None;
+        self.action_notice = None;
+    }
+
+    pub fn use_issued_code_for_registration(&mut self, now_ms: u64) -> bool {
+        let Some(issued) = self.issued_code.as_ref() else {
+            return false;
+        };
+        if is_issued_code_expired(issued, now_ms) {
+            self.action_error =
+                Some("연결 코드가 만료됐어요. 새 코드를 발급해 주세요.".to_string());
+            self.action_notice = None;
+            return false;
+        }
+        self.pair_form.code = issued.code.clone();
+        if let Some(target_id) = issued.target_bot_id.as_deref()
+            && !target_id.trim().is_empty()
+        {
+            self.pair_form.bot_id = target_id.trim().to_string();
+        }
+        self.confirm_pair = None;
+        self.action_mode = ExternalBotsActionMode::RegisterWithCode;
+        self.action_error = None;
+        self.action_notice = Some(
+            "발급한 참여 코드를 등록 입력란에 넣었습니다. 등록할 대상을 확인한 뒤 등록하세요."
+                .to_string(),
+        );
+        true
+    }
+
+    pub fn prefill_reconnect_bot(&mut self, bot_id: &str) -> bool {
+        let Some(bot) = self.find_loaded_bot(bot_id) else {
+            return false;
+        };
+        if !is_external_bot_revoked(bot) {
+            return false;
+        }
+        let cloned = bot.clone();
+        self.pair_form.issue_target_bot_id = cloned.bot_id.clone();
+        self.pair_form.bot_id = cloned.bot_id;
+        self.pair_form.display_name = cloned.display_name;
+        self.pair_form.role = if cloned.role.trim().is_empty() {
+            DEFAULT_PAIR_ROLE.to_string()
+        } else {
+            cloned.role
+        };
+        self.pair_form.provider_id = if cloned.provider_id.trim().is_empty() {
+            DEFAULT_PAIR_PROVIDER_ID.to_string()
+        } else {
+            cloned.provider_id
+        };
+        self.pair_form.endpoint_url = cloned.endpoint_url.unwrap_or_default();
+        self.pair_form.code.clear();
+        self.selected_room_ids = cloned.allowed_room_ids;
+        self.confirm_pair = None;
+        self.action_mode = ExternalBotsActionMode::IssueCode;
+        self.action_error = None;
+        self.action_notice = Some(
+            "다시 연결할 봇 정보를 채웠습니다. 이 봇 ID로 새 참여 코드를 발급한 뒤 코드로 등록하세요."
+                .to_string(),
+        );
+        true
+    }
+
+    pub fn issue_target_bot_id_for_request(&self) -> Result<Option<String>, &'static str> {
+        let trimmed = self.pair_form.issue_target_bot_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        validate_bot_id_format(trimmed)?;
+        Ok(Some(trimmed.to_string()))
+    }
+
+    fn find_loaded_bot(&self, bot_id: &str) -> Option<&ExternalPairedBotView> {
+        match &self.bots_state {
+            ExternalBotsLoadState::Loaded(bots) => bots.iter().find(|b| b.bot_id == bot_id),
+            _ => None,
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
-        self.pairing_busy || self.revoking_bot_id.is_some()
+        self.pairing_busy || self.pair_busy || self.revoking_bot_id.is_some()
     }
 
     pub fn pairing_supported(&self) -> bool {
@@ -238,6 +761,224 @@ impl ExternalBotsHubState {
             && self.pairing_supported()
             && !self.selected_room_ids.is_empty()
             && matches!(self.bots_state, ExternalBotsLoadState::Loaded(_))
+    }
+
+    pub fn can_register_external_bot(&self, gate_blocked: bool) -> bool {
+        !gate_blocked
+            && !self.is_busy()
+            && self.pairing_supported()
+            && matches!(self.bots_state, ExternalBotsLoadState::Loaded(_))
+    }
+
+    pub fn is_pair_code_matching_expired(&self, now_ms: u64) -> bool {
+        let entered = self.pair_form.code.trim();
+        !entered.is_empty()
+            && self.issued_code.as_ref().is_some_and(|issued| {
+                issued.code == entered && is_issued_code_expired(issued, now_ms)
+            })
+    }
+
+    fn validate_pair_candidate(
+        &self,
+        code: &str,
+        bot_id: &str,
+        display_name: &str,
+        role: &str,
+        provider_id: &str,
+        endpoint_url: &str,
+        now_ms: u64,
+    ) -> Result<ExternalBotPairConfirmation, &'static str> {
+        let clean_code = validate_pairing_code_format(code)?;
+        let clean_bot_id = bot_id.trim();
+        let clean_name = display_name.trim();
+        let clean_role = role.trim();
+        if clean_bot_id.is_empty() || clean_name.is_empty() || clean_role.is_empty() {
+            return Err("연결 코드, 봇 ID, 이름, 역할을 모두 입력해 주세요.");
+        }
+        validate_bot_id_format(clean_bot_id)?;
+        validate_bounded_display_text(
+            clean_name,
+            PAIRED_BOT_MAX_DISPLAY_NAME_LEN,
+            "봇 이름은 1~64자 이내로 입력해 주세요.",
+        )?;
+        validate_bounded_display_text(
+            clean_role,
+            PAIRED_BOT_MAX_ROLE_LEN,
+            "역할은 1~64자 이내로 입력해 주세요.",
+        )?;
+        let clean_provider = validate_provider_id_format(provider_id)?;
+        let clean_endpoint = validate_optional_endpoint_url(endpoint_url)?;
+
+        let matched_issued = self
+            .issued_code
+            .as_ref()
+            .filter(|issued| issued.code == clean_code);
+        if let Some(issued) = matched_issued {
+            if is_issued_code_expired(issued, now_ms) {
+                return Err("연결 코드가 만료됐어요. 새 코드를 발급해 주세요.");
+            }
+            if let Some(target_id) = issued.target_bot_id.as_deref()
+                && target_id != clean_bot_id
+            {
+                return Err("연결 코드에 지정된 봇 ID와 입력한 봇 ID가 달라요.");
+            }
+        }
+
+        let mut is_reconnect = false;
+        if let Some(existing) = self.find_loaded_bot(clean_bot_id) {
+            if !is_external_bot_revoked(existing) {
+                return Err("이미 같은 ID로 연결된 외부 봇이 있어요.");
+            }
+            is_reconnect = true;
+            if let Some(issued) = matched_issued {
+                let target_matches = issued.target_bot_id.as_deref() == Some(clean_bot_id);
+                let issued_after_revoke = existing
+                    .revoked_at_ms
+                    .is_some_and(|revoked_at| issued.issued_at_ms > revoked_at);
+                if !target_matches || !issued_after_revoke {
+                    return Err(
+                        "이미 연결이 해제된 외부 봇이에요. 다시 연결하려면 이 봇 ID로 새 코드를 발급해 주세요.",
+                    );
+                }
+            }
+        }
+
+        Ok(ExternalBotPairConfirmation {
+            code: clean_code,
+            bot_id: clean_bot_id.to_string(),
+            display_name: clean_name.to_string(),
+            role: clean_role.to_string(),
+            provider_id: clean_provider,
+            endpoint_url: clean_endpoint,
+            is_reconnect,
+            allowed_room_ids: matched_issued.map(|issued| issued.allowed_room_ids.clone()),
+        })
+    }
+
+    pub fn request_pair_confirm(&mut self, now_ms: u64, gate_blocked: bool) -> bool {
+        if !self.can_register_external_bot(gate_blocked) {
+            return false;
+        }
+        match self.validate_pair_candidate(
+            &self.pair_form.code,
+            &self.pair_form.bot_id,
+            &self.pair_form.display_name,
+            &self.pair_form.role,
+            &self.pair_form.provider_id,
+            &self.pair_form.endpoint_url,
+            now_ms,
+        ) {
+            Ok(confirmation) => {
+                self.confirm_pair = Some(confirmation);
+                self.action_error = None;
+                self.action_notice = None;
+                true
+            }
+            Err(err) => {
+                self.confirm_pair = None;
+                self.action_error = Some(err.to_string());
+                self.action_notice = None;
+                false
+            }
+        }
+    }
+
+    pub fn cancel_pair_confirm(&mut self) {
+        self.confirm_pair = None;
+    }
+
+    pub fn begin_confirmed_pair(
+        &mut self,
+        now_ms: u64,
+        gate_blocked: bool,
+    ) -> Option<(u64, PairExternalBotRequest)> {
+        if !self.can_register_external_bot(gate_blocked) {
+            return None;
+        }
+        let pending = self.confirm_pair.clone()?;
+        let endpoint = pending.endpoint_url.as_deref().unwrap_or("");
+        let verified = match self.validate_pair_candidate(
+            &pending.code,
+            &pending.bot_id,
+            &pending.display_name,
+            &pending.role,
+            &pending.provider_id,
+            endpoint,
+            now_ms,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                self.confirm_pair = None;
+                self.action_error = Some(err.to_string());
+                self.action_notice = None;
+                return None;
+            }
+        };
+        let req = verified.to_request();
+        self.confirm_pair = None;
+        self.pair_busy = true;
+        self.action_error = None;
+        self.action_notice = None;
+        let _ = self.next_external_bots_req_seq();
+        Some((self.next_pair_req_seq(), req))
+    }
+
+    pub fn apply_paired_bot_with_seq(
+        &mut self,
+        seq: u64,
+        result: Result<ExternalBotTokenPairResponse, String>,
+    ) -> (bool, bool) {
+        if seq != self.pair_req_seq {
+            return (false, false);
+        }
+        self.pair_busy = false;
+        self.confirm_pair = None;
+        match result {
+            Ok(resp) => {
+                let locks_intact = verify_read_only_security_locks(&resp);
+                let paired_bot_id = resp.bot_id.clone();
+                let pairing_epoch = resp.pairing_epoch;
+                drop(resp);
+                if self
+                    .issued_code
+                    .as_ref()
+                    .is_some_and(|issued| issued.code == self.pair_form.code.trim())
+                {
+                    self.issued_code = None;
+                    self.code_copied = false;
+                }
+                let display_name = if self.pair_form.display_name.trim().is_empty() {
+                    paired_bot_id.clone()
+                } else {
+                    self.pair_form.display_name.trim().to_string()
+                };
+                self.pair_form.clear_registration_fields();
+                self.pair_form.issue_target_bot_id.clear();
+                if locks_intact {
+                    self.action_error = None;
+                    let verb = if pairing_epoch > 1 {
+                        "다시 연결했습니다"
+                    } else {
+                        "등록했습니다"
+                    };
+                    self.action_notice = Some(format!(
+                        "{display_name} ({paired_bot_id}) 외부 봇을 {verb}. ({EXTERNAL_BOT_SECURITY_CONTRACT})"
+                    ));
+                } else {
+                    self.action_notice = None;
+                    self.action_error = Some(
+                        "등록 응답의 읽기 전용 보안 잠금이 확인되지 않았습니다. 목록을 다시 확인하고 필요하면 즉시 연결을 끊어 주세요."
+                            .to_string(),
+                    );
+                }
+                (true, true)
+            }
+            Err(err) => {
+                self.action_error = Some(err);
+                self.action_notice = None;
+                (true, false)
+            }
+        }
     }
 
     pub fn can_revoke_bot(&self, bot: &ExternalPairedBotView, gate_blocked: bool) -> bool {
@@ -360,11 +1101,13 @@ impl ExternalBotsHubState {
             Err(ExternalBotsLoadError::Disabled) => {
                 self.issued_code = None;
                 self.code_copied = false;
+                self.confirm_pair = None;
                 self.bots_state = ExternalBotsLoadState::Disabled;
             }
             Err(ExternalBotsLoadError::LocalOnly) => {
                 self.issued_code = None;
                 self.code_copied = false;
+                self.confirm_pair = None;
                 self.bots_state = ExternalBotsLoadState::LocalOnly;
             }
             Err(ExternalBotsLoadError::Failed(msg)) => {
@@ -772,13 +1515,606 @@ pub fn render_connections_hub_header(
         .child(tab_strip)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalBotFormEvent {
+    FieldChanged {
+        field: ExternalBotPairField,
+        value: String,
+    },
+}
+
+pub struct ExternalBotFormInputs {
+    pub focus_handle: FocusHandle,
+    active_field: Option<ExternalBotPairField>,
+    buffers: [ComposerBuffer; 6],
+    bounds: [Option<Bounds<Pixels>>; 6],
+    caret_x: [Option<Pixels>; 6],
+}
+
+impl EventEmitter<ExternalBotFormEvent> for ExternalBotFormInputs {}
+
+impl Focusable for ExternalBotFormInputs {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl ExternalBotFormInputs {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let mut role_buf = ComposerBuffer::new();
+        role_buf.replace_text_in_range(None, DEFAULT_PAIR_ROLE);
+        Self {
+            focus_handle: cx.focus_handle(),
+            active_field: None,
+            buffers: [
+                ComposerBuffer::new(),
+                ComposerBuffer::new(),
+                ComposerBuffer::new(),
+                role_buf,
+                ComposerBuffer::new(),
+                ComposerBuffer::new(),
+            ],
+            bounds: [None, None, None, None, None, None],
+            caret_x: [None, None, None, None, None, None],
+        }
+    }
+
+    pub fn focus_field(
+        &mut self,
+        field: ExternalBotPairField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_field = Some(field);
+        self.focus_handle.focus(window);
+        cx.notify();
+    }
+
+    pub fn sync_from_draft(&mut self, draft: &ExternalBotPairFormDraft, cx: &mut Context<Self>) {
+        let all_fields = [
+            ExternalBotPairField::IssueTargetBotId,
+            ExternalBotPairField::PairBotId,
+            ExternalBotPairField::PairDisplayName,
+            ExternalBotPairField::PairRole,
+            ExternalBotPairField::PairEndpointUrl,
+            ExternalBotPairField::PairCode,
+        ];
+        for field in all_fields {
+            let target = draft.field_value(field);
+            let buf = &mut self.buffers[field.index()];
+            if buf.text() != target {
+                buf.wipe();
+                if !target.is_empty() {
+                    buf.replace_text_in_range(None, target);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn emit_field_change(&mut self, field: ExternalBotPairField, cx: &mut Context<Self>) {
+        let value = self.buffers[field.index()].text().to_string();
+        cx.emit(ExternalBotFormEvent::FieldChanged { field, value });
+    }
+
+    fn active_index(&self) -> Option<usize> {
+        self.active_field.map(ExternalBotPairField::index)
+    }
+
+    pub fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.active_field else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        let primary = if cfg!(target_os = "macos") {
+            mods.platform
+        } else {
+            mods.control
+        };
+
+        if primary && key.eq_ignore_ascii_case("v") {
+            if let Some(item) = cx.read_from_clipboard()
+                && let Some(text) = item.text()
+            {
+                let single = text.replace(['\r', '\n'], "");
+                self.buffers[field.index()].replace_text_in_range(None, &single);
+                self.emit_field_change(field, cx);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if primary && key.eq_ignore_ascii_case("a") {
+            self.buffers[field.index()].select_all();
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if primary && key.eq_ignore_ascii_case("c") {
+            let text = self.buffers[field.index()]
+                .selected_text()
+                .unwrap_or_else(|| self.buffers[field.index()].text().to_string());
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.stop_propagation();
+            return;
+        }
+        if primary && key.eq_ignore_ascii_case("x") {
+            if let Some(cut) = self.buffers[field.index()].cut_selected() {
+                cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                self.emit_field_change(field, cx);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.buffers[field.index()].is_composing() {
+            return;
+        }
+
+        match key {
+            "backspace" => {
+                if self.buffers[field.index()].backspace() {
+                    self.emit_field_change(field, cx);
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "delete" => {
+                if self.buffers[field.index()].delete() {
+                    self.emit_field_change(field, cx);
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "left" => {
+                self.buffers[field.index()].move_left_with_select(mods.shift);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "right" => {
+                self.buffers[field.index()].move_right_with_select(mods.shift);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "home" => {
+                self.buffers[field.index()].move_home_with_select(mods.shift);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "end" => {
+                self.buffers[field.index()].move_end_with_select(mods.shift);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "tab" => {
+                if field != ExternalBotPairField::IssueTargetBotId {
+                    self.active_field = Some(field.next_in_register_form(mods.shift));
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+            "escape" => {
+                self.active_field = None;
+                window.blur();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "enter" | "return" => {
+                cx.stop_propagation();
+            }
+            _ => {
+                if let Some(ch) = &event.keystroke.key_char
+                    && !mods.control
+                    && !mods.platform
+                    && !mods.alt
+                    && !ch.chars().all(char::is_control)
+                {
+                    let clean = ch.replace(['\r', '\n'], "");
+                    self.buffers[field.index()].replace_text_in_range(None, &clean);
+                    self.emit_field_change(field, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+        }
+    }
+}
+
+impl EntityInputHandler for ExternalBotFormInputs {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let idx = self.active_index()?;
+        self.buffers[idx].text_for_range(range_utf16, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let idx = self.active_index()?;
+        Some(UTF16Selection {
+            range: self.buffers[idx].selected_text_range_utf16(),
+            reversed: self.buffers[idx].is_selection_reversed(),
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let idx = self.active_index()?;
+        self.buffers[idx].marked_text_range_utf16()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = self.active_field {
+            self.buffers[field.index()].unmark_text();
+            self.emit_field_change(field, cx);
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(field) = self.active_field {
+            let single = new_text.replace(['\r', '\n'], "");
+            self.buffers[field.index()].replace_text_in_range(range_utf16, &single);
+            self.emit_field_change(field, cx);
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(field) = self.active_field {
+            let single = new_text.replace(['\r', '\n'], "");
+            self.buffers[field.index()].replace_and_mark_text_in_range(
+                range_utf16,
+                &single,
+                new_selected_range_utf16,
+            );
+            self.emit_field_change(field, cx);
+            cx.notify();
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let idx = self.active_index()?;
+        let base = self.bounds[idx].unwrap_or(element_bounds);
+        let x = self.caret_x[idx].unwrap_or_else(|| base.left() + px(space::S2U));
+        Some(Bounds::new(
+            Point::new(x, base.top() + px(space::S1U)),
+            size(px(space::S0_5U), px(space::S4U)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+struct ExternalBotInputElement {
+    entity: Entity<ExternalBotFormInputs>,
+    field: ExternalBotPairField,
+    palette: &'static ThemePalette,
+    placeholder: &'static str,
+    text: String,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    is_active: bool,
+    focused: bool,
+}
+
+impl IntoElement for ExternalBotInputElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for ExternalBotInputElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<gpui::ShapedLine>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = px(type_scale::LH_XS2).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let display: SharedString = if self.text.is_empty() {
+            self.placeholder.into()
+        } else {
+            self.text.clone().into()
+        };
+        let color = rgb(if self.text.is_empty() {
+            self.palette.fg3
+        } else {
+            self.palette.fg
+        });
+        let font = if self.field.is_monospace() && !self.text.is_empty() {
+            gpui::font(MONO_FONT_FAMILY)
+        } else {
+            gpui::font(".SystemUIFont")
+        };
+        let runs = if !self.text.is_empty()
+            && self.is_active
+            && let Some(marked) = &self.marked
+        {
+            let m_start = marked.start.min(display.len());
+            let m_end = marked.end.min(display.len());
+            let mut r = Vec::new();
+            if m_start > 0 {
+                r.push(TextRun {
+                    len: m_start,
+                    font: font.clone(),
+                    color: color.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            if m_end > m_start {
+                r.push(TextRun {
+                    len: m_end - m_start,
+                    font: font.clone(),
+                    color: rgb(self.palette.fg).into(),
+                    background_color: Some(rgba(self.palette.ime_bg).into()),
+                    underline: Some(UnderlineStyle {
+                        color: Some(rgb(self.palette.term_cursor).into()),
+                        thickness: px(border::legacy::W1_5),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                });
+            }
+            if display.len() > m_end {
+                r.push(TextRun {
+                    len: display.len() - m_end,
+                    font,
+                    color: color.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+            r
+        } else {
+            vec![TextRun {
+                len: display.len(),
+                font,
+                color: color.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }]
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(type_scale::XS2), &runs, None);
+        let cursor_utf8 = if self.text.is_empty() {
+            0
+        } else {
+            self.selected.end.min(self.text.len())
+        };
+        let caret_x = bounds.left() + shaped.x_for_index(cursor_utf8);
+        let field_idx = self.field.index();
+        self.entity.update(cx, |inputs, _| {
+            inputs.bounds[field_idx] = Some(bounds);
+            inputs.caret_x[field_idx] = Some(caret_x);
+        });
+        Some(shaped)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.is_active {
+            let focus_handle = self.entity.read(cx).focus_handle.clone();
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.entity.clone()),
+                cx,
+            );
+        }
+        if let Some(line) = prepaint.take() {
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                if self.is_active
+                    && self.focused
+                    && !self.text.is_empty()
+                    && self.selected.start < self.selected.end
+                {
+                    let start = self.selected.start.min(line.len());
+                    let end = self.selected.end.min(line.len());
+                    let x0 = bounds.left() + line.x_for_index(start);
+                    let x1 = bounds.left() + line.x_for_index(end);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            Point::new(x0, bounds.top()),
+                            size((x1 - x0).max(px(border::HAIRLINE)), px(type_scale::LH_XS2)),
+                        ),
+                        rgba(self.palette.ime_bg),
+                    ));
+                }
+                let _ = line.paint(bounds.origin, px(type_scale::LH_XS2), window, cx);
+                if self.is_active && self.focused {
+                    let cursor_utf8 = if self.text.is_empty() {
+                        0
+                    } else {
+                        self.selected.end.min(line.len())
+                    };
+                    let caret_x = bounds.left() + line.x_for_index(cursor_utf8);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            Point::new(caret_x, bounds.top() + px(border::THICK)),
+                            size(px(space::legacy::PX1_5), px(space::S3_5U)),
+                        ),
+                        rgb(self.palette.term_cursor),
+                    ));
+                }
+            });
+        }
+    }
+}
+
+fn render_external_bot_input_field(
+    form_inputs: &Entity<ExternalBotFormInputs>,
+    field: ExternalBotPairField,
+    label: &'static str,
+    placeholder: &'static str,
+    enabled: bool,
+    palette: &'static ThemePalette,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    let inputs_ref = form_inputs.read(cx);
+    let focused = inputs_ref.focus_handle.is_focused(window) && window.is_window_active();
+    let is_active = inputs_ref.active_field == Some(field);
+    let buf = &inputs_ref.buffers[field.index()];
+    let text = buf.text().to_string();
+    let selected = buf.selected_range();
+    let marked = buf.marked_range();
+    let inputs_for_click = form_inputs.clone();
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg2))
+                .child(label),
+        )
+        .child(
+            div()
+                .id(SharedString::from(field.id()))
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .px(px(space::S2_5U))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(if is_active && focused {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line)
+                })
+                .when(enabled, |d| {
+                    d.cursor_text().on_mouse_down(
+                        MouseButton::Left,
+                        move |_: &MouseDownEvent, window, cx| {
+                            inputs_for_click.update(cx, |inputs, cx| {
+                                inputs.focus_field(field, window, cx);
+                            });
+                            cx.stop_propagation();
+                        },
+                    )
+                })
+                .when(!enabled, |d| d.opacity(opacity::MUTED))
+                .child(ExternalBotInputElement {
+                    entity: form_inputs.clone(),
+                    field,
+                    palette,
+                    placeholder,
+                    text,
+                    selected,
+                    marked,
+                    is_active,
+                    focused,
+                }),
+        )
+}
+
 #[derive(Clone)]
 pub struct ExternalBotsTabCallbacks {
     pub on_refresh: std::rc::Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_select_action_mode: std::rc::Rc<dyn Fn(ExternalBotsActionMode, &mut Window, &mut App)>,
     pub on_toggle_room: std::rc::Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_issue_code: std::rc::Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_use_issued_code: std::rc::Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_copy_code: std::rc::Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_dismiss_code: std::rc::Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_select_provider: std::rc::Rc<dyn Fn(String, &mut Window, &mut App)>,
+    pub on_request_pair_confirm: std::rc::Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_confirm_pair: std::rc::Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_cancel_pair_confirm: std::rc::Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_reset_pair_form: std::rc::Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_reconnect_bot: std::rc::Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_request_revoke: std::rc::Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_confirm_revoke: std::rc::Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_cancel_revoke: std::rc::Rc<dyn Fn(&mut Window, &mut App)>,
@@ -799,20 +2135,232 @@ fn render_hub_action_button(
     }
 }
 
-pub fn render_external_bots_tab(
+fn render_hub_primary_button(
+    id: impl Into<SharedString>,
+    label: &'static str,
+    enabled: bool,
+    palette: &'static ThemePalette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let btn = render_primary_button(id.into(), label, palette, enabled);
+    if enabled {
+        btn.on_click(move |_, window, cx| on_click(window, cx))
+    } else {
+        btn.opacity(opacity::MUTED)
+    }
+}
+
+fn render_pair_confirm_card(
+    confirm: &ExternalBotPairConfirmation,
     state: &ExternalBotsHubState,
-    available_rooms: &[(String, String)],
     now_ms: u64,
     gate_blocked: bool,
     palette: &'static ThemePalette,
-    callbacks: ExternalBotsTabCallbacks,
+    callbacks: &ExternalBotsTabCallbacks,
 ) -> Stateful<Div> {
+    let expired = state.is_pair_code_matching_expired(now_ms);
+    let can_confirm = state.can_register_external_bot(gate_blocked) && !expired;
+    let on_confirm = callbacks.on_confirm_pair.clone();
+    let on_cancel = callbacks.on_cancel_pair_confirm.clone();
+    let title = if confirm.is_reconnect {
+        "다시 연결할 대상 확인"
+    } else {
+        "등록할 대상 확인"
+    };
+    let rooms_label = match &confirm.allowed_room_ids {
+        Some(rooms) if !rooms.is_empty() => rooms.join(", "),
+        Some(_) => "지정된 대화방 없음".to_string(),
+        None => "발급된 참여 코드의 허용 대화방 규칙 적용".to_string(),
+    };
+    let mut rows = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+        .child(render_confirm_detail_row(
+            "봇 ID",
+            confirm.bot_id.clone(),
+            true,
+            palette,
+        ))
+        .child(render_confirm_detail_row(
+            "봇 이름",
+            confirm.display_name.clone(),
+            false,
+            palette,
+        ))
+        .child(render_confirm_detail_row(
+            "역할",
+            confirm.role.clone(),
+            false,
+            palette,
+        ))
+        .child(render_confirm_detail_row(
+            "제공 서비스",
+            external_bot_provider_label(&confirm.provider_id),
+            false,
+            palette,
+        ))
+        .child(render_confirm_detail_row(
+            "허용 대화방",
+            rooms_label,
+            false,
+            palette,
+        ));
+    if let Some(url) = confirm.endpoint_url.as_deref() {
+        rows = rows.child(render_confirm_detail_row(
+            "연결 주소",
+            url.to_string(),
+            true,
+            palette,
+        ));
+    }
+    rows = rows.child(render_confirm_detail_row(
+        "권한 잠금",
+        "읽기 전용 · 도구 실행 꺼짐 · 호스트 접근 차단 (자동 증가 없음)".to_string(),
+        false,
+        palette,
+    ));
+
+    div()
+        .id("external-bot-pair-confirm-card")
+        .w_full()
+        .flex_shrink_0()
+        .p(px(space::S4U))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s2))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2_5U))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(title),
+                )
+                .when(expired, |d| {
+                    d.child(status_pill(palette, "●", "만료됨", StatusTone::Failed))
+                }),
+        )
+        .child(rows)
+        .when(expired, |d| {
+            d.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(danger_pill_colors(palette).0)
+                    .child("연결 코드가 만료됐어요. 새 코드를 발급해 주세요."),
+            )
+        })
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(space::S1_5U))
+                .child(render_hub_action_button(
+                    "external-bot-pair-confirm-cancel",
+                    "수정",
+                    !state.is_busy(),
+                    palette,
+                    move |window, cx| on_cancel(window, cx),
+                ))
+                .child(render_hub_primary_button(
+                    "external-bot-pair-confirm-submit",
+                    if state.pair_busy {
+                        "등록 중..."
+                    } else if confirm.is_reconnect {
+                        "다시 연결 확인"
+                    } else {
+                        "등록 확인"
+                    },
+                    can_confirm,
+                    palette,
+                    move |window, cx| on_confirm(window, cx),
+                )),
+        )
+}
+
+fn render_confirm_detail_row(
+    label: &'static str,
+    value: String,
+    mono: bool,
+    palette: &'static ThemePalette,
+) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .w(px(space::S9U))
+                .flex_shrink_0()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .when(mono, |d| d.font_family(MONO_FONT_FAMILY))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg))
+                .child(value),
+        )
+}
+
+pub struct ExternalBotsTabView<'a> {
+    pub state: &'a ExternalBotsHubState,
+    pub form_inputs: &'a Entity<ExternalBotFormInputs>,
+    pub available_rooms: &'a [(String, String)],
+    pub now_ms: u64,
+    pub gate_blocked: bool,
+    pub palette: &'static ThemePalette,
+    pub callbacks: ExternalBotsTabCallbacks,
+}
+
+pub fn render_external_bots_tab(
+    view: ExternalBotsTabView<'_>,
+    window: &Window,
+    cx: &App,
+) -> Stateful<Div> {
+    let ExternalBotsTabView {
+        state,
+        form_inputs,
+        available_rooms,
+        now_ms,
+        gate_blocked,
+        palette,
+        callbacks,
+    } = view;
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let can_issue = state.can_issue_pairing_code(gate_blocked)
         && available_rooms
             .iter()
             .any(|(room_id, _)| state.selected_room_ids.contains(room_id));
+    let can_register = state.can_register_external_bot(gate_blocked);
     let lock_labels = security_lock_labels(state.capabilities.as_ref());
+    let inputs_focus = form_inputs.read(cx).focus_handle.clone();
+    let inputs_for_keys = form_inputs.clone();
 
     let mut lock_row = div()
         .flex()
@@ -823,102 +2371,7 @@ pub fn render_external_bots_tab(
         lock_row = lock_row.child(status_pill(palette, "●", label, StatusTone::Idle));
     }
 
-    let mut room_section = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(space::S1_5U))
-        .pt(px(space::S1U))
-        .child(
-            div()
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg2))
-                .child("허용할 그룹 대화방"),
-        );
-
-    if available_rooms.is_empty() {
-        room_section = room_section.child(
-            div()
-                .id("external-bots-no-rooms-notice")
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .text_color(rgb(palette.fg3))
-                .child(
-                    "아직 그룹 대화방이 없습니다. 먼저 봇 그룹 대화방을 만든 뒤 허용할 방을 선택하면 참여 키를 발급할 수 있습니다.",
-                ),
-        );
-    } else {
-        let mut room_chips = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U));
-        for (room_id, room_name) in available_rooms {
-            let selected = state.selected_room_ids.contains(room_id);
-            let display_name = if room_name.trim().is_empty() {
-                room_id.clone()
-            } else {
-                room_name.clone()
-            };
-            let rid = room_id.clone();
-            let on_toggle = callbacks.on_toggle_room.clone();
-            room_chips = room_chips.child(
-                div()
-                    .id(SharedString::from(format!("external-bots-room-{room_id}")))
-                    .px(px(space::S2_5U))
-                    .py(px(space::S1U))
-                    .rounded(px(radius::MD))
-                    .bg(if selected {
-                        rgb(palette.s2)
-                    } else {
-                        rgb(palette.s1)
-                    })
-                    .border_1()
-                    .border_color(if selected {
-                        rgb(palette.fg)
-                    } else {
-                        rgba(palette.line)
-                    })
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if selected {
-                        rgb(palette.fg)
-                    } else {
-                        rgb(palette.fg2)
-                    })
-                    .cursor_pointer()
-                    .on_click(move |_, window, cx| on_toggle(rid.clone(), window, cx))
-                    .child(if selected {
-                        format!("✓ {display_name}")
-                    } else {
-                        display_name
-                    }),
-            );
-        }
-        room_section = room_section.child(room_chips);
-        if !available_rooms
-            .iter()
-            .any(|(room_id, _)| state.selected_room_ids.contains(room_id))
-        {
-            room_section = room_section.child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .line_height(px(type_scale::LH_XS2))
-                    .text_color(rgb(palette.fg3))
-                    .child("참여 키를 발급하려면 허용할 대화방을 1개 이상 선택하세요."),
-            );
-        }
-    }
-
     let on_refresh_top = callbacks.on_refresh.clone();
-    let on_issue = callbacks.on_issue_code.clone();
     let mut header_card = div()
         .w_full()
         .flex_shrink_0()
@@ -946,31 +2399,13 @@ pub fn render_external_bots_tab(
                         .text_color(rgb(palette.fg))
                         .child("보안 원칙"),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(space::S1_5U))
-                        .child(render_hub_action_button(
-                            "external-bots-refresh",
-                            "새로고침",
-                            !state.is_busy(),
-                            palette,
-                            move |window, cx| on_refresh_top(window, cx),
-                        ))
-                        .child(render_hub_action_button(
-                            "external-bots-issue-code",
-                            if state.pairing_busy {
-                                "발급 중..."
-                            } else {
-                                "참여 키 발급"
-                            },
-                            can_issue,
-                            palette,
-                            move |window, cx| on_issue(window, cx),
-                        )),
-                ),
+                .child(render_hub_action_button(
+                    "external-bots-refresh",
+                    "새로고침",
+                    !state.is_busy(),
+                    palette,
+                    move |window, cx| on_refresh_top(window, cx),
+                )),
         )
         .child(
             div()
@@ -978,7 +2413,7 @@ pub fn render_external_bots_tab(
                 .line_height(px(type_scale::LH_XS2))
                 .text_color(rgb(palette.fg2))
                 .child(
-                    "외부 봇은 허용된 대화 내용만 읽고 답합니다. 파일 수정이나 도구 실행은 기본으로 꺼져 있으며 언제든 연결을 끊을 수 있습니다.",
+                    "외부 봇은 허용된 대화 내용만 읽고 답합니다. 파일 수정이나 도구 실행은 기본으로 꺼져 있으며 등록해도 권한이 자동으로 늘어나지 않습니다.",
                 ),
         )
         .child(lock_row);
@@ -990,11 +2425,488 @@ pub fn render_external_bots_tab(
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
                 .text_color(rgb(palette.fg3))
-                .child("현재 서버에서 외부 봇 참여 키 발급 기능이 비활성화되어 있습니다."),
+                .child("현재 서버에서 외부 봇 참여 키 발급 및 등록 기능이 비활성화되어 있습니다."),
         );
     }
 
-    header_card = header_card.child(room_section);
+    let mut mode_toggle = render_sunk_toggle_group(palette);
+    for mode in ExternalBotsActionMode::ALL {
+        let selected = state.action_mode == mode;
+        let on_select = callbacks.on_select_action_mode.clone();
+        mode_toggle = mode_toggle.child(
+            div()
+                .id(SharedString::from(mode.id()))
+                .px(px(space::S3U))
+                .py(px(space::S1_5U))
+                .rounded(px(radius::SM))
+                .bg(if selected {
+                    rgb(palette.s2)
+                } else {
+                    Hsla::transparent_black().into()
+                })
+                .text_size(px(type_scale::XS2))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if selected {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg3)
+                })
+                .cursor_pointer()
+                .on_click(move |_, window, cx| on_select(mode, window, cx))
+                .child(mode.label()),
+        );
+    }
+
+    let mut action_panel = div()
+        .id("external-bots-action-panel")
+        .w_full()
+        .flex_shrink_0()
+        .track_focus(&inputs_focus)
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            inputs_for_keys.update(cx, |inputs, cx| {
+                inputs.handle_key_down(event, window, cx);
+            });
+        })
+        .flex()
+        .flex_col()
+        .gap(px(space::S2_5U))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(mode_toggle)
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child("코드 발급과 봇 등록을 따로 확인합니다."),
+                ),
+        );
+
+    match state.action_mode {
+        ExternalBotsActionMode::IssueCode => {
+            let mut room_section = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg2))
+                        .child("허용할 그룹 대화방"),
+                );
+
+            if available_rooms.is_empty() {
+                room_section = room_section.child(
+                    div()
+                        .id("external-bots-no-rooms-notice")
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(
+                            "아직 그룹 대화방이 없습니다. 먼저 봇 그룹 대화방을 만든 뒤 허용할 방을 선택하면 참여 키를 발급할 수 있습니다.",
+                        ),
+                );
+            } else {
+                let mut room_chips = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S1_5U));
+                for (room_id, room_name) in available_rooms {
+                    let selected = state.selected_room_ids.contains(room_id);
+                    let display_name = if room_name.trim().is_empty() {
+                        room_id.clone()
+                    } else {
+                        room_name.clone()
+                    };
+                    let rid = room_id.clone();
+                    let on_toggle = callbacks.on_toggle_room.clone();
+                    room_chips = room_chips.child(
+                        div()
+                            .id(SharedString::from(format!("external-bots-room-{room_id}")))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::MD))
+                            .bg(if selected {
+                                rgb(palette.s2)
+                            } else {
+                                rgb(palette.s1)
+                            })
+                            .border_1()
+                            .border_color(if selected {
+                                rgb(palette.fg)
+                            } else {
+                                rgba(palette.line)
+                            })
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if selected {
+                                rgb(palette.fg)
+                            } else {
+                                rgb(palette.fg2)
+                            })
+                            .cursor_pointer()
+                            .on_click(move |_, window, cx| on_toggle(rid.clone(), window, cx))
+                            .child(if selected {
+                                format!("✓ {display_name}")
+                            } else {
+                                display_name
+                            }),
+                    );
+                }
+                room_section = room_section.child(room_chips);
+                if !available_rooms
+                    .iter()
+                    .any(|(room_id, _)| state.selected_room_ids.contains(room_id))
+                {
+                    room_section = room_section.child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child("참여 키를 발급하려면 허용할 대화방을 1개 이상 선택하세요."),
+                    );
+                }
+            }
+
+            let on_issue = callbacks.on_issue_code.clone();
+            action_panel = action_panel.child(
+                div()
+                    .id("external-bots-issue-card")
+                    .w_full()
+                    .flex_shrink_0()
+                    .p(px(space::S4U))
+                    .rounded(px(radius::XL))
+                    .bg(rgb(palette.s1))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S3U))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(space::S0_5U))
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::UI))
+                                            .line_height(px(type_scale::LH_UI))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .child("1단계 · 참여 코드 발급"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::XS2))
+                                            .line_height(px(type_scale::LH_XS2))
+                                            .text_color(rgb(palette.fg3))
+                                            .child("1회용 참여 코드를 먼저 발급합니다. 발급만으로는 봇이 등록되지 않습니다."),
+                                    ),
+                            )
+                            .child(render_hub_primary_button(
+                                "external-bots-issue-code",
+                                if state.pairing_busy {
+                                    "발급 중..."
+                                } else {
+                                    "참여 키 발급"
+                                },
+                                can_issue,
+                                palette,
+                                move |window, cx| on_issue(window, cx),
+                            )),
+                    )
+                    .child(room_section)
+                    .child(render_external_bot_input_field(
+                        form_inputs,
+                        ExternalBotPairField::IssueTargetBotId,
+                        "다시 연결할 봇 ID (선택)",
+                        "기존에 연결이 해제된 봇을 다시 연결할 때만 입력해요",
+                        !state.is_busy() && state.pairing_supported(),
+                        palette,
+                        window,
+                        cx,
+                    )),
+            );
+        }
+        ExternalBotsActionMode::RegisterWithCode => {
+            let mut provider_row = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1_5U));
+            let current_provider = state.pair_form.provider_id.as_str();
+            let mut known_provider = false;
+            for (pid, label) in EXTERNAL_BOT_PROVIDER_OPTIONS {
+                let selected = current_provider == pid;
+                if selected {
+                    known_provider = true;
+                }
+                let pid_owned = pid.to_string();
+                let on_select = callbacks.on_select_provider.clone();
+                provider_row = provider_row.child(
+                    div()
+                        .id(SharedString::from(format!("external-bot-provider-{pid}")))
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::MD))
+                        .bg(if selected {
+                            rgb(palette.s2)
+                        } else {
+                            rgb(palette.sunk)
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            rgb(palette.fg)
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if selected {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg2)
+                        })
+                        .when(!state.is_busy() && state.pairing_supported(), |d| {
+                            d.cursor_pointer().on_click(move |_, window, cx| {
+                                on_select(pid_owned.clone(), window, cx)
+                            })
+                        })
+                        .child(label),
+                );
+            }
+            if !known_provider && !current_provider.is_empty() {
+                provider_row = provider_row.child(
+                    div()
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(current_provider.to_string()),
+                );
+            }
+
+            let code_expired = state.is_pair_code_matching_expired(now_ms);
+            let on_request_confirm = callbacks.on_request_pair_confirm.clone();
+            let on_reset_form = callbacks.on_reset_pair_form.clone();
+            let form_enabled = !state.is_busy() && state.pairing_supported();
+            let mut register_card = div()
+                .id("external-bots-register-card")
+                .w_full()
+                .flex_shrink_0()
+                .p(px(space::S4U))
+                .rounded(px(radius::XL))
+                .bg(rgb(palette.s1))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(space::S3U))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S0_5U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .line_height(px(type_scale::LH_UI))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child("2단계 · 코드로 등록"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child("발급받은 1회용 코드와 봇 정보를 입력한 뒤 등록할 대상을 확인하고 연결합니다."),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(space::S3U))
+                        .child(div().flex_1().min_w(px(dim::legacy::D160)).child(
+                            render_external_bot_input_field(
+                                form_inputs,
+                                ExternalBotPairField::PairBotId,
+                                "봇 ID",
+                                "예: muse-helper",
+                                form_enabled,
+                                palette,
+                                window,
+                                cx,
+                            ),
+                        ))
+                        .child(div().flex_1().min_w(px(dim::legacy::D160)).child(
+                            render_external_bot_input_field(
+                                form_inputs,
+                                ExternalBotPairField::PairDisplayName,
+                                "봇 이름",
+                                "예: 뮤즈봇",
+                                form_enabled,
+                                palette,
+                                window,
+                                cx,
+                            ),
+                        )),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(space::S3U))
+                        .child(div().flex_1().min_w(px(dim::legacy::D160)).child(
+                            render_external_bot_input_field(
+                                form_inputs,
+                                ExternalBotPairField::PairRole,
+                                "역할",
+                                "예: 글쓰기 보조",
+                                form_enabled,
+                                palette,
+                                window,
+                                cx,
+                            ),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(dim::legacy::D160))
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::S1U))
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg2))
+                                        .child("제공 서비스"),
+                                )
+                                .child(provider_row),
+                        ),
+                )
+                .child(render_external_bot_input_field(
+                    form_inputs,
+                    ExternalBotPairField::PairEndpointUrl,
+                    "연결 주소 (선택)",
+                    "https://example.com/bot",
+                    form_enabled,
+                    palette,
+                    window,
+                    cx,
+                ))
+                .child(render_external_bot_input_field(
+                    form_inputs,
+                    ExternalBotPairField::PairCode,
+                    "1회용 연결 코드",
+                    "발급받은 코드를 붙여 넣어 주세요",
+                    form_enabled,
+                    palette,
+                    window,
+                    cx,
+                ))
+                .when(code_expired, |d| {
+                    d.child(
+                        div()
+                            .id("external-bot-pair-code-expired")
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(danger_fg)
+                            .child("입력한 연결 코드가 만료됐어요. 참여 코드 발급에서 새 코드를 발급해 주세요."),
+                    )
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child("권한은 읽기 전용 · 도구 실행 꺼짐으로 고정됩니다."),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .child(render_hub_action_button(
+                                    "external-bot-pair-reset",
+                                    "초기화",
+                                    !state.is_busy(),
+                                    palette,
+                                    move |window, cx| on_reset_form(window, cx),
+                                ))
+                                .child(render_hub_primary_button(
+                                    "external-bot-pair-review-btn",
+                                    "등록할 대상 확인",
+                                    can_register && !code_expired,
+                                    palette,
+                                    move |window, cx| on_request_confirm(window, cx),
+                                )),
+                        ),
+                );
+
+            if let Some(confirm) = state.confirm_pair.as_ref() {
+                register_card = register_card.child(render_pair_confirm_card(
+                    confirm,
+                    state,
+                    now_ms,
+                    gate_blocked,
+                    palette,
+                    &callbacks,
+                ));
+            }
+            action_panel = action_panel.child(register_card);
+        }
+    }
 
     let mut root = div()
         .id("connections-external-bots-tab")
@@ -1003,7 +2915,8 @@ pub fn render_external_bots_tab(
         .flex()
         .flex_col()
         .gap(px(space::S4U))
-        .child(header_card);
+        .child(header_card)
+        .child(action_panel);
 
     if let Some(err) = state.capabilities_error.as_deref() {
         let on_retry_caps = callbacks.on_refresh.clone();
@@ -1078,6 +2991,7 @@ pub fn render_external_bots_tab(
 
     if let Some(issued) = state.issued_code.as_ref() {
         let code_for_copy = issued.code.clone();
+        let on_use_code = callbacks.on_use_issued_code.clone();
         let on_copy = callbacks.on_copy_code.clone();
         let on_dismiss = callbacks.on_dismiss_code.clone();
         let expired = is_issued_code_expired(issued, now_ms);
@@ -1143,6 +3057,13 @@ pub fn render_external_bots_tab(
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(space::S1_5U))
+                                .child(render_hub_action_button(
+                                    "external-bot-use-code-for-register",
+                                    "이 코드로 등록하기",
+                                    !expired && state.can_register_external_bot(gate_blocked),
+                                    palette,
+                                    move |window, cx| on_use_code(window, cx),
+                                ))
                                 .child(render_hub_action_button(
                                     "external-bot-copy-code",
                                     if expired {
@@ -1340,6 +3261,9 @@ pub fn render_external_bots_tab(
                     state.confirm_revoke_bot_id.as_deref() == Some(bot.bot_id.as_str());
                 let bot_id_for_request = bot.bot_id.clone();
                 let bot_id_for_confirm = bot.bot_id.clone();
+                let bot_id_for_reconnect = bot.bot_id.clone();
+                let can_reconnect = revoked && state.can_register_external_bot(gate_blocked);
+                let on_reconnect_bot = callbacks.on_reconnect_bot.clone();
                 let on_request_revoke = callbacks.on_request_revoke.clone();
                 let on_confirm_revoke = callbacks.on_confirm_revoke.clone();
                 let on_cancel_revoke = callbacks.on_cancel_revoke.clone();
@@ -1398,6 +3322,21 @@ pub fn render_external_bots_tab(
                                             status_tone,
                                         )),
                                 )
+                                .when(revoked, |row| {
+                                    row.child(render_hub_action_button(
+                                        format!("external-bot-reconnect-{}", bot.bot_id),
+                                        "다시 연결",
+                                        can_reconnect,
+                                        palette,
+                                        move |window, cx| {
+                                            on_reconnect_bot(
+                                                bot_id_for_reconnect.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        },
+                                    ))
+                                })
                                 .when(!revoked, |row| {
                                     if confirming_this && !revoking_this {
                                         row.child(
@@ -2308,5 +4247,247 @@ mod tests {
         } else {
             panic!("expected loaded bots state");
         }
+    }
+
+    fn token_pair_response(
+        bot_id: &str,
+        pairing_epoch: u64,
+        read_only: bool,
+        no_tools: bool,
+        no_host_access: bool,
+    ) -> ExternalBotTokenPairResponse {
+        ExternalBotTokenPairResponse {
+            bot_id: bot_id.to_string(),
+            pairing_epoch,
+            token_family_id: "fam-1".to_string(),
+            access_token: "secret-access".to_string(),
+            access_expires_at_ms: 999_000,
+            refresh_token: "secret-refresh".to_string(),
+            refresh_expires_at_ms: 9_999_000,
+            write_mode: PairedBotWriteMode::ReadOnly,
+            tool_policy: PairedBotToolPolicy::NoTools,
+            host_access: "no_host_access".to_string(),
+            security_locks: ExternalBotSecurityLocks {
+                read_only,
+                no_tools,
+                no_host_access,
+                write_mode: PairedBotWriteMode::ReadOnly,
+                tool_policy: PairedBotToolPolicy::NoTools,
+                host_access: "no_host_access".to_string(),
+            },
+        }
+    }
+
+    fn setup_loaded_hub_with_bots(bots: Vec<ExternalPairedBotView>) -> ExternalBotsHubState {
+        let mut state = ExternalBotsHubState::default();
+        let bots_seq = state.next_external_bots_req_seq();
+        assert!(state.apply_bots_result_with_seq(bots_seq, Ok(bots)));
+        let caps_seq = state.begin_capabilities_load();
+        assert!(
+            state.apply_capabilities_result_with_seq(caps_seq, Ok(caps_with_flags(true, true)))
+        );
+        state
+    }
+
+    #[test]
+    fn external_bot_pair_validation_enforces_format_endpoint_expiry_and_duplicates() {
+        let active_bot = paired_bot("muse-active", PairedBotAvailability::Ready, None, false);
+        let mut state = setup_loaded_hub_with_bots(vec![active_bot]);
+        state.set_action_mode(ExternalBotsActionMode::RegisterWithCode);
+
+        state.update_pair_field(ExternalBotPairField::PairCode, "pb_code_ok".to_string());
+        state.update_pair_field(ExternalBotPairField::PairBotId, "BadId".to_string());
+        state.update_pair_field(ExternalBotPairField::PairDisplayName, "뮤즈봇".to_string());
+        assert!(!state.request_pair_confirm(10_000, false));
+        assert!(state.confirm_pair.is_none());
+
+        state.update_pair_field(ExternalBotPairField::PairBotId, "owner".to_string());
+        assert!(!state.request_pair_confirm(10_000, false));
+        assert!(
+            state
+                .action_error
+                .as_deref()
+                .is_some_and(|e| e.contains("예약된"))
+        );
+
+        state.update_pair_field(ExternalBotPairField::PairBotId, "muse-new".to_string());
+        state.update_pair_field(
+            ExternalBotPairField::PairEndpointUrl,
+            "https://127.0.0.1/bot".to_string(),
+        );
+        assert!(!state.request_pair_confirm(10_000, false));
+        assert_eq!(
+            state.action_error.as_deref(),
+            Some("허용되지 않는 주소나 민감한 정보가 들어 있어 요청을 막았어요.")
+        );
+
+        state.update_pair_field(
+            ExternalBotPairField::PairEndpointUrl,
+            "http://example.com/bot".to_string(),
+        );
+        assert!(!state.request_pair_confirm(10_000, false));
+
+        state.update_pair_field(
+            ExternalBotPairField::PairEndpointUrl,
+            "https://bot.example.com/hook".to_string(),
+        );
+        state.update_pair_field(ExternalBotPairField::PairBotId, "muse-active".to_string());
+        assert!(!state.request_pair_confirm(10_000, false));
+        assert_eq!(
+            state.action_error.as_deref(),
+            Some("이미 같은 ID로 연결된 외부 봇이 있어요.")
+        );
+
+        let issued = IssuedExternalBotPairingCodeResponse {
+            code_id: "code-exp".to_string(),
+            code: "pb_code_exp".to_string(),
+            grant_type: PairedBotGrantType::Pairing,
+            target_bot_id: Some("muse-other".to_string()),
+            code_challenge_s256: None,
+            allowed_room_ids: vec!["room-1".to_string()],
+            issued_at_ms: 1_000,
+            expires_at_ms: 5_000,
+        };
+        let issue_seq = state.begin_pairing_code_issue();
+        assert!(state.apply_issued_code_with_seq(issue_seq, Ok(issued)));
+        assert!(!state.use_issued_code_for_registration(5_000));
+        assert_eq!(
+            state.action_error.as_deref(),
+            Some("연결 코드가 만료됐어요. 새 코드를 발급해 주세요.")
+        );
+
+        let issued_valid = IssuedExternalBotPairingCodeResponse {
+            code_id: "code-bound".to_string(),
+            code: "pb_code_bound".to_string(),
+            grant_type: PairedBotGrantType::Pairing,
+            target_bot_id: Some("muse-bound".to_string()),
+            code_challenge_s256: None,
+            allowed_room_ids: vec!["room-1".to_string()],
+            issued_at_ms: 1_000,
+            expires_at_ms: 20_000,
+        };
+        let issue_seq_2 = state.begin_pairing_code_issue();
+        assert!(state.apply_issued_code_with_seq(issue_seq_2, Ok(issued_valid)));
+        state.update_pair_field(ExternalBotPairField::PairCode, "pb_code_bound".to_string());
+        state.update_pair_field(ExternalBotPairField::PairBotId, "muse-new".to_string());
+        assert!(!state.request_pair_confirm(10_000, false));
+        assert_eq!(
+            state.action_error.as_deref(),
+            Some("연결 코드에 지정된 봇 ID와 입력한 봇 ID가 달라요.")
+        );
+
+        assert!(state.use_issued_code_for_registration(10_000));
+        assert_eq!(state.pair_form.bot_id, "muse-bound");
+        assert!(state.request_pair_confirm(10_000, false));
+        assert!(state.confirm_pair.is_some());
+
+        assert!(state.begin_confirmed_pair(20_000, false).is_none());
+        assert!(state.confirm_pair.is_none());
+        assert_eq!(
+            state.action_error.as_deref(),
+            Some("연결 코드가 만료됐어요. 새 코드를 발급해 주세요.")
+        );
+    }
+
+    #[test]
+    fn external_bot_reconnect_and_lock_verification_and_stale_pair_seq() {
+        let mut revoked_bot = paired_bot("muse-old", PairedBotAvailability::Revoked, None, true);
+        revoked_bot.revoked_at_ms = Some(10_000);
+        let mut state = setup_loaded_hub_with_bots(vec![revoked_bot]);
+
+        assert!(state.prefill_reconnect_bot("muse-old"));
+        assert_eq!(state.action_mode, ExternalBotsActionMode::IssueCode);
+        assert_eq!(state.pair_form.issue_target_bot_id, "muse-old");
+        assert_eq!(
+            state.issue_target_bot_id_for_request(),
+            Ok(Some("muse-old".to_string()))
+        );
+
+        let old_code = IssuedExternalBotPairingCodeResponse {
+            code_id: "code-old".to_string(),
+            code: "pb_old".to_string(),
+            grant_type: PairedBotGrantType::Pairing,
+            target_bot_id: Some("muse-old".to_string()),
+            code_challenge_s256: None,
+            allowed_room_ids: vec!["room-1".to_string()],
+            issued_at_ms: 9_000,
+            expires_at_ms: 50_000,
+        };
+        let s1 = state.begin_pairing_code_issue();
+        assert!(state.apply_issued_code_with_seq(s1, Ok(old_code)));
+        assert!(state.use_issued_code_for_registration(20_000));
+        assert!(!state.request_pair_confirm(20_000, false));
+        assert!(
+            state
+                .action_error
+                .as_deref()
+                .is_some_and(|e| e.contains("이 봇 ID로 새 코드"))
+        );
+
+        let fresh_code = IssuedExternalBotPairingCodeResponse {
+            code_id: "code-fresh".to_string(),
+            code: "pb_fresh".to_string(),
+            grant_type: PairedBotGrantType::Pairing,
+            target_bot_id: Some("muse-old".to_string()),
+            code_challenge_s256: None,
+            allowed_room_ids: vec!["room-1".to_string()],
+            issued_at_ms: 15_000,
+            expires_at_ms: 50_000,
+        };
+        let s2 = state.begin_pairing_code_issue();
+        assert!(state.apply_issued_code_with_seq(s2, Ok(fresh_code)));
+        assert!(state.use_issued_code_for_registration(20_000));
+        assert!(state.request_pair_confirm(20_000, false));
+        assert!(state.confirm_pair.as_ref().is_some_and(|c| c.is_reconnect));
+
+        state.update_pair_field(
+            ExternalBotPairField::PairDisplayName,
+            "뮤즈 수정".to_string(),
+        );
+        assert!(state.confirm_pair.is_none());
+
+        assert!(state.request_pair_confirm(20_000, false));
+        let (pair_seq, req) = state
+            .begin_confirmed_pair(20_000, false)
+            .expect("confirmed pair request");
+        assert_eq!(req.grant_type, PairedBotGrantType::Pairing);
+        assert_eq!(req.bot_id, "muse-old");
+        assert!(state.pair_busy);
+
+        let (applied_stale, _) = state.apply_paired_bot_with_seq(
+            pair_seq.wrapping_sub(1),
+            Ok(token_pair_response("muse-old", 2, true, true, true)),
+        );
+        assert!(!applied_stale);
+        assert!(state.pair_busy);
+
+        let (applied, should_refresh) = state.apply_paired_bot_with_seq(
+            pair_seq,
+            Ok(token_pair_response("muse-old", 2, true, false, true)),
+        );
+        assert!(applied);
+        assert!(should_refresh);
+        assert!(!state.pair_busy);
+        assert!(state.issued_code.is_none());
+        assert!(state.pair_form.code.is_empty());
+        assert!(
+            state
+                .action_error
+                .as_deref()
+                .is_some_and(|e| e.contains("보안 잠금"))
+        );
+
+        assert_eq!(
+            format_external_bot_error_ko("bot_id_taken"),
+            Some("이미 같은 ID로 연결된 외부 봇이 있어요.")
+        );
+        assert_eq!(
+            format_external_bot_error_ko("pairing_code_expired"),
+            Some("연결 코드가 만료됐어요. 새 코드를 발급해 주세요.")
+        );
+        assert_eq!(
+            format_external_bot_error_ko("tool_policy_escalation"),
+            Some("외부 봇은 읽기 전용 · 도구 실행 꺼짐 · 호스트 접근 차단으로만 연결할 수 있어요.")
+        );
     }
 }
