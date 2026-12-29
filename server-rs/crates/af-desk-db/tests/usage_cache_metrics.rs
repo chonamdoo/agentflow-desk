@@ -569,3 +569,286 @@ fn memory_path_usage_reads_use_the_main_conn() {
     record_two_usage_rows(&db);
     assert_usage_reads_see_two_rows(&db);
 }
+
+#[test]
+fn usage_report_preserves_account_daily_dates_and_avoids_double_counting() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO provider_accounts (
+                id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+                vault_secret_ref, endpoint_url, enabled, priority, default_model, default_effort,
+                created_at, updated_at, archived_at, auth_generation
+            ) VALUES (
+                'acc-work', 'claude', 'Work Old', 'subscription_cli', 'isolated_dir', '/tmp/work',
+                NULL, NULL, 1, 0, NULL, NULL,
+                '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, 1
+            )",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO provider_accounts (
+                id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+                vault_secret_ref, endpoint_url, enabled, priority, default_model, default_effort,
+                created_at, updated_at, archived_at, auth_generation
+            ) VALUES (
+                'acc-acme-1', 'acme-future', 'Acme Primary', 'subscription_cli', 'isolated_dir', '/tmp/acme',
+                NULL, NULL, 1, 0, NULL, NULL,
+                '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL, 1
+            )",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed accounts");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-work".to_string(),
+        turn_id: "t-1".to_string(),
+        thread_id: "th-1".to_string(),
+        provider: "claude".to_string(),
+        account_id: Some("acc-work".to_string()),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        input_tokens: 1_000,
+        output_tokens: 200,
+        cache_read_tokens: 300,
+        cache_write_tokens: 100,
+        cache_write_5m_tokens: Some(100),
+        cache_write_1h_tokens: Some(40),
+        ts: Some("2026-12-01T14:59:59Z".to_string()),
+        ..Default::default()
+    })
+    .expect("record work day 1");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-work".to_string(),
+        turn_id: "t-1".to_string(),
+        thread_id: "th-1".to_string(),
+        provider: "CLAUDE".to_string(),
+        account_id: Some("acc-work".to_string()),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        input_tokens: 1_000,
+        output_tokens: 200,
+        cache_read_tokens: 300,
+        cache_write_tokens: 100,
+        cache_write_5m_tokens: Some(100),
+        cache_write_1h_tokens: Some(40),
+        ts: Some("2026-12-01T14:59:59Z".to_string()),
+        ..Default::default()
+    })
+    .expect("replay work day 1");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-work".to_string(),
+        turn_id: "t-2".to_string(),
+        thread_id: "th-1".to_string(),
+        provider: "claude-code".to_string(),
+        account_id: Some("acc-work".to_string()),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        input_tokens: 400,
+        output_tokens: 100,
+        ts: Some("2026-12-01T15:00:00Z".to_string()),
+        ..Default::default()
+    })
+    .expect("record work day 2 alias");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-host".to_string(),
+        turn_id: "t-h1".to_string(),
+        thread_id: "th-h1".to_string(),
+        provider: "codex".to_string(),
+        account_id: None,
+        model: "gpt-5.4".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        input_tokens: 500,
+        output_tokens: 100,
+        reported_cost_usd: Some(0.0),
+        ts: Some("2026-12-02T01:00:00+09:00".to_string()),
+        ..Default::default()
+    })
+    .expect("record host codex");
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-acme".to_string(),
+        turn_id: "t-a1".to_string(),
+        thread_id: "th-a1".to_string(),
+        provider: "acme-future".to_string(),
+        account_id: Some("acc-acme-1".to_string()),
+        model: "acme-v1".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        input_tokens: 200,
+        output_tokens: 50,
+        ts: Some("2026-12-02T02:00:00Z".to_string()),
+        ..Default::default()
+    })
+    .expect("record future provider");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE provider_accounts SET label = 'Work Renamed' WHERE id = 'acc-work'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("rename account label");
+
+    let report = db
+        .usage_report_with_filters(
+            "2026-12-01",
+            "2026-12-02",
+            540,
+            UsageReportFilters::default(),
+        )
+        .expect("kst report");
+
+    assert_eq!(report.by_provider.len(), 3);
+    assert!(report.by_provider.iter().any(|b| b.key == "claude"));
+    assert!(report.by_provider.iter().any(|b| b.key == "codex"));
+    assert!(report.by_provider.iter().any(|b| b.key == "acme-future"));
+
+    let work_acc = report
+        .by_account
+        .iter()
+        .find(|b| b.provider == "claude" && b.account_id == "acc-work")
+        .expect("work account");
+    assert_eq!(work_acc.label, "Work Renamed");
+    assert_eq!(work_acc.account_source.as_deref(), Some("account"));
+    assert_eq!(work_acc.totals.turns, 2);
+    assert_eq!(work_acc.totals.input_tokens, 1_400);
+    assert_eq!(work_acc.totals.output_tokens, 300);
+    assert_eq!(work_acc.totals.cache_read_tokens, 300);
+    assert_eq!(work_acc.totals.cache_write_tokens, 100);
+    assert_eq!(work_acc.totals.total_tokens, 2_100);
+
+    let host_acc = report
+        .by_account
+        .iter()
+        .find(|b| b.provider == "codex" && b.account_id == "default:codex")
+        .expect("host codex account");
+    assert_eq!(host_acc.account_source.as_deref(), Some("host"));
+    assert_eq!(host_acc.totals.turns, 1);
+
+    let acme_acc = report
+        .by_account
+        .iter()
+        .find(|b| b.provider == "acme-future" && b.account_id == "acc-acme-1")
+        .expect("acme account");
+    assert_eq!(acme_acc.account_source.as_deref(), Some("account"));
+    assert_eq!(acme_acc.totals.cost_status, "unknown");
+    assert_eq!(acme_acc.totals.resolved_cost_usd, None);
+
+    let sum_accounts: i64 = report
+        .by_account
+        .iter()
+        .map(|b| b.totals.total_tokens)
+        .sum();
+    let sum_daily_accounts: i64 = report
+        .daily_by_account
+        .iter()
+        .map(|r| r.totals.total_tokens)
+        .sum();
+    let sum_providers: i64 = report
+        .by_provider
+        .iter()
+        .map(|b| b.totals.total_tokens)
+        .sum();
+    let sum_days: i64 = report.by_day.iter().map(|b| b.totals.total_tokens).sum();
+    assert_eq!(sum_accounts, report.totals.total_tokens);
+    assert_eq!(sum_daily_accounts, report.totals.total_tokens);
+    assert_eq!(sum_providers, report.totals.total_tokens);
+    assert_eq!(sum_days, report.totals.total_tokens);
+
+    let work_d1 = report
+        .daily_by_account
+        .iter()
+        .find(|r| r.date == "2026-12-01" && r.account_id == "acc-work")
+        .expect("work day 1");
+    assert_eq!(work_d1.totals.total_tokens, 1_600);
+    let work_d2 = report
+        .daily_by_account
+        .iter()
+        .find(|r| r.date == "2026-12-02" && r.account_id == "acc-work")
+        .expect("work day 2");
+    assert_eq!(work_d2.totals.total_tokens, 500);
+
+    let account_series = report.series.get("account").expect("account series");
+    for s in account_series {
+        let sum_daily: i64 = s.daily_tokens.iter().sum();
+        assert_eq!(sum_daily, s.tokens, "series mismatch for {}", s.key);
+    }
+
+    let filtered = db
+        .usage_report_with_filters(
+            "2026-12-01",
+            "2026-12-02",
+            540,
+            UsageReportFilters {
+                account_id: Some("acc-work"),
+                ..Default::default()
+            },
+        )
+        .expect("filtered report");
+    assert_eq!(filtered.query.account_id.as_deref(), Some("acc-work"));
+    assert_eq!(filtered.totals.total_tokens, 2_100);
+    assert_eq!(filtered.by_account.len(), 1);
+    assert_eq!(
+        filtered.top_sessions[0].account_id.as_deref(),
+        Some("acc-work")
+    );
+
+    let cw_cost_details = af_desk_db::read::resolve_turn_cost_details(
+        &af_desk_db::read::TurnCostInput {
+            provider: "claude",
+            model: "claude-sonnet-5-5",
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 100,
+            cache_write_5m_tokens: 100,
+            cache_write_1h_tokens: 40,
+            reasoning_tokens: 0,
+            reported_cost_usd: None,
+        },
+        &[],
+    );
+    let cw_cost_expected = af_desk_db::read::resolve_turn_cost_details(
+        &af_desk_db::read::TurnCostInput {
+            provider: "claude",
+            model: "claude-sonnet-5-5",
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 100,
+            cache_write_5m_tokens: 60,
+            cache_write_1h_tokens: 40,
+            reasoning_tokens: 0,
+            reported_cost_usd: None,
+        },
+        &[],
+    );
+    assert_eq!(cw_cost_details, cw_cost_expected);
+
+    let rfc_report = db
+        .usage_report_with_filters(
+            "2026-12-02T00:00:00+09:00",
+            "2026-12-02T02:00:00+09:00",
+            0,
+            UsageReportFilters::default(),
+        )
+        .expect("rfc3339 offset report");
+    assert_eq!(rfc_report.days, vec!["2026-12-01".to_string()]);
+    let provider_series = rfc_report.series.get("provider").expect("provider series");
+    for s in provider_series {
+        let sum_daily: i64 = s.daily_tokens.iter().sum();
+        assert_eq!(sum_daily, s.tokens, "rfc3339 drop for {}", s.key);
+    }
+    assert_eq!(rfc_report.totals.total_tokens, 1_100);
+}

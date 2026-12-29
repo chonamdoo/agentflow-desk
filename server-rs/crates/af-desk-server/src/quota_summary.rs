@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use af_desk_db::{DeskDb, RateLimitWindowRecord};
-use af_protocol::{LimitingWindowSummary, RateLimitObservationSource, normalize_provider_key};
+use af_protocol::{
+    LimitingWindowSummary, QuotaOrigin, QuotaScope, RateLimitObservationSource,
+    normalize_provider_key,
+};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
@@ -35,11 +38,28 @@ pub struct EnrichedRateLimitWindow {
     #[serde(flatten)]
     pub window: RateLimitWindowRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_generation: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_source: Option<RateLimitObservationSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_origin: Option<QuotaOrigin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_scope: Option<QuotaScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_pool_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_is_zero: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowAccountQuotaMeta {
+    pub scope: QuotaScope,
+    pub shared_pool_id: Option<String>,
+    pub shared_pool: bool,
 }
 
 pub(crate) fn parse_observation_source(raw: &str) -> Option<RateLimitObservationSource> {
@@ -131,7 +151,11 @@ pub fn load_active_window_meta_and_generations(
                 Some((acc_provider, acc_gen, archived)) => {
                     !*archived && *acc_provider == norm_provider && *acc_gen == auth_generation
                 }
-                None => auth_generation == 0 && account_id == format!("default:{norm_provider}"),
+                None => {
+                    auth_generation == 0
+                        && (account_id == format!("default:{norm_provider}")
+                            || account_id == format!("host:{norm_provider}"))
+                }
             };
             if !active {
                 continue;
@@ -179,14 +203,78 @@ pub(crate) fn window_meta_lookup<'a>(
     meta.get(&key)
 }
 
+pub fn classify_window_quota_origin(
+    window: &RateLimitWindowRecord,
+    meta: Option<&WindowScopeMeta>,
+    account_meta: Option<&WindowAccountQuotaMeta>,
+    now: DateTime<Utc>,
+) -> (QuotaOrigin, QuotaScope, Option<String>, Option<bool>) {
+    let scope = account_meta.map(|m| m.scope).unwrap_or(QuotaScope::Account);
+    let shared_pool_id = account_meta.and_then(|m| m.shared_pool_id.clone());
+    let is_shared = account_meta.is_some_and(|m| m.shared_pool);
+    let source = meta.map(|m| m.observation_source);
+    let verified = matches!(
+        source,
+        Some(RateLimitObservationSource::OfficialCli | RateLimitObservationSource::RateLimitHeader)
+    );
+    let reset_elapsed = window
+        .resets_at
+        .as_deref()
+        .and_then(parse_rfc3339_utc)
+        .is_some_and(|dt| dt <= now);
+    let is_expired = window.status.eq_ignore_ascii_case("expired") || reset_elapsed;
+    let is_stale = window.stale || window.status.eq_ignore_ascii_case("stale");
+    let valid_remaining = window
+        .used_percent
+        .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+        .map(|used| normalize_zero(100.0 - used));
+    let remaining_is_zero = if verified && !is_expired && !is_stale {
+        valid_remaining.map(|rem| rem == 0.0)
+    } else {
+        None
+    };
+    let origin = if is_shared {
+        QuotaOrigin::Shared
+    } else if !verified {
+        QuotaOrigin::Unknown
+    } else if is_expired || is_stale {
+        QuotaOrigin::Stale
+    } else if remaining_is_zero == Some(true) {
+        QuotaOrigin::Zero
+    } else if valid_remaining.is_some() {
+        QuotaOrigin::Measured
+    } else {
+        QuotaOrigin::Unknown
+    };
+    (origin, scope, shared_pool_id, remaining_is_zero)
+}
+
 pub fn enrich_windows(
     windows: Vec<RateLimitWindowRecord>,
     meta: &HashMap<(String, String, String), WindowScopeMeta>,
 ) -> Vec<EnrichedRateLimitWindow> {
+    enrich_windows_with_origin(windows, meta, None, &HashMap::new())
+}
+
+pub fn enrich_windows_with_origin(
+    windows: Vec<RateLimitWindowRecord>,
+    meta: &HashMap<(String, String, String), WindowScopeMeta>,
+    host_id: Option<&str>,
+    account_meta: &HashMap<(String, String), WindowAccountQuotaMeta>,
+) -> Vec<EnrichedRateLimitWindow> {
+    let now = Utc::now();
+    let owned_host_id = host_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     windows
         .into_iter()
         .map(|window| {
             let entry = window_meta_lookup(meta, &window);
+            let norm_provider = normalize_provider_key(&window.provider);
+            let acct_meta = account_meta.get(&(norm_provider, window.account_id.clone()));
+            let (quota_origin, quota_scope, shared_pool_id, remaining_is_zero) =
+                classify_window_quota_origin(&window, entry, acct_meta, now);
             let model_scope = af_protocol::providers::provider_window_model_scope(
                 &window.provider,
                 &window.window_id,
@@ -195,8 +283,13 @@ pub fn enrich_windows(
             EnrichedRateLimitWindow {
                 model_scope,
                 window,
+                host_id: owned_host_id.clone(),
                 auth_generation: entry.map(|m| m.auth_generation),
                 observation_source: entry.map(|m| m.observation_source),
+                quota_origin: Some(quota_origin),
+                quota_scope: Some(quota_scope),
+                shared_pool_id,
+                remaining_is_zero,
             }
         })
         .collect()
