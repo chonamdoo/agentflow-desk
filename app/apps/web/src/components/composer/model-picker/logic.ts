@@ -226,10 +226,13 @@ export function chooseModel(
   current: ModelChoice,
   provider: ProviderInfo,
   model: ModelInfo,
+  normalizeProvider: (id: string) => string = (id) => id.trim().toLowerCase(),
 ): ModelChoice {
   const levels = effortLevels(provider, model);
+  const sameProvider = normalizeProvider(current.provider) === normalizeProvider(provider.id);
   return {
     provider: provider.id,
+    ...(sameProvider && current.accountId !== undefined ? { accountId: current.accountId } : {}),
     model: model.id,
     effort: clampEffort(levels, current.effort, model.defaultEffort),
     serviceTier: clampServiceTier(speedTiers(model), current.serviceTier),
