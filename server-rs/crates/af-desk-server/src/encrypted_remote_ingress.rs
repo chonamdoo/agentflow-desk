@@ -2760,7 +2760,11 @@ impl EncryptedRemoteSessionHub {
                 } => RemoteIngressError::DeviceNotFound,
                 other => RemoteIngressError::HandshakeFailed(other.to_string()),
             })?;
-        let hub_report = if self.registry.get(device_id).is_some() {
+        let hub_report = if self
+            .registry
+            .get(device_id)
+            .is_some_and(|rec| rec.revoked_at_ms.is_none())
+        {
             self.revoke_device(device_id, revoked_at_ms)?
         } else {
             DeviceRevocationReport {
@@ -2787,6 +2791,11 @@ impl EncryptedRemoteSessionHub {
         input: af_desk_db::remote_trust::UpdateRemoteDevicePermissionsInput<'_>,
     ) -> Result<(af_desk_db::remote_trust::RemoteDevicePermissionRow, usize), RemoteIngressError>
     {
+        if input.host_id != self.config.host_id {
+            return Err(RemoteIngressError::HandshakeFailed(
+                "host_id_mismatch".to_owned(),
+            ));
+        }
         let device_id = input.device_id.to_owned();
         let now_ms = input.now_ms;
         let (row, invalidated) =
@@ -2802,7 +2811,8 @@ impl EncryptedRemoteSessionHub {
                     } => RemoteIngressError::DeviceRevoked,
                     other => RemoteIngressError::HandshakeFailed(other.to_string()),
                 })?;
-        self.hydrate_from_durable_store(db, now_ms)?;
+        self.device_permission_epochs
+            .insert(device_id.clone(), row.permission_epoch);
         let stale_cids: Vec<String> = self
             .sessions
             .iter()
@@ -2833,6 +2843,7 @@ impl EncryptedRemoteSessionHub {
                 }
             }
         }
+        self.hydrate_from_durable_store(db, now_ms)?;
         Ok((row, invalidated))
     }
 
@@ -2905,6 +2916,9 @@ impl EncryptedRemoteSessionHub {
         ),
         RemoteIngressError,
     > {
+        if !self.config.enabled {
+            return Err(RemoteIngressError::Disabled);
+        }
         let host = db
             .get_remote_host_identity(&self.config.host_id)
             .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?
@@ -2939,19 +2953,15 @@ impl EncryptedRemoteSessionHub {
             now_ms,
         )
         .map_err(|err| RemoteIngressError::HandshakeFailed(format!("{err:?}")))?;
-        let plan_row = db
-            .record_remote_approved_plan(&self.config.host_id, plan, now_ms)
-            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
-        let lease_row = db
-            .issue_remote_work_lease(
-                &self.config.host_id,
-                lease,
-                expected_project_id,
-                session_id,
-                now_ms,
-            )
-            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
-        Ok((plan_row, lease_row))
+        db.record_remote_approved_plan_and_issue_lease(
+            &self.config.host_id,
+            plan,
+            lease,
+            expected_project_id,
+            session_id,
+            now_ms,
+        )
+        .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))
     }
 
     pub fn disconnect_transport(
@@ -5729,6 +5739,71 @@ mod tests {
                 now_ms + 50,
             )
             .unwrap();
+
+        let mut plan_rollback = plan.clone();
+        plan_rollback.plan_id = "plan-r2-rollback".to_owned();
+        let ptx_rb = owner_approved_plan_signing_transcript(&plan_rollback).unwrap();
+        plan_rollback.signature = RedactedBytes(owner_identity.sign(&ptx_rb).unwrap().to_vec());
+        let mut lease_rollback = lease.clone();
+        lease_rollback.lease_id = "lease-r2-rollback".to_owned();
+        lease_rollback.plan_id = "plan-r2-rollback".to_owned();
+        lease_rollback.slice_id = "slice-r2-rollback".to_owned();
+        let ltx_rb = worker_task_lease_signing_transcript(&lease_rollback).unwrap();
+        lease_rollback.pm_host_signature =
+            RedactedBytes(host_identity.sign(&ltx_rb).unwrap().to_vec());
+        let disabled_hub = EncryptedRemoteSessionHub::disabled(host_id, 1).unwrap();
+        assert!(matches!(
+            disabled_hub.record_approved_plan_and_issue_lease_verified(
+                &db,
+                &plan_rollback,
+                &lease_rollback,
+                "proj-r2",
+                "sess-r2",
+                now_ms + 50,
+            ),
+            Err(RemoteIngressError::Disabled)
+        ));
+        assert!(
+            hub.record_approved_plan_and_issue_lease_verified(
+                &db,
+                &plan_rollback,
+                &lease_rollback,
+                "proj-r2",
+                "sess-missing",
+                now_ms + 50,
+            )
+            .is_err()
+        );
+        assert!(
+            db.get_remote_approved_plan(host_id, "plan-r2-rollback")
+                .unwrap()
+                .is_none()
+        );
+
+        let rev_repeat = hub
+            .revoke_device_durable(&db, "dev-qa-r2", "owner-local", now_ms + 60)
+            .unwrap();
+        assert_eq!(rev_repeat.0.new_device_key_epoch, 2);
+        assert_eq!(rev_repeat.1.invalidation.new_device_key_epoch, 2);
+
+        let wrong_host_update = hub.update_device_permissions_durable(
+            &db,
+            UpdateRemoteDevicePermissionsInput {
+                host_id: "host-other",
+                device_id: "dev-owner-r2",
+                permission_scope: REMOTE_SCOPE_MOBILE_READONLY,
+                allowed_project_ids: &["proj-r2".to_owned()],
+                project_scope_restricted: true,
+                can_approve_enrollments: false,
+                actor: "owner-local",
+                now_ms: now_ms + 70,
+            },
+        );
+        assert!(matches!(
+            wrong_host_update,
+            Err(RemoteIngressError::HandshakeFailed(ref code)) if code == "host_id_mismatch"
+        ));
+        assert!(hub.verify_session_trust(&session, now_ms + 80).is_ok());
 
         let (updated, _) = hub
             .update_device_permissions_durable(

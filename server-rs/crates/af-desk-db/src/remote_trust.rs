@@ -161,6 +161,25 @@ impl DeskDb {
         AccessDb(&self.handle).record_remote_approved_plan(host_id, plan, now_ms)
     }
 
+    pub fn record_remote_approved_plan_and_issue_lease(
+        &self,
+        host_id: &str,
+        plan: &OwnerApprovedPlan,
+        lease: &WorkerTaskLease,
+        expected_project_id: &str,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<(RemoteApprovedPlanRow, RemoteWorkLeaseRow), crate::DbError> {
+        AccessDb(&self.handle).record_remote_approved_plan_and_issue_lease(
+            host_id,
+            plan,
+            lease,
+            expected_project_id,
+            session_id,
+            now_ms,
+        )
+    }
+
     pub fn revoke_remote_approved_plan(
         &self,
         host_id: &str,
