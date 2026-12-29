@@ -211,6 +211,68 @@ final class BotScheduleCalendarRealServerTests: XCTestCase {
             XCTAssertEqual(updatedInterval.scheduleMode, "interval")
             XCTAssertEqual(updatedInterval.title, "주기 작업(제목 수정)")
             XCTAssertTrue(updatedInterval.isPaused)
+
+            try await Self.post(server, "/api/bots/bot-sched-a/routines", [
+                "routineId": "rt-string-days",
+                "title": "문자열 요일 주간 일정",
+                "promptMd": "주간 점검",
+                "scheduleMode": "weekly",
+                "daysOfWeek": ["mon", "wed", "fri"],
+                "timeOfDay": "09:15",
+                "timezone": "Asia/Seoul",
+                "paused": true
+            ])
+            try await Self.post(server, "/api/bots/bot-sched-a/routines", [
+                "routineId": "rt-mac-monthly",
+                "title": "월 15일 보고",
+                "promptMd": "월간 보고서",
+                "scheduleMode": "monthly",
+                "cron": "30 8 15 * *",
+                "timezone": "UTC+05:30",
+                "paused": true
+            ])
+            let calCompat = try await repo.fetchScheduleCalendar(tzOffsetMinutes: 540)
+            let stringDaysRoutine = try XCTUnwrap(calCompat.routines.first { $0.routineId == "bot-sched-a:rt-string-days" })
+            XCTAssertEqual(stringDaysRoutine.daysOfWeek, [1, 3, 5])
+
+            let macMonthly = try XCTUnwrap(calCompat.routines.first { $0.routineId == "bot-sched-a:rt-mac-monthly" })
+            var macMonthlyDraft = ScheduleDraftInput.from(routine: macMonthly, fallbackTimezone: "")
+            XCTAssertEqual(macMonthlyDraft.timeOfDay, "08:30")
+            XCTAssertEqual(macMonthlyDraft.dayOfMonth, 15)
+            XCTAssertEqual(macMonthlyDraft.timezone, "UTC+05:30")
+            macMonthlyDraft.title = "월 15일 보고(제목만 수정)"
+            let macMonthlyUpdated = try await repo.updateBotRoutine(
+                botId: "bot-sched-a",
+                routineId: macMonthly.routineId,
+                spec: macMonthlyDraft.makeWriteSpec(
+                    paused: nil,
+                    omitScheduleFields: true,
+                    omitTimezone: true,
+                    omitDeepDrill: true
+                )
+            )
+            XCTAssertEqual(macMonthlyUpdated.title, "월 15일 보고(제목만 수정)")
+            XCTAssertEqual(macMonthlyUpdated.botId, "bot-sched-a")
+            XCTAssertEqual(macMonthlyUpdated.scheduleMode, "monthly")
+            XCTAssertEqual(macMonthlyUpdated.cron, "30 8 15 * *")
+            XCTAssertEqual(macMonthlyUpdated.timezone, "UTC+05:30")
+            XCTAssertTrue(macMonthlyUpdated.isPaused)
+
+            try await Self.post(server, "/api/bots/bot-sched-a/routines", [
+                "routineId": "rt-dow-step",
+                "title": "요일 간격 테스트",
+                "promptMd": "간격 점검",
+                "scheduleMode": "custom",
+                "cron": "0 9 * * 5/2",
+                "timezone": "Asia/Seoul",
+                "paused": false
+            ])
+            var kst = Calendar(identifier: .gregorian)
+            kst.timeZone = TimeZone(secondsFromGMT: 540 * 60)!
+            let nextWeek = ScheduleCalendarWindow(range: .week, containing: Date(), calendar: kst).shifted(by: 1, calendar: kst)
+            let calStep = try await repo.fetchScheduleCalendar(tzOffsetMinutes: 540, startMs: nextWeek.startMs, endMs: nextWeek.endMs)
+            let stepWeekdays = Set(calStep.occurrences.filter { $0.routineId == "bot-sched-a:rt-dow-step" }.map { kst.component(.weekday, from: $0.scheduledAt) })
+            XCTAssertEqual(stepWeekdays, [1, 6])
         } catch {
             caught = error
         }

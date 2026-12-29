@@ -499,6 +499,8 @@ final class BotParityTests: XCTestCase {
                       "botId": "bot-1",
                       "botName": "딥 드릴 봇",
                       "title": "단일 패스 점검",
+                      "scheduleMode": "weekly",
+                      "daysOfWeek": ["mon", "wed", "FRI", 7, "화"],
                       "deepDrill": false,
                       "botExecutionMode": "rewrite_and_execute",
                       "paused": false
@@ -558,8 +560,14 @@ final class BotParityTests: XCTestCase {
             if url.path == "/api/bots/bot-1/routines/bot-1:rt-new" && request.httpMethod == "PATCH" {
                 let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
                 XCTAssertNil(body["paused"])
+                XCTAssertNil(body["scheduleMode"])
+                XCTAssertNil(body["timeOfDay"])
+                XCTAssertNil(body["daysOfWeek"])
+                XCTAssertNil(body["dayOfMonth"])
+                XCTAssertNil(body["cron"])
+                XCTAssertNil(body["timezone"])
+                XCTAssertNil(body["deepDrill"])
                 XCTAssertEqual(body["title"] as? String, "업스트림 기능 비교 수정")
-                XCTAssertEqual(body["timezone"] as? String, "UTC")
                 let json = """
                 {
                   "routineId": "bot-1:rt-new",
@@ -598,6 +606,7 @@ final class BotParityTests: XCTestCase {
         XCTAssertEqual(cal.routines.count, 2)
         XCTAssertEqual(cal.routines.first?.deepDrill, true)
         XCTAssertEqual(cal.routines.last?.deepDrill, false)
+        XCTAssertEqual(cal.routines.last?.daysOfWeek, [0, 1, 2, 3, 5])
         XCTAssertEqual(cal.upcoming.count, 1)
         XCTAssertNil(cal.calendarOccurrences)
         XCTAssertEqual(cal.upcomingRows, cal.upcoming)
@@ -630,7 +639,10 @@ final class BotParityTests: XCTestCase {
                 cron: parsed.cron,
                 timezone: "UTC",
                 deepDrill: true,
-                paused: nil
+                paused: nil,
+                omitScheduleFields: true,
+                omitTimezone: true,
+                omitDeepDrill: true
             )
         )
         XCTAssertTrue(updated.isPaused)

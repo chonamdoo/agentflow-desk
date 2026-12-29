@@ -672,6 +672,7 @@ public struct BotLiveRunView: View {
     private let onDeleteBot: (() -> Void)?
     private let onToggleRoutine: ((String, Bool) -> Void)?
     private let onOpenSchedules: (() -> Void)?
+    private let onOpenScheduleDetail: ((String) -> Void)?
     private let onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)?
     private let onLoadScreenshot: ((String) async throws -> Data)?
     private let onResolveBrowserWall: ((String, String?, String) -> Void)?
@@ -818,6 +819,7 @@ public struct BotLiveRunView: View {
         onDeleteBot: (() -> Void)? = nil,
         onToggleRoutine: ((String, Bool) -> Void)? = nil,
         onOpenSchedules: (() -> Void)? = nil,
+        onOpenScheduleDetail: ((String) -> Void)? = nil,
         onCompleteHandoff: ((String, String, ApprovalResolution, String?) -> Void)? = nil,
         onLoadScreenshot: ((String) async throws -> Data)? = nil,
         onResolveBrowserWall: ((String, String?, String) -> Void)? = nil,
@@ -920,6 +922,7 @@ public struct BotLiveRunView: View {
         self.onDeleteBot = onDeleteBot
         self.onToggleRoutine = onToggleRoutine
         self.onOpenSchedules = onOpenSchedules
+        self.onOpenScheduleDetail = onOpenScheduleDetail
         self.onCompleteHandoff = onCompleteHandoff
         self.onLoadScreenshot = onLoadScreenshot
         self.onResolveBrowserWall = onResolveBrowserWall
@@ -2531,7 +2534,7 @@ public struct BotLiveRunView: View {
                         }
                     }
                     Spacer(minLength: 0)
-                    if onOpenSchedules != nil {
+                    if onOpenScheduleDetail != nil || onOpenSchedules != nil {
                         Image(systemName: "chevron.right")
                             .font(AgentFlowFont.xxxs.weight(.semibold))
                             .foregroundStyle(palette.fg3)
@@ -2540,7 +2543,14 @@ public struct BotLiveRunView: View {
                 .padding(AgentFlowSpace.u3)
                 .agentFlowCard()
 
-                if let onOpenSchedules {
+                if let onOpenScheduleDetail {
+                    Button {
+                        onOpenScheduleDetail(routine.routineId)
+                    } label: {
+                        row
+                    }
+                    .buttonStyle(TactileCardButtonStyle())
+                } else if let onOpenSchedules {
                     Button(action: onOpenSchedules) {
                         row
                     }

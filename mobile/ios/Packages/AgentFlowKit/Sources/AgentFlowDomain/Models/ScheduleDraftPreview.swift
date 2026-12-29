@@ -22,7 +22,7 @@ public enum SchedulePreviewError: Error, Equatable, Sendable {
     public var messageKo: String {
         switch self {
         case .invalidTimezone:
-            return "올바른 시간대를 선택해 주세요."
+            return "서버에서 지원하는 시간대 또는 UTC±HH:MM 형식을 선택해 주세요."
         case .invalidTimeOfDay:
             return "실행 시각은 HH:MM 형식(00:00~23:59)으로 입력해 주세요."
         case .invalidDayOfMonth:
@@ -76,7 +76,7 @@ public struct ScheduleDraftInput: Sendable, Equatable {
         botId: String = "",
         promptMd: String = "",
         scheduleMode: String = "daily",
-        timeOfDay: String = "22:00",
+        timeOfDay: String = "09:00",
         daysOfWeek: Set<Int> = [1],
         dayOfMonth: Int = 1,
         cron: String = "",
@@ -126,23 +126,35 @@ public struct ScheduleDraftInput: Sendable, Equatable {
             draft.timezone,
             fallback: fallbackTimezone
         )
-        let resolvedDom = draft.dayOfMonth.map { max(1, min(31, $0)) } ?? 1
-        let resolvedMode = normalizedMode(draft.scheduleMode, cron: draft.cron)
+        let cleanCron = draft.cron?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedDom = draft.dayOfMonth.flatMap { (1...31).contains($0) ? $0 : nil }
+            ?? SchedulePreviewCalculator.parseCronFixedDayOfMonth(cleanCron)
+            ?? 1
+        let resolvedMode = normalizedMode(draft.scheduleMode, cron: cleanCron)
         let resolvedDays: Set<Int>
         if resolvedMode == "weekly" && validDays.isEmpty {
             resolvedDays = [1, 2, 3, 4, 5]
         } else {
             resolvedDays = validDays.isEmpty ? [1] : validDays
         }
+        let explicitTime = draft.timeOfDay?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTime: String
+        if let explicitTime, !explicitTime.isEmpty {
+            resolvedTime = explicitTime
+        } else if let cronTime = SchedulePreviewCalculator.parseCronFixedTime(cleanCron) {
+            resolvedTime = cronTime
+        } else {
+            resolvedTime = resolvedMode == "custom" ? "" : "09:00"
+        }
         return ScheduleDraftInput(
             title: draft.title,
             botId: botId,
             promptMd: draft.promptMd,
             scheduleMode: resolvedMode,
-            timeOfDay: draft.timeOfDay ?? "22:00",
+            timeOfDay: resolvedTime,
             daysOfWeek: resolvedDays,
             dayOfMonth: resolvedDom,
-            cron: draft.cron ?? "",
+            cron: cleanCron,
             timezone: resolvedTz,
             deepDrill: deepDrillOverride ?? draft.deepDrill
         )
@@ -150,16 +162,16 @@ public struct ScheduleDraftInput: Sendable, Equatable {
 
     public static func from(
         routine: BotRoutineSummary,
-        fallbackTimezone: String
+        fallbackTimezone: String = ""
     ) -> ScheduleDraftInput {
         let validDays = Set(routine.daysOfWeek.filter { (0...6).contains($0) })
-        let resolvedTz = SchedulePreviewCalculator.normalizedTimezone(
-            routine.timezone,
-            fallback: fallbackTimezone
-        )
-        let resolvedDom = routine.dayOfMonth.map { max(1, min(31, $0)) } ?? 1
+        let rawTz = routine.timezone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedTz = rawTz.isEmpty ? fallbackTimezone.trimmingCharacters(in: .whitespacesAndNewlines) : rawTz
         let cleanCron = routine.cron?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        var resolvedMode = normalizedMode(routine.scheduleMode, cron: routine.cron)
+        let resolvedDom = routine.dayOfMonth.flatMap { (1...31).contains($0) ? $0 : nil }
+            ?? SchedulePreviewCalculator.parseCronFixedDayOfMonth(cleanCron)
+            ?? 1
+        var resolvedMode = normalizedMode(routine.scheduleMode, cron: cleanCron)
         let resolvedDays: Set<Int>
         if resolvedMode == "weekly" && validDays.isEmpty {
             if !cleanCron.isEmpty {
@@ -171,13 +183,21 @@ public struct ScheduleDraftInput: Sendable, Equatable {
         } else {
             resolvedDays = validDays.isEmpty ? [1] : validDays
         }
-        let defaultTime = resolvedMode == "custom" ? "" : "22:00"
+        let explicitTime = routine.timeOfDay?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTime: String
+        if let explicitTime, !explicitTime.isEmpty {
+            resolvedTime = explicitTime
+        } else if let cronTime = SchedulePreviewCalculator.parseCronFixedTime(cleanCron) {
+            resolvedTime = cronTime
+        } else {
+            resolvedTime = resolvedMode == "custom" ? "" : "09:00"
+        }
         return ScheduleDraftInput(
             title: routine.title ?? "",
             botId: routine.botId,
             promptMd: routine.promptMd ?? "",
             scheduleMode: resolvedMode,
-            timeOfDay: routine.timeOfDay ?? defaultTime,
+            timeOfDay: resolvedTime,
             daysOfWeek: resolvedDays,
             dayOfMonth: resolvedDom,
             cron: cleanCron,
@@ -203,8 +223,20 @@ public struct ScheduleDraftInput: Sendable, Equatable {
         let nextPrompt = hasExistingPrompt ? promptMd : mapped.promptMd
         let keepDeepDrill = preserveExistingContent || preserveDeepDrill || hasExistingTitle || hasExistingPrompt
         let nextDeepDrill = keepDeepDrill ? deepDrill : mapped.deepDrill
-        let hasParsedTz = !(parsed.timezone?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let nextTz = hasParsedTz ? mapped.timezone : timezone
+        let rawParsedTz = parsed.timezone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let currentOffset = SchedulePreviewCalculator.serverOffsetMinutes(for: timezone)
+        let parsedOffset = SchedulePreviewCalculator.serverOffsetMinutes(for: rawParsedTz)
+        let nextTz: String
+        if rawParsedTz.isEmpty {
+            nextTz = timezone
+        } else if !timezone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let currentOffset,
+                  let parsedOffset,
+                  currentOffset == parsedOffset {
+            nextTz = timezone
+        } else {
+            nextTz = mapped.timezone
+        }
         let merged = ScheduleDraftInput(
             title: nextTitle,
             botId: botId,
@@ -252,7 +284,12 @@ public struct ScheduleDraftInput: Sendable, Equatable {
         }
     }
 
-    public func makeWriteSpec(paused: Bool?) -> RoutineWriteSpec {
+    public func makeWriteSpec(
+        paused: Bool?,
+        omitScheduleFields: Bool = false,
+        omitTimezone: Bool = false,
+        omitDeepDrill: Bool = false
+    ) -> RoutineWriteSpec {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPrompt = promptMd.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanTime = timeOfDay.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -265,16 +302,23 @@ public struct ScheduleDraftInput: Sendable, Equatable {
             daysOfWeek: effectiveDaysOfWeek(),
             dayOfMonth: effectiveDayOfMonth(),
             cron: effectiveCron(),
-            timezone: cleanTz.isEmpty ? "Asia/Seoul" : cleanTz,
+            timezone: cleanTz,
             deepDrill: deepDrill,
-            paused: paused
+            paused: paused,
+            omitScheduleFields: omitScheduleFields,
+            omitTimezone: omitTimezone,
+            omitDeepDrill: omitDeepDrill
         )
     }
 
-    public func makePreservingWriteSpec(for routine: BotRoutineSummary, paused: Bool?) -> RoutineWriteSpec {
+    public func makePreservingWriteSpec(
+        for routine: BotRoutineSummary,
+        paused: Bool?,
+        omitDeepDrill: Bool = false
+    ) -> RoutineWriteSpec {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPrompt = promptMd.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedTz = SchedulePreviewCalculator.normalizedTimezone(routine.timezone, fallback: timezone)
+        let rawTz = routine.timezone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return RoutineWriteSpec(
             title: cleanTitle.isEmpty ? String(cleanPrompt.prefix(48)) : cleanTitle,
             promptMd: cleanPrompt.isEmpty ? cleanTitle : cleanPrompt,
@@ -283,9 +327,12 @@ public struct ScheduleDraftInput: Sendable, Equatable {
             daysOfWeek: routine.daysOfWeek.isEmpty ? nil : routine.daysOfWeek,
             dayOfMonth: routine.dayOfMonth,
             cron: routine.cron,
-            timezone: resolvedTz,
+            timezone: rawTz,
             deepDrill: deepDrill,
-            paused: paused
+            paused: paused,
+            omitScheduleFields: true,
+            omitTimezone: true,
+            omitDeepDrill: omitDeepDrill
         )
     }
 }
@@ -295,25 +342,115 @@ public enum SchedulePreviewCalculator {
         "Asia/Seoul",
         "Asia/Tokyo",
         "Asia/Singapore",
+        "Asia/Shanghai",
+        "Asia/Hong_Kong",
+        "Australia/Sydney",
         "UTC",
         "America/Los_Angeles",
+        "America/Denver",
+        "America/Chicago",
         "America/New_York",
         "Europe/London",
         "Europe/Berlin",
+        "Europe/Paris",
     ]
+
+    private static let serverNamedOffsets: [String: Int] = [
+        "asia/seoul": 540,
+        "asia/tokyo": 540,
+        "kst": 540,
+        "jst": 540,
+        "utc": 0,
+        "etc/utc": 0,
+        "gmt": 0,
+        "europe/london": 0,
+        "america/los_angeles": -480,
+        "pst": -480,
+        "america/denver": -420,
+        "mst": -420,
+        "america/chicago": -360,
+        "cst": -360,
+        "america/new_york": -300,
+        "est": -300,
+        "europe/berlin": 60,
+        "europe/paris": 60,
+        "cet": 60,
+        "asia/shanghai": 480,
+        "asia/singapore": 480,
+        "asia/hong_kong": 480,
+        "australia/sydney": 600,
+    ]
+
+    public static func parseUtcOffsetMinutes(_ raw: String) -> Int? {
+        var stripped = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["UTC", "utc", "GMT", "gmt"] {
+            if stripped.hasPrefix(prefix) {
+                stripped = String(stripped.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+        guard !stripped.isEmpty else { return nil }
+        let sign: Int
+        let rest: String
+        if stripped.hasPrefix("+") {
+            sign = 1
+            rest = String(stripped.dropFirst())
+        } else if stripped.hasPrefix("-") {
+            sign = -1
+            rest = String(stripped.dropFirst())
+        } else {
+            return nil
+        }
+        let parts = rest.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2,
+              let hours = Int(parts[0]),
+              let mins = parts.count == 2 ? Int(parts[1]) : 0,
+              (0...14).contains(hours),
+              (0...59).contains(mins) else {
+            return nil
+        }
+        let total = sign * (hours * 60 + mins)
+        return (-720...840).contains(total) ? total : nil
+    }
+
+    public static func serverOffsetMinutes(for raw: String?) -> Int? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let named = serverNamedOffsets[trimmed.lowercased()] {
+            return named
+        }
+        return parseUtcOffsetMinutes(trimmed)
+    }
+
+    public static func formatUtcOffset(_ offsetMinutes: Int) -> String {
+        let clamped = max(-720, min(840, offsetMinutes))
+        if clamped == 0 { return "UTC" }
+        let sign = clamped >= 0 ? "+" : "-"
+        let absVal = abs(clamped)
+        return String(format: "UTC%@%02d:%02d", sign, absVal / 60, absVal % 60)
+    }
+
+    public static func serverSupportedTimezone(for timeZone: TimeZone) -> String {
+        let id = timeZone.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if serverNamedOffsets[id.lowercased()] != nil {
+            return id
+        }
+        return formatUtcOffset(timeZone.secondsFromGMT() / 60)
+    }
 
     public static func normalizedTimezone(_ raw: String?, fallback: String) -> String {
         if let raw {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, TimeZone(identifier: trimmed) != nil {
+            if serverOffsetMinutes(for: trimmed) != nil {
                 return trimmed
             }
         }
         let fallbackTrimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !fallbackTrimmed.isEmpty, TimeZone(identifier: fallbackTrimmed) != nil {
+        if serverOffsetMinutes(for: fallbackTrimmed) != nil {
             return fallbackTrimmed
         }
-        return "Asia/Seoul"
+        return serverSupportedTimezone(for: .current)
     }
 
     public static func selectableTimezones(including candidates: [String?]) -> [String] {
@@ -321,7 +458,7 @@ public enum SchedulePreviewCalculator {
         for candidate in candidates + commonTimezones.map(Optional.some) {
             guard let raw = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !raw.isEmpty,
-                  TimeZone(identifier: raw) != nil,
+                  serverOffsetMinutes(for: raw) != nil,
                   !result.contains(raw) else {
                 continue
             }
@@ -331,9 +468,36 @@ public enum SchedulePreviewCalculator {
     }
 
     public static func tzOffsetMinutes(for timezoneIdentifier: String, at date: Date = Date()) -> Int {
+        if let fixed = serverOffsetMinutes(for: timezoneIdentifier) {
+            return fixed
+        }
         let tz = TimeZone(identifier: timezoneIdentifier.trimmingCharacters(in: .whitespacesAndNewlines))
             ?? .current
         return tz.secondsFromGMT(for: date) / 60
+    }
+
+    public static func parseCronFixedTime(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let fields = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: \.isWhitespace)
+        guard fields.count == 5,
+              let minute = Int(fields[0]),
+              let hour = Int(fields[1]),
+              (0...23).contains(hour),
+              (0...59).contains(minute) else {
+            return nil
+        }
+        return String(format: "%02d:%02d", hour, minute)
+    }
+
+    public static func parseCronFixedDayOfMonth(_ raw: String?) -> Int? {
+        guard let raw else { return nil }
+        let fields = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: \.isWhitespace)
+        guard fields.count == 5,
+              let dom = Int(fields[2]),
+              (1...31).contains(dom) else {
+            return nil
+        }
+        return dom
     }
 
     public static func parseTimeOfDay(_ raw: String) -> (hour: Int, minute: Int)? {
@@ -463,9 +627,10 @@ public enum SchedulePreviewCalculator {
                         count: count
                     )
                 }
+                let fallbackTime = routine.timeOfDay ?? parseCronFixedTime(cleanCron) ?? "09:00"
                 return nextRuns(
                     mode: "weekly",
-                    timeOfDay: routine.timeOfDay ?? "09:00",
+                    timeOfDay: fallbackTime,
                     daysOfWeek: [1, 2, 3, 4, 5],
                     dayOfMonth: nil,
                     customCron: "",
@@ -506,7 +671,8 @@ public enum SchedulePreviewCalculator {
             return .failure(.unsupportedPreviewMode(cleanMode))
         }
         let cleanTz = timezone.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanTz.isEmpty, let tz = TimeZone(identifier: cleanTz) else {
+        guard let offsetMins = serverOffsetMinutes(for: cleanTz),
+              let tz = TimeZone(secondsFromGMT: offsetMins * 60) else {
             return .failure(.invalidTimezone(timezone))
         }
         guard count > 0 else { return .success([]) }
@@ -602,11 +768,19 @@ public enum SchedulePreviewCalculator {
     }
 
     public static func formatRun(_ date: Date, timezone: String) -> String {
-        let tz = TimeZone(identifier: timezone.trimmingCharacters(in: .whitespacesAndNewlines)) ?? .current
+        let label = timezone.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tz: TimeZone
+        if let offsetMins = serverOffsetMinutes(for: label),
+           let fixed = TimeZone(secondsFromGMT: offsetMins * 60) {
+            tz = fixed
+        } else {
+            tz = .current
+        }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = tz
         let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
         let weekday = ScheduleCalendarWindow.weekdayLabel(of: date, calendar: calendar)
+        let displayLabel = label.isEmpty ? tz.identifier : label
         return String(
             format: "%04d-%02d-%02d (%@) %02d:%02d %@",
             parts.year ?? 0,
@@ -615,7 +789,7 @@ public enum SchedulePreviewCalculator {
             weekday,
             parts.hour ?? 0,
             parts.minute ?? 0,
-            tz.identifier
+            displayLabel
         )
     }
 
@@ -728,7 +902,7 @@ public enum SchedulePreviewCalculator {
             let upper: Int
             if base == "*" {
                 lower = range.lowerBound
-                upper = isDayOfWeek ? 6 : range.upperBound
+                upper = range.upperBound
             } else if base.contains("-") {
                 let bounds = base.split(separator: "-", omittingEmptySubsequences: false)
                 guard bounds.count == 2,
@@ -745,11 +919,7 @@ public enum SchedulePreviewCalculator {
                 guard let single = parseToken(base, kind: kind), range.contains(single) else { return nil }
                 if stepParts.count == 2 {
                     lower = single
-                    if isDayOfWeek {
-                        upper = single == 7 ? 7 : 6
-                    } else {
-                        upper = range.upperBound
-                    }
+                    upper = range.upperBound
                 } else {
                     lower = single
                     upper = single

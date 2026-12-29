@@ -949,13 +949,13 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 paused: spec.paused,
                 title: spec.title,
                 promptMd: spec.promptMd,
-                scheduleMode: spec.scheduleMode,
-                timeOfDay: spec.timeOfDay,
-                daysOfWeek: spec.daysOfWeek,
-                dayOfMonth: spec.dayOfMonth,
-                cron: spec.cron,
-                timezone: spec.timezone,
-                deepDrill: spec.deepDrill
+                scheduleMode: spec.omitScheduleFields ? nil : spec.scheduleMode,
+                timeOfDay: spec.omitScheduleFields ? nil : spec.timeOfDay,
+                daysOfWeek: spec.omitScheduleFields ? nil : spec.daysOfWeek,
+                dayOfMonth: spec.omitScheduleFields ? nil : spec.dayOfMonth,
+                cron: spec.omitScheduleFields ? nil : spec.cron,
+                timezone: spec.omitTimezone ? nil : spec.timezone,
+                deepDrill: spec.omitDeepDrill ? nil : spec.deepDrill
             ),
             bearerToken: token
         )

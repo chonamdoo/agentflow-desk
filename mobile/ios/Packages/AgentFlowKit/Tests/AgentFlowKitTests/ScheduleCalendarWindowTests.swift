@@ -149,13 +149,23 @@ final class ScheduleCalendarWindowTests: XCTestCase {
             for: "America/New_York",
             at: nyRuns[0]
         )
-        XCTAssertEqual(summerOffset, -240)
+        XCTAssertEqual(summerOffset, -300)
 
         let winter = utc.date(from: DateComponents(year: 2026, month: 12, day: 15, hour: 12, minute: 0))!
         XCTAssertEqual(
             SchedulePreviewCalculator.tzOffsetMinutes(for: "America/New_York", at: winter),
             -300
         )
+
+        XCTAssertEqual(
+            SchedulePreviewCalculator.serverSupportedTimezone(for: TimeZone(identifier: "Asia/Kolkata")!),
+            "UTC+05:30"
+        )
+        XCTAssertEqual(
+            SchedulePreviewCalculator.serverOffsetMinutes(for: "UTC+05:30"),
+            330
+        )
+        XCTAssertNil(SchedulePreviewCalculator.serverOffsetMinutes(for: "Asia/Kolkata"))
     }
 
     func testNextRunsPreviewRejectsInvalidInputs() {
@@ -300,7 +310,7 @@ final class ScheduleCalendarWindowTests: XCTestCase {
         XCTAssertEqual(cronDraft.cron, "30 9 * * 1,3,5")
 
         let anchor = date(2026, 12, 28, 0, 0)
-        let stepMonWedFri = try SchedulePreviewCalculator.nextRuns(
+        let stepMonWedFriSun = try SchedulePreviewCalculator.nextRuns(
             mode: "custom",
             timeOfDay: "",
             daysOfWeek: nil,
@@ -311,31 +321,31 @@ final class ScheduleCalendarWindowTests: XCTestCase {
             count: 4
         ).get()
         XCTAssertEqual(
-            stepMonWedFri.map { SchedulePreviewCalculator.formatRun($0, timezone: "Asia/Seoul") },
+            stepMonWedFriSun.map { SchedulePreviewCalculator.formatRun($0, timezone: "Asia/Seoul") },
             [
                 "2026-12-28 (월) 09:00 Asia/Seoul",
                 "2026-12-30 (수) 09:00 Asia/Seoul",
                 "2027-01-01 (금) 09:00 Asia/Seoul",
-                "2027-01-04 (월) 09:00 Asia/Seoul",
+                "2027-01-03 (일) 09:00 Asia/Seoul",
             ]
         )
 
-        let stepWedFri = try SchedulePreviewCalculator.nextRuns(
+        let stepFriSun = try SchedulePreviewCalculator.nextRuns(
             mode: "custom",
             timeOfDay: "",
             daysOfWeek: nil,
             dayOfMonth: nil,
-            customCron: "0 9 * * 3/2",
+            customCron: "0 9 * * 5/2",
             timezone: "Asia/Seoul",
-            from: anchor,
+            from: date(2027, 1, 1, 0, 0),
             count: 3
         ).get()
         XCTAssertEqual(
-            stepWedFri.map { SchedulePreviewCalculator.formatRun($0, timezone: "Asia/Seoul") },
+            stepFriSun.map { SchedulePreviewCalculator.formatRun($0, timezone: "Asia/Seoul") },
             [
-                "2026-12-30 (수) 09:00 Asia/Seoul",
                 "2027-01-01 (금) 09:00 Asia/Seoul",
-                "2027-01-06 (수) 09:00 Asia/Seoul",
+                "2027-01-03 (일) 09:00 Asia/Seoul",
+                "2027-01-08 (금) 09:00 Asia/Seoul",
             ]
         )
 
@@ -516,6 +526,57 @@ final class ScheduleCalendarWindowTests: XCTestCase {
         XCTAssertEqual(merged.scheduleMode, "weekdays")
         XCTAssertEqual(merged.timeOfDay, "09:00")
         XCTAssertEqual(merged.timezone, "America/New_York")
+
+        let tokyoDraft = ScheduleDraftInput(
+            title: "도쿄 일정",
+            botId: "bot-1",
+            promptMd: "아침 보고",
+            scheduleMode: "daily",
+            timeOfDay: "09:00",
+            timezone: "Asia/Tokyo",
+            deepDrill: false
+        )
+        let seoulParsed = ParsedScheduleDraft(
+            title: "기본 서울 라벨",
+            promptMd: "매일 오전 9시",
+            scheduleMode: "daily",
+            timeOfDay: "09:00",
+            cron: "0 9 * * *",
+            timezone: "Asia/Seoul",
+            deepDrill: false
+        )
+        let (tokyoMerged, _) = tokyoDraft.mergingNaturalLanguageDraft(
+            seoulParsed,
+            fallbackTimezone: "Asia/Tokyo",
+            preserveExistingContent: true,
+            preserveDeepDrill: true
+        )
+        XCTAssertEqual(tokyoMerged.timezone, "Asia/Tokyo")
+
+        let macMonthlyCronOnly = BotRoutineSummary(
+            routineId: "rt-mac-monthly",
+            botId: "bot-1",
+            title: "월간 보고",
+            promptMd: "보고서 작성",
+            state: "paused",
+            watchDisabled: true,
+            cron: "30 8 15 * *",
+            timeOfDay: nil,
+            timezone: "UTC+05:30",
+            scheduleMode: "monthly",
+            dayOfMonth: nil,
+            deepDrill: true
+        )
+        let monthlyDraft = ScheduleDraftInput.from(routine: macMonthlyCronOnly, fallbackTimezone: "")
+        XCTAssertEqual(monthlyDraft.timeOfDay, "08:30")
+        XCTAssertEqual(monthlyDraft.dayOfMonth, 15)
+        XCTAssertEqual(monthlyDraft.timezone, "UTC+05:30")
+        let preservingInterval = monthlyDraft.makePreservingWriteSpec(for: macMonthlyCronOnly, paused: nil, omitDeepDrill: true)
+        XCTAssertEqual(preservingInterval.timezone, "UTC+05:30")
+        XCTAssertTrue(preservingInterval.omitScheduleFields)
+        XCTAssertTrue(preservingInterval.omitTimezone)
+        XCTAssertTrue(preservingInterval.omitDeepDrill)
+        XCTAssertNil(preservingInterval.paused)
     }
 
     func testScheduleEmptyActionCopyReflectsDraftAndPausedCreation() {

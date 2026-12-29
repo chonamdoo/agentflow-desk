@@ -41,6 +41,8 @@ public struct SchedulesView: View {
     private let sessionScope: MobileScope?
     private let estopActive: Bool
     private let hostMode: HostMode?
+    private let initialRoutineId: String?
+    private let onConsumeInitialRoutineId: (() -> Void)?
     private let onOpenBot: (BotSummary) -> Void
 
     @State private var showsTimeBasis = false
@@ -70,6 +72,8 @@ public struct SchedulesView: View {
         sessionScope: MobileScope?,
         estopActive: Bool,
         hostMode: HostMode?,
+        initialRoutineId: String? = nil,
+        onConsumeInitialRoutineId: (() -> Void)? = nil,
         onOpenBot: @escaping (BotSummary) -> Void
     ) {
         self.botRepo = botRepo
@@ -77,6 +81,8 @@ public struct SchedulesView: View {
         self.sessionScope = sessionScope
         self.estopActive = estopActive
         self.hostMode = hostMode
+        self.initialRoutineId = initialRoutineId
+        self.onConsumeInitialRoutineId = onConsumeInitialRoutineId
         self.onOpenBot = onOpenBot
     }
 
@@ -85,10 +91,7 @@ public struct SchedulesView: View {
     }
 
     private var deviceTimezone: String {
-        SchedulePreviewCalculator.normalizedTimezone(
-            TimeZone.current.identifier,
-            fallback: "Asia/Seoul"
-        )
+        SchedulePreviewCalculator.serverSupportedTimezone(for: .current)
     }
 
     private var editFallbackTimezone: String {
@@ -319,7 +322,7 @@ public struct SchedulesView: View {
                     try await togglePaused(target)
                 },
                 onUpdate: { target, spec in
-                    let preservedSpec = RoutineWriteSpec(
+                    let forwardedSpec = RoutineWriteSpec(
                         title: spec.title,
                         promptMd: spec.promptMd,
                         scheduleMode: spec.scheduleMode,
@@ -329,12 +332,15 @@ public struct SchedulesView: View {
                         cron: spec.cron,
                         timezone: spec.timezone,
                         deepDrill: spec.deepDrill,
-                        paused: nil
+                        paused: nil,
+                        omitScheduleFields: spec.omitScheduleFields,
+                        omitTimezone: spec.omitTimezone,
+                        omitDeepDrill: spec.omitDeepDrill
                     )
                     _ = try await botRepo.updateBotRoutine(
                         botId: target.botId,
                         routineId: target.routineId,
-                        spec: preservedSpec
+                        spec: forwardedSpec
                     )
                     noticeMessage = "일정을 수정했습니다"
                     errorMessage = nil
@@ -553,6 +559,12 @@ public struct SchedulesView: View {
             snapshot = loaded
             hasLoadedSnapshot = true
             errorMessage = nil
+            if let initialRoutineId, !initialRoutineId.isEmpty {
+                if let matched = loaded.routines.first(where: { $0.routineId == initialRoutineId }) {
+                    selectedDetail = SelectedScheduleDetail(fallback: matched)
+                }
+                onConsumeInitialRoutineId?()
+            }
         } catch {
             guard !Task.isCancelled, loadGeneration == generation, requested.loadKey == calendarWindow.loadKey else { return }
             errorMessage = UserFacingCopy.errorMessageKo(error)
@@ -985,6 +997,7 @@ public struct RoutineEditorSheetView: View {
     private let bots: [BotSummary]
     private let lockBot: Bool
     private let initialRoutine: BotRoutineSummary?
+    private let initialDraftSnapshot: ScheduleDraftInput
     private let defaultTimezone: String
     private let canManage: Bool
     private let disabledReason: String?
@@ -1055,13 +1068,13 @@ public struct RoutineEditorSheetView: View {
 
         let fallbackTz = SchedulePreviewCalculator.normalizedTimezone(
             defaultTimezone,
-            fallback: TimeZone.current.identifier
+            fallback: SchedulePreviewCalculator.serverSupportedTimezone(for: .current)
         )
         let seed: ScheduleDraftInput
         if let initialDraft {
             seed = initialDraft
         } else if let initialRoutine {
-            seed = ScheduleDraftInput.from(routine: initialRoutine, fallbackTimezone: fallbackTz)
+            seed = ScheduleDraftInput.from(routine: initialRoutine, fallbackTimezone: "")
         } else {
             seed = ScheduleDraftInput(
                 botId: initialBotId,
@@ -1069,6 +1082,7 @@ public struct RoutineEditorSheetView: View {
                 deepDrill: true
             )
         }
+        self.initialDraftSnapshot = seed
         let resolvedBot = !seed.botId.isEmpty ? seed.botId : (!initialBotId.isEmpty ? initialBotId : (bots.first?.id ?? ""))
         _selectedBotId = State(initialValue: resolvedBot)
         _title = State(initialValue: seed.title)
@@ -1077,7 +1091,10 @@ public struct RoutineEditorSheetView: View {
         _dayOfMonth = State(initialValue: max(1, min(31, seed.dayOfMonth)))
         _timeOfDay = State(initialValue: seed.timeOfDay)
         _cron = State(initialValue: seed.cron)
-        _timezone = State(initialValue: SchedulePreviewCalculator.normalizedTimezone(seed.timezone, fallback: fallbackTz))
+        let initialTz = initialRoutine != nil
+            ? seed.timezone
+            : SchedulePreviewCalculator.normalizedTimezone(seed.timezone, fallback: fallbackTz)
+        _timezone = State(initialValue: initialTz)
         _deepDrill = State(initialValue: seed.deepDrill)
         _promptMd = State(initialValue: seed.promptMd)
     }
@@ -1098,9 +1115,23 @@ public struct RoutineEditorSheetView: View {
     }
 
     private var selectableTimezones: [String] {
-        SchedulePreviewCalculator.selectableTimezones(
-            including: [timezone, initialRoutine?.timezone, defaultTimezone, TimeZone.current.identifier]
+        var zones = SchedulePreviewCalculator.selectableTimezones(
+            including: [
+                timezone,
+                initialRoutine?.timezone,
+                defaultTimezone,
+                SchedulePreviewCalculator.serverSupportedTimezone(for: .current),
+            ]
         )
+        if initialRoutine != nil, initialDraftSnapshot.timezone.isEmpty, !zones.contains("") {
+            zones.insert("", at: 0)
+        }
+        return zones
+    }
+
+    private var previewTimezone: String {
+        let trimmed = timezone.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? defaultTimezone : trimmed
     }
 
     private var isPreservingUnsupportedMode: Bool {
@@ -1109,7 +1140,7 @@ public struct RoutineEditorSheetView: View {
 
     private var previewResult: Result<[Date], SchedulePreviewError> {
         if isPreservingUnsupportedMode, let initialRoutine {
-            return SchedulePreviewCalculator.nextRuns(for: initialRoutine, fallbackTimezone: timezone)
+            return SchedulePreviewCalculator.nextRuns(for: initialRoutine, fallbackTimezone: previewTimezone)
         }
         return SchedulePreviewCalculator.nextRuns(
             mode: scheduleMode,
@@ -1117,7 +1148,7 @@ public struct RoutineEditorSheetView: View {
             daysOfWeek: currentDraft.effectiveDaysOfWeek(),
             dayOfMonth: currentDraft.effectiveDayOfMonth(),
             customCron: cron,
-            timezone: timezone
+            timezone: previewTimezone
         )
     }
 
@@ -1224,7 +1255,7 @@ public struct RoutineEditorSheetView: View {
                         }
                         Picker("시간대", selection: $timezone) {
                             ForEach(selectableTimezones, id: \.self) { zone in
-                                Text(zone).tag(zone)
+                                Text(zone.isEmpty ? "미지정 (기존 유지)" : zone).tag(zone)
                             }
                         }
                         .accessibilityIdentifier("schedule-editor-timezone")
@@ -1240,7 +1271,7 @@ public struct RoutineEditorSheetView: View {
                 Section("다음 3회 미리보기") {
                     ScheduleNextRunsPreviewView(
                         heading: "예상 실행 시각",
-                        timezone: timezone,
+                        timezone: previewTimezone,
                         result: previewResult
                     )
                 }
@@ -1286,8 +1317,28 @@ public struct RoutineEditorSheetView: View {
                         saveError = nil
                         let resolvedPaused: Bool? = initialRoutine == nil ? true : nil
                         let spec: RoutineWriteSpec
-                        if isPreservingUnsupportedMode, let initialRoutine {
-                            spec = currentDraft.makePreservingWriteSpec(for: initialRoutine, paused: resolvedPaused)
+                        if let initialRoutine {
+                            let deepDrillChanged = currentDraft.deepDrill != initialDraftSnapshot.deepDrill
+                            if isPreservingUnsupportedMode {
+                                spec = currentDraft.makePreservingWriteSpec(
+                                    for: initialRoutine,
+                                    paused: resolvedPaused,
+                                    omitDeepDrill: !deepDrillChanged
+                                )
+                            } else {
+                                let scheduleChanged = currentDraft.scheduleMode != initialDraftSnapshot.scheduleMode
+                                    || currentDraft.timeOfDay != initialDraftSnapshot.timeOfDay
+                                    || currentDraft.daysOfWeek != initialDraftSnapshot.daysOfWeek
+                                    || currentDraft.dayOfMonth != initialDraftSnapshot.dayOfMonth
+                                    || currentDraft.cron != initialDraftSnapshot.cron
+                                let timezoneChanged = currentDraft.timezone != initialDraftSnapshot.timezone
+                                spec = currentDraft.makeWriteSpec(
+                                    paused: resolvedPaused,
+                                    omitScheduleFields: !scheduleChanged,
+                                    omitTimezone: !timezoneChanged,
+                                    omitDeepDrill: !deepDrillChanged
+                                )
+                            }
                         } else {
                             spec = currentDraft.makeWriteSpec(paused: resolvedPaused)
                         }
@@ -1317,11 +1368,11 @@ public struct RoutineEditorSheetView: View {
         nlNotice = nil
         defer { isParsingNL = false }
         do {
-            let offset = SchedulePreviewCalculator.tzOffsetMinutes(for: timezone)
+            let offset = SchedulePreviewCalculator.tzOffsetMinutes(for: previewTimezone)
             let parsed = try await parse(trimmed, offset)
             let (merged, preservedContent) = currentDraft.mergingNaturalLanguageDraft(
                 parsed,
-                fallbackTimezone: timezone,
+                fallbackTimezone: previewTimezone,
                 preserveExistingContent: initialRoutine != nil,
                 preserveDeepDrill: userToggledDeepDrill
             )
