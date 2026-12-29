@@ -27,6 +27,8 @@ pub enum SecureError {
     PermissionEpochMismatch,
     #[error("frame not permitted before authentication")]
     UnauthenticatedFrame,
+    #[error("protocol violation: {0}")]
+    ProtocolViolation(&'static str),
     #[error("identity signature verification failed")]
     SignatureInvalid,
     #[error("auth binding mismatch: {0}")]

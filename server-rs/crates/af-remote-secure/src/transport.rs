@@ -4,16 +4,19 @@ use af_protocol::{
     REMOTE_AEAD_TAG_LEN, REMOTE_CHALLENGE_LEN, REMOTE_HANDSHAKE_HASH_LEN, REMOTE_INNER_HEADER_LEN,
     REMOTE_NOISE_MAX_MESSAGE_BYTES, REMOTE_REKEY_AFTER_BYTES, REMOTE_REKEY_AFTER_MESSAGES,
     REMOTE_REKEY_AFTER_SECS, REMOTE_RELAY_RECORD_MAX_CIPHERTEXT_BYTES, REMOTE_SESSION_ID_LEN,
-    RemoteAuthOkPayload, RemoteAuthPayload, RemoteDirection, RemoteFrameKind, RemoteInnerFrame,
-    RemoteResumeOkPayload, RemoteResumePayload, RemoteRole,
+    REMOTE_TICKET_ID_LEN, REMOTE_X25519_KEY_LEN, RemoteAuthOkPayload, RemoteAuthPayload,
+    RemoteDirection, RemoteFrameKind, RemoteInnerFrame, RemoteResumeOkPayload, RemoteResumePayload,
+    RemoteRole,
 };
 use snow::TransportState;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::SecureError;
-use crate::handshake::{AuthVerifyParams, verify_auth_payload, verify_resume_signature};
-use crate::identity::PairedDeviceRecord;
+use crate::handshake::{
+    AuthVerifyParams, VerifiedNoiseHandshakeProof, verify_auth_payload, verify_resume_signature,
+};
+use crate::identity::{IdentityPublicKey, PairedDeviceRecord};
 use crate::resume::{
     ResumptionTicketIssuer, SequenceTracker, TicketScope, VerifiedResumptionTicket,
 };
@@ -58,6 +61,119 @@ impl TransportAad {
     }
 }
 
+#[derive(Debug)]
+pub struct VerifiedAuthOk {
+    payload: RemoteAuthOkPayload,
+    host_id: String,
+    host_key_epoch: u64,
+    host_identity_pubkey: IdentityPublicKey,
+    host_noise_pubkey: [u8; REMOTE_X25519_KEY_LEN],
+    handshake_hash: [u8; REMOTE_HANDSHAKE_HASH_LEN],
+    proof_seq: u64,
+}
+
+impl VerifiedAuthOk {
+    fn new(
+        payload: RemoteAuthOkPayload,
+        host_id: String,
+        host_key_epoch: u64,
+        host_identity_pubkey: IdentityPublicKey,
+        host_noise_pubkey: [u8; REMOTE_X25519_KEY_LEN],
+        handshake_hash: [u8; REMOTE_HANDSHAKE_HASH_LEN],
+        proof_seq: u64,
+    ) -> Self {
+        Self {
+            payload,
+            host_id,
+            host_key_epoch,
+            host_identity_pubkey,
+            host_noise_pubkey,
+            handshake_hash,
+            proof_seq,
+        }
+    }
+
+    pub const fn payload(&self) -> &RemoteAuthOkPayload {
+        &self.payload
+    }
+
+    pub fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
+    pub const fn host_key_epoch(&self) -> u64 {
+        self.host_key_epoch
+    }
+
+    pub const fn host_identity_pubkey(&self) -> &IdentityPublicKey {
+        &self.host_identity_pubkey
+    }
+
+    pub const fn host_noise_pubkey(&self) -> &[u8; REMOTE_X25519_KEY_LEN] {
+        &self.host_noise_pubkey
+    }
+
+    pub const fn handshake_hash(&self) -> &[u8; REMOTE_HANDSHAKE_HASH_LEN] {
+        &self.handshake_hash
+    }
+
+    pub const fn proof_seq(&self) -> u64 {
+        self.proof_seq
+    }
+
+    pub const fn connection_generation(&self) -> u64 {
+        self.payload.connection_generation
+    }
+
+    pub const fn role(&self) -> RemoteRole {
+        self.payload.role
+    }
+
+    pub fn allowed_project_ids(&self) -> &[String] {
+        &self.payload.allowed_project_ids
+    }
+}
+
+#[derive(Debug)]
+pub struct VerifiedResumeOk {
+    payload: RemoteResumeOkPayload,
+    handshake_hash: [u8; REMOTE_HANDSHAKE_HASH_LEN],
+    host_noise_pubkey: [u8; REMOTE_X25519_KEY_LEN],
+    resumed_ticket_id: [u8; REMOTE_TICKET_ID_LEN],
+}
+
+impl VerifiedResumeOk {
+    fn new(
+        payload: RemoteResumeOkPayload,
+        handshake_hash: [u8; REMOTE_HANDSHAKE_HASH_LEN],
+        host_noise_pubkey: [u8; REMOTE_X25519_KEY_LEN],
+        resumed_ticket_id: [u8; REMOTE_TICKET_ID_LEN],
+    ) -> Self {
+        Self {
+            payload,
+            handshake_hash,
+            host_noise_pubkey,
+            resumed_ticket_id,
+        }
+    }
+
+    pub const fn payload(&self) -> &RemoteResumeOkPayload {
+        &self.payload
+    }
+
+    pub const fn handshake_hash(&self) -> &[u8; REMOTE_HANDSHAKE_HASH_LEN] {
+        &self.handshake_hash
+    }
+
+    pub const fn host_noise_pubkey(&self) -> &[u8; REMOTE_X25519_KEY_LEN] {
+        &self.host_noise_pubkey
+    }
+
+    pub const fn resumed_ticket_id(&self) -> &[u8; REMOTE_TICKET_ID_LEN] {
+        &self.resumed_ticket_id
+    }
+}
+
 pub struct ResumeOkExpectation<'a> {
     pub host_id: &'a str,
     pub host_key_epoch: u64,
@@ -80,6 +196,8 @@ pub struct AuthExpectation<'a> {
 pub struct UnauthenticatedTransport {
     inner: SecureTransport,
     handshake_hash: [u8; REMOTE_HANDSHAKE_HASH_LEN],
+    handshake_proof: Option<VerifiedNoiseHandshakeProof>,
+    pending_resume_ticket_id: Option<[u8; REMOTE_TICKET_ID_LEN]>,
 }
 
 impl fmt::Debug for UnauthenticatedTransport {
@@ -94,6 +212,11 @@ impl fmt::Debug for UnauthenticatedTransport {
 impl Drop for UnauthenticatedTransport {
     fn drop(&mut self) {
         self.handshake_hash.zeroize();
+        self.handshake_proof = None;
+        if let Some(id) = self.pending_resume_ticket_id.as_mut() {
+            id.zeroize();
+        }
+        self.pending_resume_ticket_id = None;
     }
 }
 
@@ -105,6 +228,21 @@ impl UnauthenticatedTransport {
         Self {
             inner,
             handshake_hash,
+            handshake_proof: None,
+            pending_resume_ticket_id: None,
+        }
+    }
+
+    pub(crate) fn new_initiator(
+        inner: SecureTransport,
+        handshake_hash: [u8; REMOTE_HANDSHAKE_HASH_LEN],
+        handshake_proof: VerifiedNoiseHandshakeProof,
+    ) -> Self {
+        Self {
+            inner,
+            handshake_hash,
+            handshake_proof: Some(handshake_proof),
+            pending_resume_ticket_id: None,
         }
     }
 
@@ -116,6 +254,10 @@ impl UnauthenticatedTransport {
         &self.handshake_hash
     }
 
+    pub const fn handshake_proof(&self) -> Option<&VerifiedNoiseHandshakeProof> {
+        self.handshake_proof.as_ref()
+    }
+
     pub const fn is_closed(&self) -> bool {
         self.inner.is_closed()
     }
@@ -123,6 +265,11 @@ impl UnauthenticatedTransport {
     pub fn close(&mut self) {
         self.inner.close();
         self.handshake_hash.zeroize();
+        self.handshake_proof = None;
+        if let Some(id) = self.pending_resume_ticket_id.as_mut() {
+            id.zeroize();
+        }
+        self.pending_resume_ticket_id = None;
     }
 
     fn is_allowed_outgoing(&self, kind: RemoteFrameKind) -> bool {
@@ -152,6 +299,23 @@ impl UnauthenticatedTransport {
         }
         if !self.is_allowed_outgoing(kind) {
             return Err(SecureError::UnauthenticatedFrame);
+        }
+        if self.inner.is_initiator && kind == RemoteFrameKind::Resume {
+            if self.pending_resume_ticket_id.is_some() {
+                return Err(SecureError::ProtocolViolation("duplicate_resume"));
+            }
+            let resume = RemoteResumePayload::decode_and_validate(payload)?;
+            let hash_eq: bool = resume
+                .noise_handshake_hash
+                .as_bytes()
+                .ct_eq(&self.handshake_hash)
+                .into();
+            if !hash_eq {
+                return Err(SecureError::AuthBindingMismatch("noiseHandshakeHash"));
+            }
+            let out = self.inner.encrypt_frame(kind, 0, 0, payload, now_secs)?;
+            self.pending_resume_ticket_id = Some(*resume.ticket.ticket_id.as_bytes());
+            return Ok(out);
         }
         self.inner.encrypt_frame(kind, 0, 0, payload, now_secs)
     }
@@ -316,7 +480,7 @@ impl UnauthenticatedTransport {
         expected_host_key_epoch: u64,
         expected_device_id: &str,
         expected_device_key_epoch: u64,
-    ) -> Result<(SecureTransport, RemoteAuthOkPayload), SecureError> {
+    ) -> Result<(SecureTransport, VerifiedAuthOk), SecureError> {
         if self.inner.is_closed() {
             return Err(SecureError::SessionClosed);
         }
@@ -352,16 +516,38 @@ impl UnauthenticatedTransport {
             self.close();
             return Err(SecureError::DeviceEpochMismatch);
         }
+        let Some(proof) = self.handshake_proof.take() else {
+            self.close();
+            return Err(SecureError::HandshakeFailed);
+        };
+        if proof.host_id() != expected_host_id {
+            self.close();
+            return Err(SecureError::AuthBindingMismatch("hostId"));
+        }
+        if proof.host_key_epoch() != expected_host_key_epoch {
+            self.close();
+            return Err(SecureError::AuthBindingMismatch("hostKeyEpoch"));
+        }
+        let verified_auth_ok = VerifiedAuthOk::new(
+            auth_ok,
+            proof.host_id().to_owned(),
+            proof.host_key_epoch(),
+            *proof.host_identity_pubkey(),
+            *proof.host_noise_pubkey(),
+            *proof.handshake_hash(),
+            proof.proof_seq(),
+        );
         self.handshake_hash.zeroize();
-        let inner = std::mem::replace(&mut self.inner, SecureTransport::new_closed());
-        Ok((inner, auth_ok))
+        let mut inner = std::mem::replace(&mut self.inner, SecureTransport::new_closed());
+        inner.set_handshake_proof(Some(proof));
+        Ok((inner, verified_auth_ok))
     }
 
     pub fn complete_initiator_resume_ok(
         mut self,
         ciphertext: &[u8],
         expected: &ResumeOkExpectation<'_>,
-    ) -> Result<(SecureTransport, RemoteResumeOkPayload), SecureError> {
+    ) -> Result<(SecureTransport, VerifiedResumeOk), SecureError> {
         if self.inner.is_closed() {
             return Err(SecureError::SessionClosed);
         }
@@ -406,9 +592,32 @@ impl UnauthenticatedTransport {
             self.close();
             return Err(SecureError::TicketMismatch("role"));
         }
+        let Some(proof) = self.handshake_proof.take() else {
+            self.close();
+            return Err(SecureError::HandshakeFailed);
+        };
+        if proof.host_id() != expected.host_id {
+            self.close();
+            return Err(SecureError::TicketMismatch("hostId"));
+        }
+        if proof.host_key_epoch() != expected.host_key_epoch {
+            self.close();
+            return Err(SecureError::TicketMismatch("hostKeyEpoch"));
+        }
+        let Some(resumed_ticket_id) = self.pending_resume_ticket_id.take() else {
+            self.close();
+            return Err(SecureError::TicketInvalid);
+        };
+        let verified_ok = VerifiedResumeOk::new(
+            resume_ok,
+            *proof.handshake_hash(),
+            *proof.host_noise_pubkey(),
+            resumed_ticket_id,
+        );
         self.handshake_hash.zeroize();
-        let inner = std::mem::replace(&mut self.inner, SecureTransport::new_closed());
-        Ok((inner, resume_ok))
+        let mut inner = std::mem::replace(&mut self.inner, SecureTransport::new_closed());
+        inner.set_handshake_proof(Some(proof));
+        Ok((inner, verified_ok))
     }
 }
 
@@ -426,6 +635,7 @@ pub struct SecureTransport {
     recv_bytes: u64,
     send_epoch_started_at_secs: u64,
     rekey_policy: RekeyPolicy,
+    handshake_proof: Option<VerifiedNoiseHandshakeProof>,
     closed: bool,
 }
 
@@ -470,6 +680,7 @@ impl SecureTransport {
             recv_bytes: 0,
             send_epoch_started_at_secs: now_secs,
             rekey_policy,
+            handshake_proof: None,
             closed: false,
         }
     }
@@ -489,17 +700,27 @@ impl SecureTransport {
             recv_bytes: 0,
             send_epoch_started_at_secs: 0,
             rekey_policy: RekeyPolicy::default(),
+            handshake_proof: None,
             closed: true,
         }
+    }
+
+    fn set_handshake_proof(&mut self, proof: Option<VerifiedNoiseHandshakeProof>) {
+        self.handshake_proof = proof;
     }
 
     fn zeroize_secrets(&mut self) {
         self.closed = true;
         self.session_id.zeroize();
+        self.handshake_proof = None;
         if let Some(mut state) = self.inner.take() {
             let zero = [0u8; 32];
             state.rekey_manually(Some(&zero), Some(&zero));
         }
+    }
+
+    pub const fn handshake_proof(&self) -> Option<&VerifiedNoiseHandshakeProof> {
+        self.handshake_proof.as_ref()
     }
 
     pub const fn session_id(&self) -> &[u8; REMOTE_SESSION_ID_LEN] {

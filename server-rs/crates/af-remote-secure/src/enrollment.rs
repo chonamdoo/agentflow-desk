@@ -2,12 +2,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use af_protocol::{
-    ApprovedDeviceRecord, ControlPlaneDirectoryEntry, DeviceEnrollmentApproval,
-    DeviceEnrollmentRequest, HostKeyRotationCertificate, KeyProtectionLevel,
-    REMOTE_MAX_PROJECT_IDS, REMOTE_MAX_SCOPE_LEN, REMOTE_P256_PUBKEY_LEN, REMOTE_PROTOCOL_VERSION,
+    ApprovedDeviceRecord, ChunkedEvidenceHeader, ControlPlaneDirectoryEntry,
+    DeviceEnrollmentApproval, DeviceEnrollmentRequest, HostKeyRotationCertificate,
+    HybridWorkerError, KeyProtectionLevel, OwnerApprovedPlan, REMOTE_MAX_PROJECT_IDS,
+    REMOTE_MAX_SCOPE_LEN, REMOTE_P256_PUBKEY_LEN, REMOTE_PROTOCOL_VERSION,
     REMOTE_QR_INVITE_MAX_TTL_MS, REMOTE_QR_INVITE_SECRET_MAX_LEN, REMOTE_QR_INVITE_SECRET_MIN_LEN,
     REMOTE_SCOPE_MOBILE_READONLY, REMOTE_SHA256_LEN, REMOTE_X25519_KEY_LEN, RedactedArray,
-    RedactedBytes, RemoteWireError, validate_remote_identifier,
+    RedactedBytes, RemoteWireError, WorkerTaskLease, owner_approved_plan_signing_transcript,
+    validate_remote_identifier, worker_task_lease_signing_transcript,
 };
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -79,6 +81,14 @@ fn scope_within_ceiling(granted: &str, ceiling: &str) -> bool {
     }
 }
 
+fn is_forbidden_remote_scope(scope: &str) -> bool {
+    matches!(
+        scope,
+        SCOPE_OWNER | "install_token" | "local_loopback" | "localhost"
+    ) || scope.starts_with("local:")
+        || scope.starts_with("install:")
+}
+
 fn validate_host_grant(
     grant: &HostEnrollmentGrant,
     protection: KeyProtectionLevel,
@@ -90,6 +100,9 @@ fn validate_host_grant(
         })
     {
         return Err(RemoteWireError::InvalidField("permissionScope").into());
+    }
+    if is_forbidden_remote_scope(&grant.permission_scope) {
+        return Err(SecureError::EnrollmentUnauthorized);
     }
     if grant.allowed_project_ids.len() > REMOTE_MAX_PROJECT_IDS {
         return Err(RemoteWireError::FrameTooLarge {
@@ -934,4 +947,128 @@ impl HostKeyPinStore {
         self.pins.insert(cert.host_id.clone(), next_pin.clone());
         Ok(next_pin)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DualSignatureError {
+    OwnerEqualsPm,
+    ProjectMismatch,
+    EstopEpochMismatch,
+    PlanIdMismatch,
+    PlanShaMismatch,
+    CommitShaMismatch,
+    LeaseExceedsPlanExpiry,
+    ExecutorNotApproved,
+    PlanOrLeaseInvalid,
+    PlanTranscriptInvalid,
+    PlanSignatureInvalid,
+    LeaseTranscriptInvalid,
+    LeaseSignatureInvalid,
+}
+
+pub fn verify_dual_signed_plan_and_lease(
+    owner_pub: &IdentityPublicKey,
+    pm_pub: &IdentityPublicKey,
+    plan: &OwnerApprovedPlan,
+    lease: &WorkerTaskLease,
+    expected_project_id: &str,
+    current_estop_epoch: u64,
+    now_ms: u64,
+) -> Result<(), DualSignatureError> {
+    if owner_pub.ct_eq(pm_pub) {
+        return Err(DualSignatureError::OwnerEqualsPm);
+    }
+    plan.enforce_lease_within_plan(lease, expected_project_id, current_estop_epoch, now_ms)
+        .map_err(|err| match err {
+            HybridWorkerError::PlanProjectMismatch => DualSignatureError::ProjectMismatch,
+            HybridWorkerError::EstopEpochMismatch { .. } => DualSignatureError::EstopEpochMismatch,
+            HybridWorkerError::PlanIdMismatch => DualSignatureError::PlanIdMismatch,
+            HybridWorkerError::PlanShaMismatch => DualSignatureError::PlanShaMismatch,
+            HybridWorkerError::CommitShaMismatch => DualSignatureError::CommitShaMismatch,
+            HybridWorkerError::LeaseExceedsPlanExpiry { .. } => {
+                DualSignatureError::LeaseExceedsPlanExpiry
+            }
+            HybridWorkerError::ExecutorNotApprovedForPlan(_) => {
+                DualSignatureError::ExecutorNotApproved
+            }
+            _ => DualSignatureError::PlanOrLeaseInvalid,
+        })?;
+    let plan_tx = owner_approved_plan_signing_transcript(plan)
+        .map_err(|_| DualSignatureError::PlanTranscriptInvalid)?;
+    owner_pub
+        .verify(&plan_tx, plan.signature.as_slice())
+        .map_err(|_| DualSignatureError::PlanSignatureInvalid)?;
+    let lease_tx = worker_task_lease_signing_transcript(lease)
+        .map_err(|_| DualSignatureError::LeaseTranscriptInvalid)?;
+    pm_pub
+        .verify(&lease_tx, lease.pm_host_signature.as_slice())
+        .map_err(|_| DualSignatureError::LeaseSignatureInvalid)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceIntegrityError {
+    InvalidHeader,
+    ChunkLengthMismatch,
+    ChunkDigestMismatch,
+    FileDigestMismatch,
+}
+
+pub fn verify_evidence_chunk_integrity(
+    header: &ChunkedEvidenceHeader,
+    chunk_body: &[u8],
+) -> Result<(), EvidenceIntegrityError> {
+    header
+        .validate()
+        .map_err(|_| EvidenceIntegrityError::InvalidHeader)?;
+    if chunk_body.len() != header.chunk_bytes as usize {
+        return Err(EvidenceIntegrityError::ChunkLengthMismatch);
+    }
+    let actual_hex = hex_encode_lower(&sha256_bytes(chunk_body));
+    let chunk_match: bool = actual_hex
+        .as_bytes()
+        .ct_eq(header.chunk_sha256.as_bytes())
+        .into();
+    if !chunk_match {
+        return Err(EvidenceIntegrityError::ChunkDigestMismatch);
+    }
+    if header.total_chunks == 1 {
+        let file_match: bool = actual_hex
+            .as_bytes()
+            .ct_eq(header.file_sha256.as_bytes())
+            .into();
+        if !file_match {
+            return Err(EvidenceIntegrityError::FileDigestMismatch);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QaWorkerIdentityPosture {
+    pub dedicated_account: bool,
+    pub has_personal_ssh_keys: bool,
+    pub has_signing_identities: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QaWorkerPostureError {
+    SharedAccountForbidden,
+    PersonalSshKeysForbidden,
+    SigningIdentitiesForbidden,
+}
+
+pub fn enforce_qa_worker_isolation(
+    posture: &QaWorkerIdentityPosture,
+) -> Result<(), QaWorkerPostureError> {
+    if !posture.dedicated_account {
+        return Err(QaWorkerPostureError::SharedAccountForbidden);
+    }
+    if posture.has_personal_ssh_keys {
+        return Err(QaWorkerPostureError::PersonalSshKeysForbidden);
+    }
+    if posture.has_signing_identities {
+        return Err(QaWorkerPostureError::SigningIdentitiesForbidden);
+    }
+    Ok(())
 }
