@@ -169,7 +169,9 @@ public struct ChannelCapability: Equatable, Sendable {
 
     public static let gmailSendScopes: Set<String> = [
         "https://mail.google.com/",
+        "https://mail.google.com",
         "https://www.googleapis.com/auth/gmail.send",
+        "https://www.googleapis.com/auth/gmail.compose",
         "https://www.googleapis.com/auth/gmail.modify"
     ]
 
@@ -451,6 +453,27 @@ public enum UnifiedConnectionsCapabilitiesState: Equatable, Sendable {
             return .idle
         }
         return self
+    }
+
+    public static func resolveAfterLoad(
+        previous: UnifiedConnectionsCapabilitiesState,
+        result: Result<ConnectionsCapabilities, Error>,
+        isCurrent: Bool,
+        isTaskCancelled: Bool,
+        errorMessage: (Error) -> String = { UserFacingCopy.errorMessageKo($0) }
+    ) -> UnifiedConnectionsCapabilitiesState? {
+        guard isCurrent else {
+            return nil
+        }
+        switch result {
+        case .success(let value):
+            return isTaskCancelled ? previous.stateAfterCancellation() : .loaded(value)
+        case .failure(let error):
+            if isTaskCancelled || isCancellation(error) {
+                return previous.stateAfterCancellation()
+            }
+            return .failed(errorMessage(error))
+        }
     }
 }
 
@@ -1834,18 +1857,28 @@ public struct UnifiedConnectionsView: View {
         }()
 
         let resolvedCapabilities = await capabilitiesResult
-        switch resolvedCapabilities {
-        case .success(let value):
-            if generation == loadGeneration, scope == DirectoryScope(connection.state), request.accepts(connection) {
-                capabilitiesState = .loaded(value)
-            }
-        case .failure(let error):
-            if generation == loadGeneration, scope == DirectoryScope(connection.state) {
-                if UnifiedConnectionsCapabilitiesState.isCancellation(error) {
-                    capabilitiesState = previousCapabilitiesState.stateAfterCancellation()
-                } else if request.accepts(connection, error: error) {
-                    capabilitiesState = .failed(UserFacingCopy.errorMessageKo(error))
+        let isCurrent = generation == loadGeneration
+            && scope == DirectoryScope(connection.state)
+            && request == WorkspaceRequest(connection.state)
+        if isCurrent {
+            let cancelled = Task.isCancelled
+            if case .failure(let error) = resolvedCapabilities,
+               !cancelled,
+               !UnifiedConnectionsCapabilitiesState.isCancellation(error) {
+                guard request.accepts(connection, error: error) else {
+                    if Task.isCancelled {
+                        capabilitiesState = previousCapabilitiesState.stateAfterCancellation()
+                    }
+                    return
                 }
+            }
+            if let nextCapabilitiesState = UnifiedConnectionsCapabilitiesState.resolveAfterLoad(
+                previous: previousCapabilitiesState,
+                result: resolvedCapabilities,
+                isCurrent: isCurrent,
+                isTaskCancelled: cancelled
+            ) {
+                capabilitiesState = nextCapabilitiesState
             }
         }
 
