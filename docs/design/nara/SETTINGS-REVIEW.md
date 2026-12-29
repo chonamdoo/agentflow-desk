@@ -75,18 +75,19 @@
 
 ## 질문 카드 안에서 답하기
 
-[#4397](https://github.com/chonamdoo/agentflow-desk/issues/4397) · 피처맵 58·916행. 단일 선택, 복수 선택, 기타 답변을 최신 대화에 연결했다. 소유자가 `62365bc62a`의 제품 구현을 승인하고 ‘기타 답변’을 입력칸 안의 힌트로 요청했다.
+[#4397](https://github.com/chonamdoo/agentflow-desk/issues/4397) · 피처맵 58·783·916행. 단일 선택, 복수 선택, 기타 답변을 최신 대화에 연결했다. 소유자가 `62365bc62a`의 제품 구현을 승인하고 ‘기타 답변’을 입력칸 안의 힌트로 요청했다.
 
 [Mac](Nara-설정-비교.html?platform=mac&layout=b&screen=answerOne) · [웹](Nara-설정-비교.html?platform=web&layout=b&screen=answerMany) · [모바일 웹](Nara-설정-비교.html?platform=phone&device=web&layout=b&screen=answerMany) · [iPhone](Nara-설정-비교.html?platform=phone&layout=b&screen=answerWrite) · [Android](Nara-설정-비교.html?platform=phone&layout=a&screen=answerOne)
 
 - 머리줄에는 질문 번호, 선택 방법, 접기만 둔다. 카드 안에서 선택지를 고르거나 ‘기타 답변’에 직접 쓴다. 빈 입력칸 안에만 힌트를 둔다. [여러 줄 답변](Nara-설정-비교.html?platform=phone&device=web&layout=b&screen=answerLong)은 높이 상한에서 내부 스크롤로 전환한다. 이동 버튼과 메시지 초안을 유지한다. ‘이전’과 ‘다음’으로 답을 보존하며 이동한다. 마지막 ‘답변 보내기’로만 답변을 전송한다.
 - [한 문항](Nara-설정-비교.html?platform=web&screen=answerSolo)은 ‘답변 보내기’를 눌러야만 전송한다. [긴 선택지](Nara-설정-비교.html?platform=mac&screen=answerChoices)와 입력칸은 따로 스크롤한다. [전송 완료](Nara-설정-비교.html?platform=web&screen=answerDone)와 [답변 전 종료](Nara-설정-비교.html?platform=web&screen=answerClosed)를 구분한다. 두 경우 모두 답변 버튼을 제거한다.
 - 접은 질문은 바로가기에서 ‘답변 대기’인 항목을 선택해 다시 펼칠 수 있다. 카드 아래에 일반 입력창을 항상 둔다. 일반 입력창으로 추가 질문을 전송해도 선택과 직접 입력을 보존한다. 답변을 보내도 일반 메시지 초안은 남는다. 시안에서 전송 순서를 확인하고, 제품에서 즉시 응답과 미지원 안내를 따로 확인한다. 전송 결과가 불확실할 때는 783행의 ‘먼저 확인하기’를 따른다.
-- 웹 제품 `865f667f7c`에서 시험용 A2UI Express 질문을 Rust 서버로 확인했다. 단일 선택 대체, 복수 선택 추가, 뒤로 이동 후 입력 유지와 전송 한 번을 확인했다. 이 제품은 아직 질문 바깥에 다음이 있다.
+- [작은 창](Nara-설정-비교.html?platform=phone&device=web&layout=b&screen=answerLong&size=320x480)에서도 답변과 대화 입력창이 모두 보인다. [낮은 가로 창](Nara-설정-비교.html?platform=phone&device=web&layout=b&screen=answerLong&size=568x320)에서는 질문과 답변을 한 카드 안에 나란히 둔다. [접은 폭](Nara-설정-비교.html?platform=phone&layout=a&screen=answerMany&size=344x882)에서 [펼친 폭](Nara-설정-비교.html?platform=phone&layout=a&screen=answerMany&size=884x852)으로 바꿔도 질문 번호, 선택과 두 초안을 보존한다. 화면 크기는 시험 예시다. 특정 기기의 힌지나 키보드 실측을 뜻하지 않는다.
+- [웹 제품 검증](https://github.com/chonamdoo/agentflow-desk/pull/4399)에서 실제 Rust 서버와 시험용 응답으로 질문 이동, 추가 질문 전송, 중복 전송 방지와 초안 보존을 확인했다. 지원하지 않는 연결에서는 안내하고 두 초안을 유지한다.
 
 ## 설정의 업데이트 알림
 
-[구현 이슈 #4388](https://github.com/chonamdoo/agentflow-desk/issues/4388) · 피처맵 221, 229, 704행 · 소유자가 `62365bc62a`의 제품 구현을 승인했다. 버전 번호와 확인 시각은 예시다.
+[구현 이슈 #4388](https://github.com/chonamdoo/agentflow-desk/issues/4388) · 피처맵 221, 229, 704행 · 소유자가 `62365bc62a`의 제품 구현을 승인했다. 버전 번호와 확인 시각은 예시다. [제품 반영](https://github.com/chonamdoo/agentflow-desk/pull/4400) 후 휴대폰 폭에서 CLI는 조회만 허용한다. 연결이 끊기거나 설치 확인 중 휴대폰 화면으로 바뀌면 다시 확인해야 한다.
 
 새 버전을 확인한 경우에만 설정 옆에 점 하나를 표시한다. 설정 안에서는 업데이트 항목으로 점이 옮겨간다. 업데이트 화면은 앱과 도구별 상태를 표시하고 점을 숨긴다. 자동 설치를 꺼도 버전을 확인할 수 있다. ‘나중에’는 선택한 항목의 해당 버전만 숨긴다. 다른 도구의 알림과 다음 버전 알림은 유지한다.
 

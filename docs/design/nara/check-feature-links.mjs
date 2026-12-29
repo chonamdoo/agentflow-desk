@@ -34,7 +34,7 @@ try {
       coverage: audit,
     }));
     assert.equal(rows.length, 548);
-    assert.equal(requestsCount, 35);
+    assert.equal(requestsCount, 37);
     const tabs = index.locator("#tabs button");
     assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈", "동작 대조"]);
     for (const button of await tabs.all()) {
@@ -185,7 +185,7 @@ try {
         await index.frameLocator("iframe").locator(".replyDock").waitFor();
       }
     }
-    for (const size of ["320x568", "568x320"]) {
+    for (const size of ["320x480", "320x568", "344x882", "512x768", "568x320", "667x375", "720x840", "844x390", "884x852"]) {
       for (const theme of themes) {
         const url = new URL("Nara-설정-비교.html", catalog);
         url.search = new URLSearchParams({ screen: "answerTask", platform: "phone", device: "web", layout: "b", size, theme }).toString();
@@ -198,6 +198,31 @@ try {
         assert.ok(await options.last().evaluate(el => el.ownerDocument.activeElement === el), size);
         await options.last().press("ArrowDown");
         assert.ok(await options.first().evaluate(el => el.ownerDocument.activeElement === el), size);
+        url.searchParams.set("screen", "answerLong");
+        await index.goto(url.href);
+        assert.equal(await index.locator("#size").inputValue(), size);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        const layout = await frame.locator("body").evaluate(async body => {
+          await body.ownerDocument.fonts.ready;
+          const rect = selector => body.querySelector(selector).getBoundingClientRect();
+          const card = rect(".replyCard");
+          const options = rect(".replyScroll");
+          const answer = rect(".replyWrite textarea");
+          const next = rect(".replyActions .replyContinue");
+          const chat = rect(".phonewrite textarea");
+          const { innerWidth, innerHeight } = body.ownerDocument.defaultView;
+          return {
+            fits: [options, answer, next, chat].every(r => r.left >= 0 && r.right <= innerWidth + 1
+              && r.height > 0 && r.top >= 0 && r.bottom <= innerHeight + 1),
+            distinct: options.height > 40 && answer.bottom <= next.top + 1
+              && next.bottom <= card.bottom + 1 && card.bottom <= chat.top + 1,
+            split: options.right <= answer.left + 1,
+          };
+        });
+        assert.deepEqual(layout, {
+          fits: true, distinct: true, split: ["568x320", "667x375", "844x390"].includes(size),
+        }, [size, theme].join(" "));
       }
     }
     await index.goto(legacy("st_pair", "Mac"));
