@@ -721,8 +721,15 @@ esac
                     Instant::now(),
                 );
             });
+            let db = Arc::new(DeskDb::open_in_memory(None).expect("db"));
+            db.create_project(&json!({
+                "id": "p1",
+                "name": "p1",
+                "path": root.join("repo"),
+            }))
+            .expect("project");
             let desk = Self {
-                db: Arc::new(DeskDb::open_in_memory(None).expect("db")),
+                db,
                 rt,
                 starter: QueueStarter::default(),
                 root,
