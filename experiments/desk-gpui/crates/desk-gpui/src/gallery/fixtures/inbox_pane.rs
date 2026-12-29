@@ -203,6 +203,7 @@ fn build_pane(fx: &mut FixtureCx, configure: impl FnOnce(&mut InboxPane) + 'stat
             Arc::new(|_, _| {}),
         );
         pane.theme_mode = theme;
+        pane.settle_detail_slide = true;
         configure(&mut pane);
         pane
     });
