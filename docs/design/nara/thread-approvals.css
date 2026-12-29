@@ -1,5 +1,5 @@
 .naraApprovalsDock {
-  width: min(var(--sz-composer-max-width), calc(100% - var(--s7u)));
+  width: var(--nara-composer-w, min(var(--sz-composer-max-width), calc(100% - var(--s3_5u) * 2)));
   margin: var(--s2u) auto 0;
   flex: 0 0 auto;
   min-height: 0;
@@ -18,7 +18,7 @@
 }
 
 .phoneMain > .naraApprovalsDock {
-  width: calc(100% - var(--s6u));
+  width: var(--nara-composer-w, min(var(--sz-composer-max-width), calc(100% - var(--s3_5u) * 2)));
   margin-inline: auto;
   margin-bottom: var(--s1u);
 }
@@ -37,6 +37,10 @@
   font-size: var(--t3);
   font-weight: 600;
   color: var(--fg);
+}
+
+.naraApprovalsHead h3:focus {
+  outline: none;
 }
 
 .naraApprovalsHead small {
@@ -128,6 +132,7 @@
   font-size: var(--t2);
   color: var(--fg3);
   padding-inline: var(--s1u);
+  flex: none;
 }
 
 .naraApprovalsEmpty {
@@ -150,9 +155,11 @@
   color: var(--fg3);
 }
 
-.chat:has(> .naraApprovalsDock) > .compose {
-  padding-top: var(--s2u);
-  padding-bottom: var(--s3u);
+@media (min-height: 441px) {
+  .chat:has(> .naraApprovalsDock) > .compose {
+    padding-top: var(--s2u);
+    padding-bottom: var(--s3u);
+  }
 }
 
 @media (max-height: 440px) {
@@ -172,12 +179,28 @@
   }
 }
 
-.phone .naraApprovalsDock .naraApprovalCard .proofActions button {
-  min-height: 44px;
+@media (max-height: 260px) {
+  .phone .phoneMain:has(> .naraApprovalsDock) > .phonetabs {
+    display: none;
+  }
+
+  .naraApprovalsDock {
+    padding: var(--s1_5u);
+    gap: var(--s1u);
+  }
+
+  .naraApprovalsDock .naraApprovalCard {
+    padding: var(--s1_5u) var(--s2u);
+    gap: var(--s1u);
+  }
 }
 
-@container (max-width: 460px) {
-  .naraApprovalsDock {
-    width: calc(100% - var(--s4u));
+@media (max-height: 250px) {
+  .phone .phoneMain:has(> .naraApprovalsDock) > .phoneheader {
+    display: none;
   }
+}
+
+.phone .naraApprovalsDock .naraApprovalCard .proofActions button {
+  min-height: var(--hit, 44px);
 }

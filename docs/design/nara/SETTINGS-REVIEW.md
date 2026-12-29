@@ -6,7 +6,7 @@
 
 ## 시안을 읽는 방법
 
-- 최신 화면 764종과 세부 동작 471종, 보완 전용 화면 476종은 각각 다크와 라이트를 지원한다. 화면과 크기를 고를 수 있다. 계정, 로그인, 코드, 네트워크, 작업 결과는 예시다. 실제 계정 정보는 입력하지 않는다.
+- 최신 화면 765종과 세부 동작 471종, 보완 전용 화면 476종은 각각 다크와 라이트를 지원한다. 화면과 크기를 고를 수 있다. 계정, 로그인, 코드, 네트워크, 작업 결과는 예시다. 실제 계정 정보는 입력하지 않는다.
 - 피처맵 552행 중 513행에 관련 시안을 연결했다. 498행은 시안 동작 확인이고 15행은 일부 확인이다. 세부 동작 471행 외 나머지 연결 행은 42행이다. 11행은 권한·기능에 따른 노출 제한, 10행은 서버 검증, 8행은 정책, 10행은 제외 대상이다. 같은 화면이 여러 행에 해당할 수 있다. 각 행에서 설명한 동작 전체가 구현됐다는 뜻은 아니다.
 - 각 행에서 **동작 열기**를 누르면 최신 화면으로 바로 이동한다. 시안 동작 확인은 해당 행에 적은 예시와 결과에 한한다. 서버 저장, 권한과 실제 기기에서의 동작은 제품 확인이 필요하다.
 - 설정의 기본안은 중앙 오버레이다. 전체 화면과 나란히 비교할 수 있다. 좁은 창은 목록과 상세로 나누고 복귀 위치를 유지한다.
@@ -131,33 +131,38 @@
 
 ### 대화칸 기준 승인 목록 (최대 45%)
 
-[#4495](https://github.com/chonamdoo/agentflow-desk/issues/4495) · [ADR-0008 §3.5](../../adr/0008-design-system-ssot-and-shared-components.md#35-ui-변경-운영-절차) 소유자 승인에 따라 공용 비율 `THREAD_ACTIONS_FRACTION`(0.45, `experiments/desk-gpui/crates/desk-ui-kit/src/theme.rs:780`)을 창 높이가 아닌 실제 대화칸 높이에 적용한 시안이다. 제품 코드(Rust·기기·웹 앱)는 바꾸지 않았다. GPUI `text_system.rs:484:22` 패닉은 `#4505`에서 별도로 다룬다.
+[#4495](https://github.com/chonamdoo/agentflow-desk/issues/4495) · [ADR-0008 §3.5](../../adr/0008-design-system-ssot-and-shared-components.md#35-ui-변경-운영-절차) 시안 검토안이다. 현재 `#4495` 이슈 본문에는 승인 댓글이 없으며, 이번 시안 작성·검증 지시는 작업 코디네이터 스레드(`70b567ac-2a03-427e-8d2c-49f65660dd4d`)의 요청에 따라 수행했다. 제품 코드(Rust·기기·웹 앱)는 바꾸지 않았다. GPUI `text_system.rs:484:22` 패닉은 `#4505`에서 별도로 다룬다.
 
-공용 모듈 [thread-approvals.js](thread-approvals.js)와 [thread-approvals.css](thread-approvals.css)가 기존 승인 카드(`.inputProof`·`.proofActions`·`.primary`), 공용 입력창(`NaraComposer`·`composer.css`), 기존 색상·여백 토큰을 재사용한다. `0.45`는 `thread-approvals.js`의 `THREAD_ACTIONS_FRACTION` 상수 한 곳에만 둔다. CSS는 `calc(var(--nara-thread-pane-h, 100%) * var(--thread-actions-fraction))` 단일 식으로만 제한하고 짧으면 내용 높이만큼만 차지한다.
+공용 모듈 [thread-approvals.js](thread-approvals.js)와 [thread-approvals.css](thread-approvals.css)가 기존 승인 카드(`.inputProof`·`.proofActions`·`.primary`), 공용 입력창(`NaraComposer`·`composer.css`), 기존 색상·여백 토큰을 재사용한다. `0.45`는 `thread-approvals.js`의 `THREAD_ACTIONS_FRACTION` 상수 한 곳에만 둔다(`experiments/desk-gpui/crates/desk-ui-kit/src/theme.rs:780` 대응). CSS는 `calc(var(--nara-thread-pane-h, 100%) * var(--thread-actions-fraction))` 단일 식으로만 제한하고 짧으면 내용 높이만큼만 차지한다. `#4495` 시안 범위에 한해 승인 4건을 동시에 쌓아 스크롤로 검증한다.
 
 - [Mac 760×640 다크 · 승인 4건](Nara-설정-비교.html?platform=mac&layout=b&screen=threadApprovals&size=760x640&theme=dark&approvals=4) · [라이트 · 승인 1건](Nara-설정-비교.html?platform=mac&layout=b&screen=threadApprovals&size=760x640&theme=light&approvals=1)
 - [Mac 400×380 다크 · 승인 4건](Nara-설정-비교.html?platform=mac&layout=b&screen=threadApprovals&size=400x380&theme=dark&approvals=4) · [모바일 웹 400×380 라이트 · 승인 4건](Nara-설정-비교.html?platform=phone&device=web&layout=b&screen=threadApprovals&size=400x380&theme=light&approvals=4)
-- [Mac 1440×900 다크 · 승인 1건](Nara-설정-비교.html?platform=mac&layout=b&screen=threadApprovals&size=1440x900&theme=dark&approvals=1) · [승인 4건](Nara-설정-비교.html?platform=mac&layout=b&screen=threadApprovals&size=1440x900&theme=dark&approvals=4)
-- [웹 760×640 다크 · 승인 4건](Nara-설정-비교.html?platform=web&layout=b&screen=threadApprovals&size=760x640&theme=dark&approvals=4) · [라이트 · 승인 4건](Nara-설정-비교.html?platform=web&layout=b&screen=threadApprovals&size=760x640&theme=light&approvals=4)
+- [Android 390×844 다크 · 승인 4건](Nara-설정-비교.html?platform=phone&layout=a&screen=threadApprovals&size=390x844&theme=dark&approvals=4) · [Android 667×200 다크 · 승인 4건](Nara-설정-비교.html?platform=phone&layout=a&screen=threadApprovals&size=667x200&theme=dark&approvals=4)
+- [iPhone 390×844 라이트 · 승인 4건](Nara-설정-비교.html?platform=phone&layout=b&screen=threadApprovals&size=390x844&theme=light&approvals=4) · [iPhone 667×200 라이트 · 승인 4건](Nara-설정-비교.html?platform=phone&layout=b&screen=threadApprovals&size=667x200&theme=light&approvals=4)
+- [Mac 680×720 다크 · 승인 4건](Nara-설정-비교.html?platform=mac&layout=b&screen=threadApprovals&size=680x720&theme=dark&approvals=4) · [Mac 1440×900 다크 · 승인 1건](Nara-설정-비교.html?platform=mac&layout=b&screen=threadApprovals&size=1440x900&theme=dark&approvals=1)
 
-| 플랫폼 | 크기 | 테마 | 건수 | 대화칸 높이 | 대화칸 45% (창 45%) | 승인 영역 높이 | 전체 높이 / 최대 스크롤 | 대화 영역 | 입력창 높이 / 간격 | 카드 패딩(우/하) | 마지막 버튼 | 클릭 후 건수 |
-| --- | --- | --- | ---: | ---: | --- | ---: | --- | ---: | --- | --- | --- | ---: |
-| Mac | 760×640 | 다크·라이트 | 1 | 586.0 | 263.7 (288.0) | 263.7 | 323 / 59 | 190.3 | 56 / 8 | 12 / 12.5 | 33px · 클릭 가능 | 0 |
-| Mac | 760×640 | 다크·라이트 | 4 | 586.0 | 263.7 (288.0) | 263.7 | 1058 / 794 | 190.3 | 56 / 8 | 12 / 12.5 | 33px · 클릭 가능 | 3 |
-| Mac | 400×380 | 다크·라이트 | 1 | 326.0 | 146.7 (171.0) | 146.7 | 323 / 176 | 51.3 | 56 / 8 | 10 / 8.5 | 33px · 클릭 가능 | 0 |
-| Mac | 400×380 | 다크·라이트 | 4 | 326.0 | 146.7 (171.0) | 146.7 | 1169 / 1022 | 51.3 | 56 / 8 | 10 / 8.5 | 33px · 클릭 가능 | 3 |
-| Mac | 1440×900 | 다크·라이트 | 1 | 846.0 | 380.7 (405.0) | 244.7 | 245 / 0 | 413.3 | 112 / 8 | 12 / 12.5 | 33px · 클릭 가능 | 0 |
-| Mac | 1440×900 | 다크·라이트 | 4 | 846.0 | 380.7 (405.0) | 380.7 | 863 / 482 | 277.3 | 112 / 8 | 12 / 12.5 | 33px · 클릭 가능 | 3 |
-| 웹 | 760×640 | 다크·라이트 | 4 | 586.0 | 263.7 (288.0) | 263.7 | 1058 / 794 | 190.3 | 56 / 8 | 12 / 12.5 | 33px · 클릭 가능 | 3 |
-| 모바일 웹 | 400×380 | 다크·라이트 | 1 | 274.0 | 123.3 (171.0) | 123.3 | 307 / 184 | 62.7 | 66 / 5 | 10 / 8 | 44px · 클릭 가능 | 0 |
-| 모바일 웹 | 400×380 | 다크·라이트 | 4 | 274.0 | 123.3 (171.0) | 123.3 | 1102 / 979 | 62.7 | 66 / 5 | 10 / 8 | 44px · 클릭 가능 | 3 |
+| 플랫폼 | 크기 | 테마 | 건수 | 대화칸 높이 (머리/탭) | 대화칸 45% | 승인 영역 높이 | 폭 (독/입력창) | 입력창 / 버튼 높이 | 최대 스크롤 |
+| --- | --- | --- | ---: | --- | ---: | ---: | --- | --- | ---: |
+| Mac | 760×640 | 다크·라이트 | 4 | 586.0 (0 / 0) | 263.7 | 263.7 | 450 / 450 | 42 / 33 | 775 |
+| Mac | 680×720 | 다크 | 4 | 666.0 (0 / 0) | 299.7 | 299.7 | 628 / 628 | 112 / 33 | 563 |
+| Mac | 400×380 | 다크·라이트 | 4 | 326.0 (0 / 0) | 146.7 | 146.7 | 372 / 372 | 42 / 33 | 995 |
+| Mac | 1440×900 | 다크·라이트 | 1 | 846.0 (0 / 0) | 380.7 | 244.7 | 680 / 680 | 112 / 33 | 0 |
+| Mac | 1440×900 | 다크·라이트 | 4 | 846.0 (0 / 0) | 380.7 | 380.7 | 680 / 680 | 112 / 33 | 482 |
+| 모바일 웹 | 400×380 | 다크·라이트 | 4 | 267.0 (50 / 63) | 120.2 | 120.1 | 376 / 376 | 52 / 48 | 998 |
+| 모바일 웹 | 390×844 | 다크·라이트 | 4 | 702.0 (60 / 82) | 315.9 | 315.9 | 362 / 362 | 60 / 48 | 983 |
+| 모바일 웹 | 667×200 | 다크·라이트 | 4 | 200.0 (0 / 0) | 90.0 | 90.0 | 643 / 643 | 52 / 48 | 717 |
+| Android | 400×380 | 다크·라이트 | 4 | 267.0 (50 / 63) | 120.2 | 120.1 | 376 / 376 | 52 / 48 | 998 |
+| Android | 390×844 | 다크·라이트 | 4 | 702.0 (60 / 82) | 315.9 | 315.9 | 362 / 362 | 60 / 48 | 983 |
+| Android | 667×200 | 다크·라이트 | 4 | 200.0 (0 / 0) | 90.0 | 90.0 | 643 / 643 | 52 / 48 | 717 |
+| iPhone | 390×844 | 다크·라이트 | 4 | 702.0 (60 / 82) | 315.9 | 315.9 | 362 / 362 | 60 / 44 | 967 |
+| iPhone | 667×200 | 다크·라이트 | 4 | 200.0 (0 / 0) | 90.0 | 90.0 | 643 / 643 | 52 / 44 | 701 |
 
-18개 조합 모두에서 초안 2줄 보존, 공용 입력창 1px 안쪽 선(초점 전·후 동일), 가로 넘침 없음, 맨 아래 스크롤 후 마지막 `승인` 버튼 실제 클릭 및 상태 문구 갱신을 확인했다. 검증 명령은 `node docs/design/nara/check-feature-links.mjs approvals`다.
+33개 조합 모두에서 대화칸 외곽(머리줄·하단 탭 마진·연결 안내) 차감, 입력창과 독 폭 일치(`≤ 1px`), 공용 입력창 1px 안쪽 선(초점 전·후 동일), 초안 2줄 보존, 가로 넘침 없음, `667×200` 탭·머리줄 숨김, Android·모바일 웹 48px / iOS 44px 버튼 높이, 맨 아래 스크롤 후 마지막 `승인` 버튼 실제 클릭·초점 복귀·상단 결과 안내를 확인했다. 모바일 `확인`·`프로젝트` 탭과 데스크톱 다른 대화 전환 시 승인 목록 해제, 전송 후 탭 복귀 시 초안 미복원, 첨부 칩(`.inputChip`)과 입력창 인접 유지도 확인했다. 검증 명령은 `node docs/design/nara/check-feature-links.mjs approvals`다.
 
 ### 2026-12-30 크기별 연결 검사
 
-- 지시 39건의 제목, 상태, 설명과 관련 이슈를 [지시 목록](REQUESTS.md)과 대조했다. 이슈 탭에 77건을 연결했다.
-- 현재 `main` 정적 계산 기준 주소 조합 수는 `(1,711 + 513) × 30 × 2 = 133,440개`다. 화면 링크 1,711개와 피처맵 동작 열기 주소 513개를 합한 2,224개 기준이다. 중복을 뺀 고유 주소는 문자열 기준 1,693개이고, `URLSearchParams.sort()`로 쿼리 순서를 맞추면 1,676개다.
+- 지시 39건의 제목, 상태, 설명과 관련 이슈를 [지시 목록](REQUESTS.md)과 대조했다. 이슈 탭에 78건을 연결했다.
+- 현재 `main` + `#4495` 정적 계산 기준 주소 조합 수는 `(1,712 + 513) × 31 × 2 = 137,950개`다. 화면 링크 1,712개와 피처맵 동작 열기 주소 513개를 합한 2,225개 기준이다. 중복을 뺀 고유 주소는 문자열 기준 1,693개이고, `URLSearchParams.sort()`로 쿼리 순서를 맞추면 1,676개다.
 - 2026-12-30 당시 기록은 크기 30종과 두 테마로 주소 조합 133,200개(`(1,711 + 509) × 30 × 2`)를 대조했다. 같은 기록에서 설정과 질문을 대표 화면으로 삼아 7가지 플랫폼·배치 조합의 표시 영역 420개를 실측했다. 이 중 질문 화면 300개(5가지 조합)에서 선택지, 입력칸, 첨부와 이동 버튼 위치 및 두 초안 보존을 확인했다.
 - 133,440개(당시 133,200개)는 크기와 테마를 곱한 주소 조합 수다. 직접 검사한 화면 수(420개, 이 중 질문 화면 300개)와 따로 본다.
 - 전체 주소 조합 계산만으로 모든 화면의 배치나 실제 기기 동작을 확인할 수는 없다. 이번 안내 문구 동기화는 정적 계산만 수행했고 브라우저는 재실행하지 않았다. 제품에서 남은 항목은 [#4287](https://github.com/chonamdoo/agentflow-desk/issues/4287)에서 추적한다.

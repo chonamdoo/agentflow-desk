@@ -27,28 +27,43 @@ try {
     const target = new URL("Nara-설정-비교.html", catalog);
     const draftText = "작성 중인 초안\n둘째 줄 확인";
     const cases = [
-      ["mac", null, "760x640", "dark", 1],
-      ["mac", null, "760x640", "dark", 4],
-      ["mac", null, "760x640", "light", 1],
-      ["mac", null, "760x640", "light", 4],
-      ["mac", null, "400x380", "dark", 1],
-      ["mac", null, "400x380", "dark", 4],
-      ["mac", null, "400x380", "light", 1],
-      ["mac", null, "400x380", "light", 4],
-      ["mac", null, "1440x900", "dark", 1],
-      ["mac", null, "1440x900", "dark", 4],
-      ["mac", null, "1440x900", "light", 1],
-      ["mac", null, "1440x900", "light", 4],
-      ["web", null, "760x640", "dark", 4],
-      ["web", null, "760x640", "light", 4],
-      ["phone", "web", "400x380", "dark", 1],
-      ["phone", "web", "400x380", "dark", 4],
-      ["phone", "web", "400x380", "light", 1],
-      ["phone", "web", "400x380", "light", 4],
+      ["mac", null, "b", "760x640", "dark", 1],
+      ["mac", null, "b", "760x640", "dark", 4],
+      ["mac", null, "b", "760x640", "light", 1],
+      ["mac", null, "b", "760x640", "light", 4],
+      ["mac", null, "b", "400x380", "dark", 1],
+      ["mac", null, "b", "400x380", "dark", 4],
+      ["mac", null, "b", "400x380", "light", 1],
+      ["mac", null, "b", "400x380", "light", 4],
+      ["mac", null, "b", "680x720", "dark", 4],
+      ["mac", null, "b", "1440x900", "dark", 1],
+      ["mac", null, "b", "1440x900", "dark", 4],
+      ["mac", null, "b", "1440x900", "light", 1],
+      ["mac", null, "b", "1440x900", "light", 4],
+      ["web", null, "b", "760x640", "dark", 4],
+      ["web", null, "b", "760x640", "light", 4],
+      ["phone", "web", "b", "400x380", "dark", 1],
+      ["phone", "web", "b", "400x380", "dark", 4],
+      ["phone", "web", "b", "400x380", "light", 1],
+      ["phone", "web", "b", "400x380", "light", 4],
+      ["phone", "web", "b", "390x844", "dark", 4],
+      ["phone", "web", "b", "390x844", "light", 4],
+      ["phone", "web", "b", "667x200", "dark", 4],
+      ["phone", "web", "b", "667x200", "light", 4],
+      ["phone", null, "a", "400x380", "dark", 4],
+      ["phone", null, "a", "400x380", "light", 4],
+      ["phone", null, "a", "390x844", "dark", 4],
+      ["phone", null, "a", "390x844", "light", 4],
+      ["phone", null, "a", "667x200", "dark", 4],
+      ["phone", null, "a", "667x200", "light", 4],
+      ["phone", null, "b", "390x844", "dark", 4],
+      ["phone", null, "b", "390x844", "light", 4],
+      ["phone", null, "b", "667x200", "dark", 4],
+      ["phone", null, "b", "667x200", "light", 4],
     ];
-    for (const [platform, device, size, theme, count] of cases) {
+    for (const [platform, device, layout, size, theme, count] of cases) {
       const url = new URL(target);
-      url.search = new URLSearchParams({ platform, layout: "b", screen: "threadApprovals", size, theme, approvals: String(count) }).toString();
+      url.search = new URLSearchParams({ platform, layout, screen: "threadApprovals", size, theme, approvals: String(count) }).toString();
       if (device) url.searchParams.set("device", device);
       await index.goto(url.href);
       const frame = index.frameLocator("iframe");
@@ -61,18 +76,25 @@ try {
         const msg = composer.querySelector("textarea");
         const phoneMain = document.querySelector(".phoneMain");
         const pane = phoneMain || document.querySelector(".chat");
+        const outerH = el => {
+          if (!el) return 0;
+          const cs = getComputedStyle(el);
+          if (cs.display === "none") return 0;
+          return el.getBoundingClientRect().height + (parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0);
+        };
         let paneH = pane.getBoundingClientRect().height;
+        let tabsHidden = false;
+        let headerHidden = false;
         if (phoneMain) {
           const header = phoneMain.querySelector(":scope > .phoneheader");
           const tabs = phoneMain.querySelector(":scope > .phonetabs");
           const netline = phoneMain.querySelector(":scope > .netline");
-          paneH -= (header?.getBoundingClientRect().height || 0)
-            + (tabs && getComputedStyle(tabs).display !== "none" ? tabs.getBoundingClientRect().height : 0)
-            + (netline?.getBoundingClientRect().height || 0);
+          headerHidden = Boolean(header && getComputedStyle(header).display === "none");
+          tabsHidden = Boolean(tabs && getComputedStyle(tabs).display === "none");
+          paneH -= outerH(header) + outerH(tabs) + outerH(netline);
         }
         const fraction = parseFloat(getComputedStyle(dock).getPropertyValue("--thread-actions-fraction"));
         const expectedMax = paneH * fraction;
-        const winMax = innerHeight * fraction;
         const dockRect = dock.getBoundingClientRect();
         const compRect = composer.getBoundingClientRect();
         const probe = document.createElement("span");
@@ -97,8 +119,10 @@ try {
         const hitEl = document.elementFromPoint(bRect.left + bRect.width / 2, bRect.top + bRect.height / 2);
         return {
           inner: `${innerWidth}x${innerHeight}`,
-          paneH, expectedMax, winMax,
+          paneH, expectedMax,
           dockH: dockRect.height,
+          dockW: dockRect.width,
+          compW: compRect.width,
           scrollH: dock.scrollHeight,
           maxScrollY: Math.max(0, dock.scrollHeight - dock.clientHeight),
           horizOverflow: dock.scrollWidth > dock.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth + 1,
@@ -107,19 +131,38 @@ try {
           outlinesOk,
           composerVisible: compRect.top >= 0 && compRect.bottom <= innerHeight + 1 && compRect.height > 0,
           gapToComposer: compRect.top - dockRect.bottom,
+          btnH: bRect.height,
           btnInDock: bRect.top >= dRect.top - 1 && bRect.bottom <= dRect.bottom + 1 && bRect.left >= dRect.left - 1 && bRect.right <= dRect.right + 1,
           btnHit: Boolean(hitEl && lastBtn.contains(hitEl)),
+          tabsHidden,
+          headerHidden,
+          tabsClipped: Boolean(phoneMain && (() => {
+            const tabs = phoneMain.querySelector(":scope > .phonetabs");
+            if (!tabs || getComputedStyle(tabs).display === "none") return false;
+            return tabs.getBoundingClientRect().bottom > innerHeight + 1;
+          })()),
         };
       }, [line[theme].web, count]);
-      const label = `${platform}${device ? "/" + device : ""} ${size} ${theme} n=${count}`;
+      const label = `${platform}${device ? "/" + device : ""} ${layout} ${size} ${theme} n=${count}`;
       assert.equal(m.inner, size, label);
       assert.equal(m.cardCount, count, label);
-      assert.ok(Math.abs(m.dockH - Math.min(m.scrollH, m.expectedMax)) <= 1.5, label);
-      assert.ok(m.dockH < m.winMax, label);
+      assert.ok(Math.abs(m.dockH - Math.min(m.scrollH, m.expectedMax)) <= 1.5, `${label} dock=${m.dockH} exp=${Math.min(m.scrollH, m.expectedMax)}`);
+      assert.ok(Math.abs(m.dockW - m.compW) <= 1, `${label} width dock=${m.dockW} comp=${m.compW}`);
       assert.equal(m.horizOverflow, false, label);
       assert.equal(m.outlinesOk, true, label);
       assert.equal(m.composerVisible, true, label);
       assert.ok(m.gapToComposer >= -1, label);
+      assert.equal(m.tabsClipped, false, label);
+      if (platform === "phone") {
+        const minHit = layout === "b" && !device ? 44 : 48;
+        assert.ok(m.btnH >= minHit - 0.5, `${label} btnH=${m.btnH} min=${minHit}`);
+      }
+      if (platform === "phone" && size === "667x200") {
+        assert.equal(m.tabsHidden, true, label);
+        assert.equal(m.headerHidden, true, label);
+      } else {
+        assert.ok(m.dockH < Number(size.split("x")[1]) * 0.45, label);
+      }
       assert.equal(m.btnInDock, true, label);
       assert.equal(m.btnHit, true, label);
       if (m.scrollH > m.expectedMax + 1) assert.ok(m.maxScrollY > 1, label);
@@ -129,9 +172,27 @@ try {
       assert.equal(await frame.locator(".naraApprovalCard").count(), count - 1, label);
       assert.match(await frame.locator(".naraApprovalsStatus").innerText(), /승인함/, label);
       assert.equal(await frame.locator("[data-part=input] textarea").inputValue(), draftText, label);
+      const focusOk = await frame.locator("body").evaluate((_, remaining) => {
+        const active = document.activeElement;
+        if (remaining > 0) return Boolean(active && active.matches(".naraApprovalCard button[data-action=approve]"));
+        return Boolean(active && active.matches(".naraApprovalsHead h3"));
+      }, count - 1);
+      assert.equal(focusOk, true, `${label} focus`);
+      if (platform === "phone" && size === "400x380" && count === 4 && theme === "dark") {
+        await frame.locator(".phonetabs button[aria-label=확인]").click();
+        await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+        assert.equal(await frame.locator("[data-testid=thread-approvals-dock]").count(), 0, `${label} confirm tab`);
+        await frame.locator(".phonetabs button[aria-label=프로젝트]").click();
+        await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+        assert.equal(await frame.locator("[data-testid=thread-approvals-dock]").count(), 0, `${label} project tab`);
+        await frame.locator(".phonetabs button[aria-label=대화]").click();
+        await frame.locator("[data-testid=thread-approvals-dock]").waitFor();
+        assert.equal(await frame.locator(".naraApprovalCard").count(), 3, `${label} return chat`);
+      }
     }
     assert.deepEqual(errors, []);
     if (mode === "approvals") console.log(JSON.stringify({ approvalsCases: cases.length, failures: [] }));
+    else await index.goto(catalog.href);
   }
   if (mode === "approvals") {
   } else if (!mode || mode === "sizes") {

@@ -54,15 +54,69 @@
   let statusText = "";
   let dockEl = null;
   let observedPane = null;
+  let observedChrome = new Set();
   let resizeObserver = null;
-  let lastSavedDraft = null;
-  let draftSeeded = false;
+  let initialConversationKey = null;
+  let pendingFocus = null;
+
+  const outerVerticalHeight = el => {
+    if (!el) return 0;
+    const cs = getComputedStyle(el);
+    if (cs.display === "none") return 0;
+    return el.getBoundingClientRect().height + (parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0);
+  };
+
+  const getConversationKey = pane => {
+    if (pane.classList.contains("phoneMain")) {
+      const header = pane.querySelector(":scope > .phoneheader b");
+      const text = header ? header.textContent.trim() : "";
+      return text ? `phone:${text}` : null;
+    }
+    const titlebar = document.querySelector(".titlebar");
+    if (!titlebar) return null;
+    const nodes = [...titlebar.querySelectorAll("b, strong, .cut")];
+    const titleNode = nodes.length ? nodes[nodes.length - 1] : null;
+    const text = titleNode ? titleNode.textContent.trim() : titlebar.textContent.trim();
+    return text ? `desk:${text}` : null;
+  };
+
+  const syncObservedChrome = pane => {
+    if (!resizeObserver) return;
+    const next = new Set([pane]);
+    for (const selector of [
+      ":scope > .phoneheader",
+      ":scope > .phonetabs",
+      ":scope > .netline",
+      ":scope > .compose > [data-part=\"input\"]",
+      ":scope > [data-part=\"input\"].phonewrite"
+    ]) {
+      const node = pane.querySelector(selector);
+      if (node) next.add(node);
+    }
+    for (const prev of observedChrome) {
+      if (!next.has(prev)) {
+        resizeObserver.unobserve(prev);
+        observedChrome.delete(prev);
+      }
+    }
+    for (const node of next) {
+      if (!observedChrome.has(node)) {
+        resizeObserver.observe(node);
+        observedChrome.add(node);
+      }
+    }
+  };
 
   const updatePhonePaneHeight = () => {
-    if (!dockEl) return;
-    const phoneMain = dockEl.parentElement && dockEl.parentElement.classList.contains("phoneMain")
-      ? dockEl.parentElement
-      : null;
+    if (!dockEl || !dockEl.parentElement) return;
+    const pane = dockEl.parentElement;
+    const composer = pane.querySelector(":scope > .compose > [data-part=\"input\"], :scope > [data-part=\"input\"].phonewrite");
+    if (composer) {
+      dockEl.style.setProperty("--nara-composer-w", `${composer.getBoundingClientRect().width}px`);
+    } else {
+      dockEl.style.removeProperty("--nara-composer-w");
+    }
+    const phoneMain = pane.classList.contains("phoneMain") ? pane : null;
     if (!phoneMain) {
       dockEl.style.removeProperty("--nara-thread-pane-h");
       return;
@@ -70,11 +124,37 @@
     const header = phoneMain.querySelector(":scope > .phoneheader");
     const tabs = phoneMain.querySelector(":scope > .phonetabs");
     const netline = phoneMain.querySelector(":scope > .netline");
-    const headerH = header ? header.getBoundingClientRect().height : 0;
-    const tabsH = tabs && getComputedStyle(tabs).display !== "none" ? tabs.getBoundingClientRect().height : 0;
-    const netH = netline ? netline.getBoundingClientRect().height : 0;
-    const paneH = Math.max(0, phoneMain.clientHeight - headerH - tabsH - netH);
+    const paneH = Math.max(
+      0,
+      phoneMain.clientHeight - outerVerticalHeight(header) - outerVerticalHeight(tabs) - outerVerticalHeight(netline)
+    );
     dockEl.style.setProperty("--nara-thread-pane-h", `${paneH}px`);
+  };
+
+  const unmountDock = () => {
+    if (dockEl && dockEl.parentElement) dockEl.remove();
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+      observedChrome.clear();
+    }
+    observedPane = null;
+  };
+
+  const restoreFocus = () => {
+    if (!pendingFocus || !dockEl) return;
+    const { index, action } = pendingFocus;
+    pendingFocus = null;
+    const cards = dockEl.querySelectorAll(".naraApprovalCard");
+    if (cards.length) {
+      const targetCard = cards[Math.min(index, cards.length - 1)];
+      const targetBtn = targetCard.querySelector(`button[data-action="${action}"]`) || targetCard.querySelector("button");
+      if (targetBtn) {
+        targetBtn.focus({ preventScroll: true });
+        return;
+      }
+    }
+    const heading = dockEl.querySelector(".naraApprovalsHead h3");
+    if (heading) heading.focus({ preventScroll: true });
   };
 
   const renderDock = () => {
@@ -88,16 +168,26 @@
     const head = document.createElement("div");
     head.className = "naraApprovalsHead";
     const heading = document.createElement("h3");
+    heading.tabIndex = -1;
     heading.textContent = "확인할 요청";
     const countLabel = document.createElement("small");
     countLabel.textContent = `${items.length}건`;
     head.append(heading, countLabel);
     frag.append(head);
 
+    if (statusText) {
+      const status = document.createElement("small");
+      status.className = "naraApprovalsStatus";
+      status.setAttribute("role", "status");
+      status.setAttribute("aria-live", "polite");
+      status.textContent = statusText;
+      frag.append(status);
+    }
+
     if (items.length) {
       const list = document.createElement("div");
       list.className = "naraApprovalsList";
-      for (const item of items) {
+      items.forEach((item, index) => {
         const card = document.createElement("section");
         card.className = "inputProof naraApprovalCard";
         card.dataset.part = "ask";
@@ -124,18 +214,18 @@
         deny.type = "button";
         deny.textContent = "거절";
         deny.dataset.action = "deny";
-        deny.addEventListener("click", () => decide(item, "거절함"));
+        deny.addEventListener("click", () => decide(item, index, "deny", "거절함"));
         const approve = document.createElement("button");
         approve.type = "button";
         approve.className = "primary";
         approve.textContent = "승인";
         approve.dataset.action = "approve";
-        approve.addEventListener("click", () => decide(item, "승인함"));
+        approve.addEventListener("click", () => decide(item, index, "approve", "승인함"));
         actions.append(deny, approve);
 
         card.append(top, reason, actions);
         list.append(card);
-      }
+      });
       frag.append(list);
     } else {
       const empty = document.createElement("div");
@@ -148,59 +238,45 @@
       frag.append(empty);
     }
 
-    if (statusText) {
-      const status = document.createElement("small");
-      status.className = "naraApprovalsStatus";
-      status.setAttribute("role", "status");
-      status.textContent = statusText;
-      frag.append(status);
-    }
-
     dockEl.replaceChildren(frag);
     dockEl.scrollTop = savedScroll;
+    restoreFocus();
   };
 
-  const decide = (item, outcome) => {
+  const decide = (item, index, action, outcome) => {
+    pendingFocus = { index, action };
     items = items.filter(entry => entry.id !== item.id);
     statusText = `${item.title} · ${outcome}`;
     renderDock();
-  };
-
-  const setNativeValue = (textarea, value) => {
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-    if (setter) setter.call(textarea, value);
-    else textarea.value = value;
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-  };
-
-  const syncDraft = composer => {
-    const textarea = composer.querySelector("textarea");
-    if (!textarea) return;
-    const isFresh = !textarea.dataset.naraDraftBound;
-    if (isFresh) {
-      textarea.dataset.naraDraftBound = "1";
-      textarea.addEventListener("input", () => {
-        lastSavedDraft = textarea.value;
-      });
-    }
-    if (!draftSeeded) {
-      draftSeeded = true;
-      const seedDraft = params.get("draft");
-      if (seedDraft !== null && !textarea.value) {
-        lastSavedDraft = seedDraft;
-        setNativeValue(textarea, seedDraft);
-      }
-    } else if (isFresh && lastSavedDraft !== null && textarea.value !== lastSavedDraft) {
-      setNativeValue(textarea, lastSavedDraft);
-    }
   };
 
   const ensureMounted = () => {
     const desktopComposer = document.querySelector(".chat > .compose");
     const phoneComposer = document.querySelector(".phoneMain > .phonewrite");
     const anchor = desktopComposer || phoneComposer;
-    if (!anchor || !anchor.parentElement) return;
+    if (!anchor || !anchor.parentElement) {
+      unmountDock();
+      return;
+    }
     const pane = anchor.parentElement;
+    const conversationKey = getConversationKey(pane);
+    if (conversationKey) {
+      if (initialConversationKey === null) {
+        initialConversationKey = conversationKey;
+      } else if (conversationKey !== initialConversationKey) {
+        const sameShell = conversationKey.split(":")[0] === initialConversationKey.split(":")[0];
+        if (sameShell) {
+          unmountDock();
+          return;
+        }
+        initialConversationKey = conversationKey;
+      }
+    }
+
+    let beforeNode = anchor;
+    if (phoneComposer && anchor.previousElementSibling && anchor.previousElementSibling.classList.contains("inputChip")) {
+      beforeNode = anchor.previousElementSibling;
+    }
 
     if (!dockEl) {
       dockEl = document.createElement("section");
@@ -210,25 +286,22 @@
       renderDock();
     }
 
-    if (dockEl.parentElement !== pane || dockEl.nextElementSibling !== anchor) {
-      pane.insertBefore(dockEl, anchor);
+    if (dockEl.parentElement !== pane || dockEl.nextElementSibling !== beforeNode) {
+      pane.insertBefore(dockEl, beforeNode);
     }
 
     if (observedPane !== pane) {
-      if (resizeObserver) resizeObserver.disconnect();
+      if (resizeObserver) {
+        resizeObserver.disconnect();
+        observedChrome.clear();
+      }
       observedPane = pane;
       if (typeof ResizeObserver !== "undefined") {
         resizeObserver = new ResizeObserver(() => updatePhonePaneHeight());
-        resizeObserver.observe(pane);
-        const header = pane.querySelector(":scope > .phoneheader");
-        const tabs = pane.querySelector(":scope > .phonetabs");
-        if (header) resizeObserver.observe(header);
-        if (tabs) resizeObserver.observe(tabs);
       }
     }
-
+    syncObservedChrome(pane);
     updatePhonePaneHeight();
-    syncDraft(anchor);
   };
 
   const boot = () => {
