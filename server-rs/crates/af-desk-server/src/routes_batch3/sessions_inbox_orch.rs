@@ -3609,21 +3609,10 @@ pub async fn handle(
                     });
                 }
             }
-            let project_default_account = project_id
-                .and_then(|pid| db.get_project(pid).ok())
-                .and_then(|proj| proj.default_accounts.get(&norm_prov).cloned());
+            let project_default_account =
+                resolve_valid_project_default_account(db, project_id, &norm_prov);
             if explicit_req_account.is_none()
                 && let Some(ref default_acc_id) = project_default_account
-                && db.get_provider_account(default_acc_id).ok().is_some_and(|a| {
-                    a.get("enabled").and_then(Value::as_bool) == Some(true)
-                        && a.get("archivedAt").is_none_or(Value::is_null)
-                        && a.get("providerKind")
-                            .and_then(Value::as_str)
-                            .is_some_and(|k| {
-                                af_desk_db::normalize_provider_id(&k.trim().to_ascii_lowercase())
-                                    == norm_prov
-                            })
-                })
                 && let Some(obj) = resolved.as_object_mut()
             {
                 obj.insert(
@@ -6375,6 +6364,26 @@ async fn account_change_in_patch(
         message: "Changing the account starts a new conversation; change other fields separately"
             .to_string(),
     })
+}
+
+fn resolve_valid_project_default_account(
+    db: &DeskDb,
+    project_id: Option<&str>,
+    norm_prov: &str,
+) -> Option<String> {
+    let default_acc_id = project_id
+        .and_then(|pid| db.get_project(pid).ok())
+        .and_then(|proj| proj.default_accounts.get(norm_prov).cloned())?;
+    let acc = db.get_provider_account(&default_acc_id).ok()?;
+    let active = acc.get("enabled").and_then(Value::as_bool) == Some(true)
+        && acc.get("archivedAt").is_none_or(Value::is_null);
+    let same_provider = acc
+        .get("providerKind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| {
+            af_desk_db::normalize_provider_id(&k.trim().to_ascii_lowercase()) == norm_prov
+        });
+    (active && same_provider).then_some(default_acc_id)
 }
 
 async fn handle_session_switch_account(
@@ -10611,6 +10620,110 @@ mod tests {
         assert_eq!(turn_count, 0);
         assert!(db.get_artifact(&att_id).is_err());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_valid_project_default_account_rejects_mismatch_disabled_archived_and_missing() {
+        let root =
+            std::env::temp_dir().join(format!("af-proj-default-guard-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).expect("mkdir");
+        let db =
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db");
+        let (project, _) = db
+            .create_project(&json!({ "name": "Default Guard", "path": root.to_str().unwrap() }))
+            .expect("create project");
+
+        db.create_provider_account(&json!({
+            "id": "acc-codex-ok",
+            "providerKind": "codex",
+            "label": "Codex OK",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "enabled": true,
+        }))
+        .expect("create codex ok");
+        db.create_provider_account(&json!({
+            "id": "acc-claude-other",
+            "providerKind": "claude",
+            "label": "Claude Other",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "enabled": true,
+        }))
+        .expect("create claude other");
+        db.create_provider_account(&json!({
+            "id": "acc-codex-off",
+            "providerKind": "codex",
+            "label": "Codex Disabled",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "enabled": false,
+        }))
+        .expect("create codex off");
+        db.create_provider_account(&json!({
+            "id": "acc-codex-arch",
+            "providerKind": "codex",
+            "label": "Codex Archived",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "enabled": true,
+        }))
+        .expect("create codex arch");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE provider_accounts SET archived_at = '2026-12-29T00:00:00Z' WHERE id = 'acc-codex-arch'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("archive codex account");
+
+        let set_default = |acc_id: &str| {
+            let encoded = serde_json::to_string(&json!({ "codex": acc_id })).expect("encode");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE projects SET default_accounts_json = ?1 WHERE id = ?2",
+                    af_desk_db::rusqlite::params![encoded, project.id],
+                )?;
+                Ok(())
+            })
+            .expect("update default_accounts_json");
+        };
+
+        set_default("acc-codex-ok");
+        assert_eq!(
+            super::resolve_valid_project_default_account(&db, Some(&project.id), "codex")
+                .as_deref(),
+            Some("acc-codex-ok")
+        );
+
+        set_default("acc-claude-other");
+        assert_eq!(
+            super::resolve_valid_project_default_account(&db, Some(&project.id), "codex"),
+            None
+        );
+
+        set_default("acc-codex-off");
+        assert_eq!(
+            super::resolve_valid_project_default_account(&db, Some(&project.id), "codex"),
+            None
+        );
+
+        set_default("acc-codex-arch");
+        assert_eq!(
+            super::resolve_valid_project_default_account(&db, Some(&project.id), "codex"),
+            None
+        );
+
+        set_default("acc-missing");
+        assert_eq!(
+            super::resolve_valid_project_default_account(&db, Some(&project.id), "codex"),
+            None
+        );
+
+        let _ = db.close();
         let _ = fs::remove_dir_all(&root);
     }
 }

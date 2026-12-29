@@ -2059,7 +2059,13 @@ export function ProviderAccountsSettings({
         onVerified={refresh}
         onRename={(id) => {
           const target = accounts.find((entry) => entry.account.id === id);
-          if (target) openRenameDialog(target);
+          if (target) {
+            openRenameDialog(target);
+            return;
+          }
+          setRenameTargetId(id);
+          setRenameInput("");
+          setRenameError(null);
         }}
         formatError={formatProviderAccountMutationError}
       />

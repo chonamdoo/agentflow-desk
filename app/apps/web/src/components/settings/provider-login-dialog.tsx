@@ -708,7 +708,7 @@ export function ProviderLoginDialog({
           ? [cancelButton, recheckButton(true)]
           : [closeButton, startButton("providers.login.retry", false), recheckButton(true)];
       case "connected":
-        return onRename && accountId
+        return !viewOnly && onRename && accountId
           ? [
               closeButton,
               <Button

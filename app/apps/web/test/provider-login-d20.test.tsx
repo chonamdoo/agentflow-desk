@@ -1633,4 +1633,34 @@ describe("remote owner login dialog", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(onRename).toHaveBeenCalledExactlyOnceWith("acc-codex-1");
   });
+
+  it("hides post-verification rename action in viewOnly mode", () => {
+    const { client } = remoteClient("codex", {
+      state: "succeeded",
+      verificationState: "verified",
+    });
+    renderWithClient(
+      <ProviderLoginDialog
+        accountId="acc-codex-1"
+        hostKind="local_mac"
+        loginSessionSupported
+        viewOnly
+        startOutcome={{
+          kind: "session",
+          session: remoteSession("acc-codex-1", {
+            state: "succeeded",
+            verificationState: "verified",
+          }),
+        }}
+        onStartAttempt={vi.fn()}
+        onClose={vi.fn()}
+        onProbe={vi.fn()}
+        onVerified={vi.fn()}
+        onRename={vi.fn()}
+        formatError={(_e, fb) => fb}
+      />,
+      client,
+    );
+    expect(screen.queryByTestId("login-session-rename-btn")).toBeNull();
+  });
 });
