@@ -78,6 +78,8 @@ data class MobileDeviceDto(
     val deviceId: String = "",
     val name: String = "",
     val state: String = "",
+    val canBoot: Boolean? = null,
+    val bootBlockedReason: String? = null,
 )
 
 @Serializable

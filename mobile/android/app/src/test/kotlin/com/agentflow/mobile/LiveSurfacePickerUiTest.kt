@@ -139,6 +139,45 @@ class LiveSurfacePickerUiTest {
     }
 
     @Test
+    fun blockedStoppedAvdShowsKoreanReasonIsDisabledAndAnnouncesState() {
+        val clicked = mutableListOf<String?>()
+        val blocked = LiveSurfaceUiState(
+            sessionId = "sess-1",
+            capabilities = ALL_LIVE_CAPABILITIES,
+            isReadOnly = false,
+            pickerOpen = true,
+            targetChoices = persistentListOf(
+                LiveSurfaceTarget("emulator-5554", "Pixel 8", isStopped = false),
+                LiveSurfaceTarget(
+                    id = "avd:Scoped_Blocked",
+                    name = "Scoped Blocked",
+                    isStopped = true,
+                    canBoot = false,
+                    bootBlockedReason = "Project-scoped mobile sessions cannot boot or shut down shared host devices.",
+                ),
+            ),
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Surface(modifier = Modifier.fillMaxSize(), color = AgentFlowTokens.colors.bg) {
+                    Column(Modifier.padding(AgentFlowSpacing.s4u)) {
+                        LiveSurfacePickerContent(state = blocked, onOpenKind = { _, id -> clicked += id })
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("실행 중").assertIsDisplayed()
+        compose.onNodeWithText("제한됨").assertIsDisplayed()
+        compose.onNodeWithText(
+            "프로젝트로 범위가 제한된 휴대폰은 새 기기를 켤 수 없어요. 이미 켜진 허용 기기만 선택하거나 허용된 컴퓨터에서 켜 주세요.",
+        ).assertIsDisplayed()
+        compose.onAllNodesWithText("Project-scoped", substring = true).assertCountEquals(0)
+        compose.onNodeWithTag("live-surface-target-avd:Scoped_Blocked").assertIsNotEnabled()
+        compose.onNodeWithTag("live-surface-target-emulator-5554").assertIsEnabled().performClick()
+        assertEquals(listOf("emulator-5554"), clicked)
+    }
+
+    @Test
     fun pickerFitsAt320dpInBothThemes() = checkPicker(320)
 
     @Test

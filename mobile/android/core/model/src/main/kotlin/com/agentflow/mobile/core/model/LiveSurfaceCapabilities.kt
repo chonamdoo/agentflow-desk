@@ -48,7 +48,12 @@ data class LiveSurfaceTarget(
     val id: String,
     val name: String,
     val isStopped: Boolean = false,
-)
+    val canBoot: Boolean? = null,
+    val bootBlockedReason: String? = null,
+) {
+    val isBootBlocked: Boolean
+        get() = isStopped && canBoot == false
+}
 
 fun liveSurfaceKindLabel(kind: LiveSurfaceKind): String = when (kind) {
     LiveSurfaceKind.ANDROID -> "Android 에뮬레이터"
@@ -86,6 +91,8 @@ fun liveSurfaceOpenErrorText(
     val label = liveSurfaceKindLabel(kind)
     return when {
         code == "in_use" -> "$label 화면을 다른 작업에서 쓰고 있어요. 그 화면을 닫은 뒤 다시 눌러 주세요."
+        code == "ambiguous_device" -> "같은 이름의 Android 에뮬레이터가 여러 대 켜져 있어요. 컴퓨터에서 확인해 주세요."
+        code == "device_shutting_down" -> "기기를 끄는 중이에요. 완전히 꺼진 뒤 다시 선택해 주세요."
         code == "capability_unavailable" -> liveCapabilityReasonText(kind, reason)
         code == "device_not_found" -> "선택한 Android 가상 기기를 찾지 못했어요. 목록을 새로고침한 뒤 다시 눌러 주세요."
         code == "invalid_target_id" -> "Android 가상 기기 이름이 올바르지 않아요. 목록을 새로고침한 뒤 다시 눌러 주세요."
@@ -115,7 +122,17 @@ fun liveSurfaceStateErrorText(reasonCode: String?, message: String?): String? = 
     "device_not_found" -> "선택한 Android 가상 기기를 찾지 못했어요. 목록을 새로고침한 뒤 다시 눌러 주세요."
     "invalid_target_id" -> "Android 가상 기기 이름이 올바르지 않아요. 목록을 새로고침한 뒤 다시 눌러 주세요."
     "in_use" -> "다른 작업에서 쓰고 있는 기기예요. 그 화면을 닫은 뒤 다시 눌러 주세요."
+    "ambiguous_device" -> "같은 이름의 Android 에뮬레이터가 여러 대 켜져 있어요. 컴퓨터에서 확인해 주세요."
+    "device_shutting_down" -> "기기를 끄는 중이에요. 완전히 꺼진 뒤 다시 선택해 주세요."
     else -> message?.takeIf { it.isNotBlank() }
+}
+
+fun liveSurfaceBootBlockedText(reason: String?): String = when {
+    reason?.contains("project-scoped", ignoreCase = true) == true ->
+        "프로젝트로 범위가 제한된 휴대폰은 새 기기를 켤 수 없어요. 이미 켜진 허용 기기만 선택하거나 허용된 컴퓨터에서 켜 주세요."
+    reason.isNullOrBlank() ->
+        "이 휴대폰에서는 꺼진 가상 기기를 켤 수 없어요. 이미 켜진 허용 기기만 선택해 주세요."
+    else -> "이 휴대폰에서는 꺼진 가상 기기를 켤 수 없어요. 이미 켜진 허용 기기만 선택하거나 허용된 컴퓨터에서 켜 주세요."
 }
 
 fun liveSurfaceShutdownErrorText(statusCode: Int, code: String?): String = when {

@@ -104,6 +104,8 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
                             id = id,
                             name = device.name.ifBlank { id.removePrefix(ANDROID_AVD_PREFIX) },
                             isStopped = true,
+                            canBoot = device.canBoot,
+                            bootBlockedReason = device.bootBlockedReason,
                         )
                     else -> null
                 }

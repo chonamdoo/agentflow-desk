@@ -18,6 +18,7 @@ import com.agentflow.mobile.core.model.LiveSurfaceSummary
 import com.agentflow.mobile.core.model.LiveSurfaceTarget
 import com.agentflow.mobile.core.model.formatLiveSurfaceChipLabel
 import com.agentflow.mobile.core.model.liveCapabilityReasonText
+import com.agentflow.mobile.core.model.liveSurfaceBootBlockedText
 import com.agentflow.mobile.core.model.liveSurfaceKindLabel
 import com.agentflow.mobile.core.model.liveSurfaceOpenErrorText
 import com.agentflow.mobile.core.model.liveSurfaceShutdownErrorText
@@ -272,6 +273,13 @@ class LiveSurfaceViewModel internal constructor(
         val current = _state.value
         val sessionId = current.sessionId ?: return
         if (!current.available || kind == LiveSurfaceKind.UNKNOWN || current.openingKind != null) return
+        if (kind == LiveSurfaceKind.ANDROID && targetId != null) {
+            val blockedChoice = current.targetChoices.firstOrNull { it.id == targetId && it.isBootBlocked }
+            if (blockedChoice != null) {
+                failOpen(liveSurfaceBootBlockedText(blockedChoice.bootBlockedReason))
+                return
+            }
+        }
         val sessionGen = sessionGeneration
         val sequence = ++openSequence
         _state.update { it.copy(openingKind = kind, openFailure = null, targetChoices = persistentListOf()) }
@@ -1011,9 +1019,19 @@ class LiveSurfaceViewModel internal constructor(
                     else -> null
                 }
                 if (terminalStatus != null) {
+                    val wasStarting = _state.value.surfaces
+                        .firstOrNull { it.surfaceId == surfaceId }
+                        ?.state == LiveSurfaceState.STARTING
+                    val terminalMessage = when {
+                        terminalStatus == 404 && wasStarting ->
+                            liveSurfaceStateErrorText("boot_failed", err.message)
+                        terminalStatus == 401 ->
+                            liveSurfaceOpenErrorText(LiveSurfaceKind.UNKNOWN, 401, null, null)
+                        else -> err.message
+                    } ?: "실행 화면을 열 수 없어요."
                     handleTerminalStreamFailure(
                         surfaceId = surfaceId,
-                        message = err.message ?: "실행 화면을 열 수 없어요.",
+                        message = terminalMessage,
                     )
                 } else {
                     _frameBytes.value = null

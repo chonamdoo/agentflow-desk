@@ -27,6 +27,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
@@ -43,6 +47,7 @@ import com.agentflow.mobile.core.model.LIVE_SURFACE_OPENABLE_KINDS
 import com.agentflow.mobile.core.model.LiveCapabilityState
 import com.agentflow.mobile.core.model.LiveSurfaceKind
 import com.agentflow.mobile.core.model.liveCapabilityReasonText
+import com.agentflow.mobile.core.model.liveSurfaceBootBlockedText
 import com.agentflow.mobile.core.model.liveSurfaceKindLabel
 import com.agentflow.mobile.viewmodel.LiveSurfaceUiState
 
@@ -120,21 +125,45 @@ internal fun ColumnScope.LiveSurfacePickerContent(
                 color = tokens.fg,
             )
             state.targetChoices.forEach { target ->
+                val blockedReason = if (target.isBootBlocked) {
+                    liveSurfaceBootBlockedText(target.bootBlockedReason)
+                } else {
+                    null
+                }
                 val subtitle = when {
+                    blockedReason != null -> blockedReason
                     target.isStopped -> "선택하면 창 없이 시작"
                     target.id != target.name -> target.id
                     else -> null
                 }
+                val trailing = when {
+                    target.isBootBlocked -> "제한됨"
+                    target.isStopped -> "꺼짐"
+                    else -> "실행 중"
+                }
+                val rowModifier = Modifier
+                    .testTag("live-surface-target-${target.id}")
+                    .then(
+                        if (blockedReason != null) {
+                            Modifier.semantics(mergeDescendants = true) {
+                                disabled()
+                                stateDescription = "켜기 제한됨"
+                                contentDescription = "${target.name}, $blockedReason"
+                            }
+                        } else {
+                            Modifier
+                        },
+                    )
                 NaraRow(
                     title = target.name,
                     subtitle = subtitle,
-                    trailing = if (target.isStopped) "꺼짐" else "실행 중",
-                    onClick = if (state.openingKind == null) {
+                    trailing = trailing,
+                    onClick = if (state.openingKind == null && !target.isBootBlocked) {
                         { onOpenKind(LiveSurfaceKind.ANDROID, target.id) }
                     } else {
                         null
                     },
-                    modifier = Modifier.testTag("live-surface-target-${target.id}"),
+                    modifier = rowModifier,
                 )
             }
         }

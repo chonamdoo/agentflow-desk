@@ -280,6 +280,7 @@ class LiveSurfaceDeviceServerTest : WiringServerCase() {
         val listed = runBlocking { repo.listAndroidTargets() }.getOrThrow()
         assertEquals(listOf("emulator-5554", "avd:Pixel_Mirror"), listed.map { it.id })
         assertEquals(listOf(false, true), listed.map { it.isStopped })
+        assertEquals(listOf(null, true), listed.map { it.canBoot })
         assertFalse(emulatorLog.exists())
 
         compose.runOnIdle { vm.openKind(LiveSurfaceKind.ANDROID) }
@@ -322,7 +323,8 @@ class LiveSurfaceDeviceServerTest : WiringServerCase() {
         compose.runOnIdle { vm.stopSurface(activeSurfaceId) }
         await { vm.state.value.surfaceOfKind(LiveSurfaceKind.ANDROID) == null }
         assertFalse(killLog.exists())
-        assertTrue(avdList.delete())
+        assertTrue(File(root, "avd.pixel_mirror.running").delete())
+        assertTrue(emulatorLog.delete())
 
         val projectDir = File(root, "proj").apply { mkdirs() }
         val projectId = call(
@@ -346,7 +348,28 @@ class LiveSurfaceDeviceServerTest : WiringServerCase() {
             "/api/sessions",
             """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${projectDir.absolutePath}","projectId":"$projectId","title":"제한 대화"}""",
         ).text("sessionId")
+        val scopedRepo = repository(scopedToken, MobileScope.MOBILE_STANDARD)
+        val scopedTargets = runBlocking { scopedRepo.listAndroidTargets() }.getOrThrow()
+        assertEquals(listOf("emulator-5554", "avd:Pixel_Mirror"), scopedTargets.map { it.id })
+        assertEquals(listOf(null, false), scopedTargets.map { it.canBoot })
+        assertTrue(scopedTargets[1].isBootBlocked)
+        assertFalse(scopedTargets[1].bootBlockedReason.isNullOrBlank())
+        assertFalse(emulatorLog.exists())
+
         val scopedVm = phone(scopedToken, MobileScope.MOBILE_STANDARD, scopedSession, capabilities(scopedToken, MobileScope.MOBILE_STANDARD))
+        compose.runOnIdle { scopedVm.openKind(LiveSurfaceKind.ANDROID) }
+        await { scopedVm.state.value.pickerOpen && scopedVm.state.value.targetChoices.size == 2 }
+        compose.runOnIdle { scopedVm.openKind(LiveSurfaceKind.ANDROID, "avd:Pixel_Mirror") }
+        await { scopedVm.state.value.openFailure != null }
+        assertTrue(scopedVm.state.value.openFailure.orEmpty().contains("프로젝트로 범위가 제한된 휴대폰"))
+        assertFalse(emulatorLog.exists())
+
+        val scopedBootRefused = runBlocking {
+            scopedRepo.createSurface(scopedSession, LiveSurfaceKind.ANDROID, "avd:Pixel_Mirror")
+        }.exceptionOrNull() as LiveSurfaceHttpException
+        assertEquals(403, scopedBootRefused.statusCode)
+        assertFalse(emulatorLog.exists())
+
         compose.runOnIdle { scopedVm.openKind(LiveSurfaceKind.ANDROID, "emulator-5554") }
         await { scopedVm.showsFrames() }
         val scopedSurfaceId = requireNotNull(scopedVm.state.value.activeSurfaceId)
@@ -362,5 +385,6 @@ class LiveSurfaceDeviceServerTest : WiringServerCase() {
         compose.runOnIdle { scopedVm.stopSurface(scopedSurfaceId) }
         await { scopedVm.state.value.surfaceOfKind(LiveSurfaceKind.ANDROID) == null }
         assertFalse(killLog.exists())
+        assertTrue(avdList.delete())
     }
 }

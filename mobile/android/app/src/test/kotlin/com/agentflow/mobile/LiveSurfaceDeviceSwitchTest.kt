@@ -752,6 +752,41 @@ class LiveSurfaceDeviceSwitchTest {
         )
         assertTrue(vm.state.value.isOpen)
         assertEquals("s-android", vm.state.value.activeSurfaceId)
+
+        desk.createError = null
+        desk.surfaces = listOf(surface(LiveSurfaceKind.CHROME))
+        vm.openOverlay("s-chrome")
+        runCurrent()
+        goLive(desk, "s-chrome")
+        vm.claimControl()
+        desk.listener.onControlChanged("s-chrome", 2L, LiveSurfaceControlOwner.USER, "나", true)
+        runCurrent()
+        vm.setTextInputOpen(true)
+        vm.editTextDraft("크롬 초안")
+        desk.targets = listOf(
+            LiveSurfaceTarget("emulator-5554", "Pixel 8", isStopped = false),
+            LiveSurfaceTarget(
+                id = "avd:Blocked_Avd",
+                name = "Blocked Avd",
+                isStopped = true,
+                canBoot = false,
+                bootBlockedReason = "Project-scoped mobile sessions cannot boot or shut down shared host devices.",
+            ),
+        )
+        val createdBefore = desk.created.size
+        vm.openKind(LiveSurfaceKind.ANDROID)
+        runCurrent()
+        assertTrue(vm.state.value.pickerOpen)
+        vm.openKind(LiveSurfaceKind.ANDROID, "avd:Blocked_Avd")
+        runCurrent()
+        assertEquals(createdBefore, desk.created.size)
+        assertEquals(
+            "프로젝트로 범위가 제한된 휴대폰은 새 기기를 켤 수 없어요. 이미 켜진 허용 기기만 선택하거나 허용된 컴퓨터에서 켜 주세요.",
+            vm.state.value.openFailure,
+        )
+        assertTrue(vm.state.value.isOpen)
+        assertEquals("s-chrome", vm.state.value.activeSurfaceId)
+        assertEquals("크롬 초안", vm.state.value.textInputDraft)
         vm.detachSession()
     }
 

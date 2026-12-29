@@ -203,12 +203,18 @@ class LiveSurfaceContractAndRepoTest {
 
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(
-                    """{"devices":[{"platform":"android","deviceId":"avd:Tablet","name":"Tablet","state":"stopped"},{"platform":"android","deviceId":"emulator-5554","name":"Pixel 8","state":"device"},{"platform":"android","deviceId":"R3CN30","name":"내 휴대폰","state":"device"},{"platform":"android","deviceId":"avd:","name":"Empty","state":"stopped"},{"platform":"android","deviceId":"avd:-flag","name":"Flag","state":"stopped"},{"platform":"android","deviceId":"avd:../x","name":"Traversal","state":"stopped"},{"platform":"android","deviceId":"avd:a b","name":"Space","state":"stopped"},{"platform":"android","deviceId":"emulator-5556","name":"Old","state":"offline"},{"platform":"ios","deviceId":"emulator-9","name":"iPhone","state":"device"}]}""",
+                    """{"devices":[{"platform":"android","deviceId":"avd:Tablet","name":"Tablet","state":"stopped","canBoot":false,"bootBlockedReason":"Project-scoped mobile sessions cannot boot or shut down shared host devices."},{"platform":"android","deviceId":"avd:Legacy","name":"Legacy","state":"stopped"},{"platform":"android","deviceId":"emulator-5554","name":"Pixel 8","state":"device"},{"platform":"android","deviceId":"R3CN30","name":"내 휴대폰","state":"device"},{"platform":"android","deviceId":"avd:","name":"Empty","state":"stopped"},{"platform":"android","deviceId":"avd:-flag","name":"Flag","state":"stopped"},{"platform":"android","deviceId":"avd:../x","name":"Traversal","state":"stopped"},{"platform":"android","deviceId":"avd:a b","name":"Space","state":"stopped"},{"platform":"android","deviceId":"emulator-5556","name":"Old","state":"offline"},{"platform":"ios","deviceId":"emulator-9","name":"iPhone","state":"device"}]}""",
                 ),
             )
             val targets = repo.listAndroidTargets().getOrThrow()
-            assertEquals(listOf("emulator-5554", "avd:Tablet"), targets.map { it.id })
-            assertEquals(listOf(false, true), targets.map { it.isStopped })
+            assertEquals(listOf("emulator-5554", "avd:Tablet", "avd:Legacy"), targets.map { it.id })
+            assertEquals(listOf(false, true, true), targets.map { it.isStopped })
+            assertEquals(listOf(null, false, null), targets.map { it.canBoot })
+            assertEquals(listOf(false, true, false), targets.map { it.isBootBlocked })
+            assertEquals(
+                "Project-scoped mobile sessions cannot boot or shut down shared host devices.",
+                targets[1].bootBlockedReason,
+            )
 
             assertTrue(repo.shutdownDevice(LiveSurfaceKind.ANDROID, "avd:Tablet").isFailure)
             assertTrue(repo.shutdownDevice(LiveSurfaceKind.ANDROID, "R3CN30").isFailure)
