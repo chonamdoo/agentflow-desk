@@ -1119,9 +1119,11 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), HybridRuntimeError> {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder
-            .create(path)
-            .map_err(|err| HybridRuntimeError::StateIo(err.to_string()))?;
+        match builder.create(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(HybridRuntimeError::StateIo(err.to_string())),
+        }
     }
     let meta =
         fs::symlink_metadata(path).map_err(|err| HybridRuntimeError::StateIo(err.to_string()))?;
@@ -1707,7 +1709,9 @@ fn prepare_evidence_target_path(
         lease_id,
         artifact_rel_path,
     );
-    ensure_evidence_dirs_pruning(&staging_dirs)?;
+    ensure_private_dir(&staging_dirs[0])?;
+    ensure_private_dir(&staging_dirs[1])?;
+    ensure_evidence_dirs_pruning(&staging_dirs[2..])?;
     let final_root = state_dir.join(HYBRID_EVIDENCE_DIR);
     let (final_dirs, final_lease_dir, final_parent_dir, final_path) = build_evidence_dirs(
         &final_root,
@@ -1781,6 +1785,143 @@ fn create_evidence_temp_file(parent_dir: &Path) -> Result<(PathBuf, File), Hybri
     Ok((tmp_path, file))
 }
 
+#[cfg(unix)]
+fn unix_open_nofollow_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100 | 0x0004
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0x8000 | 0x800
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "s390x"
+        )
+    ))]
+    {
+        0x20000 | 0x800
+    }
+    #[cfg(all(
+        target_os = "android",
+        any(target_arch = "x86_64", target_arch = "x86")
+    ))]
+    {
+        0x20000 | 0x800
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000 | 0x800
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "aarch64", target_arch = "arm")
+        ),
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "s390x",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k"
+            )
+        ),
+        all(
+            target_os = "android",
+            any(target_arch = "x86_64", target_arch = "x86")
+        )
+    )))]
+    {
+        compile_error!("unsupported unix target for O_NOFOLLOW");
+    }
+}
+
+fn open_evidence_temp_nofollow(tmp_path: &Path) -> Result<File, HybridRuntimeError> {
+    let meta = match fs::symlink_metadata(tmp_path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            let _ = fs::remove_file(tmp_path);
+            return Err(HybridRuntimeError::StateIo(err.to_string()));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        let _ = fs::remove_file(tmp_path);
+        return Err(HybridRuntimeError::UnsafePath(
+            tmp_path.display().to_string(),
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_open_nofollow_flags());
+    }
+    let file = match opts.open(tmp_path) {
+        Ok(file) => file,
+        Err(err) => {
+            let _ = fs::remove_file(tmp_path);
+            return Err(HybridRuntimeError::StateIo(err.to_string()));
+        }
+    };
+    let open_meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => {
+            let _ = fs::remove_file(tmp_path);
+            return Err(HybridRuntimeError::StateIo(err.to_string()));
+        }
+    };
+    if !open_meta.file_type().is_file() {
+        let _ = fs::remove_file(tmp_path);
+        return Err(HybridRuntimeError::UnsafePath(
+            tmp_path.display().to_string(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(tmp_path);
+            return Err(HybridRuntimeError::StateIo(err.to_string()));
+        }
+    }
+    Ok(file)
+}
+
 fn finalize_evidence_temp_file(
     tmp_path: &Path,
     final_dirs: &[PathBuf],
@@ -1790,21 +1931,7 @@ fn finalize_evidence_temp_file(
     expected_sha256: &str,
     finalized: &mut bool,
 ) -> Result<(), HybridRuntimeError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(err) = fs::set_permissions(tmp_path, fs::Permissions::from_mode(0o600)) {
-            let _ = fs::remove_file(tmp_path);
-            return Err(HybridRuntimeError::StateIo(err.to_string()));
-        }
-    }
-    let mut reader = match File::open(tmp_path) {
-        Ok(f) => f,
-        Err(err) => {
-            let _ = fs::remove_file(tmp_path);
-            return Err(HybridRuntimeError::StateIo(err.to_string()));
-        }
-    };
+    let mut reader = open_evidence_temp_nofollow(tmp_path)?;
     let mut hasher = Sha256::new();
     let mut actual_bytes: u64 = 0;
     let mut buf = [0u8; 8192];
@@ -7681,6 +7808,52 @@ mod tests {
                 .is_err()
         );
         assert!(!bad_lease_path.join("a").exists());
+        assert!(staging_root.exists());
+        assert!(coord_dir.exists());
+
+        #[cfg(unix)]
+        {
+            let path_max = if cfg!(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            )) {
+                1024usize
+            } else {
+                4096usize
+            };
+            let long_root = TempDir::new("af-rt-m1-shared-keep");
+            let coord_id = "coord-keep-shared";
+            let lease_id = "lease-keep-shared";
+            let rel_seg = "x".repeat(220);
+            let rel_path = format!("fresh/{rel_seg}/b.bin");
+            let overhead = HYBRID_EVIDENCE_STAGING_DIR.len() + 1 + 64 + 1 + 64 + 1 + 5 + 1;
+            let mut state_dir = long_root.path.clone();
+            let target_state_len = path_max.saturating_sub(overhead + 1 + 120);
+            while state_dir.as_os_str().len() < target_state_len {
+                let step = (target_state_len - state_dir.as_os_str().len()).min(100);
+                if step == 1 {
+                    state_dir = state_dir.join("d");
+                    break;
+                }
+                state_dir = state_dir.join("d".repeat(step - 1));
+            }
+            fs::create_dir_all(&state_dir).unwrap();
+            let shared_root = state_dir.join(HYBRID_EVIDENCE_STAGING_DIR);
+            let shared_coord = shared_root.join(evidence_dir_segment(coord_id));
+            let lease_dir = shared_coord.join(evidence_dir_segment(lease_id));
+            assert!(!shared_root.exists());
+            assert!(
+                prepare_evidence_target_path(&state_dir, coord_id, lease_id, &rel_path).is_err()
+            );
+            assert!(!lease_dir.join("fresh").exists());
+            assert!(!lease_dir.exists());
+            assert!(shared_root.exists());
+            assert!(shared_coord.exists());
+        }
 
         #[cfg(unix)]
         {
@@ -8147,5 +8320,53 @@ mod tests {
         assert_eq!(runtime.total_committed_bytes(), 100);
         let persisted = load_persisted_state(&state_dir.path).unwrap().unwrap();
         assert_eq!(persisted.committed_evidence_bytes, 100);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finalize_evidence_temp_file_rejects_symlink_without_chmodding_target() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let state_dir = TempDir::new("af-rt-m2-sym-state");
+        let external_dir = TempDir::new("af-rt-m2-sym-ext");
+        let external_target = external_dir.path.join("secret.txt");
+        fs::write(&external_target, b"external").unwrap();
+        fs::set_permissions(&external_target, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let paths =
+            prepare_evidence_target_path(&state_dir.path, "coord-m2", "lease-m2", "a.bin").unwrap();
+        let (tmp_path, file) = create_evidence_temp_file(&paths.staging_parent_dir).unwrap();
+        drop(file);
+        fs::remove_file(&tmp_path).unwrap();
+        std::os::unix::fs::symlink(&external_target, &tmp_path).unwrap();
+
+        assert!(
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(unix_open_nofollow_flags())
+                .open(&tmp_path)
+                .is_err()
+        );
+
+        let mut finalized = false;
+        let err = finalize_evidence_temp_file(
+            &tmp_path,
+            &paths.final_dirs,
+            &paths.final_parent_dir,
+            &paths.final_path,
+            8,
+            &af_redact::sha256_hex(b"external"),
+            &mut finalized,
+        );
+        assert!(err.is_err());
+        assert!(!finalized);
+        assert!(!paths.final_path.exists());
+        let target_mode = fs::symlink_metadata(&external_target)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(target_mode, 0o644);
+        assert_eq!(fs::read(&external_target).unwrap(), b"external");
     }
 }
