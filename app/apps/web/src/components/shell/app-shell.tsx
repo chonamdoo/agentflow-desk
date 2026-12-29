@@ -231,8 +231,7 @@ function Workspace() {
       ? params.projectId
       : undefined;
   const projectChat = useRoleSession("pm", projectChatId ?? null);
-  const isOrchestratorNewRoute =
-    pathname === "/" || pathname === "/new" || pathname === "/new/";
+  const isOrchestratorNewRoute = pathname === "/" || pathname === "/new" || pathname === "/new/";
   const orchestratorSession = useRoleSession("orchestrator", null);
   const sideChatParentId = sessionId ?? (projectChatId ? projectChat?.id : undefined);
   const sideChatParentIdRef = useRef(sideChatParentId);
@@ -434,6 +433,27 @@ function Workspace() {
   );
   const canExpandLiveMirror = liveMirrorLayout.mode === "docked";
   const desktopExpandedLiveMirror = liveMirrorActive && canExpandLiveMirror && liveMirrorExpanded;
+  const mirrorFrame = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const frame = mirrorFrame.current;
+    if (!frame || !liveSurfaceSessionId || !desktopExpandedLiveMirror || !hasUnifiedThreadHeader)
+      return;
+    const outlet = frame.querySelector('[data-nara-content-slot="true"]');
+    const header = outlet?.querySelector('[data-chat-header="true"]');
+    if (!outlet || !header) return;
+    const align = () => {
+      const top = header.getBoundingClientRect().bottom - frame.getBoundingClientRect().top;
+      frame.style.setProperty("--mirror-content-top", `${Math.max(0, top)}px`);
+    };
+    align();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(align);
+    observer?.observe(outlet);
+    observer?.observe(header);
+    return () => {
+      observer?.disconnect();
+      frame.style.removeProperty("--mirror-content-top");
+    };
+  }, [desktopExpandedLiveMirror, hasUnifiedThreadHeader, liveSurfaceSessionId]);
   const mobileFullscreenLiveMirror = liveMirrorActive && liveMirrorLayout.mode === "fullscreen";
   const fullscreenLiveMirrorOpen = mobileFullscreenLiveMirror;
   const showRightStack = Boolean(
@@ -525,7 +545,7 @@ function Workspace() {
         <div key="shell-sidebar-divider" className="w-px shrink-0" />
       )}
 
-      <div className="relative flex min-h-0 min-w-0 flex-1">
+      <div ref={mirrorFrame} className="relative flex min-h-0 min-w-0 flex-1">
         <main
           key="shell-main"
           inert={fullscreenLiveMirrorOpen || undefined}
@@ -560,13 +580,13 @@ function Workspace() {
               <AmbientTopBar key="shell-top-bar" />
             )}
             {isSettingsRoute || usageOverlayActive ? null : (
-              <div className="shrink-0" inert={desktopExpandedLiveMirror || undefined}>
+              <div className="shrink-0">
                 <HostDisconnectBanner />
               </div>
             )}
             <div
-              className={isSettingsRoute || desktopExpandedLiveMirror ? "shrink-0" : "contents"}
-              inert={isSettingsRoute || desktopExpandedLiveMirror || undefined}
+              className={isSettingsRoute ? "shrink-0" : "contents"}
+              inert={isSettingsRoute || undefined}
               aria-hidden={isSettingsRoute || undefined}
             >
               <HostModeBanner />
@@ -598,9 +618,7 @@ function Workspace() {
               {showRightStack && panel ? (
                 <div
                   className={
-                    desktopExpandedLiveMirror
-                      ? "pointer-events-none absolute inset-0"
-                      : "contents"
+                    desktopExpandedLiveMirror ? "pointer-events-none absolute inset-0" : "contents"
                   }
                   inert={desktopExpandedLiveMirror || undefined}
                 >
@@ -721,7 +739,7 @@ function Workspace() {
             )}
             <div
               inert={fullscreenLiveMirrorOpen || desktopExpandedLiveMirror || undefined}
-              className="flex shrink-0 p-2 pl-0"
+              className={desktopExpandedLiveMirror ? "hidden" : "flex shrink-0 p-2 pl-0"}
               style={
                 layout.rightWidth === null && !liveMirrorActive
                   ? {

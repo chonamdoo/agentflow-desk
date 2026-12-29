@@ -65,6 +65,8 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraAgentRowItem
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAgentsSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraCompactionPhase
+import com.agentflow.mobile.core.designsystem.components.nara.NaraCompactionStatusBar
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLayoutTier
@@ -145,6 +147,7 @@ import com.agentflow.mobile.ui.components.ServerRunPermission
 import com.agentflow.mobile.viewmodel.LiveSurfaceUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionQueueActions
 import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
+import com.agentflow.mobile.viewmodel.SessionCompactionPhase
 import com.agentflow.mobile.viewmodel.ProjectSessionStarterActions
 import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
@@ -255,6 +258,7 @@ fun ProjectSessionScreen(
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
     compactAction: (@Composable () -> Unit)? = null,
     compactActionNotices: (@Composable () -> Unit)? = null,
+    onRetryCompact: (() -> Unit)? = null,
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
     swarmPlanSlot: (@Composable () -> Unit)? = null,
     parityState: SessionParityUiState = SessionParityUiState(),
@@ -499,6 +503,7 @@ fun ProjectSessionScreen(
     var subagentSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     var infoSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     var canScrollToBottom by remember(state.sessionId) { mutableStateOf(false) }
+    var hasNewResponse by remember(state.sessionId) { mutableStateOf(false) }
     var scrollToBottomAction by remember(state.sessionId) { mutableStateOf<(() -> Unit)?>(null) }
     LaunchedEffect(state.subagents.items.isEmpty()) {
         if (state.subagents.items.isEmpty()) {
@@ -653,9 +658,13 @@ fun ProjectSessionScreen(
                 AgentFlowSpacing.s6u
             },
             showScrollToEndPill = false,
+            latestMessageKey = state.messages.lastOrNull()?.messageId,
             onScrollToEndStateChanged = { visible, action ->
                 canScrollToBottom = visible
                 scrollToBottomAction = action
+            },
+            onHasNewResponseChanged = { hasNew ->
+                hasNewResponse = hasNew
             },
             modifier = Modifier.fillMaxSize(),
             focus = searchHitFocus(
@@ -991,6 +1000,7 @@ fun ProjectSessionScreen(
             totalAgents = overlayTotalAgents,
             onOpenAgents = { subagentSheetOpen = true },
             canScrollToBottom = canScrollToBottom,
+            hasNewResponse = hasNewResponse,
             onScrollToBottom = { scrollToBottomAction?.invoke() },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -999,6 +1009,39 @@ fun ProjectSessionScreen(
                     vertical = AgentFlowSpacing.s2u,
                 ),
         )
+        }
+        val latestMessageId = state.messages.lastOrNull()?.messageId
+        val isStaleDone = state.compaction.phase == SessionCompactionPhase.DONE &&
+            state.compaction.anchorMessageId != null &&
+            latestMessageId != null &&
+            latestMessageId != state.compaction.anchorMessageId
+        val compactionPhase = when (state.compaction.phase) {
+            SessionCompactionPhase.IDLE -> NaraCompactionPhase.IDLE
+            SessionCompactionPhase.BUSY ->
+                if (effectiveOffline) NaraCompactionPhase.INTERRUPTED else NaraCompactionPhase.BUSY
+            SessionCompactionPhase.DONE ->
+                if (isStaleDone) NaraCompactionPhase.IDLE else NaraCompactionPhase.DONE
+            SessionCompactionPhase.FAILED -> NaraCompactionPhase.FAILED
+            SessionCompactionPhase.INTERRUPTED -> NaraCompactionPhase.INTERRUPTED
+        }
+        if (compactionPhase != NaraCompactionPhase.IDLE) {
+            val canRetryCompact = !effectiveOffline &&
+                canSendRole &&
+                session?.isArchived != true &&
+                !isTurnActive &&
+                state.compaction.phase != SessionCompactionPhase.BUSY &&
+                onRetryCompact != null
+            NaraCompactionStatusBar(
+                phase = compactionPhase,
+                errorMessage = state.compaction.error,
+                canRetry = canRetryCompact,
+                retryBlockedReason = when {
+                    effectiveOffline -> "연결이 끊겨 지금은 다시 시도할 수 없어요."
+                    !canSendRole -> "보기 전용 연결에서는 다시 시도할 수 없어요."
+                    else -> null
+                },
+                onRetry = onRetryCompact,
+            )
         }
         if (parityState.answerMenuNotice != null || parityState.answerMenuError != null) {
             Column(

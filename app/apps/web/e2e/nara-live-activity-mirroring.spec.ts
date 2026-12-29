@@ -327,6 +327,34 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
       })
       .toBe(true);
 
+    const expand = page.getByTestId("live-surface-expand");
+    const threadBody = page.getByTestId("thread-body-below-header");
+    const actions = page.getByTestId("ambient-actions").filter({ visible: true }).last();
+    await expand.click();
+    await expect(threadBody).toHaveAttribute("inert", "");
+    const bannerSpace = await page.addStyleTag({
+      content: 'main:has([data-chat-header="true"]) { padding-top: 66px }',
+    });
+    await expect
+      .poll(async () => {
+        const header = await actions.boundingBox();
+        const panel = await dialog.boundingBox();
+        return (
+          header !== null && panel !== null && header.y >= 66 && header.y + header.height <= panel.y
+        );
+      })
+      .toBe(true);
+    await actions.click();
+    await expect(page.getByTestId("thread-copy-json")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await actions.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByTestId("thread-copy-json")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await bannerSpace.evaluate((el) => el.parentNode?.removeChild(el));
+    await expand.click();
+    await expect(threadBody).not.toHaveAttribute("inert", "");
+
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(dialog).toHaveAttribute("data-mode", "fullscreen");
     const overflow = await page.evaluate(
@@ -443,16 +471,14 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
     const landscapeCanvasBox = await canvas.boundingBox();
     const textBarBox = await textBar.boundingBox();
     const chromeToolbarBox = await page.getByTestId("live-surface-toolbar").boundingBox();
-    expect(landscapeCanvasBox).not.toBeNull();
-    expect(textBarBox).not.toBeNull();
-    expect(chromeToolbarBox).not.toBeNull();
-    expect(landscapeCanvasBox!.width).toBeGreaterThan(100);
-    expect(landscapeCanvasBox!.height).toBeGreaterThan(100);
-    expect(landscapeCanvasBox!.y + landscapeCanvasBox!.height).toBeLessThanOrEqual(
-      textBarBox!.y + 1,
-    );
-    expect(textBarBox!.y + textBarBox!.height).toBeLessThanOrEqual(375);
-    expect(chromeToolbarBox!.y + chromeToolbarBox!.height).toBeLessThanOrEqual(375);
+    if (!landscapeCanvasBox || !textBarBox || !chromeToolbarBox) {
+      throw new Error("Chrome preview, text input and toolbar must all be visible");
+    }
+    expect(landscapeCanvasBox.width).toBeGreaterThan(100);
+    expect(landscapeCanvasBox.height).toBeGreaterThan(100);
+    expect(landscapeCanvasBox.y + landscapeCanvasBox.height).toBeLessThanOrEqual(textBarBox.y + 1);
+    expect(textBarBox.y + textBarBox.height).toBeLessThanOrEqual(375);
+    expect(chromeToolbarBox.y + chromeToolbarBox.height).toBeLessThanOrEqual(375);
 
     await page.getByTestId("live-surface-more").click();
     await page.getByTestId("live-surface-power-off").click();

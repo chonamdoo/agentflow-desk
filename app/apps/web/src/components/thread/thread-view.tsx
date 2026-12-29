@@ -1,4 +1,10 @@
-import type { ItemOf, MaterialRef, RuntimeResponse, UserInputInit } from "@codeden/contracts";
+import type {
+  ItemOf,
+  MaterialRef,
+  RuntimeResponse,
+  Session,
+  UserInputInit,
+} from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Sparkles } from "lucide-react";
@@ -15,6 +21,7 @@ import {
   classifyRespondError,
   clearQuestionExpressRetryId,
   clearQuestionOutcome,
+  CompactionStatusBar,
   decisionBlockKey,
   endQuestionOutcomeCheck,
   endQuestionSubmission,
@@ -51,6 +58,7 @@ import {
   createClientMessageId,
   shouldPreserveClientMessageIdOnError,
 } from "@/lib/client-message-id";
+import { useCompactSession } from "@/lib/compact-session";
 import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
@@ -71,6 +79,12 @@ import { activeTurn, hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { latestFollowups } from "@/lib/transcript/timeline";
 import { useReadOnlyReason } from "@/lib/view-only";
 import { useViewport } from "@/lib/viewport";
+import {
+  isCompactionRetryAllowed,
+  resolveEffectiveCompactionStatus,
+  useCompactionStatusStore,
+} from "@/stores/compaction-status";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useLiveSurfaceStore } from "@/stores/live-surface";
 import { useNewSessionStore } from "@/stores/new-session";
@@ -85,6 +99,45 @@ import { SessionToolApprovalsList } from "./session-tool-approvals";
 import { ThreadHeader } from "./thread-header";
 import { Transcript } from "./transcript";
 import { useSessionFailover } from "./use-session-failover";
+
+function SessionCompactionStatusDock({
+  session,
+  phase,
+  error,
+  focus,
+  offline,
+  viewOnly,
+  readOnlyReason,
+}: {
+  session: Session;
+  phase: ReturnType<typeof resolveEffectiveCompactionStatus>["phase"];
+  error: string | null;
+  focus: string | null;
+  offline: boolean;
+  viewOnly: boolean;
+  readOnlyReason: string | null;
+}) {
+  const { lang } = useI18n();
+  const compactAction = useCompactSession(session);
+  const canRetry = isCompactionRetryAllowed({
+    phase,
+    offline,
+    viewOnly,
+    blockedReason: compactAction.blocked,
+    supported: compactAction.supported,
+  });
+  return (
+    <CompactionStatusBar
+      phase={phase}
+      error={error}
+      canRetry={canRetry}
+      retryBlockedReason={
+        offline ? offlineActionErrorMessage(lang) : (readOnlyReason ?? compactAction.blocked)
+      }
+      onRetry={() => compactAction.compact(focus)}
+    />
+  );
+}
 
 function useFollowupSender({
   sessionId,
@@ -389,7 +442,24 @@ export function ThreadView({
     readonly away: boolean;
   }>({ sessionId, away: false });
   const awayFromEnd = awayState.sessionId === sessionId && awayState.away;
+  const [newResponseState, setNewResponseState] = useState<{
+    readonly sessionId: string;
+    readonly hasNew: boolean;
+  }>({ sessionId, hasNew: false });
+  const hasNewResponse = newResponseState.sessionId === sessionId && newResponseState.hasNew;
   const scrollToEndRef = useRef<(() => void) | null>(null);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const compactEntry = useCompactionStatusStore((s) => s.bySession[sessionId]);
+  const compactionStatus = useMemo(
+    () =>
+      resolveEffectiveCompactionStatus(
+        compactEntry,
+        visibleTranscript ?? undefined,
+        threadId,
+        offline,
+      ),
+    [compactEntry, offline, threadId, visibleTranscript],
+  );
   const liveSurfaces = useLiveSurfaceSession(sessionId);
   const [syncedSessionId, setSyncedSessionId] = useState(sessionId);
   const [closedRequestIds, setClosedRequestIds] = useState<ReadonlySet<string>>(new Set());
@@ -873,6 +943,16 @@ export function ThreadView({
                   )
               : undefined
           }
+          onHasNewResponseChange={
+            !history && !isArchivedRole(session)
+              ? (hasNew) =>
+                  setNewResponseState((prev) =>
+                    prev.sessionId === sessionId && prev.hasNew === hasNew
+                      ? prev
+                      : { sessionId, hasNew },
+                  )
+              : undefined
+          }
           scrollToEndRef={!history && !isArchivedRole(session) ? scrollToEndRef : undefined}
           dockedQuestionRequestId={activeRespondQuestion?.requestId ?? null}
           closedQuestionRequestIds={closedRequestIds}
@@ -926,9 +1006,21 @@ export function ThreadView({
                     awayFromEnd &&
                     !suppressFollowups,
                 )}
+                hasNewResponse={hasNewResponse}
                 onScrollToBottom={() => scrollToEndRef.current?.()}
                 hidden={Boolean(dockedPayload && questionExpanded)}
               />
+              {!(dockedPayload && questionExpanded) && (
+                <SessionCompactionStatusDock
+                  session={session}
+                  phase={compactionStatus.phase}
+                  error={compactionStatus.error}
+                  focus={compactionStatus.focus}
+                  offline={offline}
+                  viewOnly={viewOnly}
+                  readOnlyReason={readOnlyReason}
+                />
+              )}
               <AgentsSheet
                 open={agentsSheetOpen}
                 sessionId={sessionId}

@@ -2352,7 +2352,7 @@ public final class AppStores {
                         dispatch(.compactSucceeded(sessionId: sessionId, sendToken: sendToken))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.sendFailed(sessionId: sessionId, message: Self.errorMessage(error), sendToken: sendToken, preserveClientMessageId: false))
+                        dispatch(.compactFailed(sessionId: sessionId, message: Self.errorMessage(error), sendToken: sendToken))
                     }
                 }
             case .postMessage(let sessionId, let text, let sendToken, let model, let attachments, let clientMessageId):

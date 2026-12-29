@@ -1,6 +1,6 @@
 pub use af_protocol::{
-    AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, SessionCompactionPolicySummary,
-    SessionContextUsageSummary,
+    AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, QuotaOrigin, QuotaScope,
+    SessionCompactionPolicySummary, SessionContextUsageSummary,
 };
 use reqwest::Method;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -380,13 +380,53 @@ pub struct UsageBucket {
     pub totals: TokenCountsSummary,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageAccountBucket {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub provider: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub account_id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_source: Option<String>,
+    #[serde(default)]
+    pub totals: TokenCountsSummary,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageDailyAccountRow {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub date: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub provider: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub account_id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_source: Option<String>,
+    #[serde(default)]
+    pub totals: TokenCountsSummary,
+}
+
 /// Query parameters for `GET /api/usage/report` and `GET /api/usage/export.csv`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageReportQuery {
     pub from: Option<String>,
     pub to: Option<String>,
+    pub host_id: Option<String>,
     pub project_id: Option<String>,
     pub provider: Option<String>,
+    pub account_id: Option<String>,
     pub tz_offset_minutes: Option<i32>,
 }
 
@@ -398,6 +438,11 @@ impl UsageReportQuery {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let to = self.to.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let host_id = self
+            .host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let project_id = self
             .project_id
             .as_deref()
@@ -408,11 +453,18 @@ impl UsageReportQuery {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let account_id = self
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let tz_offset = self.tz_offset_minutes.map(|tz| tz.clamp(-840, 840));
         if from.is_none()
             && to.is_none()
+            && host_id.is_none()
             && project_id.is_none()
             && provider.is_none()
+            && account_id.is_none()
             && tz_offset.is_none()
         {
             return;
@@ -424,11 +476,17 @@ impl UsageReportQuery {
         if let Some(to) = to {
             pairs.append_pair("to", to);
         }
+        if let Some(host_id) = host_id {
+            pairs.append_pair("hostId", host_id);
+        }
         if let Some(project_id) = project_id {
             pairs.append_pair("projectId", project_id);
         }
         if let Some(provider) = provider {
             pairs.append_pair("provider", provider);
+        }
+        if let Some(account_id) = account_id {
+            pairs.append_pair("accountId", account_id);
         }
         if let Some(tz) = tz_offset {
             pairs.append_pair("tzOffsetMinutes", &tz.to_string());
@@ -443,6 +501,12 @@ pub struct UsageSeriesRecord {
     pub key: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_source: Option<String>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub cost_usd: f64,
     #[serde(default)]
@@ -470,6 +534,8 @@ pub struct UsageReportSessionRow {
     pub session_id: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub model: String,
     #[serde(default, deserialize_with = "null_to_default")]
@@ -491,6 +557,8 @@ pub struct UsageReportResponse {
     pub from: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub days: Vec<String>,
     #[serde(skip)]
@@ -502,11 +570,17 @@ pub struct UsageReportResponse {
     #[serde(default, deserialize_with = "null_to_default")]
     pub series: std::collections::BTreeMap<String, Vec<UsageSeriesRecord>>,
     #[serde(default, deserialize_with = "null_to_default")]
+    pub account_series: Vec<UsageSeriesRecord>,
+    #[serde(default, deserialize_with = "null_to_default")]
     pub top_sessions: Vec<UsageReportSessionRow>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub by_day: Vec<UsageBucket>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub by_provider: Vec<UsageBucket>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub by_account: Vec<UsageAccountBucket>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub daily_by_account: Vec<UsageDailyAccountRow>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub by_model: Vec<UsageBucket>,
     #[serde(default, deserialize_with = "null_to_default")]
@@ -520,6 +594,8 @@ struct RawUsageReportResponse {
     from: String,
     #[serde(default, deserialize_with = "null_to_default")]
     to: String,
+    #[serde(default)]
+    host_id: Option<String>,
     #[serde(default, deserialize_with = "null_to_default")]
     days: Vec<String>,
     #[serde(default)]
@@ -529,11 +605,17 @@ struct RawUsageReportResponse {
     #[serde(default, deserialize_with = "null_to_default")]
     series: std::collections::BTreeMap<String, Vec<UsageSeriesRecord>>,
     #[serde(default, deserialize_with = "null_to_default")]
+    account_series: Vec<UsageSeriesRecord>,
+    #[serde(default, deserialize_with = "null_to_default")]
     top_sessions: Vec<UsageReportSessionRow>,
     #[serde(default, deserialize_with = "null_to_default")]
     by_day: Vec<UsageBucket>,
     #[serde(default, deserialize_with = "null_to_default")]
     by_provider: Vec<UsageBucket>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    by_account: Vec<UsageAccountBucket>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    daily_by_account: Vec<UsageDailyAccountRow>,
     #[serde(default, deserialize_with = "null_to_default")]
     by_model: Vec<UsageBucket>,
     #[serde(default, deserialize_with = "null_to_default")]
@@ -545,14 +627,18 @@ impl From<RawUsageReportResponse> for UsageReportResponse {
         Self {
             from: raw.from,
             to: raw.to,
+            host_id: raw.host_id,
             days: raw.days,
             has_totals: raw.totals.is_some(),
             totals: raw.totals.unwrap_or_default(),
             previous_totals: raw.previous_totals.unwrap_or_default(),
             series: raw.series,
+            account_series: raw.account_series,
             top_sessions: raw.top_sessions,
             by_day: raw.by_day,
             by_provider: raw.by_provider,
+            by_account: raw.by_account,
+            daily_by_account: raw.daily_by_account,
             by_model: raw.by_model,
             by_project: raw.by_project,
         }
@@ -1439,8 +1525,8 @@ mod tests {
                 from: Some("2026-11-01".to_string()),
                 to: Some("2026-11-30".to_string()),
                 project_id: Some("p-1".to_string()),
-                provider: None,
                 tz_offset_minutes: Some(540),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1652,9 +1738,8 @@ mod tests {
                 &UsageReportQuery {
                     from: Some("2026-11-24".to_string()),
                     to: Some("2026-11-30".to_string()),
-                    project_id: None,
-                    provider: None,
                     tz_offset_minutes: Some(-300),
+                    ..Default::default()
                 },
             )
             .await

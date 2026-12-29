@@ -46,6 +46,7 @@ data class BotPagesResponseDto(
 data class BotPageBundleResponseDto(
     val page: BotPageDto? = null,
     val bundle: JsonObject? = null,
+    val htmlPreview: JsonObject? = null,
 )
 
 @Serializable

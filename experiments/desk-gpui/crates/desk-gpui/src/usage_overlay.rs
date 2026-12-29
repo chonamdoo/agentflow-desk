@@ -14,13 +14,16 @@ use crate::icons::{IconName, icon_svg, provider_mark};
 use crate::reports_pane::{local_today_civil, local_tz_offset_minutes};
 use crate::theme::{ThemePalette, component_size, nara_layout, radius, space, type_scale};
 use crate::ui_components::nara::{
-    NaraDisplayLang, USAGE_FILTER_MAX_WIDTH_PX, USAGE_FILTER_MENU_WIDTH_PX, UsageFilterOption,
-    UsageLimitAccountInput, UsageLimitWindowInput, UsageOverlayRange, UsageOverlayTab,
-    UsageReportInput, UsageReportSeriesInput, aggregate_usage_report, group_limit_accounts,
-    mask_usage_account_label, previous_calendar_week_dates, primary_usable_account_index,
-    render_usage_cost_bar, render_usage_daily_bars, render_usage_lift_card, render_usage_limit_bar,
-    render_usage_loading_skeleton, render_usage_overlay_shell, render_usage_reset_badge,
-    render_usage_stale_banner, usage_range_dates,
+    NaraDisplayLang, USAGE_FILTER_MAX_WIDTH_PX, USAGE_FILTER_MENU_WIDTH_PX,
+    UsageAccountReportSeriesInput, UsageFilterOption, UsageGroupMode, UsageLimitAccountInput,
+    UsageLimitWindowInput, UsageOverlayRange, UsageOverlayTab, UsageReportInput,
+    UsageReportSeriesInput, aggregate_usage_account_report, aggregate_usage_report,
+    flatten_limit_accounts, format_remaining_percent_label, group_limit_accounts,
+    mask_account_id_hint, mask_usage_account_label, previous_calendar_week_dates,
+    primary_usable_account_index, quota_origin_label, quota_scope_label, render_usage_cost_bar,
+    render_usage_daily_bars, render_usage_lift_card, render_usage_limit_bar,
+    render_usage_loading_skeleton, render_usage_overlay_shell, render_usage_quota_origin_badge,
+    render_usage_reset_badge, render_usage_stale_banner, usage_range_dates,
 };
 use crate::ui_components::{format_provider_display_name, quota_measured_at_label};
 use crate::{DeskApp, now_epoch_ms};
@@ -57,6 +60,8 @@ pub struct UsageOverlayState {
     pub open: bool,
     pub active_tab: UsageOverlayTab,
     pub active_range: UsageOverlayRange,
+    pub group_mode: UsageGroupMode,
+    pub selected_account_key: Option<String>,
     pub host_filter: Option<String>,
     pub provider_filter: Option<String>,
     pub open_filter_menu: Option<UsageFilterMenu>,
@@ -85,6 +90,8 @@ impl Default for UsageOverlayState {
             open: false,
             active_tab: UsageOverlayTab::Limits,
             active_range: UsageOverlayRange::Week,
+            group_mode: UsageGroupMode::Provider,
+            selected_account_key: None,
             host_filter: None,
             provider_filter: None,
             open_filter_menu: None,
@@ -155,6 +162,7 @@ impl UsageOverlayState {
     pub fn close(&mut self) {
         self.open = false;
         self.open_filter_menu = None;
+        self.selected_account_key = None;
         self.refresh_error = None;
         self.report_error = None;
         self.loading_limits = false;
@@ -167,6 +175,10 @@ impl UsageOverlayState {
     pub fn handle_escape(&mut self) -> bool {
         if self.open_filter_menu.is_some() {
             self.open_filter_menu = None;
+            return true;
+        }
+        if self.selected_account_key.is_some() {
+            self.selected_account_key = None;
             return true;
         }
         if self.open {
@@ -377,10 +389,7 @@ impl UsageOverlayState {
                 && key.from == from
                 && key.to == to
                 && (key.provider_filter == scoped_prov || key.provider_filter.is_none())
-                && self
-                    .host_filter
-                    .as_deref()
-                    .is_none_or(|h| key.host_id == h)
+                && self.host_filter.as_deref().is_none_or(|h| key.host_id == h)
         })
     }
 
@@ -466,11 +475,7 @@ impl UsageOverlayState {
         let (_, accounts) = self.build_limit_inputs(registry, provider_accounts, lang);
         let refreshable: Vec<&UsageLimitAccountInput> = accounts
             .iter()
-            .filter(|a| {
-                self.host_filter
-                    .as_deref()
-                    .is_none_or(|h| a.host_id == h)
-            })
+            .filter(|a| self.host_filter.as_deref().is_none_or(|h| a.host_id == h))
             .filter(|a| {
                 self.provider_filter
                     .as_deref()
@@ -579,8 +584,9 @@ impl UsageOverlayState {
                     .or_else(|| account_status.map(|a| a.account.label.as_str()));
                 let account_label = mask_usage_account_label(raw_account_label, &acc_id, lang);
 
-                let billing_inactive = account_status
-                    .is_some_and(|item| item.status.failure_class.as_deref() == Some("billing_inactive"));
+                let billing_inactive = account_status.is_some_and(|item| {
+                    item.status.failure_class.as_deref() == Some("billing_inactive")
+                });
                 let unavailable_reason = summary_entry.and_then(|e| e.unavailable_reason.clone());
                 let state = summary_entry
                     .map(|e| e.state.clone())
@@ -603,6 +609,8 @@ impl UsageOverlayState {
                         let resets_at_ms = w.resets_at.as_deref().and_then(parse_rfc3339_ms);
                         let expired = w.status.eq_ignore_ascii_case("expired")
                             || resets_at_ms.is_some_and(|ms| ms <= now_ms);
+                        let is_limited = w.status.eq_ignore_ascii_case("limited")
+                            || w.status.eq_ignore_ascii_case("restricted");
                         UsageLimitWindowInput {
                             account_id: acc_id.clone(),
                             account_label: account_label.clone(),
@@ -622,6 +630,11 @@ impl UsageOverlayState {
                             measured_at_label,
                             stale: w.stale,
                             expired,
+                            is_limited,
+                            quota_origin: w.quota_origin.map(|o| o.as_str().to_string()),
+                            quota_scope: w.quota_scope.map(|s| s.as_str().to_string()),
+                            shared_pool_id: w.shared_pool_id.clone(),
+                            remaining_is_zero: w.remaining_is_zero,
                         }
                     })
                     .collect();
@@ -639,6 +652,15 @@ impl UsageOverlayState {
                     unavailable_reason,
                     remaining_percent,
                     next_fetch_allowed_at_ms,
+                    quota_origin: summary_entry
+                        .and_then(|e| e.quota_origin)
+                        .map(|o| o.as_str().to_string()),
+                    quota_scope: summary_entry
+                        .and_then(|e| e.quota_scope)
+                        .map(|s| s.as_str().to_string()),
+                    shared_pool_id: summary_entry.and_then(|e| e.shared_pool_id.clone()),
+                    shared_account_count: summary_entry.and_then(|e| e.shared_account_count),
+                    remaining_is_zero: summary_entry.and_then(|e| e.remaining_is_zero),
                     windows: window_inputs,
                 });
             }
@@ -711,10 +733,8 @@ impl UsageOverlayState {
                     .iter()
                     .map(|item| {
                         let pkey = registry.normalize_or_raw(&item.key).to_ascii_lowercase();
-                        let (in_tok, out_tok, cache_tok) = by_provider_tokens
-                            .get(&pkey)
-                            .copied()
-                            .unwrap_or((0, 0, 0));
+                        let (in_tok, out_tok, cache_tok) =
+                            by_provider_tokens.get(&pkey).copied().unwrap_or((0, 0, 0));
                         UsageReportSeriesInput {
                             key: pkey,
                             label: if item.label.trim().is_empty() {
@@ -875,12 +895,109 @@ impl UsageOverlayState {
                     )
                 };
 
+            let mut daily_by_acc: BTreeMap<(String, String), BTreeMap<String, (i64, f64)>> =
+                BTreeMap::new();
+            for row in &report.daily_by_account {
+                let rp = registry
+                    .normalize_or_raw(&row.provider)
+                    .to_ascii_lowercase();
+                let key = (rp, row.account_id.clone());
+                let cost = row
+                    .totals
+                    .resolved_cost_usd
+                    .or(row.totals.known_cost_usd)
+                    .unwrap_or(row.totals.cost_usd);
+                daily_by_acc
+                    .entry(key)
+                    .or_default()
+                    .insert(row.date.clone(), (row.totals.total_tokens, cost));
+            }
+
+            let account_series: Vec<UsageAccountReportSeriesInput> =
+                if !report.by_account.is_empty() {
+                    report
+                        .by_account
+                        .iter()
+                        .map(|b| {
+                            let bp = registry.normalize_or_raw(&b.provider).to_ascii_lowercase();
+                            let key = (bp.clone(), b.account_id.clone());
+                            let day_map = daily_by_acc.get(&key);
+                            let daily_tokens = days
+                                .iter()
+                                .map(|d| day_map.and_then(|m| m.get(d)).map_or(0, |(t, _)| *t))
+                                .collect();
+                            let daily_cost_usd = days
+                                .iter()
+                                .map(|d| day_map.and_then(|m| m.get(d)).map_or(0.0, |(_, c)| *c))
+                                .collect();
+                            let cache = b
+                                .totals
+                                .cache_read_tokens
+                                .saturating_add(b.totals.cache_write_tokens);
+                            UsageAccountReportSeriesInput {
+                                host_id: host_id.clone(),
+                                provider: bp,
+                                account_id: b.account_id.clone(),
+                                label: b.label.clone(),
+                                account_source: b.account_source.clone(),
+                                tokens: b.totals.total_tokens,
+                                input_tokens: b.totals.input_tokens,
+                                output_tokens: b.totals.output_tokens,
+                                cache_tokens: cache,
+                                turns: b.totals.turns,
+                                cost_usd: b.totals.cost_usd,
+                                resolved_cost_usd: b
+                                    .totals
+                                    .resolved_cost_usd
+                                    .or(b.totals.known_cost_usd),
+                                cost_status: b.totals.cost_status.clone(),
+                                unpriced_turns: b.totals.unpriced_turns,
+                                daily_tokens,
+                                daily_cost_usd,
+                            }
+                        })
+                        .collect()
+                } else {
+                    report
+                        .account_series
+                        .iter()
+                        .map(|s| {
+                            let sp = s
+                                .provider
+                                .as_deref()
+                                .or_else(|| s.key.split(':').next())
+                                .unwrap_or_default();
+                            let norm_p = registry.normalize_or_raw(sp).to_ascii_lowercase();
+                            let acc_id = s.account_id.clone().unwrap_or_else(|| s.key.clone());
+                            UsageAccountReportSeriesInput {
+                                host_id: host_id.clone(),
+                                provider: norm_p,
+                                account_id: acc_id,
+                                label: s.label.clone(),
+                                account_source: s.account_source.clone(),
+                                tokens: s.tokens,
+                                input_tokens: 0,
+                                output_tokens: 0,
+                                cache_tokens: 0,
+                                turns: s.turns,
+                                cost_usd: s.cost_usd,
+                                resolved_cost_usd: s.resolved_cost_usd,
+                                cost_status: s.cost_status.clone(),
+                                unpriced_turns: s.unpriced_turns,
+                                daily_tokens: s.daily_tokens.clone(),
+                                daily_cost_usd: s.daily_cost_usd.clone(),
+                            }
+                        })
+                        .collect()
+                };
+
             out.push(UsageReportInput {
-                host_id,
+                host_id: host_id.clone(),
                 host_label: host_label.clone(),
                 scoped_provider: used_scope,
                 days,
                 provider_series,
+                account_series,
                 model_series,
                 model_provider_hints,
                 total_tokens: report.totals.total_tokens,
@@ -1035,8 +1152,10 @@ pub fn current_usage_report_query_scoped(
     UsageReportQuery {
         from: Some(from),
         to: Some(to),
+        host_id: None,
         project_id: None,
         provider: normalize_provider_filter(provider_filter),
+        account_id: None,
         tz_offset_minutes: Some(local_tz_offset_minutes()),
     }
 }
@@ -1047,8 +1166,10 @@ pub fn previous_week_report_query_scoped(provider_filter: Option<&str>) -> Usage
     UsageReportQuery {
         from: Some(from),
         to: Some(to),
+        host_id: None,
         project_id: None,
         provider: normalize_provider_filter(provider_filter),
+        account_id: None,
         tz_offset_minutes: Some(local_tz_offset_minutes()),
     }
 }
@@ -1539,12 +1660,43 @@ impl DeskApp {
         lang: NaraDisplayLang,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let content = match self.usage_overlay.active_tab {
-            UsageOverlayTab::Limits => self.render_limits_tab(registry, palette, lang, cx),
-            UsageOverlayTab::Cost | UsageOverlayTab::Tokens => {
-                self.render_report_tab(registry, self.usage_overlay.active_tab, palette, lang, cx)
-            }
-        };
+        let view_bar = self.render_overlay_view_bar(palette, lang, cx);
+        let content: AnyElement =
+            if let Some(selected_key) = self.usage_overlay.selected_account_key.as_deref() {
+                self.render_account_detail_view(selected_key, registry, palette, lang, cx)
+                    .map(IntoElement::into_any_element)
+                    .unwrap_or_else(|| match self.usage_overlay.active_tab {
+                        UsageOverlayTab::Limits => self
+                            .render_limits_tab(registry, view_bar, palette, lang, cx)
+                            .into_any_element(),
+                        UsageOverlayTab::Cost | UsageOverlayTab::Tokens => self
+                            .render_report_tab(
+                                registry,
+                                self.usage_overlay.active_tab,
+                                view_bar,
+                                palette,
+                                lang,
+                                cx,
+                            )
+                            .into_any_element(),
+                    })
+            } else {
+                match self.usage_overlay.active_tab {
+                    UsageOverlayTab::Limits => self
+                        .render_limits_tab(registry, view_bar, palette, lang, cx)
+                        .into_any_element(),
+                    UsageOverlayTab::Cost | UsageOverlayTab::Tokens => self
+                        .render_report_tab(
+                            registry,
+                            self.usage_overlay.active_tab,
+                            view_bar,
+                            palette,
+                            lang,
+                            cx,
+                        )
+                        .into_any_element(),
+                }
+            };
 
         let stale_banner = self
             .surface_state
@@ -1552,7 +1704,34 @@ impl DeskApp {
             .connected
             .then(|| self.usage_overlay.stale_banner_message(lang))
             .flatten()
-            .map(|msg| render_usage_stale_banner(msg, palette).id("usage-overlay-stale-banner"));
+            .map(|msg| {
+                let can_retry = self
+                    .usage_overlay
+                    .can_manual_refresh(self.surface_state.connection.connected);
+                render_usage_stale_banner(msg, palette)
+                    .id("usage-overlay-stale-banner")
+                    .when(can_retry, |banner| {
+                        banner.child(
+                            div()
+                                .id("usage-overlay-stale-retry-btn")
+                                .flex_shrink_0()
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.lift))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(palette.s2)))
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg))
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_usage_overlay(cx);
+                                }))
+                                .child(lang.text("다시 시도", "Retry")),
+                        )
+                    })
+            });
 
         div()
             .id("usage-overlay-body-scroll")
@@ -1568,15 +1747,612 @@ impl DeskApp {
             .children(stale_banner)
     }
 
+    fn render_range_picker(
+        &self,
+        palette: &'static ThemePalette,
+        lang: NaraDisplayLang,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let range = self.usage_overlay.active_range;
+        let mut range_picker = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .p(px(space::legacy::PX3))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.lift))
+            .gap(px(space::S0_5U));
+        for option in UsageOverlayRange::ALL {
+            let selected = range == option;
+            let range_el = match option {
+                UsageOverlayRange::Day => div().id("usage-overlay-range-day"),
+                UsageOverlayRange::Week => div().id("usage-overlay-range-week"),
+                UsageOverlayRange::Month => div().id("usage-overlay-range-month"),
+            };
+            range_picker = range_picker.child(
+                range_el
+                    .h(px(component_size::CONTROL_SM))
+                    .px(px(space::S3U))
+                    .rounded(px(radius::SM))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(type_scale::UI))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .bg(if selected {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.lift)
+                    })
+                    .text_color(if selected {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.usage_overlay.active_range = option;
+                        if this.surface_state.connection.connected {
+                            this.usage_overlay.loading_report =
+                                !this.usage_overlay.has_cached_report_for_active_range();
+                            this.dispatch_usage_overlay_reports(option);
+                        } else {
+                            this.usage_overlay.loading_report = false;
+                        }
+                        cx.notify();
+                    }))
+                    .child(option.label(lang)),
+            );
+        }
+        range_picker
+    }
+
+    fn render_overlay_view_bar(
+        &self,
+        palette: &'static ThemePalette,
+        lang: NaraDisplayLang,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut group_picker = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .p(px(space::legacy::PX3))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.lift))
+            .gap(px(space::S0_5U));
+        for mode in UsageGroupMode::ALL {
+            let selected = self.usage_overlay.group_mode == mode;
+            let mode_el = match mode {
+                UsageGroupMode::Provider => div().id("usage-overlay-group-provider"),
+                UsageGroupMode::Account => div().id("usage-overlay-group-account"),
+            };
+            group_picker = group_picker.child(
+                mode_el
+                    .h(px(component_size::CONTROL_SM))
+                    .px(px(space::S3U))
+                    .rounded(px(radius::SM))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(type_scale::UI))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .bg(if selected {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.lift)
+                    })
+                    .text_color(if selected {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.usage_overlay.group_mode = mode;
+                        cx.notify();
+                    }))
+                    .child(mode.label(lang)),
+            );
+        }
+
+        let range_picker = self.render_range_picker(palette, lang, cx);
+
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U))
+            .child(group_picker)
+            .child(range_picker)
+    }
+
+    fn render_account_detail_view(
+        &self,
+        selected_key: &str,
+        registry: &ProviderRegistry,
+        palette: &'static ThemePalette,
+        lang: NaraDisplayLang,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let (provider_order, accounts) = self.usage_overlay.build_limit_inputs(
+            registry,
+            &self.provider_accounts_state.accounts,
+            lang,
+        );
+        let warn_threshold = self.usage_overlay.warn_remaining_threshold();
+        let now_ms = i64::try_from(now_epoch_ms()).unwrap_or(i64::MAX);
+        let groups = group_limit_accounts(
+            &provider_order,
+            &accounts,
+            self.usage_overlay.host_filter.as_deref(),
+            self.usage_overlay.provider_filter.as_deref(),
+            warn_threshold,
+            now_ms,
+            lang,
+        );
+        let flat_accounts = flatten_limit_accounts(&groups);
+        let limit_acc = flat_accounts
+            .iter()
+            .find(|a| a.accordion_key == selected_key);
+
+        let report_inputs = self.usage_overlay.build_report_inputs(registry);
+        let report_view = aggregate_usage_account_report(
+            &report_inputs,
+            self.usage_overlay.active_tab,
+            self.usage_overlay.active_range,
+            self.usage_overlay.host_filter.as_deref(),
+            self.usage_overlay.provider_filter.as_deref(),
+            lang,
+        );
+        let report_card = report_view
+            .cards
+            .iter()
+            .find(|c| c.key == selected_key)
+            .or_else(|| {
+                limit_acc.and_then(|la| {
+                    report_view.cards.iter().find(|c| {
+                        !c.is_unattributed
+                            && c.provider == la.provider
+                            && c.account_id == la.account_id
+                    })
+                })
+            });
+
+        if limit_acc.is_none() && report_card.is_none() {
+            return None;
+        }
+
+        let provider = limit_acc
+            .map(|a| a.provider.as_str())
+            .or_else(|| report_card.map(|c| c.provider.as_str()))
+            .unwrap_or_default();
+        let provider_label = limit_acc
+            .map(|a| a.provider_label.as_str())
+            .or_else(|| report_card.map(|c| c.provider_label.as_str()))
+            .unwrap_or(provider);
+        let account_label = limit_acc
+            .map(|a| a.account_label.as_str())
+            .or_else(|| report_card.map(|c| c.account_label.as_str()))
+            .unwrap_or_default();
+        let account_id = limit_acc
+            .map(|a| a.account_id.as_str())
+            .or_else(|| report_card.map(|c| c.account_id.as_str()))
+            .unwrap_or_default();
+        let subtitle_parts: Vec<String> = [
+            Some(provider_label.to_string()),
+            mask_account_id_hint(account_id),
+            limit_acc.map(|a| a.host_label.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+
+        let mut root = div()
+            .id("usage-overlay-account-detail")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S4U))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S2_5U))
+                    .child(
+                        div()
+                            .id("usage-overlay-account-detail-back")
+                            .h(px(component_size::CONTROL_SM))
+                            .px(px(space::S2_5U))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.lift))
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S1U))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(palette.s2)))
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg2))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.usage_overlay.selected_account_key = None;
+                                cx.notify();
+                            }))
+                            .child(lang.text("← 목록으로", "← Back")),
+                    )
+                    .child(provider_mark(provider, component_size::ICON_LG))
+                    .child(
+                        div()
+                            .min_w(px(nara_layout::ZERO_PX))
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(type_scale::BODY))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(account_label.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(subtitle_parts.join(" · ")),
+                            ),
+                    ),
+            );
+
+        if let Some(acc) = limit_acc {
+            let mut origin_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(render_usage_quota_origin_badge(
+                    quota_origin_label(&acc.quota_origin, lang).to_string(),
+                    &acc.quota_origin,
+                    palette,
+                ))
+                .child(
+                    div()
+                        .px(px(space::S2U))
+                        .py(px(space::legacy::PX1))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s3))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(quota_scope_label(&acc.quota_scope, lang)),
+                );
+            if acc.quota_origin == "shared"
+                && let Some(count) = acc.shared_account_count
+                && count > 1
+            {
+                origin_row = origin_row.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(match lang {
+                            NaraDisplayLang::Ko => format!("공유 풀 {count}개 계정"),
+                            NaraDisplayLang::En => format!("{count} accounts in pool"),
+                        }),
+                );
+            }
+            let mut limit_card = render_usage_lift_card("usage-detail-limits", palette)
+                .w_full()
+                .child(origin_row);
+            if acc.quota_origin == "shared" {
+                limit_card = limit_card.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(lang.text(
+                            "공유 풀의 실측 한도입니다. 계정 수로 나누거나 복제하지 않았어요.",
+                            "Shared pool measurement. Not split or duplicated across accounts.",
+                        )),
+                );
+            }
+            if let Some(pool_id) = acc.shared_pool_id.as_deref() {
+                limit_card = limit_card.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(match lang {
+                            NaraDisplayLang::Ko => format!("풀 ID · {pool_id}"),
+                            NaraDisplayLang::En => format!("Pool ID · {pool_id}"),
+                        }),
+                );
+            }
+            if acc.windows.is_empty() {
+                limit_card = limit_card.child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .text_color(rgb(palette.fg3))
+                        .child(acc.status_label.clone().unwrap_or_else(|| {
+                            lang.text("아직 측정된 한도가 없어요.", "No limit reading yet.")
+                                .to_string()
+                        })),
+                );
+            } else {
+                let mut grid = div().w_full().flex().flex_wrap().gap(px(space::S2U));
+                for (w_idx, win) in acc.windows.iter().enumerate() {
+                    grid = grid.child(render_desktop_limit_card(
+                        gpui::SharedString::from(format!("usage-detail-win-{w_idx}")),
+                        win,
+                        palette,
+                        lang,
+                        true,
+                    ));
+                }
+                limit_card = limit_card.child(grid);
+            }
+            root = root.child(limit_card);
+        }
+
+        let detail_range_picker = self.render_range_picker(palette, lang, cx);
+        let mut period_card = render_usage_lift_card("usage-detail-period", palette)
+            .w_full()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(lang.text("기간 사용량", "Period usage")),
+                    )
+                    .child(detail_range_picker),
+            );
+        let has_cached_report = self.usage_overlay.has_cached_report_for_active_range();
+        if let Some(rc) = report_card {
+            period_card = period_card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .gap(px(space::S3U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::HERO))
+                            .line_height(px(type_scale::LH_HERO))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(rc.tokens_text.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .text_color(rgb(palette.fg2))
+                            .child(rc.cost_text.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(match lang {
+                                NaraDisplayLang::Ko => format!("{}턴", rc.turns),
+                                NaraDisplayLang::En => format!("{} turns", rc.turns),
+                            }),
+                    ),
+            );
+            if rc.input_tokens > 0 || rc.output_tokens > 0 || rc.cache_tokens > 0 {
+                period_card = period_card.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(space::S4U))
+                        .text_size(px(type_scale::UI))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(space::S1_5U))
+                                .child(
+                                    div()
+                                        .text_color(rgb(palette.fg3))
+                                        .child(lang.text("입력", "Input")),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.fg))
+                                        .child(desk_ui_kit::nara::format_tokens_display(
+                                            rc.input_tokens,
+                                            lang,
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(space::S1_5U))
+                                .child(
+                                    div()
+                                        .text_color(rgb(palette.fg3))
+                                        .child(lang.text("출력", "Output")),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.fg))
+                                        .child(desk_ui_kit::nara::format_tokens_display(
+                                            rc.output_tokens,
+                                            lang,
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(space::S1_5U))
+                                .child(
+                                    div()
+                                        .text_color(rgb(palette.fg3))
+                                        .child(lang.text("캐시", "Cache")),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.fg))
+                                        .child(desk_ui_kit::nara::format_tokens_display(
+                                            rc.cache_tokens,
+                                            lang,
+                                        )),
+                                ),
+                        ),
+                );
+            }
+            if !rc.daily_points.is_empty() {
+                period_card = period_card.child(render_usage_daily_bars(&rc.daily_points, palette));
+            }
+        } else if self.usage_overlay.loading_report && !has_cached_report {
+            period_card = period_card.child(render_usage_loading_skeleton(palette));
+        } else if self.usage_overlay.report_error.is_some() && !has_cached_report {
+            period_card = period_card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .child(lang.text(
+                                "사용 기록을 불러오지 못했어요.",
+                                "Could not load usage report.",
+                            )),
+                    )
+                    .when(self.surface_state.connection.connected, |el| {
+                        el.child(
+                            div()
+                                .id("usage-overlay-detail-retry-btn")
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s3))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(palette.s2)))
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.surface_state.connection.connected {
+                                        return;
+                                    }
+                                    this.usage_overlay.loading_report = true;
+                                    this.usage_overlay.report_error = None;
+                                    this.dispatch_usage_overlay_reports(
+                                        this.usage_overlay.active_range,
+                                    );
+                                    cx.notify();
+                                }))
+                                .child(lang.text("다시 시도", "Retry")),
+                        )
+                    }),
+            );
+        } else if !self.surface_state.connection.connected && !has_cached_report {
+            period_card = period_card.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(lang.text(
+                        "연결이 끊겨 사용 기록을 확인할 수 없어요.",
+                        "Cannot check usage report while disconnected.",
+                    )),
+            );
+        } else if !has_cached_report {
+            period_card = period_card.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(lang.text(
+                        "아직 사용 기록을 받지 못했어요.",
+                        "Usage report has not been received yet.",
+                    )),
+            );
+        } else {
+            period_card = period_card.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(lang.text(
+                        "선택한 기간에 이 계정의 사용 기록이 없어요.",
+                        "No usage recorded for this account in the selected period.",
+                    )),
+            );
+        }
+        root = root.child(period_card);
+
+        root = root.child(
+            div()
+                .id("usage-overlay-account-detail-settings")
+                .w_full()
+                .min_h(px(component_size::CONTROL_MD))
+                .px(px(space::S3U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.lift))
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .text_size(px(type_scale::UI))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg2))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_usage_overlay(cx);
+                    this.choose_settings_page(
+                        crate::SettingsPage::Native(crate::SettingsTab::Models),
+                        cx,
+                    );
+                    this.switch_session_submode(crate::CenterMode::Settings, window, cx);
+                }))
+                .child(lang.text("계정 설정으로", "Open account settings"))
+                .child(icon_svg(
+                    IconName::ChevronRight,
+                    component_size::ICON_MD,
+                    Hsla::from(rgb(palette.fg4)),
+                )),
+        );
+
+        Some(root)
+    }
+
     fn render_limits_tab(
         &self,
         registry: &ProviderRegistry,
+        view_bar: Div,
         palette: &'static ThemePalette,
         lang: NaraDisplayLang,
         cx: &mut Context<Self>,
     ) -> Div {
         if self.usage_overlay.loading_limits && self.usage_overlay.limits_by_host.is_empty() {
-            return render_usage_loading_skeleton(palette);
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(space::S4U))
+                .child(view_bar)
+                .child(render_usage_loading_skeleton(palette));
         }
         let (provider_order, accounts) = self.usage_overlay.build_limit_inputs(
             registry,
@@ -1615,19 +2391,140 @@ impl DeskApp {
             };
             return div()
                 .w_full()
-                .py(px(space::S8U))
                 .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(type_scale::BODY))
-                .text_color(rgb(palette.fg3))
-                .child(empty_text);
+                .flex_col()
+                .gap(px(space::S4U))
+                .child(view_bar)
+                .child(
+                    div()
+                        .w_full()
+                        .py(px(space::S8U))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(type_scale::BODY))
+                        .text_color(rgb(palette.fg3))
+                        .child(empty_text),
+                );
+        }
+
+        let show_host_in_account =
+            self.usage_overlay.host_filter.is_none() && self.usage_overlay.host_options().len() > 1;
+        let mut root = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S4U))
+            .child(view_bar);
+
+        if self.usage_overlay.group_mode == UsageGroupMode::Account {
+            let flat = flatten_limit_accounts(&groups);
+            let mut list = div()
+                .id("usage-overlay-limits-by-account")
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(space::S2U));
+            for acc in flat {
+                let key = acc.accordion_key.clone();
+                let status_text = if acc.is_billing_inactive {
+                    lang.text("결제 중단", "Billing stopped").to_string()
+                } else if let Some(s) = acc.status_label.clone() {
+                    s
+                } else {
+                    format_remaining_percent_label(
+                        acc.lowest_remaining_percent,
+                        acc.is_sub_one_percent,
+                        lang,
+                    )
+                };
+                let mut sub_parts = vec![acc.provider_label.clone()];
+                if let Some(suf) = acc.display_suffix.as_deref() {
+                    sub_parts.push(suf.to_string());
+                }
+                if show_host_in_account && !acc.host_label.trim().is_empty() {
+                    sub_parts.push(acc.host_label.clone());
+                }
+                list = list.child(
+                    div()
+                        .id(gpui::SharedString::from(format!("usage-acc-flat-{key}")))
+                        .w_full()
+                        .px(px(space::S4U))
+                        .py(px(space::S3U))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.lift))
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S3U))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.usage_overlay.selected_account_key = Some(key.clone());
+                            cx.notify();
+                        }))
+                        .child(provider_mark(&acc.provider, component_size::ICON_LG))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(nara_layout::ZERO_PX))
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::S0_5U))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(space::S1_5U))
+                                        .child(
+                                            div()
+                                                .text_size(px(type_scale::UI))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette.fg))
+                                                .child(acc.account_label.clone()),
+                                        )
+                                        .child(render_usage_quota_origin_badge(
+                                            quota_origin_label(&acc.quota_origin, lang).to_string(),
+                                            &acc.quota_origin,
+                                            palette,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.fg3))
+                                        .child(sub_parts.join(" · ")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S2U))
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::UI))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(if acc.is_exhausted {
+                                            palette.failed
+                                        } else {
+                                            palette.fg
+                                        }))
+                                        .child(status_text),
+                                )
+                                .child(icon_svg(
+                                    IconName::ChevronRight,
+                                    component_size::ICON_MD,
+                                    Hsla::from(rgb(palette.fg4)),
+                                )),
+                        ),
+                );
+            }
+            return root.child(list);
         }
 
         let mut show_pace_caption = false;
-        let show_host_in_account =
-            self.usage_overlay.host_filter.is_none() && self.usage_overlay.host_options().len() > 1;
-        let mut root = div().w_full().flex().flex_col().gap(px(space::S6U));
 
         for group in groups {
             let mut section = div().w_full().flex().flex_col().gap(px(space::S2U)).child(
@@ -1725,6 +2622,7 @@ impl DeskApp {
                 }
 
                 if is_primary {
+                    let detail_key = acc.accordion_key.clone();
                     let mut header = div()
                         .w_full()
                         .min_h(px(component_size::CONTROL_SM))
@@ -1738,10 +2636,39 @@ impl DeskApp {
                                 .flex_col()
                                 .child(
                                     div()
-                                        .text_size(px(type_scale::UI))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.fg2))
-                                        .child(acc.account_label.clone()),
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(space::S1_5U))
+                                        .child(
+                                            div()
+                                                .text_size(px(type_scale::UI))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(palette.fg2))
+                                                .child(acc.account_label.clone()),
+                                        )
+                                        .when_some(acc.display_suffix.as_deref(), |el, suf| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(type_scale::XS2))
+                                                    .text_color(rgb(palette.fg3))
+                                                    .child(suf.to_string()),
+                                            )
+                                        })
+                                        .when(
+                                            matches!(
+                                                acc.quota_origin.as_str(),
+                                                "shared" | "stale" | "unknown"
+                                            ),
+                                            |el| {
+                                                el.child(render_usage_quota_origin_badge(
+                                                    quota_origin_label(&acc.quota_origin, lang)
+                                                        .to_string(),
+                                                    &acc.quota_origin,
+                                                    palette,
+                                                ))
+                                            },
+                                        ),
                                 )
                                 .children(subtitle.map(|sub| {
                                     div()
@@ -1750,10 +2677,15 @@ impl DeskApp {
                                         .child(sub)
                                 })),
                         );
+                    let mut right_actions = div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2U));
                     if acc.windows.is_empty()
                         && let Some(status) = acc.status_label.as_deref()
                     {
-                        header = header.child(
+                        right_actions = right_actions.child(
                             div()
                                 .px(px(space::S2U))
                                 .h(px(space::S6U))
@@ -1766,9 +2698,30 @@ impl DeskApp {
                                 .child(status.to_string()),
                         );
                     }
+                    right_actions = right_actions.child(
+                        div()
+                            .id(gpui::SharedString::from(format!(
+                                "usage-overlay-acc-detail-btn-{detail_key}"
+                            )))
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::SM))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(palette.hov)).text_color(rgb(palette.fg)))
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg3))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.usage_overlay.selected_account_key = Some(detail_key.clone());
+                                cx.notify();
+                            }))
+                            .child(lang.text("상세", "Details")),
+                    );
+                    header = header.child(right_actions);
                     section = section.child(header);
                 } else {
                     let key = acc.accordion_key.clone();
+                    let detail_key = acc.accordion_key.clone();
                     let mut row = div()
                         .id(gpui::SharedString::from(format!("usage-acc-{key}")))
                         .w_full()
@@ -1832,27 +2785,50 @@ impl DeskApp {
                                 div()
                                     .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(if lowest == 0 {
+                                    .text_color(rgb(if acc.is_exhausted {
                                         palette.failed
                                     } else {
                                         palette.fg2
                                     }))
-                                    .child(match lang {
-                                        NaraDisplayLang::Ko => format!("{lowest}% 남음"),
-                                        NaraDisplayLang::En => format!("{lowest}% left"),
-                                    }),
+                                    .child(format_remaining_percent_label(
+                                        Some(lowest),
+                                        acc.is_sub_one_percent,
+                                        lang,
+                                    )),
                             );
                         }
                     }
-                    trailing = trailing.child(icon_svg(
-                        if expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        },
-                        component_size::ICON_MD,
-                        Hsla::from(rgb(palette.fg4)),
-                    ));
+                    trailing = trailing
+                        .child(
+                            div()
+                                .id(gpui::SharedString::from(format!(
+                                    "usage-overlay-acc-detail-btn-{detail_key}"
+                                )))
+                                .px(px(space::S2U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::SM))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(palette.hov)).text_color(rgb(palette.fg)))
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg3))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.usage_overlay.selected_account_key =
+                                        Some(detail_key.clone());
+                                    cx.notify();
+                                }))
+                                .child(lang.text("상세", "Details")),
+                        )
+                        .child(icon_svg(
+                            if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            },
+                            component_size::ICON_MD,
+                            Hsla::from(rgb(palette.fg4)),
+                        ));
                     row = row.child(trailing);
                     section = section.child(row);
                 }
@@ -1894,6 +2870,7 @@ impl DeskApp {
                                 win,
                                 palette,
                                 lang,
+                                false,
                             );
                             grid = grid.child(card);
                         }
@@ -1940,66 +2917,13 @@ impl DeskApp {
         &self,
         registry: &ProviderRegistry,
         tab: UsageOverlayTab,
+        view_bar: Div,
         palette: &'static ThemePalette,
         lang: NaraDisplayLang,
         cx: &mut Context<Self>,
     ) -> Div {
         let is_tokens = tab == UsageOverlayTab::Tokens;
         let range = self.usage_overlay.active_range;
-
-        let mut range_picker = div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .p(px(space::legacy::PX3))
-            .rounded(px(radius::MD))
-            .bg(rgb(palette.lift))
-            .gap(px(space::S0_5U));
-        for option in UsageOverlayRange::ALL {
-            let selected = range == option;
-            let range_el = match option {
-                UsageOverlayRange::Day => div().id("usage-overlay-range-day"),
-                UsageOverlayRange::Week => div().id("usage-overlay-range-week"),
-                UsageOverlayRange::Month => div().id("usage-overlay-range-month"),
-            };
-            range_picker = range_picker.child(
-                range_el
-                    .h(px(component_size::CONTROL_SM))
-                    .px(px(space::S3U))
-                    .rounded(px(radius::SM))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(px(type_scale::UI))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .bg(if selected {
-                        rgb(palette.s3)
-                    } else {
-                        rgb(palette.lift)
-                    })
-                    .text_color(if selected {
-                        rgb(palette.fg)
-                    } else {
-                        rgb(palette.fg3)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.usage_overlay.active_range = option;
-                        if this.surface_state.connection.connected {
-                            this.usage_overlay.loading_report =
-                                !this.usage_overlay.has_cached_report_for_active_range();
-                            this.dispatch_usage_overlay_reports(option);
-                        } else {
-                            this.usage_overlay.loading_report = false;
-                        }
-                        cx.notify();
-                    }))
-                    .child(option.label(lang)),
-            );
-        }
 
         if self.usage_overlay.loading_report
             && !self.usage_overlay.has_cached_report_for_active_range()
@@ -2009,7 +2933,7 @@ impl DeskApp {
                 .flex()
                 .flex_col()
                 .gap(px(space::S4U))
-                .child(div().flex().justify_end().child(range_picker))
+                .child(view_bar)
                 .child(render_usage_loading_skeleton(palette));
         }
 
@@ -2023,25 +2947,64 @@ impl DeskApp {
             lang,
         );
 
-        let mut root = div().w_full().flex().flex_col().gap(px(space::S4U));
+        let mut root = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S4U))
+            .child(view_bar);
+
+        if !self.surface_state.connection.connected
+            && !self.usage_overlay.has_cached_report_for_active_range()
+        {
+            return root.child(
+                div()
+                    .w_full()
+                    .py(px(space::S8U))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(type_scale::BODY))
+                    .text_color(rgb(palette.fg3))
+                    .child(lang.text(
+                        "연결이 끊겨 사용 기록을 확인할 수 없어요.",
+                        "Cannot check usage report while disconnected.",
+                    )),
+            );
+        }
+
+        if !self.usage_overlay.has_cached_report_for_active_range() {
+            return root.child(
+                div()
+                    .w_full()
+                    .py(px(space::S8U))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(type_scale::BODY))
+                    .text_color(rgb(palette.fg3))
+                    .child(lang.text(
+                        "아직 사용 기록을 받지 못했어요.",
+                        "Usage report has not been received yet.",
+                    )),
+            );
+        }
 
         if !view.has_records {
-            return root
-                .child(div().flex().justify_end().child(range_picker))
-                .child(
-                    div()
-                        .w_full()
-                        .py(px(space::S8U))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(type_scale::BODY))
-                        .text_color(rgb(palette.fg3))
-                        .child(lang.text(
-                            "여기에는 아직 사용 기록이 없어요.",
-                            "No usage records here yet.",
-                        )),
-                );
+            return root.child(
+                div()
+                    .w_full()
+                    .py(px(space::S8U))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(type_scale::BODY))
+                    .text_color(rgb(palette.fg3))
+                    .child(lang.text(
+                        "여기에는 아직 사용 기록이 없어요.",
+                        "No usage records here yet.",
+                    )),
+            );
         }
 
         let mut total_block = div()
@@ -2066,16 +3029,7 @@ impl DeskApp {
             );
         }
 
-        root = root.child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S3U))
-                .child(total_block)
-                .child(range_picker),
-        );
+        root = root.child(total_block);
 
         if is_tokens && !view.token_parts.is_empty() {
             let mut parts_row = div().w_full().flex().flex_wrap().gap(px(space::S4U));
@@ -2116,84 +3070,209 @@ impl DeskApp {
             root = root.child(chart_box);
         }
 
-        let mut cards = div().w_full().flex().flex_wrap().gap(px(space::S2U));
-        for card in &view.provider_cards {
-            let mut el = render_usage_lift_card(
-                gpui::SharedString::from(format!("usage-rep-{}-{}", tab.slug(), card.provider)),
-                palette,
-            )
-            .flex_1()
-            .min_w(px(nara_layout::USAGE_CARD_MIN_WIDTH_PX))
-            .child(
-                div()
+        if self.usage_overlay.group_mode == UsageGroupMode::Account {
+            let acc_view = aggregate_usage_account_report(
+                &report_inputs,
+                tab,
+                range,
+                self.usage_overlay.host_filter.as_deref(),
+                self.usage_overlay.provider_filter.as_deref(),
+                lang,
+            );
+            if !acc_view.has_attribution {
+                root = root.child(
+                    div()
+                        .id("usage-overlay-report-account-unavailable")
+                        .w_full()
+                        .p(px(space::S4U))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.lift))
+                        .text_size(px(type_scale::UI))
+                        .text_color(rgb(palette.fg3))
+                        .child(lang.text(
+                            "이 기록은 계정별 구분이 없어 프로바이더 합계만 표시해요.",
+                            "Account attribution is unavailable for these records.",
+                        )),
+                );
+            } else {
+                let mut cards = div()
+                    .id("usage-overlay-report-by-account")
+                    .w_full()
                     .flex()
-                    .items_center()
-                    .gap(px(space::S2U))
-                    .when(card.provider != "__other_models__", |row| {
-                        row.child(provider_mark(&card.provider, component_size::ICON_LG))
+                    .flex_wrap()
+                    .gap(px(space::S2U));
+                for card in &acc_view.cards {
+                    let key = card.key.clone();
+                    let is_unattr = card.is_unattributed;
+                    let mut el = render_usage_lift_card(
+                        gpui::SharedString::from(format!(
+                            "usage-rep-acc-{}-{}",
+                            tab.slug(),
+                            card.key
+                        )),
+                        palette,
+                    )
+                    .flex_1()
+                    .min_w(px(nara_layout::USAGE_CARD_MIN_WIDTH_PX))
+                    .when(!is_unattr, |c| {
+                        c.cursor_pointer()
+                            .hover(|s| s.bg(rgb(palette.s2)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.usage_overlay.selected_account_key = Some(key.clone());
+                                cx.notify();
+                            }))
                     })
                     .child(
                         div()
-                            .text_size(px(type_scale::UI))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.fg2))
-                            .child(card.provider_label.clone()),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(type_scale::HERO))
-                    .line_height(px(type_scale::LH_HERO))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg))
-                    .child(card.value_text.clone()),
-            );
-
-            if let Some(ratio) = card.bar_ratio {
-                el = el.child(render_usage_cost_bar(ratio, palette));
-            }
-
-            if !card.models.is_empty() {
-                let mut model_list = div()
-                    .w_full()
-                    .pt(px(space::S1U))
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S1U));
-                for model in &card.models {
-                    model_list = model_list.child(
-                        div()
-                            .w_full()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap(px(space::S3U))
-                            .text_size(px(type_scale::UI))
+                            .gap(px(space::S2U))
+                            .child(provider_mark(&card.provider, component_size::ICON_LG))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(nara_layout::ZERO_PX))
                                     .truncate()
+                                    .text_size(px(type_scale::UI))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg2))
-                                    .child(model.label.clone()),
+                                    .child(card.account_label.clone()),
+                            )
+                            .when_some(
+                                (!is_unattr)
+                                    .then(|| mask_account_id_hint(&card.account_id))
+                                    .flatten(),
+                                |row, hint| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg3))
+                                            .child(hint),
+                                    )
+                                },
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::HERO))
+                                    .line_height(px(type_scale::LH_HERO))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(card.value_text.clone()),
                             )
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_color(rgb(if model.is_unpriced {
-                                        palette.fg3
-                                    } else {
-                                        palette.fg
-                                    }))
-                                    .child(model.value_text.clone()),
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(card.provider_label.clone()),
                             ),
                     );
+                    if let Some(ratio) = card.bar_ratio {
+                        el = el.child(render_usage_cost_bar(ratio, palette));
+                    }
+                    if is_unattr {
+                        el = el.child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(lang.text(
+                                    "계정이 확인되지 않은 기록이라 임의로 나누지 않았어요.",
+                                    "Not split across accounts because account identity is missing.",
+                                )),
+                        );
+                    }
+                    cards = cards.child(el);
                 }
-                el = el.child(model_list);
+                root = root.child(cards);
             }
-            cards = cards.child(el);
+        } else {
+            let mut cards = div().w_full().flex().flex_wrap().gap(px(space::S2U));
+            for card in &view.provider_cards {
+                let mut el = render_usage_lift_card(
+                    gpui::SharedString::from(format!("usage-rep-{}-{}", tab.slug(), card.provider)),
+                    palette,
+                )
+                .flex_1()
+                .min_w(px(nara_layout::USAGE_CARD_MIN_WIDTH_PX))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .when(card.provider != "__other_models__", |row| {
+                            row.child(provider_mark(&card.provider, component_size::ICON_LG))
+                        })
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg2))
+                                .child(card.provider_label.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::HERO))
+                        .line_height(px(type_scale::LH_HERO))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(card.value_text.clone()),
+                );
+
+                if let Some(ratio) = card.bar_ratio {
+                    el = el.child(render_usage_cost_bar(ratio, palette));
+                }
+
+                if !card.models.is_empty() {
+                    let mut model_list = div()
+                        .w_full()
+                        .pt(px(space::S1U))
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S1U));
+                    for model in &card.models {
+                        model_list = model_list.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(space::S3U))
+                                .text_size(px(type_scale::UI))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(nara_layout::ZERO_PX))
+                                        .truncate()
+                                        .text_color(rgb(palette.fg2))
+                                        .child(model.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(rgb(if model.is_unpriced {
+                                            palette.fg3
+                                        } else {
+                                            palette.fg
+                                        }))
+                                        .child(model.value_text.clone()),
+                                ),
+                        );
+                    }
+                    el = el.child(model_list);
+                }
+                cards = cards.child(el);
+            }
+            root = root.child(cards);
         }
-        root = root.child(cards);
 
         if !is_tokens && view.has_unpriced {
             root = root.child(
@@ -2232,22 +3311,39 @@ fn render_desktop_limit_card(
     win: &desk_ui_kit::nara::UsageLimitWindowView,
     palette: &ThemePalette,
     lang: NaraDisplayLang,
+    show_origin: bool,
 ) -> gpui::Stateful<Div> {
+    let display_origin =
+        show_origin || matches!(win.quota_origin.as_str(), "shared" | "stale" | "unknown");
     let mut header = div()
         .w_full()
         .flex()
-        .items_baseline()
+        .items_center()
         .justify_between()
-        .gap(px(space::S3U))
+        .gap(px(space::S2U))
         .child(
             div()
                 .flex_1()
                 .min_w(px(nara_layout::ZERO_PX))
-                .truncate()
-                .text_size(px(type_scale::UI))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(palette.fg2))
-                .child(win.label.clone()),
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::UI))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg2))
+                        .child(win.label.clone()),
+                )
+                .when(display_origin, |el| {
+                    el.child(render_usage_quota_origin_badge(
+                        quota_origin_label(&win.quota_origin, lang).to_string(),
+                        &win.quota_origin,
+                        palette,
+                    ))
+                }),
         );
     if let Some(measured) = win.measured_at_label.as_deref() {
         header = header.child(
@@ -2260,12 +3356,10 @@ fn render_desktop_limit_card(
         );
     }
 
-    let value_label = match win.remaining_percent {
-        Some(pct) => match lang {
-            NaraDisplayLang::Ko => format!("{pct}% 남음"),
-            NaraDisplayLang::En => format!("{pct}% left"),
-        },
-        None => lang.text("아직 몰라요", "Not measured yet").to_string(),
+    let value_label = if win.is_exhausted && win.remaining_percent.is_none() {
+        lang.text("한도 도달", "Limit reached").to_string()
+    } else {
+        format_remaining_percent_label(win.remaining_percent, win.is_sub_one_percent, lang)
     };
 
     let mut value_row = div()
@@ -2630,6 +3724,7 @@ mod tests {
             "local",
             "로컬 · 이 Mac",
             Ok(RateLimitsResponse {
+                host_id: None,
                 summary: Some(SubscriptionSummary {
                     refresh_after_seconds: 60,
                     entries: vec![SubscriptionEntry {
@@ -2648,6 +3743,7 @@ mod tests {
                         next_fetch_allowed_at: Some("2099-01-01T00:00:00Z".to_string()),
                         manual_refresh_allowed: None,
                         min_interval_seconds: None,
+                        ..Default::default()
                     }],
                 }),
                 windows: vec![RateLimitWindow {
@@ -2663,6 +3759,7 @@ mod tests {
                     observed_at: "2026-12-28T04:00:00Z".to_string(),
                     label: "5시간 세션".to_string(),
                     stale: false,
+                    ..Default::default()
                 }],
                 warn_percent: Some(80.0),
                 billing: serde_json::json!({}),
@@ -2704,7 +3801,8 @@ mod tests {
         assert!(!state.can_manual_refresh(false));
 
         let registry = ProviderRegistry::default();
-        let wait_secs = state.min_cooldown_wait_seconds(&registry, &[], 1_700_000_000_000, NaraDisplayLang::Ko);
+        let wait_secs =
+            state.min_cooldown_wait_seconds(&registry, &[], 1_700_000_000_000, NaraDisplayLang::Ko);
         assert!(wait_secs.is_some_and(|s| s > 0));
 
         let (_, accounts) = state.build_limit_inputs(&registry, &[], NaraDisplayLang::Ko);
@@ -2764,6 +3862,7 @@ mod tests {
         ));
 
         let fake_billing_limits = RateLimitsResponse {
+            host_id: None,
             summary: Some(SubscriptionSummary {
                 refresh_after_seconds: 60,
                 entries: vec![SubscriptionEntry {
@@ -2782,19 +3881,14 @@ mod tests {
                     next_fetch_allowed_at: None,
                     manual_refresh_allowed: None,
                     min_interval_seconds: None,
+                    ..Default::default()
                 }],
             }),
             windows: Vec::new(),
             warn_percent: Some(80.0),
             billing: serde_json::json!({ "other": "billing_inactive" }),
         };
-        assert!(state.apply_limits_result_for(
-            "mac-b",
-            "Mac B",
-            2,
-            2,
-            Ok(fake_billing_limits),
-        ));
+        assert!(state.apply_limits_result_for("mac-b", "Mac B", 2, 2, Ok(fake_billing_limits),));
 
         let registry = ProviderRegistry::default();
         let (_, no_status) = state.build_limit_inputs(&registry, &[], NaraDisplayLang::Ko);
@@ -2813,7 +3907,8 @@ mod tests {
                 default_display_number: None,
                 display_alias: None,
                 auth_generation: None,
-                auth_mode: desk_protocol::provider_accounts::ProviderAccountAuthMode::SubscriptionCli,
+                auth_mode:
+                    desk_protocol::provider_accounts::ProviderAccountAuthMode::SubscriptionCli,
                 profile_isolation: desk_protocol::provider_accounts::ProfileIsolation::IsolatedDir,
                 profile_dir: None,
                 vault_secret_ref: None,
@@ -2863,6 +3958,7 @@ mod tests {
             "mac-a",
             "Mac A",
             Ok(RateLimitsResponse {
+                host_id: None,
                 summary: Some(SubscriptionSummary {
                     refresh_after_seconds: 60,
                     entries: vec![SubscriptionEntry {
@@ -2881,6 +3977,7 @@ mod tests {
                         next_fetch_allowed_at: None,
                         manual_refresh_allowed: None,
                         min_interval_seconds: None,
+                        ..Default::default()
                     }],
                 }),
                 windows: Vec::new(),
@@ -2919,7 +4016,10 @@ mod tests {
         assert!(state.has_cached_report_for_active_range());
         assert_eq!(state.build_report_inputs(&registry).len(), 1);
         assert_eq!(
-            state.build_limit_inputs(&registry, &[], NaraDisplayLang::Ko).1.len(),
+            state
+                .build_limit_inputs(&registry, &[], NaraDisplayLang::Ko)
+                .1
+                .len(),
             1
         );
 
@@ -2983,5 +4083,124 @@ mod tests {
         ));
         assert!(!state.loading_report);
         assert_eq!(state.report_error, None);
+    }
+
+    #[test]
+    fn deserializes_4342_account_fields_and_escape_steps_back_from_detail() {
+        let limits: RateLimitsResponse = serde_json::from_str(
+            r#"{
+                "hostId": "env-abc123",
+                "windows": [{
+                    "hostId": "env-abc123",
+                    "provider": "claude",
+                    "accountId": "acc-1",
+                    "windowId": "five_hour",
+                    "status": "ok",
+                    "usedPercent": 99.6,
+                    "observedAt": "2026-12-28T04:00:00Z",
+                    "quotaOrigin": "shared",
+                    "quotaScope": "shared_account_pool",
+                    "sharedPoolId": "env-abc123:claude:pool:deadbeef",
+                    "remainingIsZero": false
+                }],
+                "summary": {
+                    "refreshAfterSeconds": 60,
+                    "entries": [{
+                        "hostId": "env-abc123",
+                        "provider": "claude",
+                        "accountId": "acc-1",
+                        "displayName": "Claude",
+                        "accountLabel": "공유 계정",
+                        "source": "account",
+                        "state": "available",
+                        "remainingPercent": 0,
+                        "observedAt": null,
+                        "resetsAt": null,
+                        "windowId": "five_hour",
+                        "quotaOrigin": "future_unknown_variant",
+                        "quotaScope": "future_scope_variant",
+                        "sharedAccountCount": 2,
+                        "remainingIsZero": false
+                    }]
+                }
+            }"#,
+        )
+        .expect("deserialize #4342 limits");
+        assert_eq!(limits.host_id.as_deref(), Some("env-abc123"));
+        assert_eq!(
+            limits.windows[0].quota_origin,
+            Some(desk_protocol::QuotaOrigin::Shared)
+        );
+        assert_eq!(
+            limits.windows[0].quota_scope,
+            Some(desk_protocol::QuotaScope::SharedAccountPool)
+        );
+        assert_eq!(limits.windows[0].remaining_is_zero, Some(false));
+        let entry = &limits.summary.as_ref().unwrap().entries[0];
+        assert_eq!(
+            entry.quota_origin,
+            Some(desk_protocol::QuotaOrigin::Unknown)
+        );
+        assert_eq!(entry.quota_scope, Some(desk_protocol::QuotaScope::Unknown));
+        assert_eq!(entry.shared_account_count, Some(2));
+
+        let report: UsageReportResponse = serde_json::from_str(
+            r#"{
+                "hostId": "env-abc123",
+                "from": "2026-12-22",
+                "to": "2026-12-28",
+                "days": ["2026-12-28"],
+                "byAccount": [{
+                    "key": "claude:acc-1",
+                    "hostId": "env-abc123",
+                    "provider": "claude",
+                    "accountId": "acc-1",
+                    "label": "내 계정",
+                    "totals": { "totalTokens": 500, "turns": 1 }
+                }],
+                "dailyByAccount": [{
+                    "date": "2026-12-28",
+                    "hostId": "env-abc123",
+                    "provider": "claude",
+                    "accountId": "acc-1",
+                    "label": "내 계정",
+                    "totals": { "totalTokens": 500, "turns": 1 }
+                }]
+            }"#,
+        )
+        .expect("deserialize #4342 report");
+        assert_eq!(report.host_id.as_deref(), Some("env-abc123"));
+        assert_eq!(report.by_account[0].account_id, "acc-1");
+        assert_eq!(report.daily_by_account[0].date, "2026-12-28");
+
+        let mut state = UsageOverlayState::default();
+        state.open = true;
+        state.open_filter_menu = Some(UsageFilterMenu::Host);
+        state.selected_account_key = Some("us_env-abc123_claude_acc-1".to_string());
+        assert!(state.handle_escape());
+        assert_eq!(state.open_filter_menu, None);
+        assert!(state.selected_account_key.is_some());
+        assert!(state.open);
+
+        assert!(state.handle_escape());
+        assert_eq!(state.selected_account_key, None);
+        assert!(state.open);
+
+        assert!(state.handle_escape());
+        assert!(!state.open);
+
+        let mut filter_state = UsageOverlayState::default();
+        filter_state.sync_host_context("local", "이 Mac", 1);
+        filter_state.apply_limits_result("local", "이 Mac", Ok(limits));
+        let (day_from, day_to) = active_report_dates(UsageOverlayRange::Week);
+        filter_state.apply_report_result("local", "이 Mac", &day_from, &day_to, Ok(report));
+        let registry = ProviderRegistry::default();
+        let (_, limit_inputs) =
+            filter_state.build_limit_inputs(&registry, &[], NaraDisplayLang::Ko);
+        assert_eq!(limit_inputs[0].host_id, "local");
+        assert_eq!(limit_inputs[0].windows[0].host_id, "local");
+        let report_inputs = filter_state.build_report_inputs(&registry);
+        assert_eq!(report_inputs[0].host_id, "local");
+        assert_eq!(report_inputs[0].account_series[0].host_id, "local");
     }
 }

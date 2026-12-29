@@ -11991,9 +11991,8 @@ impl BackendController {
         let query = UsageReportQuery {
             from: Some(date_ymd.clone()),
             to: Some(date_ymd.clone()),
-            project_id: None,
-            provider: None,
             tz_offset_minutes: Some(tz_offset_minutes),
+            ..Default::default()
         };
         self.runtime.spawn(async move {
             let res = client

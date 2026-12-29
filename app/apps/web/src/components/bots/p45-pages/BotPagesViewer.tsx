@@ -18,6 +18,7 @@ import {
   AF_SURFACE_WELL,
   tonePillStyle,
 } from "../bot-design-tokens";
+import { HtmlResultCard } from "./HtmlResultCard";
 import type { PagePreview } from "./page-preview";
 import { SnapshotTable } from "./SnapshotTable";
 import { StoredPage } from "./StoredPage";
@@ -578,6 +579,12 @@ export function BotPagesViewer({
 
       {"blocks" in bundle ? (
         <StoredPage page={bundle} rows={projected.rows} />
+      ) : bundle.sourceKind === "html_subset" ? (
+        <HtmlResultCard
+          title={bundle.title}
+          rawSource={bundle.html}
+          htmlPreview={"htmlPreview" in bundle ? bundle.htmlPreview : null}
+        />
       ) : (
         <iframe
           data-testid="sandboxed-page-iframe"
