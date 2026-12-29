@@ -2262,6 +2262,85 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
         }),
       );
       expect(conn3.getSnapshot().lastTextAck).toBeNull();
+      sock3.triggerMessage(makeFakeFrameBytes(1, 7));
+      sock3.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "error",
+          generation: 1,
+          reasonCode: "capture_failed",
+        }),
+      );
+      expect(conn3.getSnapshot().frameUrl).toBeNull();
+      expect(conn3.getSnapshot().lastTextAck).toBeNull();
+      expect(conn3.getSnapshot().holdsLocalControlLease).toBe(false);
+      expect(conn3.getSnapshot().canControl).toBe(false);
+      expect(conn3.getSnapshot().controlOwner).toBe("none");
+
+      const conn4 = makeConn();
+      await conn4.open("surf-revoke");
+      const entry4 = sockets.at(-1);
+      if (!entry4) throw new Error("expected socket");
+      const { socket: sock4 } = entry4;
+      sock4.triggerOpen();
+      sock4.triggerMessage(
+        JSON.stringify({
+          type: "ready",
+          surfaceId: "surf-revoke",
+          kind: "android",
+          state: "live",
+          generation: 1,
+          controlEpoch: 1,
+          controlOwner: "none",
+          canControl: true,
+          actions: { ...makeSurface().actions, unicodeText: true },
+          maxInFlightFrames: 1,
+        }),
+      );
+      conn4.claimControl();
+      sock4.triggerMessage(
+        JSON.stringify({
+          type: "control.changed",
+          surfaceId: "surf-revoke",
+          controlEpoch: 2,
+          controlOwner: "user",
+          canControl: true,
+        }),
+      );
+      const lockedTxt = conn4.sendText("잠금 충돌", false);
+      expect(lockedTxt).toBeTruthy();
+      sock4.triggerMessage(
+        JSON.stringify({
+          type: "error",
+          code: "device_locked",
+          inputId: lockedTxt,
+          message: "locked",
+        }),
+      );
+      expect(conn4.getSnapshot().lastTextAck).toBeNull();
+
+      sock4.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "live",
+          generation: 1,
+        }),
+      );
+      const forbiddenTxt = conn4.sendText("권한 충돌", false);
+      expect(forbiddenTxt).toBeTruthy();
+      sock4.triggerMessage(
+        JSON.stringify({
+          type: "error",
+          code: "forbidden",
+          inputId: forbiddenTxt,
+          message: "denied",
+        }),
+      );
+      expect(conn4.getSnapshot().lastTextAck).toBeNull();
+      expect(sock4.readyState).toBe(3);
+
       sock3.triggerMessage(
         JSON.stringify({
           type: "state",
@@ -2270,8 +2349,28 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
           generation: 1,
         }),
       );
+      expect(sock3.readyState).toBe(3);
       sock3.triggerMessage(makeFakeFrameBytes(1, 9));
+      sock3.triggerMessage(
+        JSON.stringify({
+          type: "control.changed",
+          surfaceId: "surf-revoke",
+          controlEpoch: 8,
+          controlOwner: "user",
+          canControl: true,
+        }),
+      );
+      sock3.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "live",
+          generation: 1,
+        }),
+      );
+      expect(conn3.getSnapshot().state).toBe("ended");
       expect(conn3.getSnapshot().frameUrl).toBeNull();
+      expect(conn3.getSnapshot().canControl).toBe(false);
       expect(conn3.getSnapshot().controlOwner).toBe("none");
     } finally {
       vi.useRealTimers();
@@ -2503,9 +2602,28 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
             canControl: false,
           }),
         );
+        socket.triggerMessage(
+          JSON.stringify({
+            type: "state",
+            surfaceId: surface.surfaceId,
+            state: "reconnecting",
+            generation: 1,
+          }),
+        );
       });
       expect(screen.queryByTestId("live-surface-text-bar")).toBeNull();
+      fireEvent.click(screen.getByTestId("live-surface-more"));
+      expect(screen.queryByTestId("live-surface-power-off")).toBeNull();
+      fireEvent.keyDown(screen.getByTestId("live-surface-panel"), { key: "Escape" });
       act(() => {
+        socket.triggerMessage(
+          JSON.stringify({
+            type: "state",
+            surfaceId: surface.surfaceId,
+            state: "live",
+            generation: 1,
+          }),
+        );
         socket.triggerMessage(
           JSON.stringify({
             type: "control.changed",
@@ -2552,6 +2670,50 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
         surfaces: [otherSurface],
         mobileSingleSurfaceEnforced: true,
       });
+
+      render(
+        <LiveSurfaceMirrorPanel
+          mode="docked"
+          surfaces={[surface]}
+          activeSurface={{ ...surface, canControl: true }}
+          snapshot={{
+            surfaceId: surface.surfaceId,
+            kind: "android",
+            state: "reconnecting",
+            generation: 1,
+            controlEpoch: 5,
+            controlOwner: "none",
+            controlOwnerLabel: null,
+            canControl: false,
+            holdsLocalControlLease: false,
+            actions: surface.actions,
+            geometry: surface.geometry ?? null,
+            frameUrl: null,
+            frameHeader: null,
+            lastFrameAt: null,
+            reasonCode: "permission_revoked",
+            message: null,
+            lastErrorCode: null,
+            lastErrorMessage: null,
+            lastTextAck: null,
+            connected: false,
+          }}
+          readOnly={false}
+          onClose={() => {}}
+          onSelectSurface={() => {}}
+          onClaimControl={() => {}}
+          onReleaseControl={() => {}}
+          onTap={() => {}}
+          onSwipe={() => {}}
+          onScroll={() => {}}
+          onKey={() => {}}
+          onSendText={() => null}
+          onReconnect={() => {}}
+          onPowerOff={() => {}}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("live-surface-more"));
+      expect(screen.queryByTestId("live-surface-power-off")).toBeNull();
     } finally {
       deleteSpy.mockRestore();
       listSpy.mockRestore();

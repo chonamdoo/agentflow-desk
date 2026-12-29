@@ -589,6 +589,25 @@ export class LiveSurfaceConnection {
             controlOwnerLabel: null,
             lastTextAck: null,
           });
+          if (this.snapshot.surfaceId) {
+            this.callbacks.onTerminalSurface?.(this.snapshot.surfaceId, null);
+          }
+          this.closeSocketOnly();
+        } else if (ev.state === "error") {
+          this.clearReconnectTimer();
+          this.activeOpenArgs = null;
+          this.pausedByThisViewer = false;
+          this.clearPendingInputState();
+          this.pendingFrame = null;
+          this.ackFrame();
+          this.discardFrame({
+            ...patch,
+            holdsLocalControlLease: false,
+            canControl: false,
+            controlOwner: "none",
+            controlOwnerLabel: null,
+            lastTextAck: null,
+          });
         } else if (ev.state === "reconnecting") {
           this.pendingTextInputId = null;
           this.pendingFrame = null;
@@ -710,7 +729,6 @@ export class LiveSurfaceConnection {
             reasonCode: ev.code,
             lastErrorCode: ev.code,
             lastErrorMessage: sanitizedMessage,
-            ...textAckPatch,
           });
           if (this.snapshot.surfaceId) {
             this.callbacks.onTerminalSurface?.(this.snapshot.surfaceId, 403);
@@ -730,7 +748,7 @@ export class LiveSurfaceConnection {
           holdsLocalControlLease: lostControlLease ? false : this.snapshot.holdsLocalControlLease,
           ...(blockedReason ? { reasonCode: ev.code, lastTextAck: null } : {}),
           ...(typeof ev.controlEpoch === "number" ? { controlEpoch: ev.controlEpoch } : {}),
-          ...textAckPatch,
+          ...(!blockedReason ? textAckPatch : {}),
         };
         if (blockedReason) {
           this.discardFrame(errorPatch);

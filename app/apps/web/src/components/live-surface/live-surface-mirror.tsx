@@ -474,13 +474,26 @@ export function LiveSurfaceMirrorPanel({
   const displayWidth = isRotated ? geometry.height : geometry.width;
   const displayHeight = isRotated ? geometry.width : geometry.height;
   const isLandscapeCanvas = displayWidth > displayHeight;
+  const hasSnapshotForSurface = snapshot.surfaceId === activeSurface.surfaceId;
+  const powerOffRevokedOrEnded =
+    authRevoked || (hasSnapshotForSurface && snapshot.state === "ended");
   const hasAuthoritativeControlState =
-    snapshot.surfaceId === activeSurface.surfaceId &&
-    (snapshot.connected || snapshot.state === "live" || snapshot.state === "paused");
+    hasSnapshotForSurface &&
+    (snapshot.connected ||
+      snapshot.state === "live" ||
+      snapshot.state === "paused" ||
+      snapshot.state === "ended" ||
+      snapshot.state === "error" ||
+      (snapshot.state !== "starting" && !snapshot.canControl));
   const powerOffCanControl = hasAuthoritativeControlState
     ? snapshot.canControl
     : activeSurface.canControl;
-  const canPowerOff = Boolean(onPowerOff) && !readOnly && powerOffCanControl && !poweringOff;
+  const canPowerOff =
+    Boolean(onPowerOff) &&
+    !readOnly &&
+    !powerOffRevokedOrEnded &&
+    powerOffCanControl &&
+    !poweringOff;
 
   const resetTransientInputState = () => {
     setMenuMode("none");
