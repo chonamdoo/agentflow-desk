@@ -26,6 +26,7 @@ import {
 import { isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
 import { unifiedConnectorsQuery } from "@/components/channels/unified-connectors";
 import { usageKeys } from "@/components/usage/api";
+import { sessionArtifactsKey, sessionFlowKey } from "@/components/workbench/overview-api";
 import {
   sessionWorkItemsHistoryKey,
   sessionWorkItemsKey,
@@ -286,6 +287,18 @@ function invalidateWorkbench(queryClient: QueryClient, env: EventEnvelope): void
     const id =
       env.type === "message.queued" ? env.payload.message.sessionId : env.payload.sessionId;
     void queryClient.invalidateQueries({ queryKey: ["session-detail", id] });
+  }
+  if (env.type === "artifact.created") {
+    const id = env.payload.artifact.sessionId ?? env.sessionId;
+    if (id) {
+      void queryClient.invalidateQueries({ queryKey: sessionArtifactsKey(id) });
+    }
+  }
+  if (env.type === "session.flow.updated") {
+    const id = env.payload.sessionId ?? env.sessionId;
+    if (id) {
+      void queryClient.invalidateQueries({ queryKey: sessionFlowKey(id) });
+    }
   }
   if (env.type === "session.work_items.updated") {
     const id = env.payload.sessionId || env.sessionId;

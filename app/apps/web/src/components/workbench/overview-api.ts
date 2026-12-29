@@ -1,25 +1,36 @@
-import { Artifact } from "@codeden/contracts";
+import {
+  Artifact,
+  type PatchSessionFlowRequest,
+  PatchSessionFlowRequestSchema,
+  type SessionFlow,
+  type SessionFlowOwnerKind,
+  SessionFlowOwnerKindSchema,
+  type SessionFlowResponse,
+  SessionFlowSchema,
+  type SessionFlowStep,
+  SessionFlowStepSchema,
+  type SessionFlowStepStatus,
+  SessionFlowStepStatusSchema,
+} from "@codeden/contracts";
 import { z } from "zod";
+import type { NaraFlowStepState } from "@/components/nara";
 import { serverOrigin } from "@/lib/api";
-import { botFetch as fetch } from "@/lib/view-only";
+import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
 import { useConnectionStore } from "@/stores/connection";
 
-const SessionFlowStepStateSchema = z.enum(["pending", "ok", "now", "mine", "bad"]);
-
-const SessionFlowStepSchema = z.object({
-  id: z.string().min(1),
-  label: z.string().min(1),
-  owner: z.string().min(1),
-  ownerProvider: z.string().nullable().optional(),
-  state: SessionFlowStepStateSchema,
-});
-export type SessionFlowStep = z.infer<typeof SessionFlowStepSchema>;
-
-const SessionFlowSchema = z.object({
-  steps: z.array(SessionFlowStepSchema),
-  editable: z.boolean().optional(),
-});
-export type SessionFlow = z.infer<typeof SessionFlowSchema>;
+export {
+  type PatchSessionFlowRequest,
+  PatchSessionFlowRequestSchema,
+  type SessionFlow,
+  type SessionFlowOwnerKind,
+  SessionFlowOwnerKindSchema,
+  type SessionFlowResponse,
+  SessionFlowSchema,
+  type SessionFlowStep,
+  SessionFlowStepSchema,
+  type SessionFlowStepStatus,
+  SessionFlowStepStatusSchema,
+};
 
 const SessionArtifactsSchema = z.array(Artifact);
 
@@ -51,8 +62,23 @@ export function sessionArtifactsKey(sessionId: string) {
   return ["session-artifacts", sessionId] as const;
 }
 
-export function isHumanFlowOwner(owner: string): boolean {
-  const normalized = owner.trim().toLowerCase();
+export function mapFlowStatusToState(status: SessionFlowStepStatus): NaraFlowStepState {
+  switch (status) {
+    case "done":
+      return "ok";
+    case "active":
+      return "now";
+    case "waiting_human":
+      return "mine";
+    case "failed":
+      return "bad";
+    case "pending":
+      return "pending";
+  }
+}
+
+export function isDefaultHumanFlowName(ownerName: string): boolean {
+  const normalized = ownerName.trim().toLowerCase();
   return (
     normalized === "나" ||
     normalized === "me" ||
@@ -71,13 +97,14 @@ async function readErrorEnvelope(res: Response): Promise<OverviewApiError> {
     parsed.success && parsed.data.error?.message
       ? parsed.data.error.message
       : `Request failed with HTTP ${res.status}`;
+  explainDeviceRefusal(res, code, message);
   return new OverviewApiError(res.status, code, message);
 }
 
 export async function getSessionFlow(
   sessionId: string,
   origin: string = serverOrigin,
-): Promise<SessionFlow | null> {
+): Promise<SessionFlowResponse | null> {
   const res = await fetch(`${origin}/api/sessions/${encodeURIComponent(sessionId)}/flow`, {
     credentials: "include",
   });
@@ -101,12 +128,13 @@ export async function updateSessionFlow(
   sessionId: string,
   steps: readonly SessionFlowStep[],
   origin: string = serverOrigin,
-): Promise<SessionFlow> {
+): Promise<SessionFlowResponse> {
+  const body = PatchSessionFlowRequestSchema.parse({ steps });
   const res = await fetch(`${origin}/api/sessions/${encodeURIComponent(sessionId)}/flow`, {
     method: "PATCH",
     credentials: "include",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ steps }),
+    body: JSON.stringify(body),
   });
   if (res.status === 401) {
     useConnectionStore.getState().setAuth("unauthorized");

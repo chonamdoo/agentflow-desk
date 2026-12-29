@@ -8,6 +8,7 @@ export interface NaraFlowStep {
   label: string;
   owner: string;
   ownerBadge?: ReactNode;
+  statusLabel?: string;
   state: NaraFlowStepState;
 }
 
@@ -42,6 +43,11 @@ export function NaraFlow({
           <li key={step.id} data-state={step.state}>
             <i aria-hidden="true" />
             <span className="min-w-0 flex-1 truncate text-[length:var(--t-ui)]">{step.label}</span>
+            {step.statusLabel && (
+              <span className="shrink-0 text-[length:var(--t-3xs)] text-[var(--needs)]">
+                {step.statusLabel}
+              </span>
+            )}
             {step.ownerBadge ? (
               <span className="inline-flex shrink-0 items-center gap-1 text-[length:var(--t-2xs)] text-[var(--fg3)]">
                 {step.ownerBadge}

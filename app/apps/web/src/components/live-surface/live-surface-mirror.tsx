@@ -23,7 +23,7 @@ import {
   Smartphone,
   X,
 } from "lucide-react";
-import { useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -1150,7 +1150,11 @@ export function LiveSurfaceSessionBody({
   );
 }
 
-export function useLiveSurfaceSession(sessionId: string) {
+export function useLiveSurfaceSession(
+  sessionId: string,
+  options?: { readonly enabled?: boolean },
+) {
+  const active = options?.enabled !== false;
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const capabilitiesRef = useRef(capabilities);
   capabilitiesRef.current = capabilities;
@@ -1172,10 +1176,11 @@ export function useLiveSurfaceSession(sessionId: string) {
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
 
+  const shouldQuery = active || activeSession?.sessionId === sessionId;
   const listQuery = useQuery({
     queryKey: liveSurfacesQueryKey(sessionId),
     queryFn: () => listLiveSurfaces(sessionId),
-    enabled: enabled && sessionId.length > 0,
+    enabled: shouldQuery && enabled && sessionId.length > 0,
     retry: false,
     refetchInterval: (query) => {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") {
@@ -1217,41 +1222,56 @@ export function useLiveSurfaceSession(sessionId: string) {
 
   const chipSurface = selectedSurface ?? surfaces[0] ?? null;
 
-  const onTerminalSurface = (surfaceId: string) => {
-    queryClient.setQueryData<LiveSurfaceListResponse>(liveSurfacesQueryKey(sessionId), (prev) =>
-      prev
-        ? {
-            ...prev,
-            surfaces: prev.surfaces.filter((s) => s.surfaceId !== surfaceId),
-          }
-        : prev,
-    );
-    void listQuery.refetch();
-  };
+  const listRefetchRef = useRef(listQuery.refetch);
+  listRefetchRef.current = listQuery.refetch;
+  const chipSurfaceIdRef = useRef<string | null>(null);
+  chipSurfaceIdRef.current = chipSurface?.surfaceId ?? null;
 
-  const openSurface = (surfaceId: string) => {
-    pendingPowerOffRef.current = null;
-    const prev = activeSessionRef.current;
-    if (prev) {
-      prev.connection.close();
-    }
-    const nextConnection = new LiveSurfaceConnection();
-    nextConnection.setCallbacks({
-      onTerminalSurface,
-      onVisibilityVisible: () => {
-        void listQuery.refetch();
-      },
-    });
-    const nextSession = { sessionId, surfaceId, connection: nextConnection };
-    activeSessionRef.current = nextSession;
-    setActiveSession(nextSession);
-    void listQuery.refetch();
-    void nextConnection.open(surfaceId, "expanded");
-  };
+  const onTerminalSurface = useCallback(
+    (surfaceId: string) => {
+      const currentSessionId = sessionIdRef.current;
+      queryClient.setQueryData<LiveSurfaceListResponse>(
+        liveSurfacesQueryKey(currentSessionId),
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                surfaces: prev.surfaces.filter((s) => s.surfaceId !== surfaceId),
+              }
+            : prev,
+      );
+      void listRefetchRef.current();
+    },
+    [queryClient],
+  );
 
-  const openDefault = () => {
-    if (chipSurface) openSurface(chipSurface.surfaceId);
-  };
+  const openSurface = useCallback(
+    (surfaceId: string) => {
+      pendingPowerOffRef.current = null;
+      const prev = activeSessionRef.current;
+      if (prev) {
+        prev.connection.close();
+      }
+      const nextConnection = new LiveSurfaceConnection();
+      nextConnection.setCallbacks({
+        onTerminalSurface,
+        onVisibilityVisible: () => {
+          void listRefetchRef.current();
+        },
+      });
+      const nextSession = { sessionId: sessionIdRef.current, surfaceId, connection: nextConnection };
+      activeSessionRef.current = nextSession;
+      setActiveSession(nextSession);
+      void listRefetchRef.current();
+      void nextConnection.open(surfaceId, "expanded");
+    },
+    [onTerminalSurface],
+  );
+
+  const openDefault = useCallback(() => {
+    const id = chipSurfaceIdRef.current;
+    if (id) openSurface(id);
+  }, [openSurface]);
 
   const dialog =
     sessionMatch && selectedSurface ? (

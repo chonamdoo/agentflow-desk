@@ -54,8 +54,9 @@ import { FlowDetailDialog } from "./flow-detail-dialog";
 import { GitHubPanel } from "./github-panel";
 import {
   getSessionFlow,
-  isHumanFlowOwner,
+  isDefaultHumanFlowName,
   listSessionArtifacts,
+  mapFlowStatusToState,
   sessionArtifactsKey,
   sessionFlowKey,
 } from "./overview-api";
@@ -182,6 +183,7 @@ export function SessionRightStack({
   const hasWorkbench = hasRightPanel(session);
   const openRightTab = useLayoutStore((s) => s.openRightTab);
   const offline = useClientDisconnected();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
   const hostResources = useShownHostResources();
   const hostServers = useConnectionStore((s) => s.hostServers);
   const hostServersLoaded = useConnectionStore((s) => s.hostServersLoaded);
@@ -192,7 +194,12 @@ export function SessionRightStack({
   const togglePipWide = useNaraPipStore((s) => s.toggleWide);
   const clearPip = useNaraPipStore((s) => s.clearPip);
   const [flowDialogOpen, setFlowDialogOpen] = useState(false);
-  const liveSurfaces = useLiveSurfaceSession(sessionId);
+  const [prevSessionId, setPrevSessionId] = useState(sessionId);
+  if (prevSessionId !== sessionId) {
+    setPrevSessionId(sessionId);
+    if (flowDialogOpen) setFlowDialogOpen(false);
+  }
+  const liveSurfaces = useLiveSurfaceSession(sessionId, { enabled: showOverview });
 
   const enabled = Boolean(showOverview && sessionId && hasWorkbench);
   const git = useQuery({
@@ -269,6 +276,7 @@ export function SessionRightStack({
     [activeWorkItems],
   );
   const workItemsTotal = activeWorkItems.length;
+  const hasMeasuredDiff = diff.data != null && !diff.isError;
   const diffFiles = diff.data?.files ?? [];
   const totalAdditions = useMemo(
     () => diffFiles.reduce((sum, file) => sum + file.additions, 0),
@@ -305,13 +313,24 @@ export function SessionRightStack({
         body: (
           <NaraFlow
             steps={flowSteps.map((step) => {
-              const isHuman = isHumanFlowOwner(step.owner);
-              const ownerLabel = isHuman ? (locale === "ko" ? "나" : "Me") : step.owner;
+              const isHuman = step.ownerKind === "human";
+              const ownerLabel =
+                isHuman && isDefaultHumanFlowName(step.ownerName)
+                  ? locale === "ko"
+                    ? "나"
+                    : "Me"
+                  : step.ownerName;
               return {
                 id: step.id,
                 label: step.label,
                 owner: ownerLabel,
-                state: step.state,
+                state: mapFlowStatusToState(step.status),
+                statusLabel:
+                  step.status === "waiting_human"
+                    ? locale === "ko"
+                      ? "사람 확인 대기"
+                      : "Waiting for you"
+                    : undefined,
                 ownerBadge: isHuman ? (
                   <span className="inline-flex h-4 items-center rounded-[var(--r-sm)] bg-[var(--hov)] px-1.5 text-[length:var(--t-3xs)] font-medium text-[var(--fg2)]">
                     {ownerLabel}
@@ -319,7 +338,7 @@ export function SessionRightStack({
                 ) : (
                   <>
                     <NaraProviderMark
-                      name={step.ownerProvider || step.owner}
+                      name={step.providerId || step.ownerName}
                       className="size-4 text-[length:var(--t-3xs)]"
                     />
                     <span>{ownerLabel}</span>
@@ -352,7 +371,7 @@ export function SessionRightStack({
       });
     }
     const files = git.data?.files ?? [];
-    if (diffFiles.length > 0 || files.length > 0 || totalAdditions > 0 || totalDeletions > 0) {
+    if (hasMeasuredDiff && (diffFiles.length > 0 || files.length > 0 || totalAdditions > 0 || totalDeletions > 0)) {
       summaryItems.push({
         id: "diff",
         testId: "overview-row-diff",
@@ -363,6 +382,17 @@ export function SessionRightStack({
             <span className="text-[var(--diff-del)]">−{totalDeletions}</span>
           </span>
         ),
+        onSelect: () => openRightTab("diff"),
+      });
+    } else if (files.length > 0) {
+      summaryItems.push({
+        id: "diff",
+        testId: "overview-row-diff",
+        label: "Diff",
+        statusLabel:
+          locale === "ko"
+            ? `${files.length}개 파일`
+            : `${files.length} ${files.length === 1 ? "file" : "files"}`,
         onSelect: () => openRightTab("diff"),
       });
     }
@@ -417,6 +447,7 @@ export function SessionRightStack({
     artifactsCount,
     workItemsDone,
     workItemsTotal,
+    hasMeasuredDiff,
     diffFiles.length,
     totalAdditions,
     totalDeletions,
@@ -435,7 +466,7 @@ export function SessionRightStack({
 
   const hostHeaderContent = (
     <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
-      <HostLocationRow />
+      <HostLocationRow projectId={session?.projectId ?? undefined} />
       {pressureKind !== null && <HostResourceNote resources={hostResources} variant="stack" />}
       {showHostSection && (
         <HostServersSection
@@ -479,14 +510,15 @@ export function SessionRightStack({
       </NaraRightStack>
       {showOverview && flowDialogOpen && flowSteps.length >= 2 && (
         <FlowDetailDialog
+          key={sessionId}
           open
           sessionId={sessionId}
           steps={flowSteps}
-          editable={flowQuery.data?.editable !== false}
+          editable={!viewOnly && !offline && flowQuery.data?.editable !== false}
           onOpenChange={setFlowDialogOpen}
         />
       )}
-      {showOverview && liveSurfaces.dialog}
+      {liveSurfaces.dialog}
     </>
   );
 }
@@ -729,11 +761,16 @@ export function RightPanel({
       }
     >
       <div className="flex h-full min-h-0 flex-col">
-        <HostLocationRow className="px-[var(--s3u)] pt-[var(--s2u)]" />
+        <HostLocationRow
+          projectId={session?.projectId ?? undefined}
+          className="px-[var(--s3u)] pt-[var(--s2u)]"
+        />
         <div ref={observeBrowser} className="relative flex min-h-0 flex-1 flex-col">
           {active === "diff" && hasDiffAndDetails && <DiffPanel sessionId={sessionId} />}
           {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
-          {active === "artifacts" && hasWorkbench && <ArtifactsPanel sessionId={sessionId} />}
+          {active === "artifacts" && hasWorkbench && (
+            <ArtifactsPanel key={sessionId} sessionId={sessionId} />
+          )}
           {active === "work-items" && hasWorkbench && (
             <WorkItemsPanel key={sessionId} sessionId={sessionId} />
           )}
