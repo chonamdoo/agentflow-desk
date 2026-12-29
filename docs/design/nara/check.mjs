@@ -5,7 +5,7 @@ import { availableParallelism } from "node:os";
 
 const require = createRequire(new URL("../../../app/apps/web/package.json", import.meta.url));
 const { chromium } = require("@playwright/test");
-const page0 = new URL("index.html", import.meta.url).href;
+const page0 = new URL("components.html", import.meta.url).href;
 const spacingSource = readFileSync(new URL("measure.js", import.meta.url), "utf8");
 const widths = [["Mac", 1440], ["Mac", 1100], ["Mac", 900], ["Mac", 680], ...[1440, 1180, 1179, 1024, 900, 860, 859, 768, 680, 600, 599, 430, 390, 360, 320].map(w => ["웹", w]), ["모바일 웹", 1440], ["iPhone", 1440], ["iPhone", 360], ["Android", 1440], ["Android", 320]];
 const narrow = [["Mac", 1100], ["Mac", 900], ["웹", 1100], ["웹", 900], ["웹", 768], ["웹", 390], ["Mac", 680]];

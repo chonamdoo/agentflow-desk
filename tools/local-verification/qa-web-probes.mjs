@@ -399,7 +399,7 @@ function findAssertion(rows, fragment, errorCode) {
 
 async function runDesignChild(root, scratch, mode, query, signal) {
   const realRoot = realpathSync(root)
-  const designFile = join(realRoot, 'docs/design/nara/index.html')
+  const designFile = join(realRoot, 'docs/design/nara/components.html')
   const webPkg = join(realRoot, 'app/apps/web/package.json')
   check(existsSync(designFile), 'design_file_missing')
   check(existsSync(webPkg), 'web_package_missing')
@@ -421,15 +421,59 @@ async function runDesignChild(root, scratch, mode, query, signal) {
   return JSON.parse(stdout)
 }
 
-export function designProbes({ root, scratch, scratchFor }) {
+export function designCatalogProbes({ root, scratch, scratchFor }) {
+  const base = realpathSync(root)
+  const folder = join(base, 'docs/design/nara')
+  const execution = { mode: 'read-only', isolation: 'per-scratch', locks: [], cancellable: true, dedup: false }
+  async function run(mode, signal, query = '') {
+    for (const path of ['check-feature-links.mjs', 'index.html', 'Nara-설정-비교.html', 'Nara-피처맵.html', '../../qa/desk-feature-map.md', '../../../app/apps/web/package.json']) {
+      check(realpathSync(join(folder, path)).startsWith(base + sep), 'design_path_escape')
+    }
+    const temp = scratchFor ? scratchFor('design-catalog-' + mode) : scratch
+    const { stdout } = await execFileAsync(process.execPath, [join(folder, 'check-feature-links.mjs'), mode, query], {
+      cwd: base, env: playwrightEnv(temp), signal, timeout: 360_000
+    })
+    return JSON.parse(stdout)
+  }
+  return {
+    focused: {
+      execution,
+      rules: ['rows', 'links', 'screens', 'requests'],
+      timeoutMs: 390_000,
+      run: signal => run('focused', signal)
+    },
+    pair: {
+      execution,
+      rule: 'catalog_search',
+      timeoutMs: 90_000,
+      subjects: { browser: ({ query }, signal) => run('pair', signal, query) },
+      positive: { input: { query: '894행' }, expected: { matched: 1, targetVisible: true, errors: 0 } },
+      negative: { input: { query: '__qa_missing_map_row__' }, expected: { matched: 0, targetVisible: false, errors: 0 } }
+    }
+  }
+}
+
+export function designProbes({ root, scratch, scratchFor, changes = [] }) {
   const focusedScratch = scratchFor ? scratchFor('design-focused') : scratch
   const pairScratch = scratchFor ? scratchFor('design-pair') : scratch
+  const checker = 'docs/design/nara/check.mjs'
+  const checkChanged = changes.some(({ path, oldPath }) => path === checker || oldPath === checker)
   return {
     focused: {
       execution: { mode: 'read-only', isolation: 'per-scratch', locks: [], cancellable: true, dedup: false },
       rules: ['render', 'search_input', 'search_negative', 'offline_negative', 'reconnect_send'],
       timeoutMs: 120_000,
-      run: signal => runDesignChild(root, focusedScratch, 'focused', '', signal)
+      run: async signal => {
+        if (checkChanged) {
+          const base = realpathSync(root)
+          const script = realpathSync(join(base, checker))
+          check(script.startsWith(base + sep), 'design_path_escape')
+          await execFileAsync(process.execPath, [script, 'pins', 'mirror'], {
+            cwd: base, env: playwrightEnv(focusedScratch), signal, timeout: 90_000
+          })
+        }
+        return runDesignChild(root, focusedScratch, 'focused', '', signal)
+      }
     },
     pair: {
       execution: { mode: 'read-only', isolation: 'per-scratch', locks: [], cancellable: true, dedup: false },
