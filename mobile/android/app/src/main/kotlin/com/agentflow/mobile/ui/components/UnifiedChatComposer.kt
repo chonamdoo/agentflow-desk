@@ -892,7 +892,7 @@ internal fun UnifiedChatComposer(
                                             imageVector = Icons.Rounded.ArrowUpward,
                                             contentDescription = if (primaryAction == ComposerPrimaryActionMode.SEND_ENABLED) "보내기" else null,
                                             tint = actionFg,
-                                            modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+                                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                                         )
                                     }
                                 }

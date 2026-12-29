@@ -1,9 +1,12 @@
 package com.agentflow.mobile.core.designsystem.components.nara
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -44,13 +47,15 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
-import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -613,10 +618,11 @@ fun NaraQuestionDock(
                     }
                 }
                 val renderSubmitButton: @Composable () -> Unit = {
-                    PrimaryActionButton(
+                    NaraQuestionDockActionButton(
                         label = actionLabel,
-                        onClick = triggerAdvanceOrSubmit,
+                        showNextArrow = actionLabel == NaraQuestionDockCopy.NEXT_ACTION,
                         enabled = canAdvanceOrSubmit,
+                        onClick = triggerAdvanceOrSubmit,
                         modifier = Modifier.testTag(
                             if (source.via == NaraQuestionVia.RESPOND) {
                                 "session-question-submit-$keyPrefix"
@@ -624,6 +630,7 @@ fun NaraQuestionDock(
                                 "nara-question-submit-$keyPrefix"
                             },
                         ),
+                        backgroundTestTag = "nara-question-submit-bg-$keyPrefix",
                     )
                 }
 
@@ -754,6 +761,84 @@ fun NaraQuestionDock(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NaraQuestionDockActionButton(
+    label: String,
+    showNextArrow: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    backgroundTestTag: String? = null,
+) {
+    val tokens = AgentFlowTokens.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val focused by interactionSource.collectIsFocusedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (enabled && pressed) AgentFlowMotion.PRESS_SCALE else 1f,
+        animationSpec = AgentFlowMotion.springSpec(),
+        label = "question-dock-action-scale",
+    )
+    val pillShape = RoundedCornerShape(AgentFlowRadius.xxl)
+    val containerColor = if (enabled) tokens.action else tokens.s2
+    val contentColor = if (enabled) tokens.actionInk else tokens.fg4
+    val horizontalInnerPad = if (showNextArrow) AgentFlowSpacing.s3u else AgentFlowLegacySpacing.dp15
+    Box(
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .widthIn(min = NaraQuestionDockMetrics.actionTouchMinWidth)
+            .heightIn(min = NaraTouchMetrics.touchTarget)
+            .clip(pillShape)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(
+                horizontal = AgentFlowSpacing.s0_5u,
+                vertical = AgentFlowSpacing.s1u,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .then(if (backgroundTestTag != null) Modifier.testTag(backgroundTestTag) else Modifier)
+                .widthIn(min = NaraQuestionDockMetrics.actionVisualMinWidth)
+                .heightIn(min = NaraQuestionDockMetrics.actionVisualMinHeight)
+                .clip(pillShape)
+                .background(containerColor, pillShape)
+                .naraFocusBorder(focused, pillShape)
+                .padding(horizontal = horizontalInnerPad, vertical = AgentFlowSpacing.s1_5u),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.titleMedium,
+                color = contentColor,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (showNextArrow) {
+                Icon(
+                    imageVector = DsIcons.Chevron,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(AgentFlowSpacing.s3_5u),
+                )
             }
         }
     }

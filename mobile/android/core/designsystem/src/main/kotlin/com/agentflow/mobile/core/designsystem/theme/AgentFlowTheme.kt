@@ -294,6 +294,9 @@ object NaraQuestionDockMetrics {
     val collapsedBarMinHeight = 44.dp
     val optionMinHeight = 48.dp
     val indicatorSize = 20.dp
+    val actionVisualMinWidth = 80.dp
+    val actionVisualMinHeight = 40.dp
+    val actionTouchMinWidth = 84.dp
     val compactLandscapeMaxHeight = 380.dp
     val compactLandscapeOptionsMaxHeight = 208.dp
     val portraitOptionsMaxHeight = 400.dp
