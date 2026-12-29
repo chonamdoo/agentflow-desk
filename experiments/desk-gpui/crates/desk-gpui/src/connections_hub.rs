@@ -803,6 +803,7 @@ impl ExternalBotsHubState {
             self.action_notice = None;
             return false;
         }
+        wipe_string(&mut self.pair_form.code);
         self.pair_form.code = issued.code.clone();
         if let Some(target_id) = issued.target_bot_id.as_deref()
             && !target_id.trim().is_empty()
@@ -841,7 +842,7 @@ impl ExternalBotsHubState {
             cloned.provider_id
         };
         self.pair_form.endpoint_url = cloned.endpoint_url.unwrap_or_default();
-        self.pair_form.code.clear();
+        wipe_string(&mut self.pair_form.code);
         self.selected_room_ids = cloned.allowed_room_ids;
         self.confirm_pair = None;
         self.action_mode = ExternalBotsActionMode::IssueCode;
@@ -1793,7 +1794,9 @@ impl ExternalBotFormInputs {
     }
 
     pub fn sync_from_draft(&mut self, draft: &ExternalBotPairFormDraft, cx: &mut Context<Self>) {
-        self.active_field = None;
+        if let Some(prev) = self.active_field.take() {
+            self.buffers[prev.index()].unmark_text();
+        }
         let all_fields = [
             ExternalBotPairField::IssueTargetBotId,
             ExternalBotPairField::PairBotId,
