@@ -22,6 +22,8 @@ pub enum HybridAuthError {
     CoordinatorHostMismatch,
     #[error("coordinator host key epoch does not match pinned trust root")]
     CoordinatorKeyEpochMismatch,
+    #[error("worker task lease target node id does not match local trust root")]
+    TargetNodeMismatch,
     #[error("project id does not match expected project")]
     ProjectMismatch,
     #[error("owner plan estop_epoch {plan_epoch} is revoked by current epoch {current_epoch}")]
@@ -81,6 +83,7 @@ pub struct PinnedCoordinatorHostKey {
 
 #[derive(Debug, Clone)]
 pub struct HybridTrustRoots {
+    pub expected_node_id: String,
     pub expected_node_role: WorkerNodeRole,
     pub expected_project_id: String,
     pub current_estop_epoch: u64,
@@ -140,6 +143,10 @@ pub struct VerifiedHybridLease {
     lease_id: String,
     coordinator_host_id: String,
     coordinator_key_epoch: u64,
+    target_node_id: String,
+    request_id: String,
+    platform: String,
+    attempt: i64,
     plan_id: String,
     plan_sha: String,
     slice_id: String,
@@ -165,6 +172,22 @@ impl VerifiedHybridLease {
 
     pub const fn coordinator_key_epoch(&self) -> u64 {
         self.coordinator_key_epoch
+    }
+
+    pub fn target_node_id(&self) -> &str {
+        &self.target_node_id
+    }
+
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    pub fn platform(&self) -> &str {
+        &self.platform
+    }
+
+    pub const fn attempt(&self) -> i64 {
+        self.attempt
     }
 
     pub fn plan_id(&self) -> &str {
@@ -221,6 +244,39 @@ impl VerifiedHybridLease {
     }
 }
 
+pub fn verify_owner_approved_plan(
+    plan: &OwnerApprovedPlan,
+    owner_device: &PinnedOwnerDeviceKey,
+    current_estop_epoch: u64,
+    expected_project_id: &str,
+    now_ms: u64,
+) -> Result<(), HybridAuthError> {
+    plan.validate(now_ms).map_err(|err| match err {
+        HybridWorkerError::Expired { .. } => HybridAuthError::PlanExpired,
+        other => HybridAuthError::Protocol(other),
+    })?;
+    if plan.owner_device_id != owner_device.owner_device_id {
+        return Err(HybridAuthError::OwnerDeviceMismatch);
+    }
+    if plan.owner_key_epoch != owner_device.owner_key_epoch {
+        return Err(HybridAuthError::OwnerKeyEpochMismatch);
+    }
+    if plan.project_id != expected_project_id {
+        return Err(HybridAuthError::ProjectMismatch);
+    }
+    if plan.estop_epoch < current_estop_epoch {
+        return Err(HybridAuthError::EstopEpochRevoked {
+            plan_epoch: plan.estop_epoch,
+            current_epoch: current_estop_epoch,
+        });
+    }
+    let plan_transcript = owner_approved_plan_signing_transcript(plan)?;
+    owner_device
+        .public_key
+        .verify(&plan_transcript, plan.signature.as_slice())
+        .map_err(|_| HybridAuthError::PlanSignatureInvalid)
+}
+
 pub fn verify_dual_signed_task_lease(
     roots: &HybridTrustRoots,
     plan: &OwnerApprovedPlan,
@@ -242,43 +298,27 @@ pub fn verify_dual_signed_task_lease(
         });
     }
 
-    plan.validate(now_ms).map_err(|err| match err {
-        HybridWorkerError::Expired { .. } => HybridAuthError::PlanExpired,
-        other => HybridAuthError::Protocol(other),
-    })?;
+    verify_owner_approved_plan(
+        plan,
+        &roots.owner_device,
+        roots.current_estop_epoch,
+        &roots.expected_project_id,
+        now_ms,
+    )?;
     lease.validate(now_ms).map_err(|err| match err {
         HybridWorkerError::Expired { .. } => HybridAuthError::LeaseExpired,
         other => HybridAuthError::Protocol(other),
     })?;
 
-    if plan.owner_device_id != roots.owner_device.owner_device_id {
-        return Err(HybridAuthError::OwnerDeviceMismatch);
-    }
-    if plan.owner_key_epoch != roots.owner_device.owner_key_epoch {
-        return Err(HybridAuthError::OwnerKeyEpochMismatch);
-    }
-    if plan.project_id != roots.expected_project_id {
-        return Err(HybridAuthError::ProjectMismatch);
-    }
-    if plan.estop_epoch < roots.current_estop_epoch {
-        return Err(HybridAuthError::EstopEpochRevoked {
-            plan_epoch: plan.estop_epoch,
-            current_epoch: roots.current_estop_epoch,
-        });
-    }
     if lease.coordinator_host_id != roots.coordinator_host.coordinator_host_id {
         return Err(HybridAuthError::CoordinatorHostMismatch);
     }
     if lease.coordinator_key_epoch != roots.coordinator_host.host_key_epoch {
         return Err(HybridAuthError::CoordinatorKeyEpochMismatch);
     }
-
-    let plan_transcript = owner_approved_plan_signing_transcript(plan)?;
-    roots
-        .owner_device
-        .public_key
-        .verify(&plan_transcript, plan.signature.as_slice())
-        .map_err(|_| HybridAuthError::PlanSignatureInvalid)?;
+    if lease.target_node_id != roots.expected_node_id {
+        return Err(HybridAuthError::TargetNodeMismatch);
+    }
 
     let lease_transcript = worker_task_lease_signing_transcript(lease)?;
     roots
@@ -307,6 +347,10 @@ pub fn verify_dual_signed_task_lease(
         lease_id: lease.lease_id.clone(),
         coordinator_host_id: lease.coordinator_host_id.clone(),
         coordinator_key_epoch: lease.coordinator_key_epoch,
+        target_node_id: lease.target_node_id.clone(),
+        request_id: lease.request_id.clone(),
+        platform: lease.platform.clone(),
+        attempt: lease.attempt,
         plan_id: lease.plan_id.clone(),
         plan_sha: lease.plan_sha.clone(),
         slice_id: lease.slice_id.clone(),
@@ -469,6 +513,7 @@ mod tests {
         let owner_kp = IdentityKeypair::generate().unwrap();
         let pm_kp = IdentityKeypair::generate().unwrap();
         let roots = HybridTrustRoots {
+            expected_node_id: "mac-qa-1".to_string(),
             expected_node_role: WorkerNodeRole::MacQaNode,
             expected_project_id: "proj-1".to_string(),
             current_estop_epoch: 3,
@@ -502,6 +547,10 @@ mod tests {
             lease_id: "lease-1".to_string(),
             coordinator_host_id: "gcp-pm-seoul".to_string(),
             coordinator_key_epoch: 5,
+            target_node_id: "mac-qa-1".to_string(),
+            request_id: "req-lease-1".to_string(),
+            platform: "ios".to_string(),
+            attempt: 1,
             plan_id: "plan-1".to_string(),
             plan_sha: sha('a'),
             slice_id: "slice-ios-qa".to_string(),
@@ -645,6 +694,18 @@ mod tests {
         );
 
         lease.coordinator_key_epoch = 5;
+        lease.target_node_id = "other-node".to_string();
+        assert_eq!(
+            verify_dual_signed_task_lease(&roots, &plan, &lease, 5_000).unwrap_err(),
+            HybridAuthError::TargetNodeMismatch
+        );
+        sign_lease(&mut lease, &pm_kp);
+        assert_eq!(
+            verify_dual_signed_task_lease(&roots, &plan, &lease, 5_000).unwrap_err(),
+            HybridAuthError::TargetNodeMismatch
+        );
+
+        lease.target_node_id = "mac-qa-1".to_string();
         lease.coordinator_host_id = "other-host".to_string();
         sign_lease(&mut lease, &pm_kp);
         assert_eq!(

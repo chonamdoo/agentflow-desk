@@ -436,8 +436,10 @@ pub enum EvidenceGuardError {
 
 #[derive(Debug, Default)]
 struct InFlightReservations {
+    total_committed_bytes: u64,
     total_reserved_bytes: u64,
     by_job: BTreeMap<(String, String), u64>,
+    committed_by_job: BTreeMap<(String, String), u64>,
 }
 
 impl InFlightReservations {
@@ -457,23 +459,36 @@ impl InFlightReservations {
             .unwrap_or(0)
             .saturating_sub(exclude_self_bytes);
         let in_flight_total = self.total_reserved_bytes.saturating_sub(exclude_self_bytes);
-        let effective_job_used = active.job_used_bytes.checked_add(in_flight_job).ok_or(
-            HybridWorkerError::BudgetExceeded {
-                kind: "job",
-                actual: u64::MAX,
-                limit: HYBRID_EVIDENCE_MAX_JOB_BYTES,
-            },
-        )?;
-        let effective_total_used = active.total_used_bytes.checked_add(in_flight_total).ok_or(
-            HybridWorkerError::BudgetExceeded {
-                kind: "total",
-                actual: u64::MAX,
-                limit: HYBRID_EVIDENCE_MAX_TOTAL_BYTES,
-            },
-        )?;
+        let base_job = self
+            .committed_by_job
+            .get(&job_key)
+            .copied()
+            .unwrap_or(0)
+            .max(active.job_used_bytes);
+        let base_total = self.total_committed_bytes.max(active.total_used_bytes);
+        let effective_job_used =
+            base_job
+                .checked_add(in_flight_job)
+                .ok_or(HybridWorkerError::BudgetExceeded {
+                    kind: "job",
+                    actual: u64::MAX,
+                    limit: HYBRID_EVIDENCE_MAX_JOB_BYTES,
+                })?;
+        let effective_total_used =
+            base_total
+                .checked_add(in_flight_total)
+                .ok_or(HybridWorkerError::BudgetExceeded {
+                    kind: "total",
+                    actual: u64::MAX,
+                    limit: HYBRID_EVIDENCE_MAX_TOTAL_BYTES,
+                })?;
+        let committed_delta = self
+            .total_committed_bytes
+            .saturating_sub(active.total_used_bytes);
         let effective_free = active
             .available_free_bytes
-            .checked_sub(in_flight_total)
+            .checked_sub(committed_delta)
+            .and_then(|v| v.checked_sub(in_flight_total))
             .ok_or(HybridWorkerError::InsufficientFreeSpace {
                 remaining: 0,
                 min_required: HYBRID_EVIDENCE_MIN_FREE_BYTES,
@@ -512,6 +527,34 @@ impl InFlightReservations {
                 })?;
         self.total_reserved_bytes = next_total;
         self.by_job.insert(job_key, next_job);
+        Ok(())
+    }
+
+    fn commit(
+        &mut self,
+        coordinator_host_id: &str,
+        lease_id: &str,
+        file_bytes: u64,
+    ) -> Result<(), EvidenceGuardError> {
+        let job_key = (coordinator_host_id.to_string(), lease_id.to_string());
+        let next_total_committed = self.total_committed_bytes.checked_add(file_bytes).ok_or(
+            HybridWorkerError::BudgetExceeded {
+                kind: "total",
+                actual: u64::MAX,
+                limit: HYBRID_EVIDENCE_MAX_TOTAL_BYTES,
+            },
+        )?;
+        let current_job_committed = self.committed_by_job.get(&job_key).copied().unwrap_or(0);
+        let next_job_committed = current_job_committed.checked_add(file_bytes).ok_or(
+            HybridWorkerError::BudgetExceeded {
+                kind: "job",
+                actual: u64::MAX,
+                limit: HYBRID_EVIDENCE_MAX_JOB_BYTES,
+            },
+        )?;
+        self.release(coordinator_host_id, lease_id, file_bytes);
+        self.total_committed_bytes = next_total_committed;
+        self.committed_by_job.insert(job_key, next_job_committed);
         Ok(())
     }
 
@@ -637,6 +680,81 @@ impl ActiveLeaseEvidenceGuard {
             .lock()
             .map_err(|_| EvidenceGuardError::StatePoisoned)?;
         Ok(state.total_reserved_bytes)
+    }
+
+    pub fn total_committed_bytes(&self) -> Result<u64, EvidenceGuardError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| EvidenceGuardError::StatePoisoned)?;
+        Ok(state.total_committed_bytes)
+    }
+
+    pub fn set_total_committed_bytes(&self, bytes: u64) -> Result<(), EvidenceGuardError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| EvidenceGuardError::StatePoisoned)?;
+        state.total_committed_bytes = bytes;
+        Ok(())
+    }
+
+    pub fn rollback_job_commit(
+        &self,
+        coordinator_host_id: &str,
+        lease_id: &str,
+        bytes: u64,
+    ) -> Result<(), EvidenceGuardError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| EvidenceGuardError::StatePoisoned)?;
+        state.total_committed_bytes = state.total_committed_bytes.saturating_sub(bytes);
+        let key = (coordinator_host_id.to_string(), lease_id.to_string());
+        if let Some(job_bytes) = state.committed_by_job.get_mut(&key) {
+            let next = job_bytes.saturating_sub(bytes);
+            if next == 0 {
+                state.committed_by_job.remove(&key);
+            } else {
+                *job_bytes = next;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn rollback_job_commit_keep_total(
+        &self,
+        coordinator_host_id: &str,
+        lease_id: &str,
+        bytes: u64,
+    ) -> Result<(), EvidenceGuardError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| EvidenceGuardError::StatePoisoned)?;
+        let key = (coordinator_host_id.to_string(), lease_id.to_string());
+        if let Some(job_bytes) = state.committed_by_job.get_mut(&key) {
+            let next = job_bytes.saturating_sub(bytes);
+            if next == 0 {
+                state.committed_by_job.remove(&key);
+            } else {
+                *job_bytes = next;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn committed_job_bytes(
+        &self,
+        coordinator_host_id: &str,
+        lease_id: &str,
+    ) -> Result<u64, EvidenceGuardError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| EvidenceGuardError::StatePoisoned)?;
+        let key = (coordinator_host_id.to_string(), lease_id.to_string());
+        Ok(state.committed_by_job.get(&key).copied().unwrap_or(0))
     }
 
     pub fn in_flight_job_bytes(
@@ -853,7 +971,7 @@ impl ActiveLeaseEvidenceGuard {
             return Err(EvidenceGuardError::FileDigestMismatch);
         }
         {
-            let state = self
+            let mut state = self
                 .state
                 .lock()
                 .map_err(|_| EvidenceGuardError::StatePoisoned)?;
@@ -864,8 +982,13 @@ impl ActiveLeaseEvidenceGuard {
                 token.reserved_file_bytes,
                 active,
             )?;
+            state.commit(
+                &token.coordinator_host_id,
+                &token.lease_id,
+                token.reserved_file_bytes,
+            )?;
+            token.released = true;
         }
-        token.release_reservation();
         Ok(VerifiedEvidenceUpload {
             upload_id: token.upload_id.clone(),
             lease_id: token.lease_id.clone(),
@@ -1297,6 +1420,148 @@ mod tests {
         assert_eq!(receipt.total_chunks, 2);
         assert_eq!(receipt.file_sha256, full_sha);
         assert_eq!(guard.in_flight_total_bytes().unwrap(), 0);
+        assert_eq!(guard.total_committed_bytes().unwrap(), full.len() as u64);
+    }
+
+    #[test]
+    fn evidence_guard_atomic_commit_prevents_budget_overcommit_race() {
+        let guard = ActiveLeaseEvidenceGuard::new();
+        let file_bytes = 1024u64;
+        let initial_committed = HYBRID_EVIDENCE_MAX_TOTAL_BYTES - file_bytes;
+        guard.set_total_committed_bytes(initial_committed).unwrap();
+        let mut active_1 = sample_active_snapshot();
+        active_1.total_used_bytes = initial_committed;
+        let mut active_2 = sample_active_snapshot();
+        active_2.lease_id = "lease-2".to_string();
+        active_2.total_used_bytes = initial_committed;
+        let mut res_1 = sample_reservation(file_bytes);
+        res_1.total_used_bytes = initial_committed;
+        let mut res_2 = sample_reservation(file_bytes);
+        res_2.upload_id = "up-2".to_string();
+        res_2.lease_id = "lease-2".to_string();
+        res_2.total_used_bytes = initial_committed;
+
+        let payload = vec![7u8; file_bytes as usize];
+        let sha = af_redact::sha256_hex(&payload);
+        let header = ChunkedEvidenceHeader {
+            upload_id: "up-1".to_string(),
+            lease_id: "lease-1".to_string(),
+            coordinator_host_id: "gcp-pm-seoul".to_string(),
+            auth_session_id: "auth-sess-1".to_string(),
+            node_id: "mac-qa-1".to_string(),
+            artifact_rel_path: "shots/home.png".to_string(),
+            chunk_index: 0,
+            total_chunks: 1,
+            chunk_bytes: file_bytes as u32,
+            total_file_bytes: file_bytes,
+            file_sha256: sha.clone(),
+            chunk_sha256: sha.clone(),
+        };
+
+        let mut token_1 = guard.begin_upload(&res_1, &active_1, 5_000).unwrap();
+        guard
+            .verify_chunk(&mut token_1, &header, &payload, &active_1, 5_500)
+            .unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let guard_c = guard.clone();
+        let barrier_c = Arc::clone(&barrier);
+        let active_1c = active_1.clone();
+        let sha_c = sha.clone();
+        let committer = std::thread::spawn(move || {
+            barrier_c.wait();
+            guard_c.commit_upload(token_1, &sha_c, &active_1c, 6_000)
+        });
+
+        let guard_b = guard.clone();
+        let barrier_b = Arc::clone(&barrier);
+        let challenger = std::thread::spawn(move || {
+            barrier_b.wait();
+            guard_b.begin_upload(&res_2, &active_2, 6_000)
+        });
+
+        assert!(committer.join().unwrap().is_ok());
+        assert!(matches!(
+            challenger.join().unwrap(),
+            Err(EvidenceGuardError::Protocol(
+                HybridWorkerError::BudgetExceeded { kind: "total", .. }
+            ))
+        ));
+        assert_eq!(
+            guard.total_committed_bytes().unwrap(),
+            HYBRID_EVIDENCE_MAX_TOTAL_BYTES
+        );
+        assert_eq!(guard.in_flight_total_bytes().unwrap(), 0);
+    }
+
+    #[test]
+    fn check_budgets_deducts_newly_committed_bytes_from_stale_free_space_snapshot() {
+        let guard = ActiveLeaseEvidenceGuard::new();
+        let file_bytes = 64u64;
+        let stale_free = HYBRID_EVIDENCE_MIN_FREE_BYTES + 100;
+        let payload = vec![7u8; file_bytes as usize];
+        let sha = af_redact::sha256_hex(&payload);
+        let res_1 = EvidenceUploadReservation {
+            upload_id: "up-free-1".to_string(),
+            lease_id: "lease-free-1".to_string(),
+            coordinator_host_id: "coord-seoul".to_string(),
+            auth_session_id: "sess-1".to_string(),
+            node_id: "node-1".to_string(),
+            artifact_rel_path: "a.bin".to_string(),
+            file_bytes,
+            job_used_bytes: 0,
+            total_used_bytes: 0,
+            available_free_bytes: stale_free,
+        };
+        let active_1 = ActiveLeaseEvidenceSnapshot {
+            lease_id: "lease-free-1".to_string(),
+            coordinator_host_id: "coord-seoul".to_string(),
+            auth_session_id: "sess-1".to_string(),
+            node_id: "node-1".to_string(),
+            lease_active: true,
+            lease_expires_at_ms: 10_000,
+            job_used_bytes: 0,
+            total_used_bytes: 0,
+            available_free_bytes: stale_free,
+        };
+        let header = ChunkedEvidenceHeader {
+            upload_id: "up-free-1".to_string(),
+            lease_id: "lease-free-1".to_string(),
+            coordinator_host_id: "coord-seoul".to_string(),
+            auth_session_id: "sess-1".to_string(),
+            node_id: "node-1".to_string(),
+            artifact_rel_path: "a.bin".to_string(),
+            chunk_index: 0,
+            total_chunks: 1,
+            chunk_bytes: file_bytes as u32,
+            total_file_bytes: file_bytes,
+            file_sha256: sha.clone(),
+            chunk_sha256: sha.clone(),
+        };
+        let mut token_1 = guard.begin_upload(&res_1, &active_1, 5_000).unwrap();
+        guard
+            .verify_chunk(&mut token_1, &header, &payload, &active_1, 5_500)
+            .unwrap();
+        guard
+            .commit_upload(token_1, &sha, &active_1, 6_000)
+            .unwrap();
+
+        let res_2 = EvidenceUploadReservation {
+            upload_id: "up-free-2".to_string(),
+            lease_id: "lease-free-2".to_string(),
+            artifact_rel_path: "b.bin".to_string(),
+            ..res_1
+        };
+        let active_2 = ActiveLeaseEvidenceSnapshot {
+            lease_id: "lease-free-2".to_string(),
+            ..active_1
+        };
+        assert!(matches!(
+            guard.begin_upload(&res_2, &active_2, 6_100),
+            Err(EvidenceGuardError::Protocol(
+                HybridWorkerError::InsufficientFreeSpace { .. }
+            ))
+        ));
     }
 
     #[tokio::test]

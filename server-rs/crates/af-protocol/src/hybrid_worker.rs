@@ -524,6 +524,10 @@ pub struct WorkerTaskLease {
     pub lease_id: String,
     pub coordinator_host_id: String,
     pub coordinator_key_epoch: u64,
+    pub target_node_id: String,
+    pub request_id: String,
+    pub platform: String,
+    pub attempt: i64,
     pub plan_id: String,
     pub plan_sha: String,
     pub slice_id: String,
@@ -542,6 +546,12 @@ impl WorkerTaskLease {
         validate_coordinator_host_id(&self.coordinator_host_id)?;
         if self.coordinator_key_epoch < 1 {
             return Err(HybridWorkerError::InvalidField("coordinatorKeyEpoch"));
+        }
+        validate_id(&self.target_node_id, "targetNodeId")?;
+        validate_id(&self.request_id, "requestId")?;
+        validate_id(&self.platform, "platform")?;
+        if self.attempt < 1 {
+            return Err(HybridWorkerError::InvalidField("attempt"));
         }
         validate_id(&self.plan_id, "planId")?;
         validate_lower_sha256(&self.plan_sha, "planSha")?;
@@ -908,6 +918,10 @@ pub fn worker_task_lease_signing_transcript(
     push_str(&mut out, &lease.lease_id, "leaseId")?;
     push_str(&mut out, &lease.coordinator_host_id, "coordinatorHostId")?;
     out.extend_from_slice(&lease.coordinator_key_epoch.to_be_bytes());
+    push_str(&mut out, &lease.target_node_id, "targetNodeId")?;
+    push_str(&mut out, &lease.request_id, "requestId")?;
+    push_str(&mut out, &lease.platform, "platform")?;
+    out.extend_from_slice(&lease.attempt.to_be_bytes());
     push_str(&mut out, &lease.plan_id, "planId")?;
     push_str(&mut out, &lease.plan_sha, "planSha")?;
     push_str(&mut out, &lease.slice_id, "sliceId")?;
@@ -1181,6 +1195,57 @@ mod tests {
         }
         assert!(validate_path_prefix("server-rs/").is_ok());
         assert!(validate_path_prefix("server-rs/crates").is_ok());
+    }
+
+    #[test]
+    fn worker_task_lease_binds_target_node_id_in_validation_and_transcript() {
+        let mut lease = WorkerTaskLease {
+            lease_id: "lease-1".to_string(),
+            coordinator_host_id: "gcp-pm-seoul".to_string(),
+            coordinator_key_epoch: 1,
+            target_node_id: "mac-qa-1".to_string(),
+            request_id: "req-lease-1".to_string(),
+            platform: "ios".to_string(),
+            attempt: 1,
+            plan_id: "plan-1".to_string(),
+            plan_sha: sample_sha('a'),
+            slice_id: "slice-1".to_string(),
+            executor: FixedMacExecutor::IosSimulatorQa,
+            commit_sha: sample_commit('b'),
+            bundle_sha256: sample_sha('c'),
+            bundle_max_bytes: 1024,
+            issued_at_ms: 1_000,
+            expires_at_ms: 10_000,
+            pm_host_signature: RedactedBytes(vec![1u8; REMOTE_P256_SIG_LEN]),
+        };
+        assert!(lease.validate(2_000).is_ok());
+        let tx_a = worker_task_lease_signing_transcript(&lease).unwrap();
+        lease.request_id = "req-other".to_string();
+        let tx_req = worker_task_lease_signing_transcript(&lease).unwrap();
+        assert_ne!(tx_a, tx_req);
+        lease.request_id = "req-lease-1".to_string();
+        lease.platform = "android".to_string();
+        let tx_plat = worker_task_lease_signing_transcript(&lease).unwrap();
+        assert_ne!(tx_a, tx_plat);
+        lease.platform = "ios".to_string();
+        lease.attempt = 2;
+        let tx_att = worker_task_lease_signing_transcript(&lease).unwrap();
+        assert_ne!(tx_a, tx_att);
+        lease.attempt = 1;
+        lease.target_node_id = "mac-qa-2".to_string();
+        let tx_b = worker_task_lease_signing_transcript(&lease).unwrap();
+        assert_ne!(tx_a, tx_b);
+        lease.target_node_id = "bad node!".to_string();
+        assert_eq!(
+            lease.validate(2_000),
+            Err(HybridWorkerError::InvalidIdentifier("targetNodeId"))
+        );
+        lease.target_node_id = "mac-qa-1".to_string();
+        lease.attempt = 0;
+        assert_eq!(
+            lease.validate(2_000),
+            Err(HybridWorkerError::InvalidField("attempt"))
+        );
     }
 
     #[test]

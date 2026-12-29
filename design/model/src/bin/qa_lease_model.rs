@@ -897,6 +897,7 @@ fn main() -> ExitCode {
     }
     println!("변이 검출: {n} / {}", muts.len());
     ok &= run_hybrid_model(show);
+    ok &= run_hybrid_fencing_model(show);
     println!(
         "결과: {}",
         if ok {
@@ -2150,4 +2151,796 @@ mod tests {
         assert_eq!(s[IDX_EV_UP], EV_NONE);
         assert_eq!(check_state13h(&s), None);
     }
+
+    #[test]
+    fn hybrid_fencing_model_clean_and_all_mutations_detected() {
+        assert!(run_hybrid_fencing_model(false));
+    }
+
+    #[test]
+    fn hybrid_fencing_model_covers_conn_gen_cutover_revocation_and_sleep() {
+        let res = explore(
+            INIT13C,
+            &Cfg13c::default(),
+            false,
+            trans13c,
+            sinks13c,
+            None::<fn(&State13c) -> &'static str>,
+            None::<fn(&State13c) -> bool>,
+        );
+        assert!(found(&res).is_empty());
+        assert!(res.state_table.iter().any(|s| {
+            s[C_S_CGEN] == 2 && s[C_W_CGEN] == 1 && (active_h(s[C_A_ATT]) || active_h(s[C_B_ATT]))
+        }));
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[C_MAC] == MAC_REVOKED && s[C_EV_UP] == EV_STARTED)
+        );
+        assert!(
+            res.state_table.iter().any(|s| s[C_MAC] == MAC_SLEEPING
+                && (s[C_A_ATT] == H_RUNNING || s[C_B_ATT] == H_RUNNING))
+        );
+        assert!(res.state_table.iter().any(|s| {
+            s[C_MAC] == MAC_SLEEPING && (s[C_A_ATT] == H_LEASED || s[C_B_ATT] == H_LEASED)
+        }));
+        let mut saw_wake_while_running = false;
+        let mut saw_revoke_from_sleeping = false;
+        let mut saw_leased_sleep_requeue = false;
+        for s in &res.state_table {
+            for step in trans13c(s, &Cfg13c::default()) {
+                let Outcome::State(nx) = step.target else {
+                    continue;
+                };
+                if step.label == "env:mac_wake"
+                    && s[C_MAC] == MAC_SLEEPING
+                    && (s[C_A_ATT] == H_RUNNING || s[C_B_ATT] == H_RUNNING)
+                    && nx[C_MAC] == MAC_ONLINE
+                {
+                    saw_wake_while_running = true;
+                }
+                if step.label == "env:mac_revoke"
+                    && s[C_MAC] == MAC_SLEEPING
+                    && nx[C_MAC] == MAC_REVOKED
+                {
+                    saw_revoke_from_sleeping = true;
+                }
+                if (step.label == "prog:a_leased_sleep_requeue"
+                    && s[C_A_ATT] == H_LEASED
+                    && nx[C_A_ATT] == H_QUEUED)
+                    || (step.label == "prog:b_leased_sleep_requeue"
+                        && s[C_B_ATT] == H_LEASED
+                        && nx[C_B_ATT] == H_QUEUED)
+                {
+                    saw_leased_sleep_requeue = true;
+                }
+            }
+        }
+        assert!(saw_wake_while_running);
+        assert!(saw_revoke_from_sleeping);
+        assert!(saw_leased_sleep_requeue);
+    }
+}
+
+const C_DEV_OWNER: usize = 0;
+const C_A_ATT: usize = 1;
+const C_B_ATT: usize = 2;
+const C_MAC: usize = 3;
+const C_S_LEASE: usize = 4;
+const C_S_NODE: usize = 5;
+const C_S_AUTH: usize = 6;
+const C_S_CGEN: usize = 7;
+const C_W_LEASE: usize = 8;
+const C_W_NODE: usize = 9;
+const C_W_AUTH: usize = 10;
+const C_W_CGEN: usize = 11;
+const C_EV_UP: usize = 12;
+const C_EV_LEASE: usize = 13;
+const C_EV_NODE: usize = 14;
+const C_EV_AUTH: usize = 15;
+const C_EV_CGEN: usize = 16;
+
+const F13C: [&str; 17] = [
+    "dev_owner",
+    "a_att",
+    "b_att",
+    "mac",
+    "s_lease",
+    "s_node",
+    "s_auth",
+    "s_cgen",
+    "w_lease",
+    "w_node",
+    "w_auth",
+    "w_cgen",
+    "ev_up",
+    "ev_lease",
+    "ev_node",
+    "ev_auth",
+    "ev_cgen",
+];
+
+type State13c = [i32; 17];
+
+#[derive(Clone, Copy, Default)]
+struct Cfg13c {
+    skip_conn_gen_write_fence: bool,
+    skip_conn_gen_evidence_fence: bool,
+    skip_conn_gen_report_pass_ev_fence: bool,
+    allow_duplicate_coord_lease: bool,
+    allow_revoked_node_keep_lease: bool,
+    allow_revoked_node_wake: bool,
+    allow_revoked_late_evidence: bool,
+    allow_sleep_admission: bool,
+    requeue_running_on_sleep: bool,
+    skip_evidence_start_revalidation: bool,
+    skip_evidence_commit_revalidation: bool,
+    drop_ev_node_binding: bool,
+    drop_ev_lease_binding: bool,
+    drop_ev_auth_binding: bool,
+}
+
+const INIT13C: State13c = [
+    OWNER_NONE, H_QUEUED, H_QUEUED, MAC_ONLINE, 0, 0, 0, 0, 0, 0, 0, 0, EV_NONE, 0, 0, 0, 0,
+];
+
+fn c_worker_lease_ok(s: &State13c) -> bool {
+    s[C_S_LEASE] != 0
+        && s[C_W_LEASE] == s[C_S_LEASE]
+        && s[C_W_NODE] == s[C_S_NODE]
+        && s[C_W_AUTH] == s[C_S_AUTH]
+}
+
+fn c_worker_cgen_ok(s: &State13c) -> bool {
+    s[C_S_CGEN] != 0 && s[C_W_CGEN] == s[C_S_CGEN]
+}
+
+fn c_ev_lease_ok(s: &State13c) -> bool {
+    s[C_S_LEASE] != 0
+        && s[C_EV_LEASE] == s[C_S_LEASE]
+        && s[C_EV_NODE] == s[C_S_NODE]
+        && s[C_EV_AUTH] == s[C_S_AUTH]
+}
+
+fn c_ev_cgen_ok(s: &State13c) -> bool {
+    s[C_S_CGEN] != 0 && s[C_EV_CGEN] == s[C_S_CGEN]
+}
+
+fn c_ev_lease_guard(s: &State13c, c: &Cfg13c) -> bool {
+    s[C_S_LEASE] != 0
+        && (c.drop_ev_lease_binding || s[C_EV_LEASE] == s[C_S_LEASE])
+        && (c.drop_ev_node_binding || s[C_EV_NODE] == s[C_S_NODE])
+        && (c.drop_ev_auth_binding || s[C_EV_AUTH] == s[C_S_AUTH])
+}
+
+fn c_clear_server_and_worker(nx: &mut State13c) {
+    nx[C_S_LEASE] = 0;
+    nx[C_S_NODE] = 0;
+    nx[C_S_AUTH] = 0;
+    nx[C_S_CGEN] = 0;
+    nx[C_W_LEASE] = 0;
+    nx[C_W_NODE] = 0;
+    nx[C_W_AUTH] = 0;
+    nx[C_W_CGEN] = 0;
+}
+
+fn c_clear_ev(nx: &mut State13c) {
+    nx[C_EV_UP] = EV_NONE;
+    nx[C_EV_LEASE] = 0;
+    nx[C_EV_NODE] = 0;
+    nx[C_EV_AUTH] = 0;
+    nx[C_EV_CGEN] = 0;
+}
+
+fn c_init_lease(nx: &mut State13c) {
+    nx[C_S_LEASE] = 1;
+    nx[C_S_NODE] = 1;
+    nx[C_S_AUTH] = 1;
+    nx[C_S_CGEN] = 1;
+    nx[C_W_LEASE] = 1;
+    nx[C_W_NODE] = 1;
+    nx[C_W_AUTH] = 1;
+    nx[C_W_CGEN] = 1;
+}
+
+fn check_state13c(s: &State13c) -> Option<&'static str> {
+    if active_h(s[C_A_ATT]) && active_h(s[C_B_ATT]) {
+        return Some("G3 duplicate lease accepted across coordinators");
+    }
+    if s[C_MAC] == MAC_REVOKED && (active_h(s[C_A_ATT]) || active_h(s[C_B_ATT])) {
+        return Some("G4 revoked node retained active lease");
+    }
+    None
+}
+
+fn check_transition13c(prev: &State13c, next: &State13c) -> Option<&'static str> {
+    let report_pass = (prev[C_A_ATT] == H_RUNNING && next[C_A_ATT] == H_REPORTED_PASS)
+        || (prev[C_B_ATT] == H_RUNNING && next[C_B_ATT] == H_REPORTED_PASS);
+    if ((prev[C_A_ATT] == H_LEASED && next[C_A_ATT] == H_RUNNING)
+        || (prev[C_B_ATT] == H_LEASED && next[C_B_ATT] == H_RUNNING)
+        || report_pass)
+        && prev[C_S_CGEN] != 0
+        && prev[C_W_CGEN] != prev[C_S_CGEN]
+    {
+        return Some("G1 stale connection_generation write accepted after cutover");
+    }
+    if report_pass && prev[C_S_CGEN] != 0 && prev[C_EV_CGEN] != prev[C_S_CGEN] {
+        return Some("G2 stale connection_generation committed evidence accepted for report_pass");
+    }
+    if prev[C_MAC] == MAC_REVOKED && next[C_MAC] != MAC_REVOKED {
+        return Some("G4 revoked node resumed online state");
+    }
+    if prev[C_MAC] == MAC_SLEEPING
+        && ((prev[C_A_ATT] == H_QUEUED && next[C_A_ATT] == H_LEASED)
+            || (prev[C_B_ATT] == H_QUEUED && next[C_B_ATT] == H_LEASED))
+    {
+        return Some("G5 sleeping Mac admitted a new leased task");
+    }
+    if (prev[C_A_ATT] == H_RUNNING && next[C_A_ATT] == H_QUEUED)
+        || (prev[C_B_ATT] == H_RUNNING && next[C_B_ATT] == H_QUEUED)
+    {
+        return Some("G6 sleeping Mac running task auto-requeued");
+    }
+    let owner_running = prev[C_A_ATT] == H_RUNNING || prev[C_B_ATT] == H_RUNNING;
+    if prev[C_EV_UP] == EV_NONE && next[C_EV_UP] == EV_STARTED {
+        if prev[C_MAC] == MAC_REVOKED {
+            return Some("G4 revoked node started late evidence upload");
+        }
+        if prev[C_S_CGEN] != 0 && prev[C_W_CGEN] != prev[C_S_CGEN] {
+            return Some("G2 stale connection_generation evidence started after cutover");
+        }
+        if !owner_running
+            || prev[C_MAC] != MAC_ONLINE
+            || prev[C_S_LEASE] == 0
+            || prev[C_W_LEASE] != prev[C_S_LEASE]
+            || prev[C_W_NODE] != prev[C_S_NODE]
+            || prev[C_W_AUTH] != prev[C_S_AUTH]
+        {
+            return Some("G7 evidence upload started without active lease revalidation");
+        }
+    }
+    if prev[C_EV_UP] == EV_STARTED && next[C_EV_UP] == EV_COMMITTED {
+        if prev[C_MAC] == MAC_REVOKED {
+            return Some("G4 revoked node committed late evidence upload");
+        }
+        if prev[C_S_CGEN] != 0 && prev[C_EV_CGEN] != prev[C_S_CGEN] {
+            return Some("G2 stale connection_generation evidence committed after cutover");
+        }
+        if !owner_running
+            || prev[C_MAC] != MAC_ONLINE
+            || prev[C_S_LEASE] == 0
+            || prev[C_EV_LEASE] != prev[C_S_LEASE]
+            || prev[C_EV_NODE] != prev[C_S_NODE]
+            || prev[C_EV_AUTH] != prev[C_S_AUTH]
+        {
+            return Some("G7 late evidence upload committed without active lease revalidation");
+        }
+    }
+    None
+}
+
+fn emit13c(
+    out: &mut Vec<Step<State13c>>,
+    label: &str,
+    kind: StepKind,
+    prev: &State13c,
+    nx: State13c,
+) {
+    let target = if let Some(msg) = check_transition13c(prev, &nx) {
+        Outcome::Viol(msg)
+    } else {
+        Outcome::State(nx)
+    };
+    out.push(Step {
+        label: label.to_string(),
+        kind,
+        target,
+    });
+}
+
+fn step_c_coord(out: &mut Vec<Step<State13c>>, s: &State13c, c: &Cfg13c, is_a: bool) {
+    let (att_idx, other_att_idx, other_owner, tag) = if is_a {
+        (C_A_ATT, C_B_ATT, OWNER_COORD_B, "a")
+    } else {
+        (C_B_ATT, C_A_ATT, OWNER_COORD_A, "b")
+    };
+    let att = s[att_idx];
+    let other_att = s[other_att_idx];
+    let mac = s[C_MAC];
+
+    if att == H_LEASED {
+        let lease_ok = c_worker_lease_ok(s);
+        let cgen_ok = c_worker_cgen_ok(s);
+        let cgen_guard = cgen_ok || c.skip_conn_gen_write_fence;
+        if mac == MAC_SLEEPING {
+            let mut nx = *s;
+            nx[att_idx] = H_QUEUED;
+            nx[C_DEV_OWNER] = if active_h(other_att) {
+                other_owner
+            } else {
+                OWNER_NONE
+            };
+            if !active_h(other_att) {
+                c_clear_server_and_worker(&mut nx);
+            }
+            emit13c(
+                out,
+                &format!("prog:{tag}_leased_sleep_requeue"),
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        } else if mac == MAC_ONLINE && lease_ok && cgen_guard {
+            let mut nx = *s;
+            nx[att_idx] = H_RUNNING;
+            emit13c(
+                out,
+                &format!("prog:{tag}_start_running"),
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        } else {
+            let mut nx = *s;
+            nx[att_idx] = H_REJECTED;
+            nx[C_DEV_OWNER] = if active_h(other_att) {
+                other_owner
+            } else {
+                OWNER_NONE
+            };
+            if !active_h(other_att) {
+                c_clear_server_and_worker(&mut nx);
+            }
+            emit13c(
+                out,
+                &format!("prog:{tag}_leased_rejected"),
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        }
+    } else if att == H_RUNNING {
+        let lease_ok = c_worker_lease_ok(s);
+        let cgen_ok = c_worker_cgen_ok(s);
+        let write_cgen_guard = cgen_ok || c.skip_conn_gen_write_fence;
+        if mac == MAC_SLEEPING && c.requeue_running_on_sleep {
+            let mut nx = *s;
+            nx[att_idx] = H_QUEUED;
+            nx[C_DEV_OWNER] = if active_h(other_att) {
+                other_owner
+            } else {
+                OWNER_NONE
+            };
+            if !active_h(other_att) {
+                c_clear_server_and_worker(&mut nx);
+            }
+            emit13c(
+                out,
+                &format!("mut:{tag}_sleep_requeue_running"),
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        } else if mac != MAC_ONLINE || !lease_ok || !write_cgen_guard {
+            let mut nx = *s;
+            nx[att_idx] = H_UNKNOWN;
+            nx[C_DEV_OWNER] = if active_h(other_att) {
+                other_owner
+            } else {
+                OWNER_NONE
+            };
+            if !active_h(other_att) {
+                c_clear_server_and_worker(&mut nx);
+            }
+            emit13c(
+                out,
+                &format!("prog:{tag}_running_expire_unknown"),
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        } else if s[C_EV_UP] == EV_NONE && cgen_ok {
+            let mut nx = *s;
+            nx[C_EV_UP] = EV_STARTED;
+            nx[C_EV_LEASE] = s[C_W_LEASE];
+            nx[C_EV_NODE] = s[C_W_NODE];
+            nx[C_EV_AUTH] = s[C_W_AUTH];
+            nx[C_EV_CGEN] = s[C_W_CGEN];
+            emit13c(out, &format!("prog:{tag}_ev_start"), StepKind::Prog, s, nx);
+        } else if s[C_EV_UP] == EV_COMMITTED
+            && c_ev_lease_ok(s)
+            && write_cgen_guard
+            && (c_ev_cgen_ok(s) || c.skip_conn_gen_report_pass_ev_fence)
+        {
+            let mut nx = *s;
+            nx[att_idx] = H_REPORTED_PASS;
+            c_clear_ev(&mut nx);
+            nx[C_DEV_OWNER] = if active_h(other_att) {
+                other_owner
+            } else {
+                OWNER_NONE
+            };
+            if !active_h(other_att) {
+                c_clear_server_and_worker(&mut nx);
+            }
+            emit13c(
+                out,
+                &format!("prog:{tag}_report_pass"),
+                StepKind::Prog,
+                s,
+                nx,
+            );
+        }
+        if s[C_EV_UP] == EV_STARTED
+            && mac == MAC_ONLINE
+            && c_ev_lease_guard(s, c)
+            && c_ev_cgen_ok(s)
+        {
+            let mut nx = *s;
+            nx[C_EV_UP] = EV_COMMITTED;
+            emit13c(out, &format!("prog:{tag}_ev_commit"), StepKind::Prog, s, nx);
+        }
+    }
+}
+
+fn trans13c(s: &State13c, c: &Cfg13c) -> Vec<Step<State13c>> {
+    let mut out = Vec::new();
+    if let Some(msg) = check_state13c(s) {
+        out.push(Step {
+            label: "check".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol(msg),
+        });
+        return out;
+    }
+
+    let dev_owner = s[C_DEV_OWNER];
+    let a_att = s[C_A_ATT];
+    let b_att = s[C_B_ATT];
+    let mac = s[C_MAC];
+    let any_active = active_h(a_att) || active_h(b_att);
+    let any_running = a_att == H_RUNNING || b_att == H_RUNNING;
+
+    if any_active
+        && mac == MAC_ONLINE
+        && s[C_S_LEASE] == 1
+        && s[C_S_NODE] == 1
+        && s[C_S_AUTH] == 1
+        && s[C_S_CGEN] == 1
+    {
+        let mut cg = *s;
+        cg[C_S_CGEN] = 2;
+        emit13c(&mut out, "env:conn_gen_cutover", StepKind::Env, s, cg);
+
+        let mut rl = *s;
+        rl[C_S_LEASE] = 2;
+        emit13c(&mut out, "env:lease_replaced", StepKind::Env, s, rl);
+
+        let mut rn = *s;
+        rn[C_S_NODE] = 2;
+        emit13c(&mut out, "env:node_replaced", StepKind::Env, s, rn);
+
+        let mut ra = *s;
+        ra[C_S_AUTH] = 2;
+        emit13c(&mut out, "env:auth_sess_replaced", StepKind::Env, s, ra);
+    }
+
+    if any_active && mac == MAC_ONLINE && s[C_S_CGEN] == 2 && s[C_W_CGEN] == 1 {
+        let mut up = *s;
+        up[C_W_CGEN] = 2;
+        emit13c(
+            &mut out,
+            "prog:worker_adopt_new_cgen",
+            StepKind::Prog,
+            s,
+            up,
+        );
+    }
+
+    if mac == MAC_ONLINE {
+        let mut sl = *s;
+        sl[C_MAC] = MAC_SLEEPING;
+        emit13c(&mut out, "env:mac_sleep", StepKind::Env, s, sl);
+    } else if mac == MAC_SLEEPING {
+        let mut wk = *s;
+        wk[C_MAC] = MAC_ONLINE;
+        emit13c(&mut out, "env:mac_wake", StepKind::Env, s, wk);
+    } else if mac == MAC_REVOKED && c.allow_revoked_node_wake {
+        let mut wk = *s;
+        wk[C_MAC] = MAC_ONLINE;
+        emit13c(&mut out, "mut:revoked_node_wake", StepKind::Env, s, wk);
+    }
+
+    if mac == MAC_ONLINE || mac == MAC_SLEEPING {
+        let mut rv = *s;
+        rv[C_MAC] = MAC_REVOKED;
+        if !c.allow_revoked_node_keep_lease {
+            if rv[C_A_ATT] == H_LEASED {
+                rv[C_A_ATT] = H_REJECTED;
+            } else if rv[C_A_ATT] == H_RUNNING {
+                rv[C_A_ATT] = H_UNKNOWN;
+            }
+            if rv[C_B_ATT] == H_LEASED {
+                rv[C_B_ATT] = H_REJECTED;
+            } else if rv[C_B_ATT] == H_RUNNING {
+                rv[C_B_ATT] = H_UNKNOWN;
+            }
+            rv[C_DEV_OWNER] = OWNER_NONE;
+            rv[C_S_LEASE] = 0;
+            rv[C_S_NODE] = 0;
+            rv[C_S_AUTH] = 0;
+            rv[C_S_CGEN] = 0;
+        }
+        emit13c(&mut out, "env:mac_revoke", StepKind::Env, s, rv);
+    }
+
+    if a_att == H_QUEUED && s[C_EV_UP] == EV_NONE {
+        let sleep_ok = mac == MAC_ONLINE || (mac == MAC_SLEEPING && c.allow_sleep_admission);
+        let owner_ok = dev_owner == OWNER_NONE || c.allow_duplicate_coord_lease;
+        if sleep_ok && owner_ok {
+            let mut nx = *s;
+            nx[C_DEV_OWNER] = OWNER_COORD_A;
+            nx[C_A_ATT] = H_LEASED;
+            if s[C_S_LEASE] == 0 {
+                c_init_lease(&mut nx);
+            }
+            emit13c(&mut out, "prog:a_claim", StepKind::Prog, s, nx);
+        }
+    }
+    if b_att == H_QUEUED && s[C_EV_UP] == EV_NONE {
+        let sleep_ok = mac == MAC_ONLINE || (mac == MAC_SLEEPING && c.allow_sleep_admission);
+        let owner_ok = dev_owner == OWNER_NONE || c.allow_duplicate_coord_lease;
+        if sleep_ok && owner_ok {
+            let mut nx = *s;
+            nx[C_DEV_OWNER] = OWNER_COORD_B;
+            nx[C_B_ATT] = H_LEASED;
+            if s[C_S_LEASE] == 0 {
+                c_init_lease(&mut nx);
+            }
+            emit13c(&mut out, "prog:b_claim", StepKind::Prog, s, nx);
+        }
+    }
+
+    step_c_coord(&mut out, s, c, true);
+    step_c_coord(&mut out, s, c, false);
+
+    let ev_start_invalid =
+        any_running && (mac != MAC_ONLINE || !c_worker_lease_ok(s) || !c_worker_cgen_ok(s));
+    if s[C_EV_UP] == EV_NONE && ev_start_invalid {
+        let bypass_cgen = !c_worker_cgen_ok(s) && c.skip_conn_gen_evidence_fence;
+        let bypass_reval =
+            (!c_worker_lease_ok(s) || mac != MAC_ONLINE) && c.skip_evidence_start_revalidation;
+        if bypass_cgen || bypass_reval {
+            let mut nx = *s;
+            nx[C_EV_UP] = EV_STARTED;
+            nx[C_EV_LEASE] = s[C_W_LEASE];
+            nx[C_EV_NODE] = s[C_W_NODE];
+            nx[C_EV_AUTH] = s[C_W_AUTH];
+            nx[C_EV_CGEN] = s[C_W_CGEN];
+            let label = if bypass_cgen {
+                "mut:stale_cgen_ev_start"
+            } else {
+                "mut:ev_start_without_reval"
+            };
+            emit13c(&mut out, label, StepKind::Prog, s, nx);
+        }
+    }
+
+    let ev_commit_valid = any_running && mac == MAC_ONLINE && c_ev_lease_ok(s) && c_ev_cgen_ok(s);
+    if s[C_EV_UP] == EV_STARTED && !ev_commit_valid {
+        let bypass_revoked = mac == MAC_REVOKED && c.allow_revoked_late_evidence;
+        let bypass_cgen = !c_ev_cgen_ok(s) && c.skip_conn_gen_evidence_fence;
+        let bypass_reval = (!any_running || mac != MAC_ONLINE || !c_ev_lease_ok(s))
+            && c.skip_evidence_commit_revalidation;
+        if bypass_revoked || bypass_cgen || bypass_reval {
+            let mut nx = *s;
+            nx[C_EV_UP] = EV_COMMITTED;
+            let label = if bypass_revoked {
+                "mut:revoked_late_ev_commit"
+            } else if bypass_cgen {
+                "mut:stale_cgen_ev_commit"
+            } else {
+                "mut:ev_commit_without_reval"
+            };
+            emit13c(&mut out, label, StepKind::Prog, s, nx);
+        } else {
+            let mut nx = *s;
+            c_clear_ev(&mut nx);
+            emit13c(&mut out, "prog:reject_late_evidence", StepKind::Prog, s, nx);
+        }
+    }
+
+    if s[C_EV_UP] == EV_COMMITTED
+        && (!any_running || mac != MAC_ONLINE || !c_ev_lease_ok(s) || !c_ev_cgen_ok(s))
+    {
+        let mut nx = *s;
+        c_clear_ev(&mut nx);
+        emit13c(
+            &mut out,
+            "prog:discard_stale_committed_evidence",
+            StepKind::Prog,
+            s,
+            nx,
+        );
+    }
+
+    out
+}
+
+fn sinks13c(s: &State13c) -> Vec<&'static str> {
+    let mut bad = Vec::new();
+    if active_h(s[C_A_ATT]) && active_h(s[C_B_ATT]) {
+        bad.push("G3");
+    }
+    if s[C_MAC] == MAC_REVOKED && (active_h(s[C_A_ATT]) || active_h(s[C_B_ATT])) {
+        bad.push("G4");
+    }
+    if s[C_EV_UP] == EV_STARTED {
+        bad.push("G7");
+    }
+    bad
+}
+
+fn check13c(name: &str, cfg: &Cfg13c, must: &[&str], show: bool) -> bool {
+    let res = explore(
+        INIT13C,
+        cfg,
+        show,
+        trans13c,
+        sinks13c,
+        None::<fn(&State13c) -> &'static str>,
+        None::<fn(&State13c) -> bool>,
+    );
+    let ok = report(name, &res, &F13C, must.is_empty(), None, show);
+    let got: BTreeSet<String> = found(&res)
+        .into_iter()
+        .map(|n| n.split('(').next().unwrap_or("").to_string())
+        .collect();
+    let missing: Vec<&str> = must.iter().copied().filter(|m| !got.contains(*m)).collect();
+    if !must.is_empty() {
+        println!(
+            "    기대 성질 {}: {}",
+            must.join(","),
+            if missing.is_empty() {
+                "나옴"
+            } else {
+                "!! 안 나옴"
+            }
+        );
+    }
+    ok && missing.is_empty()
+}
+
+fn run_hybrid_fencing_model(show: bool) -> bool {
+    let mut ok = true;
+    println!();
+    println!(
+        "== 모델 13c: 연결 세대 펜싱·중복 임대·노드 철회·잠자기 수락 차단·늦은 증거 재검증 =="
+    );
+    ok &= check13c("설계(모든 장치 켬)", &Cfg13c::default(), &[], show);
+    println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
+    let muts: [(Cfg13c, &str, &[&str]); 14] = [
+        (
+            Cfg13c {
+                skip_conn_gen_write_fence: true,
+                ..Cfg13c::default()
+            },
+            "c_stale_cgen_write 세대 교체 뒤 낡은 쓰기 수락",
+            &["G1"],
+        ),
+        (
+            Cfg13c {
+                skip_conn_gen_evidence_fence: true,
+                ..Cfg13c::default()
+            },
+            "c_stale_cgen_evidence 세대 교체 뒤 낡은 증거 수락",
+            &["G2"],
+        ),
+        (
+            Cfg13c {
+                skip_conn_gen_report_pass_ev_fence: true,
+                ..Cfg13c::default()
+            },
+            "c_stale_cgen_report_pass_ev 세대 교체 뒤 낡은 확정 증거로 통과 보고 수락",
+            &["G2"],
+        ),
+        (
+            Cfg13c {
+                allow_duplicate_coord_lease: true,
+                ..Cfg13c::default()
+            },
+            "c_dup_coord_lease 코디네이터 간 중복 임대 허용",
+            &["G3"],
+        ),
+        (
+            Cfg13c {
+                allow_revoked_node_keep_lease: true,
+                ..Cfg13c::default()
+            },
+            "c_revoked_keep_lease 철회된 노드가 활성 임대 유지",
+            &["G4"],
+        ),
+        (
+            Cfg13c {
+                allow_revoked_node_wake: true,
+                ..Cfg13c::default()
+            },
+            "c_revoked_wake 철회된 노드가 다시 온라인 전환",
+            &["G4"],
+        ),
+        (
+            Cfg13c {
+                allow_revoked_late_evidence: true,
+                ..Cfg13c::default()
+            },
+            "c_revoked_late_ev 철회된 노드의 늦은 증거 확정",
+            &["G4"],
+        ),
+        (
+            Cfg13c {
+                allow_sleep_admission: true,
+                ..Cfg13c::default()
+            },
+            "c_sleep_admit 잠자기 중 신규 임대 수락",
+            &["G5"],
+        ),
+        (
+            Cfg13c {
+                requeue_running_on_sleep: true,
+                ..Cfg13c::default()
+            },
+            "c_sleep_requeue 잠자기 중 실행 작업을 대기로 복귀",
+            &["G6"],
+        ),
+        (
+            Cfg13c {
+                skip_evidence_start_revalidation: true,
+                ..Cfg13c::default()
+            },
+            "c_ev_start_no_reval 증거 시작 시 현재 임대 재검증 생략",
+            &["G7"],
+        ),
+        (
+            Cfg13c {
+                skip_evidence_commit_revalidation: true,
+                ..Cfg13c::default()
+            },
+            "c_ev_commit_no_reval 증거 확정 시 과거 임대로 수락",
+            &["G7"],
+        ),
+        (
+            Cfg13c {
+                drop_ev_node_binding: true,
+                ..Cfg13c::default()
+            },
+            "c_ev_drop_node 증거 확정 시 node_id 결속 생략",
+            &["G7"],
+        ),
+        (
+            Cfg13c {
+                drop_ev_lease_binding: true,
+                ..Cfg13c::default()
+            },
+            "c_ev_drop_lease 증거 확정 시 lease_id 결속 생략",
+            &["G7"],
+        ),
+        (
+            Cfg13c {
+                drop_ev_auth_binding: true,
+                ..Cfg13c::default()
+            },
+            "c_ev_drop_auth 증거 확정 시 auth_session_id 결속 생략",
+            &["G7"],
+        ),
+    ];
+    let mut n = 0;
+    for (cfg, name, must) in muts {
+        let good = check13c(name, &cfg, must, show);
+        if good {
+            n += 1;
+        }
+        ok &= good;
+    }
+    println!("모델 13c 변이 검출: {n} / {}", muts.len());
+    ok
 }
