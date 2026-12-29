@@ -42,7 +42,7 @@ try {
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1095);
+    assert.equal(screens.length, 1110);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -72,6 +72,43 @@ try {
       }
     }
     assert.equal(jobs.length, 509 * themes.length);
+    for (const prefix of ["", "browser-", "ios-", "android-", "web-"]) {
+      for (const purpose of ["attach", "listen", "inbox"]) {
+        const id = "+" + prefix + purpose;
+        const [, address] = screens.find(([key]) => key === id);
+        assert.ok(rows.some(row => row[3].includes(id)), id);
+        await index.goto(new URL(address, catalog).href);
+        const frame = index.frameLocator("iframe");
+        const flow = frame.locator('[data-purpose="' + purpose + '"]');
+        const press = name => flow.getByText(name, { exact: true }).click();
+        await flow.waitFor();
+        if (purpose === "inbox") {
+          for (const [title, decision] of [
+            ["기기 연결 승인", "거절"],
+            ["변경 파일 검토", "승인"],
+            ["외부 발송 확인", "거절"],
+          ]) {
+            await press(title);
+            await press(decision);
+          }
+          await flow.getByText("모두 확인했어요").waitFor();
+        } else if (purpose === "attach") {
+          await press("설치 파일.exe");
+          await flow.getByRole("alert").waitFor();
+          await press("변경 기록.txt");
+          await frame.getByRole("button", { name: "첨부 제거" }).click();
+          assert.equal(await frame.locator(".inputChip").count(), 0);
+        } else {
+          await press("거부");
+          await press("다시 시도");
+          await press("허용");
+          const sample = await flow.getByLabel("받아쓴 내용", { exact: true }).inputValue();
+          await press("초안에 추가");
+          assert.ok(sample.trim());
+          assert.equal(await frame.getByLabel("메시지", { exact: true }).inputValue(), sample);
+        }
+      }
+    }
     for (const [path, expected] of [["dev=iPhone&sheet=model", "action694"], ["dev=Android&at=set", "prefs"], ["dev=iPhone&at=ask", "pairedConfirm"]]) {
       await index.goto(new URL("index.html?" + path, catalog).href);
       await index.waitForURL(url => url.searchParams.get("screen") === expected);
