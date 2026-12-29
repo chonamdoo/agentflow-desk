@@ -1183,12 +1183,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       const drawer = page.getByTestId("mobile-nav");
       await expect(drawer).toBeVisible();
       await expect(drawer.getByTestId("sidebar-filter-toggle")).toHaveCount(0);
-
-      const gridCols = await drawer
-        .getByTestId("sidebar-status-filter")
-        .locator("> div")
-        .evaluate((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length);
-      expect(gridCols).toBe(2);
+      await expect(drawer.getByTestId("sidebar-status-filter")).toHaveCount(0);
       expect(pageErrors).toEqual([]);
     } finally {
       await api("PATCH", "/settings", { appearance: prevAppearance });
