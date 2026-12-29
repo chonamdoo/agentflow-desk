@@ -98,7 +98,9 @@ import {
   type LoginStartOutcome,
   ProviderLoginDialog,
 } from "./provider-login-dialog";
+import { ProviderRuntimeSettings } from "./provider-runtime-settings";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
+import { useOwnerSettingsAccess } from "./use-owner-settings-access";
 
 export { formatIsolatedLoginCommand };
 
@@ -108,7 +110,7 @@ const BILLING_COPY: Record<BillingInactiveState, MessageKey> = {
   continues: "settings.autoRotate.billingContinues",
 };
 
-export type ProviderSettingsTab = "accounts" | "cli-updates";
+export type ProviderSettingsTab = "accounts" | "cli-updates" | "runtime";
 
 function verificationStatusLabel(item: ProviderAccountWithStatus): string {
   const vs = item.status.verificationState;
@@ -471,11 +473,17 @@ export function ProviderAccountsSettings({
       toast.error(formatProviderAccountMutationError(error, t("providers.reorderFailed"))),
     onSettled: () => queryClient.invalidateQueries({ queryKey: providerAccountsKey }),
   });
-  const [activeTab, setActiveTab] = useState<ProviderSettingsTab>(initialTab);
+  const isOwnerRuntimeSettings = useOwnerSettingsAccess() === "owner";
+  const [activeTab, setActiveTab] = useState<ProviderSettingsTab>(
+    initialTab === "runtime" && !isOwnerRuntimeSettings ? "accounts" : initialTab,
+  );
   const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
   if (initialTab !== prevInitialTab) {
     setPrevInitialTab(initialTab);
-    setActiveTab(initialTab);
+    setActiveTab(initialTab === "runtime" && !isOwnerRuntimeSettings ? "accounts" : initialTab);
+  }
+  if (activeTab === "runtime" && !isOwnerRuntimeSettings) {
+    setActiveTab("accounts");
   }
   const accountsTabActive = activeTab === "accounts";
   const { data, isLoading, isError } = useProviderAccountsList({ enabled: accountsTabActive });
@@ -1014,9 +1022,26 @@ export function ProviderAccountsSettings({
         >
           CLI 업데이트
         </Button>
+        {isOwnerRuntimeSettings && (
+          <Button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "runtime"}
+            variant={activeTab === "runtime" ? "default" : "ghost"}
+            size="sm"
+            data-testid="provider-tab-runtime"
+            onClick={() => setActiveTab("runtime")}
+          >
+            실행 설정
+          </Button>
+        )}
       </div>
 
-      {activeTab === "cli-updates" ? (
+      {activeTab === "runtime" && isOwnerRuntimeSettings ? (
+        <div data-testid="provider-runtime-tab">
+          <ProviderRuntimeSettings />
+        </div>
+      ) : activeTab === "cli-updates" ? (
         <div data-testid="provider-cli-updates-tab">
           {cliUpdatesSlot ?? (
             <SettingsSection

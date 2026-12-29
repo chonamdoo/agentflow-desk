@@ -341,6 +341,39 @@ impl ProviderCli {
         Self::resolve_named(state, desc.id, desc.binary_name, data_dir, cwd)
     }
 
+    pub fn resolve_for_project(
+        state: &ExecEnvState,
+        provider: SupportedProvider,
+        data_dir: &Path,
+        cwd: &Path,
+        project_id: Option<&str>,
+    ) -> Result<Self, CliTurnError> {
+        let desc = provider.descriptor();
+        let has_test_override = state
+            .test_provider_bin
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        #[cfg(any(test, feature = "test-support"))]
+        let has_test_override = has_test_override
+            || state
+                .test_provider_exec_env
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some();
+        if !has_test_override {
+            let home_dir = resolve_user_home_dir(data_dir);
+            let runtime = super::runtime_settings::resolve_runtime_launch(
+                data_dir, &home_dir, provider, project_id,
+            )
+            .map_err(|err| CliTurnError::new("runtime_settings_invalid", err))?;
+            if let Some(cmd_override) = runtime.and_then(|rt| rt.command) {
+                return Self::resolve_named(state, desc.id, &cmd_override, data_dir, cwd);
+            }
+        }
+        Self::resolve_named(state, desc.id, desc.binary_name, data_dir, cwd)
+    }
+
     pub fn resolve_named(
         state: &ExecEnvState,
         provider_label: &str,
@@ -1867,6 +1900,12 @@ pub(crate) fn resolve_binary_for_name(
     env_path: Option<&str>,
     system_dirs: &[&Path],
 ) -> Option<PathBuf> {
+    let candidate = Path::new(bin_name);
+    if candidate.is_absolute() {
+        let parent = candidate.parent()?;
+        let name = candidate.file_name()?.to_str()?;
+        return probe_executable(name, [parent.to_path_buf()], ProbeRules::HOST).executable;
+    }
     let enriched = build_enriched_path_with_system_dirs(home_dir, env_path, system_dirs);
     probe_executable(bin_name, std::env::split_paths(&enriched), ProbeRules::HOST).executable
 }
