@@ -2577,3 +2577,141 @@ impl DeskClient {
                 == "experiments/desk-gpui/crates/desk-pane-chat/src/client.rs")
     );
 }
+
+#[test]
+fn web_returned_const_client_object_and_top_level_method_are_traced() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/apps/web/src/lib/api/http-client.ts".into(),
+        r#"
+export function createHttpClient() {
+  const client: AppClient = {
+    getWork: () => fetch("/api/work", { method: "GET" }),
+  };
+  return client;
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/work.tsx".into(),
+        r#"
+import { skipToken, useQuery } from "@tanstack/react-query";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+
+export function WorkView({ open }: { open: boolean }) {
+  const ok = isCapabilityAvailable(useCapabilities(), "work.read");
+  useQuery({
+    queryKey: ["work"],
+    queryFn:
+      open && ok
+        ? async (): Promise<void> => {
+            await client.getWork();
+          }
+        : skipToken,
+    staleTime: 0,
+  });
+  return <div />;
+}
+"#
+        .into(),
+    );
+    let inv = super::analyze_sources_guard_inventory(&files).expect("inv");
+    assert!(inv.endpoint_is_guarded("web", "GET", "/api/work", "work.read"));
+}
+
+#[test]
+fn web_local_non_group_client_factory_does_not_taint_module() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/apps/web/src/lib/api/http-client.ts".into(),
+        r#"
+export function createHttpClient() {
+  const client = {
+    notes: {
+      list: () => fetch("/api/notes", { method: "GET" }),
+    },
+  };
+  return client;
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/lib/viewer-client.ts".into(),
+        r#"
+export function createViewerClient() {
+  return {
+    getMeta: () => null,
+  };
+}
+const defaultViewerClient = createViewerClient();
+export function useViewer({ client = defaultViewerClient }) {
+  return client.getMeta();
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/notes.tsx".into(),
+        r#"
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+
+export function NotesView() {
+  const ok = isCapabilityAvailable(useCapabilities(), "notes.read");
+  return ok ? <button onClick={() => client.notes.list()} /> : null;
+}
+"#
+        .into(),
+    );
+    let inv = super::analyze_sources_guard_inventory(&files).expect("inv");
+    assert!(inv.endpoint_is_guarded("web", "GET", "/api/notes", "notes.read"));
+}
+
+#[test]
+fn web_local_factory_returning_group_key_stays_unguarded() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/apps/web/src/lib/api/http-client.ts".into(),
+        r#"
+export function createHttpClient() {
+  const client = {
+    notes: {
+      list: () => fetch("/api/notes", { method: "GET" }),
+    },
+  };
+  return client;
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/lib/spoof-client.ts".into(),
+        r#"
+export function createSpoofClient() {
+  return {
+    notes: () => null,
+  };
+}
+const defaultSpoofClient = createSpoofClient();
+export function useSpoof({ client = defaultSpoofClient }) {
+  return client;
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/notes.tsx".into(),
+        r#"
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+
+export function NotesView() {
+  const ok = isCapabilityAvailable(useCapabilities(), "notes.read");
+  return ok ? <button onClick={() => client.notes.list()} /> : null;
+}
+"#
+        .into(),
+    );
+    let inv = super::analyze_sources_guard_inventory(&files).expect("inv");
+    assert!(!inv.endpoint_is_guarded("web", "GET", "/api/notes", "notes.read"));
+}

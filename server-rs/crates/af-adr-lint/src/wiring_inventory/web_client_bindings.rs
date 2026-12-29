@@ -22,6 +22,7 @@ enum Value<'a> {
     Client,
     Property,
     Group(&'a str),
+    ClientMethod(&'a str),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,9 +54,10 @@ pub(super) fn module_client_sites(
     path: &str,
     module: &BTreeSet<usize>,
     groups: &Groups,
+    client_methods: &BTreeSet<String>,
     lex: &LexedFile,
 ) -> Result<Vec<Site>, String> {
-    if groups.is_empty() || module.is_empty() {
+    if groups.is_empty() && client_methods.is_empty() || module.is_empty() {
         return Ok(Vec::new());
     }
     let allocator = Allocator::default();
@@ -69,6 +71,7 @@ pub(super) fn module_client_sites(
     let mut walk = Walk {
         semantic: &semantic,
         groups,
+        client_methods,
         lex,
         module,
         pending: Vec::new(),
@@ -92,6 +95,7 @@ pub(super) fn module_client_sites(
         if let AstKind::IdentifierReference(id) = kind {
             if client_name(&id.name)
                 && !walk.cache_client(id)
+                && !walk.local_non_group_client(id)
                 && id.reference_id.get().is_some_and(|r| {
                     let reference = semantic.scoping().get_reference(r);
                     reference.is_read()
@@ -134,6 +138,7 @@ pub(super) fn module_client_sites(
 struct Walk<'a, 's> {
     semantic: &'s Semantic<'a>,
     groups: &'s Groups,
+    client_methods: &'s BTreeSet<String>,
     lex: &'s LexedFile,
     module: &'s BTreeSet<usize>,
     pending: Vec<(NodeId, Value<'s>)>,
@@ -146,6 +151,14 @@ impl<'s> Walk<'_, 's> {
         let line = self
             .lex
             .line_of_offset(self.semantic.nodes().kind(id).span().start as usize);
+        if let Value::ClientMethod(name) = value {
+            self.sites.push((
+                line,
+                CallTarget::Fn("<http-client>".into(), format!("$client.{name}"), false),
+                vec![],
+            ));
+            return;
+        }
         for (group, methods) in self.groups {
             if let Value::Group(name) = value
                 && group != name
@@ -163,6 +176,18 @@ impl<'s> Walk<'_, 's> {
                 }
             }
         }
+        if matches!(value, Value::Client | Value::Property) {
+            let known = key.filter(|k| self.client_methods.contains(*k));
+            for method in self.client_methods {
+                if known.is_none_or(|k| k == method) {
+                    self.sites.push((
+                        line,
+                        CallTarget::Fn("<http-client>".into(), format!("$client.{method}"), false),
+                        vec![],
+                    ));
+                }
+            }
+        }
     }
 
     fn destructured(&mut self, id: NodeId, key: Option<&str>) {
@@ -172,6 +197,9 @@ impl<'s> Walk<'_, 's> {
             Some(key) => {
                 if let Some((group, _)) = self.groups.get_key_value(key) {
                     self.record(id, Value::Group(group), None);
+                }
+                if let Some(method) = self.client_methods.get(key) {
+                    self.record(id, Value::ClientMethod(method), None);
                 }
             }
         }
@@ -219,6 +247,107 @@ impl<'s> Walk<'_, 's> {
             _ => return false,
         };
         self.imported(ctor, "@tanstack/react-query", "QueryClient")
+    }
+
+    fn is_non_group_factory_fn(&self, callee_sym: SymbolId) -> bool {
+        let nodes = self.semantic.nodes();
+        let AstKind::Function(func) =
+            nodes.kind(self.semantic.scoping().symbol_declaration(callee_sym))
+        else {
+            return false;
+        };
+        let Some(body) = &func.body else {
+            return false;
+        };
+        let mut saw_return = false;
+        for stmt in &body.statements {
+            match stmt {
+                oxc_ast::ast::Statement::FunctionDeclaration(_)
+                | oxc_ast::ast::Statement::VariableDeclaration(_)
+                | oxc_ast::ast::Statement::ExpressionStatement(_) => {}
+                oxc_ast::ast::Statement::ReturnStatement(ret) => {
+                    let Some(Expression::ObjectExpression(obj)) = &ret.argument else {
+                        return false;
+                    };
+                    for prop in &obj.properties {
+                        let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) = prop else {
+                            return false;
+                        };
+                        let Some(key) = p.key.static_name() else {
+                            return false;
+                        };
+                        if client_name(&key)
+                            || self.groups.contains_key(key.as_ref())
+                            || self.client_methods.contains(key.as_ref())
+                        {
+                            return false;
+                        }
+                    }
+                    saw_return = true;
+                }
+                _ => return false,
+            }
+        }
+        saw_return
+    }
+
+    fn local_non_group_client(&self, id: &IdentifierReference<'_>) -> bool {
+        let scope = self.semantic.scoping();
+        let Some(symbol) = id
+            .reference_id
+            .get()
+            .and_then(|r| scope.get_reference(r).symbol_id())
+        else {
+            return false;
+        };
+        if scope.symbol_is_mutated(symbol) {
+            return false;
+        }
+        let nodes = self.semantic.nodes();
+        let decl_id = scope.symbol_declaration(symbol);
+        if matches!(nodes.kind(decl_id), AstKind::Function(_)) {
+            return self.is_non_group_factory_fn(symbol);
+        }
+        let AstKind::VariableDeclarator(var) = nodes.kind(decl_id) else {
+            return false;
+        };
+        if !matches!(
+            nodes.parent_kind(decl_id),
+            AstKind::VariableDeclaration(decl) if decl.kind.is_const()
+        ) || !matches!(
+            &var.id,
+            BindingPattern::BindingIdentifier(binding) if binding.symbol_id.get() == Some(symbol)
+        ) {
+            return false;
+        }
+        let Some(Expression::CallExpression(call)) = &var.init else {
+            return false;
+        };
+        let Expression::Identifier(callee) = &call.callee else {
+            return false;
+        };
+        let Some(callee_sym) = callee
+            .reference_id
+            .get()
+            .and_then(|r| scope.get_reference(r).symbol_id())
+        else {
+            return false;
+        };
+        if !self.is_non_group_factory_fn(callee_sym) {
+            return false;
+        }
+        for reference in self.semantic.symbol_references(symbol) {
+            let at = reference.node_id();
+            let parent = nodes.parent_kind(at);
+            if matches!(member(parent), Some((object, _)) if object == nodes.kind(at).span()) {
+                let grandparent = nodes.parent_kind(nodes.parent_id(at));
+                if matches!(grandparent, AstKind::AssignmentExpression(a) if a.left.span() == parent.span())
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn writes_module_binding(&self, id: NodeId) -> bool {
@@ -400,6 +529,9 @@ impl<'s> Walk<'_, 's> {
                 (Value::Client | Value::Property, Some(key)) => {
                     if let Some((group, _)) = self.groups.get_key_value(key) {
                         self.pending.push((parent, Value::Group(group)));
+                    }
+                    if let Some(method) = self.client_methods.get(key) {
+                        self.record(parent, Value::ClientMethod(method), None);
                     }
                 }
                 _ => self.record(parent, value, key),

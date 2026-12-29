@@ -23,6 +23,7 @@ struct ExportGraph {
     defined: BTreeSet<FnKey>,
     recall_checks: BTreeSet<FnKey>,
     http_groups: BTreeMap<String, BTreeSet<String>>,
+    http_client_methods: BTreeSet<String>,
 }
 
 impl ExportGraph {
@@ -116,11 +117,15 @@ pub(super) fn analyze_extracted_web_sources(
         if file == "<http-client>"
             && let Some((group, method)) = name.split_once('.')
         {
-            exports
-                .http_groups
-                .entry(group.into())
-                .or_default()
-                .insert(method.into());
+            if group == "$client" {
+                exports.http_client_methods.insert(method.into());
+            } else {
+                exports
+                    .http_groups
+                    .entry(group.into())
+                    .or_default()
+                    .insert(method.into());
+            }
         }
     }
     let pending: Vec<(String, WebFileCalls)> = parsed.into_iter().collect();
@@ -365,10 +370,12 @@ fn client_methods(
         };
         let (imports, _) = parse_ts_imports(&pf.toks, &file, all_paths, exports);
         for field in returned_fields(&pf.toks, &factory) {
-            if let Some(group) = &group
-                && is_method_field(field)
-            {
-                take_method_calls(&mut pf.calls, field, group, web_fns);
+            if is_method_field(field) {
+                if let Some(group) = &group {
+                    take_method_calls(&mut pf.calls, field, group, web_fns);
+                    continue;
+                }
+                take_method_calls(&mut pf.calls, field, "$client", web_fns);
                 continue;
             }
             let (Some(name), true) = (tok_ident(field, 0), tok_punct(field, 1, b':')) else {
@@ -409,11 +416,35 @@ fn returned_fields<'a>(toks: &'a [WebTok], factory: &str) -> Vec<&'a [WebTok]> {
         if name != factory {
             continue;
         }
+        let mut const_objects: BTreeMap<&str, Option<&'a [WebTok]>> = BTreeMap::new();
         for stmt in split_top_level(&toks[start..end], b';', false) {
-            if tok_ident(stmt, 0) == Some("return")
-                && let Some(close) = matching_delim(stmt, 1, b'{', b'}')
+            if tok_ident(stmt, 0) == Some("const")
+                && let Some(var) = tok_ident(stmt, 1)
             {
-                fields.extend(split_top_level(&stmt[2..close], b',', false));
+                let eq = skip_type_ann(stmt, 2);
+                let obj = (tok_punct(stmt, eq, b'=') && tok_punct(stmt, eq + 1, b'{'))
+                    .then(|| matching_delim(stmt, eq + 1, b'{', b'}'))
+                    .flatten()
+                    .filter(|&close| close + 1 == stmt.len())
+                    .map(|close| &stmt[eq + 2..close]);
+                const_objects
+                    .entry(var)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(obj);
+                continue;
+            }
+            if tok_ident(stmt, 0) == Some("return") {
+                if let Some(close) = matching_delim(stmt, 1, b'{', b'}') {
+                    fields.extend(split_top_level(&stmt[2..close], b',', false));
+                } else {
+                    let ret = strip_outer_parens_and_ts(&stmt[1..]);
+                    if ret.len() == 1
+                        && let Some(var) = tok_ident(ret, 0)
+                        && let Some(Some(obj)) = const_objects.get(var)
+                    {
+                        fields.extend(split_top_level(obj, b',', false));
+                    }
+                }
             }
         }
     }
@@ -498,6 +529,7 @@ fn analyze_web_file(
         rel_path,
         &module,
         &exports.http_groups,
+        &exports.http_client_methods,
         &pf.lex,
     )?;
     if !unresolved.is_empty() {
@@ -1122,11 +1154,28 @@ impl WebCtx<'_> {
         }
         let end = find_top_level_stop(toks, 2, b",", false);
         let expr = &toks[2..end];
-        let (q, c) = find_top_level_ternary(expr)?;
-        if c + 2 != expr.len()
-            || tok_ident(expr, c + 1) != Some("skipToken")
-            || parse_arrow_fn_span(expr, q + 1, c).is_none()
-        {
+        let (q, c) = find_top_level_ternary(expr).and_then(|(q, c)| {
+            if c + 2 == expr.len() && tok_ident(expr, c + 1) == Some("skipToken") {
+                return Some((q, c));
+            }
+            let tail = expr.len().checked_sub(2)?;
+            if tail <= q + 1
+                || !tok_punct(expr, tail, b':')
+                || tok_ident(expr, tail + 1) != Some("skipToken")
+            {
+                return None;
+            }
+            let body = &expr[q + 1..tail];
+            let k = usize::from(tok_ident(body, 0) == Some("async"));
+            if !tok_punct(body, k, b'(') {
+                return None;
+            }
+            let close = matching_delim(body, k, b'(', b')')?;
+            let arrow = find_arrow_after_params(body, close + 1)?;
+            (c > q + 1 + close && c < q + 1 + arrow).then_some((q, tail))
+        })?;
+        let (_, be, is_block) = parse_arrow_fn_span(expr, q + 1, c)?;
+        if is_block && be + 1 != c {
             return None;
         }
         let guard = self.eval_cap(&expr[..q])?;
@@ -1199,10 +1248,14 @@ impl WebCtx<'_> {
             } else if let Some(receiver) = tok_ident(toks, i)
                 && is_member_dot(toks, i + 1)
                 && let Some(member) = tok_ident(toks, i + 2)
-                && let Some(group) = if is_prop_access(toks, i) {
-                    Some(receiver.to_string())
+                && let Some((group, is_client_method)) = if is_prop_access(toks, i) {
+                    Some((receiver.to_string(), false))
                 } else if let Some(WebVal::ClientGroup(group)) = self.eval_web(&toks[i..i + 1]) {
-                    Some(group)
+                    Some((group, false))
+                } else if (matches!(receiver, "client" | "api") || receiver.ends_with("Client"))
+                    && self.exports.http_client_methods.contains(member)
+                {
+                    Some(("$client".to_string(), true))
                 } else {
                     None
                 }
@@ -1212,7 +1265,7 @@ impl WebCtx<'_> {
                     CallTarget::Fn("<http-client>".into(), format!("{group}.{member}"), false);
                 if call_open_after_callee(toks, i + 2).is_some() {
                     self.tr.emit(line, target);
-                } else {
+                } else if !is_client_method || !is_ignored_web(member) {
                     add_sites(
                         self.fns,
                         &self.file,
@@ -1342,9 +1395,14 @@ impl WebCtx<'_> {
 
     fn try_cond_expr(&mut self, inner: &[WebTok]) -> bool {
         let (inner, hide) = (strip_outer_parens_and_ts(inner), self.hide());
+        if has_top_level_delim(inner, b",;") {
+            return false;
+        }
         if let Some((q, c)) = find_top_level_ternary(inner) {
             let cond = &inner[..q];
-            if let Some(val) = self.eval_cap(cond) {
+            if !has_top_level_delim(cond, b":")
+                && let Some(val) = self.eval_cap(cond)
+            {
                 self.scan_block(cond, true);
                 let (tc, fc) = CapVal::claims(Some(val), hide);
                 self.scan_claimed(tc, &inner[q + 1..c]);
@@ -1353,6 +1411,9 @@ impl WebCtx<'_> {
             }
         }
         if let Some((lhs, rhs)) = split_logical_last(inner, b'|') {
+            if has_top_level_delim(lhs, b":") {
+                return false;
+            }
             let (_, fc) = CapVal::claims(self.eval_cap(lhs), hide);
             if !fc.is_empty() {
                 self.scan_block_or_expr(lhs, true);
@@ -1361,6 +1422,9 @@ impl WebCtx<'_> {
             }
         }
         if let Some((lhs, rhs)) = split_logical_last(inner, b'&') {
+            if has_top_level_delim(lhs, b":") {
+                return false;
+            }
             let (tc, _) = CapVal::claims(self.eval_cap(lhs), hide);
             if !tc.is_empty() {
                 self.scan_block_or_expr(lhs, true);
@@ -1517,6 +1581,17 @@ fn match_ts_cap_expr(toks: &[WebTok]) -> Option<WebVal> {
         }
     }
     None
+}
+
+fn has_top_level_delim(toks: &[WebTok], targets: &[u8]) -> bool {
+    let mut d = Delims::default();
+    for t in toks {
+        if d.is_top(false) && targets.iter().any(|&c| t.is_punct(c)) {
+            return true;
+        }
+        d.step(t, false);
+    }
+    false
 }
 
 fn split_logical_last(toks: &[WebTok], ch: u8) -> Option<(&[WebTok], &[WebTok])> {

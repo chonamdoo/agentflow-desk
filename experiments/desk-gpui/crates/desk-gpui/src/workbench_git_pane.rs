@@ -521,7 +521,7 @@ pub struct WorkbenchGitPane {
     issues: Vec<GithubIssueRecord>,
     prs: Vec<GithubPrRecord>,
     force_with_lease: bool,
-    af_gc_available: bool,
+    capabilities: Option<desk_protocol::Capabilities>,
     af_gc_reason: Option<String>,
     af_gc_run_id: Option<String>,
     busy: bool,
@@ -606,7 +606,7 @@ impl WorkbenchGitPane {
             issues: Vec::new(),
             prs: Vec::new(),
             force_with_lease: false,
-            af_gc_available: false,
+            capabilities: None,
             af_gc_reason: None,
             af_gc_run_id: None,
             busy: false,
@@ -647,16 +647,16 @@ impl WorkbenchGitPane {
 
     pub fn set_af_gc_capability(
         &mut self,
-        available: bool,
+        capabilities: Option<desk_protocol::Capabilities>,
         reason: Option<String>,
         run_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.af_gc_available != available
+        if self.capabilities != capabilities
             || self.af_gc_reason != reason
             || self.af_gc_run_id != run_id
         {
-            self.af_gc_available = available;
+            self.capabilities = capabilities;
             self.af_gc_reason = reason;
             self.af_gc_run_id = run_id;
             cx.notify();
@@ -668,7 +668,10 @@ impl WorkbenchGitPane {
         if self.busy {
             return;
         }
-        if !self.af_gc_available {
+        if !desk_protocol::is_capability_available(
+            self.capabilities.as_ref(),
+            desk_protocol::CapabilityId::AfGcRun,
+        ) {
             let reason = self.af_gc_reason.as_deref().unwrap_or(lang.text(
                 "이 서버에서 af gc 기능을 사용할 수 없습니다.",
                 "af gc is unavailable on this server.",
@@ -1830,6 +1833,10 @@ impl WorkbenchGitPane {
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
         let gh_connected = self.github_conn.as_ref().is_some_and(|c| c.connected);
 
+        let af_gc_available = desk_protocol::is_capability_available(
+            self.capabilities.as_ref(),
+            desk_protocol::CapabilityId::AfGcRun,
+        );
         let mut col = div()
             .w_full()
             .flex()
@@ -2084,17 +2091,21 @@ impl WorkbenchGitPane {
                         .border_1()
                         .border_color(rgba(palette.line))
                         .text_size(px(type_scale::XS3))
-                        .text_color(rgb(if self.af_gc_available && self.af_gc_run_id.is_some() {
+                        .text_color(rgb(if af_gc_available && self.af_gc_run_id.is_some() {
                             palette.fg2
                         } else {
                             palette.fg4
                         }))
-                        .when(self.af_gc_available && self.af_gc_run_id.is_some() && !self.busy, |d| {
-                            d.cursor_pointer().hover(|s| s.bg(rgb(palette.s3)))
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.run_af_gc(cx);
-                        }))
+                        .when(
+                            af_gc_available && self.af_gc_run_id.is_some() && !self.busy,
+                            |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_af_gc(cx);
+                                    }))
+                            },
+                        )
                         .child(lang.text("워크트리 정리 (GC)", "Cleanup worktree (GC)")),
                 )
                 .when_some(
