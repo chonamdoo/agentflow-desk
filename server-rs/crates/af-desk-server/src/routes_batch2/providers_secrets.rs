@@ -473,13 +473,7 @@ pub async fn handle(
                         &extra_cfg,
                     );
                     if let Some(first) = issues.first() {
-                        return Some(json_error_opts(
-                            StatusCode::CONFLICT,
-                            &first.code,
-                            &first.message,
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ));
+                        return Some(profile_dir_conflict_response(first, ctx));
                     }
                 }
                 let res = run_db(ctx.db, move |db| db.create_provider_account(&body)).await;
@@ -1260,13 +1254,7 @@ pub async fn handle(
                                 &extra_cfg,
                             );
                         if let Some(first) = issues.first() {
-                            return Some(json_error_opts(
-                                StatusCode::CONFLICT,
-                                &first.code,
-                                &first.message,
-                                ctx.csp_host,
-                                ctx.skip_csp,
-                            ));
+                            return Some(profile_dir_conflict_response(first, ctx));
                         }
                         profile_dir_updated =
                             prev_profile_dir.as_deref() != Some(candidate_for_conflict.as_str());
@@ -5572,6 +5560,24 @@ fn profile_dir_error_response(
     }
 }
 
+fn profile_dir_conflict_response(
+    issue: &crate::providers::runtime_settings::RuntimeValidationIssue,
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
+    let code = if issue.code == "account_dir_conflict" {
+        "profile_dir_conflict"
+    } else {
+        issue.code.as_str()
+    };
+    json_error_opts(
+        StatusCode::CONFLICT,
+        code,
+        &issue.message,
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
 fn canonicalize_data_dir(data_dir: &Path) -> Result<PathBuf, ProfileDirError> {
     let meta = fs::symlink_metadata(data_dir)
         .map_err(|err| ProfileDirError::Io(format!("Failed to inspect data_dir: {err}")))?;
@@ -9426,6 +9432,70 @@ exit 1
             .current_generation(&dir, "acc-codex-pin");
         assert_eq!(codex_gen_after, codex_gen_before);
         assert_eq!(gen_before_toggle, 1);
+
+        let (st_patch_dup, patch_dup_body) = run_req(
+            http::Method::PATCH,
+            "/provider-accounts/acc-codex-pin",
+            serde_json::to_vec(&serde_json::json!({ "profileDir": "profiles/ISO-SLOT-1" }))
+                .expect("json"),
+        )
+        .await;
+        assert_eq!(st_patch_dup, http::StatusCode::CONFLICT, "{patch_dup_body}");
+        assert_eq!(patch_dup_body["error"]["code"], "profile_dir_conflict");
+        let codex_after_dup = db
+            .get_provider_account("acc-codex-pin")
+            .expect("get codex account");
+        assert_eq!(codex_after_dup["profileDir"], "profiles/codex-pin-1");
+
+        let mut rt_file = crate::providers::runtime_settings::RuntimeSettingsFile::default();
+        rt_file.global.insert(
+            "codex".to_string(),
+            crate::providers::runtime_settings::ProviderRuntimeConfig {
+                config_dir: Some(
+                    dir.join("profiles/cfg-overlap-slot")
+                        .to_string_lossy()
+                        .to_string(),
+                ),
+                ..crate::providers::runtime_settings::ProviderRuntimeConfig::default()
+            },
+        );
+        crate::providers::runtime_settings::save_runtime_settings_file(
+            &dir,
+            &mut rt_file,
+            crate::providers::runtime_settings::current_runtime_host_kind(),
+        )
+        .expect("save runtime settings");
+        let (st_post_cfg, post_cfg_body) = run_req(
+            http::Method::POST,
+            "/provider-accounts",
+            serde_json::to_vec(&serde_json::json!({
+                "id": "acc-cfg-dup",
+                "providerKind": "codex",
+                "displayAlias": "Config Collision",
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/cfg-overlap-slot",
+            }))
+            .expect("json"),
+        )
+        .await;
+        assert_eq!(st_post_cfg, http::StatusCode::CONFLICT, "{post_cfg_body}");
+        assert_eq!(
+            post_cfg_body["error"]["code"],
+            "config_account_dir_conflict"
+        );
+        let (st_patch_cfg, patch_cfg_body) = run_req(
+            http::Method::PATCH,
+            "/provider-accounts/acc-codex-pin",
+            serde_json::to_vec(&serde_json::json!({ "profileDir": "profiles/cfg-overlap-slot" }))
+                .expect("json"),
+        )
+        .await;
+        assert_eq!(st_patch_cfg, http::StatusCode::CONFLICT, "{patch_cfg_body}");
+        assert_eq!(
+            patch_cfg_body["error"]["code"],
+            "config_account_dir_conflict"
+        );
 
         let accounts = db.list_provider_accounts().expect("list");
         assert!(matches!(
