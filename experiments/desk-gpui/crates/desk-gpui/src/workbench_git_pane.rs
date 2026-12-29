@@ -2121,6 +2121,28 @@ impl WorkbenchGitPane {
                     },
                 ),
         );
+        if !af_gc_available {
+            let reason = self.af_gc_reason.as_deref().unwrap_or(lang.text(
+                "이 서버에서 af gc 기능을 사용할 수 없습니다.",
+                "af gc is unavailable on this server.",
+            ));
+            col = col.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg4))
+                    .child(reason.to_string()),
+            );
+        } else if self.af_gc_run_id.is_none() {
+            col = col.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg4))
+                    .child(lang.text(
+                        "정리할 af 실행 정보를 찾을 수 없습니다.",
+                        "No af run is available to clean up.",
+                    )),
+            );
+        }
         if let Some(ref err) = self.prs_error {
             col = col.child(
                 div()

@@ -249,6 +249,50 @@ impl<'s> Walk<'_, 's> {
         self.imported(ctor, "@tanstack/react-query", "QueryClient")
     }
 
+    fn is_client_factory_name(name: &str) -> bool {
+        matches!(
+            name,
+            "createHttpClient"
+                | "createClient"
+                | "useClient"
+                | "useOptionalClient"
+                | "ClientProvider"
+        )
+    }
+
+    fn is_client_module_source(source: &str) -> bool {
+        matches!(
+            source,
+            "./api" | "./http-client" | "@/lib/api" | "@/lib/api/http-client"
+        ) || source.ends_with("/api")
+            || source.ends_with("/api/http-client")
+    }
+
+    fn ref_is_client_import(&self, id: &IdentifierReference<'_>) -> bool {
+        let scope = self.semantic.scoping();
+        let Some(symbol) = id
+            .reference_id
+            .get()
+            .and_then(|r| scope.get_reference(r).symbol_id())
+        else {
+            return false;
+        };
+        let nodes = self.semantic.nodes();
+        let decl_id = scope.symbol_declaration(symbol);
+        let import_src = match nodes.parent_kind(decl_id) {
+            AstKind::ImportDeclaration(import) => import.source.value.as_str(),
+            _ => return false,
+        };
+        if Self::is_client_module_source(import_src) {
+            return true;
+        }
+        matches!(
+            nodes.kind(decl_id),
+            AstKind::ImportSpecifier(spec)
+                if Self::is_client_factory_name(spec.imported.name().as_str())
+        )
+    }
+
     fn is_non_group_factory_fn(&self, callee_sym: SymbolId) -> bool {
         let nodes = self.semantic.nodes();
         let AstKind::Function(func) =
@@ -288,7 +332,61 @@ impl<'s> Walk<'_, 's> {
                 _ => return false,
             }
         }
-        saw_return
+        if !saw_return {
+            return false;
+        }
+        let body_span = body.span;
+        for node in nodes.iter() {
+            let kind = node.kind();
+            let span = kind.span();
+            if span.start < body_span.start || span.end > body_span.end {
+                continue;
+            }
+            match kind {
+                AstKind::ThisExpression(_) => return false,
+                AstKind::IdentifierReference(id) => {
+                    if Self::is_client_factory_name(&id.name)
+                        || client_name(&id.name)
+                        || self.ref_is_client_import(id)
+                    {
+                        return false;
+                    }
+                }
+                AstKind::StaticMemberExpression(m) => {
+                    let key = m.property.name.as_str();
+                    if client_name(key)
+                        || self.groups.contains_key(key)
+                        || self.client_methods.contains(key)
+                    {
+                        return false;
+                    }
+                }
+                AstKind::ComputedMemberExpression(m) => {
+                    let Some(key) = m.static_property_name() else {
+                        return false;
+                    };
+                    if client_name(&key)
+                        || self.groups.contains_key(key.as_ref())
+                        || self.client_methods.contains(key.as_ref())
+                    {
+                        return false;
+                    }
+                }
+                AstKind::ObjectProperty(p) => {
+                    let Some(key) = p.key.static_name() else {
+                        return false;
+                    };
+                    if client_name(&key)
+                        || self.groups.contains_key(key.as_ref())
+                        || self.client_methods.contains(key.as_ref())
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     fn local_non_group_client(&self, id: &IdentifierReference<'_>) -> bool {

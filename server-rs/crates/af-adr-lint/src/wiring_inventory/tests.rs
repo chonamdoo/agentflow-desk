@@ -2715,3 +2715,198 @@ export function NotesView() {
     let inv = super::analyze_sources_guard_inventory(&files).expect("inv");
     assert!(!inv.endpoint_is_guarded("web", "GET", "/api/notes", "notes.read"));
 }
+
+#[test]
+fn web_scan_query_does_not_guard_else_branch_of_return_typed_expr_arrow() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/apps/web/src/lib/api/http-client.ts".into(),
+        r#"
+export function createHttpClient() {
+  const client: AppClient = {
+    getWork: () => fetch("/api/work", { method: "GET" }),
+  };
+  return client;
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/work.tsx".into(),
+        r#"
+import { skipToken, useQuery } from "@tanstack/react-query";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+
+export function WorkView({ other }: { other: boolean }) {
+  const ok = isCapabilityAvailable(useCapabilities(), "work.read");
+  useQuery({
+    queryKey: ["work"],
+    queryFn:
+      ok
+        ? (): Promise<void> => safeFallback()
+        : other
+          ? () => client.getWork()
+          : skipToken,
+  });
+  return <div />;
+}
+"#
+        .into(),
+    );
+    let inv = super::analyze_sources_guard_inventory(&files).expect("inv");
+    assert!(!inv.endpoint_is_guarded("web", "GET", "/api/work", "work.read"));
+}
+
+#[test]
+fn web_scan_query_guards_return_typed_expr_arrow_with_inner_ternary() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "app/apps/web/src/lib/api/http-client.ts".into(),
+        r#"
+export function createHttpClient() {
+  const client: AppClient = {
+    getWork: () => fetch("/api/work", { method: "GET" }),
+  };
+  return client;
+}
+"#
+        .into(),
+    );
+    files.insert(
+        "app/apps/web/src/components/work.tsx".into(),
+        r#"
+import { skipToken, useQuery } from "@tanstack/react-query";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+
+export function WorkView({ flag }: { flag: boolean }) {
+  const ok = isCapabilityAvailable(useCapabilities(), "work.read");
+  useQuery({
+    queryKey: ["work"],
+    queryFn: ok ? (): Promise<void> => (flag ? client.getWork() : safeFallback()) : skipToken,
+  });
+  return <div />;
+}
+"#
+        .into(),
+    );
+    let inv = super::analyze_sources_guard_inventory(&files).expect("inv");
+    assert!(inv.endpoint_is_guarded("web", "GET", "/api/work", "work.read"));
+}
+
+#[test]
+fn web_top_level_client_method_rejects_unguarded_indirect_receivers() {
+    let forms = [
+        "props.client.getWork();",
+        "this.client.getWork();",
+        "useClient().getWork();",
+        "const c = useClient(); c.getWork();",
+        "const c = props.client; c.getWork();",
+        "client!.getWork();",
+        "ref.current.getWork();",
+        r#"client["getWork"]();"#,
+        r#"client?.["getWork"]();"#,
+        "const { getWork } = client; getWork();",
+    ];
+    for form in forms {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "app/apps/web/src/lib/api/http-client.ts".into(),
+            r#"
+export function createHttpClient() {
+  const client: AppClient = {
+    getWork: () => fetch("/api/work", { method: "GET" }),
+  };
+  return client;
+}
+"#
+            .into(),
+        );
+        files.insert(
+            "app/apps/web/src/components/guarded.tsx".into(),
+            r#"
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+
+export function Guarded() {
+  const ok = isCapabilityAvailable(useCapabilities(), "work.read");
+  return ok ? <button onClick={() => client.getWork()} /> : null;
+}
+"#
+            .into(),
+        );
+        files.insert(
+            "app/apps/web/src/components/bad.tsx".into(),
+            format!(
+                r#"
+export function Bad(props: any) {{
+  return <button onClick={{() => {{ {form} }}}} />;
+}}
+"#
+            ),
+        );
+        let inv = super::analyze_sources_guard_inventory(&files).expect("inv");
+        assert!(
+            !inv.endpoint_is_guarded("web", "GET", "/api/work", "work.read"),
+            "expected unguarded for form: {form}"
+        );
+    }
+}
+
+#[test]
+fn web_local_wrapper_factory_capturing_create_http_client_stays_unguarded() {
+    let wrappers = [
+        r#"
+import { createHttpClient } from "@/lib/api/http-client";
+export function createWrapperClient() {
+  const http = createHttpClient("http://desk");
+  return { runWork: () => http.getWork(), inner: http };
+}
+const defaultWrapperClient = createWrapperClient();
+export function bad() { return defaultWrapperClient.runWork(); }
+"#,
+        r#"
+import { createHttpClient as make } from "@/lib/api/http-client";
+export function createWrapperClient() {
+  const raw = make("http://desk");
+  return { inner: raw };
+}
+const defaultWrapperClient = createWrapperClient();
+export function bad() { return defaultWrapperClient; }
+"#,
+    ];
+    for wrapper in wrappers {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "app/apps/web/src/lib/api/http-client.ts".into(),
+            r#"
+export function createHttpClient(origin: string) {
+  const client: AppClient = {
+    getWork: () => fetch("/api/work", { method: "GET" }),
+  };
+  return client;
+}
+"#
+            .into(),
+        );
+        files.insert(
+            "app/apps/web/src/components/guarded.tsx".into(),
+            r#"
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
+
+export function Guarded() {
+  const ok = isCapabilityAvailable(useCapabilities(), "work.read");
+  return ok ? <button onClick={() => client.getWork()} /> : null;
+}
+"#
+            .into(),
+        );
+        files.insert(
+            "app/apps/web/src/lib/wrapper-client.ts".into(),
+            wrapper.into(),
+        );
+        let inv = super::analyze_sources_guard_inventory(&files).expect("inv");
+        assert!(
+            !inv.endpoint_is_guarded("web", "GET", "/api/work", "work.read"),
+            "expected unguarded for wrapper:\n{wrapper}"
+        );
+    }
+}
