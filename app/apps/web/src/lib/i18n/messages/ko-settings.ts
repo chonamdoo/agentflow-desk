@@ -69,6 +69,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.saveError": "설정을 저장하지 못했습니다",
   "settings.nav.general": "화면과 언어",
   "settings.nav.providers": "모델 · 계정",
+  "settings.nav.schedules": "예약",
+  "settings.desc.schedules": "봇 예약 일정 목록, 새 일정 등록과 상태 관리",
   "settings.nav.connections": "연결",
   "settings.desc.connections": "도구 MCP, 메신저·이메일 채널, 외부 봇 연결",
   "settings.nav.devConfig": "프로바이더별 개발 설정",

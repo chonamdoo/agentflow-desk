@@ -277,8 +277,6 @@ function ScopedBotsPage({
   const [hydrationError, setHydrationError] = useState<string | null>(null);
   const [retryingHydration, setRetryingHydration] = useState(false);
   const retryingHydrationRef = useRef(false);
-  const [resumingBotId, setResumingBotId] = useState<string | null>(null);
-  const resumingBotIdRef = useRef<string | null>(null);
   const [boardSheetOpen, setBoardSheetOpen] = useState(false);
   const librarySectionRef = useRef<HTMLDivElement>(null);
   const [selectedBotId, setSelectedBotId] = useState<string>(routeBotId ?? "");
@@ -1028,29 +1026,6 @@ function ScopedBotsPage({
     }
     triggerRefresh();
   }, [bots.length, triggerRefresh]);
-
-  const handleResumeBotFromAttention = useCallback(
-    (botId: string) => {
-      if (resumingBotIdRef.current === botId) return;
-      resumingBotIdRef.current = botId;
-      setResumingBotId(botId);
-      setDispatchError(null);
-      void patchBot(botId, { state: "active" }).then((result) => {
-        if (resumingBotIdRef.current === botId) {
-          resumingBotIdRef.current = null;
-        }
-        if (!mountedRef.current) return;
-        setResumingBotId((prev) => (prev === botId ? null : prev));
-        if (!result.ok) {
-          setDispatchError(result.error);
-          return;
-        }
-        setBots((prev) => prev.map((b) => (b.botId === botId ? { ...b, status: "idle" } : b)));
-        triggerRefresh();
-      });
-    },
-    [setDispatchError, triggerRefresh],
-  );
 
   const scheduleLiveRefresh = useCallback(() => {
     if (liveRefreshQueuedRef.current) return;
@@ -1868,34 +1843,34 @@ function ScopedBotsPage({
   );
 
   const handleToggleRoutine = useCallback(
-    (botId: string, routineId: string, paused: boolean) => {
+    async (botId: string, routineId: string, paused: boolean): Promise<string | null> => {
       const scope = botErrorScope(botId);
       setDispatchError(null, scope);
-      void patchBotRoutine(botId, routineId, paused).then((result) => {
-        if (!mountedRef.current) return;
-        if (!result.ok) {
-          setDispatchError(result.error, scope);
-          return;
-        }
-        setBots((prev) =>
-          prev.map((b) =>
-            b.botId === botId
-              ? {
-                  ...b,
-                  routines: b.routines.map((rt) =>
-                    rt.routineId === routineId
-                      ? {
-                          ...rt,
-                          paused: result.paused,
-                        }
-                      : rt,
-                  ),
-                }
-              : b,
-          ),
-        );
-        triggerRefresh();
-      });
+      const result = await patchBotRoutine(botId, routineId, paused);
+      if (!mountedRef.current) return null;
+      if (!result.ok) {
+        setDispatchError(result.error, scope);
+        return result.error;
+      }
+      setBots((prev) =>
+        prev.map((b) =>
+          b.botId === botId
+            ? {
+                ...b,
+                routines: b.routines.map((rt) =>
+                  rt.routineId === routineId
+                    ? {
+                        ...rt,
+                        paused: result.paused,
+                      }
+                    : rt,
+                ),
+              }
+            : b,
+        ),
+      );
+      triggerRefresh();
+      return null;
     },
     [setDispatchError, triggerRefresh],
   );
@@ -2616,11 +2591,9 @@ function ScopedBotsPage({
                   retrying={retryingHydration}
                   estopActive={status?.estop === true}
                   viewOnly={viewOnly}
-                  resumingBotId={resumingBotId}
                   onRetry={handleRetryHydration}
                   onSelectBot={openBotDetail}
                   onSelectRoom={(roomId) => handleSelectRoom(roomId)}
-                  onResumeBot={handleResumeBotFromAttention}
                   onOpenCreateBot={openCreateBotModal}
                 />
                 <BotsOverviewFooter
