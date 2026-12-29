@@ -58,7 +58,6 @@ import { ComposerSubmitButton, ComposerToolsMenu } from "@/components/composer/c
 import { ComposerContextToolsButton } from "@/components/composer/context-window";
 import { DictationToolbar } from "@/components/composer/dictation-strip";
 import { ComposerInlineEditor, setDomSelection } from "@/components/composer/inline-chip-editor";
-import { ComposerOfflineNotice } from "@/components/composer/offline-notice";
 import { useDictation } from "@/components/composer/use-dictation";
 import { MaterialDraftBanner } from "@/components/project-materials-panel";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
@@ -6422,9 +6421,6 @@ export function BotWorkspace({
             </div>
           </div>
         ) : null}
-        {disconnected && !promptLocked && (
-          <ComposerOfflineNotice hasDraft={Boolean(runPrompt || botFiles?.length)} />
-        )}
         <ComposerVoiceSlot
           enabled={!runPromptInputDisabled && Boolean(activeHandle) && canEditRunPrompt()}
           baseText={runPrompt}
@@ -7565,11 +7561,6 @@ export function BotWorkspace({
               ) : null}
 
               <div className="mt-auto flex min-w-0 flex-col gap-1.5 md:gap-1">
-                {disconnected && !promptLocked && (
-                  <ComposerOfflineNotice
-                    hasDraft={Boolean(activeRoomPrompt || activeRoomAttachments.length)}
-                  />
-                )}
                 <form
                   ref={attachRoomComposerForm}
                   data-testid="room-composer-form"

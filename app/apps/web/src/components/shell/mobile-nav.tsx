@@ -1,13 +1,13 @@
 import { Link, useRouter, useRouterState } from "@tanstack/react-router";
 import { ArrowLeft, Folder, Menu, MessageSquare, ShieldCheck } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { type CSSProperties, useCallback, useEffect, useRef } from "react";
 import { useNaraSheetGuard } from "@/components/nara";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { TooltipDisabledProvider } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { useViewport } from "@/lib/viewport";
+import { useViewport, useVirtualViewport } from "@/lib/viewport";
 import { useUiStore } from "@/stores/ui";
 import type { MobileTabId } from "./shell-routes";
 import { Sidebar } from "./sidebar/sidebar";
@@ -93,23 +93,64 @@ export function MobileNavButton({ className }: { className?: string }) {
 export function MobileNavDrawer() {
   const open = useUiStore((s) => s.navOpen);
   const setOpen = useUiStore((s) => s.setNavOpen);
-  const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const lastPathRef = useRef(pathname);
+  const locationKey = useRouterState({
+    select: (s) => `${s.location.pathname}\0${s.location.searchStr}`,
+  });
+  const virtualViewport = useVirtualViewport();
+  const lastLocationRef = useRef(locationKey);
   const { t } = useI18n();
   const navSheetGuard = useNaraSheetGuard(open, "shell-mobile-nav");
   useEffect(() => {
-    lastPathRef.current = pathname;
+    lastLocationRef.current = locationKey;
     setOpen(false);
-  }, [pathname, setOpen]);
+  }, [locationKey, setOpen]);
+
+  const bindDrawerRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      const releaseGuard = navSheetGuard.bindRef(node);
+      if (!node) return;
+      const onClick = (event: MouseEvent) => {
+        if (
+          event.defaultPrevented ||
+          event.button !== 0 ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.shiftKey ||
+          event.altKey
+        ) {
+          return;
+        }
+        const target = event.target;
+        if (target instanceof Element && target.closest("a[href]")) {
+          setOpen(false);
+        }
+      };
+      node.addEventListener("click", onClick);
+      return () => {
+        node.removeEventListener("click", onClick);
+        releaseGuard?.();
+      };
+    },
+    [navSheetGuard.bindRef, setOpen],
+  );
 
   return (
     <Sheet open={open && !navSheetGuard.blocked} onOpenChange={setOpen}>
       <SheetContent
-        ref={navSheetGuard.bindRef}
+        ref={bindDrawerRef}
         side="left"
         showCloseButton={false}
         data-e810-shell="true"
-        className="gap-0 border-0 bg-[var(--bg)] p-0 backdrop-blur-none data-[side=left]:w-[min(304px,100vw)] data-[side=left]:border-r-0 data-[side=left]:sm:max-w-none"
+        data-keyboard-open={virtualViewport.keyboardOpen ? "true" : undefined}
+        style={
+          virtualViewport.keyboardOpen
+            ? ({
+                "--app-vvh": `${virtualViewport.visualViewportHeight}px`,
+                "--app-vvt": `${virtualViewport.visualViewportOffsetTop}px`,
+              } as CSSProperties)
+            : undefined
+        }
+        className="gap-0 border-0 bg-[var(--bg)] p-0 backdrop-blur-none data-[side=left]:h-dvh data-[side=left]:max-h-dvh data-[side=left]:w-[min(calc(304px+env(safe-area-inset-left)),100vw)] data-[side=left]:border-r-0 data-[side=left]:sm:max-w-none"
         data-testid="mobile-nav"
       >
         <SheetTitle className="sr-only">{t("nav.navigation")}</SheetTitle>

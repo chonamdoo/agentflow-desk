@@ -69,14 +69,16 @@ export function StatusFilterCapsules({
             >
               <span
                 className={cn(
-                  "flex w-full items-center justify-center rounded-[var(--r-pill)] text-[length:var(--t-2xs)] transition-colors",
-                  singleRow ? "h-9 gap-1.5 px-2.5" : "h-7 gap-1.5 px-2",
+                  "flex w-full min-w-0 items-center justify-center rounded-[var(--r-pill)] text-[length:var(--t-2xs)] transition-colors",
+                  singleRow ? "min-h-9 gap-1.5 px-2.5 py-1" : "min-h-7 gap-1.5 px-2 py-0.5",
                   active
                     ? "bg-[var(--sel)] font-medium text-[var(--fg)]"
                     : "bg-transparent text-[var(--fg3)] group-hover/flt:bg-[var(--hov)] group-hover/flt:text-[var(--fg)]",
                 )}
               >
-                <span className="whitespace-nowrap">{t(option.labelKey)}</span>
+                <span className={cn(singleRow ? "min-w-0 truncate" : "whitespace-nowrap")}>
+                  {t(option.labelKey)}
+                </span>
                 <em className="shrink-0 not-italic tabular-nums text-[var(--fg3)]">{count}</em>
               </span>
             </button>

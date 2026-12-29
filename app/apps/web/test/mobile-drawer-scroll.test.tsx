@@ -1,0 +1,296 @@
+import type { Snapshot } from "@codeden/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { ReactElement } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AppShell } from "@/components/shell/app-shell";
+import { MobileNavButton, MobileNavDrawer } from "@/components/shell/mobile-nav";
+import { Sidebar } from "@/components/shell/sidebar/sidebar";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ClientProvider, type CodeDenClient } from "@/lib/api";
+import { createMockClient } from "@/lib/api/mock";
+import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
+import { useUiStore } from "@/stores/ui";
+
+function setViewportSize(width: number, height: number, coarse = true) {
+  Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: width });
+  Object.defineProperty(window, "innerHeight", {
+    configurable: true,
+    writable: true,
+    value: height,
+  });
+  vi.spyOn(window, "matchMedia").mockImplementation((query: string) => {
+    const matches = query.includes("pointer: coarse") ? coarse : false;
+    return {
+      matches,
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    } as unknown as MediaQueryList;
+  });
+}
+
+function renderRouterApp(initialEntries: string[], client: CodeDenClient, content?: ReactElement) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const rootRoute = createRootRoute({
+    component: () => content ?? <AppShell />,
+  });
+  const newRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/new",
+    component: () => (
+      <div data-testid="new-page">
+        <MobileNavButton />
+      </div>
+    ),
+  });
+  const inboxRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/inbox",
+    component: () => (
+      <div data-testid="inbox-page">
+        <MobileNavButton />
+      </div>
+    ),
+  });
+  const botsRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/bots",
+    component: () => (
+      <div data-testid="bots-page">
+        <MobileNavButton />
+      </div>
+    ),
+  });
+  const searchRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/search",
+    component: () => <div data-testid="search-page" />,
+  });
+  const settingsRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/settings",
+    component: () => <div data-testid="settings-page" />,
+  });
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([newRoute, inboxRoute, botsRoute, searchRoute, settingsRoute]),
+    history: createMemoryHistory({ initialEntries }),
+  });
+  const view = render(
+    <ClientProvider client={client}>
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <RouterProvider router={router} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    </ClientProvider>,
+  );
+  return { ...view, router, queryClient };
+}
+
+async function createDrawerClient(): Promise<CodeDenClient> {
+  const baseClient = createMockClient();
+  const baseSnap = await baseClient.getSnapshot();
+  const snapshot: Snapshot = {
+    ...baseSnap,
+    settings: {
+      ...baseSnap.settings,
+      setup: { ...baseSnap.settings.setup, completedAt: "2026-12-01T00:00:00.000Z" },
+    },
+  };
+  return {
+    ...baseClient,
+    getSnapshot: async () => snapshot,
+    listConflicts: async () => [],
+  };
+}
+
+beforeEach(() => {
+  setViewportSize(390, 844, true);
+  useLocaleStore.getState().setLanguage("ko");
+  useUiStore.setState({ navOpen: false, usageOverlayOpen: false, mobileSubpageOpen: false });
+  useConnectionStore.setState({ disconnected: false, socket: "open" });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json({
+        approvals: [],
+        bots: [
+          {
+            botId: "bot-alpha",
+            displayName: "아주 긴 한글 이름을 가진 테스트 봇 하나",
+            state: "active",
+            avatarSeed: "bot-alpha",
+          },
+        ],
+        rooms: [{ roomId: "room-1", name: "긴 한글 이름의 공동 작업 방", members: ["bot-alpha"] }],
+        cards: [],
+      }),
+    ),
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  useLocaleStore.getState().setLanguage("en");
+  useUiStore.setState({ navOpen: false, usageOverlayOpen: false, mobileSubpageOpen: false });
+  useConnectionStore.setState({ disconnected: false, socket: "open" });
+});
+
+describe("mobile web drawer layout invariants (#4313)", () => {
+  it("pins only header and settings, puts all other items in one scroll area, omits home and stop buttons, and preserves bot character assets", async () => {
+    const client = await createDrawerClient();
+    renderRouterApp(
+      ["/new"],
+      client,
+      <Sidebar width="100%" onClose={() => {}} enableLiveBots={true} />,
+    );
+
+    const aside = await screen.findByTestId("app-sidebar");
+    expect(aside.getAttribute("data-drawer")).toBe("true");
+
+    const pinnedHeader = within(aside).getByTestId("sidebar-pinned-header");
+    const pinnedFooter = within(aside).getByTestId("sidebar-pinned-footer");
+    const scrollContainer = within(aside).getByTestId("sidebar-projects");
+
+    expect(aside.children).toHaveLength(3);
+    expect(aside.children[0]).toBe(pinnedHeader);
+    expect(aside.children[1]?.contains(scrollContainer)).toBe(true);
+    expect(aside.children[2]).toBe(pinnedFooter);
+
+    expect(within(pinnedHeader).getByTestId("sidebar-notifications-btn")).toBeTruthy();
+    expect(within(pinnedHeader).getByTestId("mobile-nav-close")).toBeTruthy();
+    expect(within(pinnedHeader).queryByTestId("sidebar-filter-toggle")).toBeNull();
+    expect(within(pinnedHeader).queryByTestId("sidebar-tree-root")).toBeNull();
+    expect(within(pinnedHeader).queryByTestId("sidebar-status-filter")).toBeNull();
+
+    const footerLinks = within(pinnedFooter).getAllByRole("link");
+    expect(footerLinks).toHaveLength(1);
+    expect(footerLinks[0]?.getAttribute("href")).toBe("/settings");
+    expect(within(pinnedFooter).getByTestId("sidebar-settings-link")).toBeTruthy();
+    expect(within(pinnedFooter).queryByTestId("sidebar-search-btn")).toBeNull();
+    expect(within(pinnedFooter).queryByTestId("sidebar-usage-btn")).toBeNull();
+    expect(within(pinnedFooter).queryByTestId("sidebar-tools-btn")).toBeNull();
+    expect(within(pinnedFooter).queryByTestId("statusbar-stop-trigger")).toBeNull();
+
+    expect(within(scrollContainer).getByTestId("sidebar-tree-root")).toBeTruthy();
+    expect(within(scrollContainer).getByTestId("sidebar-search-btn")).toBeTruthy();
+    expect(within(scrollContainer).getByTestId("sidebar-usage-btn")).toBeTruthy();
+    expect(within(scrollContainer).getByTestId("sidebar-tools-btn")).toBeTruthy();
+    expect(within(scrollContainer).getByTestId("sidebar-status-filter")).toBeTruthy();
+    expect(within(scrollContainer).getByTestId("sidebar-bots-section")).toBeTruthy();
+    expect(within(scrollContainer).getByTestId("sidebar-rooms-section")).toBeTruthy();
+
+    expect(within(aside).queryByTestId("statusbar-stop-trigger")).toBeNull();
+    expect(aside.querySelector("[data-opens-stop-all]")).toBeNull();
+    expect(within(aside).queryByRole("link", { name: /^(Home|홈)$/ })).toBeNull();
+    expect(within(aside).getAllByRole("link", { name: /^(설정|Settings)$/ })).toHaveLength(1);
+    expect(within(aside).getAllByTestId("sidebar-search-btn")).toHaveLength(1);
+
+    await waitFor(() => {
+      expect(
+        within(scrollContainer)
+          .getByTestId("sidebar-bots-section")
+          .querySelector("[data-slot='bot-character'], svg"),
+      ).not.toBeNull();
+    });
+
+    fireEvent.click(within(scrollContainer).getByTestId("sidebar-tools-btn"));
+    const toolsPanel = await within(scrollContainer).findByTestId("sidebar-tools-panel");
+    expect(
+      within(toolsPanel).getByRole("link", { name: "내 봇과 그룹" }).getAttribute("href"),
+    ).toBe("/bots");
+    expect(within(toolsPanel).queryByRole("link", { name: /^(설정|Settings)$/ })).toBeNull();
+    expect(within(toolsPanel).queryByRole("button", { name: /^(검색|Search)$/ })).toBeNull();
+    expect(within(toolsPanel).queryByRole("button", { name: /^(사용량|Usage)$/ })).toBeNull();
+  });
+
+  it("hides mobile bottom tabs and underlying disconnect banner when usage overlay is open on phone", async () => {
+    const client = await createDrawerClient();
+    useConnectionStore.setState({ disconnected: true, socket: "closed" });
+    renderRouterApp(["/new"], client);
+
+    await screen.findByTestId("new-page");
+    expect(screen.getByTestId("mobile-bottom-nav")).toBeTruthy();
+    expect(screen.getByTestId("host-disconnect-banner")).toBeTruthy();
+
+    act(() => {
+      useUiStore.getState().setUsageOverlayOpen(true);
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("mobile-bottom-nav")).toBeNull();
+      expect(screen.queryByTestId("host-disconnect-banner")).toBeNull();
+      expect(screen.getByTestId("usage-overlay")).toBeTruthy();
+    });
+  });
+
+  it("closes drawer on search-param navigation and reacts to visualViewport keyboard height", async () => {
+    const listeners = new Map<string, Set<EventListener>>();
+    const vv = {
+      height: 844,
+      offsetTop: 0,
+      scale: 1,
+      addEventListener: (name: string, fn: EventListener) => {
+        const set = listeners.get(name) ?? new Set<EventListener>();
+        set.add(fn);
+        listeners.set(name, set);
+      },
+      removeEventListener: (name: string, fn: EventListener) => {
+        listeners.get(name)?.delete(fn);
+      },
+    };
+    Object.defineProperty(window, "visualViewport", {
+      configurable: true,
+      writable: true,
+      value: vv,
+    });
+
+    const client = await createDrawerClient();
+    const { router } = renderRouterApp(["/bots?room=room-a"], client, <MobileNavDrawer />);
+
+    await waitFor(() => {
+      expect(useUiStore.getState().navOpen).toBe(false);
+    });
+    act(() => {
+      useUiStore.getState().setNavOpen(true);
+    });
+
+    const drawer = await screen.findByTestId("mobile-nav");
+    expect(drawer.hasAttribute("data-keyboard-open")).toBe(false);
+
+    act(() => {
+      vv.height = 500;
+      vv.offsetTop = 12;
+      for (const fn of listeners.get("resize") ?? []) fn(new Event("resize"));
+    });
+
+    await waitFor(() => {
+      expect(drawer.getAttribute("data-keyboard-open")).toBe("true");
+      expect(drawer.style.getPropertyValue("--app-vvh")).toBe("500px");
+      expect(drawer.style.getPropertyValue("--app-vvt")).toBe("12px");
+    });
+
+    await act(async () => {
+      await router.navigate({ to: "/bots", search: { room: "room-b" } });
+    });
+
+    await waitFor(() => {
+      expect(useUiStore.getState().navOpen).toBe(false);
+    });
+  });
+});

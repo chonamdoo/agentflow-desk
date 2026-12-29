@@ -171,9 +171,13 @@ function IconButton({
 export function SidebarFooter({
   compact = false,
   desktop = false,
+  inDrawer = false,
+  onAction,
 }: {
   compact?: boolean;
   desktop?: boolean;
+  inDrawer?: boolean;
+  onAction?: () => void;
 }) {
   const [open, setOpen] = useState(false);
 
@@ -194,12 +198,14 @@ export function SidebarFooter({
     setOpen(false);
     setLanguage(next);
     update({ appearance: { language: next } });
+    onAction?.();
   };
   const handleToggleTheme = () => {
     const next = dark ? "light" : "dark";
     setOpen(false);
     setThemePreference(next);
     update({ appearance: { theme: next } });
+    onAction?.();
   };
 
   const actions = (
@@ -210,6 +216,7 @@ export function SidebarFooter({
         onClick={() => {
           setOpen(false);
           openShortcuts(true);
+          onAction?.();
         }}
       >
         <Keyboard />
@@ -231,6 +238,10 @@ export function SidebarFooter({
       </IconButton>
     </>
   );
+
+  if (inDrawer) {
+    return <div className="flex flex-col gap-0.5">{actions}</div>;
+  }
 
   if (desktop) {
     return (

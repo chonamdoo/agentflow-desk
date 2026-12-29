@@ -1,3 +1,4 @@
+import { Link } from "@tanstack/react-router";
 import {
   Bell,
   Calendar,
@@ -12,7 +13,6 @@ import {
   Users,
 } from "lucide-react";
 import type { ReactNode } from "react";
-import { Link } from "@tanstack/react-router";
 import { isImeComposingEvent } from "@/components/af/af-task-navigation";
 import { Hotkey } from "@/components/common/bits";
 import { useI18n } from "@/lib/i18n";
@@ -23,7 +23,7 @@ import { NavRow } from "./nav-row";
 export function SidebarBrand({ children }: { children?: ReactNode }) {
   const { t } = useI18n();
   return (
-    <div className="-mt-[var(--s0_5u)] mb-[var(--s2_5u)] flex h-10 shrink-0 items-center gap-2 px-2">
+    <div className="-mt-[var(--s0_5u)] mb-[var(--s2_5u)] flex min-h-11 shrink-0 items-center gap-2 px-2 py-1">
       <Logo tile size={24} />
       <span className="min-w-0 flex-1 truncate text-[length:var(--t-title)] leading-tight font-semibold tracking-[-0.02em] text-foreground">
         Nara
@@ -160,49 +160,28 @@ export function WorkToolLinks({ onNavigate }: { onNavigate?: () => void }) {
   );
 }
 
-export function WorkspaceLinks({
-  totalConfirmCount = 0,
-  isDrawer = false,
-}: {
-  totalConfirmCount?: number;
-  isDrawer?: boolean;
-}) {
+export function WorkspaceLinks({ totalConfirmCount = 0 }: { totalConfirmCount?: number }) {
   const { t } = useI18n();
-  const entries = isDrawer
-    ? ([
-        {
-          to: "/new",
-          icon: <WorkspaceIcon icon={SquarePen} data-testid="sidebar-new-chat" />,
-          label: t("nav.newChat"),
-          testId: undefined,
-        },
-        {
-          to: "/inbox",
-          icon: <WorkspaceIcon icon={ShieldCheck} data-testid="sidebar-inbox" />,
-          label: t("nav.inbox"),
-          testId: undefined,
-        },
-      ] as const)
-    : ([
-        {
-          to: "/new",
-          icon: <WorkspaceIcon icon={SquarePen} data-testid="sidebar-new-chat" />,
-          label: t("nav.newChat"),
-          testId: undefined,
-        },
-        {
-          to: "/search",
-          icon: <WorkspaceIcon icon={Search} />,
-          label: t("nav.search"),
-          testId: "sidebar-search-btn",
-        },
-        {
-          to: "/inbox",
-          icon: <WorkspaceIcon icon={ShieldCheck} data-testid="sidebar-inbox" />,
-          label: t("nav.inbox"),
-          testId: undefined,
-        },
-      ] as const);
+  const entries = [
+    {
+      to: "/new",
+      icon: <WorkspaceIcon icon={SquarePen} data-testid="sidebar-new-chat" />,
+      label: t("nav.newChat"),
+      testId: undefined,
+    },
+    {
+      to: "/search",
+      icon: <WorkspaceIcon icon={Search} />,
+      label: t("nav.search"),
+      testId: "sidebar-search-btn",
+    },
+    {
+      to: "/inbox",
+      icon: <WorkspaceIcon icon={ShieldCheck} data-testid="sidebar-inbox" />,
+      label: t("nav.inbox"),
+      testId: undefined,
+    },
+  ] as const;
 
   return entries.map(({ to, icon, label, testId }) => (
     <NavRow
@@ -211,10 +190,7 @@ export function WorkspaceLinks({
       link={{ to }}
       className="min-h-9 gap-3 rounded-[var(--r-md)] px-2 py-1"
     >
-      <span
-        className="grid size-5 shrink-0 place-items-center"
-        data-testid={testId}
-      >
+      <span className="grid size-5 shrink-0 place-items-center" data-testid={testId}>
         {icon}
       </span>
       <span className="min-w-0 flex-1 truncate font-medium">{label}</span>

@@ -258,6 +258,9 @@ function Workspace() {
 
   const [unifiedHeaderCount, setUnifiedHeaderCount] = useState(0);
   const mobileSubpageOpen = useUiStore((s) => s.mobileSubpageOpen);
+  const usageOverlayOpen = useUiStore((s) => s.usageOverlayOpen);
+  const onUsageRoute = pathname === "/usage" || pathname.startsWith("/usage/");
+  const mobileUsageOpen = viewport.phone && (usageOverlayOpen || onUsageRoute);
   const handleUnifiedHeaderCount = useCallback((delta: 1 | -1) => {
     setUnifiedHeaderCount((prev) => Math.max(0, prev + delta));
   }, []);
@@ -359,7 +362,7 @@ function Workspace() {
               isAuditedCleanRoute ? null : (
               <AmbientTopBar key="shell-top-bar" />
             )}
-            <HostDisconnectBanner />
+            {mobileUsageOpen ? null : <HostDisconnectBanner />}
             <HostModeBanner />
             <HostResourcesBar
               rightOverviewVisible={rightOverviewVisible}
@@ -398,7 +401,9 @@ function Workspace() {
                   sessionActive={Boolean(sessionId)}
                 />
               )
-            ) : effectiveBottomChrome === "mobile-tabs" && !mobileSubpageOpen ? (
+            ) : effectiveBottomChrome === "mobile-tabs" &&
+              !mobileSubpageOpen &&
+              !mobileUsageOpen ? (
               <MobileBottomNav
                 key="shell-mobile-bottom-nav"
                 activeTab={shellChrome.route.mobileTab}
