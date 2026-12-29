@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use af_desk_db::KNOWN_PROVIDER_IDS;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::spawn_server;
 use http_body_util::{BodyExt, Full};
@@ -66,6 +68,44 @@ async fn http_req(
     (status, parsed)
 }
 
+fn assert_providers_response(
+    list: &Value,
+    expected_set: &BTreeSet<&str>,
+    disabled_expected: &BTreeSet<&str>,
+) {
+    let providers = list["providers"].as_array().expect("providers array");
+    let mut actual_set = BTreeSet::new();
+    for provider in providers {
+        let id = provider["id"].as_str().expect("provider id");
+        assert!(actual_set.insert(id), "duplicate provider id: {id}");
+        let expected_disabled = disabled_expected.contains(id);
+        assert_eq!(
+            provider["enabled"], !expected_disabled,
+            "unexpected enabled flag for {id}: {provider}"
+        );
+        assert_eq!(
+            provider["disabled"], expected_disabled,
+            "unexpected disabled flag for {id}: {provider}"
+        );
+    }
+    assert_eq!(providers.len(), KNOWN_PROVIDER_IDS.len());
+    assert_eq!(actual_set, *expected_set);
+    assert!(!actual_set.contains("opencode"));
+    let reported_disabled: Vec<&str> = list["disabled"]
+        .as_array()
+        .expect("disabled array")
+        .iter()
+        .map(|entry| entry.as_str().expect("disabled provider id"))
+        .collect();
+    let reported_disabled_set: BTreeSet<&str> = reported_disabled.iter().copied().collect();
+    assert_eq!(
+        reported_disabled_set.len(),
+        reported_disabled.len(),
+        "duplicate disabled provider id: {reported_disabled:?}"
+    );
+    assert_eq!(reported_disabled_set, *disabled_expected);
+}
+
 #[tokio::test]
 async fn provider_disable_routes_validation_and_session_enforcement() {
     let temp = unique_temp_dir("e2e");
@@ -109,16 +149,13 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
     srv.set_test_provider_bin(Some(fake_cli));
     let base = srv.port();
 
+    let expected_set: BTreeSet<&str> = KNOWN_PROVIDER_IDS.iter().copied().collect();
+    assert_eq!(expected_set.len(), KNOWN_PROVIDER_IDS.len());
+    let empty_disabled = BTreeSet::new();
+
     let (st, list) = http_req(base, token, Method::GET, "/api/providers", None).await;
     assert_eq!(st, StatusCode::OK);
-    let providers = list["providers"].as_array().expect("providers array");
-    assert_eq!(providers.len(), 5);
-    assert!(
-        providers
-            .iter()
-            .all(|p| p["enabled"] == true && p["disabled"] == false)
-    );
-    assert!(!providers.iter().any(|p| p["id"] == "opencode"));
+    assert_providers_response(&list, &expected_set, &empty_disabled);
 
     let (st, single) = http_req(base, token, Method::GET, "/api/providers/claude", None).await;
     assert_eq!(st, StatusCode::OK);
@@ -307,16 +344,17 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
         "/api/settings",
         Some(json!({
             "providers": {
-                "disabled": ["claude", "codex", "agy", "cursor", "gemini"]
+                "disabled": KNOWN_PROVIDER_IDS
             }
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(
-        all_off["providers"]["disabled"],
-        json!(["claude", "codex", "agy", "cursor", "gemini"])
-    );
+    assert_eq!(all_off["providers"]["disabled"], json!(KNOWN_PROVIDER_IDS));
+
+    let (st, list_all_off) = http_req(base, token, Method::GET, "/api/providers", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_providers_response(&list_all_off, &expected_set, &expected_set);
 
     let (st, all_blocked) = http_req(
         base,
@@ -383,6 +421,18 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(reenabled["enabled"], true);
+
+    let mut disabled_except_claude = expected_set.clone();
+    disabled_except_claude.remove("claude");
+    let (st, list_claude_on) = http_req(base, token, Method::GET, "/api/providers", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_providers_response(&list_claude_on, &expected_set, &disabled_except_claude);
+    let (st, claude_on) = http_req(base, token, Method::GET, "/api/providers/claude", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        claude_on,
+        json!({ "id": "claude", "enabled": true, "disabled": false })
+    );
 
     let (st, fresh_orch) = http_req(
         base,
@@ -460,6 +510,20 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{fork_fallback}");
     assert_eq!(fork_fallback["error"]["code"], "provider_disabled");
+
+    let (st, restored) = http_req(
+        base,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "disabled": [] } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(restored["providers"]["disabled"], json!([]));
+    let (st, list_restored) = http_req(base, token, Method::GET, "/api/providers", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_providers_response(&list_restored, &expected_set, &empty_disabled);
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
