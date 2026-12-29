@@ -3166,12 +3166,16 @@ fn expect_every_pane_language(
     }
 }
 
-struct ProbeRoot;
+struct ProbeRoot(Rc<RefCell<bool>>);
 
 impl Render for ProbeRoot {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let ran = Rc::clone(&self.0);
         canvas(
             move |_, window, cx| {
+                if ran.replace(true) {
+                    return;
+                }
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     measure_factory_stop_row(window, cx)?;
                     verify_mac_app_update_layout_and_flows(window, cx)?;
@@ -3360,7 +3364,7 @@ pub fn run() {
                 focus: false,
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| ProbeRoot),
+            |_, cx| cx.new(|_| ProbeRoot(Rc::new(RefCell::new(false)))),
         ) {
             eprintln!("FAIL: failed to open hidden layout window: {err}");
             std::process::exit(1);
