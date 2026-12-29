@@ -1621,3 +1621,289 @@ describe("ADR-0044 R2 review regressions", () => {
     expect(canAutoRetry({ operation: "send_message", clientMessageId: paddedId })).toBe(false);
   });
 });
+
+describe("ADR-0044 R3 review regressions", () => {
+  it("enforces pinned host and live hostKeyEpoch across route and ticket operations", async () => {
+    const unpinned = new RemoteContinuityAdapter({ enabled: true });
+    expectErrorCode(
+      () =>
+        unpinned.openCandidate({
+          routeId: "cand-1",
+          kind: "p2p",
+          generation: 1,
+          verifiedHostKeyMatchesPin: true,
+          candidateAuthenticated: true,
+          nowMs: 1000,
+        }),
+      "host_key_mismatch",
+    );
+    expectErrorCode(() => unpinned.promoteCandidate("cand-1", 1100), "host_key_mismatch");
+    expectErrorCode(
+      () =>
+        unpinned.issueResumeTicket({
+          ticketId: "t-unpinned",
+          hostId: "host-1",
+          hostKeyEpoch: 1,
+          deviceId: "dev-1",
+          deviceKeyEpoch: 1,
+          permissionEpoch: 0,
+          nowMs: 1200,
+        }),
+      "host_key_mismatch",
+    );
+
+    const boundOnly = new RemoteContinuityAdapter(
+      { enabled: true },
+      { hostId: "host-bound", deviceId: "dev-1", deviceKeyEpoch: 1 },
+    );
+    expectErrorCode(
+      () => boundOnly.activateRoute("relay-1", "relay", 1, 1000, true),
+      "host_key_mismatch",
+    );
+    expectErrorCode(
+      () =>
+        boundOnly.openCandidate({
+          routeId: "cand-bound",
+          kind: "p2p",
+          generation: 1,
+          verifiedHostKeyMatchesPin: true,
+          candidateAuthenticated: true,
+          nowMs: 1000,
+        }),
+      "host_key_mismatch",
+    );
+    expectErrorCode(() => boundOnly.promoteCandidate("cand-bound", 1100), "host_key_mismatch");
+    expectErrorCode(
+      () =>
+        boundOnly.issueResumeTicket({
+          ticketId: "t-bound",
+          hostId: "host-bound",
+          hostKeyEpoch: 1,
+          deviceId: "dev-1",
+          deviceKeyEpoch: 1,
+          permissionEpoch: 0,
+          nowMs: 1200,
+        }),
+      "host_key_mismatch",
+    );
+
+    const host1 = await generateHostKeyPair();
+    const host2 = await generateHostKeyPair();
+    const noise1 = makeNoiseKey(0x11);
+    const noise2 = makeNoiseKey(0x22);
+    const adapter = new RemoteContinuityAdapter(
+      { enabled: true },
+      { hostId: "host-rot", deviceId: "dev-1", deviceKeyEpoch: 1 },
+    );
+    adapter.pinHost({
+      hostId: "host-rot",
+      hostKeyEpoch: 1,
+      identityPubkey: host1.rawPubkey,
+      noisePubkey: noise1,
+    });
+    adapter.activateRoute("relay-1", "relay", 1, 1000, true);
+    adapter.openCandidate({
+      routeId: "cand-pre-rot",
+      kind: "p2p",
+      generation: 2,
+      verifiedHostKeyMatchesPin: true,
+      candidateAuthenticated: true,
+      nowMs: 1100,
+    });
+    const rotCert = await makeSignedRotationCert({
+      hostId: "host-rot",
+      prevHostKeyEpoch: 1,
+      newHostKeyEpoch: 2,
+      oldPair: host1.pair,
+      oldRawPubkey: host1.rawPubkey,
+      newPair: host2.pair,
+      newRawPubkey: host2.rawPubkey,
+      newNoisePubkey: noise2,
+      issuedAtMs: 1200,
+    });
+    await adapter.rotateHostKey(rotCert);
+    expect(adapter.routeController.getActiveRoute()).toBeNull();
+    expect(adapter.routeController.getCandidateRoute()).toBeNull();
+    expect(adapter.snapshot().lifetimes.physicalSocket).toBe("disconnected");
+    expect(adapter.snapshot().lifetimes.logicalSession).toBe("suspended");
+    expectErrorCode(() => adapter.promoteCandidate("cand-pre-rot", 1300), "host_key_mismatch");
+
+    adapter.openCandidate({
+      routeId: "cand-post-rot",
+      kind: "p2p",
+      generation: 3,
+      verifiedHostKeyMatchesPin: true,
+      candidateAuthenticated: true,
+      resetsRekeyWindow: true,
+      nowMs: 1400,
+    });
+    const promoted = adapter.promoteCandidate("cand-post-rot", 1500);
+    expect(promoted.routeId).toBe("cand-post-rot");
+    expect(promoted.generation).toBe(3);
+  });
+
+  it("preserves rekey window and counters across transport_lost when resetsRekeyWindow is false", async () => {
+    const adapter = new RemoteContinuityAdapter({
+      enabled: true,
+      rekeyAfterBytes: 100,
+      rekeyAfterMs: 5000,
+      rekeyAfterMessages: 5,
+    });
+    await pinDefaultHost(adapter, "host-1", 1);
+    adapter.activateRoute("relay-1", "relay", 1, 1000, true);
+    adapter.routeController.recordTraffic("tx", 60, 1100);
+    adapter.disconnect("transport_lost", 1200);
+
+    adapter.openCandidate({
+      routeId: "p2p-2",
+      kind: "p2p",
+      generation: 2,
+      verifiedHostKeyMatchesPin: true,
+      candidateAuthenticated: true,
+      resetsRekeyWindow: false,
+      nowMs: 1300,
+    });
+    const resumed = adapter.promoteCandidate("p2p-2", 1400);
+    expect(resumed.lastRekeyAtMs).toBe(1000);
+    expect(resumed.bytesSent).toBe(60);
+    expect(resumed.messagesSent).toBe(1);
+
+    adapter.routeController.recordTraffic("tx", 40, 1500);
+    adapter.disconnect("transport_lost", 1600);
+    adapter.openCandidate({
+      routeId: "p2p-3",
+      kind: "p2p",
+      generation: 3,
+      verifiedHostKeyMatchesPin: true,
+      candidateAuthenticated: true,
+      resetsRekeyWindow: false,
+      nowMs: 1700,
+    });
+    expectErrorCode(() => adapter.promoteCandidate("p2p-3", 1800), "rekey_required");
+
+    adapter.openCandidate({
+      routeId: "p2p-4",
+      kind: "p2p",
+      generation: 4,
+      verifiedHostKeyMatchesPin: true,
+      candidateAuthenticated: true,
+      resetsRekeyWindow: true,
+      nowMs: 1900,
+    });
+    const rekeyed = adapter.promoteCandidate("p2p-4", 2000);
+    expect(rekeyed.lastRekeyAtMs).toBe(2000);
+    expect(rekeyed.bytesSent).toBe(0);
+    expect(rekeyed.messagesSent).toBe(0);
+
+    adapter.disconnect("transport_lost", 2100);
+    adapter.openCandidate({
+      routeId: "p2p-5",
+      kind: "p2p",
+      generation: 5,
+      verifiedHostKeyMatchesPin: true,
+      candidateAuthenticated: true,
+      resetsRekeyWindow: false,
+      nowMs: 7000,
+    });
+    expectErrorCode(() => adapter.promoteCandidate("p2p-5", 7000), "rekey_required");
+  });
+
+  it("rejects non-boolean truthy isEnabled return values fail-closed", async () => {
+    const host1 = await generateHostKeyPair();
+    const host2 = await generateHostKeyPair();
+    const noise1 = makeNoiseKey(0x11);
+    const noise2 = makeNoiseKey(0x22);
+    const store = new HostKeyPinStore(undefined, {
+      isEnabled: () => "false" as unknown as boolean,
+    });
+    store.pinInitial({
+      hostId: "host-bool",
+      hostKeyEpoch: 1,
+      identityPubkey: host1.rawPubkey,
+      noisePubkey: noise1,
+    });
+    const cert = await makeSignedRotationCert({
+      hostId: "host-bool",
+      prevHostKeyEpoch: 1,
+      newHostKeyEpoch: 2,
+      oldPair: host1.pair,
+      oldRawPubkey: host1.rawPubkey,
+      newPair: host2.pair,
+      newRawPubkey: host2.rawPubkey,
+      newNoisePubkey: noise2,
+      issuedAtMs: 2000,
+    });
+    await expectAsyncErrorCode(() => store.applyRotation(cert), "adapter_disabled");
+    expect(store.get("host-bool")?.hostKeyEpoch).toBe(1);
+  });
+
+  it("commits original snapshotted hostId and key when rotation cert is mutated during async verification", async () => {
+    const host1 = await generateHostKeyPair();
+    const host2 = await generateHostKeyPair();
+    const host3 = await generateHostKeyPair();
+    const noise1 = makeNoiseKey(0x11);
+    const noise2 = makeNoiseKey(0x22);
+
+    let releaseVerify!: () => void;
+    let verifyStarted!: () => void;
+    const verifyGate = new Promise<void>((resolve) => {
+      releaseVerify = resolve;
+    });
+    const verifyEntered = new Promise<void>((resolve) => {
+      verifyStarted = resolve;
+    });
+    const gatedSubtle = {
+      generateKey: crypto.subtle.generateKey.bind(crypto.subtle),
+      exportKey: crypto.subtle.exportKey.bind(crypto.subtle),
+      sign: crypto.subtle.sign.bind(crypto.subtle),
+      importKey: crypto.subtle.importKey.bind(crypto.subtle),
+      verify: async (
+        algorithm: AlgorithmIdentifier | RsaPssParams | EcdsaParams,
+        key: CryptoKey,
+        signature: BufferSource,
+        data: BufferSource,
+      ) => {
+        verifyStarted();
+        await verifyGate;
+        return crypto.subtle.verify(algorithm, key, signature, data);
+      },
+    } as unknown as SubtleCrypto;
+
+    const store = new HostKeyPinStore(gatedSubtle);
+    store.pinInitial({
+      hostId: "host-snap",
+      hostKeyEpoch: 1,
+      identityPubkey: host1.rawPubkey,
+      noisePubkey: noise1,
+    });
+    const cert = await makeSignedRotationCert({
+      hostId: "host-snap",
+      prevHostKeyEpoch: 1,
+      newHostKeyEpoch: 2,
+      oldPair: host1.pair,
+      oldRawPubkey: host1.rawPubkey,
+      newPair: host2.pair,
+      newRawPubkey: host2.rawPubkey,
+      newNoisePubkey: noise2,
+      issuedAtMs: 2000,
+    });
+    const mutableCert: HostKeyRotationCertificate = {
+      ...cert,
+      newHostIdentityPubkey: new Uint8Array(cert.newHostIdentityPubkey),
+    };
+
+    const pending = store.applyRotation(mutableCert);
+    await verifyEntered;
+    mutableCert.hostId = "host-mutated";
+    mutableCert.newHostIdentityPubkey.set(host3.rawPubkey);
+    releaseVerify();
+
+    const committed = await pending;
+    expect(committed.hostId).toBe("host-snap");
+    expect(committed.hostKeyEpoch).toBe(2);
+    expect(committed.identityPubkey).toEqual(host2.rawPubkey);
+    expect(committed.noisePubkey).toEqual(noise2);
+    expect(store.get("host-mutated")).toBeUndefined();
+    store.verifyHostKey("host-snap", 2, host2.rawPubkey, noise2);
+  });
+});

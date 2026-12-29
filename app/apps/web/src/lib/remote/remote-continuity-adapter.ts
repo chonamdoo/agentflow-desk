@@ -828,7 +828,7 @@ export class HostKeyPinStore {
 
   private assertUsable(): void {
     this.assertNotRevoked();
-    if (this.isEnabledFn && !this.isEnabledFn()) {
+    if (this.isEnabledFn && this.isEnabledFn() !== true) {
       throw new RemoteContinuityError("adapter_disabled");
     }
   }
@@ -1039,6 +1039,11 @@ export class HostKeyPinStore {
   }
 }
 
+type RekeyWindowState = Pick<
+  ActiveRoute,
+  "lastRekeyAtMs" | "bytesSent" | "bytesReceived" | "messagesSent" | "messagesReceived"
+>;
+
 export class MakeBeforeBreakRouteController {
   private readonly lanDwellMs: number;
   private readonly rekeyAfterMs: number;
@@ -1047,6 +1052,7 @@ export class MakeBeforeBreakRouteController {
   private readonly clock: MonotonicClock;
   private highestGeneration = -1;
   private activeRoute: ActiveRoute | null = null;
+  private lastRekeyState: RekeyWindowState | null = null;
   private candidateRoute: CandidateRoute | null = null;
   private lanStableSinceMs: number | null = null;
   private revoked = false;
@@ -1092,13 +1098,13 @@ export class MakeBeforeBreakRouteController {
     return this.clock.advance(nowMs);
   }
 
-  private isRouteRekeyExceeded(active: ActiveRoute, nowMs: number): boolean {
+  private isRekeyStateExceeded(state: RekeyWindowState, nowMs: number): boolean {
     return (
-      nowMs - active.lastRekeyAtMs >= this.rekeyAfterMs ||
-      active.bytesSent >= this.rekeyAfterBytes ||
-      active.bytesReceived >= this.rekeyAfterBytes ||
-      active.messagesSent >= this.rekeyAfterMessages ||
-      active.messagesReceived >= this.rekeyAfterMessages
+      nowMs - state.lastRekeyAtMs >= this.rekeyAfterMs ||
+      state.bytesSent >= this.rekeyAfterBytes ||
+      state.bytesReceived >= this.rekeyAfterBytes ||
+      state.messagesSent >= this.rekeyAfterMessages ||
+      state.messagesReceived >= this.rekeyAfterMessages
     );
   }
 
@@ -1265,9 +1271,13 @@ export class MakeBeforeBreakRouteController {
         throw new RemoteContinuityError("lan_dwell_incomplete");
       }
     }
-    const previous = this.activeRoute;
+    const rekeyBaseline = this.activeRoute ?? this.lastRekeyState;
     const resetsRekeyWindow = candidate.resetsRekeyWindow === true;
-    if (previous !== null && !resetsRekeyWindow && this.isRouteRekeyExceeded(previous, validNow)) {
+    if (
+      rekeyBaseline !== null &&
+      !resetsRekeyWindow &&
+      this.isRekeyStateExceeded(rekeyBaseline, validNow)
+    ) {
       throw new RemoteContinuityError("rekey_required");
     }
     this.highestGeneration = candidate.generation;
@@ -1276,12 +1286,16 @@ export class MakeBeforeBreakRouteController {
       kind: candidate.kind,
       generation: candidate.generation,
       establishedAtMs: validNow,
-      lastRekeyAtMs: previous !== null && !resetsRekeyWindow ? previous.lastRekeyAtMs : validNow,
-      bytesSent: previous !== null && !resetsRekeyWindow ? previous.bytesSent : 0,
-      bytesReceived: previous !== null && !resetsRekeyWindow ? previous.bytesReceived : 0,
-      messagesSent: previous !== null && !resetsRekeyWindow ? previous.messagesSent : 0,
-      messagesReceived: previous !== null && !resetsRekeyWindow ? previous.messagesReceived : 0,
+      lastRekeyAtMs:
+        rekeyBaseline !== null && !resetsRekeyWindow ? rekeyBaseline.lastRekeyAtMs : validNow,
+      bytesSent: rekeyBaseline !== null && !resetsRekeyWindow ? rekeyBaseline.bytesSent : 0,
+      bytesReceived:
+        rekeyBaseline !== null && !resetsRekeyWindow ? rekeyBaseline.bytesReceived : 0,
+      messagesSent: rekeyBaseline !== null && !resetsRekeyWindow ? rekeyBaseline.messagesSent : 0,
+      messagesReceived:
+        rekeyBaseline !== null && !resetsRekeyWindow ? rekeyBaseline.messagesReceived : 0,
     };
+    this.lastRekeyState = null;
     this.candidateRoute = null;
     this.lanStableSinceMs = null;
     return { ...this.activeRoute };
@@ -1302,7 +1316,7 @@ export class MakeBeforeBreakRouteController {
     if (!active) {
       return false;
     }
-    return this.isRouteRekeyExceeded(active, validNow);
+    return this.isRekeyStateExceeded(active, validNow);
   }
 
   recordTraffic(direction: "tx" | "rx", bytes: number, nowMs: number): void {
@@ -1373,6 +1387,15 @@ export class MakeBeforeBreakRouteController {
   }
 
   clearPhysicalRoutes(): void {
+    if (this.activeRoute !== null) {
+      this.lastRekeyState = {
+        lastRekeyAtMs: this.activeRoute.lastRekeyAtMs,
+        bytesSent: this.activeRoute.bytesSent,
+        bytesReceived: this.activeRoute.bytesReceived,
+        messagesSent: this.activeRoute.messagesSent,
+        messagesReceived: this.activeRoute.messagesReceived,
+      };
+    }
     this.activeRoute = null;
     this.candidateRoute = null;
     this.lanStableSinceMs = null;
@@ -1381,6 +1404,7 @@ export class MakeBeforeBreakRouteController {
   revokeAndClear(): void {
     this.revoked = true;
     this.clearPhysicalRoutes();
+    this.lastRekeyState = null;
   }
 }
 
@@ -1821,6 +1845,8 @@ export class RemoteContinuityAdapter {
   private boundHostId: string | null = null;
   private boundDeviceId: string | null = null;
   private boundDeviceKeyEpoch: number | null = null;
+  private candidateRouteId: string | null = null;
+  private candidateHostKeyEpoch: number | null = null;
   private revoked = false;
 
   readonly hostKeyPinStore: HostKeyPinStore;
@@ -1875,6 +1901,11 @@ export class RemoteContinuityAdapter {
       isEnabled: () => this.enabled,
       onRotationCommitted: () => {
         this.ticketStore.revokeActiveTickets();
+        this.routeController.clearPhysicalRoutes();
+        this.lifetimes.physicalSocket = "disconnected";
+        if (this.lifetimes.logicalSession === "active") {
+          this.lifetimes.logicalSession = "suspended";
+        }
       },
     });
     this.routeController = new MakeBeforeBreakRouteController({
@@ -1898,6 +1929,17 @@ export class RemoteContinuityAdapter {
     if (!this.enabled) {
       throw new RemoteContinuityError("adapter_disabled");
     }
+  }
+
+  private assertHostPinned(): HostKeyPin {
+    if (this.boundHostId === null) {
+      throw new RemoteContinuityError("host_key_mismatch", "No host key pin registered");
+    }
+    const pin = this.hostKeyPinStore.get(this.boundHostId);
+    if (!pin) {
+      throw new RemoteContinuityError("host_key_mismatch", "No host key pin registered");
+    }
+    return pin;
   }
 
   isEnabled(): boolean {
@@ -1925,6 +1967,8 @@ export class RemoteContinuityAdapter {
 
   disable(): void {
     this.enabled = false;
+    this.candidateRouteId = null;
+    this.candidateHostKeyEpoch = null;
     this.routeController.clearPhysicalRoutes();
     this.lifetimes.physicalSocket = "disconnected";
     if (this.lifetimes.logicalSession === "active") {
@@ -2005,9 +2049,7 @@ export class RemoteContinuityAdapter {
     authenticated = false,
   ): ActiveRoute {
     this.assertUsable();
-    if (this.boundHostId === null || this.hostKeyPinStore.get(this.boundHostId) === undefined) {
-      throw new RemoteContinuityError("host_key_mismatch", "No host key pin registered");
-    }
+    this.assertHostPinned();
     const active = this.routeController.activateInitialRoute(
       routeId,
       kind,
@@ -2022,7 +2064,10 @@ export class RemoteContinuityAdapter {
 
   openCandidate(input: CandidateRouteInput): CandidateRoute {
     this.assertUsable();
+    const pin = this.assertHostPinned();
     const candidate = this.routeController.openCandidate(input);
+    this.candidateRouteId = candidate.routeId;
+    this.candidateHostKeyEpoch = pin.hostKeyEpoch;
     this.lifetimes.physicalSocket =
       this.routeController.getActiveRoute() !== null ? "connected" : "connecting";
     return candidate;
@@ -2035,7 +2080,31 @@ export class RemoteContinuityAdapter {
 
   promoteCandidate(candidateId: string, nowMs: number): ActiveRoute {
     this.assertUsable();
+    const pin = this.assertHostPinned();
+    if (
+      this.candidateRouteId !== null &&
+      this.candidateRouteId === candidateId &&
+      this.candidateHostKeyEpoch !== pin.hostKeyEpoch
+    ) {
+      throw new RemoteContinuityError(
+        "host_key_mismatch",
+        "Candidate host key epoch does not match current pin",
+      );
+    }
+    const routeCandidate = this.routeController.getCandidateRoute();
+    if (
+      routeCandidate &&
+      routeCandidate.routeId === candidateId &&
+      (this.candidateRouteId !== candidateId || this.candidateHostKeyEpoch !== pin.hostKeyEpoch)
+    ) {
+      throw new RemoteContinuityError(
+        "host_key_mismatch",
+        "Candidate host key epoch does not match current pin",
+      );
+    }
     const promoted = this.routeController.promoteCandidate(candidateId, nowMs);
+    this.candidateRouteId = null;
+    this.candidateHostKeyEpoch = null;
     this.lifetimes.logicalSession = "active";
     this.lifetimes.physicalSocket = "connected";
     return promoted;
@@ -2112,14 +2181,12 @@ export class RemoteContinuityAdapter {
       "ticket_invalid",
       "permissionEpoch",
     );
-    if (this.boundHostId !== null) {
-      if (input.hostId !== this.boundHostId) {
-        throw new RemoteContinuityError("ticket_permission_mismatch");
-      }
-      const pin = this.hostKeyPinStore.get(input.hostId);
-      if (!pin || pin.hostKeyEpoch !== hostKeyEpoch) {
-        throw new RemoteContinuityError("ticket_permission_mismatch");
-      }
+    const pin = this.assertHostPinned();
+    if (input.hostId !== this.boundHostId) {
+      throw new RemoteContinuityError("ticket_permission_mismatch");
+    }
+    if (pin.hostKeyEpoch !== hostKeyEpoch) {
+      throw new RemoteContinuityError("ticket_permission_mismatch");
     }
     if (this.boundDeviceId !== null && input.deviceId !== this.boundDeviceId) {
       throw new RemoteContinuityError("ticket_permission_mismatch");
@@ -2218,6 +2285,8 @@ export class RemoteContinuityAdapter {
       this.boundHostId = null;
       this.boundDeviceId = null;
       this.boundDeviceKeyEpoch = null;
+      this.candidateRouteId = null;
+      this.candidateHostKeyEpoch = null;
       this.lifetimes.deviceTrust = "revoked";
       this.lifetimes.logicalSession = "terminated";
       this.lifetimes.physicalSocket = "disconnected";
@@ -2249,6 +2318,8 @@ export class RemoteContinuityAdapter {
     this.clock.advance(nowMs);
 
     if (reason === "transport_lost") {
+      this.candidateRouteId = null;
+      this.candidateHostKeyEpoch = null;
       this.routeController.clearPhysicalRoutes();
       this.lifetimes.physicalSocket = "disconnected";
       if (this.lifetimes.logicalSession === "active") {
