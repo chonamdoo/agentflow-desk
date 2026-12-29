@@ -907,10 +907,107 @@ const GENERAL_SECTIONS: &[&str] = &[
 ];
 
 #[cfg(feature = "gallery-observe")]
+fn settings_node_reachable(node: &gpui::observe::ObservedNode, area: Bounds<Pixels>) -> bool {
+    !node.bounds.is_empty()
+        && node.bounds.left() >= node.clip.left() - px(0.5)
+        && node.bounds.right() <= node.clip.right() + px(0.5)
+        && node.bounds.is_contained_within(&area.dilate(px(0.5)))
+}
+
+#[cfg(feature = "gallery-observe")]
+fn settings_label_fits(
+    node: &gpui::observe::ObservedNode,
+    expected: &str,
+    area: Bounds<Pixels>,
+) -> bool {
+    settings_node_reachable(node, area)
+        && node.text.as_ref().is_some_and(|text| {
+            text.text == expected
+                && text.shown == expected
+                && text.lines == 1
+                && text.width > 0.0
+                && text.height > 0.0
+                && px(text.width) <= node.bounds.size.width + px(0.5)
+        })
+}
+
+#[cfg(feature = "gallery-observe")]
+fn check_settings_button(
+    nodes: &[gpui::observe::ObservedNode],
+    id: &str,
+    container: Bounds<Pixels>,
+) -> Result<(), String> {
+    let button = &settings_subtree(nodes, id)?[0];
+    if !settings_node_reachable(button, container)
+        || !button.style.as_ref().is_some_and(|style| style.interactive)
+    {
+        return Err(format!(
+            "unreachable or inactive '{id}': {:?}",
+            button.bounds
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "gallery-observe")]
+fn check_settings_accounts(
+    body: &[gpui::observe::ObservedNode],
+    content: Bounds<Pixels>,
+    accounts: &[desk_protocol::ProviderAccountWithStatus],
+    expanded: bool,
+) -> Result<(), String> {
+    let summary = format!("계정 {}개", accounts.len());
+    if !body.iter().any(|node| {
+        node.text
+            .as_ref()
+            .is_some_and(|text| text.text.starts_with(&summary) && text.shown.starts_with(&summary))
+            && settings_node_reachable(node, content)
+    }) {
+        return Err(format!("missing account summary '{summary}'"));
+    }
+    check_settings_button(body, "account-list-toggle", content)?;
+    check_settings_button(body, "settings-add-account-btn", content)?;
+    let rows = body
+        .iter()
+        .filter_map(|node| node.id.as_deref())
+        .filter(|id| id.starts_with("provider-acct-row-"))
+        .count();
+    let expected = if expanded { accounts.len() } else { 0 };
+    if rows != expected {
+        return Err(format!("expected {expected} account rows, got {rows}"));
+    }
+    let search = body
+        .iter()
+        .any(|node| node.id.as_deref() == Some("provider-account-search-input-host"));
+    if search != expanded {
+        return Err(format!("unexpected account search visibility: {search}"));
+    }
+    if !expanded {
+        return Ok(());
+    }
+    for (index, item) in accounts.iter().enumerate() {
+        let row = settings_subtree(body, &format!("provider-acct-row-{index}"))?;
+        let bounds = row[0].bounds;
+        if !settings_node_reachable(&row[0], content)
+            || !row
+                .iter()
+                .any(|node| settings_label_fits(node, &item.account.label, bounds))
+        {
+            return Err(format!("missing or clipped account label in row {index}"));
+        }
+        check_settings_button(row, &format!("acct-toggle-{index}"), bounds)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "gallery-observe")]
 fn measure_settings_detail(
     nodes: &[gpui::observe::ObservedNode],
     tab: SettingsTab,
-    scroll: &gpui::ScrollHandle,
+    scroll_bounds: Bounds<Pixels>,
+    content: Bounds<Pixels>,
+    accounts: &[desk_protocol::ProviderAccountWithStatus],
+    expanded: bool,
 ) -> Result<Bounds<Pixels>, String> {
     let (title, first_section, required_texts): (&str, &str, &[&str]) = match tab {
         SettingsTab::Models => (
@@ -940,19 +1037,9 @@ fn measure_settings_detail(
                 container.clip
             ));
         }
-        let visible = region.iter().any(|node| {
-            node.text.as_ref().is_some_and(|text| {
-                text.text == expected
-                    && text.shown == expected
-                    && text.lines == 1
-                    && text.width > 0.0
-                    && text.height > 0.0
-                    && px(text.width) <= node.bounds.size.width + px(0.5)
-            }) && !node.bounds.is_empty()
-                && node
-                    .bounds
-                    .is_contained_within(&bounds.intersect(&node.clip).dilate(px(0.5)))
-        });
+        let visible = region
+            .iter()
+            .any(|node| settings_label_fits(node, expected, bounds.intersect(&node.clip)));
         if !visible {
             return Err(format!("missing visible '{expected}' in '{id}'"));
         }
@@ -960,20 +1047,25 @@ fn measure_settings_detail(
     let header_bounds = header[0].bounds;
     let viewport = body[0].bounds;
     let outer = pane[0].bounds;
-    let mut reachable = scroll.bounds();
-    reachable.size.height += scroll.max_offset().height;
     if header_bounds.bottom() > viewport.top()
-        || viewport != scroll.bounds()
+        || viewport != scroll_bounds
         || !body[0]
             .style
             .as_ref()
             .is_some_and(|style| style.overflow.1 == "Scroll")
         || outer.is_empty()
-        || !outer.is_contained_within(&reachable.dilate(px(0.5)))
+        || !outer.is_contained_within(&content.dilate(px(0.5)))
     {
         return Err(format!(
-            "invalid settings layout: header={header_bounds:?} body={viewport:?} pane={outer:?} reachable={reachable:?}"
+            "invalid settings layout: header={header_bounds:?} body={viewport:?} pane={outer:?} content={content:?}"
         ));
+    }
+    if tab == SettingsTab::Models {
+        check_settings_accounts(body, content, accounts, expanded)?;
+        check_settings_button(pane, "settings-mobile-account-switch", outer)?;
+        check_settings_button(pane, "settings-mobile-account-management", outer)?;
+    } else {
+        check_settings_button(body, "settings-copy-info", content)?;
     }
     assert_observed_no_failover_controls("settings overlay", nodes, &[title])?;
     assert_observed_no_failover_controls("settings body", pane, required_texts)?;
@@ -1010,15 +1102,18 @@ fn measure_rendered_live_settings_pane(
         }
     });
     let outcome = (|| -> Result<(), String> {
+        let mut measured = 0;
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = ThemePalette::for_mode(mode);
-            for (tab, expected_cards) in [
-                (SettingsTab::Models, expected_models_cards),
-                (SettingsTab::General, GENERAL_SECTIONS.len()),
+            for (tab, expected_cards, expanded) in [
+                (SettingsTab::Models, expected_models_cards, false),
+                (SettingsTab::Models, expected_models_cards, true),
+                (SettingsTab::General, GENERAL_SECTIONS.len(), false),
             ] {
                 for width in [640.0_f32, 1020.0] {
                     let height = 800.0;
-                    let surface = format!("live settings pane {tab:?}/{mode:?}@{width}");
+                    let surface =
+                        format!("live settings pane {tab:?}/{mode:?}@{width} expanded={expanded}");
                     let probe_slot: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
                     pane.update(cx, |p, _| {
                         p.theme_mode = mode;
@@ -1028,6 +1123,9 @@ fn measure_rendered_live_settings_pane(
                         .update(cx, |app, cx| {
                             app.theme_mode = mode;
                             app.open_settings_overlay(Some(crate::SettingsPage::Native(tab)), cx);
+                            if expanded {
+                                app.provider_accounts_state.accounts_collapsed = false;
+                            }
                             app.render_settings_overlay(palette, width, height, window, cx)
                         })
                         .ok_or_else(|| format!("{surface}: missing settings overlay"))?;
@@ -1050,9 +1148,28 @@ fn measure_rendered_live_settings_pane(
                         cx,
                     );
                     let scroll = &app.read(cx).settings_scroll;
+                    let mut reachable = scroll.bounds();
+                    reachable.size.height += scroll.max_offset().height;
+                    let content = scroll
+                        .bounds_for_item(0)
+                        .ok_or_else(|| format!("{surface}: missing scroll content"))?;
+                    if content.is_empty()
+                        || !content.is_contained_within(&reachable.dilate(px(0.5)))
+                    {
+                        return Err(format!(
+                            "{surface}: content {content:?} outside {reachable:?}"
+                        ));
+                    }
                     #[cfg(feature = "gallery-observe")]
-                    let outer = measure_settings_detail(&window.observe_take(), tab, scroll)
-                        .map_err(|err| format!("{surface}: {err}"))?;
+                    let outer = measure_settings_detail(
+                        &window.observe_take(),
+                        tab,
+                        scroll.bounds(),
+                        content,
+                        &pump.accounts_state.accounts,
+                        expanded,
+                    )
+                    .map_err(|err| format!("{surface}: {err}"))?;
                     let probed = probe_slot.borrow();
                     let body_cards_count = probed
                         .iter()
@@ -1070,8 +1187,7 @@ fn measure_rendered_live_settings_pane(
                             ));
                         }
                         if bounds.is_empty()
-                            || bounds.left() < scroll.bounds().left() - px(0.5)
-                            || bounds.right() > scroll.bounds().right() + px(0.5)
+                            || !bounds.is_contained_within(&reachable.dilate(px(0.5)))
                         {
                             return Err(format!(
                                 "{surface}: collapsed or overflowing probe '{tag}': {bounds:?}"
@@ -1084,9 +1200,14 @@ fn measure_rendered_live_settings_pane(
                             ));
                         }
                     }
+                    measured += 1;
                 }
             }
         }
+        eprintln!(
+            "live settings pane: PASSED overlays={measured} accounts={}",
+            pump.accounts_state.accounts.len()
+        );
         Ok(())
     })();
 
