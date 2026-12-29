@@ -729,6 +729,19 @@ public struct RootView: View {
                 .zIndex(3)
             }
         }
+        .accessibilityHidden(router.isUsagePresented)
+        .background {
+            UsageSheetHostView(
+                router: router,
+                store: stores.usage,
+                connection: stores.connection,
+                isOnline: stores.networkReachability.isOnline,
+                hostLinkPhase: stores.hostLink.phase,
+                hostLinkName: hostLinkName,
+                hostLinkLastConfirmedAt: stores.hostLink.state.lastConfirmedAt,
+                onRetryConnection: retryHostLink
+            )
+        }
         .modifier(SidebarSheetsModifier(
             router: router,
             stores: stores,
@@ -1557,16 +1570,6 @@ public struct RootView: View {
                 }
             )
         }
-        UsageSheetHostView(
-            router: router,
-            store: stores.usage,
-            connection: stores.connection,
-            isOnline: stores.networkReachability.isOnline,
-            hostLinkPhase: stores.hostLink.phase,
-            hostLinkName: hostLinkName,
-            hostLinkLastConfirmedAt: stores.hostLink.state.lastConfirmedAt,
-            onRetryConnection: retryHostLink
-        )
     }
 
     private var currentHostProjectId: String? {
