@@ -11,6 +11,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { offlineActionErrorMessage } from "@/lib/offline-guard";
 import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
+import { useCompactionStatusStore } from "@/stores/compaction-status";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -58,6 +59,7 @@ function ledger(totals: Partial<UsageTotals>, billing: SessionUsage["billing"] =
 }
 
 afterEach(() => {
+  useCompactionStatusStore.getState().resetAll();
   useTranscriptsStore.setState({ byId: {} });
   vi.restoreAllMocks();
 });

@@ -59,6 +59,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
@@ -166,6 +167,7 @@ fun NaraLiveActivityScrollDock(
     canScrollToBottom: Boolean,
     onScrollToBottom: () -> Unit,
     modifier: Modifier = Modifier,
+    hasNewResponse: Boolean = false,
     keyboardVisible: Boolean = WindowInsets.ime.getBottom(LocalDensity.current) > 0,
 ) {
     val dockState = resolveNaraActivityDockState(
@@ -213,22 +215,39 @@ fun NaraLiveActivityScrollDock(
                     }
                     Box(
                         modifier = Modifier
-                            .size(NaraTouchMetrics.touchTarget)
-                            .shadow(elevation = AgentFlowSpacing.s1u, shape = CircleShape, clip = false)
-                            .clip(CircleShape)
-                            .background(tokens.s2, CircleShape)
-                            .border(AgentFlowBorder.hairline, tokens.line2, CircleShape)
+                            .heightIn(min = NaraTouchMetrics.touchTarget)
+                            .widthIn(min = NaraTouchMetrics.touchTarget)
+                            .shadow(elevation = AgentFlowSpacing.s1u, shape = RoundedCornerShape(AgentFlowRadius.pill), clip = false)
+                            .clip(RoundedCornerShape(AgentFlowRadius.pill))
+                            .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.pill))
+                            .border(AgentFlowBorder.hairline, tokens.line2, RoundedCornerShape(AgentFlowRadius.pill))
                             .clickable(role = Role.Button, onClick = onScrollToBottom)
-                            .semantics { contentDescription = "맨 아래로" }
+                            .padding(horizontal = if (hasNewResponse) AgentFlowSpacing.s3u else 0.dp)
+                            .semantics {
+                                contentDescription = if (hasNewResponse) "새 응답 · 맨 아래로" else "맨 아래로"
+                            }
                             .testTag("nara-scroll-to-bottom-btn"),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            imageVector = DsIcons.ChevronDown,
-                            contentDescription = null,
-                            tint = tokens.fg,
-                            modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                        ) {
+                            Icon(
+                                imageVector = DsIcons.ChevronDown,
+                                contentDescription = null,
+                                tint = tokens.fg,
+                                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                            )
+                            if (hasNewResponse) {
+                                Text(
+                                    text = "새 응답",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = tokens.fg,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
                 }
             }

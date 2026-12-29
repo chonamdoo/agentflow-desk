@@ -142,7 +142,9 @@ fun ChatScreenList(
     scrollToLatestSignal: Int = 0,
     focus: ChatFocus? = null,
     showScrollToEndPill: Boolean = true,
+    latestMessageKey: Any? = null,
     onScrollToEndStateChanged: ((visible: Boolean, scrollToEnd: () -> Unit) -> Unit)? = null,
+    onHasNewResponseChanged: ((Boolean) -> Unit)? = null,
     overlayContent: (@Composable BoxScope.(LazyListState, (Any) -> Int?, () -> Unit) -> Unit)? = null,
     content: LazyListScope.() -> Unit,
 ) {
@@ -177,10 +179,20 @@ fun ChatScreenList(
     }
     LaunchedEffect(conversationKey, scrollToLatestSignal) {
         if (scrollToLatestSignal <= 0) return@LaunchedEffect
+        scrollToEnd.clearNewResponse()
         follow.requestFollow()
         val last = state.layoutInfo.totalItemsCount - 1
         if (last >= 0) {
             state.scrollToItem(last)
+        }
+    }
+    var lastSeenMessageKey by remember(conversationKey) { mutableStateOf(latestMessageKey) }
+    LaunchedEffect(conversationKey, latestMessageKey) {
+        if (latestMessageKey != null && latestMessageKey != lastSeenMessageKey) {
+            lastSeenMessageKey = latestMessageKey
+            if (!follow.followLatest) {
+                scrollToEnd.markNewResponse()
+            }
         }
     }
     ChatFocusEffect(conversationKey, focus, state, follow)
@@ -199,8 +211,9 @@ fun ChatScreenList(
     LaunchedEffect(scrollToEnd, hasMessages, follow.followLatest) {
         scrollToEnd.setEnabled(hasMessages && !follow.followLatest)
     }
-    val scrollToEndAction = remember(follow, scope, state) {
+    val scrollToEndAction = remember(follow, scope, state, scrollToEnd) {
         {
+            scrollToEnd.clearNewResponse()
             follow.requestFollow()
             scope.launch { state.moveToEnd() }
             Unit
@@ -208,6 +221,9 @@ fun ChatScreenList(
     }
     LaunchedEffect(scrollToEnd.isShown, onScrollToEndStateChanged, scrollToEndAction) {
         onScrollToEndStateChanged?.invoke(scrollToEnd.isShown, scrollToEndAction)
+    }
+    LaunchedEffect(scrollToEnd.hasNewResponse, onHasNewResponseChanged) {
+        onHasNewResponseChanged?.invoke(scrollToEnd.hasNewResponse)
     }
     CompositionLocalProvider(LocalScrollToEndTracker provides scrollToEnd) {
         Box(
@@ -257,6 +273,7 @@ fun ChatScreenList(
             if (showScrollToEndPill) {
                 ScrollToEndPill(
                     visible = scrollToEnd.isShown,
+                    hasNewResponse = scrollToEnd.hasNewResponse,
                     onClick = scrollToEndAction,
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )

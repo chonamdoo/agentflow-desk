@@ -2596,6 +2596,20 @@ pub fn resolve_activity_pill_mode(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompactionPhase {
+    Busy,
+    Done,
+    Failed(String),
+    Interrupted(Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompactionStatusState {
+    request_seq: u64,
+    phase: CompactionPhase,
+}
+
 pub fn resolve_floating_dock_mode(
     has_activity: bool,
     can_scroll_to_bottom: bool,
@@ -2816,6 +2830,8 @@ pub struct ThreadPane {
     context_toggle_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     compact_pending_sessions: HashMap<String, u64>,
     compact_pending_seq: u64,
+    compact_status_sessions: HashMap<String, CompactionStatusState>,
+    compact_status_expanded: bool,
     pub compaction_policy_pending: bool,
     pub compaction_threshold_draft_percent: Option<u8>,
     compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
@@ -3163,6 +3179,8 @@ impl ThreadPane {
             context_toggle_bounds: Arc::new(Mutex::new(None)),
             compact_pending_sessions: HashMap::new(),
             compact_pending_seq: 0,
+            compact_status_sessions: HashMap::new(),
+            compact_status_expanded: false,
             compaction_policy_pending: false,
             compaction_threshold_draft_percent: None,
             compact_suggestion_dismissed_sessions: std::collections::VecDeque::new(),
@@ -4903,11 +4921,26 @@ impl ThreadPane {
 
     pub fn clear_all_compact_pending(&mut self) {
         self.compact_pending_sessions.clear();
+        for status in self.compact_status_sessions.values_mut() {
+            if matches!(status.phase, CompactionPhase::Busy) {
+                status.phase = CompactionPhase::Interrupted(None);
+            }
+        }
     }
 
     pub fn compact_pending_reason(&self) -> Option<&'static str> {
         self.is_compact_pending()
             .then_some(compact_pending_reason(self.display_lang))
+    }
+
+    pub fn can_retry_manual_compact(&self) -> bool {
+        !self.is_session_archived()
+            && !self.is_compact_pending()
+            && !self.is_turn_active()
+            && self.session_id.is_some()
+            && self.on_compact_session.is_some()
+            && self.send_connection().is_some()
+            && self.controls_ready()
     }
 
     pub fn trigger_manual_compact(&mut self, cx: &mut Context<Self>) {
@@ -4919,7 +4952,6 @@ impl ThreadPane {
             return false;
         }
         if self.is_compact_pending() {
-            self.error_message = Some(compact_pending_reason(self.display_lang).to_string());
             cx.notify();
             return false;
         }
@@ -4934,10 +4966,21 @@ impl ThreadPane {
         let Some(handler) = self.on_compact_session.clone() else {
             return false;
         };
+        if self.send_connection().is_none() || !self.controls_ready() {
+            return false;
+        }
         self.compact_pending_seq = self.compact_pending_seq.wrapping_add(1);
         let request_seq = self.compact_pending_seq;
         self.compact_pending_sessions
             .insert(session_id.clone(), request_seq);
+        self.compact_status_sessions.insert(
+            session_id.clone(),
+            CompactionStatusState {
+                request_seq,
+                phase: CompactionPhase::Busy,
+            },
+        );
+        self.compact_status_expanded = false;
         self.error_message = None;
         cx.notify();
         handler(session_id, request_seq);
@@ -4952,18 +4995,191 @@ impl ThreadPane {
         show_error: bool,
         cx: &mut Context<Self>,
     ) {
+        let _ = show_error;
         let matched = self.compact_pending_sessions.get(session_id).copied() == Some(request_seq);
         if matched {
             self.compact_pending_sessions.remove(session_id);
         }
-        if show_error
-            && matched
-            && self.session_id.as_deref() == Some(session_id)
-            && let Some(err) = error
-        {
-            self.error_message = Some(err);
+        let status_matches = self
+            .compact_status_sessions
+            .get(session_id)
+            .is_some_and(|s| s.request_seq == request_seq);
+        if status_matches || matched {
+            let phase = match error {
+                Some(err) => CompactionPhase::Failed(err),
+                None => CompactionPhase::Done,
+            };
+            self.compact_status_sessions.insert(
+                session_id.to_string(),
+                CompactionStatusState { request_seq, phase },
+            );
         }
         cx.notify();
+    }
+
+    fn render_compaction_status_bar(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let sid = self.session_id.as_deref()?;
+        let status = self.compact_status_sessions.get(sid)?;
+        let is_ko = matches!(
+            self.display_lang,
+            crate::ui_components::nara::NaraDisplayLang::Ko
+        );
+        let (icon_name, icon_color, label, error_detail, is_retryable) = match &status.phase {
+            CompactionPhase::Busy => (
+                IconName::Refresh,
+                palette.fg2,
+                if is_ko {
+                    "대화 압축 중"
+                } else {
+                    "Compacting conversation"
+                },
+                None,
+                false,
+            ),
+            CompactionPhase::Done => (
+                IconName::Check,
+                palette.done,
+                if is_ko {
+                    "대화 압축 완료"
+                } else {
+                    "Conversation compacted"
+                },
+                None,
+                false,
+            ),
+            CompactionPhase::Failed(err) => (
+                IconName::Alert,
+                palette.failed,
+                if is_ko {
+                    "대화를 압축하지 못했어요"
+                } else {
+                    "Couldn't compact the conversation"
+                },
+                (!err.trim().is_empty()).then_some(err.as_str()),
+                true,
+            ),
+            CompactionPhase::Interrupted(err) => (
+                IconName::Stop,
+                palette.fg3,
+                if is_ko {
+                    "대화 압축이 중단됐어요"
+                } else {
+                    "Compaction interrupted"
+                },
+                err.as_deref().filter(|s| !s.trim().is_empty()),
+                true,
+            ),
+        };
+        let can_retry = is_retryable && self.can_retry_manual_compact();
+        let detail_text = if is_ko {
+            "이전 대화를 요약해 다음 답변에 사용해요. 대화 기록과 작성 중인 글은 그대로 남아요."
+        } else {
+            "Older messages are summarized for the next reply. Your history and draft stay intact."
+        };
+        let expanded = self.compact_status_expanded;
+        let action_el = if is_retryable {
+            div()
+                .id("thread-compaction-retry")
+                .flex_shrink_0()
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .rounded(px(radius::PILL))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(if can_retry { palette.fg } else { palette.fg3 }))
+                .when(can_retry, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(rgba(palette.hov)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.can_retry_manual_compact() {
+                                this.trigger_manual_compact(cx);
+                            }
+                        }))
+                })
+                .when(!can_retry, |d| d.opacity(crate::theme::opacity::DISABLED))
+                .child(if is_ko { "다시 시도" } else { "Retry" })
+                .into_any_element()
+        } else {
+            div()
+                .id("thread-compaction-explain-toggle")
+                .flex_shrink_0()
+                .px(px(space::S1_5U))
+                .py(px(space::S1U))
+                .rounded(px(radius::PILL))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(palette.hov)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.compact_status_expanded = !this.compact_status_expanded;
+                    cx.notify();
+                }))
+                .child(icon_svg(
+                    if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    },
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(palette.fg3)),
+                ))
+                .into_any_element()
+        };
+        let mut bar = div()
+            .id("thread-compaction-status-bar")
+            .w_full()
+            .flex_shrink_0()
+            .px(px(space::S3U))
+            .pb(px(space::S1U))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(space::S0_5U))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(space::S2U))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(icon_svg(
+                        icon_name,
+                        component_size::ICON_SM,
+                        Hsla::from(rgb(icon_color)),
+                    ))
+                    .child(label)
+                    .child(action_el),
+            );
+        if is_retryable {
+            if let Some(err) = error_detail {
+                bar = bar.child(
+                    div()
+                        .max_w(px(crate::theme::modal_layout::LIMIT_SWITCH_MAX_WIDTH_PX))
+                        .px(px(space::S2U))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(err.to_string()),
+                );
+            }
+        } else if expanded {
+            bar = bar.child(
+                div()
+                    .id("thread-compaction-explain")
+                    .max_w(px(crate::theme::modal_layout::LIMIT_SWITCH_MAX_WIDTH_PX))
+                    .px(px(space::S2U))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(detail_text),
+            );
+        }
+        Some(bar.into_any_element())
     }
 
     fn context_popup(
@@ -6172,10 +6388,17 @@ impl ThreadPane {
                     .insert("floating-scroll-to-bottom-btn", Rc::clone(&scroll_click));
             }
             let gap_px = if has_activity { space::S2U } else { 0.0 };
+            let has_unread = self.unread_message_id.is_some();
+            let is_ko = matches!(
+                self.display_lang,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            );
             let btn = div()
                 .id("floating-scroll-to-bottom-btn")
                 .flex_shrink_0()
-                .size(px(space::S8U))
+                .h(px(space::S8U))
+                .when(!has_unread, |d| d.w(px(space::S8U)))
+                .when(has_unread, |d| d.px(px(space::S2_5U)).gap(px(space::S1U)))
                 .rounded_full()
                 .border_1()
                 .border_color(rgba(palette.border_subtle))
@@ -6191,7 +6414,17 @@ impl ThreadPane {
                     IconName::ChevronDown,
                     component_size::ICON_SM,
                     Hsla::from(rgb(palette.text_secondary)),
-                ));
+                ))
+                .when(has_unread, |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg))
+                            .child(if is_ko { "새 응답" } else { "New reply" }),
+                    )
+                });
             div()
                 .flex_shrink_0()
                 .h(px(space::S8U))
@@ -6205,9 +6438,12 @@ impl ThreadPane {
                     Animation::new(crate::theme::motion::DUR_2)
                         .with_easing(crate::theme::motion::spring_ease_out),
                     move |this, delta| {
-                        this.ml(px(gap_px * delta))
-                            .w(px(space::S8U * delta))
-                            .opacity(delta)
+                        let base = this.ml(px(gap_px * delta)).opacity(delta);
+                        if has_unread {
+                            base
+                        } else {
+                            base.w(px(space::S8U * delta))
+                        }
                     },
                 )
         });
@@ -13398,6 +13634,9 @@ impl Render for ThreadPane {
                 .as_ref()
                 .is_some_and(|card| card.subtask_count > 0);
         let floating_dock = self.render_floating_dock(palette, cx);
+        let compaction_bar = (!self.floating_dock_suppressed)
+            .then(|| self.render_compaction_status_bar(palette, cx))
+            .flatten();
         let (subagent_layout, mut root) = if show_starter_surface
             || !should_render_top_subagent_panel(
                 self.subtasks_sheet_open,
@@ -13406,9 +13645,11 @@ impl Render for ThreadPane {
             (
                 None,
                 if show_starter_surface {
-                    root.children(floating_dock)
+                    root.children(floating_dock).children(compaction_bar)
                 } else {
-                    root.child(body).children(floating_dock)
+                    root.child(body)
+                        .children(floating_dock)
+                        .children(compaction_bar)
                 },
             )
         } else if let Some(panel) = self.render_subagent_panel(palette, cx) {
@@ -13426,7 +13667,8 @@ impl Render for ThreadPane {
             let conversation = render_fill_column_clip()
                 .child(tasks)
                 .child(body)
-                .children(floating_dock);
+                .children(floating_dock)
+                .children(compaction_bar);
             let actions = div()
                 .id("thread-subagent-actions")
                 .block()
@@ -13437,7 +13679,12 @@ impl Render for ThreadPane {
                 .overflow_y_scroll();
             (Some((root, conversation)), actions)
         } else {
-            (None, root.child(body).children(floating_dock))
+            (
+                None,
+                root.child(body)
+                    .children(floating_dock)
+                    .children(compaction_bar),
+            )
         };
         if let Some(mut working_card) = working_card {
             let captured_provider = self.relogin_provider_id();
@@ -13824,31 +14071,13 @@ impl Render for ThreadPane {
             Some(cx.listener(|this, _, _, cx| this.open_attachment_picker(cx))),
         );
         let unavailable = !self.model_picker.selection_available();
-        let compact_pending_note = self.compact_pending_reason();
-        if unavailable || compact_pending_note.is_some() {
+        if unavailable {
             let warnings = layout
                 .extras(true)
                 .px(px(crate::theme::composer_layout::TEXT_INSET))
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg2))
-                .when(unavailable, |d| {
-                    d.child(crate::model_picker::RESELECT_MODEL_KO)
-                })
-                .when_some(compact_pending_note, |d, note| {
-                    d.child(
-                        div()
-                            .id("thread-compact-pending-notice")
-                            .flex_shrink_0()
-                            .px(px(space::S2U))
-                            .py(px(space::S0_5U))
-                            .rounded(px(radius::PILL))
-                            .bg(rgb(palette.s2))
-                            .text_size(px(type_scale::XS2))
-                            .line_height(px(type_scale::LH_XS2))
-                            .text_color(rgb(palette.fg2))
-                            .child(note),
-                    )
-                });
+                .child(crate::model_picker::RESELECT_MODEL_KO);
             notices.push(warnings.into_any_element());
         }
         let turn_hint = composer_turn_hint(

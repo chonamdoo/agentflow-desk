@@ -9,6 +9,7 @@ final class ScrollToEndTracker {
     static let minimumViewportHeight: CGFloat = 160
 
     private(set) var isShown = false
+    private(set) var hasNewResponse = false
     @ObservationIgnored var jump: (@MainActor () -> Void)?
     @ObservationIgnored private var isEnabled = true
     @ObservationIgnored private var isAwayFromEnd = false
@@ -22,8 +23,19 @@ final class ScrollToEndTracker {
             isAwayFromEnd = true
         } else if distanceFromEnd <= Self.hideDistance {
             isAwayFromEnd = false
+            if hasNewResponse { hasNewResponse = false }
         }
         refresh()
+    }
+
+    func markNewResponse() {
+        guard isAwayFromEnd, !hasNewResponse else { return }
+        hasNewResponse = true
+    }
+
+    func clearNewResponse() {
+        guard hasNewResponse else { return }
+        hasNewResponse = false
     }
 
     func pillMoved(to frame: CGRect) {
@@ -47,6 +59,7 @@ final class ScrollToEndTracker {
 
     func reset() {
         isAwayFromEnd = false
+        hasNewResponse = false
         viewportHeight = 0
         refresh()
     }
@@ -78,13 +91,14 @@ struct ScrollToEndPill: View {
             .overlay {
                 if tracker.isShown {
                     Button {
+                        tracker.clearNewResponse()
                         tracker.jump?()
                     } label: {
                         face
                     }
                     .buttonStyle(TactilePillButtonStyle())
                     .fixedSize()
-                    .accessibilityLabel(NaraCopy.scrollToEnd)
+                    .accessibilityLabel(tracker.hasNewResponse ? "새 응답 · \(NaraCopy.scrollToEnd)" : NaraCopy.scrollToEnd)
                     .accessibilityIdentifier(Self.accessibilityId)
                     .transition(.opacity)
                 }
@@ -98,25 +112,37 @@ struct ScrollToEndPill: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
         let lift = AgentFlowElevation.lift2
-        return Image(systemName: "chevron.down")
+        let icon = Image(systemName: "chevron.down")
             .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
             .foregroundStyle(palette.fg)
-            .frame(width: Self.height, height: Self.height)
-            .background(
-                Circle().fill(
-                    palette.lift.shadow(
-                        .drop(
-                            color: lift.shadowColor(isDark: isDark),
-                            radius: lift.shadowRadius(isDark: isDark),
-                            x: 0,
-                            y: lift.shadowY()
-                        )
+        let shape = Capsule()
+        return HStack(spacing: AgentFlowSpace.u1) {
+            icon
+            if tracker.hasNewResponse {
+                Text("새 응답")
+                    .font(AgentFlowFont.xxs)
+                    .fontWeight(.medium)
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, tracker.hasNewResponse ? AgentFlowSpace.u3 : 0)
+        .frame(minWidth: Self.height, minHeight: Self.height)
+        .background(
+            shape.fill(
+                palette.lift.shadow(
+                    .drop(
+                        color: lift.shadowColor(isDark: isDark),
+                        radius: lift.shadowRadius(isDark: isDark),
+                        x: 0,
+                        y: lift.shadowY()
                     )
                 )
             )
-            .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-            .frame(minWidth: AgentFlowLayout.controlMinHeight, minHeight: AgentFlowLayout.controlMinHeight)
-            .contentShape(Circle())
+        )
+        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+        .frame(minWidth: AgentFlowLayout.controlMinHeight, minHeight: AgentFlowLayout.controlMinHeight)
+        .contentShape(shape)
     }
 }
 

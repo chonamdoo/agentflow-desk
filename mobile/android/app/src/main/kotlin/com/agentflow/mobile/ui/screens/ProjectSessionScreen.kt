@@ -65,6 +65,8 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraAgentRowItem
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAgentsSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlert
 import com.agentflow.mobile.core.designsystem.components.nara.NaraAlertSpec
+import com.agentflow.mobile.core.designsystem.components.nara.NaraCompactionPhase
+import com.agentflow.mobile.core.designsystem.components.nara.NaraCompactionStatusBar
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHead
 import com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction
 import com.agentflow.mobile.core.designsystem.components.nara.NaraLayoutTier
@@ -84,6 +86,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNo
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRun
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
+import com.agentflow.mobile.core.model.CompactCommand
 import com.agentflow.mobile.core.designsystem.components.nara.LocalTurnJumpBookmarkStore
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTurnJumpRail
 import com.agentflow.mobile.core.designsystem.components.nara.extractSessionTurnJumpItems
@@ -255,6 +258,7 @@ fun ProjectSessionScreen(
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
     compactAction: (@Composable () -> Unit)? = null,
     compactActionNotices: (@Composable () -> Unit)? = null,
+    onRetryCompact: (() -> Unit)? = null,
     toolApprovalsSlot: (@Composable () -> Unit)? = null,
     swarmPlanSlot: (@Composable () -> Unit)? = null,
     parityState: SessionParityUiState = SessionParityUiState(),
@@ -499,6 +503,7 @@ fun ProjectSessionScreen(
     var subagentSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     var infoSheetOpen by rememberSaveable(state.sessionId) { mutableStateOf(false) }
     var canScrollToBottom by remember(state.sessionId) { mutableStateOf(false) }
+    var hasNewResponse by remember(state.sessionId) { mutableStateOf(false) }
     var scrollToBottomAction by remember(state.sessionId) { mutableStateOf<(() -> Unit)?>(null) }
     LaunchedEffect(state.subagents.items.isEmpty()) {
         if (state.subagents.items.isEmpty()) {
@@ -653,9 +658,13 @@ fun ProjectSessionScreen(
                 AgentFlowSpacing.s6u
             },
             showScrollToEndPill = false,
+            latestMessageKey = state.messages.lastOrNull()?.messageId,
             onScrollToEndStateChanged = { visible, action ->
                 canScrollToBottom = visible
                 scrollToBottomAction = action
+            },
+            onHasNewResponseChanged = { hasNew ->
+                hasNewResponse = hasNew
             },
             modifier = Modifier.fillMaxSize(),
             focus = searchHitFocus(
@@ -991,6 +1000,7 @@ fun ProjectSessionScreen(
             totalAgents = overlayTotalAgents,
             onOpenAgents = { subagentSheetOpen = true },
             canScrollToBottom = canScrollToBottom,
+            hasNewResponse = hasNewResponse,
             onScrollToBottom = { scrollToBottomAction?.invoke() },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -999,6 +1009,40 @@ fun ProjectSessionScreen(
                     vertical = AgentFlowSpacing.s2u,
                 ),
         )
+        }
+        val sameParitySession = parityState.sessionId == state.sessionId
+        val activeCompactionNotice = state.composerNotice?.takeIf {
+            it == CompactCommand.PENDING_NOTICE ||
+                it == CompactCommand.REQUESTED_NOTICE ||
+                it == CompactCommand.FAILED_NOTICE
+        }
+        val compactionPhase = when {
+            (sameParitySession && parityState.isCompacting) || activeCompactionNotice == CompactCommand.PENDING_NOTICE ->
+                NaraCompactionPhase.BUSY
+            (sameParitySession && parityState.compactError != null) || activeCompactionNotice == CompactCommand.FAILED_NOTICE ->
+                NaraCompactionPhase.FAILED
+            (sameParitySession && parityState.lastCompactReceipt != null) || activeCompactionNotice == CompactCommand.REQUESTED_NOTICE ->
+                NaraCompactionPhase.DONE
+            else -> NaraCompactionPhase.IDLE
+        }
+        if (compactionPhase != NaraCompactionPhase.IDLE) {
+            val canRetryCompact = !effectiveOffline &&
+                canSendRole &&
+                session?.isArchived != true &&
+                !isTurnActive &&
+                !(sameParitySession && parityState.isCompacting) &&
+                onRetryCompact != null
+            NaraCompactionStatusBar(
+                phase = compactionPhase,
+                errorMessage = parityState.compactError.takeIf { sameParitySession },
+                canRetry = canRetryCompact,
+                retryBlockedReason = when {
+                    effectiveOffline -> "연결이 끊겨 지금은 다시 시도할 수 없어요."
+                    !canSendRole -> "보기 전용 연결에서는 다시 시도할 수 없어요."
+                    else -> null
+                },
+                onRetry = onRetryCompact,
+            )
         }
         if (parityState.answerMenuNotice != null || parityState.answerMenuError != null) {
             Column(
@@ -1314,7 +1358,7 @@ fun ProjectSessionScreen(
                         )
                     }
                 }
-                state.composerNotice != null -> {
+                state.composerNotice != null && activeCompactionNotice == null -> {
                     {
                         NoticeBox(
                             title = "문맥 압축",

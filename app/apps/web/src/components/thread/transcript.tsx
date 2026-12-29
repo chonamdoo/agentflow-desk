@@ -72,6 +72,7 @@ export function Transcript({
   scrollToBottomSignal,
   hideScrollToEnd = false,
   onAwayFromEndChange,
+  onHasNewResponseChange,
   scrollToEndRef,
   dockedQuestionRequestId,
   closedQuestionRequestIds,
@@ -93,6 +94,7 @@ export function Transcript({
   scrollToBottomSignal?: number;
   hideScrollToEnd?: boolean;
   onAwayFromEndChange?: (away: boolean) => void;
+  onHasNewResponseChange?: (hasNew: boolean) => void;
   scrollToEndRef?: MutableRefObject<(() => void) | null>;
   dockedQuestionRequestId?: string | null;
   closedQuestionRequestIds?: ReadonlySet<string>;
@@ -137,13 +139,19 @@ export function Transcript({
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
   const [contentEl, setContentEl] = useState<HTMLDivElement | null>(null);
   const [awayFromEnd, setAwayFromEnd] = useState(false);
+  const [hasNewResponse, setHasNewResponse] = useState(false);
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [jumpTurnId, setJumpTurnId] = useState<string | null>(null);
   const [railHighlightKey, setRailHighlightKey] = useState<string | null>(null);
   const [railAnnouncement, setRailAnnouncement] = useState("");
   const onAwayFromEndChangeRef = useRef(onAwayFromEndChange);
   onAwayFromEndChangeRef.current = onAwayFromEndChange;
+  const onHasNewResponseChangeRef = useRef(onHasNewResponseChange);
+  onHasNewResponseChangeRef.current = onHasNewResponseChange;
   const stick = useRef(true);
+  const lastSeenThreadRef = useRef<string | null>(null);
+  const lastSeenRowCountRef = useRef(0);
+  const lastSeenTailKeyRef = useRef<string | null>(null);
   const suppressAutoloadRef = useRef(false);
   const railRafRef = useRef<number | null>(null);
   const railAlignRafRef = useRef<number | null>(null);
@@ -359,19 +367,43 @@ export function Transcript({
     earlier.load();
   };
 
-  // Follow new content while pinned.
+  const updateHasNewResponse = useCallback((next: boolean) => {
+    setHasNewResponse((prev) => {
+      if (prev === next) return prev;
+      onHasNewResponseChangeRef.current?.(next);
+      return next;
+    });
+  }, []);
+
   const total = virtualizer.getTotalSize();
   useEffect(() => {
+    const tailKey = rows.at(-1)?.key ?? null;
+    if (lastSeenThreadRef.current !== threadKey) {
+      lastSeenThreadRef.current = threadKey;
+      lastSeenRowCountRef.current = rows.length;
+      lastSeenTailKeyRef.current = tailKey;
+      updateHasNewResponse(false);
+    } else {
+      const grew =
+        rows.length > lastSeenRowCountRef.current ||
+        (tailKey !== null && tailKey !== lastSeenTailKeyRef.current);
+      lastSeenRowCountRef.current = rows.length;
+      lastSeenTailKeyRef.current = tailKey;
+      if (grew && !stick.current) {
+        updateHasNewResponse(true);
+      }
+    }
     if (stick.current && total > 0) {
       const el = scrollRef.current;
       if (el) scrollElementToBottom(el);
     }
-  }, [total]);
+  }, [rows, threadKey, total, updateHasNewResponse]);
 
   useEffect(() => {
     if (!scrollToBottomSignal) return;
     cancelPendingRailAlign();
     stick.current = true;
+    updateHasNewResponse(false);
     setFocus(null);
     setRailHighlightKey(null);
     if (railHighlightTimerRef.current !== null) {
@@ -396,6 +428,7 @@ export function Transcript({
     }
     cancelPendingRailAlign();
     stick.current = true;
+    updateHasNewResponse(false);
     suppressAutoloadRef.current = false;
     setJumpTurnId(null);
     setRailHighlightKey(null);
@@ -405,7 +438,7 @@ export function Transcript({
     }
     jumpToEnd(el, (behavior) => scrollElementToBottom(el, behavior));
     scheduleActiveTurnSync();
-  }, [cancelPendingRailAlign, scheduleActiveTurnSync]);
+  }, [cancelPendingRailAlign, scheduleActiveTurnSync, updateHasNewResponse]);
   const scrollToMessage = useCallback(
     (item: TurnRailItem) => {
       const indexByKey = rowsRef.current.findIndex((r) => r.key === item.rowKey);
@@ -465,8 +498,11 @@ export function Transcript({
         className="min-h-0 flex-1 overflow-y-auto scroll-thin [scrollbar-gutter:stable]"
         onScroll={(e) => {
           const el = e.currentTarget;
-          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-          if (stick.current) suppressAutoloadRef.current = false;
+          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
+          if (stick.current) {
+            suppressAutoloadRef.current = false;
+            updateHasNewResponse(false);
+          }
           scheduleActiveTurnSync();
           // Not while a search hit is being centred: it may sit near the top.
           if (el.scrollTop < LOAD_EARLIER_PX && !focus && !suppressAutoloadRef.current) {
@@ -577,6 +613,7 @@ export function Transcript({
       {!onAwayFromEndChange && (
         <ScrollToEndPill
           visible={awayFromEnd && !hideScrollToEnd}
+          hasNewResponse={hasNewResponse}
           testId="transcript-latest-btn"
           className="bottom-2"
           onSelect={handleJumpToEnd}

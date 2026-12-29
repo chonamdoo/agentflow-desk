@@ -1,13 +1,18 @@
 import type { ProviderInfo, Session, UiLanguage } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { toast } from "sonner";
 import { usageKeys } from "@/components/usage/api";
+import { useCompactionStatusStore } from "@/stores/compaction-status";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useClient } from "./api";
 import { ApiRequestError } from "./api/http";
 import { type MessageKey, type MessageParams, t, translate, useI18n } from "./i18n";
-import { offlineActionErrorMessage, useClientDisconnected } from "./offline-guard";
+import {
+  createOfflineApiError,
+  isClientDisconnected,
+  offlineActionErrorMessage,
+  useClientDisconnected,
+} from "./offline-guard";
 import { useSnapshotData } from "./queries";
 import { checksRunning } from "./transcript/checks";
 import { VIEW_ONLY_CHANGE_REASON } from "./view-only";
@@ -114,24 +119,39 @@ export function useCompactSession(session: Session) {
     const threadId = transcript?.rootThreadId ?? session.rootThreadId;
     return Boolean(transcript && threadId && checksRunning(transcript, threadId));
   });
+  const compactEntry = useCompactionStatusStore((s) => s.bySession[session.id]);
   const compact = useMutation({
-    mutationFn: () => client.compactSession(session.id),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: usageKeys.session(session.id) });
-      toast(isKo ? "문맥 압축을 요청했습니다" : "Compaction requested");
+    mutationFn: async (focus?: string | null) => {
+      if (useConnectionStore.getState().viewOnly || isClientDisconnected()) {
+        throw createOfflineApiError(isKo ? "ko" : "en");
+      }
+      const targetSessionId = session.id;
+      const requestSeq = useCompactionStatusStore.getState().begin(targetSessionId, focus ?? null);
+      try {
+        if (focus) {
+          await client.compactSession(targetSessionId, { focus });
+        } else {
+          await client.compactSession(targetSessionId);
+        }
+        useCompactionStatusStore.getState().succeed(targetSessionId, requestSeq);
+        return targetSessionId;
+      } catch (error) {
+        useCompactionStatusStore.getState().fail(targetSessionId, requestSeq, message(error));
+        throw error;
+      }
     },
-    onError: (error) =>
-      toast.error(isKo ? "문맥 압축을 요청하지 못했습니다" : "Couldn't compact the session", {
-        description: message(error),
-      }),
+    onSuccess: (targetSessionId) => {
+      void queryClient.invalidateQueries({ queryKey: usageKeys.session(targetSessionId) });
+    },
   });
+  const pending = compact.isPending || compactEntry?.phase === "busy";
   const supported = compactSupported(session, provider);
   const blocked = supported
     ? viewOnly
       ? VIEW_ONLY_CHANGE_REASON
       : disconnected
         ? offlineActionErrorMessage(lang)
-        : compact.isPending
+        : pending
           ? isKo
             ? "압축 요청 중…"
             : "Requesting compaction…"
@@ -140,9 +160,11 @@ export function useCompactSession(session: Session) {
   return {
     supported,
     blocked,
-    pending: compact.isPending,
-    compact: () => {
-      if (blocked === null) compact.mutate();
+    pending,
+    compact: (focus?: string | null) => {
+      if (blocked === null && !isClientDisconnected() && !useConnectionStore.getState().viewOnly) {
+        compact.mutate(focus ?? null);
+      }
     },
   };
 }

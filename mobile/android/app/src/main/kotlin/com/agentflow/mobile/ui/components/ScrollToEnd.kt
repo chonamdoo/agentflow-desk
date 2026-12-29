@@ -14,10 +14,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -44,6 +47,7 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDuration
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import kotlinx.coroutines.currentCoroutineContext
@@ -66,6 +70,9 @@ internal class ScrollToEndTracker(
     var isShown by mutableStateOf(false)
         private set
 
+    var hasNewResponse by mutableStateOf(false)
+        private set
+
     private var awayFromEnd = false
     private var enabled = false
     private var viewport = Rect.Zero
@@ -73,8 +80,19 @@ internal class ScrollToEndTracker(
 
     fun scrolled(distanceFromEnd: Float) {
         if (distanceFromEnd >= revealDistance) awayFromEnd = true
-        if (distanceFromEnd <= hideDistance) awayFromEnd = false
+        if (distanceFromEnd <= hideDistance) {
+            awayFromEnd = false
+            hasNewResponse = false
+        }
         refresh()
+    }
+
+    fun markNewResponse() {
+        if (awayFromEnd) hasNewResponse = true
+    }
+
+    fun clearNewResponse() {
+        hasNewResponse = false
     }
 
     fun setEnabled(next: Boolean) {
@@ -152,9 +170,15 @@ internal suspend fun LazyListState.moveToEnd() {
 }
 
 @Composable
-internal fun ScrollToEndPill(visible: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+internal fun ScrollToEndPill(
+    visible: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    hasNewResponse: Boolean = false,
+) {
     val tokens = AgentFlowTokens.colors
     val surface = if (tokens.isDark) tokens.s2 else tokens.s1
+    val shape = RoundedCornerShape(AgentFlowRadius.pill)
     AnimatedVisibility(
         visible = visible,
         enter = fadeIn(tween(AgentFlowDuration.dur2Ms)),
@@ -163,27 +187,44 @@ internal fun ScrollToEndPill(visible: Boolean, onClick: () -> Unit, modifier: Mo
     ) {
         Box(
             modifier = Modifier
-                .size(NaraTouchMetrics.touchTarget)
-                .shadow(elevation = AgentFlowSpacing.s1u, shape = CircleShape, clip = false)
-                .clip(CircleShape)
-                .background(surface, CircleShape)
-                .border(AgentFlowBorder.hairline, tokens.line2, CircleShape)
+                .heightIn(min = NaraTouchMetrics.touchTarget)
+                .widthIn(min = NaraTouchMetrics.touchTarget)
+                .shadow(elevation = AgentFlowSpacing.s1u, shape = shape, clip = false)
+                .clip(shape)
+                .background(surface, shape)
+                .border(AgentFlowBorder.hairline, tokens.line2, shape)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     role = Role.Button,
                     onClick = onClick,
                 )
-                .semantics { contentDescription = "맨 아래로" }
+                .padding(horizontal = if (hasNewResponse) AgentFlowSpacing.s3u else 0.dp)
+                .semantics {
+                    contentDescription = if (hasNewResponse) "새 응답 · 맨 아래로" else "맨 아래로"
+                }
                 .testTag("scroll-to-end"),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = DsIcons.ChevronDown,
-                contentDescription = null,
-                tint = tokens.fg,
-                modifier = Modifier.size(AgentFlowComponentSize.iconMd),
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            ) {
+                Icon(
+                    imageVector = DsIcons.ChevronDown,
+                    contentDescription = null,
+                    tint = tokens.fg,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
+                if (hasNewResponse) {
+                    Text(
+                        text = "새 응답",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
     }
 }

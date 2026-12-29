@@ -2014,6 +2014,12 @@ export function BotWorkspace({
   const botRunFormRef = useRef<HTMLFormElement>(null);
   const botScrollStickRef = useRef(true);
   const [botAwayFromEnd, setBotAwayFromEnd] = useState(false);
+  const [botHasNewResponse, setBotHasNewResponse] = useState(false);
+  const lastBotSeenRef = useRef<{ key: string; count: number; tailId: string | undefined }>({
+    key: "",
+    count: 0,
+    tailId: undefined,
+  });
   const [botScrollEl, setBotScrollEl] = useState<HTMLElement | null>(null);
   const [botContentEl, setBotContentEl] = useState<HTMLElement | null>(null);
   const [botRailState, setBotRailState] = useState<{
@@ -4631,6 +4637,9 @@ export function BotWorkspace({
           )) - scrollEl.scrollTop;
     const onScroll = () => {
       botScrollStickRef.current = Math.abs(distanceToEnd()) < 48;
+      if (botScrollStickRef.current) {
+        setBotHasNewResponse(false);
+      }
       if (botRailRafRef.current !== null) return;
       botRailRafRef.current = requestAnimationFrame(() => {
         botRailRafRef.current = null;
@@ -4693,6 +4702,7 @@ export function BotWorkspace({
       setBotScrollEl(null);
       setBotContentEl(null);
       setBotAwayFromEnd(false);
+      setBotHasNewResponse(false);
     };
   }, [activeBot?.botId, activeBotConversationId, activeRoom?.roomId, selectedView, setActiveBotTurnId]);
 
@@ -4706,6 +4716,19 @@ export function BotWorkspace({
   const liveProgressLabel = liveBotProgress?.label;
 
   useEffect(() => {
+    const scopeKey = `${selectedView}:${activeBot?.botId ?? ""}:${activeBotConversationId ?? ""}:${activeRoom?.roomId ?? ""}`;
+    const tailId = streamingMessageId ?? lastMessageId;
+    const prev = lastBotSeenRef.current;
+    if (prev.key !== scopeKey) {
+      lastBotSeenRef.current = { key: scopeKey, count: messageCount, tailId };
+      setBotHasNewResponse(false);
+    } else {
+      const grew = messageCount > prev.count || (tailId !== undefined && tailId !== prev.tailId);
+      lastBotSeenRef.current = { key: scopeKey, count: messageCount, tailId };
+      if (grew && !botScrollStickRef.current) {
+        setBotHasNewResponse(true);
+      }
+    }
     if (!botScrollStickRef.current) return;
     if (
       messageCount ||
@@ -4721,6 +4744,10 @@ export function BotWorkspace({
       scrollBotChatToBottom();
     }
   }, [
+    activeBot?.botId,
+    activeBotConversationId,
+    activeRoom?.roomId,
+    selectedView,
     messageCount,
     runCount,
     lastMessageId,
@@ -6323,6 +6350,7 @@ export function BotWorkspace({
       >
         <ScrollToEndPill
           visible={botAwayFromEnd}
+          hasNewResponse={botHasNewResponse}
           testId="bot-chat-latest-btn"
           className="bottom-full mb-2"
           onSelect={() => {
@@ -6330,6 +6358,7 @@ export function BotWorkspace({
             const scrollEl = listEl && botChatScroller(listEl);
             if (!scrollEl) return;
             botScrollStickRef.current = true;
+            setBotHasNewResponse(false);
             jumpToEnd(scrollEl, scrollBotChatToBottom);
           }}
         />

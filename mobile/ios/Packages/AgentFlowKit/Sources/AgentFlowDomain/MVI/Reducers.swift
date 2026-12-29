@@ -3193,6 +3193,24 @@ public enum SessionClientMessageIdPolicy {
     }
 }
 
+public enum SessionCompactionPhase: Sendable, Equatable {
+    case idle
+    case busy(sendToken: Int)
+    case done
+    case failed(message: String?)
+    case interrupted(message: String?)
+}
+
+public struct SessionCompactionStatus: Sendable, Equatable {
+    public var phase: SessionCompactionPhase
+    public var focus: String?
+
+    public init(phase: SessionCompactionPhase, focus: String? = nil) {
+        self.phase = phase
+        self.focus = focus
+    }
+}
+
 public struct ProjectSessionState: Sendable, Equatable {
     public static let maxAwaitingReplyIdlePolls = 4
 
@@ -3213,6 +3231,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var questionDrafts: [String: SessionQuestionDraft]
     public var questionPhases: [String: SessionQuestionPhase]
     public var compactedSessionId: String? = nil
+    public var compactionStatusBySessionId: [String: SessionCompactionStatus] = [:]
     public var followups: SessionFollowups? = nil
     public var dismissedFollowupItemId: String? = nil
     public var followupIndex: Int = 0
@@ -3514,6 +3533,8 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case submitChoice(String)
     case messageSent(sessionId: String, sentText: String, sendToken: Int)
     case compactSucceeded(sessionId: String, sendToken: Int)
+    case compactFailed(sessionId: String, message: String, sendToken: Int)
+    case retryCompaction
     case messageMoved(sessionId: String, destination: String, sentText: String, sendToken: Int)
     case sendFailed(
         sessionId: String,
@@ -4550,6 +4571,14 @@ public struct ProjectSessionReducer: MviReducer {
 
         case .compactSucceeded(let compactedSessionId, let sendToken):
             _ = Self.reconcileSubmittedSessionDraft(in: &next, sessionId: compactedSessionId, sendToken: sendToken)
+            if case .busy(let pendingToken) = next.compactionStatusBySessionId[compactedSessionId]?.phase,
+               pendingToken == sendToken {
+                let focus = next.compactionStatusBySessionId[compactedSessionId]?.focus
+                next.compactionStatusBySessionId[compactedSessionId] = SessionCompactionStatus(
+                    phase: .done,
+                    focus: focus
+                )
+            }
             guard next.sessionId == compactedSessionId, next.activeSendToken == sendToken else {
                 return ReduceResult(state: next)
             }
@@ -4560,6 +4589,59 @@ public struct ProjectSessionReducer: MviReducer {
             next.loadGeneration += 1
             next.isFetching = true
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: compactedSessionId, generation: next.loadGeneration)])
+
+        case .compactFailed(let failedSessionId, let message, let sendToken):
+            Self.clearPendingSessionSubmission(in: &next, sessionId: failedSessionId, sendToken: sendToken)
+            if case .busy(let pendingToken) = next.compactionStatusBySessionId[failedSessionId]?.phase,
+               pendingToken == sendToken {
+                let focus = next.compactionStatusBySessionId[failedSessionId]?.focus
+                next.compactionStatusBySessionId[failedSessionId] = SessionCompactionStatus(
+                    phase: .failed(message: message),
+                    focus: focus
+                )
+            }
+            guard next.sessionId == failedSessionId, next.activeSendToken == sendToken else {
+                return ReduceResult(state: next)
+            }
+            next.activeSendToken = nil
+            next.activeSendIsChoice = false
+            next.activeSendDefaultReset = false
+            next.activeSendModel = nil
+            next.isSending = false
+            next.sendingAttachmentCount = 0
+            return ReduceResult(state: next)
+
+        case .retryCompaction:
+            guard !next.sessionId.isEmpty,
+                  !next.isOffline,
+                  !next.accessState.isUnavailable,
+                  !next.isSendBusy else {
+                return ReduceResult(state: next)
+            }
+            let current = next.compactionStatusBySessionId[next.sessionId]
+            switch current?.phase {
+            case .failed, .interrupted:
+                break
+            default:
+                return ReduceResult(state: next)
+            }
+            next.nextSendToken += 1
+            let token = next.nextSendToken
+            next.activeSendToken = token
+            next.activeSendIsChoice = false
+            next.activeSendDefaultReset = false
+            next.activeSendModel = nil
+            next.isSending = true
+            next.sendingAttachmentCount = 0
+            next.errorMessage = nil
+            next.compactionStatusBySessionId[next.sessionId] = SessionCompactionStatus(
+                phase: .busy(sendToken: token),
+                focus: current?.focus
+            )
+            return ReduceResult(
+                state: next,
+                effects: [.compactSession(sessionId: next.sessionId, focus: current?.focus, sendToken: token)]
+            )
 
         case .sendFailed(let failedSessionId, let message, let sendToken, let refusal, let recallRefusal, let preserveClientMessageId):
             Self.clearPendingSessionSubmission(in: &next, sessionId: failedSessionId, sendToken: sendToken)
@@ -4922,6 +5004,10 @@ public struct ProjectSessionReducer: MviReducer {
                     sentDefaultReset: false,
                     sentModel: nil
                 )
+            )
+            next.compactionStatusBySessionId[next.sessionId] = SessionCompactionStatus(
+                phase: .busy(sendToken: token),
+                focus: command.focus
             )
             return ReduceResult(state: next, effects: [.compactSession(sessionId: next.sessionId, focus: command.focus, sendToken: token)])
         }

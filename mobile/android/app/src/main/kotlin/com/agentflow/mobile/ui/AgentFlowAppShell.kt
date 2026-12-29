@@ -1937,9 +1937,16 @@ fun AgentFlowAppShell(
                                 SessionCompactNotices(
                                     enabled = canMutateSession && projectSessionState.session != null,
                                     blockedReason = sessionActionBlockedReason,
-                                    noticeMessage = sessionParityState.noticeMessage,
-                                    errorMessage = sessionParityState.compactError,
+                                    noticeMessage = null,
+                                    errorMessage = null,
                                 )
+                            },
+                            onRetryCompact = {
+                                if (canMutateSession && !sessionOffline && projectSessionState.session != null) {
+                                    sessionParityViewModel.compactSession {
+                                        projectSessionViewModel.refresh()
+                                    }
+                                }
                             },
                             swarmPlanSlot = if (
                                 pmSessionProjectId != null &&
