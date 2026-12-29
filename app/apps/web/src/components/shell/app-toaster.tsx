@@ -9,7 +9,8 @@ export function AppToaster() {
   return (
     <Toaster
       position={layout.position}
-      visibleToasts={3}
+      visibleToasts={layout.compactTop ? 1 : 3}
+      expand={false}
       className={layout.compactTop ? "toaster group toaster-compact-top" : "toaster group"}
       offset={layout.offset}
       mobileOffset={layout.mobileOffset}

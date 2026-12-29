@@ -40,9 +40,7 @@ interface UiState {
   sidebarFilterPending: boolean;
   /** Where the composer on screen is (toasts are lifted clear of it), or null without one. */
   composerBounds: ComposerBounds | null;
-  /** Where the docked question card on screen is, or null without one. */
   questionBounds: ComposerBounds | null;
-  /** Currently rendered respond question card, used to suppress only its duplicate toast. */
   visibleQuestion: VisibleQuestion | null;
   setPaletteOpen: (open: boolean, returnFocusTarget?: HTMLElement | null) => void;
   clearPaletteReturnFocus: () => void;

@@ -94,6 +94,23 @@ describe("toast placement around the composer", () => {
     };
     expect(toasterLayout(c, q)).toEqual({ position: "bottom-right", compactTop: false });
   });
+
+  it("never skips mobileOffset via beside branch at or below 600px width", () => {
+    const c = composer([400, 800], { left: 380, right: 396, height: 100 });
+    const q: ComposerBounds = {
+      top: 400,
+      left: 380,
+      right: 396,
+      viewportWidth: 400,
+      viewportHeight: 800,
+    };
+    expect(toasterLayout(c, q)).toEqual({
+      position: "bottom-right",
+      compactTop: false,
+      mobileOffset: { bottom: 408 },
+      offset: { bottom: 408 },
+    });
+  });
 });
 
 /** A composer box that publishes its bounds. */

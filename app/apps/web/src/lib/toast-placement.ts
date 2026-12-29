@@ -35,7 +35,9 @@ export function toasterLayout(
   const obstacleLeft = Math.min(composer?.left ?? question.left, question.left);
   const obstacleRight = Math.max(composer?.right ?? question.right, question.right);
   const columnLeft = question.viewportWidth - OFFSET - TOAST_WIDTH;
-  const beside = obstacleRight <= columnLeft || obstacleLeft >= columnLeft + TOAST_WIDTH;
+  const beside =
+    question.viewportWidth > 600 &&
+    (obstacleRight <= columnLeft || obstacleLeft >= columnLeft + TOAST_WIDTH);
   if (beside) {
     return { position: "bottom-right", compactTop: false };
   }
