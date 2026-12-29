@@ -282,6 +282,90 @@ function normalizeBotMemoryNote(note: BotMemoryNoteApiRow): {
   };
 }
 
+function mapApiRoutineToEditorItem(r: BotApiRoutineRow) {
+  return {
+    routineId: r.routineId,
+    name: r.title?.trim() || r.routineId,
+    triggerKind: r.triggerKind ?? "cron",
+    paused: r.paused === true || r.watchDisabled === true || r.state === "paused",
+    ...(r.promptMd ? { promptMd: r.promptMd } : {}),
+    ...(r.scheduleMode ? { scheduleMode: r.scheduleMode } : {}),
+    ...(r.timezone ? { timezone: r.timezone } : {}),
+    ...(r.timeOfDay ? { timeOfDay: r.timeOfDay } : {}),
+    ...(Array.isArray(r.daysOfWeek) ? { daysOfWeek: r.daysOfWeek } : {}),
+    ...(typeof r.dayOfMonth === "number" ? { dayOfMonth: r.dayOfMonth } : {}),
+    ...(typeof r.intervalMinutes === "number" ? { intervalMinutes: r.intervalMinutes } : {}),
+    ...(typeof r.intervalHours === "number" ? { intervalHours: r.intervalHours } : {}),
+    ...(r.missedPolicy ? { missedPolicy: r.missedPolicy } : {}),
+    ...(typeof r.maxCatchUp === "number" ? { maxCatchUp: r.maxCatchUp } : {}),
+    ...(r.overlapPolicy ? { overlapPolicy: r.overlapPolicy } : {}),
+    ...(r.quietHours !== undefined ? { quietHours: r.quietHours } : {}),
+    ...(typeof r.critical === "boolean" ? { critical: r.critical } : {}),
+    ...(Array.isArray(r.skillIds) ? { skillIds: r.skillIds } : {}),
+    ...(r.workflowId !== undefined ? { workflowId: r.workflowId } : {}),
+    ...(r.nextRunAtMs !== undefined ? { nextRunAtMs: r.nextRunAtMs } : {}),
+    ...(r.cron !== undefined ? { cron: r.cron } : {}),
+  };
+}
+
+export async function fetchBotRoutines(
+  botId: string,
+  signal?: AbortSignal,
+): Promise<ReturnType<typeof mapApiRoutineToEditorItem>[]> {
+  const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/routines`, {
+    credentials: "include",
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(await readApiErrorMessage(res, "예약 목록을 불러오지 못했어요"));
+  }
+  const payload = (await res.json().catch(() => null)) as {
+    routines?: BotApiRoutineRow[];
+  } | null;
+  if (!Array.isArray(payload?.routines)) {
+    throw new Error("예약 목록 응답 형식이 올바르지 않습니다.");
+  }
+  return payload.routines.map(mapApiRoutineToEditorItem);
+}
+
+export interface BotApiRoutineRow {
+  readonly routineId: string;
+  readonly triggerKind?: string;
+  readonly state: string;
+  readonly paused?: boolean;
+  readonly watchDisabled?: boolean;
+  readonly title?: string | null;
+  readonly promptMd?: string | null;
+  readonly cron?: string | null;
+  readonly scheduleMode?:
+    | "daily"
+    | "weekly"
+    | "interval"
+    | "monthly"
+    | "custom"
+    | "off"
+    | "first_chat"
+    | null;
+  readonly timezone?: string | null;
+  readonly timeOfDay?: string | null;
+  readonly daysOfWeek?: readonly string[] | null;
+  readonly dayOfMonth?: number | null;
+  readonly intervalMinutes?: number | null;
+  readonly intervalHours?: number | null;
+  readonly missedPolicy?: "skip" | "run_once_on_wake" | "catch_up" | null;
+  readonly maxCatchUp?: number | null;
+  readonly overlapPolicy?: "skip" | "queue" | "run_anyway" | null;
+  readonly quietHours?: {
+    readonly start: string;
+    readonly end: string;
+    readonly timezone?: string;
+  } | null;
+  readonly critical?: boolean;
+  readonly skillIds?: readonly string[] | null;
+  readonly workflowId?: string | null;
+  readonly nextRunAtMs?: number | null;
+}
+
 export interface BotDetailPayload {
   readonly bot: BotApiSummaryRow;
   readonly providerBinding?: {
@@ -321,42 +405,7 @@ export interface BotDetailPayload {
     readonly capability: string;
     readonly scopeJson?: string;
   }>;
-  readonly routines?: ReadonlyArray<{
-    readonly routineId: string;
-    readonly triggerKind: string;
-    readonly state: string;
-    readonly watchDisabled?: boolean;
-    readonly title?: string | null;
-    readonly promptMd?: string | null;
-    readonly cron?: string | null;
-    readonly scheduleMode?:
-      | "daily"
-      | "weekly"
-      | "interval"
-      | "monthly"
-      | "custom"
-      | "off"
-      | "first_chat"
-      | null;
-    readonly timezone?: string | null;
-    readonly timeOfDay?: string | null;
-    readonly daysOfWeek?: readonly string[] | null;
-    readonly dayOfMonth?: number | null;
-    readonly intervalMinutes?: number | null;
-    readonly intervalHours?: number | null;
-    readonly missedPolicy?: "skip" | "run_once_on_wake" | "catch_up" | null;
-    readonly maxCatchUp?: number | null;
-    readonly overlapPolicy?: "skip" | "queue" | "run_anyway" | null;
-    readonly quietHours?: {
-      readonly start: string;
-      readonly end: string;
-      readonly timezone?: string;
-    } | null;
-    readonly critical?: boolean;
-    readonly skillIds?: readonly string[] | null;
-    readonly workflowId?: string | null;
-    readonly nextRunAtMs?: number | null;
-  }>;
+  readonly routines?: ReadonlyArray<BotApiRoutineRow>;
   readonly deliverables?: ReadonlyArray<{
     readonly deliverableId: string;
     readonly type: string;
@@ -675,29 +724,7 @@ export function mergeBotDetailIntoRosterItem(
       ...(typeof c.scopeJson === "string" ? { scopeJson: c.scopeJson } : {}),
       granted: true,
     })),
-    routines: (detail.routines ?? []).map((r) => ({
-      routineId: r.routineId,
-      name: r.title?.trim() || r.routineId,
-      triggerKind: r.triggerKind,
-      paused: r.watchDisabled === true || r.state === "paused",
-      ...(r.promptMd ? { promptMd: r.promptMd } : {}),
-      ...(r.scheduleMode ? { scheduleMode: r.scheduleMode } : {}),
-      ...(r.timezone ? { timezone: r.timezone } : {}),
-      ...(r.timeOfDay ? { timeOfDay: r.timeOfDay } : {}),
-      ...(Array.isArray(r.daysOfWeek) ? { daysOfWeek: r.daysOfWeek } : {}),
-      ...(typeof r.dayOfMonth === "number" ? { dayOfMonth: r.dayOfMonth } : {}),
-      ...(typeof r.intervalMinutes === "number" ? { intervalMinutes: r.intervalMinutes } : {}),
-      ...(typeof r.intervalHours === "number" ? { intervalHours: r.intervalHours } : {}),
-      ...(r.missedPolicy ? { missedPolicy: r.missedPolicy } : {}),
-      ...(typeof r.maxCatchUp === "number" ? { maxCatchUp: r.maxCatchUp } : {}),
-      ...(r.overlapPolicy ? { overlapPolicy: r.overlapPolicy } : {}),
-      ...(r.quietHours !== undefined ? { quietHours: r.quietHours } : {}),
-      ...(typeof r.critical === "boolean" ? { critical: r.critical } : {}),
-      ...(Array.isArray(r.skillIds) ? { skillIds: r.skillIds } : {}),
-      ...(r.workflowId !== undefined ? { workflowId: r.workflowId } : {}),
-      ...(r.nextRunAtMs !== undefined ? { nextRunAtMs: r.nextRunAtMs } : {}),
-      ...(r.cron !== undefined ? { cron: r.cron } : {}),
-    })),
+    routines: (detail.routines ?? []).map(mapApiRoutineToEditorItem),
     deliverables: (detail.deliverables ?? []).map((d) => ({
       artifactId: d.deliverableId,
       filename: `${d.type}:${d.deliverableId}`,
@@ -819,7 +846,7 @@ async function fetchJsonOptional<T>(
   }
 }
 
-async function fetchBotsListResult(
+export async function fetchBotsListResult(
   signal?: AbortSignal,
 ): Promise<{ readonly bots: BotApiSummaryRow[] | null; readonly error: string | null }> {
   try {

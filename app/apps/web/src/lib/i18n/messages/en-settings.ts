@@ -70,6 +70,8 @@ export const enSettings = {
   "settings.saveError": "Setting not saved",
   "settings.nav.general": "General",
   "settings.nav.providers": "Providers",
+  "settings.nav.schedules": "Schedules",
+  "settings.desc.schedules": "List, create, and manage bot schedules",
   "settings.nav.connections": "Connections",
   "settings.desc.connections": "MCP tools, messenger & email channels, and external bots",
   "settings.nav.devConfig": "Provider dev settings",

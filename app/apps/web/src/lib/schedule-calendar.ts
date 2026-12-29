@@ -7,10 +7,17 @@ export const ScheduleCalendarRoutineSchema = z.object({
   botId: z.string(),
   botName: z.string(),
   title: z.string(),
+  promptMd: z.string().nullish(),
+  scheduleMode: z.string().nullish(),
+  timeOfDay: z.string().nullish(),
+  daysOfWeek: z.array(z.string()).nullish(),
+  dayOfMonth: z.number().nullish(),
+  cron: z.string().nullish(),
   scheduleSummary: z.string(),
   timezone: z.string(),
   paused: z.boolean(),
   state: z.string(),
+  deepDrill: z.boolean().nullish(),
   nextRunAtMs: z.number().nullable(),
 });
 

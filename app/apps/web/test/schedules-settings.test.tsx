@@ -1,0 +1,337 @@
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { RoutineEditor } from "@/components/bots/routine-editor";
+import { SchedulesSettings } from "@/components/settings/schedules-settings";
+import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
+import { renderWithClient } from "./utils";
+
+interface ServerRoutine {
+  routineId: string;
+  botId: string;
+  botName: string;
+  title: string;
+  promptMd: string;
+  scheduleMode: string;
+  timeOfDay: string;
+  daysOfWeek: string[] | null;
+  cron: string | null;
+  scheduleSummary: string;
+  timezone: string;
+  paused: boolean;
+  state: string;
+  nextRunAtMs: number | null;
+}
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
+function setupServer(initialRoutines: ServerRoutine[]) {
+  const routines: ServerRoutine[] = initialRoutines.map((r) => ({ ...r }));
+  const requests: Array<{ method: string; path: string; body?: Record<string, unknown> }> = [];
+  const state = {
+    failCalendar: false,
+    failCreate: false,
+    failToggle: false,
+  };
+  const bots = [
+    {
+      botId: "bot-alpha",
+      slug: "bot-alpha",
+      displayName: "알파 봇",
+      kind: "specialist",
+      role: "요약",
+      soulSha256: "a".repeat(64),
+      autonomyLevel: 0,
+      execTier: 1,
+      policyEpoch: 1,
+      state: "active",
+    },
+    {
+      botId: "bot-beta",
+      slug: "bot-beta",
+      displayName: "베타 봇",
+      kind: "specialist",
+      role: "점검",
+      soulSha256: "b".repeat(64),
+      autonomyLevel: 0,
+      execTier: 1,
+      policyEpoch: 1,
+      state: "active",
+    },
+  ];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input), "http://127.0.0.1:4317");
+    const method = (init?.method ?? "GET").toUpperCase();
+    const body = init?.body
+      ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+      : undefined;
+    requests.push({ method, path: url.pathname, body });
+
+    if (url.pathname === "/api/bots" && method === "GET") {
+      return json({ bots });
+    }
+    if (url.pathname === "/api/bots/status" && method === "GET") {
+      return json({ estop: false });
+    }
+    if (url.pathname === "/api/schedules/calendar" && method === "GET") {
+      if (state.failCalendar) {
+        return json({ error: { message: "calendar unavailable" } }, 503);
+      }
+      return json({
+        timezone: "Asia/Seoul",
+        startMs: Date.now() - 86_400_000,
+        endMs: Date.now() + 7 * 86_400_000,
+        routines,
+        occurrences: [],
+        upcoming: [],
+      });
+    }
+    if (url.pathname === "/api/schedules/parse" && method === "POST") {
+      return json({
+        title: "아침 PR 요약",
+        promptMd: "밤사이 PR 정리",
+        scheduleMode: "weekdays",
+        timeOfDay: "09:30",
+        daysOfWeek: [1, 2, 3, 4, 5],
+        dayOfMonth: null,
+        cron: "30 9 * * 1-5",
+        timezone: "Asia/Seoul",
+        deepDrill: false,
+        scheduleSummary: "평일 09:30",
+        relativeMinutes: null,
+      });
+    }
+    const listMatch = /^\/api\/bots\/([^/]+)\/routines$/.exec(url.pathname);
+    if (listMatch && method === "GET") {
+      const botId = decodeURIComponent(listMatch[1] ?? "");
+      return json({
+        botId,
+        routines: routines.filter((r) => r.botId === botId),
+      });
+    }
+    if (listMatch && method === "POST") {
+      if (state.failCreate) {
+        return json({ error: { message: "save failed" } }, 500);
+      }
+      const botId = decodeURIComponent(listMatch[1] ?? "");
+      const bot = bots.find((b) => b.botId === botId);
+      const created: ServerRoutine = {
+        routineId: "rt-created",
+        botId,
+        botName: bot?.displayName ?? botId,
+        title: String(body?.title ?? ""),
+        promptMd: String(body?.promptMd ?? ""),
+        scheduleMode: String(body?.scheduleMode ?? "daily"),
+        timeOfDay: String(body?.timeOfDay ?? "09:00"),
+        daysOfWeek: Array.isArray(body?.daysOfWeek) ? (body.daysOfWeek as string[]) : null,
+        cron: null,
+        scheduleSummary: `${String(body?.scheduleMode ?? "daily")} ${String(body?.timeOfDay ?? "09:00")}`,
+        timezone: String(body?.timezone ?? "Asia/Seoul"),
+        paused: body?.paused !== false,
+        state: body?.paused !== false ? "paused" : "enabled",
+        nextRunAtMs: null,
+      };
+      routines.push(created);
+      return json({ routine: created, routineId: created.routineId, botId }, 201);
+    }
+    const patchMatch = /^\/api\/bots\/([^/]+)\/routines\/([^/]+)$/.exec(url.pathname);
+    if (patchMatch && method === "PATCH") {
+      if (state.failToggle) {
+        return json({ error: { message: "toggle failed" } }, 500);
+      }
+      const botId = decodeURIComponent(patchMatch[1] ?? "");
+      const routineId = decodeURIComponent(patchMatch[2] ?? "");
+      const target = routines.find((r) => r.botId === botId && r.routineId === routineId);
+      if (!target) return json({ error: { message: "not found" } }, 404);
+      if (typeof body?.paused === "boolean") {
+        target.paused = body.paused;
+        target.state = body.paused ? "paused" : "enabled";
+        target.nextRunAtMs = body.paused ? null : Date.now() + 3_600_000;
+      }
+      return json({
+        routine: target,
+        routineId: target.routineId,
+        botId,
+        paused: target.paused,
+        state: target.state,
+      });
+    }
+    return json({});
+  });
+  return { routines, requests, state };
+}
+
+beforeEach(() => {
+  act(() => {
+    useLocaleStore.getState().setLanguage("ko");
+    useConnectionStore.setState({ viewOnly: false, hostMode: "normal" });
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  act(() => {
+    useLocaleStore.getState().setLanguage("en");
+    useConnectionStore.setState({ viewOnly: false, hostMode: "normal" });
+  });
+});
+
+describe("SchedulesSettings (#4288)", () => {
+  it("runs list -> new (say draft, validation, failure draft preservation, paused create) -> refetch -> detail-only enable/pause/resume while preserving other items", async () => {
+    const server = setupServer([
+      {
+        routineId: "rt-existing",
+        botId: "bot-alpha",
+        botName: "알파 봇",
+        title: "기존 일정",
+        promptMd: "기존 지침",
+        scheduleMode: "daily",
+        timeOfDay: "08:00",
+        daysOfWeek: null,
+        cron: "0 8 * * *",
+        scheduleSummary: "매일 08:00",
+        timezone: "Asia/Seoul",
+        paused: false,
+        state: "enabled",
+        nextRunAtMs: Date.now() + 3_600_000,
+      },
+    ]);
+
+    renderWithClient(<SchedulesSettings />, undefined, { withRouter: true });
+
+    const existingRow = await screen.findByTestId("settings-schedule-row-rt-existing");
+    expect(existingRow.textContent).toContain("기존 일정");
+    expect(existingRow.textContent).toContain("활성");
+    expect(within(existingRow).queryByRole("button")).toBeNull();
+    expect(screen.queryByTestId("settings-schedule-detail-toggle")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("settings-schedules-create-btn"));
+    fireEvent.change(screen.getByTestId("settings-schedule-bot-select"), {
+      target: { value: "bot-beta" },
+    });
+
+    fireEvent.change(screen.getByTestId("routine-say-input"), {
+      target: { value: "평일 오전 9시 30분 PR 요약" },
+    });
+    fireEvent.click(screen.getByTestId("routine-say-fill"));
+    await screen.findByTestId("routine-say-filled");
+    expect(
+      server.requests.filter((r) => r.method === "POST" && r.path.endsWith("/routines")),
+    ).toHaveLength(0);
+    expect((screen.getByTestId("routine-title-input") as HTMLInputElement).value).toBe(
+      "아침 PR 요약",
+    );
+    expect((screen.getByTestId("routine-prompt-input") as HTMLTextAreaElement).value).toBe(
+      "밤사이 PR 정리",
+    );
+    expect(screen.getByTestId("routine-next-runs-preview").textContent).toContain("다음 3회");
+
+    fireEvent.change(screen.getByTestId("routine-time-input"), { target: { value: "25:99" } });
+    expect(screen.getByTestId("routine-next-runs-preview").textContent).toContain(
+      "표현식을 확인해 주세요",
+    );
+    fireEvent.click(screen.getByTestId("routine-save-btn"));
+    expect((await screen.findByRole("alert")).textContent).toContain("HH:MM");
+    expect((screen.getByTestId("routine-title-input") as HTMLInputElement).value).toBe(
+      "아침 PR 요약",
+    );
+
+    fireEvent.change(screen.getByTestId("routine-time-input"), { target: { value: "09:30" } });
+    fireEvent.change(screen.getByTestId("routine-timezone-select"), { target: { value: "UTC" } });
+
+    server.state.failCreate = true;
+    fireEvent.click(screen.getByTestId("routine-save-btn"));
+    expect((await screen.findByRole("alert")).textContent).toContain("save failed");
+    expect((screen.getByTestId("settings-schedule-bot-select") as HTMLSelectElement).value).toBe(
+      "bot-beta",
+    );
+    expect((screen.getByTestId("routine-title-input") as HTMLInputElement).value).toBe(
+      "아침 PR 요약",
+    );
+
+    server.state.failCreate = false;
+    fireEvent.click(screen.getByTestId("routine-save-btn"));
+
+    const createdRow = await screen.findByTestId("settings-schedule-row-rt-created");
+    expect(createdRow.textContent).toContain("아침 PR 요약");
+    expect(createdRow.textContent).toContain("베타 봇");
+    expect(createdRow.textContent).toContain("일시정지");
+    const createCall = server.requests.find(
+      (r) => r.method === "POST" && r.path === "/api/bots/bot-beta/routines",
+    );
+    expect(createCall?.body).toMatchObject({
+      title: "아침 PR 요약",
+      promptMd: "밤사이 PR 정리",
+      timezone: "UTC",
+      paused: true,
+    });
+
+    fireEvent.click(createdRow);
+    const detail = await screen.findByTestId("settings-schedule-detail");
+    expect(detail.textContent).toContain("베타 봇");
+    expect(detail.textContent).toContain("밤사이 PR 정리");
+    expect(screen.getByTestId("settings-schedule-detail-toggle").textContent).toBe("일정 켜기");
+
+    server.state.failToggle = true;
+    fireEvent.click(screen.getByTestId("settings-schedule-detail-toggle"));
+    expect((await screen.findByTestId("settings-schedule-detail-error")).textContent).toContain(
+      "toggle failed",
+    );
+    expect(screen.getByTestId("settings-schedule-detail-toggle").textContent).toBe("일정 켜기");
+
+    server.state.failToggle = false;
+    fireEvent.click(screen.getByTestId("settings-schedule-detail-toggle"));
+    await waitFor(() =>
+      expect(screen.getByTestId("settings-schedule-detail-toggle").textContent).toBe("일시정지"),
+    );
+
+    fireEvent.click(screen.getByTestId("settings-schedule-detail-toggle"));
+    await waitFor(() =>
+      expect(screen.getByTestId("settings-schedule-detail-toggle").textContent).toBe("일정 켜기"),
+    );
+
+    fireEvent.click(screen.getByTestId("settings-schedule-detail-toggle"));
+    await waitFor(() =>
+      expect(screen.getByTestId("settings-schedule-detail-toggle").textContent).toBe("일시정지"),
+    );
+
+    expect(server.routines.find((r) => r.routineId === "rt-existing")?.paused).toBe(false);
+    expect(server.routines.find((r) => r.routineId === "rt-created")?.paused).toBe(false);
+  });
+
+  it("retries failed calendar load and locks mutations when view-only is active", async () => {
+    const server = setupServer([]);
+    server.state.failCalendar = true;
+    renderWithClient(<SchedulesSettings />, undefined, { withRouter: true });
+
+    await screen.findByTestId("settings-schedules-error");
+    server.state.failCalendar = false;
+    fireEvent.click(screen.getByTestId("settings-schedules-retry"));
+    await screen.findByTestId("settings-schedules-empty");
+
+    act(() => useConnectionStore.setState({ viewOnly: true }));
+    expect(screen.getByTestId("settings-schedules-view-only")).toBeTruthy();
+    expect(
+      (screen.getByTestId("settings-schedules-create-btn") as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("validates empty weekdays on weekly schedule in RoutineEditor", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    renderWithClient(<RoutineEditor botId="bot-alpha" routines={[]} />);
+    fireEvent.click(screen.getByTestId("routine-create-btn"));
+    fireEvent.change(screen.getByTestId("routine-title-input"), { target: { value: "주간 점검" } });
+    fireEvent.change(screen.getByTestId("routine-mode-select"), { target: { value: "weekly" } });
+    for (const day of ["mon", "tue", "wed", "thu", "fri"]) {
+      fireEvent.click(screen.getByTestId(`routine-weekday-${day}`));
+    }
+    fireEvent.click(screen.getByTestId("routine-save-btn"));
+    expect((await screen.findByRole("alert")).textContent).toContain("요일을 하나 이상");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
