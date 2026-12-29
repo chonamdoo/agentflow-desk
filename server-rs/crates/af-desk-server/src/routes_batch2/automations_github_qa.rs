@@ -3712,12 +3712,8 @@ impl QaGitProcessGuard {
 
     async fn reap(&mut self) {
         if let Some(child) = self.child.as_mut() {
-            af_desk_routes::process_group::reap_held_process_group(
-                child,
-                self.pgid,
-                QA_GIT_KILL_GRACE,
-            )
-            .await;
+            crate::providers::drivers::reap_held_process_group(child, self.pgid, QA_GIT_KILL_GRACE)
+                .await;
             self.child = None;
         }
         if let Some(task) = self.stdout_task.take() {
@@ -3740,8 +3736,8 @@ impl Drop for QaGitProcessGuard {
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
             #[cfg(unix)]
-            if af_desk_routes::process_group::is_safe_child_pgid(self.pgid) {
-                let _ = af_desk_routes::process_group::signal_process_group(self.pgid, "KILL");
+            if crate::providers::drivers::is_safe_child_pgid(self.pgid) {
+                let _ = crate::providers::drivers::signal_process_group(self.pgid, "KILL");
             }
         }
     }
@@ -3760,7 +3756,7 @@ async fn run_qa_git_command(
         return Err(QaCommitShaError::Timeout);
     }
     let mut cmd = crate::git_env::command_tokio_without_git_env(program);
-    af_desk_routes::isolated_git::configure_isolated_git_cmd(&mut cmd, workdir);
+    crate::isolated_git::configure_isolated_git_cmd(&mut cmd, workdir);
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("LC_ALL", "C")

@@ -896,9 +896,29 @@ fn sanitize_side_chat_title(raw: Option<&str>) -> String {
     }
 }
 
+pub fn deliver_boxed_side_chat_message_to_parent<'a>(
+    db: &'a Arc<DeskDb>,
+    state: &'a Arc<crate::session_state::SessionRuntimeState>,
+    realtime: &'a Arc<Batch4State>,
+    data_dir: &'a Path,
+    side_chat_session_id: &'a str,
+    raw_message: &'a str,
+    idempotency_key: Option<&'a str>,
+) -> crate::session_state::SideChatDeliverFuture<'a> {
+    Box::pin(deliver_side_chat_message_to_parent(
+        db,
+        state,
+        realtime,
+        data_dir,
+        side_chat_session_id,
+        raw_message,
+        idempotency_key,
+    ))
+}
+
 pub async fn deliver_side_chat_message_to_parent(
     db: &Arc<DeskDb>,
-    state: &Batch3State,
+    state: &Arc<crate::session_state::SessionRuntimeState>,
     realtime: &Arc<Batch4State>,
     data_dir: &Path,
     side_chat_session_id: &str,
@@ -1083,7 +1103,7 @@ pub async fn deliver_side_chat_message_to_parent(
     });
     let env = TurnDispatchEnv {
         db,
-        state: &state.session,
+        state,
         realtime,
         data_dir,
         actor: &side_actor,

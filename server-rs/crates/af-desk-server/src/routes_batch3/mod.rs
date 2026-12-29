@@ -149,6 +149,9 @@ impl Batch3State {
         session
             .pm_turn_starter
             .get_or_init(|| crate::routes_batch3::sessions_inbox_orch::start_boxed_pm_turn);
+        session.side_chat_parent_deliverer.get_or_init(|| {
+            crate::routes_batch3::sessions_inbox_orch::deliver_boxed_side_chat_message_to_parent
+        });
         let work_tasks: Arc<crate::orchestration::pm_work::WorkTasks> = Default::default();
         let _ = session
             .work_tasks_host
