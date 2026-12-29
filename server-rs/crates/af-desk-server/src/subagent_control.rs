@@ -1003,22 +1003,22 @@ impl SubagentControlCoordinator {
     pub fn enrich_ws_events(
         db: &DeskDb,
         data_dir: Option<&Path>,
-        aliases: &Registry,
+        aliases: &std::cell::OnceCell<Registry>,
         events: &mut [EventRecord],
         ws_control: Option<&WsSubagentControl>,
         is_replay: bool,
-    ) {
+    ) -> Result<(), DbError> {
         if is_replay {
-            return;
+            return Ok(());
         }
         let Some(ws_ctrl) = ws_control else {
-            return;
+            return Ok(());
         };
         let Some(data_dir) = data_dir else {
-            return;
+            return Ok(());
         };
         let Some(scope) = (ws_ctrl.access_check)() else {
-            return;
+            return Ok(());
         };
         let ws_id = ws_ctrl.registration.ws_id();
         let mut session_cache: HashMap<String, Option<SessionRecord>> = HashMap::new();
@@ -1077,15 +1077,19 @@ impl SubagentControlCoordinator {
             if !supports_subagent_stop(&session.provider) {
                 continue;
             }
-            if !is_session_writable_for_stop(
+            if !is_session_writable_for_stop_in_allowed_scope(
                 db,
                 data_dir,
                 &session,
                 session.project_id.as_deref(),
-                aliases,
-                &scope,
             ) {
                 continue;
+            }
+            if scope.is_restricted() {
+                let view = Registry::cached_aliases(db, aliases)?;
+                if !scope.allows(session.project_id.as_deref(), view) {
+                    continue;
+                }
             }
             let Some(gen_meta) = ws_ctrl
                 .coordinator
@@ -1132,6 +1136,7 @@ impl SubagentControlCoordinator {
                 item_obj.insert("controlId".to_string(), Value::String(control_id));
             }
         }
+        Ok(())
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1185,15 +1190,13 @@ impl SubagentControlCoordinator {
     }
 }
 
-fn is_session_writable_for_stop(
+fn is_session_writable_for_stop_in_allowed_scope(
     db: &DeskDb,
     data_dir: &Path,
     session: &SessionRecord,
     raw_project_id: Option<&str>,
-    aliases: &Registry,
-    scope: &RecallProjectScope,
 ) -> bool {
-    if session.wire_role().is_none() || !scope.allows(raw_project_id, aliases) {
+    if session.wire_role().is_none() {
         return false;
     }
     if session.archived_at.is_some() || session.status == "archived" {
@@ -1207,6 +1210,18 @@ fn is_session_writable_for_stop(
         }
     }
     crate::session_runner::effective_session_autonomy_on_db(db, data_dir, session) != "read_only"
+}
+
+fn is_session_writable_for_stop(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+    raw_project_id: Option<&str>,
+    aliases: &Registry,
+    scope: &RecallProjectScope,
+) -> bool {
+    scope.allows(raw_project_id, aliases)
+        && is_session_writable_for_stop_in_allowed_scope(db, data_dir, session, raw_project_id)
 }
 
 fn is_child_thread_bound_on_db(
