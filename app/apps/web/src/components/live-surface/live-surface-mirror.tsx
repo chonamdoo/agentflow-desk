@@ -254,6 +254,7 @@ export function LiveSurfaceMirrorPanel({
   onTextBarOpenChange,
   initialTextValue,
   onTextValueChange,
+  onTextCompositionChange,
 }: {
   readonly mode?: "docked" | "fullscreen";
   readonly expanded?: boolean;
@@ -283,6 +284,7 @@ export function LiveSurfaceMirrorPanel({
   readonly onTextBarOpenChange?: (next: boolean) => void;
   readonly initialTextValue?: string;
   readonly onTextValueChange?: (next: string) => void;
+  readonly onTextCompositionChange?: (composing: boolean) => void;
 }) {
   const [menuMode, setMenuMode] = useState<"none" | "switch" | "more">("none");
   const [menuOpenedFrom, setMenuOpenedFrom] = useState<"more" | "switch">("more");
@@ -296,7 +298,10 @@ export function LiveSurfaceMirrorPanel({
   const [textBarOpenState, setTextBarOpenState] = useState(initialTextBarOpen ?? false);
   const [textValueState, setTextValueState] = useState(initialTextValue ?? "");
   const [textNotice, setTextNotice] = useState<string | null>(null);
-  const [pendingTextInputId, setPendingTextInputId] = useState<string | null>(null);
+  const [pendingText, setPendingText] = useState<{
+    readonly inputId: string;
+    readonly submittedText: string;
+  } | null>(null);
   const [composing, setComposing] = useState(false);
   const rotatedSurfaceId =
     initialRotatedSurfaceId !== undefined ? initialRotatedSurfaceId : rotatedSurfaceIdState;
@@ -368,9 +373,9 @@ export function LiveSurfaceMirrorPanel({
     setPrevInputBlocked(inputBlocked);
     dragStartRef.current = null;
     if (hardBlocked || inputBlocked) {
-      setPendingTextInputId(null);
+      setPendingText(null);
       setComposing(false);
-      if (hardBlocked || pendingTextInputId !== null) {
+      if (hardBlocked || pendingText !== null) {
         setTextNotice(null);
       }
     }
@@ -387,13 +392,16 @@ export function LiveSurfaceMirrorPanel({
       setRotatedSurfaceIdState(null);
     }
   } else if (
-    pendingTextInputId !== null &&
+    pendingText !== null &&
     snapshot.lastTextAck &&
-    snapshot.lastTextAck.inputId === pendingTextInputId
+    snapshot.lastTextAck.inputId === pendingText.inputId
   ) {
-    setPendingTextInputId(null);
+    const submittedText = pendingText.submittedText;
+    setPendingText(null);
     if (snapshot.lastTextAck.accepted) {
-      setTextValueState("");
+      if (textValue === submittedText && !composing) {
+        setTextValueState("");
+      }
       setTextNotice("글자를 넣었어요");
     } else {
       setTextNotice(snapshot.lastTextAck.message ?? "입력이 거부되었어요");
@@ -479,9 +487,10 @@ export function LiveSurfaceMirrorPanel({
     setMenuOpenedFrom("more");
     setTextBarOpen(false);
     setTextValue("");
-    setPendingTextInputId(null);
+    setPendingText(null);
     setTextNotice(null);
     setComposing(false);
+    onTextCompositionChange?.(false);
     setPowerOffConfirmOpen(false);
     setPoweringOff(false);
     setPowerOffError(null);
@@ -494,9 +503,10 @@ export function LiveSurfaceMirrorPanel({
   };
 
   const handleReconnect = () => {
-    setPendingTextInputId(null);
+    setPendingText(null);
     setTextNotice(null);
     setComposing(false);
+    onTextCompositionChange?.(false);
     setPowerOffConfirmOpen(false);
     setPowerOffError(null);
     dragStartRef.current = null;
@@ -922,17 +932,12 @@ export function LiveSurfaceMirrorPanel({
               className="flex items-center gap-2"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (
-                  !isUserControlling ||
-                  composing ||
-                  pendingTextInputId !== null ||
-                  !textValue.trim()
-                ) {
+                if (!isUserControlling || composing || pendingText !== null || !textValue.trim()) {
                   return;
                 }
                 const sentId = onSendText(textValue, false);
                 if (sentId) {
-                  setPendingTextInputId(sentId);
+                  setPendingText({ inputId: sentId, submittedText: textValue });
                   setTextNotice("전송하는 중");
                 }
               }}
@@ -940,8 +945,14 @@ export function LiveSurfaceMirrorPanel({
               <Input
                 data-testid="live-surface-text-input"
                 value={textValue}
-                onCompositionStart={() => setComposing(true)}
-                onCompositionEnd={() => setComposing(false)}
+                onCompositionStart={() => {
+                  setComposing(true);
+                  onTextCompositionChange?.(true);
+                }}
+                onCompositionEnd={() => {
+                  setComposing(false);
+                  onTextCompositionChange?.(false);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && (composing || isImeComposingEvent(e))) {
                     e.preventDefault();
@@ -959,10 +970,7 @@ export function LiveSurfaceMirrorPanel({
                 size="sm"
                 data-testid="live-surface-text-send"
                 disabled={
-                  !isUserControlling ||
-                  composing ||
-                  !textValue.trim() ||
-                  pendingTextInputId !== null
+                  !isUserControlling || composing || !textValue.trim() || pendingText !== null
                 }
               >
                 넣기
@@ -1444,7 +1452,11 @@ function LiveSurfaceActivePanel({
   const [rotatedSurfaceId, setRotatedSurfaceId] = useState<string | null>(null);
   const [textBarOpen, setTextBarOpen] = useState(false);
   const [textValue, setTextValue] = useState("");
-  const [pendingTextInputId, setPendingTextInputId] = useState<string | null>(null);
+  const [textComposing, setTextComposing] = useState(false);
+  const [pendingText, setPendingText] = useState<{
+    readonly inputId: string;
+    readonly submittedText: string;
+  } | null>(null);
   const { hardInputReset, inputBlocked } = resolveLiveSurfaceControlState(
     activeSurface,
     snapshot,
@@ -1458,17 +1470,20 @@ function LiveSurfaceActivePanel({
     if (hardInputReset) {
       setTextBarOpen(false);
       setTextValue("");
-      setPendingTextInputId(null);
+      setTextComposing(false);
+      setPendingText(null);
     } else if (inputBlocked) {
-      setPendingTextInputId(null);
+      setTextComposing(false);
+      setPendingText(null);
     }
   } else if (
-    pendingTextInputId !== null &&
+    pendingText !== null &&
     snapshot.lastTextAck &&
-    snapshot.lastTextAck.inputId === pendingTextInputId
+    snapshot.lastTextAck.inputId === pendingText.inputId
   ) {
-    setPendingTextInputId(null);
-    if (snapshot.lastTextAck.accepted) {
+    const submittedText = pendingText.submittedText;
+    setPendingText(null);
+    if (snapshot.lastTextAck.accepted && textValue === submittedText && !textComposing) {
       setTextValue("");
     }
   }
@@ -1518,7 +1533,7 @@ function LiveSurfaceActivePanel({
       onSendText={(text, composing) => {
         const inputId = connection.sendText(text, composing);
         if (inputId) {
-          setPendingTextInputId(inputId);
+          setPendingText({ inputId, submittedText: text });
         }
         return inputId;
       }}
@@ -1534,6 +1549,7 @@ function LiveSurfaceActivePanel({
       onTextBarOpenChange={setTextBarOpen}
       initialTextValue={textValue}
       onTextValueChange={setTextValue}
+      onTextCompositionChange={setTextComposing}
     />
   );
 }
@@ -1620,10 +1636,6 @@ export function LiveSurfaceSessionBody({
   const openSurface = (surfaceId: string) => {
     pendingPowerOffRef.current = null;
     const prev = activeSessionRef.current;
-    if (prev && prev.surfaceId === surfaceId && !prev.connection.isDisposed()) {
-      onRefreshSurfaces();
-      return;
-    }
     if (prev) {
       prev.connection.close();
     }

@@ -589,8 +589,16 @@ export class LiveSurfaceConnection {
             controlOwnerLabel: null,
             lastTextAck: null,
           });
+        } else if (ev.state === "reconnecting") {
+          this.pendingTextInputId = null;
+          this.pendingFrame = null;
+          this.ackFrame();
+          this.discardFrame({
+            ...patch,
+            lastTextAck: null,
+          });
         } else if (isBlockedDisplayReason(nextReason)) {
-          this.clearPendingInputState();
+          this.pendingTextInputId = null;
           this.discardFrame({
             ...patch,
             lastTextAck: null,
@@ -777,7 +785,6 @@ export class LiveSurfaceConnection {
       !this.snapshot.connected ||
       this.snapshot.state === "ended" ||
       this.snapshot.state === "error" ||
-      this.snapshot.state === "reconnecting" ||
       isBlockedDisplayReason(this.snapshot.reasonCode) ||
       isAuthRevokedLiveSurfaceCode(this.snapshot.reasonCode)
     ) {

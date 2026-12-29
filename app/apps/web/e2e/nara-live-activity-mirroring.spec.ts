@@ -1,6 +1,8 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
+import { deflateSync } from "node:zlib";
 import { expect, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { processesMentioning } from "./support/process-sweep";
 import { startE2eServer } from "./support/server";
 
@@ -182,6 +184,263 @@ function createFakeClaudeBin(base: string): string {
   );
   return bin;
 }
+
+function crc32(bytes: Buffer): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let i = 0; i < 8; i += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const typeBytes = Buffer.from(type, "ascii");
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBytes, data])), 0);
+  return Buffer.concat([len, typeBytes, data, crcBuf]);
+}
+
+function makeSolidPng(width: number, height: number, r: number, g: number, b: number): Buffer {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const row = Buffer.alloc(1 + width * 3);
+  for (let x = 0; x < width; x += 1) {
+    row[1 + x * 3] = r;
+    row[2 + x * 3] = g;
+    row[3 + x * 3] = b;
+  }
+  const raw = Buffer.concat(Array.from({ length: height }, () => row));
+  return Buffer.concat([
+    signature,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function installSwitchableFakeAdb(base: string): {
+  binDir: string;
+  failFlagPath: string;
+  recoveredFrameFlagPath: string;
+} {
+  const binDir = join(base, "fake-adb-switch-bin");
+  mkdirSync(binDir, { recursive: true });
+  const frame1Path = join(binDir, "frame1.png");
+  const frame2Path = join(binDir, "frame2.png");
+  const dumpPath = join(binDir, "dumpsys.txt");
+  const failFlagPath = join(binDir, "fail-capture");
+  const recoveredFrameFlagPath = join(binDir, "use-frame-2");
+  const adbPath = join(binDir, "adb");
+  writeFileSync(frame1Path, FAKE_ANDROID_PNG);
+  writeFileSync(frame2Path, makeSolidPng(120, 240, 32, 160, 96));
+  writeFileSync(dumpPath, "mDreamingLockscreen=false\n");
+  writeFileSync(
+    adbPath,
+    `#!/bin/sh
+if [ "$3" = "exec-out" ]; then
+  if [ -f '${failFlagPath.replaceAll("'", "'\\''")}' ]; then
+    exit 1
+  fi
+  if [ -f '${recoveredFrameFlagPath.replaceAll("'", "'\\''")}' ]; then
+    cat '${frame2Path.replaceAll("'", "'\\''")}'
+    exit 0
+  fi
+  cat '${frame1Path.replaceAll("'", "'\\''")}'
+  exit 0
+fi
+if [ "$4" = "dumpsys" ]; then
+  cat '${dumpPath.replaceAll("'", "'\\''")}'
+  exit 0
+fi
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  return { binDir, failFlagPath, recoveredFrameFlagPath };
+}
+
+test("mirror preserves draft and surface on X close, recovers new frames after capture failure, and clears frame on paired device revocation against real server", async ({
+  browser,
+  page,
+}) => {
+  let failFlagPath = "";
+  let recoveredFrameFlagPath = "";
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: (base, serverEnv) => {
+      const adb = installSwitchableFakeAdb(base);
+      failFlagPath = adb.failFlagPath;
+      recoveredFrameFlagPath = adb.recoveredFrameFlagPath;
+      const currentPath = serverEnv.PATH ?? process.env.PATH ?? "";
+      return {
+        ...serverEnv,
+        PATH: currentPath ? `${adb.binDir}${delimiter}${currentPath}` : adb.binDir,
+      };
+    },
+  });
+  const headers = { authorization: `Bearer ${server.token}` };
+  let pairedContext: Awaited<ReturnType<typeof browser.newContext>> | null = null;
+  try {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
+    const projRes = await page.request.post(`${server.url}/api/projects`, {
+      headers,
+      data: { path: server.repo },
+    });
+    expect(projRes.ok(), await projRes.text()).toBe(true);
+    const { project } = await projRes.json();
+
+    const sessRes = await page.request.post(`${server.url}/api/sessions`, {
+      headers,
+      data: {
+        projectId: project.id,
+        role: "agent",
+        provider: "claude",
+        purpose: "Mirror recovery and revoke E2E",
+      },
+    });
+    expect(sessRes.ok(), await sessRes.text()).toBe(true);
+    const sessJson = (await sessRes.json()) as { sessionId?: string; session?: { id: string } };
+    const sessionId = sessJson.sessionId ?? sessJson.session?.id ?? "";
+    expect(sessionId).toBeTruthy();
+
+    const createdRes = await page.request.post(
+      `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/live-surfaces`,
+      {
+        headers,
+        data: {
+          kind: "android",
+          targetId: "avd-pixel-recover",
+          viewerMode: "expanded",
+          maxFps: 15,
+        },
+      },
+    );
+    expect(createdRes.status(), await createdRes.text()).toBe(201);
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/sessions/${sessionId}`);
+
+    const composerInput = page.locator("[data-composer-editor]").first();
+    await expect(composerInput).toBeVisible();
+    await composerInput.fill("보존할 초안");
+    await expectComposerValue(composerInput, "보존할 초안");
+
+    await page.getByTestId("live-surface-chip").click();
+    const panel = page.getByTestId("live-surface-panel");
+    const frameImg = panel.locator('img[alt$="live frame"]');
+    await expect(panel).toBeVisible();
+    await expect(frameImg).toBeVisible({ timeout: 10_000 });
+    await expect
+      .poll(() => frameImg.evaluate((el) => (el as HTMLImageElement).naturalWidth))
+      .toBe(108);
+    const initialSrc = await frameImg.getAttribute("src");
+    expect(initialSrc).toBeTruthy();
+
+    writeFileSync(recoveredFrameFlagPath, "1");
+    writeFileSync(failFlagPath, "1");
+    await expect(page.getByTestId("live-surface-disconnected-notice")).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(frameImg).toHaveCount(0);
+
+    unlinkSync(failFlagPath);
+    await expect(frameImg).toBeVisible({ timeout: 10_000 });
+    await expect
+      .poll(() => frameImg.evaluate((el) => (el as HTMLImageElement).naturalWidth))
+      .toBe(120);
+    const recoveredSrc = await frameImg.getAttribute("src");
+    expect(recoveredSrc).toBeTruthy();
+    expect(recoveredSrc).not.toBe(initialSrc);
+
+    await page.getByTestId("live-surface-close").click();
+    await expect(panel).toBeHidden();
+    await expectComposerValue(composerInput, "보존할 초안");
+
+    const listAfterClose = await page.request.get(
+      `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/live-surfaces`,
+      { headers },
+    );
+    expect(listAfterClose.status()).toBe(200);
+    expect((await listAfterClose.json()).surfaces).toHaveLength(1);
+
+    const pairRes = await page.request.post(`${server.url}/api/network/mobile-pair`, {
+      headers,
+      data: { scope: "mobile:standard", allowLoopback: true },
+    });
+    expect(pairRes.status(), await pairRes.text()).toBe(200);
+    const pair = (await pairRes.json()) as { code: string; environmentId: string };
+    const exRes = await page.request.post(`${server.url}/api/auth/pair/exchange`, {
+      data: {
+        code: pair.code,
+        deviceName: "Revoke Mirror Device",
+        scope: "mobile:standard",
+        env: pair.environmentId,
+      },
+    });
+    expect(exRes.status(), await exRes.text()).toBe(200);
+    const ex = (await exRes.json()) as {
+      sessionId: string;
+      sessionToken: string;
+      boundHost: string;
+    };
+
+    pairedContext = await browser.newContext({
+      extraHTTPHeaders: { authorization: `Bearer ${ex.sessionToken}` },
+      viewport: { width: 1280, height: 800 },
+    });
+    const pairedPage = await pairedContext.newPage();
+    await pairedPage.goto(`http://${ex.boundHost}/sessions/${sessionId}`);
+    await pairedPage.getByTestId("live-surface-chip").click();
+    const pairedPanel = pairedPage.getByTestId("live-surface-panel");
+    const pairedFrameImg = pairedPanel.locator('img[alt$="live frame"]');
+    await expect(pairedFrameImg).toBeVisible({ timeout: 10_000 });
+    await expect
+      .poll(() => pairedFrameImg.evaluate((el) => (el as HTMLImageElement).naturalWidth))
+      .toBe(120);
+
+    const revokeRes = await page.request.delete(
+      `${server.url}/api/network/devices/${encodeURIComponent(ex.sessionId)}`,
+      { headers },
+    );
+    expect(revokeRes.status(), await revokeRes.text()).toBe(200);
+    expect(await revokeRes.json()).toMatchObject({ revoked: true });
+
+    await expect(pairedFrameImg).toHaveCount(0, { timeout: 10_000 });
+    await expect(
+      pairedPage.getByRole("heading", { name: "호스트 접속 링크로 다시 연결하세요" }),
+    ).toBeVisible({ timeout: 10_000 });
+    const listAfterRevoke = await page.request.get(
+      `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/live-surfaces`,
+      { headers },
+    );
+    expect(listAfterRevoke.status()).toBe(200);
+    const { surfaces: surfacesAfterRevoke } = (await listAfterRevoke.json()) as {
+      surfaces: Array<{ surfaceId: string }>;
+    };
+    expect(surfacesAfterRevoke).toHaveLength(1);
+    const surfaceIdAfterRevoke = surfacesAfterRevoke[0]?.surfaceId ?? "";
+    expect(surfaceIdAfterRevoke).toBeTruthy();
+    const revokedTicketRes = await page.request.post(
+      `http://${ex.boundHost}/api/live-surfaces/${encodeURIComponent(surfaceIdAfterRevoke)}/ticket`,
+      { headers: { authorization: `Bearer ${ex.sessionToken}` } },
+    );
+    expect([401, 403]).toContain(revokedTicketRes.status());
+    await expectComposerValue(composerInput, "보존할 초안");
+  } finally {
+    await pairedContext?.close();
+    await server.stop();
+  }
+});
 
 test("unified live activity pill, scroll-to-bottom dock, multi-device switching, and minimal floating mirroring bar work end-to-end against real server", async ({
   page,

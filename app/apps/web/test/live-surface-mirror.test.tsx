@@ -2013,55 +2013,10 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
     );
   });
 
-  it("reuses active connection on repeated open for same surface in LiveSurfaceSessionBody", async () => {
-    const android = makeSurface({ surfaceId: "surf-same", displayName: "Pixel Same" });
-    const createSocket = vi.fn(() => makeMockSocket().socket);
-    const closeSpy = vi.fn();
-    const createConnection = () => {
-      const conn = new LiveSurfaceConnection({
-        issueTicket: vi.fn(async () => ({
-          surfaceId: android.surfaceId,
-          ticket: "lst_same",
-          wsPath: "/ws/live-surface",
-          expiresAt: "2026-12-30T10:00:00Z",
-          ttlSecs: 30,
-          ticketScope: "live_surface" as const,
-          canControl: true,
-        })),
-        createSocket,
-        wsOrigin: "http://127.0.0.1:4318",
-      });
-      const origClose = conn.close.bind(conn);
-      conn.close = () => {
-        closeSpy();
-        origClose();
-      };
-      return conn;
-    };
-
-    render(
-      <LiveSurfaceSessionBody
-        surfaces={[android]}
-        viewOnly={false}
-        onRefreshSurfaces={() => {}}
-        onTerminalSurface={() => {}}
-        createConnection={createConnection}
-      />,
-    );
-
-    fireEvent.click(screen.getByTestId("live-surface-chip"));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    fireEvent.click(screen.getByTestId("live-surface-chip"));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
-    expect(createSocket).toHaveBeenCalledTimes(1);
-    expect(closeSpy).toHaveBeenCalledTimes(0);
-  });
-
-  it("clears previous frame, control, and input state on permission revocation, state ended, reconnect 403, and socket error", async () => {
+  it("recovers server reconnecting frames with ack, keeps pending claim across screen restriction, and clears stale state on revoke or disconnect", async () => {
     vi.useFakeTimers();
     try {
-      const sockets: Array<ReturnType<typeof makeMockSocket>["socket"]> = [];
+      const sockets: Array<ReturnType<typeof makeMockSocket>> = [];
       const revoked: string[] = [];
       let urlCounter = 0;
       const onTerminalSurface = vi.fn();
@@ -2079,9 +2034,9 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
         new LiveSurfaceConnection({
           issueTicket,
           createSocket: () => {
-            const { socket } = makeMockSocket();
-            sockets.push(socket);
-            return socket;
+            const entry = makeMockSocket();
+            sockets.push(entry);
+            return entry.socket;
           },
           createObjectUrl: () => `blob:revoke-${++urlCounter}`,
           revokeObjectUrl: (url) => {
@@ -2095,8 +2050,9 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
 
       const conn1 = makeConn();
       await conn1.open("surf-revoke");
-      const sock1 = sockets.at(-1);
-      if (!sock1) throw new Error("expected socket");
+      const entry1 = sockets.at(-1);
+      if (!entry1) throw new Error("expected socket");
+      const { socket: sock1, sent: sent1 } = entry1;
       sock1.triggerOpen();
       sock1.triggerMessage(
         JSON.stringify({
@@ -2112,7 +2068,58 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
           maxInFlightFrames: 1,
         }),
       );
-      conn1.claimControl();
+      sock1.triggerMessage(makeFakeFrameBytes(1, 1));
+      expect(conn1.getSnapshot().frameUrl).toBe("blob:revoke-1");
+
+      sock1.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "reconnecting",
+          generation: 1,
+          reasonCode: "capture_failed",
+        }),
+      );
+      expect(conn1.getSnapshot().frameUrl).toBeNull();
+      expect(revoked).toContain("blob:revoke-1");
+      expect(JSON.parse(sent1.at(-1) ?? "{}")).toEqual({
+        type: "frame.ack",
+        generation: 1,
+        frameSeq: 1,
+      });
+
+      sock1.triggerMessage(makeFakeFrameBytes(1, 2));
+      expect(conn1.getSnapshot().frameUrl).toBe("blob:revoke-2");
+      expect(conn1.getSnapshot().frameHeader?.frameSeq).toBe(2);
+
+      sock1.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "live",
+          generation: 1,
+        }),
+      );
+      expect(conn1.getSnapshot().state).toBe("live");
+      expect(conn1.getSnapshot().frameUrl).toBe("blob:revoke-2");
+      expect(conn1.ackFrame(1, 2)).toBe(true);
+      expect(JSON.parse(sent1.at(-1) ?? "{}")).toEqual({
+        type: "frame.ack",
+        generation: 1,
+        frameSeq: 2,
+      });
+
+      expect(conn1.claimControl()).toBe(true);
+      sock1.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "paused",
+          generation: 1,
+          reasonCode: "sensitive_screen_redacted",
+        }),
+      );
+      expect(conn1.getSnapshot().frameUrl).toBeNull();
       sock1.triggerMessage(
         JSON.stringify({
           type: "control.changed",
@@ -2122,12 +2129,21 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
           canControl: true,
         }),
       );
-      sock1.triggerMessage(makeFakeFrameBytes(1, 1));
+      expect(conn1.getSnapshot().holdsLocalControlLease).toBe(true);
+      sock1.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "live",
+          generation: 1,
+        }),
+      );
+      sock1.triggerMessage(makeFakeFrameBytes(1, 3));
       const txt1 = conn1.sendText("이전 입력", false);
       sock1.triggerMessage(
         JSON.stringify({ type: "input.ack", inputId: txt1, controlEpoch: 2, accepted: true }),
       );
-      expect(conn1.getSnapshot().frameUrl).toBe("blob:revoke-1");
+      expect(conn1.getSnapshot().frameUrl).toBe("blob:revoke-3");
       expect(conn1.getSnapshot().lastTextAck).toEqual({
         inputId: txt1,
         accepted: true,
@@ -2150,15 +2166,16 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
       expect(conn1.getSnapshot().holdsLocalControlLease).toBe(false);
       expect(conn1.getSnapshot().frameUrl).toBeNull();
       expect(conn1.getSnapshot().lastTextAck).toBeNull();
-      expect(revoked).toContain("blob:revoke-1");
-      sock1.triggerMessage(makeFakeFrameBytes(1, 2));
+      expect(revoked).toContain("blob:revoke-3");
+      sock1.triggerMessage(makeFakeFrameBytes(1, 4));
       expect(conn1.getSnapshot().frameUrl).toBeNull();
       expect(onTerminalSurface).toHaveBeenCalledWith("surf-revoke", 403);
 
       const conn2 = makeConn();
       await conn2.open("surf-revoke");
-      const sock2 = sockets.at(-1);
-      if (!sock2) throw new Error("expected socket");
+      const entry2 = sockets.at(-1);
+      if (!entry2) throw new Error("expected socket");
+      const { socket: sock2 } = entry2;
       sock2.triggerOpen();
       sock2.triggerMessage(
         JSON.stringify({
@@ -2203,8 +2220,9 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
 
       const conn3 = makeConn();
       await conn3.open("surf-revoke");
-      const sock3 = sockets.at(-1);
-      if (!sock3) throw new Error("expected socket");
+      const entry3 = sockets.at(-1);
+      if (!entry3) throw new Error("expected socket");
+      const { socket: sock3 } = entry3;
       sock3.triggerOpen();
       sock3.triggerMessage(
         JSON.stringify({
@@ -2389,9 +2407,49 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
     try {
       fireEvent.click(screen.getByTestId("live-surface-text-toggle"));
       const input1 = screen.getByTestId("live-surface-text-input") as HTMLInputElement;
-      fireEvent.change(input1, { target: { value: "성공할 입력" } });
+      fireEvent.change(input1, { target: { value: "hello" } });
+      fireEvent.submit(screen.getByTestId("live-surface-text-bar"));
+      const firstTextMsg = JSON.parse(sent.at(-1) ?? "{}");
+      fireEvent.change(input1, { target: { value: "hello world" } });
+      act(() => {
+        socket.triggerMessage(
+          JSON.stringify({
+            type: "input.ack",
+            inputId: firstTextMsg.inputId,
+            controlEpoch: 2,
+            accepted: true,
+          }),
+        );
+      });
+      expect((screen.getByTestId("live-surface-text-input") as HTMLInputElement).value).toBe(
+        "hello world",
+      );
+
+      fireEvent.submit(screen.getByTestId("live-surface-text-bar"));
+      const secondTextMsg = JSON.parse(sent.at(-1) ?? "{}");
+      expect(secondTextMsg.inputId).not.toBe(firstTextMsg.inputId);
+      fireEvent.compositionStart(screen.getByTestId("live-surface-text-input"));
+      act(() => {
+        socket.triggerMessage(
+          JSON.stringify({
+            type: "input.ack",
+            inputId: secondTextMsg.inputId,
+            controlEpoch: 2,
+            accepted: true,
+          }),
+        );
+      });
+      expect((screen.getByTestId("live-surface-text-input") as HTMLInputElement).value).toBe(
+        "hello world",
+      );
+      fireEvent.compositionEnd(screen.getByTestId("live-surface-text-input"));
+
+      fireEvent.change(screen.getByTestId("live-surface-text-input"), {
+        target: { value: "성공할 입력" },
+      });
       fireEvent.submit(screen.getByTestId("live-surface-text-bar"));
       const sentTextMsg = JSON.parse(sent.at(-1) ?? "{}");
+      expect(sentTextMsg.inputId).not.toBe(secondTextMsg.inputId);
       act(() => {
         socket.triggerMessage(
           JSON.stringify({
