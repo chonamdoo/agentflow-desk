@@ -49,16 +49,20 @@ export interface NaraOverviewRow {
   label: string;
   meta?: string;
   statusLabel?: string;
+  statusContent?: ReactNode;
   statusTone?: "default" | "go" | "warn" | "done";
+  testId?: string;
   onSelect?: () => void;
 }
 
 export interface NaraOverviewSection {
   id: string;
-  title: string;
+  title?: string;
   items: readonly NaraOverviewRow[];
   initialCount?: number;
   headerAction?: ReactNode;
+  hideCount?: boolean;
+  body?: ReactNode;
 }
 
 function useScrollFades() {
@@ -119,7 +123,9 @@ export function NaraOverviewCard({
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const { ref, innerRef, fades, measure } = useScrollFades();
-  const visibleSections = sections.filter((section) => section.items.length > 0);
+  const visibleSections = sections.filter(
+    (section) => section.items.length > 0 || Boolean(section.body),
+  );
 
   if (visibleSections.length === 0 && !headerContent) return null;
 
@@ -143,73 +149,87 @@ export function NaraOverviewCard({
 
             return (
               <section key={section.id} data-overview-section={section.id}>
-                <div className="mb-1 flex items-center justify-between px-2">
-                  <h3 className="flex items-center gap-1.5 text-[length:var(--t-2xs)] font-medium text-[var(--fg4)]">
-                    <span>{section.title}</span>
-                    <span className="tabular-nums">{section.items.length}</span>
-                  </h3>
-                  {section.headerAction}
-                </div>
-                <div className="flex flex-col gap-0.5">
-                  {shown.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      title={item.label}
-                      onClick={item.onSelect}
-                      disabled={!item.onSelect}
-                      className="nara-row min-h-8 gap-2 px-2 py-1 text-[length:var(--t-ui)] disabled:cursor-default"
-                    >
-                      <span className="min-w-0 flex-1">
-                        <b className="block truncate font-normal text-[var(--fg2)]">{item.label}</b>
-                        {item.meta && (
-                          <small className="block truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
-                            {item.meta}
-                          </small>
-                        )}
-                      </span>
-                      {item.statusLabel && (
-                        <em
-                          className={cn(
-                            "shrink-0 rounded-[var(--r-sm)] bg-[var(--hov)] px-2 py-0.5 text-[length:var(--t-2xs)] not-italic text-[var(--fg3)]",
-                            item.statusTone === "go" && "text-[var(--fg)]",
-                            item.statusTone === "warn" && "text-[var(--failed)]",
-                            item.statusTone === "done" && "text-[var(--fg4)]",
-                          )}
-                        >
-                          {item.statusLabel}
-                        </em>
+                {(section.title || section.headerAction) && (
+                  <div className="mb-1 flex items-center justify-between px-2">
+                    <h3 className="flex items-center gap-1.5 text-[length:var(--t-2xs)] font-medium text-[var(--fg4)]">
+                      {section.title && <span>{section.title}</span>}
+                      {!section.hideCount && section.items.length > 0 && (
+                        <span className="tabular-nums">{section.items.length}</span>
                       )}
-                    </button>
-                  ))}
-                  {hiddenCount > 0 && (
-                    <button
-                      type="button"
-                      aria-expanded={isExpanded}
-                      data-testid={`nara-overview-toggle-${section.id}`}
-                      onClick={() => {
-                        setExpanded((prev) => ({ ...prev, [section.id]: !isExpanded }));
-                        requestAnimationFrame(measure);
-                      }}
-                      className="nara-row min-h-8 gap-2 px-2 py-1 text-[length:var(--t-ui)] text-[var(--fg3)]"
-                    >
-                      <ChevronDown
-                        aria-hidden="true"
-                        className={cn(
-                          "size-3.5 shrink-0 transition-transform duration-[var(--dur-1)]",
-                          isExpanded && "rotate-180",
+                    </h3>
+                    {section.headerAction}
+                  </div>
+                )}
+                {section.body}
+                {section.items.length > 0 && (
+                  <div className="flex flex-col gap-0.5">
+                    {shown.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        data-testid={item.testId}
+                        title={item.label}
+                        onClick={item.onSelect}
+                        disabled={!item.onSelect}
+                        className="nara-row min-h-8 gap-2 px-2 py-1 text-[length:var(--t-ui)] disabled:cursor-default"
+                      >
+                        <span className="min-w-0 flex-1">
+                          <b className="block truncate font-normal text-[var(--fg2)]">
+                            {item.label}
+                          </b>
+                          {item.meta && (
+                            <small className="block truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                              {item.meta}
+                            </small>
+                          )}
+                        </span>
+                        {item.statusContent ? (
+                          <span className="shrink-0">{item.statusContent}</span>
+                        ) : (
+                          item.statusLabel && (
+                            <em
+                              className={cn(
+                                "shrink-0 rounded-[var(--r-sm)] bg-[var(--hov)] px-2 py-0.5 text-[length:var(--t-2xs)] not-italic text-[var(--fg3)]",
+                                item.statusTone === "go" && "text-[var(--fg)]",
+                                item.statusTone === "warn" && "text-[var(--failed)]",
+                                item.statusTone === "done" && "text-[var(--fg4)]",
+                              )}
+                            >
+                              {item.statusLabel}
+                            </em>
+                          )
                         )}
-                      />
-                      <span className="flex-1 text-[length:var(--t-ui)]">
-                        {isExpanded
-                          ? collapseLabel
-                          : expandLabel
-                            ? expandLabel(hiddenCount)
-                            : `더 보기 (${hiddenCount})`}
-                      </span>
-                    </button>
-                  )}
-                </div>
+                      </button>
+                    ))}
+                    {hiddenCount > 0 && (
+                      <button
+                        type="button"
+                        aria-expanded={isExpanded}
+                        data-testid={`nara-overview-toggle-${section.id}`}
+                        onClick={() => {
+                          setExpanded((prev) => ({ ...prev, [section.id]: !isExpanded }));
+                          requestAnimationFrame(measure);
+                        }}
+                        className="nara-row min-h-8 gap-2 px-2 py-1 text-[length:var(--t-ui)] text-[var(--fg3)]"
+                      >
+                        <ChevronDown
+                          aria-hidden="true"
+                          className={cn(
+                            "size-3.5 shrink-0 transition-transform duration-[var(--dur-1)]",
+                            isExpanded && "rotate-180",
+                          )}
+                        />
+                        <span className="flex-1 text-[length:var(--t-ui)]">
+                          {isExpanded
+                            ? collapseLabel
+                            : expandLabel
+                              ? expandLabel(hiddenCount)
+                              : `더 보기 (${hiddenCount})`}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </section>
             );
           })}

@@ -8,6 +8,7 @@ export type RightTab =
   | "diff"
   | "files"
   | "work-items"
+  | "artifacts"
   | "browser"
   | "github"
   | "details"
@@ -18,6 +19,7 @@ const PERSISTABLE_RIGHT_TABS: ReadonlySet<RightTab> = new Set([
   "diff",
   "files",
   "work-items",
+  "artifacts",
   "browser",
   "github",
   "details",
