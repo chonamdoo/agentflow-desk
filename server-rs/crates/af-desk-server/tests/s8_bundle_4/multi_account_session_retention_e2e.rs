@@ -49,11 +49,16 @@ impl ServerFx {
         self.root.join(name)
     }
 
-    async fn start(tag: &str, extra_env: &[(&str, &str)]) -> Self {
+    fn create_root(tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("af-ma-ret-{tag}-{}", uuid::Uuid::new_v4()));
         for d in ["bin", "home", "lock", "data", "proj-a", "proj-b", "logs"] {
             fs::create_dir_all(root.join(d)).expect("mkdir");
         }
+        root
+    }
+
+    async fn start(tag: &str, extra_env: &[(&str, &str)]) -> Self {
+        let root = Self::create_root(tag);
         Self::start_in_root(root, TEST_TOKEN, extra_env).await
     }
 
@@ -65,6 +70,11 @@ impl ServerFx {
         let mut cmd = af_desk_server::git_env::command_std_without_git_env(env!(
             "CARGO_BIN_EXE_af-desk-server"
         ));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("AFDESK_TEST_DISCOVERY_BIN_") {
+                cmd.env_remove(k);
+            }
+        }
         cmd.env(
             "AFDESK_MIGRATIONS_DIR",
             af_desk_db::test_support::migrations_dir(),
@@ -74,6 +84,7 @@ impl ServerFx {
             "PATH",
             format!("{}:/usr/bin:/bin", root.join("bin").display()),
         )
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .env_remove("AFDESK_TEST_PROVIDER_BIN")
         .env_remove("AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE")
         .env_remove("AFDESK_B_OFF");
@@ -1255,6 +1266,8 @@ elif NAME == "agy" and "acp" in ARGS:
         elif method == "session/prompt":
             required("".join(part.get("text", "") for part in message["params"]["prompt"]))
             record(json.dumps(message["params"]["prompt"], ensure_ascii=False))
+            while os.path.exists(os.path.join(ROOT, "hold")):
+                time.sleep(0.005)
             emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": {
                 "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "answer"}}}})
             answer(mid, {"stopReason": "end_turn"})
@@ -1283,13 +1296,38 @@ impl ServerFx {
     }
 
     async fn start_recording_with(tag: &str, env: &[(&str, &str)]) -> Self {
-        let fx = Self::start(tag, env).await;
-        let script = RECORDING_CLI.replace("__ROOT__", &fx.root.display().to_string());
+        let root = Self::create_root(tag);
+        let script = RECORDING_CLI.replace("__ROOT__", &root.display().to_string());
         for name in RECORDED_PROVIDERS {
-            write_exec(&fx.sub("bin").join(name), &script);
+            write_exec(&root.join("bin").join(name), &script);
         }
-        write_exec(&fx.sub("bin").join("security"), "#!/bin/sh\nexit 44\n");
-        fx
+        write_exec(&root.join("bin").join("security"), "#!/bin/sh\nexit 44\n");
+        let disabled_bin = root.join("disabled-discovery-bin").display().to_string();
+        let mut owned_env = vec![(
+            "AFDESK_DISABLE_LIVE_MODEL_DISCOVERY".to_string(),
+            "0".to_string(),
+        )];
+        for provider in af_desk_server::providers::SupportedProvider::ALL {
+            let key = format!(
+                "AFDESK_TEST_DISCOVERY_BIN_{}",
+                provider.id().to_ascii_uppercase()
+            );
+            let value = if RECORDED_PROVIDERS.contains(&provider.id()) {
+                root.join("bin")
+                    .join(provider.descriptor().binary_name)
+                    .display()
+                    .to_string()
+            } else {
+                disabled_bin.clone()
+            };
+            owned_env.push((key, value));
+        }
+        let mut env_refs: Vec<(&str, &str)> = owned_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        env_refs.extend_from_slice(env);
+        Self::start_in_root(root, TEST_TOKEN, &env_refs).await
     }
 
     fn received(&self) -> Vec<Value> {
@@ -2316,6 +2354,16 @@ async fn a_stored_account_named_like_the_default_login_is_not_opened_by_the_defa
         assert_eq!(answered["turns"][1]["status"], "completed", "{answered}");
         assert_eq!(fx.received()[1]["account"], "host", "{provider}");
 
+        fs::write(fx.sub("hold"), "").expect("hold running turn");
+        let (st, held) = fx
+            .api(
+                Method::POST,
+                &format!("{host_path}/messages"),
+                Some(json!({ "text": "holding question" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider}: {held}");
+        fx.wait_for_calls("host", 3).await;
         let (st, queued) = fx
             .api(
                 Method::POST,
@@ -2333,10 +2381,13 @@ async fn a_stored_account_named_like_the_default_login_is_not_opened_by_the_defa
             )
             .await;
         assert_eq!(st, StatusCode::OK, "{provider}: {sent}");
+        fs::remove_file(fx.sub("hold")).expect("release running turn");
         tokio::time::timeout(TIMEOUT, async {
             loop {
                 let (_, detail) = fx.api(Method::GET, &host_path, None).await;
-                if detail["turns"][2]["status"] == "completed" {
+                if detail["turns"][3]["status"] == "completed"
+                    && detail["session"]["status"] != "running"
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2344,11 +2395,46 @@ async fn a_stored_account_named_like_the_default_login_is_not_opened_by_the_defa
         })
         .await
         .expect("queued turn completes");
-        assert_eq!(fx.received()[2]["account"], "host", "{provider}");
+        assert_eq!(fx.received()[3]["account"], "host", "{provider}");
 
         let made = fx.create_session(&project, provider, None).await;
         let waiting = made["sessionId"].as_str().expect("chat").to_string();
-        fx.create_account(&named, provider, "Named").await;
+        let pdir = fx.sub("data").join("profiles").join(&named);
+        fs::create_dir_all(&pdir).expect("profile dir");
+        fs::write(pdir.join("sentinel.json"), r#"{"sentinel":"preserved"}"#).expect("sentinel");
+        let (res_st, res_err) = fx
+            .api(
+                Method::POST,
+                "/api/provider-accounts",
+                Some(json!({
+                    "id": named,
+                    "providerKind": provider,
+                    "label": "Named",
+                    "authMode": "subscription_cli",
+                    "profileIsolation": "isolated_dir",
+                    "profileDir": format!("profiles/{named}")
+                })),
+            )
+            .await;
+        assert_eq!(res_st, StatusCode::BAD_REQUEST, "{provider}: {res_err}");
+        assert_eq!(
+            res_err["error"]["code"], "reserved_account_id",
+            "{provider}: {res_err}"
+        );
+        {
+            let db = DeskDb::open(&fx.sub("data/agentflow.db"), None).expect("open db");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO provider_accounts (
+                        id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
+                        enabled, priority, auth_generation, default_display_number, created_at, updated_at
+                    ) VALUES (?1, ?2, 'Named', 'subscription_cli', 'isolated_dir', ?3, 1, 0, 1, 1, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z')",
+                    af_desk_db::rusqlite::params![named, provider, format!("profiles/{named}")],
+                )?;
+                Ok(())
+            })
+            .expect("seed legacy reserved account row");
+        }
         fx.allow_only_the_default_login(provider, "default").await;
         let calls = fx.received().len();
 
@@ -3154,7 +3240,7 @@ async fn mobile_m_acc_02_permission_gate_and_session_create_bypass_fix() {
 
     let first_prov = providers[0];
     let mob_acc_id = format!("acc-mob-created-{first_prov}");
-    let (mc_st, mc_body) = fx
+    let (mc_dir_st, mc_dir_err) = fx
         .api_bearer(
             Method::POST,
             "/api/provider-accounts",
@@ -3169,7 +3255,31 @@ async fn mobile_m_acc_02_permission_gate_and_session_create_bypass_fix() {
             &std_tok,
         )
         .await;
+    assert_eq!(mc_dir_st, StatusCode::FORBIDDEN, "{mc_dir_err}");
+    assert_eq!(
+        mc_dir_err["error"]["code"], "owner_required",
+        "{mc_dir_err}"
+    );
+
+    let (mc_st, mc_body) = fx
+        .api_bearer(
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": mob_acc_id,
+                "providerKind": first_prov,
+                "label": "Mobile Created",
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir"
+            })),
+            &std_tok,
+        )
+        .await;
     assert_eq!(mc_st, StatusCode::CREATED, "{mc_body}");
+    assert_eq!(
+        mc_body["account"]["profileDir"],
+        format!("profiles/{mob_acc_id}")
+    );
 
     let (mp_st, mp_body) = fx
         .api_bearer(

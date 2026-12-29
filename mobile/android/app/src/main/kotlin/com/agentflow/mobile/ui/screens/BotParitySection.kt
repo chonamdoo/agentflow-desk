@@ -13,7 +13,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -291,8 +293,11 @@ internal fun HtmlResultCard(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
                         .verticalScroll(rememberScrollState())
                         .padding(AgentFlowSpacing.s3u),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     HtmlResultCardBody(
                         title = title,
@@ -302,6 +307,7 @@ internal fun HtmlResultCard(
                         isExpanded = true,
                         onSelectRaw = { showRaw = it },
                         onToggleExpanded = { expanded = false },
+                        modifier = Modifier.widthIn(max = 960.dp),
                     )
                 }
             }

@@ -1,11 +1,14 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.ArtifactHtmlPreview
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.SessionArtifactPreview
 import com.agentflow.mobile.core.model.SessionArtifactSummary
 import com.agentflow.mobile.core.model.SessionDiffSummary
 import com.agentflow.mobile.core.model.SessionFlowSnapshot
 import com.agentflow.mobile.core.model.SessionGithubLinks
+import com.agentflow.mobile.core.model.SessionHtmlArtifacts
+import com.agentflow.mobile.core.model.SessionHtmlPreviewError
 import com.agentflow.mobile.core.model.SessionOverviewData
 import com.agentflow.mobile.core.model.SessionOverviewFormatter
 import com.agentflow.mobile.core.model.runSuspendCatching
@@ -34,6 +37,8 @@ private fun HostProfile.sameHostIdentity(other: HostProfile?): Boolean =
     other != null &&
         id == other.id &&
         baseUrl == other.baseUrl &&
+        environmentId == other.environmentId &&
+        scope == other.scope &&
         pairedAtEpochMs == other.pairedAtEpochMs
 
 private const val MAX_TEXT_PREVIEW_BYTES = 256 * 1024
@@ -127,12 +132,24 @@ class SessionOverviewRepositoryImpl internal constructor(
             val artifactsDeferred = async {
                 runSuspendCatching {
                     val response = api.getTurnArtifacts(binding, id, origin = "turn")
-                    when {
-                        response.isSuccessful -> SessionOverviewMapper.mapArtifacts(response.body())
-                        response.code() == 404 -> emptyList()
-                        else -> null
+                    try {
+                        when {
+                            response.code() == 401 -> {
+                                if (registry.snapshot() === endpoint &&
+                                    host.sameHostIdentity(hostRepository.activeProfile.value)
+                                ) {
+                                    sessionExpiry.expire(host)
+                                }
+                                throw UnauthorizedSessionException()
+                            }
+                            response.isSuccessful -> SessionOverviewMapper.mapArtifacts(response.body())
+                            response.code() == 403 || response.code() == 404 -> emptyList()
+                            else -> null
+                        }
+                    } finally {
+                        response.errorBody()?.close()
                     }
-                }.getOrNull()
+                }
             }
             val githubDeferred = async {
                 val active = hostRepository.activeProfile.value
@@ -152,10 +169,15 @@ class SessionOverviewRepositoryImpl internal constructor(
                 }.getOrNull()
             }
             val flowResult = flowDeferred.await()
-            val artifactsResult = artifactsDeferred.await()
+            val artifactsOutcome = artifactsDeferred.await()
             val githubResult = githubDeferred.await()
             val diffResult = diffDeferred.await()
             ensureEndpointUnchanged(endpoint, host)
+            val artifactsFailure = artifactsOutcome.exceptionOrNull()
+            if (artifactsFailure is UnauthorizedSessionException) {
+                throw artifactsFailure
+            }
+            val artifactsResult = artifactsOutcome.getOrNull()
             if (flowResult == null && artifactsResult == null && githubResult == null && diffResult == null) {
                 throw IOException("요약 정보를 불러오지 못했어요.")
             }
@@ -165,6 +187,7 @@ class SessionOverviewRepositoryImpl internal constructor(
                 artifacts = artifactsResult ?: base?.artifacts.orEmpty(),
                 github = githubResult ?: base?.github ?: SessionGithubLinks(),
                 diff = diffResult ?: base?.diff,
+                artifactsRefreshFailed = artifactsResult == null,
             )
         }
     }
@@ -317,20 +340,95 @@ class SessionOverviewRepositoryImpl internal constructor(
         }
     }
 
+    override suspend fun loadArtifactHtmlPreview(
+        host: HostProfile,
+        artifact: SessionArtifactSummary,
+        sessionId: String,
+        itemId: String,
+    ): Result<ArtifactHtmlPreview> = runSuspendCatching {
+        val cleanSessionId = sessionId.trim()
+        val cleanItemId = itemId.trim()
+        if (cleanSessionId.isEmpty() ||
+            cleanItemId.isEmpty() ||
+            artifact.itemId != cleanItemId ||
+            !SessionHtmlArtifacts.isAttributedHtmlTurnArtifact(artifact, cleanSessionId, artifact.threadId)
+        ) {
+            throw SessionHtmlPreviewError(
+                httpStatus = null,
+                errorCode = "invalid_attribution",
+                message = "HTML 결과를 불러오지 못했어요.",
+            )
+        }
+        val endpoint = requireMatchingEndpoint(host)
+        withContext(ioDispatcher) {
+            val response = api.getArtifactHtmlPreview(
+                host = endpoint.binding,
+                artifactId = artifact.id,
+                view = "html-preview",
+                sessionId = cleanSessionId,
+                itemId = cleanItemId,
+            )
+            try {
+                if (response.code() == 401) {
+                    if (registry.snapshot() === endpoint &&
+                        host.sameHostIdentity(hostRepository.activeProfile.value)
+                    ) {
+                        sessionExpiry.expire(host)
+                    }
+                    throw UnauthorizedSessionException()
+                }
+                ensureEndpointUnchanged(endpoint, host)
+                if (!response.isSuccessful) {
+                    val status = response.code()
+                    val code = parseApiError(response.errorBody()?.string())?.code
+                    val message = when {
+                        status == 413 || code == "preview_too_large" ->
+                            "파일이 커서 미리 볼 수 없어요. 데스크톱에서 원본 파일을 확인해 주세요."
+                        code == "preview_changed" || code == "artifact_integrity_mismatch" ->
+                            "HTML 결과가 바뀌었거나 무결성 확인에 실패해 표시하지 않았어요."
+                        else -> "HTML 결과를 불러오지 못했어요."
+                    }
+                    throw SessionHtmlPreviewError(httpStatus = status, errorCode = code, message = message)
+                }
+                val parsed = SessionOverviewMapper.parseArtifactHtmlPreview(
+                    obj = response.body(),
+                    expectedArtifactId = artifact.id,
+                    expectedSessionId = cleanSessionId,
+                    expectedItemId = cleanItemId,
+                ) ?: throw SessionHtmlPreviewError(
+                    httpStatus = response.code(),
+                    errorCode = "invalid_html_preview_payload",
+                    message = "HTML 결과를 불러오지 못했어요.",
+                )
+                ensureEndpointUnchanged(endpoint, host)
+                parsed
+            } finally {
+                response.errorBody()?.close()
+            }
+        }
+    }
+
     private fun requireMatchingEndpoint(host: HostProfile): ActiveHostEndpoint {
         val endpoint = registry.snapshot()
         val active = hostRepository.activeProfile.value
         if (endpoint == null ||
+            endpoint.isRevoked ||
             endpoint.baseUrl != host.baseUrl ||
             !host.sameHostIdentity(active) ||
             sessionExpiry.isExpired(host)
         ) {
+            if (endpoint?.isRevoked == true || sessionExpiry.isExpired(host)) {
+                throw UnauthorizedSessionException()
+            }
             throw IOException("연결된 실행 컴퓨터가 바뀌었어요.")
         }
         return endpoint
     }
 
     private fun ensureEndpointUnchanged(endpoint: ActiveHostEndpoint, host: HostProfile) {
+        if (endpoint.isRevoked || sessionExpiry.isExpired(host)) {
+            throw UnauthorizedSessionException()
+        }
         if (registry.snapshot() !== endpoint || !host.sameHostIdentity(hostRepository.activeProfile.value)) {
             throw IOException("연결된 실행 컴퓨터가 바뀌었어요.")
         }

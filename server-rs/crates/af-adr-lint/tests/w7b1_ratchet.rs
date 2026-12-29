@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -76,11 +78,12 @@ impl Drop for TempRepo {
 }
 
 fn run_cli(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_af-adr-lint"))
-        .args(args)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-adr-lint"));
+    cmd.args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("ADR_ALLOW_LEGACY_TS")
+        .env_remove("ADR_ALLOW_LEGACY_TS");
+    support::clear_ds_guard_disable_envs(&mut cmd)
         .output()
         .expect("run af-adr-lint")
 }
@@ -131,6 +134,7 @@ fn setup_base_repo(prefix: &str) -> TempRepo {
         "server-rs/crates/af-desk-db/src/lib.rs",
         "pub fn db_ok() -> bool { true }\n",
     );
+    support::write_shared_parts_fixture(repo.path());
     repo.git(&["add", "."]);
     repo.git(&["commit", "-m", "base"]);
     repo
@@ -192,9 +196,9 @@ fn not_built_zero_ratchet_catches_diff_and_repo_and_allows_clean() {
         "main",
     ]);
     assert_eq!(guards_fail.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&guards_fail.stderr).contains(R::NoCapabilityNotBuilt.as_str())
-    );
+    let guards_stderr = String::from_utf8_lossy(&guards_fail.stderr);
+    assert!(guards_stderr.contains(R::NoCapabilityNotBuilt.as_str()));
+    support::assert_no_ds_violations(&guards_stderr);
 
     let manifests_fail = run_cli(&["--repo-root", root, "--check-manifests"]);
     assert_eq!(manifests_fail.status.code(), Some(1));
@@ -277,9 +281,9 @@ fn g1_and_g3_pending_zero_ratchets_and_opt_in_flag() {
         "main",
     ]);
     assert_eq!(g3_guards_fail.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&g3_guards_fail.stderr).contains(R::NoG3SettingsPending.as_str())
-    );
+    let g3_stderr = String::from_utf8_lossy(&g3_guards_fail.stderr);
+    assert!(g3_stderr.contains(R::NoG3SettingsPending.as_str()));
+    support::assert_no_ds_violations(&g3_stderr);
 
     let g3_opt_in_fail = run_cli(&["--repo-root", root, "--check-pending-zero"]);
     assert_eq!(g3_opt_in_fail.status.code(), Some(1));
@@ -675,7 +679,9 @@ fn class_ab_boundary_and_unship_trigger_on_class_b_additions() {
         "main",
     ]);
     assert_eq!(guards_fail.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&guards_fail.stderr).contains(R::ClassABBoundary.as_str()));
+    let guards_stderr = String::from_utf8_lossy(&guards_fail.stderr);
+    assert!(guards_stderr.contains(R::ClassABBoundary.as_str()));
+    support::assert_no_ds_violations(&guards_stderr);
 
     let cfg_off = RepoGuardConfig {
         rules: RepoGuardRules::all().without(R::ClassABBoundary),

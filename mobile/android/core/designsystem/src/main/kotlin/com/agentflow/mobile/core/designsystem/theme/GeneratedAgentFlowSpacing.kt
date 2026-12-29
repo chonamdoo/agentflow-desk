@@ -3,6 +3,7 @@ package com.agentflow.mobile.core.designsystem.theme
 import androidx.compose.ui.unit.dp
 
 internal object GeneratedAgentFlowSpacing {
+    val zero = 0.dp
     val s0_5u = 2.dp
     val s1u = 4.dp
     val s1_5u = 6.dp

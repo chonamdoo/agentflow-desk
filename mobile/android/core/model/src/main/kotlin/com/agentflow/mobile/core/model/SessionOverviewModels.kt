@@ -51,7 +51,87 @@ data class SessionArtifactSummary(
     val sizeBytes: Long = 0L,
     val createdAt: String = "",
     val isExecutable: Boolean = false,
+    val sha256: String? = null,
+    val projectId: String? = null,
+    val sessionId: String? = null,
+    val threadId: String? = null,
+    val itemId: String? = null,
 )
+
+@Immutable
+data class ArtifactHtmlPreview(
+    val artifactId: String,
+    val sessionId: String,
+    val itemId: String,
+    val title: String,
+    val rawSource: String,
+    val htmlPreview: HtmlResultPreview,
+)
+
+class SessionHtmlPreviewError(
+    val httpStatus: Int? = null,
+    val errorCode: String? = null,
+    message: String,
+) : IllegalStateException(message)
+
+object SessionHtmlArtifacts {
+    const val SCHEMA_VERSION = "afdesk.html-preview/1"
+    const val MAX_PREVIEW_BYTES = 524_288
+    private val turnResultIdRegex = Regex("^tres-[a-f0-9]{64}$")
+    private val sha256HexRegex = Regex("^[a-f0-9]{64}$")
+
+    fun normalizeMimeType(raw: String): String =
+        raw.substringBefore(';').trim().lowercase(Locale.ROOT)
+
+    fun isAttributedHtmlTurnArtifact(
+        artifact: SessionArtifactSummary,
+        sessionId: String,
+        threadId: String? = null,
+        requireThreadId: Boolean = false,
+    ): Boolean {
+        val targetSessionId = sessionId.trim()
+        if (targetSessionId.isEmpty()) return false
+        if (!turnResultIdRegex.matches(artifact.id)) return false
+        if (artifact.kind != "file") return false
+        if (artifact.sessionId != targetSessionId) return false
+        val artThreadId = artifact.threadId?.trim().orEmpty()
+        if (artThreadId.isEmpty()) return false
+        val expectedThreadId = threadId?.trim().orEmpty()
+        if (requireThreadId && expectedThreadId.isEmpty()) return false
+        if (expectedThreadId.isNotEmpty() && artThreadId != expectedThreadId) return false
+        if (artifact.itemId?.trim().isNullOrEmpty()) return false
+        if (normalizeMimeType(artifact.mediaType) != "text/html") return false
+        val sha = artifact.sha256.orEmpty()
+        if (!sha256HexRegex.matches(sha)) return false
+        if (SessionOverviewFormatter.isExecutableArtifact(
+                name = artifact.name,
+                mediaType = artifact.mediaType,
+                kind = artifact.kind,
+                serverFlag = artifact.isExecutable,
+            )
+        ) {
+            return false
+        }
+        return true
+    }
+
+    fun groupByItemId(
+        artifacts: List<SessionArtifactSummary>,
+        sessionId: String,
+        threadId: String? = null,
+        requireThreadId: Boolean = false,
+    ): Map<String, List<SessionArtifactSummary>> {
+        if (sessionId.isBlank() || artifacts.isEmpty()) return emptyMap()
+        val grouped = linkedMapOf<String, MutableList<SessionArtifactSummary>>()
+        for (artifact in artifacts) {
+            if (!isAttributedHtmlTurnArtifact(artifact, sessionId, threadId, requireThreadId)) continue
+            val itemId = artifact.itemId?.trim().orEmpty()
+            if (itemId.isEmpty()) continue
+            grouped.getOrPut(itemId) { mutableListOf() }.add(artifact)
+        }
+        return grouped
+    }
+}
 
 @Immutable
 data class SessionArtifactPreview(
@@ -131,6 +211,7 @@ data class SessionOverviewData(
     val artifacts: List<SessionArtifactSummary> = emptyList(),
     val github: SessionGithubLinks = SessionGithubLinks(),
     val diff: SessionDiffSummary? = null,
+    val artifactsRefreshFailed: Boolean = false,
 )
 
 object SessionOverviewFormatter {

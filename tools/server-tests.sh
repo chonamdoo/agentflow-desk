@@ -33,6 +33,7 @@ TEST_BINS=(
   "af-skills-mcp desk-skills AFDESK_DESK_SKILLS_BIN"
   "af-journey-runner af-journey-runner AFDESK_JOURNEY_RUNNER_BIN"
   "af-qa-node qa-node AFDESK_QA_NODE_BIN"
+  "af-desk-tools af-skill-eval-loop AF_SKILL_EVAL_LOOP_BIN"
 )
 
 die() {
