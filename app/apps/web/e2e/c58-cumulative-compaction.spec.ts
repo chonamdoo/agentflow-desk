@@ -244,6 +244,14 @@ async function openDetailsTab(page: Page, isTouch: boolean) {
   await expect(reading).toBeVisible();
 }
 
+async function closeMobileRightSheet(page: Page) {
+  const sheet = page.getByTestId("right-sheet");
+  const backButton = sheet.getByRole("button", { name: "뒤로" });
+  await expect(backButton).toBeVisible();
+  await backButton.tap();
+  await expect(sheet).toHaveCount(0);
+}
+
 test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now for every provider, and persists compaction override/release across restart", async ({
   browser,
 }) => {
@@ -338,15 +346,16 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
       await prePage.goto(`${server.url}/sessions/${encodeURIComponent(sid)}`, {
         waitUntil: "networkidle",
       });
-      await expect(prePage.getByTestId("session-cost")).toHaveCount(0);
       await openDetailsTab(prePage, true);
+      await expect(prePage.getByTestId("details-total-tokens")).toHaveCount(0);
+      await expect(prePage.getByTestId("details-cost")).toHaveCount(0);
+      await expect(prePage.getByTestId("right-sheet").getByText("아직 사용량 없음")).toBeVisible();
       const preReading = prePage.getByTestId("context-window-reading");
       await expect(preReading).toHaveAttribute("data-usage-status", "unknown");
       const preReadingText = (await preReading.textContent())?.trim() ?? "";
       expect(preReadingText).toContain("—");
       expect(preReadingText).not.toMatch(/^0\s*\//);
-      await prePage.locator('button[aria-label="패널 닫기"]').tap();
-      await expect(prePage.getByTestId("right-sheet")).toHaveCount(0);
+      await closeMobileRightSheet(prePage);
       await preTouchCtx.close();
 
       await fetchJson(
@@ -391,18 +400,19 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
       });
       await openDetailsTab(wpage, false);
       await expect(wpage.getByTestId("details-total-tokens")).toBeVisible();
-      const wideChipText = (await wpage.getByTestId("session-cost").innerText()).trim();
+      await expect(wpage.getByTestId("details-cost")).toBeVisible();
+      const wideCostText = (await wpage.getByTestId("details-cost").innerText()).trim();
       const wideDetailsText = (await wpage.getByTestId("details-total-tokens").innerText()).trim();
       const wideCheck = await wpage.evaluate(() => {
         const vw = window.innerWidth;
         const vh = window.innerHeight;
-        const chip = document.querySelector('[data-testid="session-cost"]');
+        const cost = document.querySelector('[data-testid="details-cost"]');
         const det = document.querySelector('[data-testid="details-total-tokens"]');
-        const cr = chip?.getBoundingClientRect();
+        const cr = cost?.getBoundingClientRect();
         const dr = det?.getBoundingClientRect();
         return {
           overflowX: document.documentElement.scrollWidth - vw,
-          chipInViewport: Boolean(
+          costInViewport: Boolean(
             cr && cr.width > 0 && cr.height > 0 && cr.right <= vw + 1 && cr.bottom <= vh + 1,
           ),
           detailsInViewport: Boolean(
@@ -412,9 +422,8 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
         };
       });
       expect(wideCheck.overflowX).toBe(0);
-      expect(wideCheck.chipInViewport).toBe(true);
-      expect(wideChipText).toContain(target.expectedTok);
-      expect(wideChipText).toContain("$");
+      expect(wideCheck.costInViewport).toBe(true);
+      expect(wideCostText).toContain("$");
       expect(wideCheck.detailsInViewport).toBe(true);
       expect(wideDetailsText).toContain(`${target.expectedTok} · 2 턴`);
       expect(wideCheck.compactNowCount).toBe(1);
@@ -433,36 +442,20 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
       await tpage.goto(`${server.url}/sessions/${encodeURIComponent(sid)}`, {
         waitUntil: "networkidle",
       });
-      await expect(tpage.getByTestId("session-cost")).toBeVisible();
-      const touchHeaderVisibleText = (await tpage.getByTestId("session-cost").innerText()).trim();
       const touchHeader = await tpage.evaluate(() => {
         const vw = window.innerWidth;
         const vh = window.innerHeight;
-        const chip = document.querySelector('[data-testid="session-cost"]');
-        const cr = chip?.getBoundingClientRect();
-        const childSpans = Array.from(chip?.querySelectorAll(":scope > span") ?? []).map((el) => {
-          const r = el.getBoundingClientRect();
-          const cs = getComputedStyle(el);
-          return {
-            display: cs.display,
-            visible: cs.display !== "none" && r.width > 0 && r.height > 0,
-          };
-        });
+        const header = document.querySelector('header[data-chat-header="true"]');
+        const hr = header?.getBoundingClientRect();
         return {
           overflowX: document.documentElement.scrollWidth - vw,
           inViewport: Boolean(
-            cr && cr.width > 0 && cr.height > 0 && cr.right <= vw + 1 && cr.bottom <= vh + 1,
+            hr && hr.width > 0 && hr.height > 0 && hr.right <= vw + 1 && hr.bottom <= vh + 1,
           ),
-          visibleChildSpans: childSpans.filter((c) => c.visible),
-          hiddenChildSpans: childSpans.filter((c) => !c.visible),
         };
       });
       expect(touchHeader.overflowX).toBe(0);
       expect(touchHeader.inViewport).toBe(true);
-      expect(touchHeaderVisibleText).toBe(target.expectedTok);
-      expect(touchHeaderVisibleText).not.toContain("$");
-      expect(touchHeader.visibleChildSpans).toHaveLength(0);
-      expect(touchHeader.hiddenChildSpans.length).toBeGreaterThanOrEqual(2);
 
       await openDetailsTab(tpage, true);
       await expect(tpage.getByTestId("details-total-tokens")).toBeVisible();
@@ -471,14 +464,42 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
       const touchTotalVisibleText = (
         await tpage.getByTestId("details-total-tokens").innerText()
       ).trim();
+      await expect
+        .poll(async () =>
+          tpage.evaluate(() => {
+            const vw = window.innerWidth;
+            const cost = document.querySelector('[data-testid="details-cost"]');
+            const tot = document.querySelector('[data-testid="details-total-tokens"]');
+            const cr = cost?.getBoundingClientRect();
+            const tr = tot?.getBoundingClientRect();
+            return Boolean(
+              cr &&
+                cr.width > 0 &&
+                cr.height > 0 &&
+                cr.left >= -1 &&
+                cr.right <= vw + 1 &&
+                tr &&
+                tr.width > 0 &&
+                tr.height > 0 &&
+                tr.left >= -1 &&
+                tr.right <= vw + 1,
+            );
+          }),
+        )
+        .toBe(true);
       const touchDetails = await tpage.evaluate(() => {
+        const vw = window.innerWidth;
         const cost = document.querySelector('[data-testid="details-cost"]');
         const tot = document.querySelector('[data-testid="details-total-tokens"]');
         const cr = cost?.getBoundingClientRect();
         const tr = tot?.getBoundingClientRect();
         return {
-          costVisible: Boolean(cr && cr.width > 0 && cr.height > 0),
-          totVisible: Boolean(tr && tr.width > 0 && tr.height > 0),
+          costVisible: Boolean(
+            cr && cr.width > 0 && cr.height > 0 && cr.left >= -1 && cr.right <= vw + 1,
+          ),
+          totVisible: Boolean(
+            tr && tr.width > 0 && tr.height > 0 && tr.left >= -1 && tr.right <= vw + 1,
+          ),
         };
       });
       expect(touchDetails.costVisible).toBe(true);
@@ -500,7 +521,11 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
               const sheet = document.querySelector('[data-testid="right-sheet"]');
               const sr = sheet?.getBoundingClientRect();
               const tot = document.querySelector('[data-testid="details-total-tokens"]');
+              const cost = document.querySelector('[data-testid="details-cost"]');
               const tr = tot?.getBoundingClientRect();
+              const cr = cost?.getBoundingClientRect();
+              const back = sheet?.querySelector('[data-testid="nara-dock-back"]');
+              const br = back?.getBoundingClientRect();
               return Boolean(
                 sr &&
                   sr.width > 0 &&
@@ -509,7 +534,15 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
                   tr.width > 0 &&
                   tr.height > 0 &&
                   tr.left >= -1 &&
-                  tr.right <= vw + 1,
+                  tr.right <= vw + 1 &&
+                  cr &&
+                  cr.width > 0 &&
+                  cr.height > 0 &&
+                  cr.left >= -1 &&
+                  cr.right <= vw + 1 &&
+                  br &&
+                  br.width >= 44 &&
+                  br.height >= 44,
               );
             }),
           )
@@ -519,55 +552,68 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
           const sheet = document.querySelector('[data-testid="right-sheet"]');
           const sr = sheet?.getBoundingClientRect();
           const tot = document.querySelector('[data-testid="details-total-tokens"]');
+          const cost = document.querySelector('[data-testid="details-cost"]');
           const tr = tot?.getBoundingClientRect();
+          const cr = cost?.getBoundingClientRect();
+          const back = sheet?.querySelector('[data-testid="nara-dock-back"]');
+          const br = back?.getBoundingClientRect();
           return {
             overflowX: Math.max(0, document.documentElement.scrollWidth - vw),
             sheetVisible: Boolean(sr && sr.width > 0 && sr.height > 0 && sr.right <= vw + 1),
             totInViewport: Boolean(
               tr && tr.width > 0 && tr.height > 0 && tr.left >= -1 && tr.right <= vw + 1,
             ),
+            costInViewport: Boolean(
+              cr && cr.width > 0 && cr.height > 0 && cr.left >= -1 && cr.right <= vw + 1,
+            ),
+            backTouchTargetOk: Boolean(br && br.width >= 44 && br.height >= 44),
             bodyBg: getComputedStyle(document.body).backgroundColor,
           };
         });
         expect(sheetMetrics.overflowX).toBe(0);
         expect(sheetMetrics.sheetVisible).toBe(true);
         expect(sheetMetrics.totInViewport).toBe(true);
+        expect(sheetMetrics.costInViewport).toBe(true);
+        expect(sheetMetrics.backTouchTargetOk).toBe(true);
         if (evidenceDir) {
           await tpage.screenshot({
             path: join(evidenceDir, `c58-2-${target.id}-390-${theme}-sheet.png`),
             animations: "disabled",
           });
         }
-        await tpage.locator('button[aria-label="패널 닫기"]').tap();
-        await expect(tpage.getByTestId("right-sheet")).toHaveCount(0);
-        await expect(tpage.getByTestId("session-cost")).toBeVisible();
-        const headerPad = await tpage.evaluate(() => {
-          const chip = document.querySelector('[data-testid="session-cost"]');
-          if (!chip) return null;
-          const cs = getComputedStyle(chip);
-          const cr = chip.getBoundingClientRect();
+        await closeMobileRightSheet(tpage);
+        const headerMetrics = await tpage.evaluate(() => {
+          const header = document.querySelector('header[data-chat-header="true"]');
+          if (!header) return null;
+          const cs = getComputedStyle(header);
+          const hr = header.getBoundingClientRect();
           return {
             overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
-            inViewport: cr.width > 0 && cr.height > 0 && cr.right <= window.innerWidth + 1,
+            inViewport: hr.width > 0 && hr.height > 0 && hr.right <= window.innerWidth + 1,
             symmetricPadDiffPx: Math.abs(
               Number.parseFloat(cs.paddingTop) - Number.parseFloat(cs.paddingBottom),
             ),
           };
         });
-        expect(headerPad?.overflowX).toBe(0);
-        expect(headerPad?.inViewport).toBe(true);
-        expect(headerPad?.symmetricPadDiffPx).toBeLessThanOrEqual(1.5);
+        expect(headerMetrics?.overflowX).toBe(0);
+        expect(headerMetrics?.inViewport).toBe(true);
+        expect(headerMetrics?.symmetricPadDiffPx).toBeLessThanOrEqual(1.5);
         if (evidenceDir) {
           await tpage.screenshot({
             path: join(evidenceDir, `c58-2-${target.id}-390-${theme}-header.png`),
             animations: "disabled",
           });
         }
-        themeChecks[theme] = { sheetMetrics, headerPad, closedCleanly: true };
+        themeChecks[theme] = { sheetMetrics, headerMetrics, closedCleanly: true };
         if (theme === "dark") {
           await openDetailsTab(tpage, true);
         }
       }
+      const dBg = (themeChecks.dark as { sheetMetrics?: { bodyBg?: string } })?.sheetMetrics
+        ?.bodyBg;
+      const lBg = (themeChecks.light as { sheetMetrics?: { bodyBg?: string } })?.sheetMetrics
+        ?.bodyBg;
+      expect(dBg).not.toBe(lBg);
       c58ProviderReports.push({
         provider: target.id,
         model: target.model,
@@ -584,7 +630,8 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
           totalTokens: usageAfter.totals.totalTokens,
           contextUsedTokens: usageAfter.contextUsage?.usedTokens ?? null,
         },
-        touchHeaderVisibleText,
+        wideCostText,
+        wideDetailsText,
         touchCostVisibleText,
         touchTotalVisibleText,
         themeChecks,
@@ -699,7 +746,7 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
         const input = document.querySelector(`[data-testid="${id}"]`);
         const describedBy = input?.getAttribute("aria-describedby");
         const errorEl = describedBy ? document.getElementById(describedBy) : null;
-        const card = input?.closest(".card");
+        const card = input?.closest('[data-part="form"]');
         if (!errorEl || !card) return null;
         const errRect = errorEl.getBoundingClientRect();
         const cardRect = card.getBoundingClientRect();
@@ -1232,14 +1279,24 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
       await page.goto(`${server.url}/sessions/${encodeURIComponent(sessionIds[target.id] ?? "")}`, {
         waitUntil: "networkidle",
       });
+      const turnText = `[USAGE:tokens] turn 1 ${target.id}`;
+      const replyPattern = new RegExp(`${target.id} ok`);
+      const draftText = `보존 초안 ${target.id}`;
+      const composerField = page.locator(".message-box .message-body").first();
+      await expect(page.getByText(turnText).first(), target.id).toBeVisible();
+      await expect(page.getByText(replyPattern).first(), target.id).toBeVisible();
+      await composerField.fill(draftText);
+      await expect(composerField, target.id).toHaveText(draftText);
       await openDetailsTab(page, false);
       await page.getByTestId("compact-now").click();
       await page.getByRole("button", { name: "지금 압축" }).click();
-      await expect(page.getByTestId("compaction-status-bar"), target.id).toBeVisible();
-      await expect(page.getByTestId("compaction-status-bar"), target.id).toHaveAttribute(
-        "data-phase",
-        /^(busy|done)$/,
-      );
+      const statusBar = page.getByTestId("compaction-status-bar");
+      await expect(statusBar, target.id).toHaveCount(1);
+      await expect(statusBar, target.id).toBeVisible();
+      await expect(statusBar, target.id).toHaveAttribute("data-phase", /^(busy|done)$/);
+      await expect(composerField, target.id).toHaveText(draftText);
+      await expect(page.getByText(turnText).first(), target.id).toBeVisible();
+      await expect(page.getByText(replyPattern).first(), target.id).toBeVisible();
     }
 
     await lcCtx.close();
