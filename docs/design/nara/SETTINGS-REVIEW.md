@@ -7,7 +7,7 @@
 ## 시안을 읽는 방법
 
 - 최신 화면 764종과 세부 동작 471종, 보완 전용 화면 476종은 각각 다크와 라이트를 지원한다. 화면과 크기를 고를 수 있다. 계정, 로그인, 코드, 네트워크, 작업 결과는 예시다. 실제 계정 정보는 입력하지 않는다.
-- 피처맵 548행 중 509행에 관련 시안을 연결했다. 11행은 권한·기능에 따른 노출 제한, 10행은 서버 검증, 8행은 정책, 10행은 제외 대상이다. 같은 화면이 여러 행에 해당할 수 있다. 각 행에서 설명한 동작 전체가 구현됐다는 뜻은 아니다.
+- 피처맵 552행 중 513행에 관련 시안을 연결했다. 11행은 권한·기능에 따른 노출 제한, 10행은 서버 검증, 8행은 정책, 10행은 제외 대상이다. 같은 화면이 여러 행에 해당할 수 있다. 각 행에서 설명한 동작 전체가 구현됐다는 뜻은 아니다.
 - 각 행에서 **동작 열기**를 누르면 최신 화면으로 바로 이동한다. 시안 동작 확인은 해당 행에 적은 예시와 결과에 한한다. 서버 저장, 권한과 실제 기기에서의 동작은 제품 확인이 필요하다.
 - 설정의 기본안은 중앙 오버레이다. 전체 화면과 나란히 비교할 수 있다. 좁은 창은 목록과 상세로 나누고 복귀 위치를 유지한다.
 - iPhone·Android·모바일 웹은 같은 하단 탭을 사용한다. 하단 탭은 말풍선·방패·폴더 아이콘만 표시한다. 표시 글자를 빼고 접근성 이름(대화·확인·프로젝트)과 선택 상태를 유지한다. 선택한 탭은 다크에서 짙은 회색 바탕에 흰 아이콘, 라이트에서 흰 바탕에 짙은 아이콘이다. 나머지 아이콘은 회색이다. 제목 아래에 설명을 붙이지 않는다. 서랍에서 여는 상세는 전체 화면이다. 탭을 가리고 뒤로 가면 초안과 이전 위치를 복원한다. 안전 영역, 키보드, 44pt와 48dp의 터치 영역, 시스템 뒤로 가기는 플랫폼에 맞춘다. [Apple 디자인](https://developer.apple.com/kr/design/)과 [Android 접근성](https://developer.android.com/guide/topics/ui/accessibility/apps)을 참고한다.
@@ -44,7 +44,7 @@
 | 스레드 | `app/apps/web/src/components/workbench/right-panel.tsx:368`, `experiments/desk-gpui/crates/desk-gpui/src/overview_rail.rs:1254`, `mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/AgentFlowAppShell.kt:980`, `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/OverviewPanelView.swift:473`에 개요가 있다. | 실행 컴퓨터, 실행 서버, 진행, 결과, 할 일, 변경 파일, 이슈·PR, 실행 화면을 대화별로 확인한다. 기존 기능을 재사용한다. |
 | 로그인 | 웹 `app/apps/web/src/components/settings/add-account-dialog.tsx:129`의 생성과 계정 로그인은 분리돼 있다. Mac `experiments/desk-gpui/crates/desk-gpui/src/remote_login_modal.rs:320`도 인증을 확인한다. | 별칭만으로 연결 상태가 되지 않는다. 대기, 실패, 취소, 만료, 중복과 계정별 로그아웃을 검증한다. |
 | 계정 | `server-rs/crates/af-desk-server/src/providers/codex.rs:315`, `server-rs/crates/af-desk-server/src/providers/claude.rs:1207`, `server-rs/crates/af-desk-server/src/agy_account.rs:27`, `server-rs/crates/af-desk-server/src/providers/grok.rs:96`의 지원 범위가 다르다. Codex와 달리 Claude는 계정별 한도 출처가 꺼져 있다. Antigravity 로그인과 계정 격리는 별개다. Grok의 실행 폴더 지정만으로 다중 로그인을 보장할 수 없다. | 앞으로 추가하는 프로바이더도 1개 이상 여러 계정을 지원한다. 프로바이더와 계정 ID로 인증, 실행 폴더, 한도, 토큰을 구분한다. 실측하지 못한 계정에는 미확인으로 표시한다. |
-| 사용량 | `experiments/desk-gpui/crates/desk-gpui/src/usage_overlay.rs:1025`, `app/apps/web/src/components/usage/daily-chart.tsx:62`, `mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/NaraUsageSheet.kt:1195`, `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/NaraUsageSheetView.swift:990`의 기존 표시 경로를 확인했다. | 한도·토큰·비용에서 프로바이더별과 계정별 조회를 제공한다. 미귀속 수치는 임의 분배하지 않는다. 공유 한도를 중복 합산하지 않는다. |
+| 사용량 | `experiments/desk-gpui/crates/desk-gpui/src/usage_overlay.rs:1284`, `app/apps/web/src/components/usage/daily-chart.tsx:27`, `mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/NaraUsageSheet.kt:1226`(`asFullScreen = true`, `nara-usage-screen`), `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/NaraUsageSheetView.swift:1193`(`fullScreenCover`, `ios-id:nara-usage-sheet`)의 기존 표시 경로를 확인했다. | 한도·토큰·비용에서 프로바이더별과 계정별 조회를 제공한다. 미귀속 수치는 임의 분배하지 않는다. 공유 한도를 중복 합산하지 않는다. |
 | 같은 서버 이어보기 | `app/apps/web/src/lib/api/realtime-socket.ts:264`의 fromSeq와 `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowAGUI/AgUiStreamClient.swift:197`의 Last-Event-ID로 이어 읽는 경로가 있다. | 같은 서버와 프로젝트, 같은 세션의 권한을 확인한다. 별도 서버로 이력을 복제하는 동작은 [미확인]이다. |
 | 클라우드와 여러 실행 기기 | `experiments/desk-gpui/crates/desk-gpui/src/host_onboarding_modal.rs:259`의 호스트 등록과 `server-rs/crates/af-desk-server/src/orchestration/pm_runtime.rs:2737`의 작업 시작을 대조했다. 중계·승인 계획·작업 임대 계약은 있다. 여러 기기에 배정해 결과를 모으는 운영 경로는 찾지 못했다. | 원래 대화가 있는 서버를 기준으로 작업별 기기를 선택한다. 승인한 코드와 검사 범위만 보낸다. 기기별 상태와 늦은 결과를 구분한다. 전체 완료는 원본의 `run.done`으로만 확정한다. |
 | 차단 조건 | `design/SPEC/CONTRACTS.md:2552`의 원격 기본 비활성, `server-rs/crates/af-desk-server/src/file_viewer.rs:2562`의 로컬 소유자 제한은 유지한다. | 기본 비활성과 접근 제한은 결함으로 집계하지 않았다. 승인된 정책 안에서만 연결한다. |
@@ -154,7 +154,7 @@
 | 미러 도구와 대화 결과 | 6 | 0 | 같은 폭에서 기기별 도구, 한글 입력, 회전, HTML 원문과 확대, 압축 상태, 최신 이동 |
 
 - 미러링 검사는 1312×840, 1180×760, 768×700, 390×844, 360×800, 320×568에서 대화·Android·Chrome·iPhone·메뉴·에이전트·대상 전환·끊김을 열었다.
-- 세부 동작과 배치의 수치는 시안 제작 시점에 기록한 결과다. 저장소의 링크 검사는 양쪽 테마에서 509행을 각각 열며, 구형 링크, 스레드 토글, 다섯 환경의 첨부·말하기·확인 동작도 검사한다. 모든 단계의 입력과 드래그를 재생하지 않는다.
+- 세부 동작과 배치의 수치는 시안 제작 시점에 기록한 결과다. 저장소의 링크 검사는 양쪽 테마에서 513행을 각각 열며, 구형 링크, 스레드 토글, 다섯 환경의 첨부·말하기·확인 동작도 검사한다. 모든 단계의 입력과 드래그를 재생하지 않는다.
 - 좁은 창에서 미러가 대화를 덮거나 크게 보기를 선택하면 스레드 버튼은 잠시 비활성화한다. 시안에서 두 테마로 1100·920·919·800·760·1100px을 차례로 확인했다. 숨김과 다시 표시, 확대와 복귀, 미러 닫기 뒤에도 스레드의 스크롤 위치가 유지됐다.
 - 웹 제품에서 #4348의 모의 작업 대화를 열었다. `854f3657b1`에서 1440px을 1100px로 줄이면 오른쪽 영역이 사라졌다. `1f9cff1b4e`에서는 같은 순서로 줄여도 왼쪽 메뉴가 접히고 대화·미러·오른쪽 영역이 모두 남았다. 우측 기본 화면이 변경 파일인 점과 일반 대화의 스레드 진입은 #4275에서 추적한다. 실제 기기 영상 검증은 별도다.
 
