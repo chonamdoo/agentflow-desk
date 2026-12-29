@@ -69,6 +69,106 @@ async fn http_req(
     (status, parsed)
 }
 
+async fn http_get_with_etag(
+    port: u16,
+    token: &str,
+    path: &str,
+    if_none_match: Option<&str>,
+) -> (StatusCode, Option<String>, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {token}"));
+    if let Some(tag) = if_none_match {
+        builder = builder.header("if-none-match", tag);
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::new()))
+        .expect("build req");
+    let resp = sender.send_request(req).await.expect("send req");
+    let status = resp.status();
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+    (status, etag, parsed)
+}
+
+async fn wait_ws_session_updated(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    session_id: &str,
+    expected_pinned_at: Option<&str>,
+    expected_updated_at: &str,
+    min_seq: i64,
+) -> i64 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let next = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
+        if let Ok(Some(Ok(Message::Text(text)))) = next
+            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            && let Some(events) = parsed["events"].as_array()
+        {
+            for ev in events {
+                let seq = ev["seq"].as_i64().unwrap_or(0);
+                let session = &ev["payload"]["session"];
+                let pinned_matches = match expected_pinned_at {
+                    Some(ts) => session["pinnedAt"].as_str() == Some(ts),
+                    None => session.get("pinnedAt") == Some(&Value::Null),
+                };
+                if seq > min_seq
+                    && ev["type"] == "session.updated"
+                    && session["id"] == session_id
+                    && pinned_matches
+                    && session["updatedAt"].as_str() == Some(expected_updated_at)
+                {
+                    return seq;
+                }
+            }
+        }
+    }
+    panic!(
+        "timed out waiting for session.updated id={session_id} pinnedAt={expected_pinned_at:?} updatedAt={expected_updated_at} min_seq={min_seq}"
+    );
+}
+
+fn sorted_session_ids(sessions: &[Value], wanted: &[&str]) -> Vec<String> {
+    let mut rows: Vec<(String, String)> = sessions
+        .iter()
+        .filter_map(|s| {
+            let id = s["id"].as_str()?;
+            if wanted.contains(&id) {
+                Some((
+                    s["updatedAt"].as_str().unwrap_or_default().to_string(),
+                    id.to_string(),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    rows.into_iter().map(|(_, id)| id).collect()
+}
+
 async fn connect_ws(
     url: &str,
     token: &str,
@@ -734,7 +834,7 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
         allowed_origins: Vec::new(),
         legacy_upstream: None,
         shadow_log: None,
-        lock_home,
+        lock_home: lock_home.clone(),
         data_dir: Some(data_dir.clone()),
         web_dir: None,
         migrations_dir: Some(migrations_dir()),
@@ -749,6 +849,9 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
     let srv = spawn_server(cfg, None).await.expect("spawn server");
     let port = srv.port();
 
+    let free_updated_at = "2026-12-02T00:00:00Z";
+    let proj_updated_at = "2026-12-01T00:00:00Z";
+    let tie_updated_at = "2026-11-30T00:00:00Z";
     let conn = af_desk_db::rusqlite::Connection::open(data_dir.join("agentflow.db"))
         .expect("open database");
     conn.execute_batch(&format!(
@@ -761,10 +864,16 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
          VALUES
              ('s-pin-free', NULL, 'agent', 'user', 'Free', 'Free', 'k-free', 'write',
               'never-seen-provider', 'standard', 'idle', '/tmp',
-              '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+              '2026-12-02T00:00:00Z', '{free_updated_at}'),
              ('s-pin-proj', 'p-pin', 'agent', 'user', 'Proj', 'Proj', 'k-proj', 'write',
               'never-seen-provider', 'standard', 'idle', '{}',
-              '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');",
+              '2026-12-01T00:00:00Z', '{proj_updated_at}'),
+             ('s-pin-tie-a', NULL, 'agent', 'user', 'TieA', 'TieA', 'k-tie-a', 'write',
+              'never-seen-provider', 'standard', 'idle', '/tmp',
+              '2026-11-30T00:00:00Z', '{tie_updated_at}'),
+             ('s-pin-tie-b', NULL, 'agent', 'user', 'TieB', 'TieB', 'k-tie-b', 'write',
+              'never-seen-provider', 'standard', 'idle', '/tmp',
+              '2026-11-30T00:00:00Z', '{tie_updated_at}');",
         proj_dir.display(),
         proj_dir.display()
     ))
@@ -773,6 +882,9 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
     let mut ws = connect_ws(&format!("ws://127.0.0.1:{port}/ws"), token).await;
     let hello = ws.next().await.expect("hello").expect("msg");
     assert!(hello.to_text().expect("txt").contains("\"hello\""));
+    let (snap_st0, snap_etag0, _) = http_get_with_etag(port, token, "/api/snapshot", None).await;
+    assert_eq!(snap_st0, StatusCode::OK);
+    let snap_etag0 = snap_etag0.expect("snapshot etag");
 
     let (status, pinned_free) = http_req(
         port,
@@ -787,29 +899,17 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
         .as_str()
         .expect("pinnedAt string")
         .to_string();
+    assert_eq!(pinned_free["updatedAt"].as_str(), Some(free_updated_at));
     assert!(chrono::DateTime::parse_from_rfc3339(&free_pinned_at).is_ok());
 
-    let mut saw_ws_pin = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline && !saw_ws_pin {
-        let next = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
-        if let Ok(Some(Ok(Message::Text(text)))) = next
-            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
-            && let Some(events) = parsed["events"].as_array()
-            && events.iter().any(|ev| {
-                ev["type"] == "session.updated"
-                    && ev["payload"]["session"]["id"] == "s-pin-free"
-                    && ev["payload"]["session"]["pinnedAt"].as_str()
-                        == Some(free_pinned_at.as_str())
-            })
-        {
-            saw_ws_pin = true;
-        }
-    }
-    assert!(
-        saw_ws_pin,
-        "expected session.updated WS event with pinnedAt"
-    );
+    let mut last_seq = wait_ws_session_updated(
+        &mut ws,
+        "s-pin-free",
+        Some(&free_pinned_at),
+        free_updated_at,
+        0,
+    )
+    .await;
 
     let (status, repinned) = http_req(
         port,
@@ -821,6 +921,15 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
     .await;
     assert_eq!(status, StatusCode::OK, "{repinned}");
     assert_eq!(repinned["pinnedAt"].as_str(), Some(free_pinned_at.as_str()));
+    assert_eq!(repinned["updatedAt"].as_str(), Some(free_updated_at));
+    last_seq = wait_ws_session_updated(
+        &mut ws,
+        "s-pin-free",
+        Some(&free_pinned_at),
+        free_updated_at,
+        last_seq,
+    )
+    .await;
 
     let (status, fetched) =
         http_req(port, token, Method::GET, "/api/sessions/s-pin-free", None).await;
@@ -832,9 +941,15 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
         Some(free_pinned_at.as_str()),
         "{fetched}"
     );
+    assert_eq!(
+        fetched["session"]["updatedAt"].as_str(),
+        Some(free_updated_at)
+    );
 
-    let (status, snap) = http_req(port, token, Method::GET, "/api/snapshot", None).await;
+    let (status, snap_etag1, snap) =
+        http_get_with_etag(port, token, "/api/snapshot", Some(&snap_etag0)).await;
     assert_eq!(status, StatusCode::OK, "{snap}");
+    let snap_etag1 = snap_etag1.expect("updated snapshot etag");
     let snap_free = snap["sessions"]
         .as_array()
         .expect("snapshot sessions")
@@ -845,6 +960,7 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
         snap_free["pinnedAt"].as_str(),
         Some(free_pinned_at.as_str())
     );
+    assert_eq!(snap_free["updatedAt"].as_str(), Some(free_updated_at));
 
     let (status, list) = http_req(port, token, Method::GET, "/api/sessions", None).await;
     assert_eq!(status, StatusCode::OK, "{list}");
@@ -859,6 +975,7 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
         list_free["pinnedAt"].as_str(),
         Some(free_pinned_at.as_str())
     );
+    assert_eq!(list_free["updatedAt"].as_str(), Some(free_updated_at));
 
     let (status, unpinned) = http_req(
         port,
@@ -870,27 +987,28 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
     .await;
     assert_eq!(status, StatusCode::OK, "{unpinned}");
     assert_eq!(unpinned.get("pinnedAt"), Some(&Value::Null), "{unpinned}");
+    assert_eq!(unpinned["updatedAt"].as_str(), Some(free_updated_at));
+    last_seq =
+        wait_ws_session_updated(&mut ws, "s-pin-free", None, free_updated_at, last_seq).await;
 
-    let mut saw_ws_unpin = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline && !saw_ws_unpin {
-        let next = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
-        if let Ok(Some(Ok(Message::Text(text)))) = next
-            && let Ok(parsed) = serde_json::from_str::<Value>(&text)
-            && let Some(events) = parsed["events"].as_array()
-            && events.iter().any(|ev| {
-                ev["type"] == "session.updated"
-                    && ev["payload"]["session"]["id"] == "s-pin-free"
-                    && ev["payload"]["session"].get("pinnedAt") == Some(&Value::Null)
-            })
-        {
-            saw_ws_unpin = true;
-        }
-    }
-    assert!(
-        saw_ws_unpin,
-        "expected session.updated WS event clearing pinnedAt"
-    );
+    let (status, dup_unpinned) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-free",
+        Some(json!({ "pinned": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{dup_unpinned}");
+    assert_eq!(dup_unpinned.get("pinnedAt"), Some(&Value::Null));
+    assert_eq!(dup_unpinned["updatedAt"].as_str(), Some(free_updated_at));
+    last_seq =
+        wait_ws_session_updated(&mut ws, "s-pin-free", None, free_updated_at, last_seq).await;
+
+    let (status, snap_etag2, snap_after_free_unpin) =
+        http_get_with_etag(port, token, "/api/snapshot", Some(&snap_etag1)).await;
+    assert_eq!(status, StatusCode::OK, "{snap_after_free_unpin}");
+    let _snap_etag2 = snap_etag2.expect("etag after unpin");
 
     let (status, bad_pin) = http_req(
         port,
@@ -903,6 +1021,174 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_pin}");
     assert_eq!(bad_pin["error"]["code"], "invalid_pinned");
 
+    let wanted = ["s-pin-free", "s-pin-proj", "s-pin-tie-a", "s-pin-tie-b"];
+    let (status, pinned_lower) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-proj",
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pinned_lower}");
+    let lower_pin_ts = pinned_lower["pinnedAt"]
+        .as_str()
+        .expect("lower pinnedAt")
+        .to_string();
+    assert_eq!(pinned_lower["updatedAt"].as_str(), Some(proj_updated_at));
+    last_seq = wait_ws_session_updated(
+        &mut ws,
+        "s-pin-proj",
+        Some(&lower_pin_ts),
+        proj_updated_at,
+        last_seq,
+    )
+    .await;
+
+    let (status, unpinned_lower) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-proj",
+        Some(json!({ "pinned": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unpinned_lower}");
+    assert_eq!(unpinned_lower.get("pinnedAt"), Some(&Value::Null));
+    assert_eq!(unpinned_lower["updatedAt"].as_str(), Some(proj_updated_at));
+    last_seq =
+        wait_ws_session_updated(&mut ws, "s-pin-proj", None, proj_updated_at, last_seq).await;
+
+    let (status, tie_pinned) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-tie-b",
+        Some(json!({ "pinned": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tie_pinned}");
+    let tie_pin_ts = tie_pinned["pinnedAt"]
+        .as_str()
+        .expect("tie pinnedAt")
+        .to_string();
+    assert_eq!(tie_pinned["updatedAt"].as_str(), Some(tie_updated_at));
+    last_seq = wait_ws_session_updated(
+        &mut ws,
+        "s-pin-tie-b",
+        Some(&tie_pin_ts),
+        tie_updated_at,
+        last_seq,
+    )
+    .await;
+
+    let (status, tie_unpinned) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-tie-b",
+        Some(json!({ "pinned": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tie_unpinned}");
+    assert_eq!(tie_unpinned["updatedAt"].as_str(), Some(tie_updated_at));
+    let _ = wait_ws_session_updated(&mut ws, "s-pin-tie-b", None, tie_updated_at, last_seq).await;
+
+    let (status, list_before_restart) =
+        http_req(port, token, Method::GET, "/api/sessions", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let list_rows = list_before_restart["sessions"]
+        .as_array()
+        .or_else(|| list_before_restart.as_array())
+        .expect("sessions array");
+    assert_eq!(
+        sorted_session_ids(list_rows, &wanted),
+        vec!["s-pin-free", "s-pin-proj", "s-pin-tie-a", "s-pin-tie-b"]
+    );
+
+    drop(ws);
+    let (st, _) = http_req(port, token, Method::POST, "/api/shutdown", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK);
+    srv.wait().await.expect("server clean exit before restart");
+
+    let cfg_restarted = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: token.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "session-pin-inst-restart".to_string(),
+        attach_port: None,
+        headless_host: false,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg_restarted, None)
+        .await
+        .expect("respawn server");
+    let port = srv.port();
+    let ws = connect_ws(&format!("ws://127.0.0.1:{port}/ws"), token).await;
+
+    let (status, restarted_snap) = http_req(port, token, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(status, StatusCode::OK, "{restarted_snap}");
+    assert_eq!(
+        sorted_session_ids(
+            restarted_snap["sessions"]
+                .as_array()
+                .expect("snap sessions"),
+            &wanted
+        ),
+        vec!["s-pin-free", "s-pin-proj", "s-pin-tie-a", "s-pin-tie-b"]
+    );
+
+    let (status, edited_tie_b) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-tie-b",
+        Some(json!({ "title": "Edited TieB" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited_tie_b}");
+    assert!(
+        edited_tie_b["updatedAt"].as_str().unwrap_or_default() > free_updated_at,
+        "{edited_tie_b}"
+    );
+    let (status, edited_snap) = http_req(port, token, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(status, StatusCode::OK, "{edited_snap}");
+    assert_eq!(
+        sorted_session_ids(
+            edited_snap["sessions"].as_array().expect("snap sessions"),
+            &wanted
+        ),
+        vec!["s-pin-tie-b", "s-pin-free", "s-pin-proj", "s-pin-tie-a"]
+    );
+
+    let (status, edited_pin_tie_a) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/sessions/s-pin-tie-a",
+        Some(json!({ "pinned": true, "title": "Edited TieA" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited_pin_tie_a}");
+    assert!(
+        edited_pin_tie_a["pinnedAt"].is_string(),
+        "{edited_pin_tie_a}"
+    );
+    assert!(
+        edited_pin_tie_a["updatedAt"].as_str().unwrap_or_default() > free_updated_at,
+        "{edited_pin_tie_a}"
+    );
+
     let (status, pinned_proj) = http_req(
         port,
         token,
@@ -913,6 +1199,7 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
     .await;
     assert_eq!(status, StatusCode::OK, "{pinned_proj}");
     assert!(pinned_proj["pinnedAt"].is_string(), "{pinned_proj}");
+    assert_eq!(pinned_proj["updatedAt"].as_str(), Some(proj_updated_at));
 
     let (status, archived) = http_req(
         port,
@@ -981,6 +1268,7 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
         Some(free_repin_ts.as_str()),
         "{still_free}"
     );
+    assert_eq!(still_free_obj["updatedAt"].as_str(), Some(free_updated_at));
 
     let (status, status_archived) = http_req(
         port,
@@ -995,6 +1283,10 @@ async fn patch_session_pin_persists_broadcasts_and_clears_on_archive() {
     assert_eq!(
         status_archived.get("pinnedAt"),
         Some(&Value::Null),
+        "{status_archived}"
+    );
+    assert!(
+        status_archived["updatedAt"].as_str().unwrap_or_default() > free_updated_at,
         "{status_archived}"
     );
 
