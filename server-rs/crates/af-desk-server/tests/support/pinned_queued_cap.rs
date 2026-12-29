@@ -97,8 +97,7 @@ impl Repo {
 
 #[tokio::test]
 async fn desk_records_a_queued_start_again_when_the_cap_was_lowered() {
-    let h = SandboxHarness::start("pinned-queued-cap").await;
-    let (af, _, _) = verified_af(&h.root);
+    let (h, af, _, _) = start_pinned_harness("pinned-queued-cap", AfAttachConfig::default()).await;
     run(&h, "git", &["init", "-q", "-b", "main"], 0);
     run(
         &h,
@@ -116,14 +115,7 @@ async fn desk_records_a_queued_start_again_when_the_cap_was_lowered() {
         ],
         0,
     );
-    let state_root = h.home_dir.join(".local/state/agent-flow");
-    fs::create_dir_all(&state_root).expect("create isolated state root");
-    let (launcher, fake_log) = isolated_af_launcher(&h, &af, &state_root);
-    fs::write(
-        h.data_dir.join("tools.lock.json"),
-        json!({"schema": 1, "af": {"path": launcher, "stateRoot": state_root}}).to_string(),
-    )
-    .unwrap();
+    let state_root = isolated_state_root(&h);
     let path = h.repo_dir.canonicalize().unwrap();
     let repo = Repo {
         h,
@@ -249,14 +241,38 @@ async fn desk_records_a_queued_start_again_when_the_cap_was_lowered() {
     repo.screen_start("lost", "claude").await;
     assert_eq!(repo.recorded("lost").len(), 2);
     assert_ne!(repo.card("lost")["card_state"], "CANCELLED");
-    let fake_calls: Vec<String> = fs::read_to_string(&fake_log)
-        .expect("read fake provider log")
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let calls = read_af_calls(&repo.h.data_dir);
+    assert!(!calls.is_empty(), "expected recorded af calls");
+    let expected_exe = repo.af.display().to_string();
     assert!(
-        fake_calls.iter().all(|line| line.ends_with(" --version")),
-        "unexpected non-version provider call: {fake_calls:?}"
+        calls
+            .iter()
+            .all(|call| call["exe"] == expected_exe.as_str()),
+        "server executed unexpected af binary: {calls:?}"
     );
-    println!("fake provider blocker invocations={}", fake_calls.len());
+    assert!(
+        calls.iter().any(|call| {
+            call["argv"]
+                .as_array()
+                .is_some_and(|argv| argv.first().and_then(Value::as_str) == Some("start"))
+        }),
+        "expected at least one af start call: {calls:?}"
+    );
+    let board = repo.board();
+    for request in board["requests"].as_array().into_iter().flatten() {
+        if let Some(req_id) = request["request_id"].as_str()
+            && request["state"] != "cancelled"
+        {
+            repo.af(&["abort", "--request", req_id]);
+        }
+    }
+    for run in board["runs"].as_array().into_iter().flatten() {
+        if let Some(run_id) = run["run"].as_str()
+            && run["desired"] == "live"
+        {
+            repo.af(&["abort", "--run", run_id]);
+        }
+    }
+    repo.af(&["project", "remove", "."]);
+    repo.h.shutdown().await;
 }
