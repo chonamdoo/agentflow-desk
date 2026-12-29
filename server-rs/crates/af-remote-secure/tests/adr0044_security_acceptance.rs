@@ -55,6 +55,7 @@ struct AuthOkParams<'a> {
     generation: u64,
     role: RemoteRole,
     allowed_project_ids: Vec<String>,
+    project_scope_restricted: bool,
     resumption_ticket: Option<af_protocol::RemoteResumptionTicketEnvelope>,
     now_ms: u64,
 }
@@ -146,6 +147,7 @@ impl AcceptanceRig {
             generation,
             role,
             allowed_project_ids,
+            project_scope_restricted,
             resumption_ticket,
             now_ms,
         } = params;
@@ -209,6 +211,7 @@ impl AcceptanceRig {
             device_key_epoch: 1,
             role,
             allowed_project_ids,
+            project_scope_restricted,
             connection_generation: generation,
             server_seq: 0,
             resumption_ticket,
@@ -257,6 +260,7 @@ impl AcceptanceRig {
             generation,
             role: RemoteRole::MobileStandard,
             allowed_project_ids: vec!["proj-alpha".to_owned(), "proj-beta".to_owned()],
+            project_scope_restricted: true,
             resumption_ticket: None,
             now_ms,
         })
@@ -1504,6 +1508,7 @@ fn criterion_09_remote_requests_never_gain_local_install_token_or_escalated_scop
         device_key_epoch: 1,
         role: RemoteRole::MobileReadonly,
         allowed_project_ids: vec!["proj-alpha".to_owned()],
+        project_scope_restricted: true,
         connection_generation: 1,
         server_seq: 0,
         resumption_ticket: None,
@@ -4017,6 +4022,7 @@ fn r3_auth_ok_role_and_project_scope_reconciled_on_all_paths() {
         generation: 1,
         role: RemoteRole::MobileReadonly,
         allowed_project_ids: vec!["proj-alpha".to_owned()],
+        project_scope_restricted: true,
         resumption_ticket: Some(readonly_ticket),
         now_ms: 1_000,
     });
@@ -4063,6 +4069,7 @@ fn r3_auth_ok_role_and_project_scope_reconciled_on_all_paths() {
         generation: 2,
         role: RemoteRole::MobileReadonly,
         allowed_project_ids: vec!["proj-alpha".to_owned()],
+        project_scope_restricted: true,
         resumption_ticket: None,
         now_ms: 2_500,
     });
@@ -4125,6 +4132,7 @@ fn r3_auth_ok_role_and_project_scope_reconciled_on_all_paths() {
         generation: 2,
         role: RemoteRole::MobileReadonly,
         allowed_project_ids: vec!["proj-alpha".to_owned()],
+        project_scope_restricted: true,
         resumption_ticket: None,
         now_ms: 3_500,
     });
@@ -4184,6 +4192,7 @@ fn r3_pre_downgrade_auth_ok_cannot_widen_role_or_projects() {
         generation: 2,
         role: RemoteRole::MobileStandard,
         allowed_project_ids: vec!["proj-alpha".to_owned(), "proj-beta".to_owned()],
+        project_scope_restricted: true,
         resumption_ticket: Some(stale_ticket_e1.clone()),
         now_ms: 1_300,
     });
@@ -4196,6 +4205,7 @@ fn r3_pre_downgrade_auth_ok_cannot_widen_role_or_projects() {
             generation: 3,
             role: RemoteRole::MobileStandard,
             allowed_project_ids: vec!["proj-alpha".to_owned(), "proj-beta".to_owned()],
+            project_scope_restricted: true,
             resumption_ticket: Some(stale_ticket_e1.clone()),
             now_ms: 1_300,
         });
@@ -4207,6 +4217,7 @@ fn r3_pre_downgrade_auth_ok_cannot_widen_role_or_projects() {
         generation: 3,
         role: RemoteRole::QaNode,
         allowed_project_ids: vec!["proj-alpha".to_owned()],
+        project_scope_restricted: true,
         resumption_ticket: None,
         now_ms: 1_400,
     });
@@ -4360,6 +4371,7 @@ fn r3_pre_downgrade_auth_ok_cannot_widen_role_or_projects() {
         generation: 1,
         role: RemoteRole::MobileStandard,
         allowed_project_ids: vec!["proj-alpha".to_owned(), "proj-beta".to_owned()],
+        project_scope_restricted: true,
         resumption_ticket: Some(wider_role_ticket_e2),
         now_ms: 2_000,
     });
@@ -4419,6 +4431,7 @@ fn r2_non_interactive_roles_cannot_execute_business_writes() {
             generation: 1,
             role,
             allowed_project_ids: vec!["proj-alpha".to_owned()],
+            project_scope_restricted: true,
             resumption_ticket: None,
             now_ms: 1_000,
         });
@@ -4465,6 +4478,7 @@ fn r2_non_interactive_roles_cannot_execute_business_writes() {
         generation: 1,
         role: RemoteRole::DesktopAttach,
         allowed_project_ids: vec!["proj-alpha".to_owned()],
+        project_scope_restricted: true,
         resumption_ticket: None,
         now_ms: 1_000,
     });
@@ -4645,6 +4659,7 @@ fn r2_project_scope_distinguishes_unrestricted_vs_empty_allowlist() {
         generation: 1,
         role: RemoteRole::MobileStandard,
         allowed_project_ids: Vec::new(),
+        project_scope_restricted: false,
         resumption_ticket: None,
         now_ms: 1_000,
     });
@@ -4697,6 +4712,7 @@ fn r2_project_scope_distinguishes_unrestricted_vs_empty_allowlist() {
         generation: 1,
         role: RemoteRole::MobileStandard,
         allowed_project_ids: vec!["proj-alpha".to_owned(), "proj-beta".to_owned()],
+        project_scope_restricted: true,
         resumption_ticket: None,
         now_ms: 1_000,
     });
@@ -4736,6 +4752,7 @@ fn r2_project_scope_distinguishes_unrestricted_vs_empty_allowlist() {
         generation: 2,
         role: RemoteRole::MobileStandard,
         allowed_project_ids: Vec::new(),
+        project_scope_restricted: false,
         resumption_ticket: None,
         now_ms: 1_500,
     });
@@ -4785,6 +4802,7 @@ fn r2_project_scope_distinguishes_unrestricted_vs_empty_allowlist() {
         generation: 2,
         role: RemoteRole::MobileStandard,
         allowed_project_ids: vec!["proj-beta".to_owned()],
+        project_scope_restricted: true,
         resumption_ticket: None,
         now_ms: 1_500,
     });
@@ -4811,6 +4829,49 @@ fn r2_project_scope_distinguishes_unrestricted_vs_empty_allowlist() {
             .scope()
             .allows_project("proj-beta")
     );
+
+    let (_, _, empty_restricted_ok) = rig.perform_noise_ik_auth_with_scope(AuthOkParams {
+        host_key_epoch: rig.host_key_epoch,
+        host_identity: &rig.host_identity,
+        host_noise: &rig.host_noise,
+        session_id: [0xc5u8; 16],
+        generation: 2,
+        role: RemoteRole::MobileStandard,
+        allowed_project_ids: Vec::new(),
+        project_scope_restricted: true,
+        resumption_ticket: None,
+        now_ms: 1_500,
+    });
+    assert!(empty_restricted_ok.project_scope_restricted());
+    unrestricted_engine
+        .complete_rekey(&empty_restricted_ok, 1_500)
+        .unwrap();
+    assert!(
+        unrestricted_engine
+            .cursors()
+            .scope()
+            .project_scope_restricted
+    );
+    assert!(
+        unrestricted_engine
+            .cursors()
+            .scope()
+            .allowed_project_ids
+            .is_empty()
+    );
+    assert!(
+        !unrestricted_engine
+            .cursors()
+            .scope()
+            .allows_project("proj-alpha")
+    );
+    assert!(
+        !unrestricted_engine
+            .cursors()
+            .scope()
+            .allows_project("proj-gamma")
+    );
+    assert!(unrestricted_engine.cursors().is_resync_required());
 }
 
 #[test]
@@ -4822,6 +4883,10 @@ fn r2_debug_redacts_handshake_hash_and_ticket_id() {
     let proof_dbg = format!("{proof:?}");
     assert!(proof_dbg.contains("[REDACTED]"));
     assert!(!proof_dbg.contains(&raw_proof_hash));
+
+    let auth_ok_dbg = format!("{init_ok:?}");
+    assert!(auth_ok_dbg.contains("[REDACTED]"));
+    assert!(!auth_ok_dbg.contains(&raw_proof_hash));
 
     let ticket = rig.issue_ticket(1, 1, 1_000);
     let mut engine = rig.new_engine(ContinuityPolicy::default(), 1_000);
@@ -4867,6 +4932,7 @@ fn r2_embedded_auth_ok_ticket_validated_before_mutation_on_all_paths() {
         generation: 1,
         role: RemoteRole::MobileStandard,
         allowed_project_ids: vec!["proj-alpha".to_owned(), "proj-beta".to_owned()],
+        project_scope_restricted: true,
         resumption_ticket: Some(expired_ticket.clone()),
         now_ms: 100_000,
     });
@@ -4898,6 +4964,7 @@ fn r2_embedded_auth_ok_ticket_validated_before_mutation_on_all_paths() {
             generation: 2,
             role: RemoteRole::MobileStandard,
             allowed_project_ids: vec!["proj-alpha".to_owned(), "proj-beta".to_owned()],
+            project_scope_restricted: true,
             resumption_ticket: Some(expired_ticket.clone()),
             now_ms: 100_000,
         });
@@ -4909,6 +4976,7 @@ fn r2_embedded_auth_ok_ticket_validated_before_mutation_on_all_paths() {
         generation: 2,
         role: RemoteRole::MobileStandard,
         allowed_project_ids: vec!["proj-alpha".to_owned(), "proj-beta".to_owned()],
+        project_scope_restricted: true,
         resumption_ticket: Some(expired_ticket),
         now_ms: 100_000,
     });
@@ -4973,5 +5041,60 @@ fn r2_embedded_auth_ok_ticket_validated_before_mutation_on_all_paths() {
             observed_ms: 2_500,
             high_water_ms: 3_000,
         }))
+    ));
+}
+
+#[test]
+fn r3_new_rejects_mismatched_trust_and_cursor_permission_epoch() {
+    let rig = AcceptanceRig::new();
+    for (trust_epoch, cursor_epoch) in [(2, 1), (1, 2)] {
+        let result = ClientContinuityEngine::new(
+            rig.host_id.clone(),
+            rig.device_id.clone(),
+            ContinuityPolicy::default(),
+            rig.pin_store.clone(),
+            DeviceTrustState::Trusted {
+                device_key_epoch: 1,
+                permission_epoch: trust_epoch,
+            },
+            CursorScope::restricted(cursor_epoch, RemoteRole::MobileReadonly, ["proj-alpha"]),
+            1_000,
+        );
+        assert!(matches!(
+            result,
+            Err(ContinuityError::Secure(
+                SecureError::PermissionEpochMismatch
+            ))
+        ));
+    }
+
+    let mut engine = ClientContinuityEngine::new(
+        rig.host_id.clone(),
+        rig.device_id.clone(),
+        ContinuityPolicy::default(),
+        rig.pin_store.clone(),
+        DeviceTrustState::Trusted {
+            device_key_epoch: 1,
+            permission_epoch: 2,
+        },
+        CursorScope::restricted(2, RemoteRole::MobileReadonly, ["proj-alpha"]),
+        1_000,
+    )
+    .unwrap();
+    assert!(matches!(
+        engine.apply_permission_change(CursorScope::restricted(
+            2,
+            RemoteRole::MobileStandard,
+            ["proj-alpha", "proj-beta"],
+        )),
+        Err(ContinuityError::Secure(
+            SecureError::PermissionEpochMismatch
+        ))
+    ));
+    assert!(matches!(
+        engine.apply_permission_change(CursorScope::unrestricted(2, RemoteRole::MobileReadonly)),
+        Err(ContinuityError::Secure(
+            SecureError::PermissionEpochMismatch
+        ))
     ));
 }

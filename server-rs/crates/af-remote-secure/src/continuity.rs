@@ -525,7 +525,11 @@ impl CursorScope {
     }
 
     pub fn allows_project(&self, project_id: &str) -> bool {
-        self.project_scope().allows_project(project_id)
+        if !self.project_scope_restricted && self.allowed_project_ids.is_empty() {
+            true
+        } else {
+            self.allowed_project_ids.contains(project_id)
+        }
     }
 
     pub fn is_narrowed_from(&self, previous: &Self) -> bool {
@@ -718,9 +722,10 @@ impl EventCursorStore {
         self.computer_last_event_id = None;
     }
 
-    pub fn apply_permission_change(
+    fn apply_permission_change_with_floor(
         &mut self,
         new_scope: CursorScope,
+        min_epoch: u64,
     ) -> Result<bool, ContinuityError> {
         if self.scope.role != new_scope.role {
             match (
@@ -731,12 +736,11 @@ impl EventCursorStore {
                 _ => return Err(SecureError::AuthBindingMismatch("role").into()),
             }
         }
-        if new_scope.permission_epoch < self.scope.permission_epoch {
+        let effective_epoch = self.scope.permission_epoch.max(min_epoch);
+        if new_scope.permission_epoch < effective_epoch {
             return Err(SecureError::PermissionEpochMismatch.into());
         }
-        if new_scope.permission_epoch == self.scope.permission_epoch
-            && new_scope.is_widened_from(&self.scope)
-        {
+        if new_scope.permission_epoch == effective_epoch && new_scope.is_widened_from(&self.scope) {
             return Err(SecureError::PermissionEpochMismatch.into());
         }
         let narrowed = new_scope.is_narrowed_from(&self.scope);
@@ -751,6 +755,13 @@ impl EventCursorStore {
             return Ok(true);
         }
         Ok(self.resync_required)
+    }
+
+    pub fn apply_permission_change(
+        &mut self,
+        new_scope: CursorScope,
+    ) -> Result<bool, ContinuityError> {
+        self.apply_permission_change_with_floor(new_scope, self.scope.permission_epoch)
     }
 
     pub fn plan_replay(&mut self, retention: &RetentionWindow) -> ReplayPlan {
@@ -1046,6 +1057,13 @@ impl ClientContinuityEngine {
     ) -> Result<Self, ContinuityError> {
         validate_remote_identifier(&host_id, "hostId")?;
         validate_remote_identifier(&device_id, "deviceId")?;
+        if let DeviceTrustState::Trusted {
+            permission_epoch, ..
+        } = initial_trust
+            && initial_scope.permission_epoch != permission_epoch
+        {
+            return Err(SecureError::PermissionEpochMismatch.into());
+        }
         Ok(Self {
             host_id,
             device_id,
@@ -1364,7 +1382,7 @@ impl ClientContinuityEngine {
         }
         let incoming_projects = ProjectAccessScope::from_parts(
             verified_auth_ok.allowed_project_ids().iter().cloned(),
-            false,
+            verified_auth_ok.project_scope_restricted(),
         );
         let effective_projects = self
             .cursors
@@ -2359,7 +2377,9 @@ impl ClientContinuityEngine {
             return Err(SecureError::PermissionEpochMismatch.into());
         }
         let next_role = new_scope.role;
-        let resync = self.cursors.apply_permission_change(new_scope)?;
+        let resync = self
+            .cursors
+            .apply_permission_change_with_floor(new_scope, current_perm_epoch)?;
         self.trust = DeviceTrustState::Trusted {
             device_key_epoch: device_epoch,
             permission_epoch: new_perm_epoch,
