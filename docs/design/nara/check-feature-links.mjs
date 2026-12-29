@@ -272,10 +272,18 @@ try {
       }
       await frame.locator(".replyContinue").click();
       await frame.locator(".replyWrite textarea").fill("추가 조건");
+      await frame.locator(".replyContinue").click();
+      await frame.locator(".replyWrite textarea").fill("마지막 답");
+      await frame.getByRole("radio").first().click();
+      await frame.getByRole("button", { name: "답변 보내기" }).waitFor();
       assert.ok(await frame.locator(".replyActions").evaluate(el => {
         const [previous, next] = Array.from(el.querySelectorAll("button"), button => button.getBoundingClientRect());
         const box = el.getBoundingClientRect();
-        return previous.left >= box.left - 1 && previous.right <= next.left && next.right <= box.right + 1;
+        const card = el.closest(".replyCard");
+        const compose = card.closest(".chat").querySelector(".compose");
+        return previous.left >= box.left - 1 && previous.right <= next.left && next.right <= box.right + 1
+          && next.bottom <= card.getBoundingClientRect().bottom + 1
+          && card.getBoundingClientRect().bottom <= compose.getBoundingClientRect().top + 1;
       }), platform);
     }
     await index.goto(legacy("st_pair", "Mac"));
