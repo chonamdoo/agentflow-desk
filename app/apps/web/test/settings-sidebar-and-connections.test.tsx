@@ -92,11 +92,162 @@ function mockDesktopViewport(width = 1280) {
   );
 }
 
+const DEFAULT_CAPABILITIES_RESPONSE = {
+  channels: [
+    {
+      id: "gmail",
+      canReceive: true,
+      canDraft: true,
+      canSendAfterApproval: true,
+      supportsSmtp: false,
+      readOnlyMode: false,
+      requiresDesktopSetup: true,
+      supportsAutoIngest: false,
+    },
+    {
+      id: "imap",
+      canReceive: true,
+      canDraft: false,
+      canSendAfterApproval: false,
+      supportsSmtp: false,
+      readOnlyMode: true,
+      requiresDesktopSetup: true,
+      supportsAutoIngest: false,
+    },
+    {
+      id: "telegram",
+      canReceive: true,
+      canDraft: false,
+      canSendAfterApproval: true,
+      supportsSmtp: false,
+      readOnlyMode: false,
+      requiresDesktopSetup: true,
+      supportsAutoIngest: true,
+    },
+    {
+      id: "slack",
+      canReceive: true,
+      canDraft: false,
+      canSendAfterApproval: true,
+      supportsSmtp: false,
+      readOnlyMode: false,
+      requiresDesktopSetup: true,
+      supportsAutoIngest: true,
+    },
+    {
+      id: "discord",
+      canReceive: true,
+      canDraft: false,
+      canSendAfterApproval: true,
+      supportsSmtp: false,
+      readOnlyMode: false,
+      requiresDesktopSetup: true,
+      supportsAutoIngest: false,
+    },
+    {
+      id: "whatsapp",
+      canReceive: true,
+      canDraft: false,
+      canSendAfterApproval: true,
+      supportsSmtp: false,
+      readOnlyMode: false,
+      requiresDesktopSetup: true,
+      supportsAutoIngest: false,
+    },
+    {
+      id: "x",
+      canReceive: false,
+      canDraft: false,
+      canSendAfterApproval: true,
+      supportsSmtp: false,
+      readOnlyMode: false,
+      requiresDesktopSetup: true,
+      supportsAutoIngest: false,
+    },
+    {
+      id: "linkedin",
+      canReceive: false,
+      canDraft: false,
+      canSendAfterApproval: true,
+      supportsSmtp: false,
+      readOnlyMode: false,
+      requiresDesktopSetup: true,
+      supportsAutoIngest: false,
+    },
+    {
+      id: "threads",
+      canReceive: true,
+      canDraft: false,
+      canSendAfterApproval: true,
+      supportsSmtp: false,
+      readOnlyMode: false,
+      requiresDesktopSetup: true,
+      supportsAutoIngest: false,
+    },
+    {
+      id: "webhook",
+      canReceive: true,
+      canDraft: false,
+      canSendAfterApproval: false,
+      supportsSmtp: false,
+      readOnlyMode: true,
+      requiresDesktopSetup: true,
+      supportsAutoIngest: false,
+    },
+    {
+      id: "personal_mail",
+      canReceive: true,
+      canDraft: true,
+      canSendAfterApproval: true,
+      supportsSmtp: false,
+      readOnlyMode: false,
+      requiresDesktopSetup: true,
+      supportsAutoIngest: false,
+    },
+    {
+      id: "personal_calendar",
+      canReceive: true,
+      canDraft: false,
+      canSendAfterApproval: true,
+      supportsSmtp: false,
+      readOnlyMode: false,
+      requiresDesktopSetup: true,
+      supportsAutoIngest: false,
+    },
+  ],
+  mcp: {
+    scopeModes: ["all_allowed_bots", "selected_bots_only"],
+    desktopOnlyInstall: true,
+  },
+  externalBots: {
+    pairingSupported: false,
+    optInDefaultOff: true,
+    fixedSecurityLocks: ["read_only", "no_tools", "no_host_access"],
+    oneClickRevoke: true,
+    catalog: [
+      { id: "muse_ai", status: "planned" },
+      { id: "pickle", status: "planned" },
+    ],
+  },
+};
+
 function stubConnectorFetch() {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/connections/capabilities")) {
+        return new Response(JSON.stringify(DEFAULT_CAPABILITIES_RESPONSE), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/api/external-bots")) {
+        return new Response(JSON.stringify({ bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       if (url.includes("/api/connectors")) {
         return new Response(
           JSON.stringify({
@@ -383,7 +534,7 @@ describe("Dedicated Settings left sidebar and unified 3-tab Connections screen",
     renderWithClient(<ConnectionsHub initialTab="external-bots" />, client);
 
     const panel = await screen.findByTestId("connections-external-bots-panel");
-    expect(screen.getByTestId("external-bots-empty")).toBeTruthy();
+    expect(await screen.findByTestId("external-bots-empty")).toBeTruthy();
     expect(panel.textContent).toContain("뮤즈봇 (muse.ai)");
     expect(panel.textContent).toContain("피클 (Pickle)");
   });
@@ -422,6 +573,12 @@ describe("Dedicated Settings left sidebar and unified 3-tab Connections screen",
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/connections/capabilities")) {
+          return new Response(JSON.stringify(DEFAULT_CAPABILITIES_RESPONSE), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
         if (url.includes("/api/connectors/") && init?.method === "DELETE") {
           return new Response(JSON.stringify({ ok: false }), {
             status: 200,
@@ -602,6 +759,12 @@ describe("Dedicated Settings left sidebar and unified 3-tab Connections screen",
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/connections/capabilities")) {
+          return new Response(JSON.stringify(DEFAULT_CAPABILITIES_RESPONSE), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
         if (url.includes("/oauth/start") && init?.method === "POST") {
           const res = await startOAuthSpy();
           return new Response(JSON.stringify(res), {
@@ -843,6 +1006,12 @@ describe("Dedicated Settings left sidebar and unified 3-tab Connections screen",
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/connections/capabilities")) {
+          return new Response(JSON.stringify(DEFAULT_CAPABILITIES_RESPONSE), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
         if (url.includes("/api/connectors/") && init?.method === "DELETE") {
           deleteCalled = true;
           return new Response(JSON.stringify({ ok: true }), { status: 200 });
@@ -933,6 +1102,12 @@ describe("Dedicated Settings left sidebar and unified 3-tab Connections screen",
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/connections/capabilities")) {
+          return new Response(JSON.stringify(DEFAULT_CAPABILITIES_RESPONSE), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
         if (url.endsWith("/api/connectors") && init?.method === "POST") {
           capturedUpsert = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
           return new Response(
@@ -1215,6 +1390,12 @@ describe("Dedicated Settings left sidebar and unified 3-tab Connections screen",
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/connections/capabilities")) {
+          return new Response(JSON.stringify(DEFAULT_CAPABILITIES_RESPONSE), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
         if (url.includes("/api/connectors")) {
           return new Response(
             JSON.stringify({

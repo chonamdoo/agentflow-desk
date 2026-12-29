@@ -24,6 +24,7 @@ export * from "./browser-api";
 export * from "./capabilities";
 export * from "./checks";
 export * from "./common";
+export * from "./connections";
 export * from "./connectors";
 export * from "./content-security";
 export * from "./entities/artifact";

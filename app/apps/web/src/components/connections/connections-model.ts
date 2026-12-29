@@ -1,4 +1,11 @@
+import type {
+  ChannelCapabilities,
+  ConnectionCapabilityChannelId,
+  ConnectionsCapabilitiesResponse,
+  ExternalPairedBot,
+} from "@codeden/contracts";
 import type { ExternalConnectorKind, ExternalConnectorState } from "@/components/channels/channels-api";
+import { ConnectionsApiError } from "./connections-api";
 
 export type ConnectionsTab = "mcp" | "channels" | "external-bots";
 
@@ -22,6 +29,7 @@ export interface ExternalBotEntry {
   readonly providerLabel: string;
   readonly summary: string;
   readonly status: ExternalBotStatus;
+  readonly retryAfterMs?: number | null;
   readonly lastActiveLabel: string | null;
   readonly rooms: readonly ExternalBotRoom[];
 }
@@ -60,7 +68,82 @@ export const EXTERNAL_BOT_SECURITY_BODY =
 export const EXTERNAL_BOT_ROOM_BEHAVIOR_COPY =
   "1:1 대화에서는 바로 알려 드리고, 그룹방에서는 이 봇만 건너뛰고 다른 봇이 계속 답해요.";
 
-export function externalBotStatusMeta(status: ExternalBotStatus): {
+function externalBotProviderLabel(providerId: string): string {
+  if (providerId === "muse_ai" || providerId === "muse") return "뮤즈 스튜디오";
+  if (providerId === "pickle") return "피클";
+  if (providerId === "external_paired") return "외부 연결";
+  return providerId;
+}
+
+export function buildExternalBotCatalog(
+  capabilities: ConnectionsCapabilitiesResponse | null | undefined,
+): readonly ExternalBotCatalogItem[] {
+  const entries = capabilities?.externalBots.catalog;
+  if (!entries || entries.length === 0) return EXTERNAL_BOT_CATALOG;
+  return entries.map((entry) => {
+    const normalizedId = entry.id === "muse_ai" ? "muse" : entry.id;
+    const base = EXTERNAL_BOT_CATALOG.find((item) => item.id === normalizedId);
+    const statusLabel =
+      entry.status === "available"
+        ? "연결 가능"
+        : normalizedId === "muse"
+          ? "연결 준비 중"
+          : "준비 중";
+    if (base) {
+      return {
+        ...base,
+        readiness: entry.status === "available" ? "bridge_ready" : base.readiness,
+        statusLabel,
+      };
+    }
+    return {
+      id: entry.id,
+      displayName: entry.id,
+      providerLabel: externalBotProviderLabel(entry.id),
+      summary: "외부 봇 연결을 준비하고 있어요.",
+      readiness: entry.status === "available" ? "bridge_ready" : "coming_soon",
+      statusLabel,
+    };
+  });
+}
+
+export function mapExternalPairedBotToEntry(bot: ExternalPairedBot): ExternalBotEntry {
+  const status: ExternalBotStatus = bot.removed
+    ? "disconnected"
+    : bot.statusCode === "ready"
+      ? "connected"
+      : bot.statusCode === "quota_cooldown"
+        ? "limit_reached"
+        : bot.statusCode === "subscription_suspended"
+          ? "subscription_paused"
+          : bot.statusCode === "auth_expired"
+            ? "auth_expired"
+            : "disconnected";
+  return {
+    botId: bot.botId,
+    displayName: bot.displayName,
+    providerLabel: externalBotProviderLabel(bot.providerId),
+    summary: bot.role,
+    status,
+    retryAfterMs: bot.retryAfterMs,
+    lastActiveLabel: null,
+    rooms: bot.allowedRoomIds.map((roomId) => ({
+      roomId,
+      name: roomId,
+      kind: "group",
+      active: !bot.removed,
+    })),
+  };
+}
+
+function formatRetryAfterMinutes(retryAfterMs: number): number {
+  return Math.max(1, Math.ceil(retryAfterMs / 60_000));
+}
+
+export function externalBotStatusMeta(
+  status: ExternalBotStatus,
+  retryAfterMs?: number | null,
+): {
   readonly label: string;
   readonly shortLabel: string;
   readonly tone: "neutral" | "muted" | "error" | "amber";
@@ -75,6 +158,16 @@ export function externalBotStatusMeta(status: ExternalBotStatus): {
     };
   }
   if (status === "limit_reached") {
+    if (typeof retryAfterMs === "number" && retryAfterMs > 0) {
+      const minutes = formatRetryAfterMinutes(retryAfterMs);
+      const label = `${minutes}분 뒤 다시 시도`;
+      return {
+        label,
+        shortLabel: label,
+        tone: "amber",
+        guidance: `사용 한도에 닿아 잠시 멈췄어요. 약 ${minutes}분 뒤 다시 시도할 수 있어요.`,
+      };
+    }
     return {
       label: "사용 한도에 닿아 잠시 멈췄어요",
       shortLabel: "사용 한도에 닿아 잠시 멈췄어요",
@@ -106,6 +199,43 @@ export function externalBotStatusMeta(status: ExternalBotStatus): {
   };
 }
 
+export function formatExternalBotErrorKo(err: unknown): string {
+  if (err instanceof ConnectionsApiError) {
+    switch (err.code) {
+      case "feature_disabled":
+        return "외부 봇 연결 기능이 아직 꺼져 있어요.";
+      case "local_confirmation_required":
+        return "이 기기에서 직접 연 관리자 화면에서만 실행할 수 있어요.";
+      case "pairing_code_invalid":
+        return "연결 코드가 올바르지 않아요. 다시 확인해 주세요.";
+      case "pairing_code_expired":
+        return "연결 코드가 만료됐어요. 새 코드를 발급해 주세요.";
+      case "pairing_code_consumed":
+        return "이미 사용한 연결 코드예요. 새 코드를 발급해 주세요.";
+      case "too_many_attempts":
+        return "시도 횟수가 너무 많아요. 잠시 뒤 새 코드로 다시 시도해 주세요.";
+      case "bot_id_taken":
+        return "이미 같은 ID로 연결된 외부 봇이 있어요.";
+      case "bot_not_found":
+        return "연결된 외부 봇을 찾을 수 없어요.";
+      case "secret_leak_detected":
+        return "허용되지 않는 주소나 민감한 정보가 들어 있어 요청을 막았어요.";
+      case "validation_failed":
+        return "입력한 봇 정보를 다시 확인해 주세요. 봇 ID는 영문 소문자로 시작하는 2~32자여야 해요.";
+      case "invalid_config":
+        return "제공 서비스나 주소 형식이 올바르지 않아요.";
+      case "invalid_response":
+        return "서버 응답 형식을 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.";
+      default:
+        break;
+    }
+  }
+  if (err instanceof Error && err.message) {
+    return "요청을 처리하지 못했어요. 잠시 뒤 다시 시도해 주세요.";
+  }
+  return "요청을 처리하지 못했어요.";
+}
+
 export type ChannelCatalogId = ExternalConnectorKind | "signed_webhook";
 
 export interface ChannelDefinition {
@@ -119,6 +249,140 @@ export interface ChannelDefinition {
   readonly supportsSync: boolean;
   readonly transportLabel: string;
   readonly keywords: readonly string[];
+}
+
+export interface EffectiveChannelDefinition extends ChannelDefinition {
+  readonly canReceive: boolean;
+  readonly canDraft: boolean;
+  readonly canSendAfterApproval: boolean;
+  readonly supportsSmtp: boolean;
+  readonly readOnlyMode: boolean;
+  readonly supportsAutoIngest: boolean;
+  readonly accountSendDenied: boolean;
+}
+
+const SEND_SCOPE_BY_CHANNEL: Partial<Record<ChannelCatalogId, string>> = {
+  gmail: "https://www.googleapis.com/auth/gmail.send",
+  threads: "threads_content_publish",
+  x: "tweet.write",
+  linkedin: "w_member_social",
+};
+
+export function capabilityChannelIdForCatalogId(
+  id: ChannelCatalogId,
+): ConnectionCapabilityChannelId {
+  if (id === "imap_smtp") return "imap";
+  if (id === "signed_webhook") return "webhook";
+  return id;
+}
+
+export function channelCapabilitiesByCatalogId(
+  response: ConnectionsCapabilitiesResponse | null | undefined,
+): Map<ConnectionCapabilityChannelId, ChannelCapabilities> {
+  const map = new Map<ConnectionCapabilityChannelId, ChannelCapabilities>();
+  if (!response) return map;
+  for (const item of response.channels) {
+    map.set(item.id, item);
+  }
+  return map;
+}
+
+export function resolveEffectiveChannelDef(
+  def: ChannelDefinition,
+  capability: ChannelCapabilities | undefined,
+  scopes: readonly string[] | undefined,
+): EffectiveChannelDefinition {
+  const canReceive = capability ? capability.canReceive : def.id !== "x" && def.id !== "linkedin";
+  const canDraft = capability ? capability.canDraft : def.id === "gmail";
+  const serverCanSendAfterApproval = capability
+    ? capability.canSendAfterApproval && !capability.readOnlyMode
+    : def.sendMode === "approval_send";
+  const supportsSmtp = capability ? capability.supportsSmtp : false;
+  const supportsAutoIngest = capability ? capability.supportsAutoIngest : false;
+
+  const requiredSendScope = SEND_SCOPE_BY_CHANNEL[def.id];
+  const hasScopedInfo = Array.isArray(scopes) && scopes.length > 0;
+  const accountSendDenied = Boolean(
+    serverCanSendAfterApproval &&
+      requiredSendScope &&
+      hasScopedInfo &&
+      !scopes.includes(requiredSendScope),
+  );
+
+  const canSendAfterApproval = serverCanSendAfterApproval && !accountSendDenied;
+  const readOnlyMode = capability
+    ? capability.readOnlyMode || accountSendDenied
+    : def.sendMode === "read_only" || def.sendMode === "inbound_only" || accountSendDenied;
+
+  let sendMode = def.sendMode;
+  let shortSummary = def.shortSummary;
+  let detailScope = def.detailScope;
+  let supportsSendTest = def.supportsSendTest && canSendAfterApproval;
+
+  if (def.id === "gmail") {
+    if (accountSendDenied || readOnlyMode) {
+      sendMode = "read_only";
+      shortSummary = "읽기 · 검색 전용 (보내기 권한 없음)";
+      detailScope = "읽기 · 검색 전용 · 답장 발송 권한 없음";
+      supportsSendTest = false;
+    } else if (canSendAfterApproval) {
+      sendMode = "approval_send";
+      shortSummary = "읽기 · 검색 · 초안 · 승인 후 답장 발송";
+      detailScope = "읽기 · 검색 · 초안 · 승인 후 답장 발송";
+    }
+  } else if (def.id === "imap_smtp") {
+    if (!supportsSmtp || readOnlyMode) {
+      sendMode = "read_only";
+      shortSummary = "읽기·검색 전용 · SMTP 발송 미지원";
+      detailScope = "읽기·검색 전용 · SMTP 발송 미지원";
+      supportsSendTest = false;
+    }
+  } else if (def.id === "threads") {
+    if (accountSendDenied || readOnlyMode) {
+      sendMode = "read_only";
+      shortSummary = "읽기 전용 · 게시 권한 없음";
+      detailScope = "읽기 전용 · 게시 권한 없음";
+      supportsSendTest = false;
+    } else if (canSendAfterApproval) {
+      sendMode = "approval_send";
+      shortSummary = "초안 작성 · 승인 후 게시";
+      detailScope = "초안 작성 · 승인 후 게시";
+    }
+  } else if (def.id === "x" || def.id === "linkedin") {
+    if (accountSendDenied) {
+      sendMode = "read_only";
+      shortSummary = canReceive ? "읽기 전용 · 게시 권한 없음" : "게시 권한 없음 · 수신 미지원";
+      detailScope = canReceive
+        ? "읽기 전용 · 게시 권한 없음"
+        : "게시 권한 없음 · 메시지 수신 미지원";
+      supportsSendTest = false;
+    } else if (!canReceive && canSendAfterApproval) {
+      sendMode = "approval_send";
+      shortSummary = "초안 작성 · 승인 후 게시 (수신 미지원)";
+      detailScope = "초안 작성 · 승인 후 게시 · 메시지 수신 미지원";
+    }
+  } else if (def.id === "signed_webhook") {
+    sendMode = "inbound_only";
+    supportsSendTest = false;
+  } else if (capability && !canSendAfterApproval && canReceive) {
+    sendMode = canDraft ? "draft_only" : "read_only";
+    supportsSendTest = false;
+  }
+
+  return {
+    ...def,
+    sendMode,
+    shortSummary,
+    detailScope,
+    supportsSendTest,
+    canReceive,
+    canDraft,
+    canSendAfterApproval,
+    supportsSmtp,
+    readOnlyMode,
+    supportsAutoIngest,
+    accountSendDenied,
+  };
 }
 
 export const CHANNEL_DEFINITIONS: readonly ChannelDefinition[] = [
