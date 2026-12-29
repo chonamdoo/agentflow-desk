@@ -1,16 +1,17 @@
 use af_desk_db::personal_connections::actions::PersonalActionKind;
+use af_desk_db::telegram_receive::connector_supports_auto_receive;
 use bytes::Bytes;
-use http::header::{CACHE_CONTROL, HeaderValue};
+use http::header::{ALLOW, HeaderValue};
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::mcp_contract::work_send_shape;
+use crate::http_primitives::with_no_store;
 use crate::personal_connections::imap;
 use crate::routes_batch3::Batch3Context;
-use crate::routes_batch3::connectors_runtime::supports_sync;
+use crate::routes_batch3::connectors_runtime::{supports_outbound_send, supports_receive};
 use crate::routes_wave0::json_response_opts;
 
 const CHANNEL_IDS: [&str; 12] = [
@@ -86,10 +87,6 @@ fn imap_presets_support_smtp() -> bool {
         })
 }
 
-fn connector_auto_ingest_supported(kind: &str) -> bool {
-    kind == "telegram"
-}
-
 fn supports_reply_draft(service_kind: &str) -> bool {
     [
         PersonalActionKind::MailSend,
@@ -137,11 +134,11 @@ fn build_channel_capability(id: &'static str, imap_smtp_supported: bool) -> Chan
         ),
         _ => {
             let db_kind = if id == "imap" { "imap_smtp" } else { id };
-            let can_receive = supports_sync(db_kind);
+            let can_receive = supports_receive(db_kind);
             let can_draft = supports_reply_draft(db_kind);
-            let can_send_after_approval = work_send_shape(db_kind).is_some();
+            let can_send_after_approval = supports_outbound_send(db_kind);
             let supports_smtp = id == "imap" && imap_smtp_supported;
-            let supports_auto_ingest = connector_auto_ingest_supported(db_kind);
+            let supports_auto_ingest = connector_supports_auto_receive(db_kind);
             (
                 can_receive,
                 can_draft,
@@ -186,7 +183,7 @@ pub fn build_connections_capabilities() -> ConnectionsCapabilitiesResponse {
             catalog: vec![
                 ExternalBotCatalogEntry {
                     id: "muse_ai",
-                    status: "supported_via_bridge",
+                    status: "planned",
                 },
                 ExternalBotCatalogEntry {
                     id: "pickle",
@@ -199,17 +196,22 @@ pub fn build_connections_capabilities() -> ConnectionsCapabilitiesResponse {
 
 pub async fn handle(method: &Method, ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     if *method != Method::GET {
-        return ctx.err(
+        let mut resp = with_no_store(ctx.err(
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
             "Only GET is allowed on /api/connections/capabilities",
-        );
+        ));
+        resp.headers_mut()
+            .insert(ALLOW, HeaderValue::from_static("GET"));
+        return resp;
     }
     let payload = build_connections_capabilities();
-    let mut resp = json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp);
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
+    with_no_store(json_response_opts(
+        StatusCode::OK,
+        &payload,
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
 }
 
 #[cfg(test)]
@@ -263,12 +265,12 @@ mod tests {
             let cap = find_channel(&resp, channel_id);
             assert_eq!(
                 cap.can_receive,
-                supports_sync(kind),
+                supports_receive(kind),
                 "{channel_id} can_receive"
             );
             assert_eq!(
                 cap.can_send_after_approval,
-                work_send_shape(kind).is_some(),
+                supports_outbound_send(kind),
                 "{channel_id} can_send_after_approval"
             );
             assert_eq!(
@@ -295,15 +297,24 @@ mod tests {
         assert!(imap.requires_desktop_setup);
         assert!(!imap.supports_auto_ingest);
 
-        for id in ["telegram", "slack", "discord", "whatsapp", "x", "linkedin"] {
+        for id in ["telegram", "slack", "discord", "whatsapp", "threads"] {
             let cap = find_channel(&resp, id);
+            assert!(cap.can_receive, "{id}");
+            assert!(cap.can_send_after_approval, "{id}");
+            assert!(!cap.read_only_mode, "{id}");
+        }
+
+        for id in ["x", "linkedin"] {
+            let cap = find_channel(&resp, id);
+            assert!(!cap.can_receive, "{id}");
             assert!(cap.can_send_after_approval, "{id}");
             assert!(!cap.read_only_mode, "{id}");
         }
 
         let threads = find_channel(&resp, "threads");
-        assert!(!threads.can_send_after_approval);
-        assert!(threads.read_only_mode);
+        assert!(!threads.can_draft);
+        assert!(threads.can_send_after_approval);
+        assert!(!threads.read_only_mode);
 
         let webhook = find_channel(&resp, "webhook");
         assert!(webhook.can_receive);
@@ -343,7 +354,7 @@ mod tests {
             vec![
                 ExternalBotCatalogEntry {
                     id: "muse_ai",
-                    status: "supported_via_bridge",
+                    status: "planned",
                 },
                 ExternalBotCatalogEntry {
                     id: "pickle",
