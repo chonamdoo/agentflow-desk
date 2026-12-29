@@ -2707,6 +2707,50 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(recorded[0]["wait_s"], 0.0)
         self.assertEqual(recorded[0]["run_s"], 85.0)
         self.assertEqual(recorded[0]["exit"], 0)
+        self.assertEqual(API["_infer_scope"]("server", ["-p", "x", "my_filter"]), "targeted")
+        self.assertEqual(API["_infer_scope"]("server", ["--workspace"]), "full")
+        self.assertEqual(API["_infer_scope"]("server", ["-p", "x", "--all-targets"]), "full")
+        aborted = []
+
+        def interrupt_second(task, args, wait, parallel, force=False, spent=None, require_passed=False):
+            if task == "server-check":
+                API["report"](task=task, lane="rust", cached=False, exit=0, wait_s=0.0, run_s=5.0)
+                return 0
+            raise KeyboardInterrupt()
+
+        with patch.dict(
+            API,
+            changed_files=lambda base: ["server-rs/crates/x/src/lib.rs"],
+            select_changed=lambda files: (
+                [("server-check", ["-p", "x"]), ("server", ["-p", "x", "--lib"])],
+                {"check_only": False, "unmatched": [], "full_reasons": [], "tool_tests": []},
+            ),
+            run=interrupt_second,
+            record_metric=lambda entry: aborted.append(entry) or True,
+        ), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                API["run_changed"]([], 60, False)
+        self.assertEqual(len(aborted), 1)
+        self.assertEqual(aborted[0]["exit"], 130)
+        full_aborted = []
+
+        def fail_second_full(task, args, wait, parallel, force=False, spent=None, require_passed=False):
+            if task == "server":
+                API["report"](task=task, lane="rust", cached=False, exit=0, wait_s=0.0, run_s=5.0)
+                return 0
+            raise OSError("boom")
+
+        with patch.dict(
+            API,
+            changed_files=lambda base: ["server-rs/crates/x/src/lib.rs"],
+            select=lambda files: ["server", "gpui"],
+            run=fail_second_full,
+            record_metric=lambda entry: full_aborted.append(entry) or True,
+        ), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(OSError):
+                API["run_changed_full"]([], 60, False)
+        self.assertEqual(len(full_aborted), 1)
+        self.assertEqual(full_aborted[0]["exit"], 1)
 
     def test_summary_separates_scope_excludes_cached_waits_prints_over60_and_fills_gaps(self):
         self.metrics.mkdir(parents=True, mode=0o700)
@@ -2739,11 +2783,12 @@ class MetricsTests(unittest.TestCase):
             "total": 7,
             "ok": 2,
             "le_60s": 1,
-            "over_60s": 2,
+            "over_60s": 1,
+            "failed_over_60s": 1,
             "pressure_high": 0,
             "wait_median_s": 55.0,
-            "run_median_s": 10.0,
-            "elapsed_median_s": 65.0,
+            "run_median_s": 6.0,
+            "elapsed_median_s": 61.0,
             "failed": 1,
             "timed_out": 1,
             "cached": 3,
@@ -2754,6 +2799,7 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(day1["server"]["full"]["run_median_s"], 290.0)
         self.assertEqual(day1["server"]["full"]["over_60s"], 2)
         self.assertEqual(day1["gpui"]["targeted"]["missing_fields"], 2)
+        self.assertEqual(day1["gpui"]["targeted"]["ok"], 1)
         wait_only_dir = self.base / "wait-only"
         wait_only_dir.mkdir(mode=0o700)
         (wait_only_dir / "2026-12-30.jsonl").write_text(
@@ -2762,7 +2808,8 @@ class MetricsTests(unittest.TestCase):
         )
         wait_only = API["summarize_metrics"](target_dir=wait_only_dir)["days"]["2026-12-30"]["server"]["targeted"]
         self.assertEqual(wait_only["missing_fields"], 1)
-        self.assertEqual(wait_only["run_median_s"], 15.0)
+        self.assertEqual(wait_only["ok"], 0)
+        self.assertIsNone(wait_only["run_median_s"])
         self.assertEqual(wait_only["pressure_high"], 1)
         self.assertEqual(data["malformed"], {"2026-12-27": 1})
         self.assertTrue(data["days"]["2026-12-28"]["server"]["targeted"]["missing"])
@@ -2770,9 +2817,10 @@ class MetricsTests(unittest.TestCase):
         text = stream.getvalue()
         self.assertIn("2026-12-27  server  targeted", text)
         self.assertIn("2026-12-27  server  full", text)
-        self.assertIn("over60=2", text)
+        self.assertIn("over60=1", text)
+        self.assertIn("failed_over60=1", text)
         self.assertIn("ok=2", text)
-        self.assertIn("run_med=10.000s", text)
+        self.assertIn("run_med=6.000s", text)
         self.assertIn("pressure_high=0", text)
         self.assertIn("malformed=1", text)
         self.assertIn("2026-12-28  server  missing", text)

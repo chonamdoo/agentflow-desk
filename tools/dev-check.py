@@ -1958,7 +1958,16 @@ def _is_within(path, base):
 def _infer_scope(task, args):
     if task not in METRICS_LAYERS:
         return None
-    return "targeted" if parallel_eligible(task, args, in_changed=(task == "server-check")) else "full"
+    flags = args[:args.index("--")] if "--" in args else args
+    if {"--workspace", "--all", "--all-targets"}.intersection(flags):
+        return "full"
+    if parallel_eligible(task, args, in_changed=(task == "server-check")):
+        return "targeted"
+    if extract_leaf_packages(args):
+        return "targeted"
+    if "--" in args and any(arg and not arg.startswith("-") for arg in args[args.index("--") + 1:]):
+        return "targeted"
+    return "full"
 
 
 def metrics_dir():
@@ -2096,10 +2105,13 @@ def _flush_call_metrics(call):
             (item for item in items if _is_plain_int(item.get("exit")) and item["exit"] not in (0, 75)),
             None,
         )
+        aborted_exit = call.get("aborted_exit")
         if timed_out_item is not None:
             exit_code = 75
         elif failed_item is not None:
             exit_code = failed_item["exit"]
+        elif aborted_exit is not None:
+            exit_code = aborted_exit
         elif all(_is_plain_int(item.get("exit")) and item["exit"] == 0 for item in items):
             exit_code = 0
         else:
@@ -2146,6 +2158,7 @@ def _empty_layer_bucket():
         "elapseds": [],
         "le_60s": 0,
         "over_60s": 0,
+        "failed_over_60s": 0,
         "pressure_high": 0,
         "failed": 0,
         "timed_out": 0,
@@ -2160,6 +2173,7 @@ def _finalize_bucket(bucket):
         "ok": bucket["ok"],
         "le_60s": bucket["le_60s"],
         "over_60s": bucket["over_60s"],
+        "failed_over_60s": bucket["failed_over_60s"],
         "pressure_high": bucket["pressure_high"],
         "wait_median_s": round(statistics.median(bucket["waits"]), 3) if bucket["waits"] else None,
         "run_median_s": round(statistics.median(bucket["runs"]), 3) if bucket["runs"] else None,
@@ -2266,30 +2280,28 @@ def summarize_metrics(days=None, target_dir=None):
                     bucket["cached"] += 1
                 if timed_out:
                     bucket["timed_out"] += 1
-                if exit_code is not None and exit_code != 0 and exit_code != 75:
+                failed = exit_code is not None and exit_code != 0 and exit_code != 75
+                if failed:
                     bucket["failed"] += 1
-                if exit_code == 0 and not cached:
-                    bucket["ok"] += 1
+                    if wait_s is not None and run_s is not None and round(wait_s + run_s, 3) > METRICS_TARGET_S:
+                        bucket["failed_over_60s"] += 1
                 pressure = rec.get("pressure")
                 if _is_plain_int(pressure) and pressure > 1:
                     bucket["pressure_high"] += 1
-                if wait_s is not None:
-                    if not cached:
-                        bucket["waits"].append(wait_s)
-                else:
+                if wait_s is None:
                     bucket["missing_fields"] += 1
-                if not cached and not timed_out:
-                    if run_s is None:
-                        bucket["missing_fields"] += 1
+                if not cached and not timed_out and run_s is None:
+                    bucket["missing_fields"] += 1
+                if exit_code == 0 and not cached and wait_s is not None and run_s is not None:
+                    bucket["ok"] += 1
+                    bucket["waits"].append(wait_s)
+                    bucket["runs"].append(run_s)
+                    elapsed = round(wait_s + run_s, 3)
+                    bucket["elapseds"].append(elapsed)
+                    if elapsed <= METRICS_TARGET_S:
+                        bucket["le_60s"] += 1
                     else:
-                        bucket["runs"].append(run_s)
-                        if wait_s is not None:
-                            elapsed = round(wait_s + run_s, 3)
-                            bucket["elapseds"].append(elapsed)
-                            if exit_code == 0 and elapsed <= METRICS_TARGET_S:
-                                bucket["le_60s"] += 1
-                            elif elapsed > METRICS_TARGET_S:
-                                bucket["over_60s"] += 1
+                        bucket["over_60s"] += 1
         row = {}
         for layer_name in ("server", "gpui"):
             scopes = {}
@@ -2328,7 +2340,8 @@ def print_metrics_summary(days=None, target_dir=None, stream=None):
                     f"run_med={_fmt_seconds(row['run_median_s'])}  "
                     f"elapsed_med={_fmt_seconds(row['elapsed_median_s'])}  "
                     f"pressure_high={row['pressure_high']}  "
-                    f"failed={row['failed']}  timeout={row['timed_out']}  "
+                    f"failed={row['failed']}  failed_over60={row['failed_over_60s']}  "
+                    f"timeout={row['timed_out']}  "
                     f"cached={row['cached']}  missing={row['missing_fields']}",
                     file=out,
                 )
@@ -2421,6 +2434,14 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
         _CURRENT_SCOPE = prev_scope
 
 
+def _abort_exit_code(exc):
+    if isinstance(exc, KeyboardInterrupt):
+        return 130
+    if isinstance(exc, SystemExit) and _is_plain_int(exc.code) and exc.code != 0:
+        return exc.code
+    return 1
+
+
 def run_changed(args, wait, force):
     global _ACTIVE_CALL
     files = changed_files(args[0] if args else "origin/main")
@@ -2447,7 +2468,7 @@ def run_changed(args, wait, force):
               file=sys.stderr, flush=True)
         return 1
     spent = []
-    call = {"scope": "targeted", "start": time.monotonic(), "steps": []}
+    call = {"scope": "targeted", "start": time.monotonic(), "steps": [], "aborted_exit": None}
     prev_call = _ACTIVE_CALL
     _ACTIVE_CALL = call
     try:
@@ -2458,6 +2479,9 @@ def run_changed(args, wait, force):
             if code:
                 return code
         return 0
+    except BaseException as exc:
+        call["aborted_exit"] = _abort_exit_code(exc)
+        raise
     finally:
         _ACTIVE_CALL = prev_call
         _flush_call_metrics(call)
@@ -2477,7 +2501,7 @@ def run_changed_full(args, wait, force):
         "skipped_full_server": False,
     }), file=sys.stderr, flush=True)
     spent = []
-    call = {"scope": "full", "start": time.monotonic(), "steps": []}
+    call = {"scope": "full", "start": time.monotonic(), "steps": [], "aborted_exit": None}
     prev_call = _ACTIVE_CALL
     _ACTIVE_CALL = call
     try:
@@ -2486,6 +2510,9 @@ def run_changed_full(args, wait, force):
             if code:
                 return code
         return 0
+    except BaseException as exc:
+        call["aborted_exit"] = _abort_exit_code(exc)
+        raise
     finally:
         _ACTIVE_CALL = prev_call
         _flush_call_metrics(call)
