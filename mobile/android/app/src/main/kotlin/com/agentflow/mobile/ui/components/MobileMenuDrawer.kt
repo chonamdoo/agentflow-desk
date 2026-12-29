@@ -92,46 +92,17 @@ internal fun MobileMenuDrawer(
                             .then(focusRing),
                     ) {
                         val compact = maxHeight < AgentFlowComponentSize.controlMd * 5
-                        val scrollFooter = compact || footerExpanded || maxHeight < 520.dp
                         val close = remember { FocusRequester() }
                         LaunchedEffect(Unit) { if (!close.requestFocus()) panel.requestFocus() }
                         val footerInset = if (compact) AgentFlowSpacing.s1u else metrics.footerInset
-                        val footer: @Composable () -> Unit = {
-                            HorizontalDivider(
-                                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u),
-                                color = colors.line,
-                            )
-                            Column(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .padding(
-                                        start = footerInset,
-                                        end = footerInset,
-                                        bottom = AgentFlowSpacing.s3u,
-                                    ),
-                            ) {
-                                footerPrefix?.invoke(this)
-                                if (actions != null) {
-                                    MobileActionRow(
-                                        "사용량",
-                                        DsIcons.Gauge,
-                                        modifier = Modifier.testTag("drawer-usage-row"),
-                                        hint = usageHint,
-                                        compact = true,
-                                        onClick = { onDismiss(); actions.onUsage() },
-                                    )
-                                }
-                                MobileActionRow("설정", DsIcons.Settings, compact = true, onClick = onSettings)
-                            }
-                        }
-                        Column {
+                        Column(modifier = Modifier.fillMaxSize()) {
                             Row(
                                 Modifier.fillMaxWidth().padding(
                                     start = metrics.headerInset,
                                     end = metrics.contentInset,
                                     top = if (compact) AgentFlowSpacing.s0_5u else AgentFlowSpacing.s2_5u,
                                     bottom = if (compact) AgentFlowSpacing.s0_5u else AgentFlowSpacing.s2u,
-                                ),
+                                ).testTag("drawer-fixed-header"),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Box(Modifier.weight(1f)) { title() }
@@ -153,14 +124,56 @@ internal fun MobileMenuDrawer(
                                 }
                             }
                             Column(
-                                Modifier.weight(1f).padding(horizontal = metrics.contentInset)
-                                    .verticalScroll(rememberScrollState()),
+                                Modifier.weight(1f).fillMaxWidth().padding(horizontal = metrics.contentInset)
+                                    .verticalScroll(rememberScrollState())
+                                    .testTag("drawer-scroll-content"),
                             ) {
                                 content()
-                                Spacer(Modifier.height(AgentFlowSpacing.s4u))
-                                if (scrollFooter) footer()
+                                Spacer(Modifier.height(AgentFlowSpacing.s3u))
+                                if (footerPrefix != null || actions != null) {
+                                    HorizontalDivider(color = colors.line)
+                                    Spacer(Modifier.height(AgentFlowSpacing.s1u))
+                                    footerPrefix?.invoke(this)
+                                    if (actions != null) {
+                                        MobileActionRow(
+                                            "사용량",
+                                            DsIcons.Gauge,
+                                            modifier = Modifier.testTag("drawer-usage-row"),
+                                            hint = usageHint,
+                                            compact = true,
+                                            onClick = { onDismiss(); actions.onUsage() },
+                                        )
+                                    }
+                                    Spacer(Modifier.height(AgentFlowSpacing.s2u))
+                                }
                             }
-                            if (!scrollFooter) footer()
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .testTag("drawer-fixed-settings-footer"),
+                            ) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u),
+                                    color = colors.line,
+                                )
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(
+                                            start = footerInset,
+                                            end = footerInset,
+                                            bottom = if (compact) AgentFlowSpacing.s1u else AgentFlowSpacing.s3u,
+                                        ),
+                                ) {
+                                    MobileActionRow(
+                                        "설정",
+                                        DsIcons.Settings,
+                                        modifier = Modifier.testTag("drawer-settings-row"),
+                                        compact = true,
+                                        onClick = onSettings,
+                                    )
+                                }
+                            }
                         }
                     }
                 }

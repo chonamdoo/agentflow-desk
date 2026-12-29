@@ -21,6 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -883,6 +884,7 @@ fun AgentFlowAppShell(
         AppDestination.Home,
         AppDestination.Approvals,
         AppDestination.Bots,
+        AppDestination.Usage,
     ) && currentKey !is AppDestination.ProjectSession &&
         currentKey !is AppDestination.BotThread &&
         currentKey !is AppDestination.RoomThread &&
@@ -2816,6 +2818,7 @@ fun AgentFlowAppShell(
                         usageViewModel.load()
                     }
                     var showBudgetDetail by rememberSaveable(activeHost?.id) { mutableStateOf(false) }
+                    val usageStateHolder = rememberSaveableStateHolder()
                     BackHandler(enabled = showBudgetDetail) { showBudgetDetail = false }
                     key(activeHost?.id) {
                         if (showBudgetDetail) {
@@ -2832,19 +2835,23 @@ fun AgentFlowAppShell(
                                 onBudgetSaveFailure = workspace::reportBudgetSaveError,
                             )
                         } else {
-                            com.agentflow.mobile.ui.components.NaraUsageSheet(
-                                state = usageState,
-                                activeHost = activeHost,
-                                providers = snapshot?.providers ?: ProviderDirectory(),
-                                nowEpochMs = nowMs,
-                                isRefreshing = usageRefreshing,
-                                refreshError = usageRefreshError,
-                                isOffline = homeState.isHostOffline || homeState.authExpired || homeState.connectionLost,
-                                onRefresh = usageViewModel::load,
-                                onOpenSettings = { showBudgetDetail = true },
-                                onDismiss = ::pop,
-                                asFullScreen = true,
-                            )
+                            usageStateHolder.SaveableStateProvider("usage-sheet") {
+                                com.agentflow.mobile.ui.components.NaraUsageSheet(
+                                    state = usageState,
+                                    activeHost = activeHost,
+                                    providers = snapshot?.providers ?: ProviderDirectory(),
+                                    nowEpochMs = nowMs,
+                                    isRefreshing = usageRefreshing,
+                                    refreshError = usageRefreshError,
+                                    isOffline = !homeState.authExpired && (homeState.isHostOffline || homeState.connectionLost),
+                                    authExpired = homeState.authExpired,
+                                    onOpenPairing = { push(AppDestination.Pairing) },
+                                    onRefresh = usageViewModel::load,
+                                    onOpenSettings = { showBudgetDetail = true },
+                                    onDismiss = ::pop,
+                                    asFullScreen = true,
+                                )
+                            }
                         }
                     }
                 }

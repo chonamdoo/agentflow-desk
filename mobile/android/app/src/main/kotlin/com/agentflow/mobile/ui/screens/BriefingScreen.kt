@@ -416,16 +416,18 @@ fun BriefingScreen(
                 )
             }
         }
+        val shownTopStatusPill = topStatusPill.takeUnless {
+            showConnectionGuide ||
+                home.authExpired ||
+                it.tone == StatusTone.DONE ||
+                (connectionNotice != null && it.action == HomeStatusPillAction.RETRY)
+        }
         HomeTopChrome(
             projectSlot = if (selectedProject == null) targetPicker else null,
             projectSelected = selectedProject != null,
             title = selectedProject?.name ?: "새 대화",
             isUnpaired = showConnectionGuide,
-            statusPill = topStatusPill.takeUnless {
-                showConnectionGuide ||
-                    it.tone == StatusTone.DONE ||
-                    (connectionNotice != null && it.action == HomeStatusPillAction.RETRY)
-            },
+            statusPill = shownTopStatusPill,
             onOpenDrawer = { showQuickMenu = true },
             onClickStatusPill = {
                 handlePillAction(topStatusPill.action)
@@ -767,7 +769,11 @@ fun BriefingScreen(
 
     if (showQuickMenu) {
         MobileQuickMenuSheet(
-            statusPill = topStatusPill,
+            statusPill = topStatusPill.takeUnless {
+                it.tone == StatusTone.DONE ||
+                    it.action == HomeStatusPillAction.OPEN_PAIRING ||
+                    it.action == HomeStatusPillAction.RETRY
+            },
             projectlessSessions = home.snapshot?.projectlessSessions.orEmpty(),
             projects = projects,
             bots = bots,

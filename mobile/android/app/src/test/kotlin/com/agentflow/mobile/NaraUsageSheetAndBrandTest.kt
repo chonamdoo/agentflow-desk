@@ -34,6 +34,7 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BrandLogo
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPaceStatus
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageAccountGroup
 import com.agentflow.mobile.core.designsystem.components.nara.NaraUsageLimitWindow
@@ -1100,6 +1101,58 @@ class NaraUsageSheetAndBrandTest {
 
         lightBitmap.recycle()
         darkBitmap.recycle()
+    }
+
+    @Test
+    fun usageSheetSeparatesUnpairedAuthExpiredAndOfflineStatesWithoutDuplicateError() {
+        var host by mutableStateOf<HostProfile?>(null)
+        var authExpired by mutableStateOf(false)
+        var isOffline by mutableStateOf(false)
+        var pairingClicks = 0
+        var refreshClicks = 0
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                NaraUsageSheet(
+                    state = Loadable.Failed("네트워크 오류"),
+                    activeHost = host,
+                    providers = ProviderDirectory(),
+                    nowEpochMs = 1_765_000_000_000L,
+                    isRefreshing = false,
+                    isOffline = isOffline,
+                    authExpired = authExpired,
+                    onOpenPairing = { pairingClicks += 1 },
+                    onRefresh = { refreshClicks += 1 },
+                    onOpenSettings = {},
+                    onDismiss = {},
+                    asFullScreen = true,
+                )
+            }
+        }
+        compose.onNodeWithText("연결된 Nara가 없어요").assertIsDisplayed()
+        compose.onAllNodesWithTag("nara-reconnection-note").assertCountEquals(0)
+        compose.onAllNodesWithText("사용량을 불러오지 못했어요").assertCountEquals(0)
+        compose.onNodeWithText("기기 연결").performClick()
+        compose.onNodeWithTag("nara-usage-refresh-row").assertIsNotEnabled()
+        compose.runOnIdle {
+            assertEquals(1, pairingClicks)
+            host = testHost()
+            authExpired = true
+        }
+        compose.onAllNodesWithTag("nara-reconnection-note").assertCountEquals(1)
+        compose.onAllNodesWithText("연결된 Nara가 없어요").assertCountEquals(0)
+        compose.onAllNodesWithText("사용량을 불러오지 못했어요").assertCountEquals(0)
+        compose.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()
+        compose.runOnIdle {
+            assertEquals(2, pairingClicks)
+            authExpired = false
+            isOffline = true
+        }
+        compose.onNodeWithText("연결이 끊겼어요").assertIsDisplayed()
+        compose.onAllNodesWithTag("nara-reconnection-note").assertCountEquals(0)
+        compose.onAllNodesWithText("사용량을 불러오지 못했어요").assertCountEquals(0)
+        compose.onNodeWithText("다시 시도").performClick()
+        compose.onNodeWithTag("nara-usage-refresh-row").assertIsNotEnabled()
+        compose.runOnIdle { assertEquals(1, refreshClicks) }
     }
 
     private fun captureView(view: View): Bitmap {

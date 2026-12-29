@@ -151,12 +151,11 @@ fun EvidenceListScreen(
                     )
                     ScreenTitle(
                         title,
-                        subtitle = "등록된 프로젝트와 대화 · 작업 결과를 봅니다.",
                         modifier = Modifier.weight(1f),
                     )
                 }
             } else {
-                ScreenTitle(title, subtitle = "등록된 프로젝트와 대화 · 작업 결과를 봅니다.")
+                ScreenTitle(title)
             }
         }
         if (!connected) {

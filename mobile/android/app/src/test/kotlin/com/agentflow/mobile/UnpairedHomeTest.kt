@@ -19,6 +19,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
@@ -157,8 +158,10 @@ class UnpairedHomeTest {
         compose.onNodeWithText("다시 연결").performClick()
         compose.runOnIdle { home = home.copy(authExpired = true) }
         compose.onNodeWithTag("host-connection-line").assertDoesNotExist()
-        compose.onNodeWithText("재연결 필요").assertIsDisplayed()
-        compose.onNodeWithTag("home-status-pill").performClick()
+        compose.onNodeWithTag("home-status-pill").assertDoesNotExist()
+        compose.onAllNodesWithText(NaraReconnectionCopy.COMPOSER_CLEARED).assertCountEquals(1)
+        compose.onAllNodesWithText(NaraReconnectionCopy.ACTION_RECONNECT).assertCountEquals(1)
+        compose.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()
         compose.runOnIdle { home = HomeUiState() }
         assertGuide()
         compose.runOnIdle { assertEquals(listOf("retry", "pair"), actions) }
