@@ -10226,7 +10226,7 @@ mod tests {
         fs::create_dir_all(&repo_dir).expect("repo_dir");
 
         let run_git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
+            let status = crate::git_env::git_std_command()
                 .args(args)
                 .current_dir(&repo_dir)
                 .env("GIT_CONFIG_NOSYSTEM", "1")

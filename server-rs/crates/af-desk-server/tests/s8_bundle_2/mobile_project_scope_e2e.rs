@@ -11482,7 +11482,9 @@ async fn cd_g6_class_b_off_subprocess_omits_turn_timing_and_reports_disabled() {
     fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
 
-    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    let mut cmd = af_desk_server::git_env::command_tokio_without_git_env(env!(
+        "CARGO_BIN_EXE_af-desk-server"
+    ));
     cmd.env("HOME", &home_dir)
         .env("AFDESK_B_OFF", "1")
         .env(
