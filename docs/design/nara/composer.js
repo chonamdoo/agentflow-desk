@@ -14,7 +14,7 @@ function createNaraComposer({ React, Button, Attach, Microphone, Send }) {
         h("time", { role: "timer" }, pad(Math.floor(elapsed / 60)) + ":" + pad(elapsed % 60))),
       h("nara-waveform", { "aria-hidden": "true" }));
   };
-  return function NaraComposer({ voice, phone, draft, write, open, send, disabled, label, placeholder, file, model, onKeyDown }) {
+  return function NaraComposer({ theme, voice, phone, draft, write, open, send, disabled, label, placeholder, file, model, onKeyDown }) {
     const action = (icon, title, onClick, props) =>
       h(Button, { icon, title, onClick, className: phone ? "inputTool" : "", ...props });
     const attach = action(Attach, "첨부", () => open("attach"));
@@ -26,7 +26,7 @@ function createNaraComposer({ React, Button, Attach, Microphone, Send }) {
     const submit = action(Send, label, send, { className: phone ? "" : "send", disabled });
     const frame = {
       "data-part": "input",
-      "data-theme": document.documentElement.classList.contains("light") ? "light" : "dark"
+      "data-theme": theme
     };
     if (voice) return h("div", { ...frame, className: "voiceComposer" },
       h(recording), h("div", { className: "proofActions" },

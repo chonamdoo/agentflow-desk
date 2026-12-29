@@ -218,6 +218,31 @@ try {
         }, screen === "answerLong");
         assert.deepEqual(frames, sizes.map(value => [value, value]), variant + theme);
         measured += frames.length;
+        if (screen !== "answerLong") continue;
+        url.searchParams.set("screen", "listen");
+        url.searchParams.set("recording", "1");
+        await index.goto(url.href);
+        const voice = body.locator(".voiceComposer");
+        await voice.waitFor();
+        for (const size of ["280x280", "320x568", "667x200"]) {
+          await index.selectOption("#size", size);
+          await voice.evaluate(async (el, preset) => {
+            await new Promise(requestAnimationFrame);
+            await new Promise(requestAnimationFrame);
+            const wave = el.querySelector("nara-waveform");
+            const view = el.closest(".otherbody,.phonebody").getBoundingClientRect();
+            const rect = el.getBoundingClientRect();
+            if (innerWidth + "x" + innerHeight !== preset || wave.scrollWidth > wave.clientWidth || !wave.clientWidth
+              || rect.bottom > view.bottom + 1 || rect.top < view.top - 1
+              || el.scrollWidth > el.clientWidth || el.querySelectorAll("button").length !== 2) {
+              throw Error("녹음 파형과 버튼 영역 확인 " + preset);
+            }
+          }, size);
+        }
+        await voice.getByText("취소", { exact: true }).click();
+        await body.getByRole("button", { name: "말하기", exact: true }).first().click();
+        await body.getByText("마이크 사용 권한", { exact: true }).waitFor();
+        assert.equal(await voice.count(), 0);
       }
     }
     await index.goto(new URL("index.html?at=ask_q&dev=Android&size=344x882&theme=light", catalog).href);

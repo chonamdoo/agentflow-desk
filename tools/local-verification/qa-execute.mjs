@@ -106,13 +106,21 @@ const sidebarTest = 'app/apps/web/test/sidebar-project-group-layout.test.tsx'
 const executionTest = 'tools/local-verification/qa-execute.test.mjs'
 const webProbesFile = 'tools/local-verification/qa-web-probes.mjs'
 const commandFiles = ['tools/local-verification/qa-execute.mjs',executionTest,'tools/local-verification/qa-run.md',webProbesFile]
+const sharedDesignStyles = [
+  'docs/design/nara/composer.css',
+  'app/apps/web/src/styles/generated-tokens.css',
+  'app/apps/web/src/styles/generated-spacing.css'
+]
 const catalogFiles = [
+  ...sharedDesignStyles,
+  'docs/design/nara/composer.js',
   'docs/design/nara/check-feature-links.mjs',
   'docs/design/nara/index.html',
   'docs/design/nara/Nara-피처맵.html',
   'docs/design/nara/Nara-설정-비교.html'
 ]
 const designFiles = [
+  ...sharedDesignStyles,
   'docs/design/nara/check.mjs',
   'docs/design/nara/components.html',
   'docs/design/nara/ui.css',
@@ -597,10 +605,12 @@ function coverage(changes, fixtures) {
     const extra = planQa({changes:[item],fixtures}).extra
     for (const path of new Set([item.oldPath ?? item.path,item.path])) {
       for (const id of extra) {
-        const target = catalog.find(entry=>entry.files.includes(path) && entry.checks.includes(id))
-        if (!target) { uncovered.add(`uncovered:${id}:${path}`); continue }
-        if (!requested.has(target)) requested.set(target,new Set())
-        requested.get(target).add(id)
+        const targets = catalog.filter(entry=>entry.files.includes(path) && entry.checks.includes(id))
+        if (!targets.length) uncovered.add(`uncovered:${id}:${path}`)
+        for (const target of targets) {
+          if (!requested.has(target)) requested.set(target,new Set())
+          requested.get(target).add(id)
+        }
       }
     }
   }

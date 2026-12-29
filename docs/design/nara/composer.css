@@ -2,15 +2,19 @@
 @import url("../../../app/apps/web/src/styles/generated-spacing.css") layer(naraTokens);
 
 [data-part="input"][data-theme] {
+  border-radius: var(--sz-composer-radius);
   outline: var(--border-hairline) solid var(--line);
   outline-offset: calc(-1 * var(--border-hairline));
+}
+
+[data-part="input"].phonewrite {
+  border-radius: calc(var(--sz-composer-radius) + var(--s2u));
 }
 
 .voiceComposer {
   display: grid;
   gap: var(--s3u);
   padding: var(--s4u);
-  border-radius: var(--sz-composer-radius);
   background: var(--lift);
   color: var(--fg);
 }
@@ -46,15 +50,21 @@ nara-waveform {
   flex: 1;
   min-width: 0;
   justify-content: space-between;
-  overflow: hidden;
-  gap: var(--s0_5u);
+  gap: min(var(--s0_5u), 1%);
 }
 nara-waveform i {
-  flex: 1 0 var(--s0_5u);
+  flex: 1 1 0;
   max-width: var(--s1u);
   height: max(var(--s0_5u), calc(100% * var(--sample)));
   border-radius: var(--r-pill);
   background: currentColor;
+}
+@media (max-height: 280px) and (min-width: 480px) {
+  .voiceComposer {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    padding: var(--s2u) var(--s3u);
+  }
 }
 @media (prefers-reduced-motion: no-preference) {
   nara-waveform i {

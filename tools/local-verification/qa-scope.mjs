@@ -16,6 +16,7 @@ export const table = {
     ['guard',String.raw`^(?!(?:docs/)?evidence/)(?:.*/)?(?:tests?|\w*Tests?|e2e|__\w+__)/.*\.(?:md|mdx|txt)$`,null,''],
     ['doc',String.raw`^(?!app/docs/factory-loop\.md$)(?:docs|app/docs|app/changes|evidence)/.*\.(?:md|txt|png|jpe?g|svg|webp|gif)$|(?:^|/)(?:readme|changelog|third_party_notices)\.md$|^design/(?:design|research)\.md$`],
     ['guard',fixtureSource],
+    ['code',String.raw`^docs/design/nara/(?:composer|ui)\.css$`,null,''],
     ['guard',String.raw`(?:^|/)(?:tests?|\w*Tests?|e2e|__\w+__)/|[._/-](?:test|spec)s?\.\w+$`,null,''],
     ['ordering',String.raw`^design/(?:model|anneal)/|\.tla$`],
     ['copy',String.raw`^(?:app|design|experiments|mobile)/.*\.(?:css|scss|png|jpe?g|svg|webp|gif|ico)$|(?:^|/)values(?:-[\w-]+)?/strings\.xml$|(?:^|/)(?:i18n|locales?|l10n)/[^/]+\.(?:json|ya?ml|strings|po)$|\.(?:xcstrings|strings)$`]

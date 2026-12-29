@@ -544,7 +544,7 @@ process.exit(mode === 'exit1_all_passed' || failed > 0 ? 1 : 0)
 }
 
 test('catalog changes run the current screens and hold a broken prototype independently of components',t=>{
-  const {commit,run}=setup(t)
+  const {cwd,commit,run}=setup(t)
   const dir='docs/design/nara/'
   const path=dir+'Nara-설정-비교.html'
   const base=seedWebBase(commit,{
@@ -562,8 +562,15 @@ test('catalog changes run the current screens and hold a broken prototype indepe
         {checks:{rows:1,links:1,screens:1,requests:1},failures:ok?[]:[{rule:'screens',kind:'empty'}]}))
     `
   })
-  const pass=run(commit(path,'<body>working</body>'),{base})
+  const working=commit(path,'<body>working</body>')
+  const pass=run(working,{base})
   assert.deepEqual([pass.result.state,pass.result.targets],['passed',['design-catalog']])
+  installFakeWebRuntime(cwd)
+  const script=commit(dir+'composer.js','const composer = true\n')
+  assert.deepEqual(run(script,{base:working}).result.targets,['design-catalog'])
+  const style=commit(dir+'composer.css','.voiceComposer { display: grid }\n')
+  const shared=run(style,{base:script})
+  assert.deepEqual([shared.result.state,shared.result.targets],['passed',['design-catalog','design-preview']])
   const broken=run(commit(path,'<body></body>'),{base})
   assert.equal(broken.result.state,'held')
   assert.ok(broken.result.reasons.includes('failed:focused'))
