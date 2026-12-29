@@ -259,6 +259,7 @@ struct OverviewRightPanelView: View {
     let onClosePanel: () -> Void
     let onOpenHostSwitcher: () -> Void
     let onOpenProjectDiff: (String) -> Void
+    var showCloseButton: Bool = false
 
     @State private var activeSheet: OverviewSheetDestination?
     @State private var lastPresentedSheet: OverviewSheetDestination?
@@ -344,7 +345,19 @@ struct OverviewRightPanelView: View {
         let liveDeviceName = model.liveSurfaceModel.activeDeviceName
 
         VStack(spacing: 0) {
-            NaraHead(title: title)
+            NaraHead(
+                title: title,
+                actions: showCloseButton
+                    ? [
+                        NaraHeadAction(
+                            id: "nara-right-panel-close",
+                            systemImage: "xmark",
+                            label: NaraCopy.closeAction,
+                            action: onClosePanel
+                        )
+                    ]
+                    : []
+            )
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     if let statusLabel = matchedSession?.statusLabelKo, !statusLabel.isEmpty {

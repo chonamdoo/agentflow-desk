@@ -2294,4 +2294,287 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
     expect(chRouter.state.location.pathname).toBe("/bots");
     expect(chRouter.state.location.search).toEqual({ room: "room-design" });
   });
+
+  it("aborts in-flight room checks when minting or pairing starts so late responses never navigate or hide issued codes", async () => {
+    const botA = {
+      botId: "bot-a",
+      displayName: "봇 A",
+      providerLabel: "뮤즈 스튜디오",
+      summary: "보조",
+      status: "connected" as const,
+      lastActiveLabel: null,
+      rooms: [{ roomId: "room-a", name: "방 A", kind: "group" as const, active: true }],
+    };
+    const caps = {
+      pairingSupported: true,
+      optInDefaultOff: false,
+      fixedSecurityLocks: ["read_only", "no_tools", "no_host_access"] as (
+        | "read_only"
+        | "no_tools"
+        | "no_host_access"
+      )[],
+      oneClickRevoke: true,
+      catalog: [{ id: "muse_ai", status: "available" as const }],
+    };
+    const onOpenRoom = vi.fn();
+    const pendingRooms: Array<{
+      signal: AbortSignal | undefined;
+      resolve: (value: { kind: "accessible"; roomId: string }) => void;
+      reject: (reason?: unknown) => void;
+    }> = [];
+    const onCheckRoomAccess = vi.fn(
+      (_roomId: string, signal?: AbortSignal) =>
+        new Promise<{ kind: "accessible"; roomId: string }>((resolve, reject) => {
+          pendingRooms.push({ signal, resolve, reject });
+        }),
+    );
+    let resolveMint:
+      | ((value: {
+          codeId: string;
+          code: string;
+          grantType: "urn:nara:bot-pairing";
+          targetBotId: string | null;
+          codeChallengeS256: string | null;
+          allowedRoomIds: string[];
+          issuedAtMs: number;
+          expiresAtMs: number;
+        }) => void)
+      | null = null;
+    let rejectMint: ((reason?: unknown) => void) | null = null;
+    const onIssuePairingCode = vi.fn(
+      () =>
+        new Promise<{
+          codeId: string;
+          code: string;
+          grantType: "urn:nara:bot-pairing";
+          targetBotId: string | null;
+          codeChallengeS256: string | null;
+          allowedRoomIds: string[];
+          issuedAtMs: number;
+          expiresAtMs: number;
+        }>((resolve, reject) => {
+          resolveMint = resolve;
+          rejectMint = reject;
+        }),
+    );
+    let resolvePair:
+      | ((value: {
+          botId: string;
+          pairingEpoch: number;
+          accessExpiresAtMs: number;
+          refreshExpiresAtMs: number;
+          writeMode: "read_only";
+          toolPolicy: "no_tools";
+          hostAccess: "no_host_access";
+          securityLocks: {
+            readOnly: true;
+            noTools: true;
+            noHostAccess: true;
+            writeMode: "read_only";
+            toolPolicy: "no_tools";
+            hostAccess: "no_host_access";
+          };
+        }) => void)
+      | null = null;
+    let rejectPair: ((reason?: unknown) => void) | null = null;
+    const onPairBot = vi.fn(
+      () =>
+        new Promise<{
+          botId: string;
+          pairingEpoch: number;
+          accessExpiresAtMs: number;
+          refreshExpiresAtMs: number;
+          writeMode: "read_only";
+          toolPolicy: "no_tools";
+          hostAccess: "no_host_access";
+          securityLocks: {
+            readOnly: true;
+            noTools: true;
+            noHostAccess: true;
+            writeMode: "read_only";
+            toolPolicy: "no_tools";
+            hostAccess: "no_host_access";
+          };
+        }>((resolve, reject) => {
+          resolvePair = resolve;
+          rejectPair = reject;
+        }),
+    );
+    const botPaired = { ...botA, botId: "bot-new", displayName: "새 봇" };
+    const view = render(
+      <ExternalBotsTab
+        search=""
+        pairedBots={[botA]}
+        loadState="ok"
+        capabilities={caps}
+        onIssuePairingCode={onIssuePairingCode}
+        onPairBot={onPairBot}
+        onCheckRoomAccess={onCheckRoomAccess}
+        onOpenRoom={onOpenRoom}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("external-bot-open-pairing-btn"));
+    fireEvent.click(screen.getByTestId("external-bot-open-room-btn"));
+    expect(pendingRooms).toHaveLength(1);
+    expect(pendingRooms[0]?.signal?.aborted).toBe(false);
+
+    fireEvent.click(screen.getByTestId("external-bot-mint-code-btn"));
+    expect(pendingRooms[0]?.signal?.aborted).toBe(true);
+    await act(async () => {
+      resolveMint?.({
+        codeId: "test-code-id-1",
+        code: "test-only-dummy-code-1",
+        grantType: "urn:nara:bot-pairing",
+        targetBotId: null,
+        codeChallengeS256: null,
+        allowedRoomIds: ["room-a"],
+        issuedAtMs: Date.now(),
+        expiresAtMs: Date.now() + 300_000,
+      });
+    });
+    await act(async () => {
+      pendingRooms[0]?.resolve({ kind: "accessible", roomId: "room-a" });
+    });
+    expect(onOpenRoom).not.toHaveBeenCalled();
+    expect(screen.getByTestId("external-bot-issued-code").textContent).toBe(
+      "test-only-dummy-code-1",
+    );
+    const openBtn = screen.getByTestId("external-bot-open-room-btn") as HTMLButtonElement;
+    expect(openBtn.disabled).toBe(false);
+    expect(openBtn.textContent).toBe("대화 열기");
+
+    fireEvent.click(openBtn);
+    expect(pendingRooms).toHaveLength(2);
+    fireEvent.click(screen.getByTestId("external-bot-pair-submit-btn"));
+    expect(pendingRooms[1]?.signal?.aborted).toBe(true);
+    await act(async () => {
+      pendingRooms[1]?.resolve({ kind: "accessible", roomId: "room-a" });
+    });
+    expect(onOpenRoom).not.toHaveBeenCalled();
+    expect(screen.getByTestId("external-bot-pairing-error").textContent).toContain("모두 입력");
+    expect(screen.getByTestId("external-bot-issued-code").textContent).toBe(
+      "test-only-dummy-code-1",
+    );
+
+    fireEvent.change(screen.getByTestId("external-bot-pair-id-input"), {
+      target: { value: "bot-new" },
+    });
+    fireEvent.change(screen.getByTestId("external-bot-pair-name-input"), {
+      target: { value: "새 봇" },
+    });
+    fireEvent.change(screen.getByTestId("external-bot-pair-role-input"), {
+      target: { value: "보조" },
+    });
+    fireEvent.click(openBtn);
+    expect(pendingRooms).toHaveLength(3);
+    fireEvent.click(screen.getByTestId("external-bot-pair-submit-btn"));
+    expect(pendingRooms[2]?.signal?.aborted).toBe(true);
+    await act(async () => {
+      pendingRooms[2]?.resolve({ kind: "accessible", roomId: "room-a" });
+    });
+    expect(onOpenRoom).not.toHaveBeenCalled();
+    expect(screen.getByTestId("external-bot-issued-code").textContent).toBe(
+      "test-only-dummy-code-1",
+    );
+
+    await act(async () => {
+      rejectPair?.(new ConnectionsApiError(500, "internal", "boom"));
+    });
+    expect(screen.getByTestId("external-bot-pairing-error")).toBeTruthy();
+    expect(screen.getByTestId("external-bot-issued-code").textContent).toBe(
+      "test-only-dummy-code-1",
+    );
+    expect((screen.getByTestId("external-bot-pair-submit-btn") as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    expect(openBtn.disabled).toBe(false);
+
+    fireEvent.click(openBtn);
+    expect(pendingRooms).toHaveLength(4);
+    fireEvent.click(screen.getByTestId("external-bot-mint-code-btn"));
+    expect(pendingRooms[3]?.signal?.aborted).toBe(true);
+    await act(async () => {
+      rejectMint?.(new ConnectionsApiError(503, "unavailable", "down"));
+    });
+    await act(async () => {
+      pendingRooms[3]?.reject(new TypeError("network failed"));
+    });
+    expect(screen.queryByTestId("external-bot-open-room-error")).toBeNull();
+    expect(screen.getByTestId("external-bot-pairing-error")).toBeTruthy();
+    expect((screen.getByTestId("external-bot-mint-code-btn") as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    expect(openBtn.disabled).toBe(false);
+
+    fireEvent.click(screen.getByTestId("external-bot-mint-code-btn"));
+    await act(async () => {
+      resolveMint?.({
+        codeId: "test-code-id-2",
+        code: "test-only-dummy-code-2",
+        grantType: "urn:nara:bot-pairing",
+        targetBotId: null,
+        codeChallengeS256: null,
+        allowedRoomIds: ["room-a"],
+        issuedAtMs: Date.now(),
+        expiresAtMs: Date.now() + 300_000,
+      });
+    });
+    expect(screen.getByTestId("external-bot-issued-code").textContent).toBe(
+      "test-only-dummy-code-2",
+    );
+
+    fireEvent.click(openBtn);
+    expect(pendingRooms).toHaveLength(5);
+    await act(async () => {
+      pendingRooms[4]?.reject(new TypeError("network failed"));
+    });
+    expect(screen.getByTestId("external-bot-open-room-error")).toBeTruthy();
+    expect(openBtn.disabled).toBe(false);
+
+    fireEvent.click(openBtn);
+    expect(pendingRooms).toHaveLength(6);
+    fireEvent.click(screen.getByTestId("external-bot-pair-submit-btn"));
+    expect(pendingRooms[5]?.signal?.aborted).toBe(true);
+    view.rerender(
+      <ExternalBotsTab
+        search=""
+        pairedBots={[botA, botPaired]}
+        loadState="ok"
+        capabilities={caps}
+        onIssuePairingCode={onIssuePairingCode}
+        onPairBot={onPairBot}
+        onCheckRoomAccess={onCheckRoomAccess}
+        onOpenRoom={onOpenRoom}
+      />,
+    );
+    await act(async () => {
+      resolvePair?.({
+        botId: "bot-new",
+        pairingEpoch: 1,
+        accessExpiresAtMs: Date.now() + 900_000,
+        refreshExpiresAtMs: Date.now() + 86_400_000,
+        writeMode: "read_only",
+        toolPolicy: "no_tools",
+        hostAccess: "no_host_access",
+        securityLocks: {
+          readOnly: true,
+          noTools: true,
+          noHostAccess: true,
+          writeMode: "read_only",
+          toolPolicy: "no_tools",
+          hostAccess: "no_host_access",
+        },
+      });
+    });
+    await act(async () => {
+      pendingRooms[5]?.resolve({ kind: "accessible", roomId: "room-a" });
+    });
+    expect(onOpenRoom).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("external-bot-pairing-section")).toBeNull();
+    expect(screen.getByTestId("external-bot-detail-panel").getAttribute("aria-label")).toBe(
+      "새 봇",
+    );
+    view.unmount();
+  });
 });

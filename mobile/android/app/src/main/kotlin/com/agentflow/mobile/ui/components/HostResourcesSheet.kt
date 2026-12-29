@@ -115,6 +115,13 @@ fun HostResourcesSheetBody(
             .testTag("host-resources-sheet"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
+        if (!overview?.sessionStatusLabel.isNullOrBlank()) {
+            NaraRow(
+                title = "상태",
+                trailing = overview?.sessionStatusLabel,
+                modifier = Modifier.testTag("overview-session-status"),
+            )
+        }
         if (!executionHost.isNullOrBlank()) {
             NaraRow(
                 title = executionHost,
@@ -172,14 +179,6 @@ private fun SessionOverviewSection(overview: SessionOverviewBindings) {
     val artifactsCount = SessionOverviewFormatter.formatArtifactsCount(data.artifacts)
     val githubCount = SessionOverviewFormatter.formatGithubCount(data.github)
     val liveSurfaceName = SessionOverviewFormatter.formatLiveSurfaceLabel(overview.liveSurfaceDeviceName)
-
-    if (!overview.sessionStatusLabel.isNullOrBlank()) {
-        NaraRow(
-            title = "상태",
-            trailing = overview.sessionStatusLabel,
-            modifier = Modifier.testTag("overview-session-status"),
-        )
-    }
 
     if (data.flow.shouldRender) {
         Column(

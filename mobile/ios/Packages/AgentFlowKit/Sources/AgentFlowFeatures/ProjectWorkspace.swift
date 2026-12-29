@@ -88,7 +88,6 @@ struct ProjectWorkspace: View {
     @State private var browsingMaterials = false
     @State private var pm: ProjectSessionSummary?
     @State private var resolving = false
-    @State private var conversationFilter: ProjectConversationFilter = .all
     @State private var sessionQuery = ""
     @State private var needsYouExpanded = false
     @State private var runningExpanded = false
@@ -128,7 +127,7 @@ struct ProjectWorkspace: View {
             notifications: context.notifications,
             approvals: context.approvals,
             query: sessionQuery,
-            filter: conversationFilter,
+            filter: .all,
             readNotificationIds: context.readNotificationIds,
             lastReadAt: context.lastReadAt
         )
@@ -244,8 +243,7 @@ struct ProjectWorkspace: View {
                     onOpen: { session, targetProject in
                         open?(session, targetProject)
                     },
-                    onResetFilter: (conversationFilter != .all || !sessionQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? {
-                        conversationFilter = .all
+                    onResetFilter: !sessionQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? {
                         sessionQuery = ""
                     } : nil
                 ) { entry in
@@ -269,7 +267,7 @@ struct ProjectWorkspace: View {
                     )
                     .accessibilityIdentifier("project-archive-worktree-notice")
                 }
-                let hasActiveSessionFilter = conversationFilter != .all || !sessionQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let hasActiveSessionFilter = !sessionQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 let unsortedRegular = projection.items.filter { !$0.needsYou && !$0.isRunning }
                 let regularItems: [PrioritizedProjectSession] = {
                     let pinned = unsortedRegular.filter { ConversationPinOrdering.isActivePinned($0.session) }
@@ -289,13 +287,21 @@ struct ProjectWorkspace: View {
                         ForEach(regularItems) { entry in
                             NaraRow(
                                 title: ProjectSessionProjection.displayTitle(for: entry.session),
-                                subtitle: "\(entry.project.name) · \(entry.session.statusLabelKo)",
-                                trailingText: entry.isUnread ? "안 읽음" : entry.session.statusLabelKo,
+                                subtitle: entry.project.name,
+                                trailingText: nil,
                                 state: entry.session.statusTone == .done ? .done : .normal,
                                 action: { open?(entry.session, entry.project) }
                             ) {
-                                Image(systemName: entry.session.isPinned ? "pin.fill" : "bubble.left")
-                                    .foregroundStyle(entry.session.isPinned ? palette.fg : palette.fg3)
+                                ZStack(alignment: .topTrailing) {
+                                    Image(systemName: entry.session.isPinned ? "pin.fill" : "bubble.left")
+                                        .foregroundStyle(entry.session.isPinned ? palette.fg : palette.fg3)
+                                    if entry.isUnread {
+                                        Circle()
+                                            .fill(palette.needs)
+                                            .frame(width: AgentFlowSpace.u2, height: AgentFlowSpace.u2)
+                                            .accessibilityLabel("안 읽음")
+                                    }
+                                }
                             }
                             .accessibilityIdentifier("project-regular-session-\(entry.session.id)")
                             SessionActions(

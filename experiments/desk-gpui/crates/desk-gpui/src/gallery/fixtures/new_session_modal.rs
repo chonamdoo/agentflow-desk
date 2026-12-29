@@ -177,6 +177,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
             provider: "claude".to_string(),
             model: Some("opus".to_string()),
             effort: Some("high".to_string()),
+            service_tier: None,
         });
         m.state
             .composer
@@ -338,6 +339,7 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
                     efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
                     default_effort: Some("medium".to_string()),
                     is_default: true,
+                    service_tiers: Vec::new(),
                 },
                 PickerModelOption {
                     id: "sonnet".to_string(),
@@ -347,6 +349,7 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
                     efforts: vec!["low".to_string(), "medium".to_string()],
                     default_effort: Some("medium".to_string()),
                     is_default: false,
+                    service_tiers: Vec::new(),
                 },
             ],
         },
@@ -364,6 +367,7 @@ fn sample_picker_providers() -> Vec<PickerProvider> {
                 efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
                 default_effort: Some("medium".to_string()),
                 is_default: true,
+                service_tiers: Vec::new(),
             }],
         },
     ]

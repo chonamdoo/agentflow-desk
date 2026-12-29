@@ -463,7 +463,7 @@ export function SessionRightStack({
   const showHostSection = showOverview && !offline && (pressureKind !== null || hostServersLoaded);
   const activePip = pip && pip.sessionId === sessionId ? pip : null;
   const showStack = showOverview || Boolean(activePip);
-  if (!showStack && !liveSurfaces.dialog) return null;
+  if (!showStack) return null;
 
   const sessionStatusLabel = session
     ? `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`
@@ -533,7 +533,6 @@ export function SessionRightStack({
           onOpenChange={setFlowDialogOpen}
         />
       )}
-      {liveSurfaces.dialog}
     </>
   );
 }
@@ -565,6 +564,7 @@ export function RightPanel({
   wide,
   fill = false,
   mobileFullScreen = false,
+  allowCloseButton = false,
   canPinPip = false,
   allowSessionTabs = false,
   onToggleWide,
@@ -574,6 +574,7 @@ export function RightPanel({
   wide?: boolean;
   fill?: boolean;
   mobileFullScreen?: boolean;
+  allowCloseButton?: boolean;
   canPinPip?: boolean;
   allowSessionTabs?: boolean;
   onToggleWide?: () => void;
@@ -582,7 +583,6 @@ export function RightPanel({
   const locale = lang === "ko" ? "ko" : "en";
   const tab = useLayoutStore((s) => s.rightTab);
   const openTab = useLayoutStore((s) => s.openRightTab);
-  const toggleRight = useLayoutStore((s) => s.toggleRight);
   const child = useLayoutStore((s) => s.childThread);
   const sideChat = useLayoutStore((s) => s.sideChat);
   const closeSideChat = useLayoutStore((s) => s.closeSideChat);
@@ -713,6 +713,9 @@ export function RightPanel({
         : (tabs.find((item) => item.id === active)?.label ??
           (locale === "ko" ? "세부 정보" : "Details"));
 
+  const dockStatusLabel = session
+    ? `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`
+    : null;
   return (
     <NaraDock
       title={activeTitle}
@@ -720,7 +723,9 @@ export function RightPanel({
       fill={fill}
       mobileFullScreen={mobileFullScreen}
       onToggleWide={onToggleWide}
-      onClose={() => togglePanel(false, sessionId)}
+      onClose={
+        mobileFullScreen || allowCloseButton ? () => togglePanel(false, sessionId) : undefined
+      }
       closeLabel={
         mobileFullScreen ? t("search.back") : locale === "ko" ? "패널 닫기" : "Close panel"
       }
@@ -776,6 +781,15 @@ export function RightPanel({
       }
     >
       <div className="flex h-full min-h-0 flex-col">
+        {dockStatusLabel && (
+          <div
+            data-testid="overview-session-status"
+            className="mx-[var(--s3u)] mt-[var(--s2u)] flex min-h-8 items-center justify-between gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-2 py-1 text-[length:var(--t-2xs)]"
+          >
+            <span className="text-[var(--fg3)]">{locale === "ko" ? "상태" : "Status"}</span>
+            <span className="truncate font-medium text-[var(--fg)]">{dockStatusLabel}</span>
+          </div>
+        )}
         <HostLocationRow
           projectId={session?.projectId ?? undefined}
           className="px-[var(--s3u)] pt-[var(--s2u)]"
@@ -806,7 +820,6 @@ export function RightPanel({
               sessionId={sideChat.sessionId}
               onClose={() => {
                 closeSideChat();
-                if (!hasWorkbench) toggleRight(false, sessionId);
                 noteClosed(sessionId, openedSideChat);
               }}
             />

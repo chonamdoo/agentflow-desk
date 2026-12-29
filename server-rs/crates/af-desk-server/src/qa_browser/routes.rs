@@ -6,9 +6,9 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::mobile::{
-    self, ElementAction, IOS_BASELINE_BLOCKED_REASON, IOS_ELEMENT_ACTION_BLOCKED_REASON,
-    IOS_FRAMESTATS_BLOCKED_REASON, IOS_HIERARCHY_BLOCKED_REASON, Platform, ScrollDirection,
-    UiSelector,
+    self, AndroidAvdBootOutcome, AndroidBootMode, ElementAction, IOS_BASELINE_BLOCKED_REASON,
+    IOS_ELEMENT_ACTION_BLOCKED_REASON, IOS_FRAMESTATS_BLOCKED_REASON, IOS_HIERARCHY_BLOCKED_REASON,
+    Platform, ScrollDirection, UiSelector,
 };
 pub use super::policy::{Viewport, browser_url};
 use super::session::{Assertions, Input, Key, Session};
@@ -55,7 +55,9 @@ pub async fn handle(
             },
             Err(err) => Err(err),
         },
-        (&Method::GET, ["mobile", "devices"]) => Ok(Reply::ok(mobile::devices().await)),
+        (&Method::GET, ["mobile", "devices"]) => Ok(Reply::ok(
+            mobile::devices_for_scope(allowed.is_some()).await,
+        )),
         (&Method::GET, ["mobile", "devices", platform, id, "screenshot"]) => {
             mobile_screenshot(platform, id).await
         }
@@ -63,10 +65,10 @@ pub async fn handle(
             mobile_input(platform, id, body).await
         }
         (&Method::POST, ["mobile", "devices", platform, id, "boot"]) => {
-            mobile_boot(platform, id).await
+            mobile_boot(platform, id, allowed, body).await
         }
         (&Method::POST, ["mobile", "devices", platform, id, "shutdown"]) => {
-            mobile_shutdown(platform, id).await
+            mobile_shutdown(platform, id, allowed).await
         }
         (&Method::GET, ["mobile", "devices", platform, id, "hierarchy"]) => {
             mobile_hierarchy(platform, id).await
@@ -202,19 +204,79 @@ async fn mobile_input(platform: &str, id: &str, body: &[u8]) -> QaResult<Reply> 
     Ok(Reply::ok(json!({"ok": true, "isAfRunDone": false})))
 }
 
-async fn mobile_boot(platform: &str, id: &str) -> QaResult<Reply> {
-    let platform = Platform::parse(platform)?;
-    mobile::boot(platform, id).await?;
-    Ok(Reply::ok(json!({
+fn boot_response_payload(
+    platform: Platform,
+    id: &str,
+    windowless: bool,
+    outcome: AndroidAvdBootOutcome,
+) -> Value {
+    let mut payload = json!({
         "ok": true,
         "platform": platform.name(),
         "deviceId": id,
-        "booting": true,
+        "booting": !matches!(outcome, AndroidAvdBootOutcome::AlreadyRunning { .. }),
         "isAfRunDone": false,
-    })))
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        match outcome {
+            AndroidAvdBootOutcome::Launched => {
+                if windowless {
+                    obj.insert("windowless".to_string(), Value::Bool(true));
+                }
+            }
+            AndroidAvdBootOutcome::AlreadyRunning { serial } => {
+                obj.insert("alreadyRunning".to_string(), Value::Bool(true));
+                if !serial.is_empty() {
+                    obj.insert("serial".to_string(), Value::String(serial));
+                }
+            }
+            AndroidAvdBootOutcome::AlreadyBooting { serial } => {
+                obj.insert("alreadyRunning".to_string(), Value::Bool(false));
+                obj.insert("alreadyBooting".to_string(), Value::Bool(true));
+                if !serial.is_empty() {
+                    obj.insert("serial".to_string(), Value::String(serial));
+                }
+            }
+            AndroidAvdBootOutcome::Cancelled => {
+                obj.insert("booting".to_string(), Value::Bool(false));
+            }
+        }
+    }
+    payload
 }
 
-async fn mobile_shutdown(platform: &str, id: &str) -> QaResult<Reply> {
+async fn mobile_boot(
+    platform: &str,
+    id: &str,
+    allowed: AllowedProjects<'_>,
+    body: &[u8],
+) -> QaResult<Reply> {
+    mobile::ensure_device_lifecycle_allowed(allowed.is_some())?;
+    let platform = Platform::parse(platform)?;
+    let windowless = if body.iter().all(u8::is_ascii_whitespace) {
+        false
+    } else {
+        JsonBody::parse(body)?
+            .optional("windowless", Value::as_bool)?
+            .unwrap_or(false)
+    };
+    let mode = if windowless {
+        AndroidBootMode::MirrorWindowless
+    } else {
+        AndroidBootMode::Normal
+    };
+    let outcome = mobile::boot_with_mode(platform, id, mode).await?;
+    Ok(Reply::ok(boot_response_payload(
+        platform, id, windowless, outcome,
+    )))
+}
+
+async fn mobile_shutdown(
+    platform: &str,
+    id: &str,
+    allowed: AllowedProjects<'_>,
+) -> QaResult<Reply> {
+    mobile::ensure_device_lifecycle_allowed(allowed.is_some())?;
     let platform = Platform::parse(platform)?;
     mobile::shutdown(platform, id).await?;
     Ok(Reply::ok(json!({
@@ -560,6 +622,70 @@ mod tests {
         .await;
         assert!(missing.is_none());
 
+        let bad_windowless_type = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/android/avd:Medium_Phone/boot",
+            None,
+            &manager,
+            None,
+            br#"{"windowless":"yes"}"#,
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(bad_windowless_type.status, StatusCode::BAD_REQUEST);
+
+        let ios_windowless = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/boot",
+            None,
+            &manager,
+            None,
+            br#"{"windowless":true}"#,
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(ios_windowless.status, StatusCode::BAD_REQUEST);
+
+        let already_running = boot_response_payload(
+            Platform::Android,
+            "avd:Medium_Phone",
+            true,
+            AndroidAvdBootOutcome::AlreadyRunning {
+                serial: "emulator-5554".to_string(),
+            },
+        );
+        assert_eq!(already_running["booting"], false);
+        assert_eq!(already_running["alreadyRunning"], true);
+        assert!(already_running.get("windowless").is_none());
+        assert_eq!(already_running["serial"], "emulator-5554");
+
+        let already_booting = boot_response_payload(
+            Platform::Android,
+            "avd:Medium_Phone",
+            true,
+            AndroidAvdBootOutcome::AlreadyBooting {
+                serial: String::new(),
+            },
+        );
+        assert_eq!(already_booting["booting"], true);
+        assert_eq!(already_booting["alreadyRunning"], false);
+        assert_eq!(already_booting["alreadyBooting"], true);
+        assert!(already_booting.get("windowless").is_none());
+        assert!(already_booting.get("serial").is_none());
+
+        let launched_windowless = boot_response_payload(
+            Platform::Android,
+            "avd:Medium_Phone",
+            true,
+            AndroidAvdBootOutcome::Launched,
+        );
+        assert_eq!(launched_windowless["booting"], true);
+        assert_eq!(launched_windowless["windowless"], true);
+
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -760,6 +886,35 @@ mod tests {
         )
         .await;
         assert!(wrong_method.is_none());
+
+        let scoped = ["proj-a".to_string()];
+        let scoped_boot = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/android/avd:Medium_Phone/boot",
+            None,
+            &manager,
+            Some(&scoped),
+            br#"{"windowless":true}"#,
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(scoped_boot.status, StatusCode::FORBIDDEN);
+
+        let scoped_shutdown = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/android/emulator-5554/shutdown",
+            None,
+            &manager,
+            Some(&scoped),
+            b"",
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(scoped_shutdown.status, StatusCode::FORBIDDEN);
 
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

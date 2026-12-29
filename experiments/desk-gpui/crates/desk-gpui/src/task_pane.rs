@@ -1,7 +1,6 @@
 use crate::theme::{component_size, nara_layout};
 use crate::ui_components::nara::{
-    ConversationFilter, ConversationFilterFlags, FilterCapsuleCounts, NaraDisplayLang, RowState,
-    UiCopyKey, apply_nara_row_style,
+    ConversationFilter, ConversationFilterFlags, FilterCapsuleCounts, NaraDisplayLang, UiCopyKey,
 };
 use crate::ui_components::render_fill_column_clip;
 use std::cell::Cell;
@@ -2632,58 +2631,9 @@ impl TaskListPane {
             .px(px(space::S2U))
             .pb(px(nara_layout::SIDEBAR_BOTTOM_FADE_HEIGHT_PX + space::S2U));
 
-        let active_filter = self.conversation_filter;
-        let filtered_sessions: Vec<TaskSessionItem> = self
-            .sessions
-            .iter()
-            .filter(|s| self.session_filter_flags(s).matches(active_filter))
-            .cloned()
-            .collect();
-        if active_filter != ConversationFilter::All && filtered_sessions.is_empty() {
-            let lang = self.display_lang;
-            flat_nav = flat_nav.child(
-                div()
-                    .id("sidebar-filter-empty")
-                    .w_full()
-                    .px(px(space::S2U))
-                    .py(px(space::S4U))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg3))
-                            .text_center()
-                            .child(lang.text(
-                                "조건에 맞는 대화가 없습니다.",
-                                "No conversations match this filter.",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("sidebar-filter-reset-btn")
-                            .px(px(space::S2_5U))
-                            .py(px(space::S1U))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s2))
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .cursor_pointer()
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.fg2))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_conversation_filter(ConversationFilter::All, cx);
-                            }))
-                            .child(lang.text("전체 보기", "Show all")),
-                    ),
-            );
-        }
+        let filtered_sessions: Vec<TaskSessionItem> = self.sessions.clone();
         let session_by_id: HashMap<&str, &TaskSessionItem> =
             self.sessions.iter().map(|s| (s.id.as_str(), s)).collect();
-        let filtered_session_ids: HashSet<&str> =
-            filtered_sessions.iter().map(|s| s.id.as_str()).collect();
         let pinned_sessions: Vec<TaskSessionItem> =
             collect_pinned_sidebar_sessions_with_eligibility(&filtered_sessions, |s| {
                 self.is_session_item_pin_eligible(s)
@@ -3323,15 +3273,9 @@ impl TaskListPane {
                     .tasks
                     .iter()
                     .filter(|t| {
-                        let not_pinned = t
-                            .session_id
+                        t.session_id
                             .as_deref()
-                            .is_none_or(|sid| !pinned_session_ids.contains(sid));
-                        let matches_filter = active_filter == ConversationFilter::All
-                            || t.session_id
-                                .as_deref()
-                                .is_some_and(|sid| filtered_session_ids.contains(sid));
-                        not_pinned && matches_filter
+                            .is_none_or(|sid| !pinned_session_ids.contains(sid))
                     })
                     .cloned()
                     .collect();
@@ -3432,10 +3376,15 @@ impl TaskListPane {
                                     .get(sid)
                                     .is_some_and(|s| self.is_session_item_pin_eligible(s))
                         });
+                        let is_unread = task
+                            .session_id
+                            .as_deref()
+                            .is_some_and(|sid| self.unread_session_ids.contains(sid))
+                            && !task_active;
                         let row = render_sidebar_project_task_row(
                             task,
                             task_active,
-                            self.connected,
+                            is_unread,
                             can_pin,
                             palette,
                             cx,
@@ -4744,15 +4693,12 @@ impl gpui::Element for SidebarEllipsisLabel {
 fn render_sidebar_project_task_row(
     task: &ProjectTaskSidebarItem,
     active: bool,
-    connected: bool,
+    is_unread: bool,
     can_pin: bool,
     palette: &'static ThemePalette,
     cx: &mut Context<TaskListPane>,
 ) -> gpui::Stateful<gpui::Div> {
-    let spec = project_task_status_spec(task);
     let danger_bg = palette.danger_bg();
-    let (show_live_indicator, effective_tone, _) =
-        sidebar_row_status_presentation(connected, spec.tone, spec.label);
     let row_id = SharedString::from(format!("sidebar-task-{}-{}", task.project_id, task.id));
     let delete_id = SharedString::from(format!(
         "sidebar-task-delete-{}-{}",
@@ -4820,22 +4766,13 @@ fn render_sidebar_project_task_row(
                 .flex()
                 .items_center()
                 .gap(px(space::S2U))
-                .when(show_live_indicator, |el| {
-                    el.child(
-                        div()
-                            .size(px(space::S1_5U))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(rgb(palette.tone_hex(effective_tone))),
-                    )
-                })
                 .child(
                     div()
                         .min_w_0()
                         .flex_1()
                         .truncate()
                         .text_size(px(type_scale::BODY))
-                        .font_weight(if active {
+                        .font_weight(if active || is_unread {
                             FontWeight::SEMIBOLD
                         } else {
                             FontWeight::MEDIUM
@@ -4857,22 +4794,13 @@ fn render_sidebar_project_task_row(
         .gap(px(space::S1U))
         .flex_shrink_0();
 
-    if let Some((tag_label, tag_tone)) = project_task_status_tag(task) {
-        let (fg, bg, border) = palette.badge_colors(tag_tone);
+    if is_unread {
         trailing = trailing.child(
             div()
+                .size(px(space::S2U))
                 .flex_shrink_0()
-                .px(px(space::legacy::PX5))
-                .py(px(space::legacy::PX1))
                 .rounded_full()
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .text_size(px(type_scale::legacy::T9_5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(fg)
-                .whitespace_nowrap()
-                .child(tag_label),
+                .bg(rgb(palette.nara_mine())),
         );
     }
 

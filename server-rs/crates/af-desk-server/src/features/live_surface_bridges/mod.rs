@@ -49,6 +49,8 @@ struct BridgeEntry {
     live_surfaces: Weak<LiveSurfaceSessionManager>,
     live_browser: Option<Arc<LiveBrowserManager>>,
     last_dimensions: Arc<Mutex<Option<(u32, u32)>>>,
+    resolved_android_serial: Arc<Mutex<Option<String>>>,
+    wait_for_android_boot: bool,
     #[cfg(any(test, feature = "test-support"))]
     tool_overrides: Arc<Mutex<BTreeMap<String, std::path::PathBuf>>>,
 }
@@ -103,7 +105,7 @@ impl LiveSurfaceBridgeManager {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn resolve_tool(
+    pub(crate) fn resolve_tool(
         overrides: &Arc<Mutex<BTreeMap<String, std::path::PathBuf>>>,
         name: &str,
     ) -> std::path::PathBuf {
@@ -137,6 +139,25 @@ impl LiveSurfaceBridgeManager {
         target_id: Option<String>,
         initial_url: Option<String>,
     ) {
+        self.attach_surface_with_boot_wait(
+            live_surfaces,
+            surface_id,
+            live_browser,
+            target_id,
+            initial_url,
+            false,
+        );
+    }
+
+    pub fn attach_surface_with_boot_wait(
+        self: &Arc<Self>,
+        live_surfaces: &Arc<LiveSurfaceSessionManager>,
+        surface_id: &str,
+        live_browser: Option<Arc<LiveBrowserManager>>,
+        target_id: Option<String>,
+        initial_url: Option<String>,
+        wait_for_android_boot: bool,
+    ) {
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -144,6 +165,15 @@ impl LiveSurfaceBridgeManager {
             return;
         };
         let last_dimensions = Arc::new(Mutex::new(None));
+        let initial_resolved_android_serial = target_id
+            .as_deref()
+            .filter(|t| {
+                slot.kind == LiveSurfaceKind::Android
+                    && !wait_for_android_boot
+                    && !t.starts_with("avd:")
+            })
+            .map(ToOwned::to_owned);
+        let resolved_android_serial = Arc::new(Mutex::new(initial_resolved_android_serial));
         let entry = BridgeEntry {
             session_id: slot.session_id.clone(),
             kind: slot.kind,
@@ -153,6 +183,8 @@ impl LiveSurfaceBridgeManager {
             live_surfaces: Arc::downgrade(live_surfaces),
             live_browser,
             last_dimensions: Arc::clone(&last_dimensions),
+            resolved_android_serial,
+            wait_for_android_boot,
             #[cfg(any(test, feature = "test-support"))]
             tool_overrides: Arc::clone(&self.tool_overrides),
         };
@@ -235,14 +267,29 @@ impl LiveSurfaceInputSink for LiveSurfaceBridgeManager {
                     .await
                 }
                 LiveSurfaceKind::Android => {
-                    let Some(serial) = entry.target_id.as_deref() else {
+                    let Some(target) = entry.target_id.as_deref() else {
                         return Err((
                             "invalid_target_id".to_owned(),
                             "Android targetId is required.".to_owned(),
                         ));
                     };
+                    let resolved = entry
+                        .resolved_android_serial
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let serial = match resolved {
+                        Some(s) => s,
+                        None if target.starts_with("avd:") || entry.wait_for_android_boot => {
+                            return Err((
+                                "device_booting".to_owned(),
+                                "Android emulator is still booting.".to_owned(),
+                            ));
+                        }
+                        None => target.to_owned(),
+                    };
                     android::dispatch_input(
-                        serial,
+                        &serial,
                         dims,
                         action,
                         #[cfg(any(test, feature = "test-support"))]
@@ -320,7 +367,20 @@ async fn run_bridge_loop(entry: BridgeEntry, mut cancel_rx: watch::Receiver<bool
                 );
                 return;
             };
-            if validate::validate_android_serial(&serial).is_err() {
+            let is_avd = serial.starts_with("avd:");
+            if is_avd {
+                if crate::qa_browser::mobile::parse_android_avd_target(&serial).is_none() {
+                    let mut failures = ERROR_THRESHOLD;
+                    record_capture_failure(
+                        &entry.slot,
+                        &entry.live_surfaces,
+                        &mut failures,
+                        "invalid_target_id",
+                        "Invalid Android AVD device ID.",
+                    );
+                    return;
+                }
+            } else if validate::validate_android_serial(&serial).is_err() {
                 let mut failures = ERROR_THRESHOLD;
                 record_capture_failure(
                     &entry.slot,
@@ -332,13 +392,17 @@ async fn run_bridge_loop(entry: BridgeEntry, mut cancel_rx: watch::Receiver<bool
                 return;
             }
             android::run_capture_loop(
-                entry.slot,
-                entry.live_surfaces,
-                serial,
-                entry.last_dimensions,
+                android::AndroidCaptureConfig {
+                    slot: entry.slot,
+                    live_surfaces: entry.live_surfaces,
+                    target: serial,
+                    wait_for_boot: entry.wait_for_android_boot,
+                    resolved_serial: entry.resolved_android_serial,
+                    last_dimensions: entry.last_dimensions,
+                    #[cfg(any(test, feature = "test-support"))]
+                    tool_overrides: entry.tool_overrides,
+                },
                 &mut cancel_rx,
-                #[cfg(any(test, feature = "test-support"))]
-                entry.tool_overrides,
             )
             .await;
         }

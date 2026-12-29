@@ -385,6 +385,7 @@ export function ExternalBotsTab({
 
   const handleMintCode = async () => {
     if (!onIssuePairingCode || !pairingAllowed || anyActionBusy) return;
+    resetRoomOpenState();
     const seq = ++mintSeqRef.current;
     copySeqRef.current += 1;
     const targetBotId = pairTargetBotId.trim();
@@ -433,6 +434,7 @@ export function ExternalBotsTab({
   const handlePairSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!onPairBot || !pairingAllowed || anyActionBusy || isSubmittedCodeExpired) return;
+    resetRoomOpenState();
     const trimmedCode = pairCodeInput.trim();
     const trimmedBotId = pairBotId.trim();
     const trimmedName = pairDisplayName.trim();

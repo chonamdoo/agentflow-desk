@@ -916,7 +916,6 @@ export function ThreadView({
                 onScrollToBottom={() => scrollToEndRef.current?.()}
                 hidden={Boolean(dockedPayload && questionExpanded)}
               />
-              {liveSurfaces.dialog}
               <AgentsSheet
                 open={agentsSheetOpen}
                 sessionId={sessionId}
