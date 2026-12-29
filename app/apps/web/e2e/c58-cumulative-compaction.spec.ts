@@ -1275,28 +1275,92 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
     await page.goto(`${server.url}/auth/callback?token=${encodeURIComponent(server.token)}`, {
       waitUntil: "domcontentloaded",
     });
-    for (const target of targets) {
-      await page.goto(`${server.url}/sessions/${encodeURIComponent(sessionIds[target.id] ?? "")}`, {
+    for (let i = 0; i < targets.length; i += 1) {
+      const target = targets[i];
+      if (!target) continue;
+      const sid = sessionIds[target.id] ?? "";
+      const usageBeforeManual = await fetchJson<{
+        contextUsage?: {
+          compaction?: { totalCompactCount?: number; manualCompactCount?: number };
+        };
+      }>(server.url, "GET", `/usage/sessions/${encodeURIComponent(sid)}`, server.token);
+      const totalBefore = usageBeforeManual.contextUsage?.compaction?.totalCompactCount ?? 0;
+      const manualBefore = usageBeforeManual.contextUsage?.compaction?.manualCompactCount ?? 0;
+
+      await page.goto(`${server.url}/sessions/${encodeURIComponent(sid)}`, {
         waitUntil: "networkidle",
       });
       const turnText = `[USAGE:tokens] turn 1 ${target.id}`;
       const replyPattern = new RegExp(`${target.id} ok`);
       const draftText = `보존 초안 ${target.id}`;
+      const transcriptScroll = page.getByTestId("transcript-scroll");
       const composerField = page.locator(".message-box .message-body").first();
-      await expect(page.getByText(turnText).first(), target.id).toBeVisible();
-      await expect(page.getByText(replyPattern).first(), target.id).toBeVisible();
+      await expect(transcriptScroll, target.id).toBeVisible();
+      await expect(transcriptScroll.getByText(turnText).first(), target.id).toBeVisible();
+      await expect(transcriptScroll.getByText(replyPattern).first(), target.id).toBeVisible();
       await composerField.fill(draftText);
       await expect(composerField, target.id).toHaveText(draftText);
       await openDetailsTab(page, false);
       await page.getByTestId("compact-now").click();
-      await page.getByRole("button", { name: "지금 압축" }).click();
+      const confirmDialog = page.getByRole("dialog");
+      await expect(confirmDialog, target.id).toBeVisible();
+      await confirmDialog.getByRole("button", { name: "지금 압축" }).click();
       const statusBar = page.getByTestId("compaction-status-bar");
       await expect(statusBar, target.id).toHaveCount(1);
       await expect(statusBar, target.id).toBeVisible();
-      await expect(statusBar, target.id).toHaveAttribute("data-phase", /^(busy|done)$/);
+      await expect(statusBar, target.id).toHaveAttribute("data-phase", "done");
+      await expect
+        .poll(async () => {
+          const u = await fetchJson<{
+            contextUsage?: {
+              compaction?: { totalCompactCount?: number; manualCompactCount?: number };
+            };
+          }>(server.url, "GET", `/usage/sessions/${encodeURIComponent(sid)}`, server.token);
+          return `${u.contextUsage?.compaction?.totalCompactCount ?? 0}:${u.contextUsage?.compaction?.manualCompactCount ?? 0}`;
+        })
+        .toBe(`${totalBefore + 1}:${manualBefore + 1}`);
       await expect(composerField, target.id).toHaveText(draftText);
-      await expect(page.getByText(turnText).first(), target.id).toBeVisible();
-      await expect(page.getByText(replyPattern).first(), target.id).toBeVisible();
+      await expect(transcriptScroll.getByText(turnText).first(), target.id).toBeVisible();
+      await expect(transcriptScroll.getByText(replyPattern).first(), target.id).toBeVisible();
+
+      if (i === 1) {
+        const siblingTarget = targets[2];
+        const siblingSid = siblingTarget ? (sessionIds[siblingTarget.id] ?? "") : "";
+        expect(siblingSid).not.toBe("");
+        const siblingLink = page.locator(`a[href="/sessions/${siblingSid}"]`).first();
+        const originLink = page.locator(`a[href="/sessions/${sid}"]`).first();
+        await expect(siblingLink, `${target.id} sidebar link`).toBeVisible();
+        await siblingLink.click();
+        await expect(page).toHaveURL(new RegExp(`/sessions/${siblingSid}$`));
+        await expect(page.getByTestId("transcript-scroll")).toBeVisible();
+        await expect(page.getByTestId("compaction-status-bar")).toHaveCount(0);
+
+        await expect(originLink, `${target.id} return sidebar link`).toBeVisible();
+        await originLink.click();
+        await expect(page).toHaveURL(new RegExp(`/sessions/${sid}$`));
+        await expect(page.getByTestId("compaction-status-bar")).toHaveCount(1);
+        await expect(page.getByTestId("compaction-status-bar")).toBeVisible();
+        await expect(page.getByTestId("compaction-status-bar")).toHaveAttribute(
+          "data-phase",
+          "done",
+        );
+        await expect(page.locator(".message-box .message-body").first()).toHaveText(draftText);
+        await expect(
+          page.getByTestId("transcript-scroll").getByText(turnText).first(),
+        ).toBeVisible();
+        await expect(
+          page.getByTestId("transcript-scroll").getByText(replyPattern).first(),
+        ).toBeVisible();
+
+        const followupText = `[USAGE:tokens] post-compact turn ${target.id}`;
+        await page.locator(".message-box .message-body").first().fill(followupText);
+        await page.locator(".message-box button[data-composer-submit]").first().click();
+        await expect(
+          page.getByTestId("transcript-scroll").getByText(followupText).first(),
+        ).toBeVisible();
+        await waitIdle(server.url, server.token, sid);
+        await expect(page.getByTestId("compaction-status-bar")).toHaveCount(0);
+      }
     }
 
     await lcCtx.close();
