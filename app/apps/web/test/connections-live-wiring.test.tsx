@@ -597,6 +597,31 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
       true,
     );
     viewMalformed.unmount();
+
+    capStatus = 200;
+    capBody = {
+      ...SERVER_CAPABILITIES_FIXTURE,
+      remoteRelay: {
+        enabled: true,
+        connected: true,
+        state: "connected",
+        defaultScope: "mobile:readonly",
+        readOnlyDefault: true,
+        optInDefaultOff: true,
+        requiresVerifiedSession: true,
+        activeSessions: 2,
+        supportsHostMode: true,
+        krOnly: true,
+      },
+    };
+    const viewRelay = renderWithClient(<ConnectionsHub initialTab="channels" />, makeClient());
+    await waitFor(() =>
+      expect((screen.getByTestId("channels-open-wizard-btn") as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+    expect(screen.queryByTestId("connections-capabilities-error")).toBeNull();
+    viewRelay.unmount();
   });
 
   it("shows honest feature-disabled, owner-required, and fail-closed error states in external bots tab", async () => {
