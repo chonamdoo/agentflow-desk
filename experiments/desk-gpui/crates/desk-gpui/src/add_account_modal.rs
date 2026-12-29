@@ -1590,7 +1590,17 @@ mod tests {
                 .account_login_command(&created.account.id)
                 .await
                 .unwrap();
-            assert_eq!(login_cmd.env_keys, vec![expected_env_key.to_string()]);
+            let expected_env_keys = if kind == "agy" {
+                vec!["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_HOME", "HOME"]
+            } else {
+                vec![expected_env_key]
+            };
+            let actual_env_key_list: Vec<&str> =
+                login_cmd.env_keys.iter().map(String::as_str).collect();
+            assert_eq!(actual_env_key_list, expected_env_keys);
+            let mut actual_env_keys: Vec<&str> = login_cmd.env.keys().map(String::as_str).collect();
+            actual_env_keys.sort_unstable();
+            assert_eq!(actual_env_keys, expected_env_keys);
             assert_eq!(
                 login_cmd.env.get(expected_env_key).map(String::as_str),
                 Some(expected_abs_str.as_str())
@@ -1611,6 +1621,10 @@ mod tests {
                         .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
                         .map(String::as_str),
                     Some("1")
+                );
+                assert_eq!(
+                    login_cmd.env.get("HOME").map(String::as_str),
+                    Some(expected_abs_str.as_str())
                 );
             }
         }
