@@ -72,7 +72,7 @@ else if(t0.startsWith('w:')){const fo=[...layer().querySelectorAll('[data-a^="op
 else if(t0.startsWith('!')){const e=findT(t0.slice(1));return{ok:+!e,why:e?'눌리면 안 되는데 눌림':'',n,log}}
 else{const t=conv0(t0),g0=t.startsWith('go:')?t.slice(3).split(':')[0]:t.startsWith('pan:')?'x_'+t.slice(4):t.startsWith('sheet:n_')?t.slice(8):t.startsWith('ac1:')?'acct1':'';const tap=a=>{const y=findT(a);if(!y)return 0;log.push(a);n+=act0(y);return 1};let ok=0,nav=0;
 for(let g=0;g<14&&!ok;g++){S.toast='';
-if(t=='go:chat'&&S.at=='chat'&&!S.pan&&!S.sheet&&!S.setOpen||g0&&g0!='chat'&&t.startsWith('go:')&&((!(!ph()&&S.setOpen)&&S.at==g0)||(!ph()&&S.setOpen&&S.setPage==g0))&&!S.sheet){ok=1;break}
+if(t=='go:chat'&&S.at=='chat'&&!S.pan&&!S.sheet&&!(!ph()&&S.setOpen)||g0&&g0!='chat'&&t.startsWith('go:')&&((!(!ph()&&S.setOpen)&&S.at==g0)||(!ph()&&S.setOpen&&S.setPage==g0))&&!S.sheet){ok=1;break}
 if(S.pan&&!S.sheet&&(ph()?!(t.startsWith('pan:')&&t!='pan:'):t=='go:chat'&&S.at=='chat')&&!findT(t)&&!needFold(t)&&tap('pan:'))continue;const e=findT(t);if(e){n+=act0(e);ok=1;break}
 {const fo=[...layer().querySelectorAll('[data-a^="open:more"][aria-expanded=false]')][0];if(fo&&t!='close'&&t!='yes'&&(t[0]=='='||S.sheet==''||S.sheet.startsWith('n_')||S.sheet=='nav'&&nrw())&&g<9&&needFold(t)){n+=act0(fo);continue}}
 if(t=='yes'){const q=[...layer().querySelectorAll('[data-a^="apg:"][data-a$=":1"]')].find(hit0);if(q){n+=act0(q);continue}break}

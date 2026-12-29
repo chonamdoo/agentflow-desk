@@ -171,8 +171,33 @@ const screens = async ([device, light, shard]) => {
     start(); HD.view("x_side"); draw();
     document.querySelector("#msg").value = "쓰던 글"; HD.sdm(); draw();
     if (!/^쓰던 글\n\n\S/.test(document.querySelector("#msg").value)) bad.push("본 대화에 넣으면 쓰던 글이 사라짐");
-    start(); HD.halt(1); HD.halt(1);
-    if (!S.halt) bad.push("모두 멈추기를 두 번 누르면 다시 켜짐");
+    if (!ph()) {
+      start(); S.cd = "off"; HD.go("acct"); draw();
+      for (const q of ['.config-ov [data-a="setnav:look"]', '.config-ov [data-a="setclose"]', '.f > .scrim[data-a="setclose"]']) {
+        const el = document.querySelector(q);
+        if (!el || el.disabled) bad.push(`오프라인 설정 오버레이 조작 막힘 ${q}`);
+      }
+      document.querySelector('.config-ov [data-a="setnav:look"]')?.click();
+      if (S.setPage !== "look") bad.push("오프라인 설정 메뉴 이동 실패");
+      document.querySelector('.config-ov [data-a="setclose"]')?.click();
+      if (S.setOpen) bad.push("오프라인 설정 닫기 실패");
+      start(); S.cd = "off"; HD.view("c_model"); draw();
+      if (document.querySelectorAll(".f .cnl").length !== 1) bad.push("오프라인 n_c_model 연결 안내 누락");
+      start(); S.cd = "off"; HD.go("bot1", "pay"); S.sheet = "n_b_more"; Z.al = { t: "확인", b: "본문", ok: "예", done: "완료" }; draw();
+      if (document.querySelectorAll(".f .cnl").length !== 1) bad.push("시트 위 알럿 연결 안내 누락");
+      start(); const mo0 = S.mo, no0 = JSON.stringify(S.no); HD.go("bots"); HD.go("b_mem"); draw(); HD.yes(); HD.no();
+      if (S.mo !== mo0 || JSON.stringify(S.no) !== no0) bad.push("설정 오버레이 yes/no가 배경 대화를 바꿈");
+      start(); HD.go("bot1", "pay"); draw();
+      const wasDev = S.dev;
+      document.querySelector('#tools [data-t="dev:iPhone"]').click();
+      if (S.setOpen || S.at !== "bot1") bad.push("설정→휴대폰 전환 실패");
+      document.querySelector(`#tools [data-t="dev:${wasDev}"]`).click();
+      if (!S.setOpen || S.setPage !== "bot1" || !document.querySelector('.config-ov [data-a^="botPause:"]')) bad.push("휴대폰→데스크톱 설정 오버레이 복귀 실패");
+      start(); HD.go("pj"); HD.go("pj1", "J05"); HD.go("acct"); HD.ac1(CL); draw();
+      document.querySelector('#tools [data-t="dev:iPhone"]').click();
+      if (S.hs.includes("pj")) bad.push(`설정→휴대폰 전환 시 이전 히스토리 잔존 ${S.hs}`);
+      S.dev = wasDev;
+    }
     start(); S.tab = "gal"; draw();
     const parts = document.querySelectorAll(".pc").length;
     for (let state = 0; state < 9; state += 1) {
@@ -617,10 +642,17 @@ const uxPatterns = async ([device, width, height, light]) => {
     for (const ls of landscapes) {
       for (const x of SIT.filter(s => s.ux)) { show(x.ux, { ls: ls || x.set.ls || 0 }); look(`${x.ux} ${ls ? "가로" : ""}`); }
       show("목록 거르기", { ls });
+      if (nrw() || ph()) { S.sheet = "nav"; draw(); }
+      expect($$(".side").length === 1, "사이드바가 보이지 않음");
       expect(!$$(".side .flt").length, "사이드바에 상태 필터가 남아 있음");
       expect(!$$('.side [data-a="sheet:n_stopall"]').length, "사이드바에 모두 멈추기가 남아 있음");
-      HD.go("find"); draw();
-      expect(Z.v.findStatus === "run", "검색에서 상태 필터가 유지되지 않음");
+      if (nrw() || ph()) { S.sheet = ""; draw(); }
+      HD.go("find"); Z.v.findStatus = ""; draw();
+      const findRows = () => ph() ? $$(".find-results .finder-row") : (() => { const d = document.createElement("div"); d.innerHTML = findResults(); return [...d.querySelectorAll(".finder-row")]; })();
+      const allCount = findRows().length;
+      Z.v.findStatus = "run"; draw();
+      const runKeys = findRows().map(e => e.dataset.a.slice(4));
+      expect(runKeys.length > 0 && runKeys.length < allCount && runKeys.every(k => cst(k, "run")), `검색 진행 중 필터 결과 오류 ${runKeys}`);
 
       const waiting = () => $$(".wq").length;
       show("대기 말 3버튼", { ls }); const words = S.wq.J05[0].raw;
@@ -1291,7 +1323,7 @@ const remote = async ([device, width, height, light]) => {
       if (id === "new") { S.host = "seoul"; draw(); expect(first().innerText.includes("원격 · 서울 클라우드"), "원격 표시"); }
       first().click(); expect(S.sheet === "n_host", `${id} 컴퓨터 고르기가 안 열림`);
     }
-    if (!ph()) for (const id of Object.keys(X).filter(k => !X[k].sh && !X[k].st && !k.startsWith("x_"))) { start(1); HD.view(id); draw(); const e = $$(S.setOpen ? ".config-ov .setpage > .head" : ".mid > .head")[0]; const n = e.querySelectorAll('button:not([aria-label$="화면으로"])').length; expect(n <= 4 && e.scrollWidth <= e.clientWidth + 1 && !outside(), `${id} 머리줄 버튼 ${n}개`); }
+    if (!ph()) for (const id of Object.keys(X).filter(k => !X[k].sh && !X[k].st && !k.startsWith("x_"))) { start(1); HD.view(id); draw(); const e = $$(S.setOpen ? ".config-ov .setpage > .head" : ".mid > .head")[0]; const n = e.querySelectorAll('button:not([aria-label$="화면으로"])').length; expect(n <= 3 && e.scrollWidth <= e.clientWidth + 1 && !outside(), `${id} 머리줄 버튼 ${n}개`); }
     start(1); HD.view("host"); draw();
     const rows = () => [...sheet().querySelectorAll(".rw")].map(e => e.innerText.replace(/\s+/g, " ").trim());
     expect(rows().slice(0, 3).join() === `${ph() ? "집 Mac" : "이 Mac"} 사용 중,서울 클라우드 연결됨,사무실 Mac Mini 끊김 다시 연결`, `목록 ${rows()}`);
