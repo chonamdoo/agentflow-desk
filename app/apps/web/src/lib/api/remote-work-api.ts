@@ -10,6 +10,7 @@ import { ApiRequestError, type Fetcher } from "./http";
 export type RemoteWorkUnavailableKind =
   | "disabled"
   | "not_mounted"
+  | "unauthorized"
   | "forbidden_non_owner"
   | "network_error"
   | "request_error";
@@ -45,6 +46,9 @@ export function classifyRemoteWorkUnavailableError(error: unknown): RemoteWorkUn
     if (error.status === 404) {
       return "not_mounted";
     }
+    if (error.status === 401) {
+      return "unauthorized";
+    }
     if (error.status === 403) {
       return "forbidden_non_owner";
     }
@@ -55,10 +59,18 @@ export function classifyRemoteWorkUnavailableError(error: unknown): RemoteWorkUn
 
 export const remoteWorkKeys = {
   all: ["remote-work"] as const,
-  status: () => [...remoteWorkKeys.all, "status"] as const,
-  plans: () => [...remoteWorkKeys.all, "plans"] as const,
-  leases: (filter: RemoteWorkLeaseFilter) =>
-    [...remoteWorkKeys.all, "leases", filter.projectId ?? "", filter.sessionId ?? ""] as const,
+  host: (hostInstanceId?: string | null) => [...remoteWorkKeys.all, hostInstanceId ?? ""] as const,
+  status: (hostInstanceId?: string | null) =>
+    [...remoteWorkKeys.host(hostInstanceId), "status"] as const,
+  plans: (hostInstanceId?: string | null) =>
+    [...remoteWorkKeys.host(hostInstanceId), "plans"] as const,
+  leases: (hostInstanceId: string | null | undefined, filter: RemoteWorkLeaseFilter) =>
+    [
+      ...remoteWorkKeys.host(hostInstanceId),
+      "leases",
+      filter.projectId ?? "",
+      filter.sessionId ?? "",
+    ] as const,
 };
 
 export function httpRemoteWorkApi(http: Fetcher): RemoteWorkApi {

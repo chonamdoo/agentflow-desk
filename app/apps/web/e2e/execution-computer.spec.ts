@@ -16,8 +16,15 @@ test("keeps remote.encrypted hidden by default and preserves /channels navigatio
     }
   });
 
+  const authHeaders = { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` };
+  const setupRes = await page.request.post(`${env("CODEDEN_E2E_URL")}/api/setup/complete`, {
+    headers: authHeaders,
+    data: {},
+  });
+  expect(setupRes.ok()).toBe(true);
+
   const snapshotRes = await page.request.fetch(`${env("CODEDEN_E2E_URL")}/api/snapshot`, {
-    headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+    headers: authHeaders,
   });
   expect(snapshotRes.ok()).toBe(true);
   const snapshot = (await snapshotRes.json()) as {
@@ -25,7 +32,13 @@ test("keeps remote.encrypted hidden by default and preserves /channels navigatio
   };
   expect(snapshot.capabilities?.items?.["remote.encrypted"]?.state).not.toBe("available");
 
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+  const startNewChat = page.getByTestId("first-project-new-chat");
+  await expect(startNewChat).toBeVisible();
+  await startNewChat.click();
+  await expect(page.getByTestId("new-session-projectless-page")).toBeVisible();
+
   const hostRow = page.getByTestId("host-location-row").first();
   await expect(hostRow).toBeVisible();
   await hostRow.click();
@@ -36,6 +49,6 @@ test("keeps remote.encrypted hidden by default and preserves /channels navigatio
   expect(remoteWorkRequests).toEqual([]);
 
   await popover.getByTestId("host-switcher-manage").click();
-  await expect(page).toHaveURL(/\/channels/);
+  await expect(page).toHaveURL(/\/settings\/connections\?tab=channels/);
   expect(remoteWorkRequests).toEqual([]);
 });

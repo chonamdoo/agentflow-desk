@@ -418,6 +418,8 @@ export const koShell: Record<keyof typeof enShell, string> = {
     "서버에서 암호화 원격 진입이 비활성 상태예요 (encrypted_remote_disabled).",
   "executionComputer.unavailable.notMounted":
     "현재 서버에는 /api/remote-work/* 경로가 아직 연결되지 않았어요.",
+  "executionComputer.unavailable.unauthorized":
+    "원격 작업 상태를 보려면 정본 호스트 소유자 인증이 필요해요.",
   "executionComputer.unavailable.forbidden":
     "서버가 요청을 거절했어요. 정본 호스트 소유자 권한이 필요해요.",
   "executionComputer.unavailable.network": "서버에서 원격 작업 상태를 불러오지 못했어요.",

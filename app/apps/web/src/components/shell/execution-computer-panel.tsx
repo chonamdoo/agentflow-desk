@@ -94,6 +94,8 @@ function unavailableKey(
       return "executionComputer.unavailable.disabled";
     case "not_mounted":
       return "executionComputer.unavailable.notMounted";
+    case "unauthorized":
+      return "executionComputer.unavailable.unauthorized";
     case "forbidden_non_owner":
       return "executionComputer.unavailable.forbidden";
     case "network_error":
@@ -205,6 +207,8 @@ export function ExecutionComputerPanel({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const capabilities = useCapabilities();
+  const connectionAuth = useConnectionStore((s) => s.auth);
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const offline = useClientDisconnected();
 
@@ -226,12 +230,17 @@ export function ExecutionComputerPanel({
   });
 
   const remoteCapAvailable = isCapabilityAvailable(capabilities, "remote.encrypted");
-  const isLocalOwnerLoopback = authQuery.data?.mode === "loopback";
+  const isLoopbackMode = authQuery.data?.mode === "loopback";
+  const isLocalOwnerAuthenticated =
+    isLoopbackMode &&
+    authQuery.data?.authenticated === true &&
+    authQuery.data?.signedIn === true &&
+    connectionAuth === "ok";
   const canQueryRemoteWork =
-    open && remoteCapAvailable && isLocalOwnerLoopback && !offline && Boolean(remoteWorkApi);
+    open && remoteCapAvailable && isLocalOwnerAuthenticated && !offline && Boolean(remoteWorkApi);
 
   const statusQuery = useQuery({
-    queryKey: remoteWorkKeys.status(),
+    queryKey: remoteWorkKeys.status(hostInstanceId),
     queryFn: ({ signal }) => {
       if (!remoteWorkApi) {
         throw new Error("remote_work_api_unavailable");
@@ -242,14 +251,16 @@ export function ExecutionComputerPanel({
     retry: false,
   });
 
-  const statusUnavailable = statusQuery.isError
-    ? classifyRemoteWorkUnavailableError(statusQuery.error)
-    : null;
-  const serverEnabled = statusQuery.data?.enabled === true;
+  const statusUnavailable =
+    canQueryRemoteWork && statusQuery.isError
+      ? classifyRemoteWorkUnavailableError(statusQuery.error)
+      : null;
+  const statusData = canQueryRemoteWork ? statusQuery.data : undefined;
+  const serverEnabled = statusData?.enabled === true;
   const canQueryDetails = canQueryRemoteWork && serverEnabled && !statusUnavailable;
 
   const plansQuery = useQuery({
-    queryKey: remoteWorkKeys.plans(),
+    queryKey: remoteWorkKeys.plans(hostInstanceId),
     queryFn: ({ signal }) => {
       if (!remoteWorkApi) {
         throw new Error("remote_work_api_unavailable");
@@ -269,7 +280,7 @@ export function ExecutionComputerPanel({
   );
 
   const leasesQuery = useQuery({
-    queryKey: remoteWorkKeys.leases(leaseFilter),
+    queryKey: remoteWorkKeys.leases(hostInstanceId, leaseFilter),
     queryFn: ({ signal }) => {
       if (!remoteWorkApi) {
         throw new Error("remote_work_api_unavailable");
@@ -294,7 +305,7 @@ export function ExecutionComputerPanel({
         tone: "idle",
         text: `${res.lease.leaseId} · ${t("executionComputer.stopRequested")}`,
       });
-      void queryClient.invalidateQueries({ queryKey: remoteWorkKeys.all });
+      void queryClient.invalidateQueries({ queryKey: remoteWorkKeys.host(hostInstanceId) });
     },
     onError: (err) => {
       setActionNotice({
@@ -320,7 +331,7 @@ export function ExecutionComputerPanel({
           unknown: res.markedUnknown,
         }),
       });
-      void queryClient.invalidateQueries({ queryKey: remoteWorkKeys.all });
+      void queryClient.invalidateQueries({ queryKey: remoteWorkKeys.host(hostInstanceId) });
     },
     onError: (err) => {
       setActionNotice({
@@ -330,16 +341,18 @@ export function ExecutionComputerPanel({
     },
   });
 
+  const plansData = canQueryDetails ? plansQuery.data : undefined;
+  const leasesData = canQueryDetails ? leasesQuery.data : undefined;
   const nowMs = Date.now();
-  const workers = statusQuery.data?.workers ?? [];
+  const workers = statusData?.workers ?? [];
   const cloudWorkers = workers.filter((w) => isWorkerInLane(w, "cloud_web"));
   const macWorkers = workers.filter((w) => isWorkerInLane(w, "mac_device"));
   const activeLaneWorkers = lane === "cloud_web" ? cloudWorkers : macWorkers;
 
-  const projectPlans = (plansQuery.data?.plans ?? []).filter(
+  const projectPlans = (plansData?.plans ?? []).filter(
     (plan) => !projectId || plan.projectId === projectId,
   );
-  const leases = leasesQuery.data?.leases ?? [];
+  const leases = leasesData?.leases ?? [];
   const executorCoveredByPlan = hasActiveApprovedExecutor(projectPlans, selectedExecutor, nowMs);
 
   const recommendation = recommendRemoteWorker({
@@ -368,13 +381,15 @@ export function ExecutionComputerPanel({
         ? "not_mounted"
         : authQuery.isError
           ? "network_error"
-          : authQuery.data && !isLocalOwnerLoopback
+          : authQuery.data && !isLoopbackMode
             ? "non_loopback"
-            : statusUnavailable
-              ? statusUnavailable
-              : statusQuery.data && !statusQuery.data.enabled
-                ? "disabled"
-                : null;
+            : authQuery.data && !isLocalOwnerAuthenticated
+              ? "unauthorized"
+              : statusUnavailable
+                ? statusUnavailable
+                : statusData && !statusData.enabled
+                  ? "disabled"
+                  : null;
 
   const handleLaneChange = (nextLane: RemoteWorkLane) => {
     setLane(nextLane);
@@ -426,8 +441,8 @@ export function ExecutionComputerPanel({
                   {t("executionComputer.canonicalHost")}
                 </CardTitle>
                 <span className="truncate font-mono text-[length:var(--t-ui)] text-[var(--fg2)]">
-                  {statusQuery.data
-                    ? `${statusQuery.data.hostId} (epoch ${statusQuery.data.hostKeyEpoch})`
+                  {statusData
+                    ? `${statusData.hostId} (epoch ${statusData.hostKeyEpoch})`
                     : t("executionComputer.canonicalUnknown")}
                 </span>
               </div>
@@ -686,7 +701,7 @@ export function ExecutionComputerPanel({
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-[var(--s2u)] p-[var(--s3u)] pt-0">
-            {plansQuery.isError ? (
+            {canQueryDetails && plansQuery.isError ? (
               <Well tone="failed" data-testid="execution-computer-plans-error">
                 <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
                   <span className="text-[length:var(--t-2xs)] text-[var(--fg)]">
@@ -775,7 +790,7 @@ export function ExecutionComputerPanel({
             </p>
           </CardHeader>
           <CardContent className="flex flex-col gap-[var(--s2u)] p-[var(--s3u)] pt-0">
-            {leasesQuery.isError ? (
+            {canQueryDetails && leasesQuery.isError ? (
               <Well tone="failed" data-testid="execution-computer-leases-error">
                 <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
                   <span className="text-[length:var(--t-2xs)] text-[var(--fg)]">

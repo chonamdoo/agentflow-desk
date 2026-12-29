@@ -414,6 +414,8 @@ export const enShell = {
     "Encrypted remote ingress is disabled on the server (encrypted_remote_disabled).",
   "executionComputer.unavailable.notMounted":
     "This server build does not expose /api/remote-work/* yet.",
+  "executionComputer.unavailable.unauthorized":
+    "Host owner authentication is required before reading remote work status.",
   "executionComputer.unavailable.forbidden":
     "The server rejected this request. Host owner authority is required.",
   "executionComputer.unavailable.network": "Could not load remote work status from the server.",

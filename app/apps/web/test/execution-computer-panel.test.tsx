@@ -12,7 +12,12 @@ import { HostLocationRow } from "@/components/shell/host-location-row";
 import type { CodeDenClient } from "@/lib/api";
 import { ApiRequestError, createFetcher } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
-import { httpRemoteWorkApi, type RemoteWorkApi } from "@/lib/api/remote-work-api";
+import {
+  classifyRemoteWorkUnavailableError,
+  httpRemoteWorkApi,
+  type RemoteWorkApi,
+  remoteWorkKeys,
+} from "@/lib/api/remote-work-api";
 import { useComposerStore } from "@/stores/composer";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
@@ -21,6 +26,8 @@ import { renderWithClient } from "./utils";
 
 function makeClient(opts: {
   mode?: string;
+  authenticated?: boolean;
+  signedIn?: boolean;
   capabilities?: Capabilities;
   authError?: Error;
   remoteWork?: RemoteWorkApi;
@@ -42,6 +49,8 @@ function makeClient(opts: {
         if (opts.authError) throw opts.authError;
         return {
           mode: opts.mode ?? "loopback",
+          authenticated: opts.authenticated ?? true,
+          signedIn: opts.signedIn ?? true,
           remote: (opts.mode ?? "loopback") !== "loopback",
         };
       },
@@ -248,6 +257,8 @@ beforeEach(() => {
   act(() => {
     useLocaleStore.getState().setLanguage("ko");
     useConnectionStore.setState({
+      auth: "ok",
+      hostInstanceId: "host-test-1",
       disconnected: false,
       viewOnly: false,
       hostResources: null,
@@ -549,5 +560,79 @@ describe("ExecutionComputerPanel", () => {
     expect(seenConnectionId).toBe("conn-test-1");
     expect(useConnectionStore.getState().auth).toBe("ok");
     expect(onAuthLoss).not.toHaveBeenCalled();
+  });
+
+  it("blocks unauthenticated loopback, classifies 401 as unauthorized, scopes keys by hostInstanceId, and clears stale data on revocation", async () => {
+    expect(classifyRemoteWorkUnavailableError(new ApiRequestError(401, "unauthorized", "no"))).toBe(
+      "unauthorized",
+    );
+    expect(remoteWorkKeys.status("host-a")).not.toEqual(remoteWorkKeys.status("host-b"));
+    expect(remoteWorkKeys.leases("host-a", { projectId: "p1", sessionId: "s1" })).not.toEqual(
+      remoteWorkKeys.leases("host-b", { projectId: "p1", sessionId: "s1" }),
+    );
+
+    const getStatus = vi.fn(async () => statusPayload);
+    const listPlans = vi.fn(async () => plansPayload);
+    const listLeases = vi.fn(async () => leasesPayload);
+    const remoteWork: RemoteWorkApi = {
+      getStatus,
+      listPlans,
+      listLeases,
+      stopLease: vi.fn(),
+      sweepExpiredLeases: vi.fn(),
+    };
+
+    renderWithClient(
+      <ExecutionComputerPanel
+        open
+        onClose={() => undefined}
+        projectId="proj-1"
+        sessionId="sess-1"
+      />,
+      makeClient({
+        mode: "loopback",
+        authenticated: false,
+        signedIn: false,
+        capabilities: enabledCaps,
+        remoteWork,
+      }),
+      { withRouter: true },
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("execution-computer-unavailable-reason").textContent).toContain(
+        "소유자 인증",
+      );
+    });
+    expect(getStatus).not.toHaveBeenCalled();
+
+    const revokeView = renderWithClient(
+      <ExecutionComputerPanel
+        open
+        onClose={() => undefined}
+        projectId="proj-1"
+        sessionId="sess-1"
+      />,
+      makeClient({ mode: "loopback", capabilities: enabledCaps, remoteWork }),
+      { withRouter: true },
+    );
+    expect(
+      await within(revokeView.container).findByTestId("execution-computer-plan-plan-ios-1"),
+    ).toBeTruthy();
+
+    act(() => {
+      useConnectionStore.setState({ auth: "unauthorized" });
+    });
+    await waitFor(() => {
+      expect(
+        within(revokeView.container).queryByTestId("execution-computer-plan-plan-ios-1"),
+      ).toBeNull();
+      expect(
+        within(revokeView.container).queryByTestId("execution-computer-worker-mac-qa-online"),
+      ).toBeNull();
+      expect(
+        within(revokeView.container).queryByTestId("execution-computer-lease-lease-running-1"),
+      ).toBeNull();
+    });
   });
 });
