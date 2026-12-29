@@ -10,7 +10,8 @@ const ME='<b>나</b>'
 const SPN='<i class="spin" role="img" aria-label="진행 중"></i>'
 const LK=lk
 const FOLD=h=>/^(직접 주소 붙여넣기|더 (정하기|하기|보기|켜고 끄기|찾아보기|있는 메신저)|다른 메신저|멈춘 뒤|자세히|한눈에|맡긴 일|다른 곳에서|직접 정하기|토큰 아끼기|작은 일을 맡기기|한도|확인|지키기|실행하는 일|도구마다|상태|붙이기|오간 것)$/.test(h)
-const sec=(h,x,b)=>h&&FOLD(h)&&!S.xall?(k=>sh('row','묶음',`<button class="rw fold" data-part="row" data-shape="펼치는 줄" data-a="open:${k}" aria-expanded="${!!S.open[k]}"><span class="tx"><b>${h}</b></span>${i(S.open[k]?'d':'r',16)}</button>${S.open[k]?x:''}`,'ss fd','section'))('more '+S.at+' '+S.sheet+' '+h):sh('row','묶음',`${h||b?`<div class="sh3"><h3>${h}</h3>${b||''}</div>`:''}${x}`,'ss','section')
+const openKey=(h,sh=S.sheet)=>'more '+(S.setOpen?S.setPage:S.at)+' '+sh+' '+h
+const sec=(h,x,b)=>h&&FOLD(h)&&!S.xall?(k=>sh('row','묶음',`<button class="rw fold" data-part="row" data-shape="펼치는 줄" data-a="open:${k}" aria-expanded="${!!S.open[k]}"><span class="tx"><b>${h}</b></span>${i(S.open[k]?'d':'r',16)}</button>${S.open[k]?x:''}`,'ss fd','section'))(openKey(h)):sh('row','묶음',`${h||b?`<div class="sh3"><h3>${h}</h3>${b||''}</div>`:''}${x}`,'ss','section')
 const G=(h,L,b)=>sec(h,L.map(x=>Array.isArray(x)?R(...x):x).join(''),b)
 const IT=L=>sh('row','버튼 달린 줄',L.map(x=>li0(...x)).join(''),'rws')
 const al=(t,b,ok,done,run)=>'al:'+reg({t,b,ok,done,run})
