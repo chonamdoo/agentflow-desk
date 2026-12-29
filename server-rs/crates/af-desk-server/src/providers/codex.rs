@@ -1509,51 +1509,72 @@ impl QuotaProbe for CodexAdapter {
             SupportedProvider::Codex.id(),
             account,
         )?;
-        tokio::time::timeout(DISCOVERY_TIMEOUT, async {
-            let mut cmd = crate::git_env::command_tokio_without_git_env(bin);
-            cmd.arg("app-server")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
-            apply_child_discovery_env(&mut cmd, &env);
-            let mut child = cmd.spawn().ok()?;
-            let mut stdin = child.stdin.take()?;
-            let mut lines = BufReader::new(child.stdout.take()?).lines();
-            let expected_codex_home = env
-                .extra
-                .get(crate::providers::ProfileDirEnv::CodexHome.env_var_name())
-                .map(Path::new);
-            let result = async {
-                initialize_codex_metadata_with_home(
-                    &mut stdin,
-                    &mut lines,
-                    true,
-                    expected_codex_home,
+        probe_codex_quota_with(bin, env).await
+    }
+
+    #[cfg(test)]
+    async fn probe_quota_isolated(
+        &self,
+        data_dir: &Path,
+        home: &Path,
+        bin_dir: &Path,
+        account: Option<&Value>,
+    ) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
+        let bin = crate::model_discovery::resolve_binary_in_dir(SupportedProvider::Codex, bin_dir)?;
+        let env = crate::model_discovery::isolated_subscription_child_env(
+            data_dir,
+            home,
+            bin_dir,
+            SupportedProvider::Codex.id(),
+            account,
+        )?;
+        probe_codex_quota_with(bin, env).await
+    }
+}
+
+async fn probe_codex_quota_with(
+    bin: std::path::PathBuf,
+    env: ChildDiscoveryEnv,
+) -> Option<Vec<crate::cli_turn_types::CliRateLimitWindow>> {
+    tokio::time::timeout(DISCOVERY_TIMEOUT, async {
+        let mut cmd = crate::git_env::command_tokio_without_git_env(bin);
+        cmd.arg("app-server")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        apply_child_discovery_env(&mut cmd, &env);
+        let mut child = cmd.spawn().ok()?;
+        let mut stdin = child.stdin.take()?;
+        let mut lines = BufReader::new(child.stdout.take()?).lines();
+        let expected_codex_home = env
+            .extra
+            .get(crate::providers::ProfileDirEnv::CodexHome.env_var_name())
+            .map(Path::new);
+        let result = async {
+            initialize_codex_metadata_with_home(&mut stdin, &mut lines, true, expected_codex_home)
+                .await
+                .ok()?;
+            stdin
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"account/rateLimits/read\",\"params\":{\"excludeResetCreditDetails\":true}}\n",
                 )
                 .await
                 .ok()?;
-                stdin
-                    .write_all(
-                        b"{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"account/rateLimits/read\",\"params\":{\"excludeResetCreditDetails\":true}}\n",
-                    )
-                    .await
-                    .ok()?;
-                stdin.flush().await.ok()?;
-                let reply = read_json_line_matching(&mut lines, |v| v["id"] == 43)
-                    .await
-                    .ok()?;
-                codex_account_quota_response(reply.get("result")?)
-            }
-            .await;
-            drop(stdin);
-            terminate_child(&mut child).await;
-            result
-        })
-        .await
-        .ok()
-        .flatten()
-    }
+            stdin.flush().await.ok()?;
+            let reply = read_json_line_matching(&mut lines, |v| v["id"] == 43)
+                .await
+                .ok()?;
+            codex_account_quota_response(reply.get("result")?)
+        }
+        .await;
+        drop(stdin);
+        terminate_child(&mut child).await;
+        result
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 pub fn codex_account_quota_response(result: &Value) -> Option<Vec<CliRateLimitWindow>> {

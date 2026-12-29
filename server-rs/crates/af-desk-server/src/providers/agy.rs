@@ -1702,6 +1702,8 @@ pub async fn discover_agy_models_for_isolated_path(
         extra: BTreeMap::new(),
         remove: Vec::new(),
         subscription_only: false,
+        #[cfg(test)]
+        clear_env: false,
     };
     discover_agy_models_with_options(bin_path, &child_env, extra_env, options).await
 }
@@ -2370,6 +2372,7 @@ done\n",
             extra: polluted,
             remove: Vec::new(),
             subscription_only: false,
+            clear_env: false,
         };
         let opts = AgyModelDiscoveryOptions::for_test(true, Duration::from_secs(5));
         let models = discover_agy_models_with_options(
@@ -2470,6 +2473,7 @@ done\n"
             extra: BTreeMap::new(),
             remove: Vec::new(),
             subscription_only: false,
+            clear_env: false,
         };
         let err = discover_agy_models_via_promptless_acp(
             &fake_agy,
