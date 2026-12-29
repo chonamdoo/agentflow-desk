@@ -284,7 +284,7 @@ pub struct ModelDiscoveryCache {
     path_override: Option<String>,
     live_discovery_disabled: AtomicBool,
     #[cfg(test)]
-    ignore_env_disable: bool,
+    isolated_bin_dir: Option<PathBuf>,
     revision: Arc<std::sync::atomic::AtomicU64>,
     on_updated: Mutex<Option<ProvidersUpdatedNotifier>>,
 }
@@ -326,7 +326,7 @@ impl ModelDiscoveryCache {
             path_override,
             live_discovery_disabled: AtomicBool::new(live_discovery_disabled),
             #[cfg(test)]
-            ignore_env_disable: false,
+            isolated_bin_dir: None,
             revision: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             on_updated: Mutex::new(None),
         }
@@ -344,7 +344,7 @@ impl ModelDiscoveryCache {
             Some(bin_dir.display().to_string()),
             false,
         );
-        cache.ignore_env_disable = true;
+        cache.isolated_bin_dir = Some(bin_dir.to_path_buf());
         cache
     }
 
@@ -354,7 +354,7 @@ impl ModelDiscoveryCache {
             return true;
         }
         #[cfg(test)]
-        if self.ignore_env_disable {
+        if self.isolated_bin_dir.is_some() {
             return false;
         }
         std::env::var("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY").as_deref() == Ok("1")
@@ -367,17 +367,62 @@ impl ModelDiscoveryCache {
         env_path: Option<&str>,
     ) -> Option<PathBuf> {
         #[cfg(test)]
-        if self.ignore_env_disable
-            && let Some(dir) = self.path_override.as_deref()
-        {
-            return crate::providers::drivers::resolve_binary_for_name(
-                provider.descriptor().binary_name,
-                None,
-                Some(dir),
-                &[],
-            );
+        if let Some(bin_dir) = self.isolated_bin_dir.as_deref() {
+            return resolve_binary_in_dir(provider, bin_dir);
         }
         resolve_discovery_binary(provider, home_dir, env_path)
+    }
+
+    fn child_discovery_env(&self, home_dir: &Path, env_path: Option<&str>) -> ChildDiscoveryEnv {
+        #[cfg(test)]
+        if let Some(bin_dir) = self.isolated_bin_dir.as_deref() {
+            return isolated_child_discovery_env(home_dir, bin_dir);
+        }
+        build_child_discovery_env(home_dir, env_path)
+    }
+
+    fn subscription_child_env_for(
+        &self,
+        data: &Path,
+        home: &Path,
+        path: Option<&str>,
+        provider: &str,
+        account: Option<&Value>,
+    ) -> Option<ChildDiscoveryEnv> {
+        #[cfg(test)]
+        if let Some(bin_dir) = self.isolated_bin_dir.as_deref() {
+            return isolated_subscription_child_env(data, home, bin_dir, provider, account);
+        }
+        subscription_child_env(data, home, path, provider, account)
+    }
+
+    fn env_agy_home(&self) -> Option<String> {
+        #[cfg(test)]
+        if self.isolated_bin_dir.is_some() {
+            return None;
+        }
+        std::env::var("AGY_HOME").ok()
+    }
+
+    fn resolve_agy_env_for(
+        &self,
+        provider: SupportedProvider,
+        data_dir: &Path,
+        home_dir: &Path,
+        accounts: &[Value],
+    ) -> Option<(String, std::collections::BTreeMap<String, String>)> {
+        if provider.descriptor().account_env.profile_dir != ProfileDirEnv::AgyHome {
+            return None;
+        }
+        let matched = select_active_account_for_provider(accounts, provider.id(), None);
+        let env_agy_home = self.env_agy_home();
+        let resolved = resolve_agy_account_env(
+            data_dir,
+            home_dir,
+            env_agy_home.as_deref(),
+            matched.as_ref(),
+        );
+        Some((resolved.agy_home, resolved.env))
     }
 
     pub fn isolated_probe_env(
@@ -441,11 +486,12 @@ impl ModelDiscoveryCache {
         provider: SupportedProvider,
     ) -> Result<(), String> {
         let (home, path) = self.effective_env(data_dir);
-        let binary = resolve_discovery_binary(provider, Some(&home), path.as_deref())
+        let binary = self
+            .resolve_binary(provider, Some(&home), path.as_deref())
             .ok_or_else(|| format!("Provider CLI '{}' is not installed", provider.id()))?;
-        let child_env =
-            subscription_child_env(data_dir, &home, path.as_deref(), provider.id(), None)
-                .ok_or_else(|| format!("Failed to build discovery env for {}", provider.id()))?;
+        let child_env = self
+            .subscription_child_env_for(data_dir, &home, path.as_deref(), provider.id(), None)
+            .ok_or_else(|| format!("Failed to build discovery env for {}", provider.id()))?;
         let active_home = child_env.extra.values().next().cloned();
         let fingerprint = compute_fingerprint(&binary, active_home)
             .ok_or_else(|| format!("Failed to stat provider binary {}", binary.display()))?;
@@ -575,7 +621,7 @@ impl ModelDiscoveryCache {
                 hasher.update([0, 0xff]);
                 continue;
             };
-            let agy_env = resolve_agy_env_if_needed(provider, data_dir, &home_dir, accounts);
+            let agy_env = self.resolve_agy_env_for(provider, data_dir, &home_dir, accounts);
             let active_agy_home = agy_env.map(|(home, _)| home);
             match compute_fingerprint(&bin_path, active_agy_home) {
                 Some(fp) => {
@@ -674,12 +720,11 @@ impl ModelDiscoveryCache {
         }
         let _guard = self.provider_lock(provider).lock().await;
         let (home_dir, env_path) = self.effective_env(data_dir);
-        let Some(bin_path) =
-            resolve_discovery_binary(provider, Some(&home_dir), env_path.as_deref())
+        let Some(bin_path) = self.resolve_binary(provider, Some(&home_dir), env_path.as_deref())
         else {
             return;
         };
-        let agy_env = resolve_agy_env_if_needed(provider, data_dir, &home_dir, accounts);
+        let agy_env = self.resolve_agy_env_for(provider, data_dir, &home_dir, accounts);
         let active_agy_home = agy_env.as_ref().map(|(home, _)| home.clone());
         let Some(fingerprint) = compute_fingerprint(&bin_path, active_agy_home) else {
             return;
@@ -697,7 +742,7 @@ impl ModelDiscoveryCache {
             return;
         }
         let extra_env = agy_env.map(|(_, env)| env);
-        let child_env = build_child_discovery_env(&home_dir, env_path.as_deref());
+        let child_env = self.child_discovery_env(&home_dir, env_path.as_deref());
         let entry = run_discovery_and_build_entry(
             provider,
             &bin_path,
@@ -748,11 +793,11 @@ impl ModelDiscoveryCache {
                 continue;
             }
             let Some(bin_path) =
-                resolve_discovery_binary(provider, Some(&home_dir), env_path.as_deref())
+                self.resolve_binary(provider, Some(&home_dir), env_path.as_deref())
             else {
                 continue;
             };
-            let agy_env = resolve_agy_env_if_needed(provider, data_dir, &home_dir, accounts);
+            let agy_env = self.resolve_agy_env_for(provider, data_dir, &home_dir, accounts);
             let active_agy_home = agy_env.map(|(home, _)| home);
             let Some(fingerprint) = compute_fingerprint(&bin_path, active_agy_home) else {
                 continue;
@@ -808,8 +853,7 @@ impl ModelDiscoveryCache {
         let norm = provider.id();
         let _guard = self.provider_lock(provider).lock().await;
         let (home_dir, env_path) = self.effective_env(data_dir);
-        let Some(bin_path) =
-            resolve_discovery_binary(provider, Some(&home_dir), env_path.as_deref())
+        let Some(bin_path) = self.resolve_binary(provider, Some(&home_dir), env_path.as_deref())
         else {
             let fetched_at = now_iso();
             return RefreshProviderModelsResult {
@@ -820,7 +864,7 @@ impl ModelDiscoveryCache {
                 fetched_at: Some(fetched_at),
             };
         };
-        let agy_env = resolve_agy_env_if_needed(provider, data_dir, &home_dir, accounts);
+        let agy_env = self.resolve_agy_env_for(provider, data_dir, &home_dir, accounts);
         let active_agy_home = agy_env.as_ref().map(|(home, _)| home.clone());
         let Some(fingerprint) = compute_fingerprint(&bin_path, active_agy_home) else {
             let fetched_at = now_iso();
@@ -836,7 +880,7 @@ impl ModelDiscoveryCache {
             };
         };
         let extra_env = agy_env.map(|(_, env)| env);
-        let child_env = build_child_discovery_env(&home_dir, env_path.as_deref());
+        let child_env = self.child_discovery_env(&home_dir, env_path.as_deref());
         let entry = run_discovery_and_build_entry(
             provider,
             &bin_path,
@@ -1101,6 +1145,12 @@ impl ModelDiscoveryCache {
             return None;
         }
         let (home, path) = self.effective_env(data_dir);
+        #[cfg(test)]
+        if let Some(bin_dir) = self.isolated_bin_dir.as_deref() {
+            return provider
+                .probe_quota_isolated(data_dir, &home, bin_dir, account)
+                .await;
+        }
         provider
             .probe_quota(data_dir, &home, path.as_deref(), account)
             .await
@@ -1120,13 +1170,13 @@ impl ModelDiscoveryCache {
             return Vec::new();
         };
         let Some(child_env) =
-            subscription_child_env(data_dir, &home, path.as_deref(), provider_id, account)
+            self.subscription_child_env_for(data_dir, &home, path.as_deref(), provider_id, account)
         else {
             return Vec::new();
         };
         let agy_env = (provider.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome)
             .then(|| {
-                let env_agy_home = std::env::var("AGY_HOME").ok();
+                let env_agy_home = self.env_agy_home();
                 let resolved =
                     resolve_agy_account_env(data_dir, &home, env_agy_home.as_deref(), account);
                 (resolved.agy_home, resolved.env)
@@ -1333,8 +1383,8 @@ impl ModelDiscoveryCache {
             return None;
         }
         let (home_dir, env_path) = self.effective_env(data_dir);
-        let bin_path = resolve_discovery_binary(provider, Some(&home_dir), env_path.as_deref())?;
-        let agy_env = resolve_agy_env_if_needed(provider, data_dir, &home_dir, &[]);
+        let bin_path = self.resolve_binary(provider, Some(&home_dir), env_path.as_deref())?;
+        let agy_env = self.resolve_agy_env_for(provider, data_dir, &home_dir, &[]);
         let active_agy_home = agy_env.map(|(home, _)| home);
         let current_fp = compute_fingerprint(&bin_path, active_agy_home)?;
         if entry.fingerprint != current_fp {
@@ -1427,11 +1477,11 @@ impl ModelDiscoveryCache {
                 continue;
             }
             let Some(bin_path) =
-                resolve_discovery_binary(provider, Some(&home_dir), env_path.as_deref())
+                self.resolve_binary(provider, Some(&home_dir), env_path.as_deref())
             else {
                 continue;
             };
-            let agy_env = resolve_agy_env_if_needed(provider, data_dir, &home_dir, accounts);
+            let agy_env = self.resolve_agy_env_for(provider, data_dir, &home_dir, accounts);
             let active_agy_home = agy_env.map(|(home, _)| home);
             let current_fp = compute_fingerprint(&bin_path, active_agy_home);
             let cached = self.get_cached(id);
@@ -1600,6 +1650,8 @@ pub struct ChildDiscoveryEnv {
     pub(crate) extra: BTreeMap<String, String>,
     pub(crate) remove: Vec<String>,
     pub(crate) subscription_only: bool,
+    #[cfg(test)]
+    pub(crate) clear_env: bool,
 }
 
 fn build_child_discovery_env(home_dir: &Path, env_path: Option<&str>) -> ChildDiscoveryEnv {
@@ -1623,13 +1675,33 @@ fn build_child_discovery_env(home_dir: &Path, env_path: Option<&str>) -> ChildDi
         extra: BTreeMap::new(),
         remove: Vec::new(),
         subscription_only: false,
+        #[cfg(test)]
+        clear_env: false,
     }
 }
 
-pub(crate) fn subscription_child_env(
+#[cfg(test)]
+fn isolated_child_discovery_env(home_dir: &Path, bin_dir: &Path) -> ChildDiscoveryEnv {
+    let user = home_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    ChildDiscoveryEnv {
+        path: bin_dir.display().to_string(),
+        home: home_dir.to_path_buf(),
+        user,
+        extra: BTreeMap::new(),
+        remove: Vec::new(),
+        subscription_only: false,
+        clear_env: true,
+    }
+}
+
+fn with_subscription_env(
+    mut env: ChildDiscoveryEnv,
     data: &Path,
-    home: &Path,
-    path: Option<&str>,
     provider: &str,
     account: Option<&Value>,
 ) -> Option<ChildDiscoveryEnv> {
@@ -1641,11 +1713,57 @@ pub(crate) fn subscription_child_env(
     if isolated && profile.is_none_or(|p| p.trim().is_empty()) {
         return None;
     }
-    let mut env = build_child_discovery_env(home, path);
     env.extra = resolve_account_env_for_spec(official.descriptor().account_env, data, profile);
     env.subscription_only = true;
     env.remove = subscription_env_removals(official.id(), isolated);
     Some(env)
+}
+
+pub(crate) fn subscription_child_env(
+    data: &Path,
+    home: &Path,
+    path: Option<&str>,
+    provider: &str,
+    account: Option<&Value>,
+) -> Option<ChildDiscoveryEnv> {
+    with_subscription_env(
+        build_child_discovery_env(home, path),
+        data,
+        provider,
+        account,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn isolated_subscription_child_env(
+    data: &Path,
+    home: &Path,
+    bin_dir: &Path,
+    provider: &str,
+    account: Option<&Value>,
+) -> Option<ChildDiscoveryEnv> {
+    with_subscription_env(
+        isolated_child_discovery_env(home, bin_dir),
+        data,
+        provider,
+        account,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_binary_in_dir(
+    provider: SupportedProvider,
+    bin_dir: &Path,
+) -> Option<PathBuf> {
+    if bin_dir.as_os_str().is_empty() {
+        return None;
+    }
+    crate::setup_status::probe_executable(
+        provider.descriptor().binary_name,
+        [bin_dir.to_path_buf()],
+        crate::setup_status::ProbeRules::HOST,
+    )
+    .executable
 }
 
 pub(crate) fn subscription_env_removals(provider: &str, isolated: bool) -> Vec<String> {
@@ -1660,6 +1778,10 @@ pub(crate) fn subscription_env_removals(provider: &str, isolated: bool) -> Vec<S
 }
 
 pub(crate) fn apply_child_discovery_env(cmd: &mut Command, env: &ChildDiscoveryEnv) {
+    #[cfg(test)]
+    if env.clear_env {
+        cmd.env_clear();
+    }
     crate::publish_credential::strip_publish_credential_env(cmd);
     cmd.envs(&env.extra);
     crate::git_env::strip_git_env_tokio(cmd);
@@ -1689,26 +1811,6 @@ pub(crate) fn resolve_discovery_binary(
         }
     }
     probe_installed_provider_binary(provider, home_dir, env_path)
-}
-
-fn resolve_agy_env_if_needed(
-    provider: SupportedProvider,
-    data_dir: &Path,
-    home_dir: &Path,
-    accounts: &[Value],
-) -> Option<(String, std::collections::BTreeMap<String, String>)> {
-    if provider.descriptor().account_env.profile_dir != ProfileDirEnv::AgyHome {
-        return None;
-    }
-    let matched = select_active_account_for_provider(accounts, provider.id(), None);
-    let env_agy_home = std::env::var("AGY_HOME").ok();
-    let resolved = resolve_agy_account_env(
-        data_dir,
-        home_dir,
-        env_agy_home.as_deref(),
-        matched.as_ref(),
-    );
-    Some((resolved.agy_home, resolved.env))
 }
 
 fn compute_fingerprint(
@@ -3151,7 +3253,7 @@ mod tests {
         write_exec(
             &bin_dir.join("codex"),
             &format!(
-                "#!/bin/sh\necho x >> \"{}\"\nsleep 0.4\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"userAgent\":\"mock\"}}}}' ;;\n    *account/read*) echo '{{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{{\"account\":{{\"type\":\"chatgpt\",\"planType\":\"plus\"}}}}}}' ;;\n    *\"\\\"id\\\":2\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"data\":[{{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"serviceTiers\":[{{\"id\":\"priority\",\"name\":\"Fast\"}}],\"isDefault\":true}}],\"nextCursor\":null}}}}' ; break ;;\n  esac\ndone\n",
+                "#!/bin/sh\necho x >> \"{}\"\n/bin/sleep 0.4\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"userAgent\":\"mock\"}}}}' ;;\n    *account/read*) echo '{{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{{\"account\":{{\"type\":\"chatgpt\",\"planType\":\"plus\"}}}}}}' ;;\n    *\"\\\"id\\\":2\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"data\":[{{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"serviceTiers\":[{{\"id\":\"priority\",\"name\":\"Fast\"}}],\"isDefault\":true}}],\"nextCursor\":null}}}}' ; break ;;\n  esac\ndone\n",
                 count_file.display()
             ),
         );
@@ -3534,12 +3636,13 @@ mod tests {
         assert!(!hit_after_rev);
         assert_ne!(d_after_rev, d_warm);
 
-        let isolated = ModelDiscoveryCache::new_with_isolation(
+        let mut isolated = ModelDiscoveryCache::new_with_isolation(
             Some(&data_dir),
             Some(home),
             Some(bin_dir.display().to_string()),
             true,
         );
+        isolated.isolated_bin_dir = Some(bin_dir);
         let (i1, ih1) = isolated.cli_fingerprint_digest_with_hit(&data_dir, &[]);
         assert!(!ih1);
         write_exec(
@@ -3549,6 +3652,130 @@ mod tests {
         let (i2, ih2) = isolated.cli_fingerprint_digest_with_hit(&data_dir, &[]);
         assert!(!ih2);
         assert_ne!(i1, i2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn isolated_live_enabled_fails_closed_across_all_paths_when_bin_dir_empty() {
+        use crate::providers::SupportedProvider;
+
+        let root = temp_dir("isolated-live-fail-closed");
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let empty_bin = root.join("empty-bin");
+        let decoy_home = root.join("decoy-home");
+        let decoy_bin = decoy_home.join(".local/bin");
+        let decoy_hit = root.join("decoy.hit");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&home_dir).expect("home");
+        fs::create_dir_all(&empty_bin).expect("empty bin");
+        fs::create_dir_all(&decoy_bin).expect("decoy bin");
+        for bin in ["claude", "codex", "agy", "grok"] {
+            write_exec(
+                &decoy_bin.join(bin),
+                &format!(
+                    "#!/bin/sh\necho {bin} >> '{}'\nexit 1\n",
+                    decoy_hit.display()
+                ),
+            );
+        }
+
+        let cache = Arc::new(ModelDiscoveryCache::new_with_isolated_live_enabled(
+            &data_dir, home_dir, &empty_bin,
+        ));
+        for provider in SupportedProvider::ALL {
+            assert_eq!(super::resolve_binary_in_dir(provider, &empty_bin), None);
+        }
+        cache.entries.lock().expect("lock").insert(
+            "codex".to_string(),
+            CachedProviderModels {
+                provider: "codex".to_string(),
+                fingerprint: BinaryFingerprint {
+                    binary_path: decoy_bin.join("codex").display().to_string(),
+                    file_size_bytes: 16,
+                    mtime_unix_secs: 1,
+                    active_agy_home: None,
+                },
+                status: "live".to_string(),
+                error: None,
+                fetched_at: Some(super::now_iso()),
+                models: vec![json!({ "id": "gpt-5.4", "resolvedId": "gpt-5.4" })],
+            },
+        );
+
+        assert!(
+            cache
+                .probe_account_quota(SupportedProvider::Codex, &data_dir, None)
+                .await
+                .is_none()
+        );
+        assert!(
+            cache
+                .probe_account_quota(SupportedProvider::Agy, &data_dir, None)
+                .await
+                .is_none()
+        );
+        let refreshed = cache.refresh_provider(&data_dir, "codex", &[]).await;
+        assert_eq!(refreshed.status, "failed");
+        assert!(
+            refreshed
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("is not installed")
+        );
+        cache.refresh_stale_providers(&data_dir, &[]).await;
+        cache.trigger_background_refresh_if_needed(&data_dir, &[]);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            cache
+                .subscription_models_force_refresh(&data_dir, &[], None)
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            cache.cached_resolved_model_id(&data_dir, SupportedProvider::Codex, "gpt-5.4"),
+            None
+        );
+        assert!(cache.snapshot_providers(&data_dir, &[]).is_empty());
+        assert!(!decoy_hit.exists());
+
+        let populated_bin = root.join("populated-bin");
+        let env_leak_marker = root.join("env-leak.marker");
+        let child_home = root.join("child-home");
+        fs::create_dir_all(&populated_bin).expect("populated bin");
+        fs::create_dir_all(&child_home).expect("child home");
+        write_exec(
+            &populated_bin.join("codex"),
+            &format!(
+                "#!/bin/sh\nif [ -n \"${{AFDESK_TEST_DISCOVERY_BIN_CODEX:-}}\" ] || [ -n \"${{AGY_HOME:-}}\" ]; then echo leaked > '{}'; exit 99; fi\nif [ \"$PATH\" != '{}' ]; then echo \"badpath=$PATH\" > '{}'; exit 98; fi\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"userAgent\":\"mock\"}}}}' ;;\n    *\"\\\"method\\\":\\\"account/read\\\"\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{{\"account\":{{\"type\":\"chatgpt\",\"planType\":\"plus\"}}}}}}' ;;\n    *\"\\\"method\\\":\\\"account/rateLimits/read\\\"\"*) echo '{{\"id\":43,\"result\":{{\"ordinaryUsageAllowed\":true,\"rateLimits\":{{\"limitId\":\"codex\",\"primary\":{{\"usedPercent\":12,\"windowDurationMins\":300,\"resetsAt\":4102444800}}}}}}}}'; break ;;\n    *\"\\\"id\\\":2\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"data\":[{{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"isDefault\":true}}],\"nextCursor\":null}}}}' ; break ;;\n  esac\ndone\n",
+                env_leak_marker.display(),
+                populated_bin.display(),
+                env_leak_marker.display()
+            ),
+        );
+        let isolated = ModelDiscoveryCache::new_with_isolated_live_enabled(
+            &data_dir,
+            child_home,
+            &populated_bin,
+        );
+        let models = isolated
+            .subscription_models_force_refresh(&data_dir, &[], Some("host:codex"))
+            .await;
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model, "gpt-5.4");
+        let windows = isolated
+            .probe_account_quota(SupportedProvider::Codex, &data_dir, None)
+            .await
+            .expect("isolated codex quota");
+        assert!(
+            windows
+                .iter()
+                .any(|w| w.window_id == "5h" && w.used_percent == Some(12.0))
+        );
+        assert!(!env_leak_marker.exists());
+        assert!(!decoy_hit.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

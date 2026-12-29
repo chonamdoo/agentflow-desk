@@ -1772,6 +1772,7 @@ mod tests {
             extra: std::collections::BTreeMap::new(),
             remove: Vec::new(),
             subscription_only: false,
+            clear_env: false,
         };
         let models = GrokAdapter
             .discover(&DiscoveryContext {
@@ -2275,6 +2276,7 @@ esac
             extra: env_long,
             remove: Vec::new(),
             subscription_only: true,
+            clear_env: false,
         };
         let models_long = GrokAdapter
             .discover(&DiscoveryContext {
