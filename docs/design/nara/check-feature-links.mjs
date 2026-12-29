@@ -959,6 +959,34 @@ try {
           assert.equal(await compose.inputValue(), "보존할 초안", label);
           assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
           assert.ok(await threadDock.isVisible(), label);
+          await trigger.click();
+          await frame.locator(".jumpIndex").waitFor();
+          await frame.getByTestId("live-surface-more").click();
+          await frame.locator(".mirMenu").waitFor();
+          await page.keyboard.press("Escape");
+          await frame.locator(".mirMenu").waitFor({ state: "hidden" });
+          assert.ok(await frame.locator(".jumpIndex").isVisible(), label);
+          assert.ok(await frame.getByTestId("live-surface-more").evaluate(el => el.ownerDocument.activeElement === el), label);
+          await page.keyboard.press("Escape");
+          await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
+          assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
+          assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
+          await page.keyboard.press("Escape");
+          await frame.locator(".mirPanel").waitFor({ state: "hidden" });
+          await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+          assert.ok(await frame.getByTestId("live-surface-chip").evaluate(el => el.ownerDocument.activeElement === el), label);
+          const teamBtn = frame.getByRole("button", { name: "에이전트 진행 상황", exact: true });
+          await trigger.click();
+          await frame.locator(".jumpIndex").waitFor();
+          await teamBtn.click();
+          await frame.locator(".mirTeam").waitFor();
+          await page.keyboard.press("Escape");
+          await frame.locator(".mirTeam").waitFor({ state: "hidden" });
+          assert.ok(await frame.locator(".jumpIndex").isVisible(), label);
+          assert.ok(await teamBtn.evaluate(el => el.ownerDocument.activeElement === el), label);
+          await page.keyboard.press("Escape");
+          await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
+          assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
         } else if (target === "action950") {
           actionChecks.action950++;
           const log = frame.locator(".historyLog");
@@ -1003,6 +1031,71 @@ try {
           assert.ok(Math.abs(restoredTop - startTop) <= 2, label);
           assert.equal(await compose.inputValue(), "좁은 창 초안", label);
           assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
+          const fullUrl = new URL(url);
+          fullUrl.searchParams.set("screen", "action949");
+          fullUrl.searchParams.set("platform", "mac");
+          fullUrl.searchParams.set("size", "500x400");
+          fullUrl.searchParams.set("layout", "b");
+          const fullPage = await context.newPage();
+          fullPage.setDefaultTimeout(9000);
+          try {
+            await fullPage.goto(fullUrl.href, { waitUntil: "domcontentloaded" });
+            const ff = fullPage.frameLocator("iframe");
+            const fTrigger = ff.getByTestId("turn-rail-mobile-trigger");
+            const fChip = ff.getByTestId("live-surface-chip");
+            await fTrigger.click();
+            await ff.locator(".jumpIndex").waitFor();
+            await fChip.click();
+            await ff.locator(".mirPanel.mirFull").waitFor();
+            await fullPage.keyboard.press("Escape");
+            await ff.locator(".mirPanel").waitFor({ state: "hidden" });
+            assert.ok(await ff.locator(".jumpIndex").isVisible(), label);
+            await ff.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+            assert.ok(await fChip.evaluate(el => el.ownerDocument.activeElement === el), label);
+            await fullPage.keyboard.press("Escape");
+            await ff.locator(".jumpIndex").waitFor({ state: "hidden" });
+            assert.ok(await fTrigger.evaluate(el => el.ownerDocument.activeElement === el), label);
+          } finally {
+            await fullPage.close();
+          }
+          const compactUrl = new URL(url);
+          compactUrl.searchParams.set("platform", "web");
+          compactUrl.searchParams.set("size", "260x300");
+          compactUrl.searchParams.set("layout", "b");
+          const compactPage = await context.newPage();
+          compactPage.setDefaultTimeout(9000);
+          try {
+            await compactPage.goto(compactUrl.href, { waitUntil: "domcontentloaded" });
+            const cf = compactPage.frameLocator("iframe");
+            await cf.getByTestId("turn-rail-mobile-close").click();
+            await cf.locator(".jumpIndex").waitFor({ state: "hidden" });
+            const cCompose = cf.getByLabel("메시지", { exact: true });
+            const draft2 = "우선순위가 궁금합니다.\n두 번째 줄도 유지해 주세요.";
+            await cCompose.fill(draft2);
+            const cLog = cf.locator(".historyLog");
+            await cLog.evaluate(el => { el.scrollTop = el.scrollHeight; });
+            await cf.getByTestId("turn-rail-mobile-trigger").click();
+            await cf.locator(".jumpIndex").waitFor();
+            await cf.locator(".jumpIndex").evaluate(() => new Promise(r => requestAnimationFrame(r)));
+            await compactPage.keyboard.press("Escape");
+            await cf.locator(".jumpIndex").waitFor({ state: "hidden" });
+            const metrics = await cLog.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r({
+              ch: el.clientHeight,
+              sh: el.scrollHeight,
+              st: el.scrollTop,
+              overflowX: document.documentElement.scrollWidth > innerWidth + 1,
+              tabsOk: [...document.querySelectorAll(".phonetabs button")].length === 3 && [...document.querySelectorAll(".phonetabs button")].every(b => b.getBoundingClientRect().height >= 48),
+              mirOk: [...document.querySelectorAll(".activityRow .mirDock button")].every(b => b.getBoundingClientRect().height >= 44),
+              sendOk: !!document.querySelector('.phonewrite button[aria-label="보내기"]')?.getBoundingClientRect().height,
+            })))));
+            assert.ok(metrics.ch >= 50, `${label} 260x300 ch=${metrics.ch}`);
+            assert.ok(Math.abs(metrics.st + metrics.ch - metrics.sh) <= 2, label);
+            assert.equal(metrics.overflowX, false, label);
+            assert.ok(metrics.tabsOk && metrics.mirOk && metrics.sendOk, label);
+            assert.equal(await cCompose.inputValue(), draft2, label);
+          } finally {
+            await compactPage.close();
+          }
         } else if (target === "action580") {
           actionChecks.action580++;
           await frame.getByTestId("inspector-disclosure-routines").click();
@@ -1043,12 +1136,43 @@ try {
           assert.equal(await frame.getByTestId("routine-mode-select").inputValue(), "monthly", label);
           assert.equal(await frame.getByTestId("routine-day-of-month-input").inputValue(), "15", label);
           assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "21:00", label);
+          await frame.getByTestId("routine-say-input").fill("매일 오후 3:30 정산");
+          await frame.getByTestId("routine-say-fill").click();
+          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+          assert.equal(await frame.getByTestId("routine-mode-select").inputValue(), "daily", label);
+          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "15:30", label);
+          assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "정산", label);
+          await frame.getByTestId("routine-say-input").fill("매일 정오 보고");
+          await frame.getByTestId("routine-say-fill").click();
+          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "12:00", label);
+          assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "보고", label);
+          await frame.getByTestId("routine-say-input").fill("매일 자정 백업");
+          await frame.getByTestId("routine-say-fill").click();
+          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "00:00", label);
+          assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "백업", label);
+          await frame.getByTestId("routine-say-input").fill("평일 오전 9시 에러 로그 점검");
+          await frame.getByTestId("routine-say-fill").click();
+          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+          assert.equal(await frame.getByTestId("routine-mode-select").inputValue(), "weekday", label);
+          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:00", label);
+          assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "에러 로그 점검", label);
+          for (const bad of ["매일 오후 13:30 정산", "매일 13:30 오후 정산"]) {
+            await frame.getByTestId("routine-say-input").fill(bad);
+            await frame.getByTestId("routine-say-fill").click();
+            await frame.getByText(/문장에서 반복 주기를 읽지 못했어요/).waitFor();
+            assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:00", label);
+            assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "에러 로그 점검", label);
+          }
           assert.equal(await frame.locator('[data-flow="581"] button[data-testid^="routine-detail-btn-"]').count(), 1, label);
         } else if (target === "action582") {
           actionChecks.action582++;
           await frame.getByTestId("routine-mode-select").selectOption("interval");
           const interval = frame.getByTestId("routine-interval-value");
           await interval.fill("0");
+          assert.equal(await interval.inputValue(), "1", label);
+          await interval.fill("");
           assert.equal(await interval.inputValue(), "1", label);
           await frame.getByTestId("routine-interval-unit").waitFor();
           await frame.getByTestId("routine-title-input").fill("월간 검증");
@@ -1068,6 +1192,11 @@ try {
           await dom.fill("31");
           const skipFeb = await frame.getByTestId("routine-next-runs-preview").innerText();
           assert.ok(skipFeb.includes("12. 31.") && skipFeb.includes("1. 31.") && skipFeb.includes("3. 31."), label);
+          await frame.getByTestId("routine-timezone-select").selectOption("America/New_York");
+          await dom.fill("14");
+          await frame.getByTestId("routine-time-input").fill("02:30");
+          const skipDst = await frame.getByTestId("routine-next-runs-preview").innerText();
+          assert.ok(skipDst.includes("1. 14.") && skipDst.includes("2. 14.") && skipDst.includes("4. 14.") && !skipDst.includes("3. 14."), `${label} DST: ${skipDst}`);
           await frame.getByTestId("routine-mode-select").selectOption("cron");
           await frame.getByTestId("routine-custom-cron-input").fill("invalid");
           await frame.getByTestId("routine-next-runs-preview").getByText("표현식을 확인해 주세요", { exact: true }).waitFor();
