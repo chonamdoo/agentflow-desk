@@ -11443,6 +11443,8 @@ impl DeskApp {
 
     fn open_settings_overlay(&mut self, page: Option<SettingsPage>, cx: &mut Context<Self>) {
         self.usage_overlay.close();
+        self.show_target_switcher_menu = false;
+        self.remote_access.keeps_new_draft = false;
         self.settings_open = true;
         self.settings_search_query.clear();
         self.settings_search_input.update(cx, |input, cx| {
@@ -32736,43 +32738,42 @@ impl Render for DeskApp {
         {
             focus.focus(window);
         }
-        if self.non_settings_modal_open() {
-            self.pending_settings_search_focus = false;
-            self.pending_settings_focus = false;
-        } else if self.pending_settings_search_focus && self.settings_open {
-            self.pending_settings_search_focus = false;
-            self.pending_settings_focus = false;
-            if self.settings_return_focus.is_none() {
-                let current_focus = window.focused(cx);
-                let inside_settings = self.settings_focus.contains_focused(window, cx)
-                    || self
-                        .settings_search_input
-                        .read(cx)
-                        .focus_handle
-                        .is_focused(window);
-                if !inside_settings {
-                    self.settings_return_focus = current_focus;
+        if self.settings_open && !self.non_settings_modal_open() {
+            if self.pending_settings_search_focus {
+                self.pending_settings_search_focus = false;
+                self.pending_settings_focus = false;
+                if self.settings_return_focus.is_none() {
+                    let current_focus = window.focused(cx);
+                    let inside_settings = self.settings_focus.contains_focused(window, cx)
+                        || self
+                            .settings_search_input
+                            .read(cx)
+                            .focus_handle
+                            .is_focused(window);
+                    if !inside_settings {
+                        self.settings_return_focus = current_focus;
+                    }
                 }
-            }
-            self.settings_search_input
-                .read(cx)
-                .focus_handle
-                .focus(window);
-        } else if self.pending_settings_focus && self.settings_open {
-            self.pending_settings_focus = false;
-            if self.settings_return_focus.is_none() {
-                let current_focus = window.focused(cx);
-                let inside_settings = self.settings_focus.contains_focused(window, cx)
-                    || self
-                        .settings_search_input
-                        .read(cx)
-                        .focus_handle
-                        .is_focused(window);
-                if !inside_settings {
-                    self.settings_return_focus = current_focus;
+                self.settings_search_input
+                    .read(cx)
+                    .focus_handle
+                    .focus(window);
+            } else if self.pending_settings_focus {
+                self.pending_settings_focus = false;
+                if self.settings_return_focus.is_none() {
+                    let current_focus = window.focused(cx);
+                    let inside_settings = self.settings_focus.contains_focused(window, cx)
+                        || self
+                            .settings_search_input
+                            .read(cx)
+                            .focus_handle
+                            .is_focused(window);
+                    if !inside_settings {
+                        self.settings_return_focus = current_focus;
+                    }
                 }
+                self.settings_focus.focus(window);
             }
-            self.settings_focus.focus(window);
         }
         if !self.settings_open && self.pending_settings_return_focus {
             self.pending_settings_return_focus = false;
