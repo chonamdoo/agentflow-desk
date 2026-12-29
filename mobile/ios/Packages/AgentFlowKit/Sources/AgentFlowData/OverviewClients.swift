@@ -6,6 +6,9 @@ package struct SessionFlowStepDTO: Decodable, Sendable {
     package let title: String?
     package let label: String?
     package let owner: String?
+    package let ownerName: String?
+    package let ownerKind: String?
+    package let providerId: String?
     package let assignee: String?
     package let state: String?
     package let status: String?
@@ -16,7 +19,7 @@ package struct SessionFlowStepDTO: Decodable, Sendable {
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty }
         guard let resolvedTitle else { return nil }
-        let resolvedOwner = [owner, assignee]
+        let resolvedOwner = [ownerName, owner, assignee]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty } ?? ""
         let resolvedId = id?.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -14,7 +14,7 @@ public enum SessionFlowStepState: String, Sendable, Equatable, Hashable, Codable
         switch normalized {
         case "active", "running", "in_progress", "inprogress":
             return .active
-        case "waiting", "waiting_for_human", "waitingforhuman", "needs_you", "needsyou", "blocked":
+        case "waiting", "waiting_human", "waitinghuman", "waiting_for_human", "waitingforhuman", "needs_you", "needsyou", "blocked":
             return .waitingForHuman
         case "failed", "error", "aborted":
             return .failed

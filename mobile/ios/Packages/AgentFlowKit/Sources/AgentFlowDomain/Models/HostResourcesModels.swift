@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum HostPressureKind: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
@@ -577,28 +578,52 @@ public enum HostResourcesFormatter {
         "\(server.host):\(server.port)"
     }
 
-    public static func isLoopbackHost(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let unwrapped: String
-        if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
-            unwrapped = String(trimmed.dropFirst().dropLast())
-        } else {
-            unwrapped = trimmed
-        }
-        guard !unwrapped.isEmpty else { return false }
-        if unwrapped == "localhost"
-            || unwrapped.hasSuffix(".localhost")
-            || unwrapped == "127.0.0.1"
-            || unwrapped == "::1"
-            || unwrapped == "0:0:0:0:0:0:0:1" {
+    private static func isLoopbackIPv4(_ addr: in_addr) -> Bool {
+        let raw = UInt32(bigEndian: addr.s_addr)
+        let firstOctet = UInt8((raw >> 24) & 0xff)
+        return firstOctet == 127 || raw == 0
+    }
+
+    private static func isLoopbackIPv6(_ addr: in6_addr) -> Bool {
+        let bytes = withUnsafeBytes(of: addr) { Array($0) }
+        guard bytes.count == 16 else { return false }
+        let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+        if isLoopback {
             return true
         }
-        let octets = unwrapped.split(separator: ".", omittingEmptySubsequences: false)
-        if octets.count == 4, octets[0] == "127" {
-            return octets.allSatisfy { part in
-                guard let value = Int(part), value >= 0, value <= 255 else { return false }
-                return true
+        let isUnspecified = bytes.allSatisfy { $0 == 0 }
+        if isUnspecified {
+            return true
+        }
+        let isIPv4Mapped = bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xff && bytes[11] == 0xff
+        if isIPv4Mapped {
+            return bytes[12] == 127 || (bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0 && bytes[15] == 0)
+        }
+        return false
+    }
+
+    public static func isLoopbackHost(_ raw: String) -> Bool {
+        var normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while normalized.hasSuffix(".") {
+            normalized.removeLast()
+        }
+        if normalized.hasPrefix("[") && normalized.hasSuffix("]") && normalized.count >= 2 {
+            normalized = String(normalized.dropFirst().dropLast())
+            while normalized.hasSuffix(".") {
+                normalized.removeLast()
             }
+        }
+        guard !normalized.isEmpty else { return false }
+        if normalized == "localhost" || normalized.hasSuffix(".localhost") {
+            return true
+        }
+        var v4 = in_addr()
+        if normalized.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            return isLoopbackIPv4(v4)
+        }
+        var v6 = in6_addr()
+        if normalized.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            return isLoopbackIPv6(v6)
         }
         return false
     }

@@ -276,7 +276,7 @@ struct OverviewRightPanelView: View {
                     HostServersSectionView(
                         servers: hostResourcesState.servers,
                         currentProjectId: currentProjectId,
-                        onOpenLiveSurface: activeSession == nil ? nil : { openLiveSurface() }
+                        onOpenLiveSurface: (activeSession != nil && (model.liveSurfaceModel.activeSurface != nil || model.liveSurfaceModel.canOpenDevices)) ? { openLiveSurface() } : nil
                     )
 
                     if let activeSession {
