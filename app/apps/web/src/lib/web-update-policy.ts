@@ -69,8 +69,55 @@ export interface WebUpdateEvaluation {
   readonly upstreamDependency: typeof UPSTREAM_UPDATE_POLICY_DEPENDENCY;
 }
 
+const DEFERRED_UPDATES_STORAGE_PREFIX = "af.update-notice.deferred.v1:";
+
+function resolveDeferredStorageKey(
+  hostKey: string,
+  conn: {
+    readonly auth: string;
+    readonly accountScope: string | null;
+  } = useConnectionStore.getState(),
+): string | null {
+  if (conn.auth === "unauthorized") return null;
+  const account = conn.accountScope ?? "default";
+  return `${DEFERRED_UPDATES_STORAGE_PREFIX}${encodeURIComponent(serverOrigin)}|${encodeURIComponent(hostKey)}|${encodeURIComponent(account)}`;
+}
+
+function readDeferredByItem(storageKey: string | null): Record<string, string> {
+  if (!storageKey || typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === "string" && value.trim().length > 0) {
+        out[key] = value;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeDeferredByItem(storageKey: string | null, items: Record<string, string>): void {
+  if (!storageKey || typeof window === "undefined") return;
+  try {
+    if (Object.keys(items).length === 0) {
+      window.localStorage.removeItem(storageKey);
+    } else {
+      window.localStorage.setItem(storageKey, JSON.stringify(items));
+    }
+  } catch {
+    return;
+  }
+}
+
 interface UpdateNoticeState {
   activeHostKey: string | null;
+  activeStorageKey: string | null;
   deferredVersion: string | null;
   deferredByItem: Record<string, string>;
   lastSuccess: WebUpdateLastSuccess | null;
@@ -89,6 +136,7 @@ interface UpdateNoticeState {
 
 export const useUpdateNoticeStore = create<UpdateNoticeState>()((set) => ({
   activeHostKey: null,
+  activeStorageKey: null,
   deferredVersion: null,
   deferredByItem: {},
   lastSuccess: null,
@@ -96,37 +144,67 @@ export const useUpdateNoticeStore = create<UpdateNoticeState>()((set) => ({
   sidebarNoticeOwners: 0,
   ensureHost: (hostKey) =>
     set((s) => {
-      if (s.activeHostKey === hostKey) return s;
+      const storageKey = resolveDeferredStorageKey(hostKey);
+      if (s.activeHostKey === hostKey && s.activeStorageKey === storageKey) return s;
+      const restored = readDeferredByItem(storageKey);
       return {
         activeHostKey: hostKey,
-        deferredVersion: null,
-        deferredByItem: {},
+        activeStorageKey: storageKey,
+        deferredVersion: restored.app ?? restored[`${hostKey}|app`] ?? null,
+        deferredByItem: restored,
         lastSuccess: null,
         checkFailure: null,
       };
     }),
   deferVersion: (version) =>
-    set((s) => ({
-      deferredVersion: version,
-      deferredByItem: { ...s.deferredByItem, app: version },
-    })),
+    set((s) => {
+      const hostKey = s.activeHostKey ?? useConnectionStore.getState().hostInstanceId ?? "local";
+      const storageKey = resolveDeferredStorageKey(hostKey);
+      if (!storageKey) return s;
+      const next = { ...s.deferredByItem, app: version, [`${hostKey}|app`]: version };
+      writeDeferredByItem(storageKey, next);
+      return {
+        activeHostKey: hostKey,
+        activeStorageKey: storageKey,
+        deferredVersion: version,
+        deferredByItem: next,
+      };
+    }),
   clearDeferral: () =>
     set((s) => {
+      const hostKey = s.activeHostKey ?? useConnectionStore.getState().hostInstanceId ?? "local";
+      const storageKey = resolveDeferredStorageKey(hostKey);
       const next = { ...s.deferredByItem };
       delete next.app;
+      delete next[`${hostKey}|app`];
+      writeDeferredByItem(storageKey, next);
       return { deferredVersion: null, deferredByItem: next };
     }),
   deferItem: (itemKey, version) =>
-    set((s) => ({
-      deferredVersion: itemKey === "app" ? version : s.deferredVersion,
-      deferredByItem: { ...s.deferredByItem, [itemKey]: version },
-    })),
+    set((s) => {
+      const hostKey = s.activeHostKey ?? useConnectionStore.getState().hostInstanceId ?? "local";
+      const storageKey = resolveDeferredStorageKey(hostKey);
+      if (!storageKey) return s;
+      const next = { ...s.deferredByItem, [itemKey]: version };
+      writeDeferredByItem(storageKey, next);
+      return {
+        activeHostKey: hostKey,
+        activeStorageKey: storageKey,
+        deferredVersion:
+          itemKey === "app" || itemKey === `${hostKey}|app` ? version : s.deferredVersion,
+        deferredByItem: next,
+      };
+    }),
   clearItemDeferral: (itemKey) =>
     set((s) => {
+      const hostKey = s.activeHostKey ?? useConnectionStore.getState().hostInstanceId ?? "local";
+      const storageKey = resolveDeferredStorageKey(hostKey);
       const next = { ...s.deferredByItem };
       delete next[itemKey];
+      writeDeferredByItem(storageKey, next);
       return {
-        deferredVersion: itemKey === "app" ? null : s.deferredVersion,
+        deferredVersion:
+          itemKey === "app" || itemKey === `${hostKey}|app` ? null : s.deferredVersion,
         deferredByItem: next,
       };
     }),
@@ -152,7 +230,11 @@ useUpdateNoticeStore.getState().ensureHost(useConnectionStore.getState().hostIns
 useConnectionStore.subscribe((state, prev) => {
   const nextHost = state.hostInstanceId ?? "local";
   const prevHost = prev.hostInstanceId ?? "local";
-  if (nextHost !== prevHost) {
+  if (
+    nextHost !== prevHost ||
+    state.accountScope !== prev.accountScope ||
+    state.auth !== prev.auth
+  ) {
     useUpdateNoticeStore.getState().ensureHost(nextHost);
   }
 });

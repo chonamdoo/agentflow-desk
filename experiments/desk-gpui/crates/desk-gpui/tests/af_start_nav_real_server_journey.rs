@@ -530,11 +530,7 @@ fn seed_project_and_verify_server_refusal(
         assert!(figure_out.clone_yaml.is_none());
         assert_eq!(
             cleared_list.kit.supports_custom_report_workflows,
-            cleared_list
-                .kit
-                .capabilities
-                .iter()
-                .any(|c| c == "afdesk/12")
+            cleared_list.kit.capabilities.iter().any(|c| c == "afdesk/12")
         );
         let mut delegate_state = crate::bot_delegate_af::DelegateAfState::default();
         delegate_state.sync_projects(
@@ -562,11 +558,7 @@ fn seed_project_and_verify_server_refusal(
                         || cleared_list.kit.supports_custom_report_workflows)
             })
             .count();
-        let expected_builtins = cleared_list
-            .builtins
-            .iter()
-            .filter(|item| item.valid)
-            .count();
+        let expected_builtins = cleared_list.builtins.iter().filter(|item| item.valid).count();
         assert_eq!(
             delegate_state.compositions.len(),
             expected_builtins + expected_customs

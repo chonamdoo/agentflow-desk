@@ -53,9 +53,7 @@ pub(crate) fn provider_mark_with_ring(
         .justify_center()
         .child(provider_mark(id, size));
     if (palette.mkl & 0xff) != 0 {
-        wrap = wrap
-            .border(px(border::HAIRLINE))
-            .border_color(rgba(palette.mkl));
+        wrap = wrap.border(px(border::HAIRLINE)).border_color(rgba(palette.mkl));
     }
     wrap.into_any_element()
 }

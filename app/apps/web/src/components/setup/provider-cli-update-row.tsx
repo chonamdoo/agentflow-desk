@@ -312,7 +312,14 @@ export function ProviderCliUpdateRow({
   };
 
   const handleConfirmAutoEnable = () => {
-    if (autoUpdateMutation.isPending || toggleLockRef.current) return;
+    if (
+      !hostAvailable ||
+      viewOnly ||
+      isUnsupportedMethod ||
+      autoUpdateMutation.isPending ||
+      toggleLockRef.current
+    )
+      return;
     setConsentOpen(false);
     toggleLockRef.current = true;
     autoUpdateMutation.mutate(true, {
@@ -323,6 +330,7 @@ export function ProviderCliUpdateRow({
   };
 
   const handleReinstall = (root: string) => {
+    if (!hostAvailable || viewOnly || reinstallMutation.isPending) return;
     setReinstallingRoot(root);
     reinstallMutation.mutate(root, {
       onSettled: () => setReinstallingRoot((prev) => (prev === root ? null : prev)),
@@ -645,7 +653,7 @@ export function ProviderCliUpdateRow({
                       <Button
                         size="xs"
                         variant="outline"
-                        disabled={reinstallMutation.isPending}
+                        disabled={!hostAvailable || viewOnly || reinstallMutation.isPending}
                         data-testid={`provider-cli-reinstall-btn-${providerId}-${idx}`}
                         onClick={() => handleReinstall(root)}
                       >
@@ -768,6 +776,9 @@ export function ProviderCliUpdateRow({
             </Button>
             <Button
               type="button"
+              disabled={
+                !hostAvailable || viewOnly || isUnsupportedMethod || autoUpdateMutation.isPending
+              }
               data-testid={`provider-cli-auto-consent-confirm-${providerId}`}
               onClick={handleConfirmAutoEnable}
             >

@@ -1222,22 +1222,19 @@ impl Render for InboxPane {
                     .flex()
                     .items_center()
                     .gap(px(space::S2U))
-                    .when(
-                        self.view_mode == InboxViewMode::Sift && actionable > 0,
-                        |d| {
-                            d.child(
-                                div()
-                                    .text_size(px(type_scale::XS2))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(action_bg)
-                                    .child(lang_format!(
-                                        self.display_lang,
-                                        "대기 {actionable}건",
-                                        "{actionable} pending"
-                                    )),
-                            )
-                        },
-                    )
+                    .when(self.view_mode == InboxViewMode::Sift && actionable > 0, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(action_bg)
+                                .child(lang_format!(
+                                    self.display_lang,
+                                    "대기 {actionable}건",
+                                    "{actionable} pending"
+                                )),
+                        )
+                    })
                     .child(
                         div()
                             .id("inbox-refresh-btn")
@@ -1501,12 +1498,16 @@ impl Render for InboxPane {
                     .child(crate::ui_components::render_block_scroll_viewport(
                         "inbox-items-list",
                         &self.scroll_handle,
-                        div().w_full().flex().justify_center().child(
-                            div()
-                                .w_full()
-                                .max_w(px(crate::theme::thread_layout::READING_MAX_WIDTH_PX))
-                                .child(queue_col),
-                        ),
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(crate::theme::thread_layout::READING_MAX_WIDTH_PX))
+                                    .child(queue_col),
+                            ),
                     )),
             );
         }
@@ -1640,12 +1641,16 @@ fn render_sent_items_view(
         .child(crate::ui_components::render_block_scroll_viewport(
             "inbox-sent-list",
             &pane.scroll_handle,
-            div().w_full().flex().justify_center().child(
-                div()
-                    .w_full()
-                    .max_w(px(crate::theme::thread_layout::READING_MAX_WIDTH_PX))
-                    .child(col),
-            ),
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(crate::theme::thread_layout::READING_MAX_WIDTH_PX))
+                        .child(col),
+                ),
         ))
 }
 

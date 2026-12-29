@@ -112,9 +112,10 @@ export function WebUpdateCard({
   };
 
   const handleCheckUpdates = async () => {
-    if (isQueryFetching) return;
+    if (!hostOnline || viewOnly || isDisabled || isQueryFetching) return;
     const token = coordinatorRef.current.start();
     if (token === null) return;
+    const requestHostKey = hostKey;
     setIsChecking(true);
     clearFailure();
     focusStatusBody();
@@ -122,6 +123,10 @@ export function WebUpdateCard({
       await queryClient.cancelQueries({ queryKey: updatesKey });
       const next: UpdateStatus = await client.getUpdates({ refresh: true });
       if (!coordinatorRef.current.finish(token)) return;
+      if ((useConnectionStore.getState().hostInstanceId ?? "local") !== requestHostKey) {
+        setIsChecking(false);
+        return;
+      }
       queryClient.setQueryData(updatesKey, next);
       if (!next.error && next.latest !== null && isStrictSemver(next.latest)) {
         recordSuccess({
@@ -133,6 +138,10 @@ export function WebUpdateCard({
       setIsChecking(false);
     } catch (error) {
       if (!coordinatorRef.current.finish(token)) return;
+      if ((useConnectionStore.getState().hostInstanceId ?? "local") !== requestHostKey) {
+        setIsChecking(false);
+        return;
+      }
       recordFailure(
         error instanceof Error ? error.message : String(error),
         status?.checkedAt ?? null,
@@ -159,7 +168,7 @@ export function WebUpdateCard({
     evaluation.phase !== "checking" &&
     evaluation.phase !== "offline" &&
     !queryErrorMessage &&
-    !checkFailure;
+    !effectiveCheckFailure;
   const phase = notConfigured ? "not-configured" : evaluation.phase;
   const isAvailable = phase === "available";
   const isCurrent = phase === "current";

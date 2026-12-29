@@ -269,6 +269,11 @@ public final class AppRouter {
         self[keyPath: selectedPath].last?.isSettings == true
     }
 
+    var isViewingSettingsOrUpdates: Bool {
+        guard let last = self[keyPath: selectedPath].last else { return false }
+        return last.isSettings || last == .appUpdates
+    }
+
     func closeSettings() {
         guard isShowingSettings else { return }
         var path = self[keyPath: selectedPath]

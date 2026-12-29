@@ -2372,10 +2372,7 @@ async fn assert_settings_layout(
     let search_focused = window
         .update(cx, |_, w, cx| {
             app.read_with(cx, |app, cx| {
-                app.settings_search_input
-                    .read(cx)
-                    .focus_handle
-                    .is_focused(w)
+                app.settings_search_input.read(cx).focus_handle.is_focused(w)
             })
         })
         .unwrap_or(false);
@@ -2387,10 +2384,7 @@ async fn assert_settings_layout(
     })
     .expect("check inline settings search focus");
     app.update(cx, |app, cx| {
-        app.choose_settings_page(
-            crate::SettingsPage::Native(crate::settings_pane::SettingsTab::General),
-            cx,
-        );
+        app.choose_settings_page(crate::SettingsPage::Native(crate::settings_pane::SettingsTab::General), cx);
     })
     .expect("open general detail on narrow viewport");
     settle_and_draw(cx, window).await;

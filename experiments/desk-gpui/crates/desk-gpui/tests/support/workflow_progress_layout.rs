@@ -227,9 +227,7 @@ fn new_draft_completion_preserves_next_composer(cx: &mut App) {
         assert!(
             pane.finish_send(
                 blocked.id,
-                Err(thread_pane::chat_send::SendFailure::Rejected(
-                    "blocked".into()
-                )),
+                Err(thread_pane::chat_send::SendFailure::Rejected("blocked".into())),
                 cx
             )
             .is_some()

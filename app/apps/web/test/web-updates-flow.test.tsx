@@ -427,4 +427,48 @@ describe("strict SemVer validation, release URL sanitization, and offline paused
     useUpdateNoticeStore.getState().clearItemDeferral("cli:claude");
     expect(useUpdateNoticeStore.getState().deferredByItem["cli:claude"]).toBeUndefined();
   });
+
+  it("persists deferrals per host and account scope without leaking across hosts, accounts, or unauthorized state", () => {
+    act(() => {
+      useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a", accountScope: "acct-a" });
+      useUpdateNoticeStore.getState().deferItem("host-a|cli:claude", "1.1.0");
+      useUpdateNoticeStore.getState().deferVersion("0.7.15");
+    });
+
+    act(() => {
+      useUpdateNoticeStore.setState({
+        activeHostKey: null,
+        activeStorageKey: null,
+        deferredVersion: null,
+        deferredByItem: {},
+      });
+      useUpdateNoticeStore.getState().ensureHost("host-a");
+    });
+    expect(useUpdateNoticeStore.getState().deferredByItem["host-a|cli:claude"]).toBe("1.1.0");
+    expect(useUpdateNoticeStore.getState().deferredVersion).toBe("0.7.15");
+
+    act(() => {
+      useConnectionStore.setState({ hostInstanceId: "host-b" });
+    });
+    expect(useUpdateNoticeStore.getState().deferredByItem["host-a|cli:claude"]).toBeUndefined();
+    expect(useUpdateNoticeStore.getState().deferredVersion).toBeNull();
+
+    act(() => {
+      useConnectionStore.setState({ hostInstanceId: "host-a", accountScope: "acct-b" });
+    });
+    expect(useUpdateNoticeStore.getState().deferredByItem["host-a|cli:claude"]).toBeUndefined();
+    expect(useUpdateNoticeStore.getState().deferredVersion).toBeNull();
+
+    act(() => {
+      useConnectionStore.setState({ auth: "unauthorized" });
+    });
+    expect(useUpdateNoticeStore.getState().deferredByItem).toEqual({});
+    expect(useUpdateNoticeStore.getState().deferredVersion).toBeNull();
+
+    act(() => {
+      useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a", accountScope: "acct-a" });
+    });
+    expect(useUpdateNoticeStore.getState().deferredByItem["host-a|cli:claude"]).toBe("1.1.0");
+    expect(useUpdateNoticeStore.getState().deferredVersion).toBe("0.7.15");
+  });
 });

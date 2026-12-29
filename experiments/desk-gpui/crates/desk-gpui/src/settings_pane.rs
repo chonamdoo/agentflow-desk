@@ -1359,6 +1359,7 @@ pub struct SettingsPane {
     pub updates: Option<UpdateStatusResponse>,
     pub update_notes: Option<UpdateNotesResponse>,
     pub app_update: crate::app_updates::MacAppUpdateState,
+    pub pending_updates_recheck: bool,
     pub deferred_cli_versions: std::collections::BTreeMap<String, String>,
     pub app_update_layout_probe: Option<crate::app_updates::AppUpdateLayoutProbe>,
     pub render_inline_guide_modal: bool,
@@ -1442,6 +1443,7 @@ impl SettingsPane {
             updates: None,
             update_notes: None,
             app_update: crate::app_updates::MacAppUpdateState::detect_on_launch(),
+            pending_updates_recheck: false,
             deferred_cli_versions: std::collections::BTreeMap::new(),
             app_update_layout_probe: None,
             render_inline_guide_modal: true,
@@ -2324,6 +2326,14 @@ impl SettingsPane {
         true
     }
 
+    pub fn request_settled_updates_recheck(&mut self, cx: &mut Context<Self>) {
+        if self.app_update.checking {
+            self.pending_updates_recheck = true;
+            return;
+        }
+        let _ = self.trigger_app_update_check(false, cx);
+    }
+
     pub fn apply_app_update_status(
         &mut self,
         generation: u64,
@@ -2347,6 +2357,9 @@ impl SettingsPane {
             }
         }
         self.notify_sidebar_update_notice();
+        if std::mem::take(&mut self.pending_updates_recheck) {
+            let _ = self.trigger_app_update_check(false, cx);
+        }
         cx.notify();
     }
 
@@ -2363,6 +2376,7 @@ impl SettingsPane {
         self.capabilities = None;
         self.updates = None;
         self.update_notes = None;
+        self.pending_updates_recheck = false;
         self.deferred_cli_versions.clear();
         self.app_update
             .reset_for_connection(self.app_update.connection_generation.wrapping_add(1));

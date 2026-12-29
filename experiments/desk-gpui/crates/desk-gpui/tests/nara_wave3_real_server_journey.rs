@@ -2331,11 +2331,7 @@ async fn verify_settings_overlay_journey(
             app.read_with(cx, |app, cx| {
                 app.settings_open
                     && app.center_mode == initial_mode
-                    && app
-                        .settings_search_input
-                        .read(cx)
-                        .focus_handle
-                        .is_focused(w)
+                    && app.settings_search_input.read(cx).focus_handle.is_focused(w)
             })
         })
         .expect("check settings search focus");
@@ -2375,22 +2371,8 @@ async fn verify_settings_overlay_journey(
         .expect("draw resized settings overlay");
         let mut seen_handles: Vec<gpui::FocusHandle> = Vec::new();
         for spec in [
-            "tab",
-            "tab",
-            "tab",
-            "tab",
-            "tab",
-            "tab",
-            "tab",
-            "tab",
-            "shift-tab",
-            "shift-tab",
-            "shift-tab",
-            "shift-tab",
-            "shift-tab",
-            "shift-tab",
-            "shift-tab",
-            "shift-tab",
+            "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "shift-tab", "shift-tab",
+            "shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab",
         ] {
             dispatch_key(cx, spec);
             let (trapped, handle, single_col) = cx
@@ -2530,11 +2512,7 @@ async fn verify_settings_overlay_journey(
         .update_window(window, |_, w, cx| {
             app.read_with(cx, |app, cx| {
                 app.settings_open
-                    && app
-                        .settings_search_input
-                        .read(cx)
-                        .focus_handle
-                        .is_focused(w)
+                    && app.settings_search_input.read(cx).focus_handle.is_focused(w)
             })
         })
         .expect("check Cmd+F focuses settings search");
@@ -2593,10 +2571,7 @@ async fn verify_settings_overlay_journey(
         app.show_mobile_pairing_modal = true;
         app.pending_mobile_pairing_focus = true;
         let opt_in_clean = !app.mobile_pairing_view.read(cx).pending_tailscale_opt_in;
-        assert!(
-            opt_in_clean,
-            "reopening mobile pairing must start without pending opt-in"
-        );
+        assert!(opt_in_clean, "reopening mobile pairing must start without pending opt-in");
         app.handle_backend_msg(
             crate::backend::BackendMsg::CloseMobilePairing,
             &app.session_slot.clone(),
@@ -2610,28 +2585,15 @@ async fn verify_settings_overlay_journey(
         assert!(!app.settings_open);
         assert!(app.usage_overlay.open);
         app.close_usage_overlay(cx);
-        app.open_settings_overlay(
-            Some(crate::SettingsPage::Native(
-                crate::settings_pane::SettingsTab::General,
-            )),
-            cx,
-        );
+        app.open_settings_overlay(Some(crate::SettingsPage::Native(crate::settings_pane::SettingsTab::General)), cx);
         assert!(app.settings_open);
         app.select_session_inner(session_id.to_string(), true, None, cx);
-        assert!(
-            !app.settings_open,
-            "select_session_inner must dismiss settings overlay"
-        );
+        assert!(!app.settings_open, "select_session_inner must dismiss settings overlay");
     })
     .expect("verify usage overlay and session jump dismiss settings");
 
     app.update(cx, |app, cx| {
-        app.open_settings_overlay(
-            Some(crate::SettingsPage::Native(
-                crate::settings_pane::SettingsTab::Models,
-            )),
-            cx,
-        );
+        app.open_settings_overlay(Some(crate::SettingsPage::Native(crate::settings_pane::SettingsTab::Models)), cx);
         app.open_subscription = Some(crate::subscription_rail::Selection::All);
     })
     .expect("open subscription popup inside models settings");

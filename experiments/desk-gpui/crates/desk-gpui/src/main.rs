@@ -20316,22 +20316,39 @@ impl DeskApp {
                 clear_error,
                 ..
             } => {
+                let is_still_updating = matches!(
+                    &result,
+                    Ok(status) if status.state == desk_protocol::ProviderCliUpdateState::Updating
+                );
+                if self.provider_accounts_state.cli_update_pending_confirm.as_deref()
+                    == Some(provider_id.as_str())
+                {
+                    self.provider_accounts_state.cli_update_pending_confirm = None;
+                }
                 self.provider_accounts_state.apply_cli_update_loaded(
                     provider_id,
                     result,
                     clear_error,
                 );
-                self.provider_accounts_state.cli_update_pending_confirm = None;
-                self.settings_pane.update(cx, |pane, cx| {
-                    let _ = pane.trigger_app_update_check(false, cx);
-                });
+                if !is_still_updating {
+                    self.settings_pane.update(cx, |pane, cx| {
+                        pane.request_settled_updates_recheck(cx);
+                    });
+                }
                 cx.notify();
             }
             BackendMsg::ProviderCliAutoUpdateSaving { provider_id, .. } => {
+                if self
+                    .provider_accounts_state
+                    .cli_auto_update_pending_consent
+                    .as_deref()
+                    == Some(provider_id.as_str())
+                {
+                    self.provider_accounts_state.cli_auto_update_pending_consent = None;
+                }
                 self.provider_accounts_state
                     .cli_auto_update_saving
                     .insert(provider_id);
-                self.provider_accounts_state.cli_auto_update_pending_consent = None;
                 cx.notify();
             }
             BackendMsg::ProviderCliAutoUpdateSaved {
@@ -20342,7 +20359,14 @@ impl DeskApp {
                 self.provider_accounts_state
                     .cli_auto_update_saving
                     .remove(&provider_id);
-                self.provider_accounts_state.cli_auto_update_pending_consent = None;
+                if self
+                    .provider_accounts_state
+                    .cli_auto_update_pending_consent
+                    .as_deref()
+                    == Some(provider_id.as_str())
+                {
+                    self.provider_accounts_state.cli_auto_update_pending_consent = None;
+                }
                 match result {
                     Ok(outcome) => {
                         self.provider_accounts_state
