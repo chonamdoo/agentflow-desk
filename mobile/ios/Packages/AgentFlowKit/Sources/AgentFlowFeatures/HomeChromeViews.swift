@@ -5,22 +5,29 @@ import SwiftUI
 
 struct WorkspaceMenuButton: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraLayoutTier) private var layoutTier
     let hasAttentionDot: Bool
     let estopActive: Bool
     let onOpenDrawer: () -> Void
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let isPhone = layoutTier == .phone
+        let barWidth: CGFloat = isPhone ? AgentFlowComponentSize.iconLg : 18
         Button(action: onOpenDrawer) {
             ZStack(alignment: .topTrailing) {
                 VStack(spacing: AgentFlowSpace.u1_5) {
                     Capsule(style: .continuous)
                         .fill(palette.fg)
-                        .frame(width: 18, height: 1.75)
+                        .frame(width: barWidth, height: 1.75)
                     Capsule(style: .continuous)
                         .fill(palette.fg)
-                        .frame(width: 18, height: 1.75)
+                        .frame(width: barWidth, height: 1.75)
                 }
+                .frame(
+                    width: isPhone ? AgentFlowComponentSize.iconLg : nil,
+                    height: isPhone ? AgentFlowComponentSize.iconLg : nil
+                )
                 .accessibilityHidden(true)
                 .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
                 .contentShape(Rectangle())

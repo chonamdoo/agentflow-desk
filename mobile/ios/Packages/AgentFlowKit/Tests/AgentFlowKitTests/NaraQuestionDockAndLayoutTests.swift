@@ -737,6 +737,7 @@ final class NaraQuestionDockAndLayoutTests: XCTestCase {
             let tf = try XCTUnwrap(screen.frame("session-question-text-q2"), "w=\(w) h=\(h)")
             let send = try XCTUnwrap(screen.frame("session-question-send"), "w=\(w) h=\(h)")
             XCTAssertGreaterThanOrEqual(tf.width, 180, "w=\(w) h=\(h) textfield crushed")
+            XCTAssertGreaterThanOrEqual(tf.height, AgentFlowComponentSize.controlMd, "w=\(w) h=\(h) textfield touch height")
             XCTAssertGreaterThanOrEqual(send.width, 95, "w=\(w) h=\(h)")
         }
 
@@ -811,6 +812,85 @@ final class NaraQuestionDockAndLayoutTests: XCTestCase {
         )
         XCTAssertTrue(observedComposerUpdates.isEmpty)
         XCTAssertNotNil(interactive.element("project-composer-field"))
+    }
+
+    func testLightPhoneQuestionInputWellStylePreservesDarkAndDesktop() {
+        let light = AgentFlowPalette.light
+        let dark = AgentFlowPalette.dark
+
+        let lightPhoneResting = NaraQuestionInputWellStyle.resolve(
+            palette: light,
+            colorScheme: .light,
+            isPhone: true,
+            isEditable: true,
+            isFocused: false
+        )
+        XCTAssertEqual(lightPhoneResting.fill, light.bg)
+        XCTAssertEqual(lightPhoneResting.border, light.line2)
+        XCTAssertEqual(lightPhoneResting.borderWidth, AgentFlowBorder.hairline)
+        XCTAssertEqual(lightPhoneResting.promptColor, light.fg4)
+
+        let lightPhoneFocused = NaraQuestionInputWellStyle.resolve(
+            palette: light,
+            colorScheme: .light,
+            isPhone: true,
+            isEditable: true,
+            isFocused: true
+        )
+        XCTAssertEqual(lightPhoneFocused.fill, light.bg)
+        XCTAssertEqual(lightPhoneFocused.border, light.ring)
+        XCTAssertEqual(lightPhoneFocused.borderWidth, AgentFlowBorder.focus)
+        XCTAssertEqual(lightPhoneFocused.promptColor, light.fg4)
+
+        let lightPhoneDisabled = NaraQuestionInputWellStyle.resolve(
+            palette: light,
+            colorScheme: .light,
+            isPhone: true,
+            isEditable: false,
+            isFocused: false
+        )
+        XCTAssertEqual(lightPhoneDisabled.fill, light.bg)
+        XCTAssertEqual(lightPhoneDisabled.border, light.line)
+        XCTAssertEqual(lightPhoneDisabled.borderWidth, AgentFlowBorder.hairline)
+        XCTAssertEqual(lightPhoneDisabled.promptColor, light.fg4)
+
+        for focused in [false, true] {
+            let darkPhone = NaraQuestionInputWellStyle.resolve(
+                palette: dark,
+                colorScheme: .dark,
+                isPhone: true,
+                isEditable: true,
+                isFocused: focused
+            )
+            XCTAssertEqual(darkPhone.fill, dark.sunk)
+            XCTAssertNil(darkPhone.border)
+            XCTAssertEqual(darkPhone.borderWidth, 0)
+            XCTAssertNil(darkPhone.promptColor)
+
+            let lightDesktop = NaraQuestionInputWellStyle.resolve(
+                palette: light,
+                colorScheme: .light,
+                isPhone: false,
+                isEditable: true,
+                isFocused: focused
+            )
+            XCTAssertEqual(lightDesktop.fill, light.bg)
+            XCTAssertNil(lightDesktop.border)
+            XCTAssertEqual(lightDesktop.borderWidth, 0)
+            XCTAssertNil(lightDesktop.promptColor)
+
+            let darkDesktop = NaraQuestionInputWellStyle.resolve(
+                palette: dark,
+                colorScheme: .dark,
+                isPhone: false,
+                isEditable: true,
+                isFocused: focused
+            )
+            XCTAssertEqual(darkDesktop.fill, dark.sunk)
+            XCTAssertNil(darkDesktop.border)
+            XCTAssertEqual(darkDesktop.borderWidth, 0)
+            XCTAssertNil(darkDesktop.promptColor)
+        }
     }
     #endif
 }
