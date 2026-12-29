@@ -351,6 +351,16 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub fn clear_account_state(
+                self,
+                data_dir: &Path,
+                account_id: &str,
+            ) {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.clear_account_state(data_dir, account_id)),+
+                }
+            }
+
             pub fn login_command_payload(
                 self,
                 account_id: &str,
@@ -1251,6 +1261,7 @@ pub struct SetupSpec {
     pub install: InstallHint,
     pub login_command: &'static str,
     pub login_args: &'static [&'static str],
+    pub local_login_interaction: Option<af_protocol::provider_login::ProviderLoginInteraction>,
     pub remote_login_args: &'static [&'static str],
     pub remote_login_interaction: Option<af_protocol::provider_login::ProviderLoginInteraction>,
     pub login_verification: LoginVerification,
@@ -1735,6 +1746,39 @@ pub fn account_capabilities_for_provider_id(raw_id: &str) -> ProviderAccountCapa
     SupportedProvider::from_id(raw_id)
         .map(SupportedProvider::account_capabilities)
         .unwrap_or(ProviderAccountCapabilities::DEFAULT_DISABLED)
+}
+
+/// Verifies descriptor invariants shared by current and future multi-account adapters.
+pub fn validate_account_descriptor_invariants(
+    desc: &ProviderDescriptor,
+    caps: ProviderAccountCapabilities,
+) -> Result<(), &'static str> {
+    if desc.setup.login_verification == LoginVerification::NotRequired {
+        if !desc.setup.login_command.is_empty() || !desc.setup.login_args.is_empty() {
+            return Err("login_not_required_must_have_empty_login_command");
+        }
+        if caps.official_login {
+            return Err("login_not_required_cannot_enable_official_login");
+        }
+    }
+    if caps.supports_multi_account() {
+        if desc.setup.login_verification == LoginVerification::NotRequired {
+            return Err("multi_account_requires_login_verification");
+        }
+        if desc.setup.login_command.is_empty() || desc.setup.login_args.is_empty() {
+            return Err("multi_account_requires_login_command");
+        }
+        if desc.account_env.profile_dir.env_var_name().is_empty() {
+            return Err("multi_account_requires_profile_dir_env");
+        }
+    }
+    if caps.individual_logout && !caps.isolated_multi_profile {
+        return Err("individual_logout_requires_isolated_multi_profile");
+    }
+    if caps.concurrent_multi_account && !caps.supports_multi_account() {
+        return Err("concurrent_multi_account_requires_multi_account_caps");
+    }
+    Ok(())
 }
 
 pub fn build_default_login_command_payload(
@@ -2289,6 +2333,8 @@ pub trait ProviderAdapter:
         _auth_generation: i64,
     ) {
     }
+
+    fn clear_account_state(&self, _data_dir: &Path, _account_id: &str) {}
 
     fn build_login_command_payload(
         &self,
@@ -4138,6 +4184,7 @@ pub(crate) mod tests {
                     },
                     login_command: "next-cli login",
                     login_args: &["login"],
+                    local_login_interaction: None,
                     remote_login_args: &[],
                     remote_login_interaction: None,
                     login_verification: LoginVerification::DeferredToSession,
@@ -4224,6 +4271,7 @@ pub(crate) mod tests {
                     },
                     login_command: "next-cli login",
                     login_args: &["login"],
+                    local_login_interaction: None,
                     remote_login_args: &[],
                     remote_login_interaction: None,
                     login_verification: LoginVerification::DeferredToSession,
@@ -4310,6 +4358,46 @@ pub(crate) mod tests {
         assert_eq!(
             crate::account_auth_runtime::AccountFailureClass::parse("unknown_class"),
             None
+        );
+
+        for provider in SupportedProvider::ALL {
+            assert_eq!(
+                validate_account_descriptor_invariants(
+                    provider.descriptor(),
+                    provider.account_capabilities()
+                ),
+                Ok(()),
+                "descriptor invariants for {}",
+                provider.id()
+            );
+        }
+        assert_eq!(
+            validate_account_descriptor_invariants(
+                &<FourthMultiAdapter as ProviderAdapter>::DESCRIPTOR,
+                <FourthMultiAdapter as ProviderAdapter>::ACCOUNT_CAPABILITIES
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_account_descriptor_invariants(
+                &<FourthDisabledAdapter as ProviderAdapter>::DESCRIPTOR,
+                ProviderAccountCapabilities {
+                    isolated_multi_profile: false,
+                    individual_logout: true,
+                    ..ProviderAccountCapabilities::DEFAULT_DISABLED
+                }
+            ),
+            Err("individual_logout_requires_isolated_multi_profile")
+        );
+        assert_eq!(
+            validate_account_descriptor_invariants(
+                &<FourthDisabledAdapter as ProviderAdapter>::DESCRIPTOR,
+                ProviderAccountCapabilities {
+                    concurrent_multi_account: true,
+                    ..ProviderAccountCapabilities::DEFAULT_DISABLED
+                }
+            ),
+            Err("concurrent_multi_account_requires_multi_account_caps")
         );
     }
 

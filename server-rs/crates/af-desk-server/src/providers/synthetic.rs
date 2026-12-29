@@ -131,6 +131,9 @@ impl ProviderAdapter for SyntheticAdapter {
             },
             login_command: "synthetic-cli login",
             login_args: &["login"],
+            local_login_interaction: Some(
+                af_protocol::provider_login::ProviderLoginInteraction::HostBrowser,
+            ),
             remote_login_args: &[],
             remote_login_interaction: None,
             login_verification: LoginVerification::DeferredToSession,
@@ -399,6 +402,7 @@ impl ProviderAdapter for SyntheticLocalAdapter {
             },
             login_command: "",
             login_args: &[],
+            local_login_interaction: None,
             remote_login_args: &[],
             remote_login_interaction: None,
             login_verification: LoginVerification::NotRequired,

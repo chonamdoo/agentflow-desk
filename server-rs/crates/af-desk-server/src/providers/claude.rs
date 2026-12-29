@@ -1230,6 +1230,9 @@ impl ProviderAdapter for ClaudeAdapter {
             },
             login_command: super::claude_auth::CLAUDE_OFFICIAL_LOGIN_COMMAND,
             login_args: super::claude_auth::CLAUDE_OFFICIAL_LOGIN_ARGS,
+            local_login_interaction: Some(
+                af_protocol::provider_login::ProviderLoginInteraction::HostBrowser,
+            ),
             remote_login_args: super::claude_auth::CLAUDE_REMOTE_LOGIN_ARGS,
             remote_login_interaction: Some(
                 af_protocol::provider_login::ProviderLoginInteraction::HostBrowser,
@@ -1562,6 +1565,10 @@ impl ProviderAdapter for ClaudeAdapter {
             account_id,
             Some(auth_generation),
         );
+    }
+
+    fn clear_account_state(&self, data_dir: &Path, account_id: &str) {
+        super::claude_auth::remove_claude_auth_record(data_dir, account_id);
     }
 
     fn build_login_command_payload(

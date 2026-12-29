@@ -390,6 +390,22 @@ pub async fn handle(
                 {
                     return Some(profile_dir_error_response(err, ctx));
                 }
+                if body.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir") {
+                    let existing_accounts = run_db(ctx.db, |db| db.list_provider_accounts())
+                        .await
+                        .unwrap_or_default();
+                    if let Some(conflict_msg) =
+                        check_profile_dir_conflict(ctx.data_dir, &existing_accounts, &body, None)
+                    {
+                        return Some(json_error_opts(
+                            StatusCode::CONFLICT,
+                            "profile_dir_conflict",
+                            &conflict_msg,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                }
                 let res = run_db(ctx.db, move |db| db.create_provider_account(&body)).await;
                 Some(match res {
                     Ok(acc) => {
@@ -1061,7 +1077,11 @@ pub async fn handle(
                         return Some(match res {
                             Ok(acc) => {
                                 if invalidate_probe {
-                                    remove_probe_entry(ctx.data_dir, &patch_id);
+                                    let prov = acc
+                                        .get("providerKind")
+                                        .and_then(Value::as_str)
+                                        .and_then(|raw| SupportedProvider::from_id(raw).ok());
+                                    remove_probe_entry_for_provider(ctx.data_dir, &patch_id, prov);
                                 }
                                 let status_ctx =
                                     load_account_status_context_with_secrets(ctx, updated_secrets)
@@ -1087,7 +1107,11 @@ pub async fn handle(
                     return Some(match res {
                         Ok(acc) => {
                             if invalidate_probe {
-                                remove_probe_entry(ctx.data_dir, &patch_id);
+                                let prov = acc
+                                    .get("providerKind")
+                                    .and_then(Value::as_str)
+                                    .and_then(|raw| SupportedProvider::from_id(raw).ok());
+                                remove_probe_entry_for_provider(ctx.data_dir, &patch_id, prov);
                             }
                             let status_ctx = load_account_status_context(ctx).await;
                             let wrapped = wrap_provider_account_with_status(acc, &status_ctx);
@@ -1232,6 +1256,7 @@ pub async fn handle(
                         .and_then(Value::as_str)
                         .unwrap_or("unknown")
                         .to_string();
+                    let delete_provider = SupportedProvider::from_id(&prov_kind).ok();
                     let audit_actor = ctx.actor.to_string();
                     let audit_device_id = resolve_mobile_device_session_id(ctx);
                     let res = run_db(ctx.db, move |db| {
@@ -1306,9 +1331,11 @@ pub async fn handle(
                                 .auth_checks
                                 .invalidate_account(&delete_id, next_gen);
                             ctx.state.usage_cache.invalidate_account(&delete_id);
-                            remove_probe_entry(ctx.data_dir, &delete_id);
-                            crate::providers::codex_auth::global_codex_coordinator()
-                                .clear_account_state(ctx.data_dir, &delete_id);
+                            remove_probe_entry_for_provider(
+                                ctx.data_dir,
+                                &delete_id,
+                                delete_provider,
+                            );
                             json_response_opts(
                                 StatusCode::OK,
                                 &json!({ "ok": true }),
@@ -1321,9 +1348,11 @@ pub async fn handle(
                                 .auth_checks
                                 .invalidate_account(&delete_id, next_gen);
                             ctx.state.usage_cache.invalidate_account(&delete_id);
-                            remove_probe_entry(ctx.data_dir, &delete_id);
-                            crate::providers::codex_auth::global_codex_coordinator()
-                                .clear_account_state(ctx.data_dir, &delete_id);
+                            remove_probe_entry_for_provider(
+                                ctx.data_dir,
+                                &delete_id,
+                                delete_provider,
+                            );
                             json_response_opts(
                                 StatusCode::OK,
                                 &json!({ "ok": true }),
@@ -1702,6 +1731,7 @@ pub async fn handle(
                                             crate::account_auth_runtime::AuthCommitOutcome::Committed(_)
                                                 | crate::account_auth_runtime::AuthCommitOutcome::RejectedOrgMismatch { .. }
                                                 | crate::account_auth_runtime::AuthCommitOutcome::RejectedAccountMismatch { .. }
+                                                | crate::account_auth_runtime::AuthCommitOutcome::RejectedDuplicateIdentity { .. }
                                         );
                                     let ok = persist_checked_probe_outcome(
                                         ctx,
@@ -3507,6 +3537,14 @@ fn clear_probe_bound_identity(data_dir: &Path, account_id: &str, auth_generation
 }
 
 fn remove_probe_entry(data_dir: &Path, account_id: &str) {
+    remove_probe_entry_for_provider(data_dir, account_id, None);
+}
+
+fn remove_probe_entry_for_provider(
+    data_dir: &Path,
+    account_id: &str,
+    provider: Option<SupportedProvider>,
+) {
     let _guard = PROBE_CACHE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
@@ -3517,7 +3555,9 @@ fn remove_probe_entry(data_dir: &Path, account_id: &str) {
     {
         let _ = write_private_json_file(data_dir, PROBE_CACHE_FILE_NAME, &encoded);
     }
-    crate::providers::claude_auth::remove_claude_auth_record(data_dir, account_id);
+    if let Some(p) = provider {
+        p.clear_account_state(data_dir, account_id);
+    }
 }
 
 async fn probe_subscription_cli_account(
@@ -4601,6 +4641,98 @@ fn pin_persisted_identity_if_present_parts(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbePersistOutcome {
+    Verified,
+    NotVerified,
+    DuplicateIdentity,
+}
+
+const DUPLICATE_IDENTITY_MESSAGE: &str =
+    "This verified identity is already registered under another account.";
+
+fn commit_probe_snapshot_checking_duplicate(
+    data_dir: &Path,
+    existing_accounts: &[Value],
+    account_id: &str,
+    provider_kind: &str,
+    prev_bound_sub: Option<&str>,
+    prev_bound_org: Option<&str>,
+    snap: &mut AccountProbeSnapshot,
+) -> Option<crate::account_auth_runtime::DuplicateAccountIdentity> {
+    let _guard = PROBE_CACHE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let mut map = read_probes_map(data_dir);
+    if let Some(existing) = map.get(account_id)
+        && let (Some(existing_gen), Some(incoming_gen)) =
+            (existing.auth_generation, snap.auth_generation)
+        && incoming_gen < existing_gen
+    {
+        return None;
+    }
+    let cand_sub = snap
+        .identity_subject
+        .as_deref()
+        .or(snap.account_email.as_deref());
+    let cand_org = snap.identity_org.as_deref();
+    let claims: Vec<crate::account_auth_runtime::AccountIdentityClaim<'_>> = existing_accounts
+        .iter()
+        .filter(|acc| acc["archivedAt"].is_null())
+        .filter_map(|acc| {
+            let other_id = acc.get("id").and_then(Value::as_str)?;
+            let other_kind = acc.get("providerKind").and_then(Value::as_str)?;
+            let other_probe = map.get(other_id)?;
+            let verified_probe = other_probe.effective_verification_state() == "verified";
+            let subject = other_probe.bound_subject.as_deref().or_else(|| {
+                verified_probe
+                    .then(|| {
+                        other_probe
+                            .identity_subject
+                            .as_deref()
+                            .or(other_probe.account_email.as_deref())
+                    })
+                    .flatten()
+            });
+            let org = other_probe.bound_org.as_deref().or_else(|| {
+                verified_probe
+                    .then_some(other_probe.identity_org.as_deref())
+                    .flatten()
+            });
+            Some(crate::account_auth_runtime::AccountIdentityClaim {
+                account_id: other_id,
+                provider_kind: other_kind,
+                subject,
+                org,
+            })
+        })
+        .collect();
+    let dup = crate::account_auth_runtime::find_duplicate_account_identity(
+        &claims,
+        account_id,
+        provider_kind,
+        cand_sub,
+        cand_org,
+    );
+    if dup.is_some() {
+        snap.auth_state = "error".to_string();
+        snap.verification_state = Some("unverified".to_string());
+        snap.failure_class = Some("account_org_mismatch".to_string());
+        snap.error_message = Some(DUPLICATE_IDENTITY_MESSAGE.to_string());
+        snap.account_email = None;
+        snap.identity_subject = None;
+        snap.identity_org = None;
+        snap.bound_subject = prev_bound_sub.map(ToString::to_string);
+        snap.bound_org = prev_bound_org.map(ToString::to_string);
+    }
+    map.insert(account_id.to_string(), snap.clone());
+    if let Ok(encoded) = serde_json::to_vec_pretty(&map) {
+        let _ = write_private_json_file(data_dir, PROBE_CACHE_FILE_NAME, &encoded);
+    }
+    dup
+}
+
 async fn persist_checked_probe_outcome(
     ctx: &Batch2Context<'_>,
     account_id: &str,
@@ -4608,16 +4740,19 @@ async fn persist_checked_probe_outcome(
     outcome: crate::account_auth_runtime::AuthCommitOutcome,
     local_snapshot: Option<AccountProbeSnapshot>,
 ) -> bool {
-    persist_checked_probe_outcome_parts(
-        ctx.db,
-        ctx.state,
-        ctx.data_dir,
-        account_id,
-        acc_gen,
-        outcome,
-        local_snapshot,
+    matches!(
+        persist_checked_probe_outcome_parts(
+            ctx.db,
+            ctx.state,
+            ctx.data_dir,
+            account_id,
+            acc_gen,
+            outcome,
+            local_snapshot,
+        )
+        .await,
+        ProbePersistOutcome::Verified
     )
-    .await
 }
 
 async fn persist_checked_probe_outcome_parts(
@@ -4628,31 +4763,38 @@ async fn persist_checked_probe_outcome_parts(
     acc_gen: i64,
     outcome: crate::account_auth_runtime::AuthCommitOutcome,
     local_snapshot: Option<AccountProbeSnapshot>,
-) -> bool {
+) -> ProbePersistOutcome {
     if account_id.is_empty() {
-        return matches!(
-            outcome,
+        return match outcome {
             crate::account_auth_runtime::AuthCommitOutcome::Committed(ref r)
                 if r.verification_state
-                    == crate::account_auth_runtime::AccountVerificationState::Verified
-        );
+                    == crate::account_auth_runtime::AccountVerificationState::Verified =>
+            {
+                ProbePersistOutcome::Verified
+            }
+            _ => ProbePersistOutcome::NotVerified,
+        };
     }
     let gid = account_id.to_string();
     let latest_account = run_db(db, move |db| db.get_provider_account(&gid))
         .await
         .ok();
     let Some(latest_acc) = latest_account.as_ref() else {
-        return false;
+        return ProbePersistOutcome::NotVerified;
     };
     if !latest_acc["archivedAt"].is_null() {
-        return false;
+        return ProbePersistOutcome::NotVerified;
     }
     let Some(latest_gen) = latest_acc.get("authGeneration").and_then(Value::as_i64) else {
-        return false;
+        return ProbePersistOutcome::NotVerified;
     };
     if latest_gen != acc_gen {
-        return false;
+        return ProbePersistOutcome::NotVerified;
     }
+    let provider_kind = latest_acc
+        .get("providerKind")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let prev = read_probes_map(data_dir)
         .remove(account_id)
         .filter(|p| p.auth_generation.is_none_or(|g| g >= acc_gen));
@@ -4661,26 +4803,53 @@ async fn persist_checked_probe_outcome_parts(
     match outcome {
         crate::account_auth_runtime::AuthCommitOutcome::Committed(res) => {
             let Some(mut snap) = local_snapshot else {
-                return res.verification_state
-                    == crate::account_auth_runtime::AccountVerificationState::Verified;
+                return if res.verification_state
+                    == crate::account_auth_runtime::AccountVerificationState::Verified
+                {
+                    ProbePersistOutcome::Verified
+                } else {
+                    ProbePersistOutcome::NotVerified
+                };
             };
             let backoff = state.auth_checks.backoff_state(account_id);
             snap.auth_generation = Some(snap.auth_generation.unwrap_or(acc_gen).max(acc_gen));
             snap.recheck_attempt = backoff.as_ref().map(|b| b.attempt);
             snap.next_retry_at = backoff.and_then(|b| b.next_retry_at);
             if snap.effective_verification_state() == "verified" {
+                let all_accounts = run_db(db, |db| db.list_provider_accounts())
+                    .await
+                    .unwrap_or_default();
                 snap.bound_subject = prev_bound_sub
+                    .clone()
                     .or_else(|| snap.identity_subject.clone())
                     .or_else(|| snap.account_email.clone());
-                snap.bound_org = prev_bound_org.or_else(|| snap.identity_org.clone());
+                snap.bound_org = prev_bound_org.clone().or_else(|| snap.identity_org.clone());
+                if commit_probe_snapshot_checking_duplicate(
+                    data_dir,
+                    &all_accounts,
+                    account_id,
+                    provider_kind,
+                    prev_bound_sub.as_deref(),
+                    prev_bound_org.as_deref(),
+                    &mut snap,
+                )
+                .is_some()
+                {
+                    return ProbePersistOutcome::DuplicateIdentity;
+                }
                 state.auth_checks.set_offline(account_id, false);
+                ProbePersistOutcome::Verified
             } else {
                 snap.bound_subject = prev_bound_sub;
                 snap.bound_org = prev_bound_org;
+                let ok = snap.probe_ok();
+                persist_probe_entry(data_dir, account_id, &snap);
+                if ok {
+                    ProbePersistOutcome::Verified
+                } else {
+                    ProbePersistOutcome::NotVerified
+                }
             }
-            let ok = snap.probe_ok();
-            persist_probe_entry(data_dir, account_id, &snap);
-            ok
         }
         crate::account_auth_runtime::AuthCommitOutcome::RejectedOrgMismatch {
             expected,
@@ -4691,7 +4860,7 @@ async fn persist_checked_probe_outcome_parts(
             observed,
         } => {
             if local_snapshot.is_none() {
-                return false;
+                return ProbePersistOutcome::NotVerified;
             }
             let effective_gen = local_snapshot
                 .as_ref()
@@ -4708,10 +4877,31 @@ async fn persist_checked_probe_outcome_parts(
             mismatch_snap.bound_subject = prev_bound_sub;
             mismatch_snap.bound_org = prev_bound_org;
             persist_probe_entry(data_dir, account_id, &mismatch_snap);
-            false
+            ProbePersistOutcome::NotVerified
+        }
+        crate::account_auth_runtime::AuthCommitOutcome::RejectedDuplicateIdentity { .. } => {
+            if local_snapshot.is_none() {
+                return ProbePersistOutcome::DuplicateIdentity;
+            }
+            let effective_gen = local_snapshot
+                .as_ref()
+                .and_then(|s| s.auth_generation)
+                .into_iter()
+                .chain(prev.as_ref().and_then(|p| p.auth_generation))
+                .fold(acc_gen, i64::max);
+            let mut dup_snap = AccountProbeSnapshot::error(DUPLICATE_IDENTITY_MESSAGE.to_string());
+            dup_snap.auth_generation = Some(effective_gen);
+            dup_snap.verification_state = Some("unverified".to_string());
+            dup_snap.failure_class = Some("account_org_mismatch".to_string());
+            dup_snap.bound_subject = prev_bound_sub;
+            dup_snap.bound_org = prev_bound_org;
+            persist_probe_entry(data_dir, account_id, &dup_snap);
+            ProbePersistOutcome::DuplicateIdentity
         }
         crate::account_auth_runtime::AuthCommitOutcome::Cancelled
-        | crate::account_auth_runtime::AuthCommitOutcome::RejectedStaleGeneration { .. } => false,
+        | crate::account_auth_runtime::AuthCommitOutcome::RejectedStaleGeneration { .. } => {
+            ProbePersistOutcome::NotVerified
+        }
     }
 }
 
@@ -5115,6 +5305,61 @@ fn reserved_account_id_rejection(
     ))
 }
 
+fn check_profile_dir_conflict(
+    data_dir: &Path,
+    existing_accounts: &[Value],
+    candidate_body: &Value,
+    exclude_account_id: Option<&str>,
+) -> Option<String> {
+    if candidate_body
+        .get("profileIsolation")
+        .and_then(Value::as_str)
+        != Some("isolated_dir")
+    {
+        return None;
+    }
+    let explicit_id = candidate_body
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let explicit_dir = candidate_body
+        .get("profileDir")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let effective_raw = match explicit_dir {
+        Some(dir) => dir.to_string(),
+        None => format!("profiles/{}", explicit_id?),
+    };
+    let (_, cand_components) =
+        resolve_isolated_profile_components(data_dir, &effective_raw).ok()?;
+    for existing in existing_accounts {
+        if !existing["archivedAt"].is_null() {
+            continue;
+        }
+        let other_id = existing.get("id").and_then(Value::as_str);
+        if exclude_account_id.is_some() && exclude_account_id == other_id {
+            continue;
+        }
+        if existing.get("profileIsolation").and_then(Value::as_str) != Some("isolated_dir") {
+            continue;
+        }
+        let Some(other_dir) = existing.get("profileDir").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok((_, other_components)) = resolve_isolated_profile_components(data_dir, other_dir)
+        else {
+            continue;
+        };
+        if cand_components == other_components
+            || cand_components.starts_with(&other_components)
+            || other_components.starts_with(&cand_components)
+        {
+            return Some("Profile directory is already assigned to another account.".to_string());
+        }
+    }
+    None
+}
+
 fn validate_create_provider_account_profile_input(
     data_dir: &Path,
     body: &Value,
@@ -5415,7 +5660,9 @@ fn build_login_spec_from_payload(
             .remote_login_interaction
             .unwrap_or(af_protocol::provider_login::ProviderLoginInteraction::HostTerminal)
     } else {
-        af_protocol::provider_login::ProviderLoginInteraction::HostBrowser
+        setup
+            .local_login_interaction
+            .unwrap_or(af_protocol::provider_login::ProviderLoginInteraction::HostBrowser)
     };
     let allowed_oauth_origins = setup
         .oauth_origins
@@ -5544,6 +5791,9 @@ fn build_post_login_verify_hook(
                 | crate::account_auth_runtime::AuthCommitOutcome::RejectedAccountMismatch {
                     ..
                 } => Some("account_org_mismatch".to_owned()),
+                crate::account_auth_runtime::AuthCommitOutcome::RejectedDuplicateIdentity {
+                    ..
+                } => Some("account_identity_duplicate".to_owned()),
                 crate::account_auth_runtime::AuthCommitOutcome::RejectedStaleGeneration {
                     ..
                 } => Some("auth_generation_changed".to_owned()),
@@ -5558,6 +5808,9 @@ fn build_post_login_verify_hook(
                 | crate::account_auth_runtime::AuthCommitOutcome::RejectedAccountMismatch {
                     ..
                 } => Some("Account or organization mismatch during verification.".to_owned()),
+                crate::account_auth_runtime::AuthCommitOutcome::RejectedDuplicateIdentity {
+                    ..
+                } => Some(DUPLICATE_IDENTITY_MESSAGE.to_owned()),
                 crate::account_auth_runtime::AuthCommitOutcome::RejectedStaleGeneration {
                     ..
                 } => Some(
@@ -5570,7 +5823,7 @@ fn build_post_login_verify_hook(
             };
             let message = rejection_message
                 .or_else(|| snapshot.error_message.as_deref().map(redact_sensitive_text));
-            let ok = persist_checked_probe_outcome_parts(
+            let persist_outcome = persist_checked_probe_outcome_parts(
                 &verify_db,
                 &verify_state,
                 &verify_data_dir,
@@ -5580,6 +5833,16 @@ fn build_post_login_verify_hook(
                 Some(snapshot),
             )
             .await;
+            if persist_outcome == ProbePersistOutcome::DuplicateIdentity {
+                return crate::provider_login_sessions::ProviderLoginVerificationResult {
+                    verified: false,
+                    verification_state:
+                        af_protocol::provider_login::ProviderLoginVerificationState::Unverified,
+                    reason_code: Some("account_identity_duplicate".to_owned()),
+                    message: Some(DUPLICATE_IDENTITY_MESSAGE.to_owned()),
+                };
+            }
+            let ok = persist_outcome == ProbePersistOutcome::Verified;
             if ok && committed_verified {
                 verify_state
                     .provider_update
@@ -6152,7 +6415,7 @@ async fn handle_provider_account_logout(
         Err(err) => return db_error_response(err, b1),
     };
     let next_gen = provider_gen.map_or(db_gen, |pg| db_gen.max(pg));
-    ctx.state.auth_checks.invalidate_account(&id, db_gen);
+    ctx.state.auth_checks.invalidate_account(&id, next_gen);
     ctx.state.usage_cache.invalidate_account(&id);
     logged_out_snapshot.auth_generation = Some(next_gen);
     persist_probe_entry(ctx.data_dir, &id, &logged_out_snapshot);
@@ -7885,7 +8148,9 @@ exit 1
             assert_eq!(mobile_spec.login_args, vec!["login".to_owned()]);
             assert_eq!(
                 mobile_spec.interaction,
-                af_protocol::provider_login::ProviderLoginInteraction::HostBrowser
+                setup
+                    .local_login_interaction
+                    .unwrap_or(af_protocol::provider_login::ProviderLoginInteraction::HostBrowser)
             );
         }
 
@@ -8213,6 +8478,402 @@ exit 1
             .to_bytes();
         let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(payload["error"]["code"], "account_unavailable");
+        let _ = db.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_dir_conflict_blocks_exact_and_nested_overlap_for_isolated_accounts() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-profile-dir-conflict-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let existing = vec![
+            serde_json::json!({
+                "id": "acc-1",
+                "providerKind": "claude",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/shared-slot",
+                "archivedAt": null,
+            }),
+            serde_json::json!({
+                "id": "acc-archived",
+                "providerKind": "claude",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/reusable-slot",
+                "archivedAt": "2026-12-01T00:00:00Z",
+            }),
+        ];
+
+        assert!(
+            super::check_profile_dir_conflict(
+                &dir,
+                &existing,
+                &serde_json::json!({
+                    "id": "acc-2",
+                    "profileIsolation": "isolated_dir",
+                    "profileDir": "profiles/shared-slot",
+                }),
+                None,
+            )
+            .is_some()
+        );
+        assert!(
+            super::check_profile_dir_conflict(
+                &dir,
+                &existing,
+                &serde_json::json!({
+                    "id": "acc-nested",
+                    "profileIsolation": "isolated_dir",
+                    "profileDir": "profiles/shared-slot/child",
+                }),
+                None,
+            )
+            .is_some()
+        );
+        assert!(
+            super::check_profile_dir_conflict(
+                &dir,
+                &existing,
+                &serde_json::json!({
+                    "id": "acc-parent",
+                    "profileIsolation": "isolated_dir",
+                    "profileDir": "profiles",
+                }),
+                None,
+            )
+            .is_some()
+        );
+        assert!(
+            super::check_profile_dir_conflict(
+                &dir,
+                &existing,
+                &serde_json::json!({
+                    "id": "acc-reused",
+                    "profileIsolation": "isolated_dir",
+                    "profileDir": "profiles/reusable-slot",
+                }),
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            super::check_profile_dir_conflict(
+                &dir,
+                &existing,
+                &serde_json::json!({
+                    "id": "acc-3",
+                    "profileIsolation": "isolated_dir",
+                    "profileDir": "profiles/slot-3",
+                }),
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            super::check_profile_dir_conflict(
+                &dir,
+                &existing,
+                &serde_json::json!({
+                    "id": "acc-host",
+                    "profileIsolation": "host_default",
+                    "profileDir": "profiles/shared-slot",
+                }),
+                None,
+            )
+            .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_probe_snapshot_rejects_cross_account_duplicate_identity_and_allows_distinct_org() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-dup-identity-commit-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let existing_accounts = vec![
+            serde_json::json!({
+                "id": "acc-1",
+                "providerKind": "claude",
+                "archivedAt": null,
+            }),
+            serde_json::json!({
+                "id": "acc-2",
+                "providerKind": "claude",
+                "archivedAt": null,
+            }),
+            serde_json::json!({
+                "id": "acc-3",
+                "providerKind": "codex",
+                "archivedAt": null,
+            }),
+        ];
+
+        let mut first = super::AccountProbeSnapshot {
+            auth_state: "ready".to_string(),
+            account_email: Some("owner@example.test".to_string()),
+            verification_state: Some("verified".to_string()),
+            isolation_status: Some("isolated_verified".to_string()),
+            identity_source: Some("cli_status".to_string()),
+            identity_subject: Some("owner@example.test".to_string()),
+            identity_org: Some("org-1".to_string()),
+            bound_subject: Some("owner@example.test".to_string()),
+            bound_org: Some("org-1".to_string()),
+            auth_generation: Some(1),
+            ..super::AccountProbeSnapshot::default()
+        };
+        assert!(
+            super::commit_probe_snapshot_checking_duplicate(
+                &dir,
+                &existing_accounts,
+                "acc-1",
+                "claude",
+                None,
+                None,
+                &mut first,
+            )
+            .is_none()
+        );
+
+        let mut duplicate = super::AccountProbeSnapshot {
+            auth_state: "ready".to_string(),
+            account_email: Some("OWNER@example.test".to_string()),
+            verification_state: Some("verified".to_string()),
+            isolation_status: Some("isolated_verified".to_string()),
+            identity_source: Some("cli_status".to_string()),
+            identity_subject: Some("OWNER@example.test".to_string()),
+            identity_org: Some("ORG-1".to_string()),
+            bound_subject: Some("OWNER@example.test".to_string()),
+            bound_org: Some("ORG-1".to_string()),
+            auth_generation: Some(1),
+            ..super::AccountProbeSnapshot::default()
+        };
+        let rejected = super::commit_probe_snapshot_checking_duplicate(
+            &dir,
+            &existing_accounts,
+            "acc-2",
+            "claude",
+            None,
+            None,
+            &mut duplicate,
+        )
+        .expect("duplicate identity must be rejected");
+        assert_eq!(rejected.existing_account_id, "acc-1");
+        assert_eq!(duplicate.auth_state, "error");
+        assert_eq!(duplicate.verification_state.as_deref(), Some("unverified"));
+        assert_eq!(
+            duplicate.failure_class.as_deref(),
+            Some("account_org_mismatch")
+        );
+        assert_eq!(
+            duplicate.error_message.as_deref(),
+            Some(super::DUPLICATE_IDENTITY_MESSAGE)
+        );
+        assert!(duplicate.bound_subject.is_none());
+        assert!(duplicate.identity_subject.is_none());
+        assert!(duplicate.account_email.is_none());
+
+        let probes = super::read_probes_map(&dir);
+        assert_eq!(
+            probes["acc-1"].bound_subject.as_deref(),
+            Some("owner@example.test")
+        );
+        assert_eq!(probes["acc-2"].effective_verification_state(), "unverified");
+        assert!(probes["acc-2"].bound_subject.is_none());
+
+        let mut other_org = super::AccountProbeSnapshot {
+            auth_state: "ready".to_string(),
+            account_email: Some("owner@example.test".to_string()),
+            verification_state: Some("verified".to_string()),
+            isolation_status: Some("isolated_verified".to_string()),
+            identity_source: Some("cli_status".to_string()),
+            identity_subject: Some("owner@example.test".to_string()),
+            identity_org: Some("org-2".to_string()),
+            bound_subject: Some("owner@example.test".to_string()),
+            bound_org: Some("org-2".to_string()),
+            auth_generation: Some(2),
+            ..super::AccountProbeSnapshot::default()
+        };
+        assert!(
+            super::commit_probe_snapshot_checking_duplicate(
+                &dir,
+                &existing_accounts,
+                "acc-2",
+                "claude",
+                None,
+                None,
+                &mut other_org,
+            )
+            .is_none()
+        );
+
+        let mut other_provider = super::AccountProbeSnapshot {
+            auth_state: "ready".to_string(),
+            account_email: Some("owner@example.test".to_string()),
+            verification_state: Some("verified".to_string()),
+            isolation_status: Some("isolated_verified".to_string()),
+            identity_source: Some("cli_status".to_string()),
+            identity_subject: Some("owner@example.test".to_string()),
+            identity_org: Some("org-1".to_string()),
+            bound_subject: Some("owner@example.test".to_string()),
+            bound_org: Some("org-1".to_string()),
+            auth_generation: Some(1),
+            ..super::AccountProbeSnapshot::default()
+        };
+        assert!(
+            super::commit_probe_snapshot_checking_duplicate(
+                &dir,
+                &existing_accounts,
+                "acc-3",
+                "codex",
+                None,
+                None,
+                &mut other_provider,
+            )
+            .is_none()
+        );
+
+        assert!(
+            super::commit_probe_snapshot_checking_duplicate(
+                &dir,
+                &existing_accounts,
+                "acc-1",
+                "claude",
+                Some("owner@example.test"),
+                Some("org-1"),
+                &mut first,
+            )
+            .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn post_provider_accounts_rejects_duplicate_profile_dir_and_keeps_alias_independent() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-alias-profile-conflict-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(None).expect("open db"));
+        let state = std::sync::Arc::new(crate::batch2_state::Batch2State::default());
+        let host_state =
+            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
+        let host_state_ref = &host_state;
+        let ingress = crate::auth::IngressMode::Local;
+        let ingress_ref = &ingress;
+        let run_req = |method: http::Method, path: &str, body_bytes: Vec<u8>| {
+            let db = std::sync::Arc::clone(&db);
+            let state = std::sync::Arc::clone(&state);
+            let dir = dir.clone();
+            let path = path.to_string();
+            async move {
+                let ctx = crate::routes_batch2::Batch2Context {
+                    db: &db,
+                    state: &state,
+                    server_state: None,
+                    tailscale_serve: None,
+                    ssh_attach: None,
+                    ingress_mode: ingress_ref,
+                    attach_session: None,
+                    actor: "desktop_owner:local-human",
+                    origin: None,
+                    peer_ip: None,
+                    bearer_token: None,
+                    tailscale_ingress_host: None,
+                    tailscale_authenticated: false,
+                    data_dir: &dir,
+                    host_state: host_state_ref,
+                    model_discovery: None,
+                    install_token: "",
+                    version: "test",
+                    port: 0,
+                    csp_host: None,
+                    skip_csp: true,
+                    raw_query: None,
+                    content_type: Some("application/json"),
+                    body: &body_bytes,
+                };
+                let res = super::handle(&method, &path, &ctx).await.expect("handled");
+                let status = res.status();
+                let bytes = http_body_util::BodyExt::collect(res.into_body())
+                    .await
+                    .expect("body")
+                    .to_bytes();
+                let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+                (status, payload)
+            }
+        };
+
+        let (st1, acc1) = run_req(
+            http::Method::POST,
+            "/provider-accounts",
+            serde_json::to_vec(&serde_json::json!({
+                "id": "acc-iso-1",
+                "providerKind": "claude",
+                "displayAlias": "Primary",
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/iso-slot-1",
+            }))
+            .expect("json"),
+        )
+        .await;
+        assert_eq!(st1, http::StatusCode::CREATED, "{acc1}");
+        let orig_profile = acc1["account"]["profileDir"].clone();
+        let orig_gen = acc1["account"]["authGeneration"].clone();
+
+        let (st_dup, dup_body) = run_req(
+            http::Method::POST,
+            "/provider-accounts",
+            serde_json::to_vec(&serde_json::json!({
+                "id": "acc-iso-dup",
+                "providerKind": "codex",
+                "displayAlias": "Collision",
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/iso-slot-1",
+            }))
+            .expect("json"),
+        )
+        .await;
+        assert_eq!(st_dup, http::StatusCode::CONFLICT, "{dup_body}");
+        assert_eq!(dup_body["error"]["code"], "profile_dir_conflict");
+
+        let (st_ren, ren_body) = run_req(
+            http::Method::PATCH,
+            "/provider-accounts/acc-iso-1",
+            serde_json::to_vec(&serde_json::json!({ "displayAlias": "Renamed Work" }))
+                .expect("json"),
+        )
+        .await;
+        assert_eq!(st_ren, http::StatusCode::OK, "{ren_body}");
+        assert_eq!(ren_body["account"]["id"], "acc-iso-1");
+        assert_eq!(ren_body["account"]["displayAlias"], "Renamed Work");
+        assert_eq!(ren_body["account"]["profileDir"], orig_profile);
+        assert_eq!(ren_body["account"]["authGeneration"], orig_gen);
+
+        let accounts = db.list_provider_accounts().expect("list");
+        assert!(matches!(
+            crate::account_selection::lookup_requested_account_for_provider(
+                &accounts,
+                "claude",
+                Some("acc-iso-1"),
+            ),
+            crate::account_selection::AccountLookup::Registered(acc) if acc["id"] == "acc-iso-1"
+        ));
+        assert!(matches!(
+            crate::account_selection::lookup_requested_account_for_provider(
+                &accounts,
+                "claude",
+                Some("Renamed Work"),
+            ),
+            crate::account_selection::AccountLookup::HostOrDefault
+        ));
+
         let _ = db.close();
         let _ = std::fs::remove_dir_all(&dir);
     }

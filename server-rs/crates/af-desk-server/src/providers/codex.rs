@@ -337,6 +337,9 @@ impl ProviderAdapter for CodexAdapter {
             },
             login_command: "codex login",
             login_args: &["login"],
+            local_login_interaction: Some(
+                af_protocol::provider_login::ProviderLoginInteraction::HostBrowser,
+            ),
             remote_login_args: &["login", "--device-auth"],
             remote_login_interaction: Some(
                 af_protocol::provider_login::ProviderLoginInteraction::DeviceCode,
@@ -721,6 +724,10 @@ impl ProviderAdapter for CodexAdapter {
             );
         }
         Some(payload)
+    }
+
+    fn clear_account_state(&self, data_dir: &Path, account_id: &str) {
+        super::codex_auth::global_codex_coordinator().clear_account_state(data_dir, account_id);
     }
 
     async fn probe_account_identity(

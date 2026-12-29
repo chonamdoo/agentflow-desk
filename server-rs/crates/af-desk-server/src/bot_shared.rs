@@ -924,22 +924,18 @@ pub async fn resolve_account_runtime_env_with_generation(
         if subscription_only || guards_subscription {
             env_remove = provider_subscription_env_removals(&norm_provider, false);
         }
-        if guards_subscription
-            && crate::providers::claude_auth::should_run_live_claude_preflight(
-                data_dir,
-                "default:claude",
-            )
-        {
-            let probe_env = crate::setup_status::SetupProbeEnv::for_production(data_dir);
-            let default_acc = crate::providers::claude_auth::host_default_claude_account_value();
-            if let Err(pre_err) = crate::providers::claude_auth::preflight_claude_subscription_turn(
-                &default_acc,
-                data_dir,
-                &probe_env,
-            )
-            .await
+        if guards_subscription && let Ok(provider) = SupportedProvider::from_id(&norm_provider) {
+            let host_account_id = format!("default:{}", provider.id());
+            if provider.should_preflight_subscription_turn(data_dir, &host_account_id, &env)
+                && let Some(default_acc) = provider.default_host_account_value()
             {
-                return Err(CliTurnError::new(pre_err.code, pre_err.message));
+                let probe_env = crate::setup_status::SetupProbeEnv::for_production(data_dir);
+                if let Err(pre_err) = provider
+                    .preflight_subscription_turn(&default_acc, data_dir, &probe_env)
+                    .await
+                {
+                    return Err(CliTurnError::new(pre_err.code, pre_err.message));
+                }
             }
         }
         return Ok(ResolvedAccountRuntimeEnv {
@@ -1026,13 +1022,13 @@ pub async fn resolve_account_runtime_env_with_generation(
     } else if subscription_only || guards_subscription {
         env_remove = provider_subscription_env_removals(&norm_provider, is_isolated_dir);
         if guards_subscription
-            && crate::providers::claude_auth::should_run_live_claude_preflight(data_dir, aid)
+            && let Ok(provider) = SupportedProvider::from_id(&norm_provider)
+            && provider.should_preflight_subscription_turn(data_dir, aid, &env)
         {
             let probe_env = crate::setup_status::SetupProbeEnv::for_production(data_dir);
-            if let Err(pre_err) = crate::providers::claude_auth::preflight_claude_subscription_turn(
-                acc, data_dir, &probe_env,
-            )
-            .await
+            if let Err(pre_err) = provider
+                .preflight_subscription_turn(acc, data_dir, &probe_env)
+                .await
             {
                 return Err(CliTurnError::new(pre_err.code, pre_err.message));
             }
