@@ -1070,12 +1070,10 @@ where
             spawned.map_err(spawn_failed)?
         }
     };
-    let prev_prompt_dispatched = evidence_sink.as_ref().map(|sink| {
+    if let Some(sink) = &evidence_sink {
         let mut guard = sink.lock().unwrap_or_else(|err| err.into_inner());
-        let prev = guard.prompt_dispatched;
         guard.prompt_dispatched = true;
-        prev
-    });
+    }
     let child_pgid = child.id();
     let reap_grace = pgid_reap_grace_duration();
     let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
@@ -1105,7 +1103,6 @@ where
     tracker.set_usage_sink(Some(Arc::clone(&usage_sink)));
     tracker.file_sink = handles.file_sink.clone();
     tracker.activity_sink = handles.activity_sink.clone();
-    let evidence_sink_restore = evidence_sink.clone();
     tracker.evidence_sink = evidence_sink;
     tracker.live_progress_tx = live_progress_tx;
     let collected = tokio::time::timeout(
@@ -1208,10 +1205,6 @@ where
         && let Some(err) =
             sandbox_exec_spawn_failure(&cli.binary, status.code(), &stdout, &stderr_bytes)
     {
-        if let (Some(sink), Some(prev)) = (&evidence_sink_restore, prev_prompt_dispatched) {
-            let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-            guard.prompt_dispatched = prev;
-        }
         return Err(err);
     }
 

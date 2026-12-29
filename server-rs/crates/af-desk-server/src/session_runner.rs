@@ -14892,56 +14892,6 @@ fn is_transient_retryable_turn_error(err: &CliTurnError) -> bool {
             .any(|needle| mentions_standalone_status_code(&lower, needle))
 }
 
-fn is_path_span(span: &str) -> bool {
-    if span.contains(['\n', '\r']) {
-        return false;
-    }
-    let bytes = span.as_bytes();
-    span.starts_with(['/', '\\'])
-        || span.starts_with("~/")
-        || span.starts_with("./")
-        || span.starts_with("../")
-        || (bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && matches!(bytes[2], b'\\' | b'/'))
-}
-
-fn inside_quoted_path(text: &str, pos: usize) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let quote = bytes[i];
-        let is_open_quote = match quote {
-            b'"' => i == 0 || bytes[i - 1] != b'\\',
-            b'\'' => i == 0 || !bytes[i - 1].is_ascii_alphanumeric(),
-            _ => false,
-        };
-        if !is_open_quote {
-            i += 1;
-            continue;
-        }
-        let start = i + 1;
-        let mut j = start;
-        let mut close = None;
-        while j < bytes.len() {
-            if bytes[j] == quote && (quote != b'"' || bytes[j - 1] != b'\\') {
-                close = Some(j);
-                break;
-            }
-            j += 1;
-        }
-        let Some(end) = close else {
-            break;
-        };
-        if is_path_span(&text[start..end]) && start <= pos && pos < end {
-            return true;
-        }
-        i = end + 1;
-    }
-    false
-}
-
 fn mentions_standalone_status_code(text: &str, needle: &str) -> bool {
     let ends_token = |c: char| c.is_whitespace() || matches!(c, '"' | ',' | '{' | '}');
     let glued = |near: Option<char>, beyond: Option<char>| match near {
@@ -14959,7 +14909,6 @@ fn mentions_standalone_status_code(text: &str, needle: &str) -> bool {
             && !glued(right.next(), right.next())
             && !head.contains(['/', '\\'])
             && !tail.trim_end_matches('\\').contains(['/', '\\'])
-            && !inside_quoted_path(text, start)
     })
 }
 
