@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 MANIFEST="server-rs/Cargo.toml"
+NEXTEST_CONFIG_SRC="${MANIFEST%/*}/.config/nextest.toml"
 SERVER_PKG="af-desk-server"
 SERVER_FEATURE="test-support"
 SERVER_CRATE="server-rs/crates/$SERVER_PKG"
@@ -624,6 +625,8 @@ UNSET_BYPASS_ENV_ARGS=()
 MEMORY_DISK=""
 MEMORY_POINT=""
 MEMORY_ROOT=""
+RUN_NEXTEST_DIR=""
+RUN_NEXTEST_CONFIG=""
 WORK_DIR="$(mktemp -d "${TMPDIR_BASE%/}/af-server-tests.XXXXXX")"
 WORK_DIR="$(CDPATH= cd -P -- "$WORK_DIR" && pwd -P)"
 trap cleanup EXIT
@@ -1278,18 +1281,91 @@ run_once() {
   run_with_sanitized_env "$1" --help > /dev/null 2>&1 < /dev/null || true
 }
 
+prepare_nextest_config() {
+  [ -f "$NEXTEST_CONFIG_SRC" ] && [ -r "$NEXTEST_CONFIG_SRC" ] \
+    || die "nextest 설정 파일이 없거나 읽을 수 없습니다: $NEXTEST_CONFIG_SRC"
+  RUN_NEXTEST_DIR="$WORK_DIR/nextest"
+  RUN_NEXTEST_CONFIG="$WORK_DIR/nextest.toml"
+  rm -rf "$RUN_NEXTEST_DIR" "$RUN_NEXTEST_CONFIG"
+  mkdir -m 700 "$RUN_NEXTEST_DIR" || die "nextest 결과 폴더를 만들지 못했습니다: $RUN_NEXTEST_DIR"
+  python3 - "$NEXTEST_CONFIG_SRC" "$RUN_NEXTEST_CONFIG" "$RUN_NEXTEST_DIR" <<'PY' \
+    || die "실행별 nextest 설정 파일을 만들지 못했습니다: $NEXTEST_CONFIG_SRC"
+import json
+import os
+import pathlib
+import re
+import sys
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    tomllib = None
+
+src = pathlib.Path(sys.argv[1])
+dst = pathlib.Path(sys.argv[2])
+store_dir = sys.argv[3]
+text = src.read_text(encoding="utf-8")
+
+if tomllib is not None:
+    data = tomllib.loads(text)
+    if "store" in data:
+        sys.exit("nextest.toml에 이미 [store] 설정이 있습니다.")
+    profiles = data.get("profile", {})
+    if isinstance(profiles, dict):
+        for name, cfg in profiles.items():
+            if not isinstance(cfg, dict):
+                continue
+            junit = cfg.get("junit")
+            if isinstance(junit, dict) and "path" in junit:
+                path_val = junit["path"]
+                if not isinstance(path_val, str) or path_val != "junit.xml":
+                    sys.exit(f"nextest.toml profile.{name}.junit.path 가 'junit.xml' 이 아닙니다: {path_val!r}")
+else:
+    if re.search(r"(?m)^\s*(\[store(\s|\.|\])|store\s*=)", text):
+        sys.exit("nextest.toml에 이미 [store] 설정이 있습니다.")
+    for match in re.finditer(r"(?m)^\[profile\.[^\]]+\.junit\]\s*\n((?:(?!\[).*\n?)*)", text):
+        path_match = re.search(r'(?m)^\s*path\s*=\s*("[^"]*"|\x27[^\x27]*\x27)', match.group(1))
+        if path_match and path_match.group(1)[1:-1] != "junit.xml":
+            sys.exit(f"nextest.toml junit.path 가 'junit.xml' 이 아닙니다: {path_match.group(1)}")
+
+sep = "" if not text or text.endswith("\n") else "\n"
+rendered = f"{text}{sep}\n[store]\ndir = {json.dumps(store_dir, ensure_ascii=False)}\n"
+if tomllib is not None:
+    parsed = tomllib.loads(rendered)
+    if parsed.get("store", {}).get("dir") != store_dir:
+        sys.exit("생성된 nextest.toml store.dir 검증에 실패했습니다.")
+
+fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(rendered)
+PY
+}
+
 test_group() {
   local group="$1" built="$2" threads="$3" rc=0 report="$TARGET_DIR/nextest"
+  local junit="$RUN_NEXTEST_DIR/$group/junit.xml" tmp_junit=""
   [ -z "$TEST_TMP_DIR" ] || local -x TMPDIR="$TEST_TMP_DIR"
+  rm -f "$junit"
   (
     [ "$SCCACHE_MANAGED" != 1 ] || unset RUSTC_WRAPPER
-    run_with_sanitized_env cargo nextest run --cargo-metadata "$WORK_DIR/cargo.json" \
+    run_with_sanitized_env cargo nextest run --config-file "$RUN_NEXTEST_CONFIG" \
+      --cargo-metadata "$WORK_DIR/cargo.json" \
       --binaries-metadata "$WORK_DIR/$built.binaries.json" -E "$(group_expr "$group")" \
       --profile "$group" --retries 0 --no-tests fail --test-threads "$threads"
   ) || rc=$?
-  if [ -f "$report/$group/junit.xml" ]; then
-    mkdir -p "$report/default"
-    cp "$report/$group/junit.xml" "$report/default/junit-$group.xml"
+  if [ -f "$junit" ] && [ ! -L "$junit" ] && [ -r "$junit" ]; then
+    if ! mkdir -p "$report/default" \
+      || ! tmp_junit="$(mktemp "$report/default/.junit-$group.xml.tmp.XXXXXX")" \
+      || ! cp "$junit" "$tmp_junit" \
+      || ! mv -f "$tmp_junit" "$report/default/junit-$group.xml"; then
+      [ -z "$tmp_junit" ] || rm -f "$tmp_junit"
+      echo "경고: JUnit 결과를 복사하지 못했습니다 ($group): $report/default/junit-$group.xml" >&2
+    fi
+  elif [ "$rc" -eq 0 ]; then
+    echo "FAIL: nextest 묶음 $group 의 JUnit 결과가 없거나 읽을 수 없습니다: $junit" >&2
+    rc=1
+  else
+    echo "경고: nextest 묶음 $group 의 JUnit 결과가 없거나 읽을 수 없습니다: $junit" >&2
   fi
   [ "$rc" -eq 0 ] || echo "FAIL: nextest 묶음 $group 종료값 $rc" >&2
   return "$rc"
@@ -1544,8 +1620,10 @@ cargo_log_counts() {
 }
 
 record_group_counts() {
-  local group="$1" p=0 f=0 i=0 cp=0 cf=0 ci=0
-  read -r p f i <<< "$(junit_counts "$TARGET_DIR/nextest/$group/junit.xml")"
+  local group="$1" p=0 f=0 i=0 cp=0 cf=0 ci=0 junit="$RUN_NEXTEST_DIR/$group/junit.xml"
+  if [ -f "$junit" ] && [ ! -L "$junit" ] && [ -r "$junit" ]; then
+    read -r p f i <<< "$(junit_counts "$junit")"
+  fi
   if [ "$group" = nested ]; then
     read -r cp cf ci <<< "$(cargo_log_counts "$WORK_DIR/feature.log")"
     p=$((p + cp))
@@ -1583,11 +1661,11 @@ limit = int(sys.argv[2])
 rows = []
 for group in ("server", "other", "nested"):
     path = report / group / "junit.xml"
-    if not path.is_file():
+    if not path.is_file() or path.is_symlink():
         continue
     try:
         root = ET.parse(path).getroot()
-    except ET.ParseError:
+    except (ET.ParseError, OSError):
         continue
     for case in root.iter("testcase"):
         raw_time = case.attrib.get("time")
@@ -1640,7 +1718,7 @@ write_timing_report() {
   report_dur=$((SECONDS - report_start))
   total_dur=$((SECONDS - run_start))
   if ! timing_guard_disabled; then
-    slowest_json="$(slowest_tests_json "$TARGET_DIR/nextest" 2>/dev/null || printf '[]')"
+    slowest_json="$(slowest_tests_json "$RUN_NEXTEST_DIR" 2>/dev/null || printf '[]')"
     slowest_count="$(printf '%s' "$slowest_json" | jq -r 'length' 2>/dev/null || printf '0')"
   fi
   rows+=("init	ok	$init_dur	0	0	0")
@@ -1655,12 +1733,15 @@ write_timing_report() {
   rows+=("report	ok	$report_dur	0	0	0")
   rows+=("total	$total_state	$total_dur	$total_passed	$total_failed	$total_ignored")
 
-  mkdir -p "$report_dir" || { echo "경고: 시간 요약 폴더를 만들지 못했습니다: $report_dir" >&2; return 0; }
-  {
+  local wrote_report=0
+  if ! mkdir -p "$report_dir"; then
+    echo "경고: 시간 요약 폴더를 만들지 못했습니다: $report_dir" >&2
+  elif ! {
     printf 'phase\tstate\tseconds\tpassed\tfailed\tignored\n'
     printf '%s\n' "${rows[@]}"
-  } > "$tsv" || { echo "경고: 시간 요약 TSV를 쓰지 못했습니다: $tsv" >&2; return 0; }
-  jq -Rn \
+  } > "$tsv"; then
+    echo "경고: 시간 요약 TSV를 쓰지 못했습니다: $tsv" >&2
+  elif ! jq -Rn \
     --argjson exitCode "$status" \
     --argjson server "$SERVER_THREADS" \
     --argjson other "$OTHER_THREADS" \
@@ -1682,8 +1763,11 @@ write_timing_report() {
         phases: .,
         slowestTests: $slowestTests
       }
-    ' < <(printf '%s\n' "${rows[@]}") > "$json" \
-    || { echo "경고: 시간 요약 JSON을 쓰지 못했습니다: $json" >&2; return 0; }
+    ' < <(printf '%s\n' "${rows[@]}") > "$json"; then
+    echo "경고: 시간 요약 JSON을 쓰지 못했습니다: $json" >&2
+  else
+    wrote_report=1
+  fi
 
   echo "==> 단계별 시간 요약 (초 / 통과 / 실패 / 무시):"
   printf '%-14s %-8s %7s %7s %7s %7s\n' phase state seconds passed failed ignored
@@ -1692,7 +1776,7 @@ write_timing_report() {
     echo "==> 가장 긴 시험 상위 ${SLOWEST_TEST_LIMIT}개:"
     printf '%s' "$slowest_json" | jq -r '.[] | "  \(.seconds)s\t\(.group)\t\(.classname)\t\(.name)"'
   fi
-  echo "==> 시간 요약 파일: $tsv, $json"
+  [ "$wrote_report" -eq 0 ] || echo "==> 시간 요약 파일: $tsv, $json"
   if ! timing_guard_disabled && [ "$EFFECTIVE_TARGET_SECONDS" -gt 0 ] && [ "$total_dur" -gt "$EFFECTIVE_TARGET_SECONDS" ]; then
     echo "경고: 전체 시험 시간 ${total_dur}초가 목표 ${EFFECTIVE_TARGET_SECONDS}초(CPU ${TARGET_REF_CPUS}개 기준, 현재 CPU ${DETECTED_CPUS}개)를 넘었습니다. 실패로 처리하지 않습니다." >&2
   fi
@@ -1814,6 +1898,7 @@ run_all() {
   resolve_server_bin_env
   resolve_target_seconds
   resolve_threads
+  prepare_nextest_config
   unset AFDESK_TEST_BINARIES AFDESK_TEST_BINARIES_TREE
   TREE_HASH="$(work_tree_hash)" && [[ "$TREE_HASH" =~ $HASH_PATTERN ]] \
     || die "작업 폴더의 git tree 해시를 계산하지 못했습니다."

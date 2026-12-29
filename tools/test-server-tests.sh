@@ -187,7 +187,7 @@ case "$command" in
     echo "metadata $args" >> "$FAKE_DIR/calls"
     step metadata
     [ -z "${FAKE_FAIL_METADATA:-}" ] || exit 101
-    printf '{"target_directory":"%s","packages":%s}\n' "$CARGO_TARGET_DIR" \
+    printf '{"target_directory":"%s","packages":%s}\n' "${CARGO_TARGET_DIR:-$PWD/server-rs/target}" \
       "$(cat "$FAKE_DIR/packages" 2>/dev/null || echo '[]')"
     finished metadata
     ;;
@@ -215,10 +215,10 @@ case "$command" in
               printf '#!/bin/sh\nexec "%s" warm-stub "%s" b "$@"\n' "$0" "$group" > "$warm_b"
               chmod +x "$warm_a" "$warm_b"
               if [ "${FAKE_EMPTY_WARM:-}" = "$group" ]; then
-                jq -cn --arg t "$CARGO_TARGET_DIR" --arg a "$args" \
+                jq -cn --arg t "${CARGO_TARGET_DIR:-$PWD/server-rs/target}" --arg a "$args" \
                   '{target:$t,args:$a,"rust-binaries":{}}'
               else
-                jq -cn --arg t "$CARGO_TARGET_DIR" --arg a "$args" \
+                jq -cn --arg t "${CARGO_TARGET_DIR:-$PWD/server-rs/target}" --arg a "$args" \
                   --arg wa "$warm_a" --arg wb "$warm_b" --arg g "$group" \
                   '{target:$t,args:$a,"rust-binaries":{($g+"::a"):{"binary-path":$wa},($g+"::b"):{"binary-path":$wb}}}'
               fi
@@ -242,18 +242,41 @@ case "$command" in
             exit 2
             ;;
         esac
-        expr="" group="" metadata="" binaries="" previous=""
+        expr="" group="" metadata="" binaries="" config_file="" previous=""
         for arg in "$@"; do
           case "$previous" in
             -E) expr="$arg" ;;
             --profile) group="$arg" ;;
             --cargo-metadata) metadata="$arg" ;;
             --binaries-metadata) binaries="$arg" ;;
+            --config-file) config_file="$arg" ;;
           esac
           previous="$arg"
         done
         [ -s "$metadata" ] && [ -s "$binaries" ] || exit 96
+        junit_store="$PWD/server-rs/target/nextest"
+        if [ -n "$config_file" ]; then
+          [ -f "$config_file" ] && [ -r "$config_file" ] || exit 96
+          junit_store="$(python3 -c '
+import json, pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+try:
+    import tomllib
+except ModuleNotFoundError:
+    tomllib = None
+if tomllib is not None:
+    store_dir = tomllib.loads(text).get("store", {}).get("dir")
+else:
+    m = re.search(r"(?ms)^\[store\]\s*$.*?^\s*dir\s*=\s*(\"(?:\\.|[^\"])*\")", text)
+    store_dir = json.loads(m.group(1)) if m else None
+if not isinstance(store_dir, str) or not store_dir:
+    sys.exit("missing store.dir")
+print(store_dir)
+' "$config_file")" || exit 96
+        fi
         echo "nextest run $group $args" >> "$FAKE_DIR/calls"
+        echo "configfile $group $config_file" >> "$FAKE_DIR/calls"
+        echo "storedir $group $junit_store" >> "$FAKE_DIR/calls"
         echo "pathfirst $group ${PATH%%:*}" >> "$FAKE_DIR/calls"
         echo "livedisc $group ${AFDESK_DISABLE_LIVE_MODEL_DISCOVERY:-}" >> "$FAKE_DIR/calls"
         env | awk '/^(AFDESK_TEST_DISCOVERY_BIN_|AFDESK_TEST_PROVIDER_BIN=|AFDESK_ISOLATED_BIN_DIR=)/ { print }' | LC_ALL=C sort | sed "s/^/bypassenv $group /" >> "$FAKE_DIR/calls"
@@ -288,7 +311,7 @@ case "$command" in
         build_args="$(jq -r '.args' "$binaries")"
         select_tests $build_args -E "$expr" | sed "s/^/$group /" >> "$FAKE_DIR/ran"
         echo "env $group AFDESK=${AFDESK_SERVER_BIN:-} AF_DESK=${AF_DESK_SERVER_BIN:-}" >> "$FAKE_DIR/calls"
-        echo "targetdir $group $CARGO_TARGET_DIR" >> "$FAKE_DIR/calls"
+        echo "targetdir $group ${CARGO_TARGET_DIR:-$PWD/server-rs/target}" >> "$FAKE_DIR/calls"
         echo "buildenv run-$group builddir=${CARGO_BUILD_BUILD_DIR:-}" >> "$FAKE_DIR/calls"
         echo "sccache run-$group wrapper=${RUSTC_WRAPPER+set}:${RUSTC_WRAPPER:-}" >> "$FAKE_DIR/calls"
         echo "template $group ${AFDESK_TEST_DB_TEMPLATE_DIR:-} $(ls -ld "${AFDESK_TEST_DB_TEMPLATE_DIR:-}" 2>/dev/null | cut -c1-10)" >> "$FAKE_DIR/calls"
@@ -299,12 +322,22 @@ case "$command" in
           [ ! -x "$value" ] || holds="$(cat "$value")"
           echo "helper $group $variable=$value holds=$holds" >> "$FAKE_DIR/calls"
         done
-        mkdir -p "$target/nextest/$group"
-        if [ -n "${FAKE_JUNIT_XML:-}" ]; then
+        if [ "${FAKE_STORE_DENIED_GROUP:-}" = "$group" ]; then
+          echo "error: failed to create store dir at \`$junit_store/$group\`" >&2
+          echo "Caused by: Permission denied (os error 13)" >&2
+          finished "run-$group"
+          exit 96
+        fi
+        mkdir -p "$junit_store/$group"
+        if [ "${FAKE_SKIP_JUNIT_GROUP:-}" = "$group" ]; then
+          rm -f "$junit_store/$group/junit.xml"
+        elif [ -n "${FAKE_JUNIT_DIR:-}" ] && [ -f "$FAKE_JUNIT_DIR/$group/junit.xml" ]; then
+          cp "$FAKE_JUNIT_DIR/$group/junit.xml" "$junit_store/$group/junit.xml"
+        elif [ -n "${FAKE_JUNIT_XML:-}" ]; then
           case "$group" in
-            server) printf '<testsuites name="nextest-run" tests="6" failures="0" errors="0">\n  <testsuite name="s" tests="6" disabled="1" errors="0" failures="0"/>\n</testsuites>\n' > "$target/nextest/$group/junit.xml" ;;
-            other) printf '<testsuites name="nextest-run" tests="8" failures="0" errors="0">\n  <testsuite name="o" tests="8" disabled="0" errors="0" failures="0"/>\n</testsuites>\n' > "$target/nextest/$group/junit.xml" ;;
-            nested) printf '<testsuites name="nextest-run" tests="4" failures="1" errors="0">\n  <testsuite name="n" tests="4" disabled="0" errors="0" failures="1"/>\n</testsuites>\n' > "$target/nextest/$group/junit.xml" ;;
+            server) printf '<testsuites name="nextest-run" tests="6" failures="0" errors="0">\n  <testsuite name="s" tests="6" disabled="1" errors="0" failures="0"/>\n</testsuites>\n' > "$junit_store/$group/junit.xml" ;;
+            other) printf '<testsuites name="nextest-run" tests="8" failures="0" errors="0">\n  <testsuite name="o" tests="8" disabled="0" errors="0" failures="0"/>\n</testsuites>\n' > "$junit_store/$group/junit.xml" ;;
+            nested) printf '<testsuites name="nextest-run" tests="4" failures="1" errors="0">\n  <testsuite name="n" tests="4" disabled="0" errors="0" failures="1"/>\n</testsuites>\n' > "$junit_store/$group/junit.xml" ;;
           esac
         elif [ -n "${FAKE_JUNIT_CASES:-}" ]; then
           case "$group" in
@@ -315,7 +348,7 @@ case "$command" in
                   printf '<testcase classname="af-desk-server::all" name="srv_%s" time="%s"/>' "$sec" "$sec"
                 done
                 printf '</testsuite></testsuites>\n'
-              } > "$target/nextest/$group/junit.xml"
+              } > "$junit_store/$group/junit.xml"
               ;;
             other)
               {
@@ -324,20 +357,23 @@ case "$command" in
                   printf '<testcase classname="af-protocol" name="oth_%s" time="%s"/>' "$sec" "$sec"
                 done
                 printf '</testsuite></testsuites>\n'
-              } > "$target/nextest/$group/junit.xml"
+              } > "$junit_store/$group/junit.xml"
               ;;
             nested)
-              printf '<testsuites name="nextest-run" tests="1" failures="0" errors="0"><testsuite name="n" tests="1" errors="0" failures="0"><testcase classname="af-desk-tools::prebuilt_test_binaries" name="nst_7.7" time="7.7"/></testsuite></testsuites>\n' > "$target/nextest/$group/junit.xml"
+              printf '<testsuites name="nextest-run" tests="1" failures="0" errors="0"><testsuite name="n" tests="1" errors="0" failures="0"><testcase classname="af-desk-tools::prebuilt_test_binaries" name="nst_7.7" time="7.7"/></testsuite></testsuites>\n' > "$junit_store/$group/junit.xml"
               ;;
           esac
         elif [ -n "${FAKE_JUNIT_ROUNDING:-}" ]; then
           if [ "$group" = server ]; then
-            printf '<testsuites name="nextest-run" tests="2" failures="0" errors="0"><testsuite name="s" tests="2" errors="0" failures="0"><testcase classname="af-desk-server::all" name="earlier_raw" time="1.0001"/><testcase classname="af-desk-server::all" name="later_raw" time="1.0004"/></testsuite></testsuites>\n' > "$target/nextest/$group/junit.xml"
+            printf '<testsuites name="nextest-run" tests="2" failures="0" errors="0"><testsuite name="s" tests="2" errors="0" failures="0"><testcase classname="af-desk-server::all" name="earlier_raw" time="1.0001"/><testcase classname="af-desk-server::all" name="later_raw" time="1.0004"/></testsuite></testsuites>\n' > "$junit_store/$group/junit.xml"
           else
-            echo "$group" > "$target/nextest/$group/junit.xml"
+            echo "$group" > "$junit_store/$group/junit.xml"
           fi
         else
-          echo "$group" > "$target/nextest/$group/junit.xml"
+          echo "$group" > "$junit_store/$group/junit.xml"
+        fi
+        if [ "${FAKE_UNREADABLE_JUNIT_GROUP:-}" = "$group" ] && [ -f "$junit_store/$group/junit.xml" ]; then
+          chmod 000 "$junit_store/$group/junit.xml"
         fi
         finished "run-$group"
         [ "${FAKE_FAIL_GROUP:-}" != "$group" ] || exit 100
@@ -354,7 +390,7 @@ case "$command" in
     echo "buildenv $label builddir=${CARGO_BUILD_BUILD_DIR:-}" >> "$FAKE_DIR/calls"
     [ "${FAKE_FAIL_BUILD:-}" != "$name" ] || exit 101
     [ "${FAKE_NO_ARTIFACT:-}" != "$name" ] || exit 0
-    output="${output:-$CARGO_TARGET_DIR}"
+    output="${output:-${CARGO_TARGET_DIR:-$PWD/server-rs/target}}"
     mkdir -p "$output"
     echo "$name" > "$output/$name"
     [ "$label" != plain ] || cat > "$output/$name" <<'BIN'
@@ -389,6 +425,9 @@ BIN
         echo "featurebuilddir run-$pkg ${CARGO_BUILD_BUILD_DIR:-}" >> "$FAKE_DIR/calls"
         step "feature-$pkg"
         passed=1 failed=0 status=0
+        for spec in ${FAKE_FEATURE_PASSED:-}; do
+          [ "${spec%%:*}" != "$pkg" ] || passed="${spec#*:}"
+        done
         [ "${FAKE_EMPTY_FEATURE:-}" != "$pkg" ] || passed=0
         [ "${FAKE_FAIL_FEATURE:-}" != "$pkg" ] || { failed=1 status=101; }
         echo "fake feature output $pkg"
@@ -595,9 +634,14 @@ RS
 }
 
 reset_fixtures() {
+  chmod -R u+w "$TMP_DIR/target/nextest" 2>/dev/null || true
+  rm -rf "$FAKE_REPO/server-rs/.config" "$FAKE_REPO/server-rs/target"
   server_layout
   provider_registry_fixtures
+  mkdir -p "$FAKE_REPO/server-rs/.config"
+  cp "$REPO_ROOT/server-rs/.config/nextest.toml" "$FAKE_REPO/server-rs/.config/nextest.toml"
   rm -rf "$FAKE_DIR" "$TMP_DIR/scratch" "$TMP_DIR/volumes" "$TMP_DIR/mem" "$TMP_DIR/mem-link" "$TMP_DIR/elsewhere"
+  rm -rf "$TMP_DIR/target/nextest"
   mkdir -p "$TMP_DIR/scratch" "$TMP_DIR/volumes" "$TMP_DIR/mem" "$TMP_DIR/elsewhere"
   ln -s "$TMP_DIR/mem" "$TMP_DIR/mem-link"
   mkdir -p "$FAKE_DIR"
@@ -2905,6 +2949,192 @@ RS
   jq -e '(.slowestTests[0].name == "later_raw") and (.slowestTests[0].seconds == 1.0) and (.slowestTests[1].name == "earlier_raw") and (.slowestTests[1].seconds == 1.0)' \
     "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
     || fail "raw rounding sort mismatch: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
+
+  CASE="separate CARGO_TARGET_DIR aggregates real run results and ignores stale worktree nextest"
+  feature_fixtures
+  alt_target="$TMP_DIR/elsewhere/alt-target"
+  junit_fx="$TMP_DIR/elsewhere/junit-fx"
+  mkdir -p "$alt_target" "$junit_fx/server" "$junit_fx/other" "$junit_fx/nested"
+  for group in server other nested; do
+    mkdir -p "$FAKE_REPO/server-rs/target/nextest/$group"
+    printf '<testsuites name="stale" tests="999" failures="0" errors="0"><testsuite name="stale" tests="999" failures="0" errors="0"><testcase classname="stale" name="stale_%s" time="99.9"/></testsuite></testsuites>\n' "$group" \
+      > "$FAKE_REPO/server-rs/target/nextest/$group/junit.xml"
+  done
+  printf '<testsuites name="nextest-run" tests="2983" failures="98" errors="0"><testsuite name="s" tests="2983" failures="98" errors="0"><testcase classname="af-desk-server::all" name="slow_srv" time="12.3"/></testsuite></testsuites>\n' \
+    > "$junit_fx/server/junit.xml"
+  printf '<testsuites name="nextest-run" tests="5811" failures="29" errors="0"><testsuite name="o" tests="5811" failures="29" errors="0"><testcase classname="af-protocol" name="slow_oth" time="9.4"/></testsuite></testsuites>\n' \
+    > "$junit_fx/other/junit.xml"
+  printf '<testsuites name="nextest-run" tests="29" failures="4" errors="0"><testsuite name="n" tests="29" failures="4" errors="0"><testcase classname="af-desk-tools::prebuilt_test_binaries" name="slow_nst" time="7.1"/></testsuite></testsuites>\n' \
+    > "$junit_fx/nested/junit.xml"
+  run_blocked CARGO_TARGET_DIR="$alt_target" FAKE_JUNIT_DIR="$junit_fx" \
+    FAKE_FAIL_GROUP=server FAKE_FEATURE_PASSED="af-desk-server:33 af-protocol:7" \
+    "${run[@]}" run
+  jq -e '
+    def p(n): (.phases[] | select(.phase == n));
+    .exitCode == 1
+    and p("server").passed == 2885 and p("server").failed == 98 and p("server").ignored == 0
+    and p("other").passed == 5782 and p("other").failed == 29 and p("other").ignored == 0
+    and p("nested").passed == 65 and p("nested").failed == 4 and p("nested").ignored == 2
+    and p("total").passed == 8732 and p("total").failed == 131 and p("total").ignored == 2
+    and (.slowestTests | map(.name)) == ["slow_srv", "slow_oth", "slow_nst"]
+  ' "$alt_target/nextest/default/timings.json" > /dev/null \
+    || fail "separate target counts mismatch: $(cat "$alt_target/nextest/default/timings.json")"
+  for group in server other nested; do
+    has "$FAKE_REPO/server-rs/target/nextest/$group/junit.xml" "stale_$group"
+    has "$alt_target/nextest/default/junit-$group.xml" "slow_"
+    stored="$(sed -n "s/^storedir $group //p" "$CALLS")"
+    case "$stored" in
+      "$TMP_DIR/scratch/af-server-tests."*"/nextest") ;;
+      *) fail "unexpected store dir for $group: '$stored'" ;;
+    esac
+  done
+
+  CASE="default CARGO_TARGET_DIR unset ignores stale worktree nextest"
+  feature_fixtures
+  for group in server other nested; do
+    mkdir -p "$FAKE_REPO/server-rs/target/nextest/$group"
+    printf '<testsuites name="stale" tests="500" failures="0" errors="0"><testsuite name="stale" tests="500" failures="0" errors="0"/></testsuites>\n' \
+      > "$FAKE_REPO/server-rs/target/nextest/$group/junit.xml"
+  done
+  run_ok env -u CARGO_TARGET_DIR FAKE_JUNIT_XML=1 "${run[@]}" run
+  jq -e '
+    def p(n): (.phases[] | select(.phase == n));
+    p("server").passed == 5 and p("server").failed == 0 and p("server").ignored == 1
+    and p("other").passed == 8 and p("other").failed == 0 and p("other").ignored == 0
+    and p("nested").passed == 5 and p("nested").failed == 1 and p("nested").ignored == 2
+    and p("total").passed == 18 and p("total").failed == 1 and p("total").ignored == 3
+  ' "$FAKE_REPO/server-rs/target/nextest/default/timings.json" > /dev/null \
+    || fail "default target counts mismatch: $(cat "$FAKE_REPO/server-rs/target/nextest/default/timings.json")"
+
+  CASE="missing junit when group exits 0 fails without falling back to stale results"
+  reset_fixtures
+  mkdir -p "$FAKE_REPO/server-rs/target/nextest/server" "$TMP_DIR/target/nextest/server" "$TMP_DIR/target/nextest/default"
+  echo '<testsuites name="stale" tests="77" failures="0" errors="0"><testsuite name="s" tests="77" failures="0" errors="0"/></testsuites>' \
+    > "$FAKE_REPO/server-rs/target/nextest/server/junit.xml"
+  cp "$FAKE_REPO/server-rs/target/nextest/server/junit.xml" "$TMP_DIR/target/nextest/server/junit.xml"
+  run_blocked FAKE_SKIP_JUNIT_GROUP=server FAKE_JUNIT_XML=1 "${run[@]}" run
+  has "$OUT" "FAIL: nextest 묶음 server 의 JUnit 결과가 없거나 읽을 수 없습니다"
+  [ ! -e "$TMP_DIR/target/nextest/default/junit-server.xml" ] || fail "missing junit must not copy stale file"
+  jq -e '(.phases[] | select(.phase == "server") | .passed) == 0 and (.exitCode == 1)' \
+    "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
+    || fail "missing junit must report zero for server: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
+
+  CASE="missing junit on failed group preserves exit code and warns"
+  reset_fixtures
+  run_blocked FAKE_FAIL_GROUP=other FAKE_SKIP_JUNIT_GROUP=other FAKE_JUNIT_XML=1 "${run[@]}" run
+  has "$OUT" "nextest 묶음 other 종료값 100"
+  has "$OUT" "경고: nextest 묶음 other 의 JUnit 결과가 없거나 읽을 수 없습니다"
+  jq -e '(.phases[] | select(.phase == "other") | .passed) == 0 and (.exitCode == 1)' \
+    "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
+    || fail "missing failed junit mismatch: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
+
+  CASE="store permission denied keeps exit code 96 and skips stale junit"
+  reset_fixtures
+  mkdir -p "$FAKE_REPO/server-rs/target/nextest/server"
+  echo '<testsuites name="stale" tests="55" failures="0" errors="0"/>' > "$FAKE_REPO/server-rs/target/nextest/server/junit.xml"
+  run_blocked FAKE_STORE_DENIED_GROUP=server FAKE_JUNIT_XML=1 "${run[@]}" run
+  has "$OUT" "nextest 묶음 server 종료값 96"
+  has "$OUT" "FAIL: 단계 server: fail"
+  jq -e '(.phases[] | select(.phase == "server") | .passed) == 0 and (.exitCode == 1)' \
+    "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
+    || fail "denied store mismatch: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
+
+  if [ "$(id -u)" -ne 0 ]; then
+    CASE="unreadable junit fails cleanly without crashing slowestTests"
+    reset_fixtures
+    run_blocked FAKE_UNREADABLE_JUNIT_GROUP=server FAKE_JUNIT_CASES=1 "${run[@]}" run
+    has "$OUT" "FAIL: nextest 묶음 server 의 JUnit 결과가 없거나 읽을 수 없습니다"
+    jq -e '(.phases[] | select(.phase == "server") | .passed) == 0 and (.phases[] | select(.phase == "other") | .passed) == 6 and (.exitCode == 1)' \
+      "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
+      || fail "unreadable junit mismatch: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
+
+    CASE="unwritable report destination warns while preserving counts and exit 0"
+    reset_fixtures
+    mkdir -p "$TMP_DIR/target/nextest/default"
+    chmod a-w "$TMP_DIR/target/nextest/default"
+    run_ok FAKE_JUNIT_CASES=1 "${run[@]}" run
+    chmod u+w "$TMP_DIR/target/nextest/default"
+    has "$OUT" "경고: JUnit 결과를 복사하지 못했습니다 (server)"
+    has "$OUT" "total          ok"
+    has "$OUT" "srv_14.2"
+  fi
+
+  CASE="concurrent runs with separate targets keep isolated junit and summary"
+  reset_fixtures
+  conc_a="$TMP_DIR/elsewhere/conc-a"
+  conc_b="$TMP_DIR/elsewhere/conc-b"
+  fx_a="$TMP_DIR/elsewhere/fx-a"
+  fx_b="$TMP_DIR/elsewhere/fx-b"
+  fake_a="$TMP_DIR/elsewhere/fake-a"
+  fake_b="$TMP_DIR/elsewhere/fake-b"
+  mkdir -p "$conc_a" "$conc_b" "$fx_a/server" "$fx_a/other" "$fx_a/nested" "$fx_b/server" "$fx_b/other" "$fx_b/nested"
+  cp -R "$FAKE_DIR" "$fake_a"
+  cp -R "$FAKE_DIR" "$fake_b"
+  : > "$fake_a/calls"
+  : > "$fake_a/ran"
+  : > "$fake_b/calls"
+  : > "$fake_b/ran"
+  for group in server other nested; do
+    mkdir -p "$FAKE_REPO/server-rs/target/nextest/$group"
+    printf '<testsuites name="stale" tests="999" failures="0" errors="0"/>\n' > "$FAKE_REPO/server-rs/target/nextest/$group/junit.xml"
+    printf '<testsuites name="a" tests="10" failures="0" errors="0"><testsuite name="a" tests="10" failures="0" errors="0"><testcase classname="a" name="run_a_%s" time="3.1"/></testsuite></testsuites>\n' "$group" > "$fx_a/$group/junit.xml"
+    printf '<testsuites name="b" tests="20" failures="2" errors="0"><testsuite name="b" tests="20" failures="2" errors="0"><testcase classname="b" name="run_b_%s" time="5.2"/></testsuite></testsuites>\n' "$group" > "$fx_b/$group/junit.xml"
+  done
+  (
+    rc_a=0
+    "${RUNNER_ENV[@]}" FAKE_DIR="$fake_a" CARGO_TARGET_DIR="$conc_a" FAKE_JUNIT_DIR="$fx_a" \
+      FAKE_SLOW="run-server" "${run[@]}" run > "$TMP_DIR/elsewhere/a.out" 2>&1 || rc_a=$?
+    echo "$rc_a" > "$TMP_DIR/elsewhere/a.rc"
+  ) &
+  pid_a=$!
+  (
+    rc_b=0
+    "${RUNNER_ENV[@]}" FAKE_DIR="$fake_b" CARGO_TARGET_DIR="$conc_b" FAKE_JUNIT_DIR="$fx_b" \
+      FAKE_FAIL_GROUP=other FAKE_SLOW="run-other" "${run[@]}" run > "$TMP_DIR/elsewhere/b.out" 2>&1 || rc_b=$?
+    echo "$rc_b" > "$TMP_DIR/elsewhere/b.rc"
+  ) &
+  pid_b=$!
+  wait "$pid_a" "$pid_b"
+  [ "$(cat "$TMP_DIR/elsewhere/a.rc")" = 0 ] || fail "concurrent run A failed: $(cat "$TMP_DIR/elsewhere/a.out")"
+  [ "$(cat "$TMP_DIR/elsewhere/b.rc")" = 1 ] || fail "concurrent run B unexpected rc: $(cat "$TMP_DIR/elsewhere/b.rc")"
+  jq -e '(.exitCode == 0) and ((.phases[] | select(.phase == "total")) | (.passed == 30 and .failed == 0)) and (.slowestTests | all(.name | startswith("run_a_")))' \
+    "$conc_a/nextest/default/timings.json" > /dev/null \
+    || fail "concurrent run A summary mismatch: $(cat "$conc_a/nextest/default/timings.json")"
+  jq -e '(.exitCode == 1) and ((.phases[] | select(.phase == "total")) | (.passed == 54 and .failed == 6)) and (.slowestTests | all(.name | startswith("run_b_")))' \
+    "$conc_b/nextest/default/timings.json" > /dev/null \
+    || fail "concurrent run B summary mismatch: $(cat "$conc_b/nextest/default/timings.json")"
+  store_a="$(sed -n 's/^storedir server //p' "$fake_a/calls")"
+  store_b="$(sed -n 's/^storedir server //p' "$fake_b/calls")"
+  [ -n "$store_a" ] && [ -n "$store_b" ] && [ "$store_a" != "$store_b" ] \
+    || fail "concurrent runs shared store dir: '$store_a' vs '$store_b'"
+  has "$FAKE_REPO/server-rs/target/nextest/server/junit.xml" 'name="stale"'
+
+  CASE="nextest config missing or conflicting fails before builds"
+  reset_fixtures
+  rm "$FAKE_REPO/server-rs/.config/nextest.toml"
+  run_blocked "${run[@]}" run
+  has "$OUT" "nextest 설정 파일이 없거나 읽을 수 없습니다"
+  lacks "$CALLS" "nextest run"
+  reset_fixtures
+  printf '\n[store]\ndir = "custom"\n' >> "$FAKE_REPO/server-rs/.config/nextest.toml"
+  run_blocked "${run[@]}" run
+  has "$OUT" "실행별 nextest 설정 파일을 만들지 못했습니다"
+  lacks "$CALLS" "nextest run"
+  reset_fixtures
+  sed -i.bak 's|path = "junit.xml"|path = "/abs/junit.xml"|' "$FAKE_REPO/server-rs/.config/nextest.toml"
+  rm -f "$FAKE_REPO/server-rs/.config/nextest.toml.bak"
+  run_blocked "${run[@]}" run
+  has "$OUT" "실행별 nextest 설정 파일을 만들지 못했습니다"
+  lacks "$CALLS" "nextest run"
+
+  CASE="TMPDIR with spaces produces valid nextest config and aggregates counts"
+  reset_fixtures
+  space_tmp="$TMP_DIR/elsewhere/tmp with space"
+  mkdir -p "$space_tmp"
+  run_ok TMPDIR="$space_tmp" FAKE_JUNIT_XML=1 "${run[@]}" run
+  jq -e '(.phases[] | select(.phase == "total")) | (.passed == 16 and .failed == 1 and .ignored == 1)' \
+    "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
+    || fail "space TMPDIR counts mismatch: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
 
   echo "ok: $SHELL_BIN"
 done
