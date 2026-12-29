@@ -3,7 +3,7 @@ const APA={[CL]:[['내 계정','이번 주',62],['가게 계정','이번 주',96
 const apl=p=>(APA[p]||[]).map(x=>S.az==p&&x[2]!='bill'?[x[0],x[1],0,x[3]||'3시간 10분']:x)
 const apon=p=>!!val(`apv/${p}//${ART}`,false)
 const apr=p=>[logo(p),wn(p),`계정 ${APA[p].length}개`,apon(p)?'켜짐':'꺼짐','apv:'+p]
-const ARG=()=>G(ART,APV.map(p=>R(...apr(p)).replace('<button ',`<button aria-current="${S.at=='acauto'&&S.apv==p}" `)))
+const ARG=()=>G(ART,APV.map(p=>R(...apr(p)).replace('<button ',`<button aria-current="${(!ph()&&S.setOpen?S.setPage:S.at)=='acauto'&&S.apv==p}" `)))
 const TRM=t=>sh('msg','작은 글',t,'a-t trm','p')
 const apk=(n,w,q,at,zero,on)=>{const bill=q=='bill';return`<div class="rw"><i class="ld"><b>${n[0]}</b></i><span class="tx"><b>${n}</b><small class="num">${bill?on?'자동 전환에서 제외됨'+(zero?'':' · 남은 계정으로 실행'):'결제가 멈춰 쓸 수 없어요':`${w} · ${q}% 남음${at?` · ${at} 뒤 초기화`:''}`}</small></span>${bill?`<em class="bdg ${zero?'bad':''}">결제 중단</em>`:q?'':`<em class="${zero?'wn':''}">한도 도달</em>`}</div>`}
 const apz=p=>{const L=apl(p);return L.length&&!L.some(x=>x[2]!='bill'&&x[2]>0)}
