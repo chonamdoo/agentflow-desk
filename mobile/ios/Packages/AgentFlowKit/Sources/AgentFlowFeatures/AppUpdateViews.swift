@@ -95,6 +95,22 @@ public struct AppUpdateView: View {
                         store.send(.setAlertsEnabled(!state.alertsEnabled))
                     }
                 )
+
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    Text("연결한 컴퓨터 · 개발 도구")
+                        .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
+                        .foregroundStyle(palette.fg)
+                    Text("휴대폰에서는 개발 도구 CLI 버전을 읽기 전용으로만 확인합니다. 업데이트와 재시작은 연결한 컴퓨터의 설정 화면에서 진행합니다.")
+                        .font(.system(size: AgentFlowTypeSize.xxs, weight: .regular))
+                        .foregroundStyle(palette.fg3)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(AgentFlowSpace.u4)
+                .background(
+                    RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                        .fill(palette.s1)
+                )
+                .accessibilityIdentifier("app-update-host-cli-readonly-card")
             }
             .padding(.horizontal, AgentFlowSpace.u5)
             .padding(.top, AgentFlowSpace.u3)

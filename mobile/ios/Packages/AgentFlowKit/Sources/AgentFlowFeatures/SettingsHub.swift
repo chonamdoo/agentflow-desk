@@ -238,6 +238,7 @@ enum SettingsHubDetailNavigation {
 struct SettingsHub: View {
     let settings: SettingsView
     let router: AppRouter
+    let appUpdates: AppUpdateStore?
     @State private var query = ""
     @State private var page: DeskPreference?
     @State private var secondaryPage: DeskPreference?
@@ -249,9 +250,15 @@ struct SettingsHub: View {
 
     private let initialPage: DeskPreference?
 
-    init(settings: SettingsView, router: AppRouter, initialPage: DeskPreference? = nil) {
+    init(
+        settings: SettingsView,
+        router: AppRouter,
+        initialPage: DeskPreference? = nil,
+        appUpdates: AppUpdateStore? = nil
+    ) {
         self.settings = settings
         self.router = router
+        self.appUpdates = appUpdates
         self.initialPage = initialPage
         _page = State(initialValue: initialPage)
     }
@@ -541,10 +548,14 @@ struct SettingsHub: View {
                 .accessibilityAddTraits(.isHeader)
             VStack(spacing: 0) {
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    let updateDotLabel = (row.0 == "기기" && appUpdates?.state.showsHomeNotice == true)
+                        ? "확인된 새 버전 업데이트 있음"
+                        : nil
                     settingsHubRow(
                         title: row.0,
                         subtitle: row.1,
                         symbolName: row.2,
+                        updateDotLabel: updateDotLabel,
                         palette: palette,
                         action: row.3
                     )
@@ -557,6 +568,7 @@ struct SettingsHub: View {
         title: String,
         subtitle: String?,
         symbolName: String,
+        updateDotLabel: String? = nil,
         palette: AgentFlowPalette,
         action: @escaping () -> Void
     ) -> some View {
@@ -581,6 +593,12 @@ struct SettingsHub: View {
                     }
                 }
                 Spacer(minLength: 0)
+                if let updateDotLabel {
+                    NaraUpdateNoticeDot(
+                        label: updateDotLabel,
+                        identifier: "settings-hub-device-update-dot"
+                    )
+                }
             }
             .padding(.leading, AgentFlowSpace.u6)
             .padding(.trailing, AgentFlowSpace.u4)

@@ -70,11 +70,14 @@ export interface WebUpdateEvaluation {
 
 interface UpdateNoticeState {
   deferredVersion: string | null;
+  deferredByItem: Record<string, string>;
   lastSuccess: WebUpdateLastSuccess | null;
   checkFailure: WebUpdateCheckFailure | null;
   sidebarNoticeOwners: number;
   deferVersion: (version: string) => void;
   clearDeferral: () => void;
+  deferItem: (itemKey: string, version: string) => void;
+  clearItemDeferral: (itemKey: string) => void;
   recordSuccess: (entry: WebUpdateLastSuccess) => void;
   recordFailure: (message: string, atCheckedAt: string | null) => void;
   clearFailure: () => void;
@@ -83,11 +86,35 @@ interface UpdateNoticeState {
 
 export const useUpdateNoticeStore = create<UpdateNoticeState>()((set) => ({
   deferredVersion: null,
+  deferredByItem: {},
   lastSuccess: null,
   checkFailure: null,
   sidebarNoticeOwners: 0,
-  deferVersion: (version) => set({ deferredVersion: version }),
-  clearDeferral: () => set({ deferredVersion: null }),
+  deferVersion: (version) =>
+    set((s) => ({
+      deferredVersion: version,
+      deferredByItem: { ...s.deferredByItem, app: version },
+    })),
+  clearDeferral: () =>
+    set((s) => {
+      const next = { ...s.deferredByItem };
+      delete next.app;
+      return { deferredVersion: null, deferredByItem: next };
+    }),
+  deferItem: (itemKey, version) =>
+    set((s) => ({
+      deferredVersion: itemKey === "app" ? version : s.deferredVersion,
+      deferredByItem: { ...s.deferredByItem, [itemKey]: version },
+    })),
+  clearItemDeferral: (itemKey) =>
+    set((s) => {
+      const next = { ...s.deferredByItem };
+      delete next[itemKey];
+      return {
+        deferredVersion: itemKey === "app" ? null : s.deferredVersion,
+        deferredByItem: next,
+      };
+    }),
   recordSuccess: (entry) =>
     set({
       lastSuccess: {
@@ -212,19 +239,6 @@ export function evaluateWebUpdate(input: WebUpdateEvaluationInput): WebUpdateEva
       phase: "checking",
       targetVersion: null,
       sourceKind: "unverified",
-      isDeferred: false,
-      canShowRefreshGuide: false,
-      canShowSidebarNotice: false,
-      errorMessage: null,
-    };
-  }
-
-  if (input.noticesEnabled === false || (status && (!status.enabled || status.mode === "off"))) {
-    return {
-      ...base,
-      phase: "disabled",
-      targetVersion: null,
-      sourceKind: "disabled",
       isDeferred: false,
       canShowRefreshGuide: false,
       canShowSidebarNotice: false,
@@ -510,4 +524,72 @@ export function summarizeUnsavedWork(
     attachmentCount,
     hasUnsavedWork: draftCount > 0 || attachmentCount > 0,
   };
+}
+
+export interface ConfirmedToolUpdateEntry {
+  readonly itemKey: string;
+  readonly provider: string;
+  readonly latestVersion: string;
+  readonly executablePath?: string | null;
+}
+
+export interface ConfirmedUpdateNoticeSummary {
+  readonly hasUpdate: boolean;
+  readonly appVersion: string | null;
+  readonly toolUpdates: readonly ConfirmedToolUpdateEntry[];
+  readonly accessibleLabel: string | null;
+}
+
+export function collectConfirmedToolUpdates(
+  summaryItems: UpdateStatus["cliUpdateSummary"],
+  deferredByItem: Record<string, string>,
+): ConfirmedToolUpdateEntry[] {
+  if (!summaryItems || summaryItems.length === 0) return [];
+  const seenProviders = new Set<string>();
+  const out: ConfirmedToolUpdateEntry[] = [];
+  for (const item of summaryItems) {
+    if (item.displayState !== "update_available") continue;
+    const latest = item.latestVersion?.trim();
+    if (!latest) continue;
+    const providerKey = item.provider.trim().toLowerCase();
+    if (!providerKey || seenProviders.has(providerKey)) continue;
+    const itemKey = `cli:${providerKey}`;
+    if (deferredByItem[itemKey] === latest) continue;
+    seenProviders.add(providerKey);
+    out.push({
+      itemKey,
+      provider: item.provider,
+      latestVersion: latest,
+    });
+  }
+  return out;
+}
+
+export function summarizeConfirmedUpdateNotice(input: {
+  readonly evaluation: WebUpdateEvaluation;
+  readonly status: UpdateStatus | undefined;
+  readonly deferredByItem: Record<string, string>;
+  readonly noticesEnabled: boolean;
+  readonly online: boolean;
+  readonly isKo?: boolean;
+}): ConfirmedUpdateNoticeSummary {
+  if (!input.noticesEnabled || !input.online) {
+    return { hasUpdate: false, appVersion: null, toolUpdates: [], accessibleLabel: null };
+  }
+  const appVersion = input.evaluation.canShowSidebarNotice
+    ? input.evaluation.targetVersion
+    : null;
+  const toolUpdates = collectConfirmedToolUpdates(
+    input.status?.cliUpdateSummary,
+    input.deferredByItem,
+  );
+  const hasUpdate = appVersion !== null || toolUpdates.length > 0;
+  if (!hasUpdate) {
+    return { hasUpdate: false, appVersion: null, toolUpdates: [], accessibleLabel: null };
+  }
+  const isKo = input.isKo ?? true;
+  const accessibleLabel = isKo
+    ? "확인된 새 버전 업데이트 있음"
+    : "Confirmed update available";
+  return { hasUpdate: true, appVersion, toolUpdates, accessibleLabel };
 }

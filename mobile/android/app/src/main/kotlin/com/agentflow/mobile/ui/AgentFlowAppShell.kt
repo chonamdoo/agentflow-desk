@@ -86,7 +86,6 @@ import com.agentflow.mobile.ui.components.executionHostLabel
 import com.agentflow.mobile.ui.components.normalizeServiceTierId
 import com.agentflow.mobile.ui.screens.AccountManagementBinding
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
-import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.ui.screens.ApprovalScreen
 import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
@@ -1128,6 +1127,11 @@ fun AgentFlowAppShell(
                     onProjectTool = { push(AppDestination.Projects(it)) },
                     onSettingsTool = { push(AppDestination.Settings(it)) },
                     readLimits = usageViewModel::subscriptionLimits,
+                    updateNoticeLabel = if (!homeState.isHostOffline && appReleaseUpdateState.shouldShowHomeNotice && appReleaseUpdateState.availableRelease != null) {
+                        "확인된 새 버전 업데이트 있음"
+                    } else {
+                        null
+                    },
                 ),
                 com.agentflow.mobile.ui.components.LocalComposerUsage provides activeHost?.let { host ->
                     com.agentflow.mobile.ui.components.ComposerUsageSource(
@@ -1180,16 +1184,7 @@ fun AgentFlowAppShell(
                             homeViewModel.refresh()
                         }
                     }
-                    val homeUpdateRelease = appReleaseUpdateState.availableRelease
                     Column(modifier = Modifier.fillMaxSize()) {
-                        if (appReleaseUpdateState.shouldShowHomeNotice && homeUpdateRelease != null) {
-                            AppUpdateHomeNoticeBanner(
-                                versionName = homeUpdateRelease.versionName,
-                                onOpenUpdates = { push(AppDestination.AppUpdates) },
-                                modifier = Modifier
-                                    .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
-                            )
-                        }
                         BriefingScreen(
                             home = homeState,
                             state = briefingState,

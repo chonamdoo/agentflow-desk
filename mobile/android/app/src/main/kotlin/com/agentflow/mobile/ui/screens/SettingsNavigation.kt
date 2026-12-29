@@ -271,19 +271,37 @@ internal fun SettingsIndex(
                 }
                 pages.forEach { page ->
                     item(key = page.name) {
-                        NaraRow(
-                            title = page.title,
-                            subtitle = summaries[page]?.takeIf { it.isNotBlank() } ?: page.detail,
-                            leading = {
-                                Icon(
-                                    imageVector = page.icon,
-                                    contentDescription = null,
-                                    tint = tokens.fg3,
-                                    modifier = Modifier.size(20.dp),
+                        val updateDotLabel = if (page == SettingsPage.DEVICES) {
+                            com.agentflow.mobile.ui.components.LocalMobileMenu.current?.updateNoticeLabel
+                        } else {
+                            null
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            NaraRow(
+                                title = page.title,
+                                subtitle = summaries[page]?.takeIf { it.isNotBlank() } ?: page.detail,
+                                modifier = Modifier.weight(1f),
+                                leading = {
+                                    Icon(
+                                        imageVector = page.icon,
+                                        contentDescription = null,
+                                        tint = tokens.fg3,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                },
+                                onClick = { open(page) },
+                            )
+                            if (updateDotLabel != null) {
+                                com.agentflow.mobile.core.designsystem.components.nara.NaraUpdateNoticeDot(
+                                    label = updateDotLabel,
+                                    testTag = "settings-devices-update-dot",
+                                    modifier = Modifier.padding(end = AgentFlowSpacing.s3u),
                                 )
-                            },
-                            onClick = { open(page) },
-                        )
+                            }
+                        }
                     }
                 }
             }

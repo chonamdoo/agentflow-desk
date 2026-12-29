@@ -393,7 +393,7 @@ export function WebUpdateCard({
               variant="action"
               size="lg"
               data-testid="web-update-check-btn"
-              disabled={isDisabled}
+              disabled={!online}
               onClick={() => void handleCheckUpdates()}
               className="min-h-[var(--sz-control-lg)] gap-[var(--s2_5u)] rounded-[var(--r-lg)] px-[var(--s4u)] text-[length:var(--t-body)] font-semibold"
             >

@@ -2458,6 +2458,12 @@ impl TaskListPane {
             None,
             palette,
         )
+        .when_some(self.update_notice_version.as_deref(), |el, _version| {
+            el.child(crate::app_updates::render_update_notice_dot(
+                "sidebar-update-notice",
+                palette,
+            ))
+        })
         .tab_index(0)
         .on_click(move |_, _, _| on_settings());
         let usage = subscription.map(|footer| footer.usage);
@@ -2510,25 +2516,11 @@ impl TaskListPane {
             })
             .child(footer_cell(false, settings.into_any_element()));
 
-        let update_notice = self.update_notice_version.as_deref().map(|version| {
-            let on_open_notice = self
-                .on_open_update_notice
-                .clone()
-                .unwrap_or_else(|| self.callbacks.on_select_settings.clone());
-            crate::app_updates::render_sidebar_update_notice(
-                version,
-                palette,
-                self.layout_probe.clone(),
-                move || on_open_notice(),
-                self.display_lang,
-            )
-        });
         let footer = div()
             .w_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .children(update_notice)
             .child(footer);
 
         let body_layout = sidebar_body_layout(self.sidebar_body_measure.get());

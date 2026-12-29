@@ -14,7 +14,9 @@ import {
 import { lazy, Suspense, useRef, useState } from "react";
 import { StatusDot } from "@/components/common/status-dot";
 import { useSettings } from "@/components/settings/settings-ui";
+import { useConfirmedUpdateNotice } from "@/components/shell/sidebar/sidebar-update-notice";
 import { Button } from "@/components/ui/button";
+import { UpdateNoticeDot } from "@/components/ui/design-system";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isMockMode } from "@/lib/api";
@@ -208,6 +210,7 @@ export function SidebarFooter({
   const setThemePreference = useThemeStore((s) => s.setPreference);
   const openShortcuts = useUiStore((s) => s.setShortcutsOpen);
   const setUsageOverlayOpen = useUiStore((s) => s.setUsageOverlayOpen);
+  const updateNotice = useConfirmedUpdateNotice();
   const { lang, setLanguage, t } = useI18n();
   const { update } = useSettings();
   const dark = useResolvedTheme() === "dark";
@@ -403,8 +406,12 @@ export function SidebarFooter({
               <Button
                 variant="ghost"
                 size="icon-sm"
-                className="size-8 pointer-coarse:size-[var(--sz-control-lg)] shrink-0 rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
-                aria-label={t("footer.settings")}
+                className="relative size-8 pointer-coarse:size-[var(--sz-control-lg)] shrink-0 rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+                aria-label={
+                  updateNotice.hasUpdate && updateNotice.accessibleLabel
+                    ? `${t("footer.settings")} · ${updateNotice.accessibleLabel}`
+                    : t("footer.settings")
+                }
                 asChild
               >
                 <Link
@@ -413,6 +420,13 @@ export function SidebarFooter({
                   state={{ settingsSessionId: sessionId }}
                 >
                   <Settings />
+                  {updateNotice.hasUpdate && updateNotice.accessibleLabel && (
+                    <UpdateNoticeDot
+                      label={updateNotice.accessibleLabel}
+                      testId="sidebar-rail-update-notice"
+                      className="absolute top-1.5 right-1.5"
+                    />
+                  )}
                 </Link>
               </Button>
             </TooltipTrigger>

@@ -66,6 +66,7 @@ internal data class MobileMenuActions(
     val onProjectTool: (ProjectStart) -> Unit,
     val onSettingsTool: (SettingsStart) -> Unit,
     val readLimits: (HostProfile) -> Flow<Loadable<List<SubscriptionLimit>?>>,
+    val updateNoticeLabel: String? = null,
 )
 
 internal val LocalMobileMenu = compositionLocalOf<MobileMenuActions?> { null }
@@ -92,6 +93,7 @@ internal fun MobileActionRow(
     forward: Boolean = false,
     compact: Boolean = false,
     active: Boolean = false,
+    trailingDotLabel: String? = null,
     onClick: () -> Unit,
 ) {
     val colors = AgentFlowTokens.colors
@@ -129,6 +131,12 @@ internal fun MobileActionRow(
             overflow = TextOverflow.Ellipsis,
         )
         if (forward) Icon(DsIcons.Chevron, null, Modifier.size(AgentFlowComponentSize.iconMd), tint = colors.fg3)
+        if (trailingDotLabel != null) {
+            com.agentflow.mobile.core.designsystem.components.nara.NaraUpdateNoticeDot(
+                label = trailingDotLabel,
+                testTag = "drawer-settings-update-dot",
+            )
+        }
         if (hint != null) {
             Text(
                 hint,

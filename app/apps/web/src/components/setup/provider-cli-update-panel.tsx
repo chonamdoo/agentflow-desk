@@ -40,7 +40,9 @@ export function ProviderCliUpdatePanel() {
     }
   }
 
-  const dedupedTargets = deduplicateCliUpdateProviders(rawTargets.filter((item) => item.installed));
+  const dedupedTargets = deduplicateCliUpdateProviders(rawTargets);
+  const installedTargets = dedupedTargets.filter((item) => item.installed);
+  const nonInstalledTargets = dedupedTargets.filter((item) => !item.installed);
 
   return (
     <div data-testid="provider-cli-updates-panel" className="space-y-[var(--s4u)]">
@@ -71,7 +73,7 @@ export function ProviderCliUpdatePanel() {
             </div>
           ) : (
             <div className="divide-y divide-[var(--line)]">
-              {dedupedTargets.map((target) => (
+              {installedTargets.map((target) => (
                 <ProviderCliUpdateRow
                   key={target.id}
                   providerId={target.id}
@@ -79,6 +81,20 @@ export function ProviderCliUpdatePanel() {
                   installed={target.installed}
                   showHeaderTitle
                 />
+              ))}
+              {nonInstalledTargets.map((target) => (
+                <div
+                  key={target.id}
+                  data-testid={`provider-cli-noninstalled-row-${target.id}`}
+                  className="flex flex-wrap items-center justify-between gap-[var(--s2u)] py-[var(--s3u)]"
+                >
+                  <span className="min-w-0 truncate text-[length:var(--t-2xs)] font-medium text-foreground">
+                    {target.displayName} CLI
+                  </span>
+                  <span className="text-[length:var(--t-2xs)] text-muted-foreground">
+                    {target.executablePath ? "미설치" : "미설치 · API 전용"}
+                  </span>
+                </div>
               ))}
             </div>
           )}

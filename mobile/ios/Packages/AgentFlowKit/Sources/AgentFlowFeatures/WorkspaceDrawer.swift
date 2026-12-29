@@ -95,7 +95,9 @@ struct WorkspaceDrawer: ViewModifier {
                     pinErrorMessage: pinErrorMessage,
                     onDismissPinError: { pinErrorMessage = nil },
                     installedVersion: appUpdates?.state.installed.version ?? InstalledAppIdentity.current().version,
-                    availableUpdateVersion: appUpdates?.state.availableSnapshot?.latestVersion,
+                    availableUpdateVersion: appUpdates?.state.showsHomeNotice == true
+                        ? appUpdates?.state.availableSnapshot?.latestVersion
+                        : nil,
                     onOpenAppUpdates: {
                         pendingOpenUpdatesAfterQuickAccess = true
                         quickAccessPresented = false

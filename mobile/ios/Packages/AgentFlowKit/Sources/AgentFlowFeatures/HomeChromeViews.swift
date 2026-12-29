@@ -1236,6 +1236,12 @@ struct HomeQuickAccessSheet: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 0)
+                    if availableUpdateVersion != nil {
+                        NaraUpdateNoticeDot(
+                            label: "확인된 새 버전 업데이트 있음",
+                            identifier: "home-drawer-settings-update-dot"
+                        )
+                    }
                 }
                 .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
                 .contentShape(Rectangle())

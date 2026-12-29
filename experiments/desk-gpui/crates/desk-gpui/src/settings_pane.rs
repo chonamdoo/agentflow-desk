@@ -2286,7 +2286,15 @@ impl SettingsPane {
 
     pub fn current_sidebar_update_notice(&self) -> Option<String> {
         let notice_enabled = self.settings.updates.effective_mode() != UpdateMode::Off;
-        self.app_update.sidebar_notice_version(notice_enabled)
+        if let Some(app_ver) = self.app_update.sidebar_notice_version(notice_enabled) {
+            return Some(app_ver);
+        }
+        if !notice_enabled {
+            return None;
+        }
+        self.updates
+            .as_ref()
+            .and_then(|u| crate::app_updates::confirmed_cli_update_version(&u.cli_update_summary))
     }
 
     pub fn notify_sidebar_update_notice(&self) {
@@ -7305,15 +7313,42 @@ this.spawn_computer_action(cx, async move {
             ));
         col = col.child(app_update_section);
 
-        let cli_updates_entry = Self::render_section_card(
+        let mut cli_updates_entry = Self::render_section_card(
             palette,
-            lang.text("CLI 업데이트", "CLI updates"),
-            Some(lang.text("공식 CLI 버전과 자동 업데이트 설정은 모델 · 계정 화면에서 통합 관리합니다.", "Manage official CLI versions and automatic updates together on the Models & Accounts screen.")),
-        )
-        .child(Self::render_setting_row(
+            lang.text("개발 도구 CLI 업데이트", "Developer tool CLI updates"),
+            Some(lang.text("나라 앱 업데이트와 별도로 표시합니다. 설치와 재시작 영향은 도구별 화면에서 확인한 뒤 실행합니다.", "Shown separately from Nara app updates. Review install and restart impact on the tool screen before running.")),
+        );
+        if let Some(summary) = self
+            .updates
+            .as_ref()
+            .map(|u| u.cli_update_summary.as_slice())
+            .filter(|items| !items.is_empty())
+        {
+            for row in crate::app_updates::render_cli_summary_rows(summary, palette, lang) {
+                cli_updates_entry = cli_updates_entry.child(row);
+            }
+        } else {
+            cli_updates_entry = cli_updates_entry.child(
+                div()
+                    .py(px(space::S1U))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(lang.text(
+                        "캐시된 CLI 버전 정보가 아직 없습니다. 도구별 화면에서 확인하세요.",
+                        "No cached CLI version info yet. Check on the tools screen.",
+                    )),
+            );
+        }
+        let cli_updates_entry = cli_updates_entry.child(Self::render_setting_row(
             palette,
             lang.text("도구별 CLI 업데이트", "CLI updates by tool"),
-            Some(lang.text("설정 → 모델 · 계정 → CLI 업데이트 화면으로 바로 이동합니다.", "Go straight to Settings → Models & Accounts → CLI updates.").to_string()),
+            Some(
+                lang.text(
+                    "설정 → 모델 · 계정 → CLI 업데이트 화면으로 바로 이동합니다.",
+                    "Go straight to Settings → Models & Accounts → CLI updates.",
+                )
+                .to_string(),
+            ),
             Self::render_action_button(
                 "settings-updates-open-cli-updates",
                 lang.text("도구별 버전 보기", "View tool versions"),
@@ -8126,7 +8161,10 @@ this.spawn_update_action(cx, async move {
                 continue;
             }
             let active = self.active_tab == tab;
-            tabs_bar = tabs_bar.child(Self::render_pill_button(
+            let show_updates_dot = tab == SettingsTab::UpdatesNetwork
+                && !active
+                && self.current_sidebar_update_notice().is_some();
+            let pill = Self::render_pill_button(
                 format!("settings-tab-{tab:?}"),
                 tab.label(self.display_lang),
                 active,
@@ -8139,7 +8177,22 @@ this.spawn_update_action(cx, async move {
                     cx.notify();
                 },
                 cx,
-            ));
+            );
+            tabs_bar = if show_updates_dot {
+                tabs_bar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1U))
+                        .child(pill)
+                        .child(crate::app_updates::render_update_notice_dot(
+                            "settings-tab-updates-dot",
+                            palette,
+                        )),
+                )
+            } else {
+                tabs_bar.child(pill)
+            };
         }
 
         let notice_banner = self.notice.as_ref().map(|(msg, is_err)| {

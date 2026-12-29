@@ -407,6 +407,7 @@ export function Sidebar({
         <Settings className="size-4" data-testid="sidebar-settings-link" />
       </span>
       <span className="min-w-0 flex-1 truncate">{t("footer.settings")}</span>
+      <SidebarUpdateNotice />
     </NavRow>
   );
 
@@ -967,7 +968,7 @@ export function Sidebar({
                   </section>
                 );
               })()}
-            {isDrawer && <SidebarUpdateNotice />}
+            {isDrawer && null}
           </div>
         </ScrollArea>
       </div>
@@ -980,13 +981,10 @@ export function Sidebar({
           {settingsRow}
         </div>
       ) : (
-        <>
-          <SidebarUpdateNotice />
-
-          <div
-            data-testid="sidebar-pinned-footer"
-            className="mt-1 flex shrink-0 flex-col gap-0.5 border-t border-[var(--line)] pt-2"
-          >
+        <div
+          data-testid="sidebar-pinned-footer"
+          className="mt-1 flex shrink-0 flex-col gap-0.5 border-t border-[var(--line)] pt-2"
+        >
             <button
               type="button"
               data-sidebar-row=""
@@ -1051,8 +1049,7 @@ export function Sidebar({
             {usageButton}
 
             {settingsRow}
-          </div>
-        </>
+        </div>
       )}
       {pauseDialog}
       {botCtxMenu && (

@@ -5,11 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebRefreshGuideDialog } from "@/components/settings/web-refresh-guide-dialog";
 import { createMockClient } from "@/lib/api/mock";
 import {
+  collectConfirmedToolUpdates,
   createUpdateCheckCoordinator,
   evaluateWebUpdate,
   isStrictSemver,
   parseWebReleaseNotes,
   resolveCurrentUnsavedWorkScope,
+  summarizeConfirmedUpdateNotice,
   summarizeUnsavedWork,
   useUpdateNoticeStore,
 } from "@/lib/web-update-policy";
@@ -287,5 +289,142 @@ describe("strict SemVer validation, release URL sanitization, and offline paused
       "",
     );
     expect(parseWebReleaseNotes({ url: "/relative/path" }, "0.7.15").url).toBe("");
+  });
+
+  it("computes single confirmed dot across app, tools, deferral, next version, offline, and non-latest states", () => {
+    const appAvail = evaluateWebUpdate({
+      webBundleVersion: "0.7.14",
+      status: makeStatus({ current: "0.7.14", latest: "0.7.15", updateAvailable: true }),
+    });
+    const appCurrent = evaluateWebUpdate({
+      webBundleVersion: "0.7.15",
+      status: makeStatus({ current: "0.7.15", latest: "0.7.15", updateAvailable: false }),
+    });
+    const toolAvailStatus = makeStatus({
+      current: "0.7.15",
+      latest: "0.7.15",
+      updateAvailable: false,
+      cliUpdateSummary: [
+        {
+          provider: "claude",
+          currentVersion: "1.0.0",
+          latestVersion: "1.1.0",
+          displayState: "update_available",
+          checkedAt: null,
+        },
+        {
+          provider: "codex",
+          currentVersion: "0.9.0",
+          latestVersion: null,
+          displayState: "unavailable",
+          checkedAt: null,
+        },
+        {
+          provider: "agy",
+          currentVersion: "0.1.0",
+          latestVersion: null,
+          displayState: "unsupported_install_method",
+          checkedAt: null,
+        },
+        {
+          provider: "grok",
+          currentVersion: "0.1.0",
+          latestVersion: "0.2.0",
+          displayState: "updating",
+          checkedAt: null,
+        },
+      ],
+    });
+
+    expect(
+      summarizeConfirmedUpdateNotice({
+        evaluation: appCurrent,
+        status: makeStatus({ current: "0.7.15", latest: "0.7.15", updateAvailable: false }),
+        deferredByItem: {},
+        noticesEnabled: true,
+        online: true,
+      }).hasUpdate,
+    ).toBe(false);
+
+    expect(
+      summarizeConfirmedUpdateNotice({
+        evaluation: appAvail,
+        status: makeStatus({ current: "0.7.14", latest: "0.7.15", updateAvailable: true }),
+        deferredByItem: {},
+        noticesEnabled: true,
+        online: true,
+      }).hasUpdate,
+    ).toBe(true);
+
+    const toolsOnly = summarizeConfirmedUpdateNotice({
+      evaluation: appCurrent,
+      status: toolAvailStatus,
+      deferredByItem: {},
+      noticesEnabled: true,
+      online: true,
+    });
+    expect(toolsOnly.hasUpdate).toBe(true);
+    expect(toolsOnly.appVersion).toBeNull();
+    expect(toolsOnly.toolUpdates.map((item) => item.provider)).toEqual(["claude"]);
+
+    expect(
+      summarizeConfirmedUpdateNotice({
+        evaluation: appCurrent,
+        status: toolAvailStatus,
+        deferredByItem: { "cli:claude": "1.1.0" },
+        noticesEnabled: true,
+        online: true,
+      }).hasUpdate,
+    ).toBe(false);
+
+    expect(
+      collectConfirmedToolUpdates(
+        [
+          {
+            provider: "claude",
+            currentVersion: "1.0.0",
+            latestVersion: "1.2.0",
+            displayState: "update_available",
+            checkedAt: null,
+          },
+        ],
+        { "cli:claude": "1.1.0" },
+      ).map((item) => item.latestVersion),
+    ).toEqual(["1.2.0"]);
+
+    expect(
+      summarizeConfirmedUpdateNotice({
+        evaluation: appAvail,
+        status: toolAvailStatus,
+        deferredByItem: { app: "0.7.15" },
+        noticesEnabled: true,
+        online: true,
+      }).hasUpdate,
+    ).toBe(true);
+
+    expect(
+      summarizeConfirmedUpdateNotice({
+        evaluation: appAvail,
+        status: toolAvailStatus,
+        deferredByItem: {},
+        noticesEnabled: true,
+        online: false,
+      }).hasUpdate,
+    ).toBe(false);
+
+    expect(
+      summarizeConfirmedUpdateNotice({
+        evaluation: appAvail,
+        status: toolAvailStatus,
+        deferredByItem: {},
+        noticesEnabled: false,
+        online: true,
+      }).hasUpdate,
+    ).toBe(false);
+
+    useUpdateNoticeStore.getState().deferItem("cli:claude", "1.1.0");
+    expect(useUpdateNoticeStore.getState().deferredByItem["cli:claude"]).toBe("1.1.0");
+    useUpdateNoticeStore.getState().clearItemDeferral("cli:claude");
+    expect(useUpdateNoticeStore.getState().deferredByItem["cli:claude"]).toBeUndefined();
   });
 });

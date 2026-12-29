@@ -2021,7 +2021,8 @@ public struct RootView: View {
             SettingsHub(
                 settings: settings,
                 router: router,
-                initialPage: route.initialPreference
+                initialPage: route.initialPreference,
+                appUpdates: stores.appUpdates
             )
         case .personalDevice:
             SettingsPersonalDeviceGate(

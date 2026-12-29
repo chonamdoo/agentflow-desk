@@ -26,6 +26,7 @@ import { useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { snapshotKey, useOptionalSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useBrowserOnline, useUpdateNoticeStore } from "@/lib/web-update-policy";
 import {
   AUTO_UPDATE_CONSENT_RETRY_NOTE,
   AUTO_UPDATE_CONSENT_SUMMARY,
@@ -165,8 +166,21 @@ export function ProviderCliUpdateRow({
     (s) => s.settings?.providers?.cliAutoUpdate?.[providerId]?.enabled ?? false,
     false,
   );
+  const online = useBrowserOnline();
+  const deferredByItem = useUpdateNoticeStore((s) => s.deferredByItem);
+  const deferItem = useUpdateNoticeStore((s) => s.deferItem);
+  const clearItemDeferral = useUpdateNoticeStore((s) => s.clearItemDeferral);
+  const providerCaps = useOptionalSnapshotData(
+    (s) =>
+      s.runner.providers.find((p) => p.id.toLowerCase() === providerId.toLowerCase())
+        ?.capabilities ?? null,
+    null,
+  );
+  const serverLookupSupported = providerCaps?.latestVersionCheck !== false;
+  const serverAutoUpdateSupported = providerCaps?.optInAutoUpdate === true;
   const cliUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_update");
-  const autoUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_auto_update");
+  const autoUpdateAvailable =
+    isCapabilityAvailable(capabilities, "providers.cli_auto_update") && serverAutoUpdateSupported;
   const enabled = cliUpdateAvailable && installed;
 
   const { data, refetch, isFetching, error: loadError } = useProviderCliUpdate(providerId, enabled);
@@ -175,16 +189,23 @@ export function ProviderCliUpdateRow({
   const reinstallMutation = useReinstallAfRoot();
   const [reinstallingRoot, setReinstallingRoot] = useState<string | null>(null);
   const [consentOpen, setConsentOpen] = useState(false);
+  const [confirmInstallOpen, setConfirmInstallOpen] = useState(false);
   const [recheckingDomain, setRecheckingDomain] = useState<string | null>(null);
   const triggerLockRef = useRef(false);
   const toggleLockRef = useRef(false);
 
   if (!enabled || data?.installed === false) return null;
 
+  const itemKey = `cli:${providerId.trim().toLowerCase()}`;
   const isUpdating = data?.state === "updating" || triggerMutation.isPending;
   const lastUpdate = data?.lastUpdate ?? null;
   const checkStatus = resolveCheckStatus(data);
   const isUnsupportedMethod = checkStatus === "unsupported_install_method";
+  const latestVersion = data?.latestVersion?.trim() || null;
+  const isDeferredForVersion =
+    checkStatus === "update_available" &&
+    latestVersion !== null &&
+    deferredByItem[itemKey] === latestVersion;
   const autoUpdate = data?.autoUpdate ?? null;
   const autoEnabled = autoUpdate ? autoUpdate.enabled : savedAutoSetting;
   const deferText = deferReasonLabel(autoUpdate?.deferReason);
@@ -210,13 +231,28 @@ export function ProviderCliUpdateRow({
         : "skip";
 
   const handleManualUpdate = () => {
-    if (isUpdating || isUnsupportedMethod || triggerLockRef.current) return;
+    if (!online || isUpdating || isUnsupportedMethod || triggerLockRef.current) return;
+    setConfirmInstallOpen(true);
+  };
+
+  const handleConfirmManualUpdate = () => {
+    if (!online || isUpdating || isUnsupportedMethod || triggerLockRef.current) return;
+    setConfirmInstallOpen(false);
     triggerLockRef.current = true;
     triggerMutation.mutate(undefined, {
       onSettled: () => {
         triggerLockRef.current = false;
       },
     });
+  };
+
+  const handleToggleDefer = () => {
+    if (!latestVersion) return;
+    if (isDeferredForVersion) {
+      clearItemDeferral(itemKey);
+    } else {
+      deferItem(itemKey, latestVersion);
+    }
   };
 
   const handleAutoToggleChange = (nextChecked: boolean) => {
@@ -297,7 +333,11 @@ export function ProviderCliUpdateRow({
             </span>
           ) : null}
           {data ? (
-            checkStatus === "unavailable" ? (
+            !serverLookupSupported ? (
+              <span className="ink3" data-testid={`provider-cli-lookup-unsupported-${providerId}`}>
+                최신 버전 조회 미지원
+              </span>
+            ) : checkStatus === "unavailable" ? (
               <span className="ink3" data-testid={`provider-cli-latest-unknown-${providerId}`}>
                 {checkStatusLabel(checkStatus, data.latestVersion)}
               </span>
@@ -581,18 +621,28 @@ export function ProviderCliUpdateRow({
         <Button
           size="xs"
           variant="ghost"
-          disabled={isFetching || isUpdating}
+          disabled={!online || isFetching || isUpdating}
           aria-label={`${displayName} 상태 새로고침`}
           data-testid={`provider-cli-refresh-btn-${providerId}`}
           onClick={() => void refetch()}
         >
           <RefreshCw className={cn("size-3.5", isFetching && "animate-spin")} aria-hidden="true" />
         </Button>
+        {checkStatus === "update_available" && latestVersion ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            data-testid={`provider-cli-later-btn-${providerId}`}
+            onClick={handleToggleDefer}
+          >
+            {isDeferredForVersion ? "알림 다시 켜기" : "나중에"}
+          </Button>
+        ) : null}
         {!isUnsupportedMethod ? (
           <Button
             size="xs"
             variant="outline"
-            disabled={isUpdating}
+            disabled={!online || isUpdating}
             data-testid={`provider-cli-update-btn-${providerId}`}
             onClick={handleManualUpdate}
           >
@@ -605,6 +655,45 @@ export function ProviderCliUpdateRow({
           </Button>
         ) : null}
       </div>
+
+      <Dialog open={confirmInstallOpen} onOpenChange={setConfirmInstallOpen}>
+        <DialogContent data-testid={`provider-cli-confirm-install-dialog-${providerId}`}>
+          <DialogHeader>
+            <DialogTitle>{displayName} CLI 업데이트 확인</DialogTitle>
+            <DialogDescription>
+              {latestVersion
+                ? `현재 버전에서 ${latestVersion} 버전으로 업데이트를 진행합니다.`
+                : "공식 설치 경로를 통해 수동 업데이트를 진행합니다."}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-[var(--s2u)] text-[length:var(--t-ui)] text-muted-foreground">
+            <p>같은 CLI 실행 파일을 쓰는 모든 계정에 동시에 영향을 미칩니다.</p>
+            {data?.executablePath ? (
+              <code className="block max-w-full overflow-x-auto whitespace-nowrap font-mono text-[length:var(--t-3xs)] scroll-thin">
+                {data.executablePath}
+              </code>
+            ) : null}
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              data-testid={`provider-cli-confirm-install-cancel-${providerId}`}
+              onClick={() => setConfirmInstallOpen(false)}
+            >
+              취소
+            </Button>
+            <Button
+              type="button"
+              disabled={!online || isUpdating}
+              data-testid={`provider-cli-confirm-install-confirm-${providerId}`}
+              onClick={handleConfirmManualUpdate}
+            >
+              업데이트 실행
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={consentOpen} onOpenChange={setConsentOpen}>
         <DialogContent data-testid={`provider-cli-auto-consent-dialog-${providerId}`}>

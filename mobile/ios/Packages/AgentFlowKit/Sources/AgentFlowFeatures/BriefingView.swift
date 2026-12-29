@@ -619,15 +619,6 @@ public struct BriefingView: View {
                 .padding(.top, compact ? AgentFlowSpace.u3 : AgentFlowLegacySpace.v40)
             }
 
-            if let appUpdates,
-               appUpdates.state.showsHomeNotice,
-               let latestVersion = appUpdates.state.availableSnapshot?.latestVersion {
-                AppUpdateNoticeBanner(version: latestVersion) {
-                    composerFocused = false
-                    onOpenAppUpdates()
-                }
-            }
-
             if let error = orchestratorState.errorMessage, !hasShellConnectionBanner {
                 RefusalNoticeBanner(title: orchestratorState.errorTitleKo, detail: error)
             }
@@ -709,14 +700,6 @@ public struct BriefingView: View {
         let choiceBlocked = !canSubmit || orchestratorState.isSending || orchestratorState.showsThinkingIndicator
 
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
-            if let appUpdates,
-               appUpdates.state.showsHomeNotice,
-               let latestVersion = appUpdates.state.availableSnapshot?.latestVersion {
-                AppUpdateNoticeBanner(version: latestVersion) {
-                    composerFocused = false
-                    onOpenAppUpdates()
-                }
-            }
             if isConnected && !boardState.attentionCards.isEmpty {
                 HomeAttentionCardsSection(
                     cards: boardState.attentionCards,

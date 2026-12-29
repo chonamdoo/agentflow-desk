@@ -141,7 +141,11 @@ describe("ProviderCliUpdateRow", () => {
 
     const btn = screen.getByTestId("provider-cli-update-btn-claude");
     fireEvent.click(btn);
-    fireEvent.click(btn);
+    expect(triggerProviderCliUpdate).not.toHaveBeenCalled();
+
+    const confirmBtn = await screen.findByTestId("provider-cli-confirm-install-confirm-claude");
+    fireEvent.click(confirmBtn);
+    fireEvent.click(confirmBtn);
 
     await waitFor(() => {
       expect(triggerProviderCliUpdate).toHaveBeenCalledTimes(1);
