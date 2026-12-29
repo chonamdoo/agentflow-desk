@@ -179,8 +179,13 @@ export function mergeTranscripts(have: TranscriptState, next: TranscriptState): 
     };
   }
   const limitResume = newer.limitResume !== undefined ? newer.limitResume : older.limitResume;
+  const hostInstanceId =
+    newer.hostInstanceId !== undefined ? newer.hostInstanceId : older.hostInstanceId;
+  const projectId = newer.projectId !== undefined ? newer.projectId : older.projectId;
   return {
     ...newer,
+    ...(hostInstanceId !== undefined ? { hostInstanceId } : {}),
+    ...(projectId !== undefined ? { projectId } : {}),
     rootThreadId: newer.rootThreadId ?? older.rootThreadId,
     threads,
     turns,

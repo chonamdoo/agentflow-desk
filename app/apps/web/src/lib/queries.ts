@@ -19,6 +19,7 @@ import {
 } from "@tanstack/react-query";
 import { useCallback, useContext, useEffect, useMemo } from "react";
 import { toast } from "sonner";
+import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { type CodeDenClient, useClient, useOptionalClient } from "./api";
 import { onLiveEvent } from "./realtime";
@@ -368,11 +369,12 @@ export function useTranscript(
   const queryClient = useQueryClient();
   const turns = opts.turns ?? TRANSCRIPT_PAGE_TURNS;
   const item = opts.item;
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
   const query = useQuery(transcriptQuery(client, sessionId, turns, item));
   useEffect(() => {
     if (!query.data || query.dataUpdatedAt === 0) return;
-    useTranscriptsStore.getState().load(query.data, { replace: false });
-  }, [query.data, query.dataUpdatedAt]);
+    useTranscriptsStore.getState().load(query.data, { replace: false, hostInstanceId });
+  }, [query.data, query.dataUpdatedAt, hostInstanceId]);
   const seq = query.data?.seq;
   useEffect(() => {
     if (!sessionId || seq === undefined || !item) return;
@@ -422,7 +424,9 @@ export function useEarlierTurns(sessionId: string): EarlierTurns {
         before,
         countEarlier: false,
       });
-      useTranscriptsStore.getState().load(snap);
+      useTranscriptsStore
+        .getState()
+        .load(snap, { hostInstanceId: useConnectionStore.getState().hostInstanceId });
     },
     onError: (error) => toast.error("Couldn't load earlier turns", { description: error.message }),
   });

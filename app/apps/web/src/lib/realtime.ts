@@ -42,6 +42,7 @@ import {
 import { useConnectionStore } from "@/stores/connection";
 import { useFailoverNoticesStore } from "@/stores/failover-notices";
 import { useSessionLimitsStore } from "@/stores/session-limits";
+import { useSessionReadStore } from "@/stores/session-read";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useTurnBookmarksStore } from "@/stores/turn-bookmarks";
 import { rereadAccountFailover } from "./account-rotation";
@@ -496,6 +497,16 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       prev.hostInstanceId !== null &&
       next.hostInstanceId !== null &&
       prev.hostInstanceId !== next.hostInstanceId;
+    if (next.hostInstanceId !== prev.hostInstanceId) {
+      useTranscriptsStore.getState().setHostScope(next.hostInstanceId);
+      useSessionReadStore.getState().setHostScope(next.hostInstanceId);
+    }
+    if (next.auth === "unauthorized" && prev.auth !== "unauthorized") {
+      useTranscriptsStore.getState().clearAll();
+      useSessionReadStore.getState().clearForAuthLoss();
+    } else if (prev.accountScope !== next.accountScope) {
+      useTranscriptsStore.getState().clearAll();
+    }
     if (
       hostInstanceChanged ||
       prev.accountScope !== next.accountScope ||
@@ -725,7 +736,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         .recordTerminal(env.payload.botId, env.payload.conversationId ?? "", env.payload.messageId);
     }
     if (isAgentEnvelope(env)) {
-      useTranscriptsStore.getState().apply(env.sessionId, env.payload, env.seq, env.ts);
+      const knownSession = queryClient
+        .getQueryData<Snapshot>(snapshotKey)
+        ?.sessions.find((s) => s.id === env.sessionId);
+      useTranscriptsStore.getState().apply(env.sessionId, env.payload, env.seq, env.ts, {
+        hostInstanceId: conn().hostInstanceId,
+        ...(knownSession !== undefined ? { projectId: knownSession.projectId ?? null } : {}),
+      });
       if (env.payload.type === "turn.failed" && env.payload.error.code === "usage_limit_reached") {
         limitedTurns.set(env.sessionId, env.payload.turnId);
       }

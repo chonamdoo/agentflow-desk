@@ -85,6 +85,7 @@ import {
 import { clearSnapshotCoalesce, coalesceSnapshotRequest } from "@/lib/snapshot-coalesce";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
+import { useSessionReadStore } from "@/stores/session-read";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { httpAutomationsApi } from "./automations-api";
 import { httpBotBackupsApi } from "./bot-backups-api";
@@ -226,11 +227,16 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
   const http = createFetcher(origin, {
     onUnauthorized: opts.onUnauthorized,
     getConnectionId: () => socket?.getConnectionId() ?? null,
-    onAuthLoss: () => {
+    onAuthLoss: (status) => {
       fileCache.clear();
       clearSnapshotCoalesce(client);
       socket?.clearConnectionId();
-      useTranscriptsStore.getState().clearSubagentControls();
+      if (status === 401) {
+        useTranscriptsStore.getState().clearAll();
+        useSessionReadStore.getState().clearForAuthLoss();
+      } else {
+        useTranscriptsStore.getState().clearSubagentControls();
+      }
     },
   });
   const { get, post, call } = http;
@@ -239,7 +245,8 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     onAuthRevoked: (reason) => {
       fileCache.clear();
       clearSnapshotCoalesce(client);
-      useTranscriptsStore.getState().clearSubagentControls();
+      useTranscriptsStore.getState().clearAll();
+      useSessionReadStore.getState().clearForAuthLoss();
       if (opts.onUnauthorized) {
         opts.onUnauthorized(reason);
       } else {

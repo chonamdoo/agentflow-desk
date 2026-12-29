@@ -108,21 +108,61 @@ function pruneSubagentStopStatus(
   return changed ? next : (prev as Record<string, Record<string, SubagentStopState>>);
 }
 
+export interface TranscriptScopeExpectation {
+  readonly hostInstanceId?: string | null;
+  readonly projectId?: string | null;
+}
+
+function scopeMatchesTranscript(
+  existing: TranscriptState,
+  expected: TranscriptScopeExpectation | undefined,
+): boolean {
+  if (!expected) return true;
+  if (
+    expected.hostInstanceId !== undefined &&
+    existing.hostInstanceId &&
+    expected.hostInstanceId &&
+    existing.hostInstanceId !== expected.hostInstanceId
+  ) {
+    return false;
+  }
+  if (
+    expected.projectId !== undefined &&
+    existing.projectId !== undefined &&
+    (existing.projectId ?? null) !== (expected.projectId ?? null)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 interface TranscriptsState {
   byId: Record<string, TranscriptState>;
   subagentStopStatus: Record<string, Record<string, SubagentStopState>>;
   lruOrder: string[];
   activeSessionId: string | null;
+  hostInstanceId: string | null;
   pinnedIds: Record<string, true>;
   maxSessions: number;
   evictedCount: number;
+  setHostScope: (hostInstanceId: string | null) => void;
+  clearAll: () => void;
   setActiveSession: (sessionId: string | null) => void;
   pinSession: (sessionId: string) => void;
   unpinSession: (sessionId: string) => void;
   setMaxSessions: (limit: number) => void;
-  load: (snap: SessionSnapshot, opts?: { replace?: boolean }) => void;
-  apply: (sessionId: string, event: AgentEvent, seq: number, ts: string) => void;
-  applyTranscript: (msg: TranscriptMessage) => void;
+  load: (
+    snap: SessionSnapshot,
+    opts?: { replace?: boolean; hostInstanceId?: string | null },
+  ) => void;
+  apply: (
+    sessionId: string,
+    event: AgentEvent,
+    seq: number,
+    ts: string,
+    expectedScope?: TranscriptScopeExpectation,
+  ) => void;
+  applyTranscript: (msg: TranscriptMessage, expectedScope?: TranscriptScopeExpectation) => void;
   removeSession: (sessionId: string) => void;
   clearSubagentControls: () => void;
   invalidateSubagentControl: (
@@ -143,9 +183,71 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
   subagentStopStatus: {},
   lruOrder: [],
   activeSessionId: null,
+  hostInstanceId: null,
   pinnedIds: {},
   maxSessions: DEFAULT_MAX_RETAINED_SESSIONS,
   evictedCount: 0,
+  setHostScope: (hostInstanceId) =>
+    set((s) => {
+      if (s.hostInstanceId === hostInstanceId) return s;
+      if (s.hostInstanceId !== null && hostInstanceId !== s.hostInstanceId) {
+        return {
+          byId: {},
+          subagentStopStatus: {},
+          lruOrder: [],
+          activeSessionId: null,
+          hostInstanceId,
+          pinnedIds: {},
+        };
+      }
+      if (hostInstanceId === null) {
+        return { hostInstanceId: null };
+      }
+      const nextById: Record<string, TranscriptState> = {};
+      let dropped = false;
+      for (const [id, entry] of Object.entries(s.byId)) {
+        if (entry.hostInstanceId && entry.hostInstanceId !== hostInstanceId) {
+          dropped = true;
+          continue;
+        }
+        nextById[id] = entry;
+      }
+      if (!dropped) return { hostInstanceId };
+      const nextPinned: Record<string, true> = {};
+      for (const id of Object.keys(s.pinnedIds)) {
+        if (Object.hasOwn(nextById, id)) nextPinned[id] = true;
+      }
+      return {
+        byId: nextById,
+        lruOrder: s.lruOrder.filter((id) => Object.hasOwn(nextById, id)),
+        pinnedIds: nextPinned,
+        subagentStopStatus: pruneSubagentStopStatus(nextById, s.subagentStopStatus),
+        activeSessionId:
+          s.activeSessionId && Object.hasOwn(nextById, s.activeSessionId)
+            ? s.activeSessionId
+            : null,
+        hostInstanceId,
+      };
+    }),
+  clearAll: () =>
+    set((s) => {
+      if (
+        Object.keys(s.byId).length === 0 &&
+        Object.keys(s.subagentStopStatus).length === 0 &&
+        s.lruOrder.length === 0 &&
+        Object.keys(s.pinnedIds).length === 0 &&
+        s.activeSessionId === null
+      ) {
+        return s;
+      }
+      return {
+        byId: {},
+        subagentStopStatus: {},
+        lruOrder: [],
+        activeSessionId: null,
+        pinnedIds: {},
+      };
+    }),
   setActiveSession: (sessionId) =>
     set((s) => {
       const next = retainBoundedSessions(
@@ -212,16 +314,39 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
     set((s) => {
       const id = snap.session.id;
       const existing = s.byId[id];
-      const loaded = transcriptFromSnapshot(snap);
-      if (existing && !opts?.replace && coversTranscript(existing, loaded)) {
+      const resolvedHost =
+        opts?.hostInstanceId !== undefined ? opts.hostInstanceId : s.hostInstanceId;
+      const loaded = transcriptFromSnapshot(snap, {
+        ...(resolvedHost !== null ? { hostInstanceId: resolvedHost } : {}),
+      });
+      const hostMismatch = Boolean(
+        existing?.hostInstanceId &&
+          loaded.hostInstanceId &&
+          existing.hostInstanceId !== loaded.hostInstanceId,
+      );
+      const projectMismatch = Boolean(
+        existing &&
+          existing.projectId !== undefined &&
+          (existing.projectId ?? null) !== (loaded.projectId ?? null),
+      );
+      const mustReplace = Boolean(opts?.replace) || hostMismatch || projectMismatch;
+      if (existing && !mustReplace && coversTranscript(existing, loaded)) {
         const lruOrder = touchLruOrder(s.lruOrder, s.byId, id);
         if (lruOrder.length === s.lruOrder.length && lruOrder[lruOrder.length - 1] === id) {
           return s;
         }
         return { lruOrder };
       }
-      const nextEntry = !existing || opts?.replace ? loaded : mergeTranscripts(existing, loaded);
+      const nextEntry = !existing || mustReplace ? loaded : mergeTranscripts(existing, loaded);
       const rawById = { ...s.byId, [id]: nextEntry };
+      const baseStopStatus =
+        hostMismatch || projectMismatch
+          ? (() => {
+              const nextStop = { ...s.subagentStopStatus };
+              delete nextStop[id];
+              return nextStop;
+            })()
+          : s.subagentStopStatus;
       const retained = retainBoundedSessions(
         rawById,
         s.lruOrder,
@@ -233,14 +358,18 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
       );
       return {
         ...retained,
-        subagentStopStatus: pruneSubagentStopStatus(retained.byId, s.subagentStopStatus),
+        subagentStopStatus: pruneSubagentStopStatus(retained.byId, baseStopStatus),
       };
     }),
-  apply: (sessionId, event, seq, ts) => {
+  apply: (sessionId, event, seq, ts, expectedScope) => {
     const existing = get().byId[sessionId];
     if (!existing || seq <= existing.seq) return;
+    if (!scopeMatchesTranscript(existing, expectedScope)) return;
     const next = applyAgentEvent(existing, event, { seq, ts });
     set((s) => {
+      const current = s.byId[sessionId];
+      if (!current || seq <= current.seq) return s;
+      if (!scopeMatchesTranscript(current, expectedScope)) return s;
       const rawById = { ...s.byId, [sessionId]: next };
       const retained = retainBoundedSessions(
         rawById,
@@ -257,11 +386,14 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
       };
     });
   },
-  applyTranscript: (msg) => {
+  applyTranscript: (msg, expectedScope) => {
     const existing = get().byId[msg.sessionId];
     if (!existing) return;
+    if (!scopeMatchesTranscript(existing, expectedScope)) return;
     const next = applyTranscriptMessage(existing, msg);
     set((s) => {
+      const current = s.byId[msg.sessionId];
+      if (!current || !scopeMatchesTranscript(current, expectedScope)) return s;
       const rawById = { ...s.byId, [msg.sessionId]: next };
       const retained = retainBoundedSessions(
         rawById,

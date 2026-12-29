@@ -24,6 +24,7 @@ import { setupKey, snapshotKey, useSnapshot } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { isDeletingSessionLocally } from "@/lib/session-actions";
 import { startReadAloud } from "@/lib/voice/read-aloud";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 import { useSessionReadStore } from "@/stores/session-read";
@@ -58,6 +59,7 @@ export function LiveEffects() {
   const router = useRouter({ warn: false });
   const { data } = useSnapshot();
   const activeSessionId = useLayoutStore((s) => s.activeRightSessionId);
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
   const syncSessionRead = useSessionReadStore((s) => s.syncSnapshot);
   const openCount = data?.inbox.filter((i) => i.status === "open").length ?? 0;
   const serverLanguage = data?.settings.appearance.language;
@@ -68,7 +70,7 @@ export function LiveEffects() {
 
   useEffect(() => {
     if (data?.sessions) {
-      syncSessionRead(data.sessions, activeSessionId ?? undefined);
+      syncSessionRead(data.sessions, activeSessionId ?? undefined, hostInstanceId);
     }
     if (serverLanguage && lastSyncedLanguageRef.current !== serverLanguage) {
       lastSyncedLanguageRef.current = serverLanguage;
@@ -89,7 +91,14 @@ export function LiveEffects() {
         }
       }
     }
-  }, [data?.sessions, activeSessionId, syncSessionRead, serverLanguage, serverTheme]);
+  }, [
+    data?.sessions,
+    activeSessionId,
+    hostInstanceId,
+    syncSessionRead,
+    serverLanguage,
+    serverTheme,
+  ]);
 
   useEffect(() => platform.setBadge(openCount), [openCount]);
   // After the badge, so a flashing title is redrawn on top of it.
