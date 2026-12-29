@@ -2011,5 +2011,216 @@ fn r2_schema_migration_and_atomic_evidence_guards() {
         "leased" | "running"
     ));
 
+    let order_plan = make_plan(
+        "plan-r2-stop-order",
+        "proj-1",
+        "owner-r2-order",
+        1,
+        vec![FixedMacExecutor::IosSimulatorQa],
+        0,
+        now_ms,
+    );
+    db.upsert_approved_remote_device(
+        host_id,
+        &make_device(
+            "owner-r2-order",
+            0x41,
+            "desktop:attach",
+            vec!["proj-1".to_owned()],
+            KeyProtectionLevel::HardwareSecureEnclave,
+            now_ms,
+        ),
+        now_ms,
+    )
+    .unwrap();
+    db.record_remote_approved_plan(host_id, &order_plan, now_ms)
+        .unwrap();
+
+    let l_same_1 = make_lease(
+        "lease-same-ms-1",
+        host_id,
+        "qa-r2",
+        "req-same-ms",
+        "ios",
+        1,
+        "plan-r2-stop-order",
+        "slice-same-ms",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms + 900,
+        now_ms + 1_500,
+    );
+    let l_same_2 = make_lease(
+        "lease-same-ms-2",
+        host_id,
+        "qa-r2",
+        "req-same-ms",
+        "ios",
+        2,
+        "plan-r2-stop-order",
+        "slice-same-ms",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms + 900,
+        now_ms + 1_500,
+    );
+    db.issue_remote_work_lease(host_id, &l_same_1, "proj-1", session_id, now_ms + 1_000)
+        .unwrap();
+    db.sweep_expired_remote_work_leases(host_id, now_ms + 1_500)
+        .unwrap();
+    db.issue_remote_work_lease(host_id, &l_same_2, "proj-1", session_id, now_ms + 1_000)
+        .unwrap();
+    db.sweep_expired_remote_work_leases(host_id, now_ms + 1_500)
+        .unwrap();
+    assert!(matches!(
+        db.request_remote_work_lease_stop(
+            host_id,
+            "lease-same-ms-1",
+            "owner-local",
+            now_ms + 1_600
+        ),
+        Err(DbError::Conflict {
+            code: "stale_lease",
+            ..
+        })
+    ));
+    let same_2_stopped = db
+        .request_remote_work_lease_stop(host_id, "lease-same-ms-2", "owner-local", now_ms + 1_600)
+        .unwrap();
+    assert_eq!(same_2_stopped.state, "cancelled");
+    assert!(same_2_stopped.stop_requested);
+
+    let l_rb_1 = make_lease(
+        "lease-rollback-1",
+        host_id,
+        "qa-r2",
+        "req-rollback",
+        "ios",
+        1,
+        "plan-r2-stop-order",
+        "slice-rollback",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms + 4_900,
+        now_ms + 5_500,
+    );
+    let l_rb_2 = make_lease(
+        "lease-rollback-2",
+        host_id,
+        "qa-r2",
+        "req-rollback",
+        "ios",
+        2,
+        "plan-r2-stop-order",
+        "slice-rollback",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms + 1_900,
+        now_ms + 2_500,
+    );
+    db.issue_remote_work_lease(host_id, &l_rb_1, "proj-1", session_id, now_ms + 5_000)
+        .unwrap();
+    db.sweep_expired_remote_work_leases(host_id, now_ms + 5_500)
+        .unwrap();
+    db.issue_remote_work_lease(host_id, &l_rb_2, "proj-1", session_id, now_ms + 2_000)
+        .unwrap();
+    db.sweep_expired_remote_work_leases(host_id, now_ms + 2_500)
+        .unwrap();
+    db.with_conn(|conn| {
+        conn.execute_batch("VACUUM;")?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        db.request_remote_work_lease_stop(
+            host_id,
+            "lease-rollback-1",
+            "owner-local",
+            now_ms + 2_600,
+        ),
+        Err(DbError::Conflict {
+            code: "stale_lease",
+            ..
+        })
+    ));
+    let rb_2_stopped = db
+        .request_remote_work_lease_stop(host_id, "lease-rollback-2", "owner-local", now_ms + 2_600)
+        .expect("latest queued lease must stop even after clock rollback");
+    assert_eq!(rb_2_stopped.state, "cancelled");
+    assert!(rb_2_stopped.stop_requested);
+
+    let l_rep_1 = make_lease(
+        "lease-rep-1",
+        host_id,
+        "qa-r2",
+        "req-rep",
+        "ios",
+        1,
+        "plan-r2-stop-order",
+        "slice-rep",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms + 5_900,
+        now_ms + 6_500,
+    );
+    let l_rep_2 = make_lease(
+        "lease-rep-2",
+        host_id,
+        "qa-r2",
+        "req-rep",
+        "ios",
+        2,
+        "plan-r2-stop-order",
+        "slice-rep",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms + 2_900,
+        now_ms + 3_500,
+    );
+    let l_rep_3 = make_lease(
+        "lease-rep-3",
+        host_id,
+        "qa-r2",
+        "req-rep",
+        "ios",
+        3,
+        "plan-r2-stop-order",
+        "slice-rep",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms + 3_250,
+        now_ms + 4_000,
+    );
+    db.issue_remote_work_lease(host_id, &l_rep_1, "proj-1", session_id, now_ms + 6_000)
+        .unwrap();
+    db.sweep_expired_remote_work_leases(host_id, now_ms + 6_500)
+        .unwrap();
+    db.issue_remote_work_lease(host_id, &l_rep_2, "proj-1", session_id, now_ms + 3_000)
+        .unwrap();
+    db.start_remote_work_lease(host_id, "lease-rep-2", "qa-r2", 1, now_ms + 3_100)
+        .unwrap();
+    db.submit_remote_work_lease_result(SubmitRemoteWorkLeaseResultInput {
+        host_id,
+        lease_id: "lease-rep-2",
+        expected_session_id: session_id,
+        node_id: "qa-r2",
+        node_key_epoch: 1,
+        response_id: "resp-rep-2-fail",
+        result_sha256: &ev_sha_2,
+        passed: false,
+        is_af_run_done: false,
+        now_ms: now_ms + 3_200,
+    })
+    .unwrap();
+    assert!(matches!(
+        db.request_remote_work_lease_stop(host_id, "lease-rep-1", "owner-local", now_ms + 3_250),
+        Err(DbError::Conflict {
+            code: "stale_lease",
+            ..
+        })
+    ));
+    assert_eq!(
+        db.get_remote_work_lease(host_id, "lease-rep-1")
+            .unwrap()
+            .unwrap()
+            .state,
+        "queued"
+    );
+    db.issue_remote_work_lease(host_id, &l_rep_3, "proj-1", session_id, now_ms + 3_300)
+        .expect("retry after failed L2 must not be blocked by stale queued L1");
+
     remove_temp_db(&path);
 }

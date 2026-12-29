@@ -4346,25 +4346,27 @@ impl crate::AccessDb<'_> {
                     if from_state == "queued" {
                         let superseded: Option<i64> = tx
                             .query_row(
-                                "SELECT 1 FROM remote_work_leases
-                                 WHERE host_id = ?1 AND plan_id = ?2 AND slice_id = ?3
-                                   AND lease_id != ?4
-                                   AND (
-                                       state IN ('leased', 'running')
-                                       OR created_at_ms > ?5
-                                       OR rowid > (
-                                           SELECT rowid FROM remote_work_leases
-                                           WHERE host_id = ?1 AND lease_id = ?4
-                                       )
+                                "SELECT 1
+                                 FROM remote_work_leases l
+                                 INNER JOIN remote_work_lease_history h_other
+                                   ON h_other.host_id = l.host_id
+                                  AND h_other.lease_id = l.lease_id
+                                  AND h_other.reason_code = 'lease_issued'
+                                 WHERE l.host_id = ?1
+                                   AND l.plan_id = ?2
+                                   AND l.slice_id = ?3
+                                   AND l.lease_id != ?4
+                                   AND h_other.history_id > (
+                                       SELECT h_self.history_id
+                                       FROM remote_work_lease_history h_self
+                                       WHERE h_self.host_id = ?1
+                                         AND h_self.lease_id = ?4
+                                         AND h_self.reason_code = 'lease_issued'
+                                       ORDER BY h_self.history_id DESC
+                                       LIMIT 1
                                    )
                                  LIMIT 1",
-                                params![
-                                    host_id,
-                                    lease.plan_id,
-                                    lease.slice_id,
-                                    lease_id,
-                                    to_i64(lease.created_at_ms, "createdAtMs")?,
-                                ],
+                                params![host_id, lease.plan_id, lease.slice_id, lease_id],
                                 |r| r.get(0),
                             )
                             .optional()?;
