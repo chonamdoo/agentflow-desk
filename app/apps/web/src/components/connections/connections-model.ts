@@ -109,7 +109,10 @@ export function buildExternalBotCatalog(
   });
 }
 
-export function mapExternalPairedBotToEntry(bot: ExternalPairedBot): ExternalBotEntry {
+export function mapExternalPairedBotToEntry(
+  bot: ExternalPairedBot,
+  roomNamesById?: ReadonlyMap<string, string>,
+): ExternalBotEntry {
   const status: ExternalBotStatus = bot.removed
     ? "disconnected"
     : bot.statusCode === "ready"
@@ -121,6 +124,20 @@ export function mapExternalPairedBotToEntry(bot: ExternalPairedBot): ExternalBot
           : bot.statusCode === "auth_expired"
             ? "auth_expired"
             : "disconnected";
+  const seenRoomIds = new Set<string>();
+  const rooms: ExternalBotRoom[] = [];
+  for (const rawRoomId of bot.allowedRoomIds) {
+    const roomId = rawRoomId.trim();
+    if (!roomId || seenRoomIds.has(roomId)) continue;
+    seenRoomIds.add(roomId);
+    const resolvedName = roomNamesById?.get(roomId)?.trim();
+    rooms.push({
+      roomId,
+      name: resolvedName || roomId,
+      kind: "group",
+      active: !bot.removed,
+    });
+  }
   return {
     botId: bot.botId,
     displayName: bot.displayName,
@@ -131,12 +148,7 @@ export function mapExternalPairedBotToEntry(bot: ExternalPairedBot): ExternalBot
     status,
     retryAfterMs: bot.retryAfterMs,
     lastActiveLabel: null,
-    rooms: bot.allowedRoomIds.map((roomId) => ({
-      roomId,
-      name: roomId,
-      kind: "group",
-      active: !bot.removed,
-    })),
+    rooms,
   };
 }
 

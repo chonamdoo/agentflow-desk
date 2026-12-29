@@ -68,6 +68,7 @@ import { useConnectionStore } from "@/stores/connection";
 import {
   checkExternalBotRoomAccess,
   connectionsCapabilitiesQuery,
+  externalBotRoomNamesQuery,
   externalPairedBotsQuery,
   issueExternalBotPairingCode,
   pairExternalBot,
@@ -245,6 +246,10 @@ export function ConnectionsHub({
   const externalBotsQuery = useQuery({
     ...externalPairedBotsQuery,
     enabled: activeTab === "external-bots" && useLiveExternalBots,
+  });
+  const externalRoomNamesQuery = useQuery({
+    ...externalBotRoomNamesQuery,
+    enabled: activeTab === "external-bots" && useLiveExternalBots && !serverDisconnected && !roomAuthRequired,
   });
   const unifiedQuery = useQuery(unifiedConnectorsQuery);
   const messengerQuery = useQuery({
@@ -660,8 +665,9 @@ export function ConnectionsHub({
   const resolvedExternalBots = useMemo<readonly ExternalBotEntry[]>(() => {
     if (pairedExternalBots !== undefined) return pairedExternalBots;
     if (externalBotsQuery.data?.kind !== "ok") return [];
-    return externalBotsQuery.data.bots.map(mapExternalPairedBotToEntry);
-  }, [pairedExternalBots, externalBotsQuery.data]);
+    const roomNames = externalRoomNamesQuery.data;
+    return externalBotsQuery.data.bots.map((bot) => mapExternalPairedBotToEntry(bot, roomNames));
+  }, [pairedExternalBots, externalBotsQuery.data, externalRoomNamesQuery.data]);
 
   const externalBotsLoadState: ExternalBotsLoadState = !useLiveExternalBots
     ? "ok"
@@ -2048,7 +2054,9 @@ export function ConnectionsHub({
           onRetryLoad={() => {
             void Promise.all([
               capabilitiesQuery.refetch(),
-              ...(useLiveExternalBots ? [externalBotsQuery.refetch()] : []),
+              ...(useLiveExternalBots
+                ? [externalBotsQuery.refetch(), externalRoomNamesQuery.refetch()]
+                : []),
             ]);
           }}
           onIssuePairingCode={useLiveExternalBots ? issueExternalBotPairingCode : undefined}

@@ -135,8 +135,17 @@ export function ExternalBotsTab({
 
   const [selection, setSelection] = useState<ExternalBotSelection | "closed">(null);
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
-  const [checkingRoomId, setCheckingRoomId] = useState<string | null>(null);
-  const [roomOpenError, setRoomOpenError] = useState<string | null>(null);
+  const [roomOpenState, setRoomOpenState] = useState<{
+    readonly key: string;
+    readonly checkingRoomId: string | null;
+    readonly error: string | null;
+  } | null>(null);
+  const activeOpenTargetRef = useRef<{
+    key: string;
+    botId: string | null;
+    roomId: string | null;
+    blocked: boolean;
+  }>({ key: "", botId: null, roomId: null, blocked: true });
   const [confirmDisconnectId, setConfirmDisconnectId] = useState<string | null>(null);
   const [localRevokingId, setLocalRevokingId] = useState<string | null>(null);
   const [pairingOpen, setPairingOpen] = useState(false);
@@ -162,7 +171,6 @@ export function ExternalBotsTab({
   );
   const copiedCode = issuedCode !== null && copiedCodeValue === issuedCode.code;
   const activeRevokingId = revokingBotId ?? localRevokingId;
-  const anyActionBusy = minting || pairingBusy || activeRevokingId !== null;
   const capabilitiesResolved = !capabilitiesPending && !capabilitiesError && capabilities !== null;
   const canMintOrPair =
     capabilitiesResolved && capabilities.pairingSupported === true && loadState === "ok";
@@ -229,15 +237,34 @@ export function ExternalBotsTab({
             ? "다시 로그인한 뒤 대화를 열 수 있어요."
             : null
     : null;
-  const openRoomMessage = openRoomBlockedReason ?? roomOpenError;
-
-  const resetRoomOpenState = () => {
+  const selectedPairedBotId = selectedPaired?.botId ?? null;
+  const selectedTargetRoomId = selectedRoom?.roomId ?? null;
+  const openRoomTargetKey = `${selectedPairedBotId ?? ""}\0${selectedTargetRoomId ?? ""}\0${openRoomBlockedReason ?? ""}`;
+  if (activeOpenTargetRef.current.key !== openRoomTargetKey) {
     openRoomSeqRef.current += 1;
     openRoomAbortRef.current?.abort();
     openRoomAbortRef.current = null;
-    setCheckingRoomId(null);
-    setRoomOpenError(null);
+  }
+  activeOpenTargetRef.current = {
+    key: openRoomTargetKey,
+    botId: selectedPairedBotId,
+    roomId: selectedTargetRoomId,
+    blocked: Boolean(openRoomBlockedReason),
   };
+  const checkingRoomId =
+    roomOpenState && roomOpenState.key === openRoomTargetKey ? roomOpenState.checkingRoomId : null;
+  const roomOpenError =
+    roomOpenState && roomOpenState.key === openRoomTargetKey ? roomOpenState.error : null;
+  const openRoomMessage = openRoomBlockedReason ?? roomOpenError;
+  const anyActionBusy =
+    minting || pairingBusy || activeRevokingId !== null || checkingRoomId !== null;
+
+  const resetRoomOpenState = useCallback(() => {
+    openRoomSeqRef.current += 1;
+    openRoomAbortRef.current?.abort();
+    openRoomAbortRef.current = null;
+    setRoomOpenState(null);
+  }, []);
 
   const handleOpenSelectedRoom = async () => {
     if (
@@ -245,12 +272,12 @@ export function ExternalBotsTab({
       !selectedRoom ||
       !onOpenRoom ||
       openRoomBlockedReason ||
-      checkingRoomId !== null
+      anyActionBusy
     ) {
       return;
     }
     if (!onCheckRoomAccess) {
-      setRoomOpenError(null);
+      setRoomOpenState(null);
       onOpenRoom(selectedRoom.roomId);
       return;
     }
@@ -258,33 +285,58 @@ export function ExternalBotsTab({
     openRoomAbortRef.current?.abort();
     const controller = new AbortController();
     openRoomAbortRef.current = controller;
+    const targetKey = openRoomTargetKey;
+    const targetBotId = selectedPaired.botId;
     const targetRoomId = selectedRoom.roomId;
-    setCheckingRoomId(targetRoomId);
-    setRoomOpenError(null);
+    setRoomOpenState({ key: targetKey, checkingRoomId: targetRoomId, error: null });
     try {
       const access = await onCheckRoomAccess(targetRoomId, controller.signal);
-      if (!mountedRef.current || controller.signal.aborted || openRoomSeqRef.current !== seq) {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        openRoomSeqRef.current !== seq ||
+        activeOpenTargetRef.current.key !== targetKey ||
+        activeOpenTargetRef.current.botId !== targetBotId ||
+        activeOpenTargetRef.current.roomId !== targetRoomId ||
+        activeOpenTargetRef.current.blocked
+      ) {
         return;
       }
       if (access.kind === "accessible") {
         onOpenRoom(access.roomId);
         return;
       }
-      setRoomOpenError(access.message);
+      setRoomOpenState({ key: targetKey, checkingRoomId: null, error: access.message });
     } catch (err) {
       if ((err instanceof DOMException || err instanceof Error) && err.name === "AbortError") {
         return;
       }
-      if (!mountedRef.current || controller.signal.aborted || openRoomSeqRef.current !== seq) {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        openRoomSeqRef.current !== seq ||
+        activeOpenTargetRef.current.key !== targetKey ||
+        activeOpenTargetRef.current.botId !== targetBotId ||
+        activeOpenTargetRef.current.roomId !== targetRoomId ||
+        activeOpenTargetRef.current.blocked
+      ) {
         return;
       }
-      setRoomOpenError("서버 연결이 끊겨 대화를 열 수 없어요. 다시 연결한 뒤 시도해 주세요.");
+      setRoomOpenState({
+        key: targetKey,
+        checkingRoomId: null,
+        error: "서버 연결이 끊겨 대화를 열 수 없어요. 다시 연결한 뒤 시도해 주세요.",
+      });
     } finally {
       if (openRoomAbortRef.current === controller) {
         openRoomAbortRef.current = null;
       }
       if (mountedRef.current && openRoomSeqRef.current === seq) {
-        setCheckingRoomId(null);
+        setRoomOpenState((prev) =>
+          prev && prev.key === targetKey && prev.checkingRoomId !== null
+            ? { key: targetKey, checkingRoomId: null, error: prev.error }
+            : prev,
+        );
       }
     }
   };
@@ -304,6 +356,7 @@ export function ExternalBotsTab({
 
   const openReconnectPairing = (bot: ExternalBotEntry) => {
     if (!pairingAllowed || anyActionBusy || bot.status !== "disconnected") return;
+    resetRoomOpenState();
     mintSeqRef.current += 1;
     copySeqRef.current += 1;
     setIssuedCode(null);
@@ -421,6 +474,7 @@ export function ExternalBotsTab({
 
   const handleConfirmRevoke = async (botId: string) => {
     if (!onDisconnectBot || !canRevoke || anyActionBusy) return;
+    resetRoomOpenState();
     const seq = ++revokeSeqRef.current;
     setLocalRevokingId(botId);
     setPairingError(null);
@@ -467,6 +521,7 @@ export function ExternalBotsTab({
               disabled={!pairingAllowed || anyActionBusy}
               data-testid="external-bot-open-pairing-btn"
               onClick={() => {
+                resetRoomOpenState();
                 if (pairingOpen) {
                   closePairingPanel();
                 } else {
@@ -1094,7 +1149,7 @@ export function ExternalBotsTab({
                   type="button"
                   data-testid="external-bot-open-room-btn"
                   aria-describedby={openRoomMessage ? openRoomMessageId : undefined}
-                  disabled={Boolean(openRoomBlockedReason) || checkingRoomId !== null}
+                  disabled={Boolean(openRoomBlockedReason) || anyActionBusy}
                   onClick={() => void handleOpenSelectedRoom()}
                   className="min-h-9 flex-1 rounded-[var(--r-md)] bg-[var(--action)] px-4 text-[length:var(--t-ui)] font-semibold text-[var(--action-ink)] disabled:bg-[var(--s2)] disabled:text-[var(--fg3)]"
                 >
@@ -1118,7 +1173,10 @@ export function ExternalBotsTab({
                     type="button"
                     disabled={!canRevoke || anyActionBusy}
                     data-testid="external-bot-disconnect-btn"
-                    onClick={() => setConfirmDisconnectId(selectedPaired.botId)}
+                    onClick={() => {
+                      resetRoomOpenState();
+                      setConfirmDisconnectId(selectedPaired.botId);
+                    }}
                     className="min-h-9 rounded-[var(--r-md)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:opacity-50"
                   >
                     연결 끊기
