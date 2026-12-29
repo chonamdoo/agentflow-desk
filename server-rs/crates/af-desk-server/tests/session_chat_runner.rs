@@ -1556,16 +1556,40 @@ async fn concurrent_messages_and_interrupt_never_drop_turns_or_leave_running() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn assert_switch_alternatives(msg: &str, current: &str, expected: &[&str]) {
+    let prefix = "하단 모델 선택에서 다른 프로바이더(";
+    let suffix = ")나 계정으로 전환";
+    let rest = msg
+        .split_once(prefix)
+        .unwrap_or_else(|| panic!("missing switch hint prefix in: {msg}"))
+        .1;
+    let raw = rest
+        .split_once(suffix)
+        .unwrap_or_else(|| panic!("missing switch hint suffix in: {msg}"))
+        .0;
+    let actual: Vec<&str> = raw.split(", ").filter(|s| !s.is_empty()).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for id in &actual {
+        assert_ne!(
+            *id, current,
+            "current provider {current} must be excluded: {actual:?}"
+        );
+        assert!(seen.insert(*id), "duplicate provider {id} in: {actual:?}");
+    }
+    assert_eq!(actual, expected, "unexpected switch alternatives in: {msg}");
+}
+
 #[test]
 fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
     let claude_429 = r#"{"type":"result","subtype":"success","is_error":true,"duration_ms":12,"duration_api_ms":10,"num_turns":1,"result":"You've hit your weekly limit · resets Dec 1 at 1pm (Asia/Seoul)","session_id":"sess-secret-1","usage":{"input_tokens":5},"api_error_status":429,"api_error_type":"rate_limit_error","api_error":"usage_limit_reached","credential_expires_at":"2026-12-01T00:00:00Z"}"#;
     let (code, msg) = extract_cli_error("claude", claude_429, "", Some(1));
     assert_eq!(code, "usage_limit_reached");
     assert!(msg.contains("You've hit your weekly limit"));
-    assert!(msg.contains("하단 모델 선택에서 다른 프로바이더(codex, agy)나 계정으로 전환"));
+    assert_switch_alternatives(&msg, "claude", &["codex", "agy", "grok"]);
     assert!(!msg.contains("credential_expires_at"));
     assert!(!msg.contains("duration_api_ms"));
     assert!(!msg.contains("session_id"));
+    assert!(!msg.contains("sess-secret-1"));
     assert!(!msg.contains('{'));
     assert!(!msg.contains('}'));
 
@@ -1586,7 +1610,7 @@ fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
     let (codex_rl_code, codex_rl_msg) = extract_cli_error("codex", codex_rate_limit, "", Some(1));
     assert_eq!(codex_rl_code, "usage_limit_reached");
     assert!(codex_rl_msg.contains("Rate limit reached for requests"));
-    assert!(codex_rl_msg.contains("claude, agy"));
+    assert_switch_alternatives(&codex_rl_msg, "codex", &["claude", "agy", "grok"]);
 
     let agy_auth = r#"{"error":{"message":"Unauthorized: token expired","status":401},"session_id":"agy-s-1"}"#;
     let (agy_code, agy_msg) = extract_cli_error("agy", agy_auth, "", Some(1));
@@ -1692,11 +1716,25 @@ async fn claude_429_json_on_exit_one_and_exit_zero_fails_cleanly_without_raw_jso
         assert_eq!(items[1]["item"]["status"], "failed");
         assert_eq!(items[1]["item"]["error"]["code"], "usage_limit_reached");
 
+        let (st_api_snap, api_snap) = http_req(port, Method::GET, "/api/snapshot", None)
+            .await
+            .expect("get snapshot");
+        assert_eq!(st_api_snap, StatusCode::OK);
+        let snapshot_alternatives: Vec<&str> = api_snap["providers"]
+            .as_array()
+            .expect("snapshot providers")
+            .iter()
+            .filter(|p| p["enabled"] == true)
+            .filter_map(|p| p["id"].as_str())
+            .filter(|id| *id != "claude")
+            .collect();
+        assert_eq!(snapshot_alternatives, vec!["codex", "agy", "grok"]);
+
         let err_msg = items[1]["item"]["error"]["message"]
             .as_str()
             .expect("error message");
         assert!(err_msg.contains("You've hit your weekly limit"));
-        assert!(err_msg.contains("하단 모델 선택에서 다른 프로바이더(codex, agy)나 계정으로 전환"));
+        assert_switch_alternatives(err_msg, "claude", &["codex", "agy", "grok"]);
         assert!(!err_msg.contains("credential_expires_at"));
         assert!(!err_msg.contains("duration_api_ms"));
         assert!(!err_msg.contains("sess-429-leak"));
