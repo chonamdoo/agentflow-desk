@@ -116,12 +116,12 @@ async fn desk_records_a_queued_start_again_when_the_cap_was_lowered() {
         ],
         0,
     );
-    let state_root = env::var_os("AGENT_FLOW_STATE_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| h.home_dir.join(".local/state/agent-flow"));
+    let state_root = h.home_dir.join(".local/state/agent-flow");
+    fs::create_dir_all(&state_root).expect("create isolated state root");
+    let (launcher, fake_log) = isolated_af_launcher(&h, &af, &state_root);
     fs::write(
         h.data_dir.join("tools.lock.json"),
-        json!({"schema": 1, "af": {"path": af, "stateRoot": state_root}}).to_string(),
+        json!({"schema": 1, "af": {"path": launcher, "stateRoot": state_root}}).to_string(),
     )
     .unwrap();
     let path = h.repo_dir.canonicalize().unwrap();
@@ -249,4 +249,14 @@ async fn desk_records_a_queued_start_again_when_the_cap_was_lowered() {
     repo.screen_start("lost", "claude").await;
     assert_eq!(repo.recorded("lost").len(), 2);
     assert_ne!(repo.card("lost")["card_state"], "CANCELLED");
+    let fake_calls: Vec<String> = fs::read_to_string(&fake_log)
+        .expect("read fake provider log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        fake_calls.iter().all(|line| line.ends_with(" --version")),
+        "unexpected non-version provider call: {fake_calls:?}"
+    );
+    println!("fake provider blocker invocations={}", fake_calls.len());
 }

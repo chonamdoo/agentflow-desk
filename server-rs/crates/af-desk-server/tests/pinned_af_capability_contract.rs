@@ -10,8 +10,10 @@ pub mod sandbox_env;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use af_desk_server::features::af_cli::attach::AfAttachConfig;
@@ -39,6 +41,8 @@ const PINNED_CAPABILITIES: [&str; 5] = ["afdesk/1", "afdesk/2", "afdesk/3", "afd
 const PINNED_VERSION: &str = "2.0.0-alpha.2";
 const PINNED_MACOS_ARM64_SHA256: &str =
     "acb0c4f586e9a615ca030090017f3e39fdb041fa8f36c77109f6195984642a7f";
+const FAKE_PROVIDER_NAMES: [&str; 5] = ["claude", "codex", "agy", "omp", "pi"];
+static COPY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 async fn start_without_background_af(label: &str) -> SandboxHarness {
     let attach = AfAttachConfig {
@@ -48,34 +52,286 @@ async fn start_without_background_af(label: &str) -> SandboxHarness {
     SandboxHarness::start_with_attach(label, attach).await
 }
 
-fn verified_af(dir: &Path) -> (PathBuf, String, String) {
-    let state = env::var_os("AGENT_FLOW_STATE_ROOT")
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn reject_symlink_dir(path: &Path, label: &str) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| format!("{label} missing at {}: {err}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{label} must not be a symlink: {}", path.display()));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{label} is not a directory: {}", path.display()));
+    }
+    Ok(())
+}
+
+fn reject_symlink_file(path: &Path, label: &str) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| format!("{label} missing at {}: {err}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{label} must not be a symlink: {}", path.display()));
+    }
+    if !meta.is_file() {
+        return Err(format!("{label} is not a regular file: {}", path.display()));
+    }
+    Ok(())
+}
+
+fn reject_symlink_components_under(root: &Path, target: &Path) -> Result<(), String> {
+    let Ok(rel) = target.strip_prefix(root) else {
+        return Ok(());
+    };
+    let mut cur = root.to_path_buf();
+    for component in rel.components() {
+        cur.push(component);
+        let meta = fs::symlink_metadata(&cur)
+            .map_err(|err| format!("locked path component missing at {}: {err}", cur.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "locked path component must not be a symlink: {}",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_verified_lock(state: &Path) -> Result<(PathBuf, String, String), String> {
+    let lock_path = state.join("tools.lock.json");
+    reject_symlink_file(&lock_path, "tools.lock.json")?;
+    let locked_path = resolve_af_executable_with_env(state, None, None, None)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    reject_symlink_components_under(state, &locked_path)?;
+    let raw = fs::read(&lock_path)
+        .map_err(|err| format!("failed to read {}: {err}", lock_path.display()))?;
+    let lock: Value = serde_json::from_slice(&raw)
+        .map_err(|err| format!("invalid JSON in {}: {err}", lock_path.display()))?;
+    let expected_sha = lock["af"]["sha256"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("missing af.sha256 in {}", lock_path.display()))?
+        .to_owned();
+    let version = lock["af"]["version"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("missing af.version in {}", lock_path.display()))?
+        .to_owned();
+    Ok((locked_path, expected_sha, version))
+}
+
+fn verify_executable_via_temp_lock(dir: &Path, target: &Path, label: &str) -> Result<(), String> {
+    let probe_state = dir.join(label);
+    fs::create_dir_all(&probe_state)
+        .map_err(|err| format!("failed to create {}: {err}", probe_state.display()))?;
+    let lock = json!({
+        "schema": 1,
+        "af": {
+            "path": target
+        }
+    });
+    fs::write(
+        probe_state.join("tools.lock.json"),
+        serde_json::to_vec(&lock).expect("serialize temp tools.lock.json"),
+    )
+    .map_err(|err| format!("failed to write temp tools.lock.json: {err}"))?;
+    let resolved = resolve_af_executable_with_env(&probe_state, None, None, None)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    if resolved != target {
+        return Err(format!(
+            "isolated tools.lock.json resolved {} instead of {}",
+            resolved.display(),
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
+fn atomic_write_executable(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+    let dest = dir.join(name);
+    let seq = COPY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{name}.tmp-{}-{seq}", std::process::id()));
+    fs::write(&tmp, bytes).map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+        .map_err(|err| format!("failed to chmod {}: {err}", tmp.display()))?;
+    fs::rename(&tmp, &dest).map_err(|err| format!("failed to rename {}: {err}", dest.display()))?;
+    Ok(dest)
+}
+
+fn stage_isolated_pinned_copy(
+    dir: &Path,
+    src: &Path,
+    expected_sha: &str,
+) -> Result<(PathBuf, String), String> {
+    verify_executable_via_temp_lock(dir, src, "pinned-src-state")?;
+    let bytes = fs::read(src).map_err(|err| format!("failed to read {}: {err}", src.display()))?;
+    let digest = sha256_hex(&bytes);
+    if digest != expected_sha {
+        return Err(format!(
+            "pinned macOS arm64 af digest mismatch at {}: expected {expected_sha}, got {digest}",
+            src.display()
+        ));
+    }
+    let copy = atomic_write_executable(dir, "af", &bytes)?;
+    let pinned_state = dir.join("pinned-af-state");
+    fs::create_dir_all(&pinned_state)
+        .map_err(|err| format!("failed to create {}: {err}", pinned_state.display()))?;
+    let temp_lock = json!({
+        "schema": 1,
+        "af": {
+            "path": copy,
+            "sha256": digest,
+            "version": PINNED_VERSION
+        }
+    });
+    fs::write(
+        pinned_state.join("tools.lock.json"),
+        serde_json::to_vec(&temp_lock).expect("serialize temp tools.lock.json"),
+    )
+    .map_err(|err| format!("failed to write temp tools.lock.json: {err}"))?;
+    let resolved = resolve_af_executable_with_env(&pinned_state, None, None, None)
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    if resolved != copy {
+        return Err(format!(
+            "isolated tools.lock.json resolved {} instead of {}",
+            resolved.display(),
+            copy.display()
+        ));
+    }
+    Ok((copy, digest))
+}
+
+fn resolve_verified_af_in_state(
+    dir: &Path,
+    explicit_state_root: Option<&Path>,
+    xdg_state_home: Option<&str>,
+    user_home: Option<&str>,
+) -> Result<(PathBuf, String, String), String> {
+    if let Some(state) = explicit_state_root {
+        if !state.is_absolute() {
+            return Err(format!(
+                "AGENT_FLOW_STATE_ROOT must be absolute: {}",
+                state.display()
+            ));
+        }
+        let (locked_path, lock_sha, version) = read_verified_lock(state)?;
+        let bytes = fs::read(&locked_path)
+            .map_err(|err| format!("failed to read {}: {err}", locked_path.display()))?;
+        let digest = sha256_hex(&bytes);
+        if lock_sha != digest {
+            return Err(format!(
+                "tools.lock.json af digest mismatch: lock={lock_sha}, actual={digest}"
+            ));
+        }
+        if digest != PINNED_MACOS_ARM64_SHA256 {
+            return Err(format!(
+                "pinned macOS arm64 af digest mismatch: expected {PINNED_MACOS_ARM64_SHA256}, got {digest}"
+            ));
+        }
+        if version != PINNED_VERSION {
+            return Err(format!(
+                "unexpected locked af.version: expected {PINNED_VERSION}, got {version}"
+            ));
+        }
+        let (copy, verified_digest) =
+            stage_isolated_pinned_copy(dir, &locked_path, PINNED_MACOS_ARM64_SHA256)?;
+        return Ok((copy, verified_digest, version));
+    }
+
+    let state = default_xdg_af_state_root_if_locked_from(xdg_state_home, user_home)
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            default_xdg_af_state_root_if_locked_from(
-                env::var("XDG_STATE_HOME").ok().as_deref(),
-                env::var("HOME").ok().as_deref(),
-            )
-            .expect("pinned af requires tools.lock.json in the agent-flow state root")
-            .into()
-        });
-    let path = resolve_af_executable_with_env(&state, None, None, None).expect("locked af.path");
-    let lock: Value =
-        serde_json::from_slice(&fs::read(state.join("tools.lock.json")).unwrap()).unwrap();
-    let copy = dir.join("af");
-    fs::copy(path, &copy).expect("copy pinned af");
-    let digest = format!("{:x}", Sha256::digest(fs::read(&copy).unwrap()));
-    assert_eq!(
-        lock["af"]["sha256"], digest,
-        "tools.lock.json af digest mismatch"
+        .ok_or_else(|| {
+            "pinned af requires tools.lock.json in the agent-flow state root".to_owned()
+        })?;
+    let (locked_path, lock_sha, version) = read_verified_lock(&state)?;
+    let locked_bytes = fs::read(&locked_path)
+        .map_err(|err| format!("failed to read {}: {err}", locked_path.display()))?;
+    let locked_digest = sha256_hex(&locked_bytes);
+    if lock_sha != locked_digest {
+        return Err(format!(
+            "tools.lock.json af digest mismatch: lock={lock_sha}, actual={locked_digest}"
+        ));
+    }
+    if version != PINNED_VERSION {
+        return Err(format!(
+            "unexpected locked af.version: expected {PINNED_VERSION}, got {version}"
+        ));
+    }
+    if locked_digest == PINNED_MACOS_ARM64_SHA256 {
+        let (copy, verified_digest) =
+            stage_isolated_pinned_copy(dir, &locked_path, PINNED_MACOS_ARM64_SHA256)?;
+        return Ok((copy, verified_digest, version));
+    }
+
+    let install_dir = state.join("install");
+    reject_symlink_dir(&install_dir, "pinned af install directory")?;
+    let pinned_dir = install_dir.join(format!(
+        "{PINNED_VERSION}-{}",
+        &PINNED_MACOS_ARM64_SHA256[..8]
+    ));
+    reject_symlink_dir(&pinned_dir, "pinned af version directory")?;
+    let pinned_bin = pinned_dir.join("af");
+    reject_symlink_file(&pinned_bin, "pinned af binary")?;
+    let (copy, verified_digest) =
+        stage_isolated_pinned_copy(dir, &pinned_bin, PINNED_MACOS_ARM64_SHA256)?;
+    Ok((copy, verified_digest, PINNED_VERSION.to_owned()))
+}
+
+fn verified_af(dir: &Path) -> (PathBuf, String, String) {
+    let explicit = env::var_os("AGENT_FLOW_STATE_ROOT").map(PathBuf::from);
+    let xdg = env::var("XDG_STATE_HOME").ok();
+    let home = env::var("HOME").ok();
+    resolve_verified_af_in_state(dir, explicit.as_deref(), xdg.as_deref(), home.as_deref())
+        .unwrap_or_else(|err| panic!("{err}"))
+}
+
+fn sh_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn isolated_af_launcher(
+    h: &SandboxHarness,
+    real_af: &Path,
+    state_root: &Path,
+) -> (PathBuf, PathBuf) {
+    let fake_bin = h.root.join("fake-provider-bin");
+    fs::create_dir_all(&fake_bin).expect("create fake provider bin dir");
+    let fake_log = h.root.join("fake-provider-calls.log");
+    fs::write(&fake_log, "").expect("init fake provider log");
+    let quoted_log = sh_single_quote(&fake_log.display().to_string());
+    for name in FAKE_PROVIDER_NAMES {
+        let script = format!(
+            "#!/bin/sh\nprintf '%s %s\\n' {name} \"$*\" >> {quoted_log}\nif [ \"${{1:-}}\" = \"--version\" ]; then\n  printf '%s 0.0.0-fake\\n' {name}\n  exit 0\nfi\nprintf 'blocked real provider cli: %s %s\\n' {name} \"$*\" >&2\nexit 97\n"
+        );
+        let path = fake_bin.join(name);
+        fs::write(&path, script).expect("write fake provider script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake provider script");
+    }
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
+    let launcher_script = format!(
+        "#!/bin/sh\nset -eu\nif [ -n \"${{AF_HUMAN_SURFACE+x}}\" ]; then\n  exec env -i HOME={} TMPDIR={} PATH={} AGENT_FLOW_STATE_ROOT={} GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 AF_HUMAN_SURFACE=\"$AF_HUMAN_SURFACE\" {} \"$@\"\nelse\n  exec env -i HOME={} TMPDIR={} PATH={} AGENT_FLOW_STATE_ROOT={} GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 {} \"$@\"\nfi\n",
+        sh_single_quote(&h.home_dir.display().to_string()),
+        sh_single_quote(&h.root.display().to_string()),
+        sh_single_quote(&path_env),
+        sh_single_quote(&state_root.display().to_string()),
+        sh_single_quote(&real_af.display().to_string()),
+        sh_single_quote(&h.home_dir.display().to_string()),
+        sh_single_quote(&h.root.display().to_string()),
+        sh_single_quote(&path_env),
+        sh_single_quote(&state_root.display().to_string()),
+        sh_single_quote(&real_af.display().to_string()),
     );
-    assert_eq!(
-        digest, PINNED_MACOS_ARM64_SHA256,
-        "pinned macOS arm64 af digest mismatch"
-    );
-    let version = lock["af"]["version"].as_str().expect("locked af.version");
-    assert_eq!(version, PINNED_VERSION, "unexpected locked af.version");
-    (copy, digest, version.to_owned())
+    let launcher = h.root.join("af-isolated-launcher.sh");
+    fs::write(&launcher, launcher_script).expect("write isolated af launcher");
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))
+        .expect("chmod isolated af launcher");
+    (launcher, fake_log)
 }
 
 fn run(h: &SandboxHarness, program: impl AsRef<OsStr>, args: &[&str], code: i32) -> String {
@@ -479,9 +735,12 @@ async fn registered_project(label: &str) -> (SandboxHarness, String) {
             .unwrap()
             .is_complete()
     );
+    let state_root_dir = h.home_dir.join(".local/state/agent-flow");
+    fs::create_dir_all(&state_root_dir).expect("create isolated state root");
+    let (launcher, _) = isolated_af_launcher(&h, &af, &state_root_dir);
     fs::write(
         h.data_dir.join("tools.lock.json"),
-        json!({"schema":1,"af":{"path":af}}).to_string(),
+        json!({"schema":1,"af":{"path":launcher,"stateRoot":state_root_dir}}).to_string(),
     )
     .unwrap();
     (h, id.to_owned())
@@ -676,11 +935,13 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
     run(&h, "git", &["init", "-q"], 0);
     let repo_path = h.repo_dir.canonicalize().unwrap();
     let state_root_dir = h.home_dir.join(".local/state/agent-flow");
+    fs::create_dir_all(&state_root_dir).expect("create isolated state root");
+    let (launcher, _) = isolated_af_launcher(&h, &af, &state_root_dir);
     fs::write(
         h.data_dir.join("tools.lock.json"),
         json!({
             "schema": 1,
-            "af": { "path": af, "stateRoot": state_root_dir }
+            "af": { "path": launcher, "stateRoot": state_root_dir }
         })
         .to_string(),
     )
@@ -1396,4 +1657,256 @@ async fn pinned_kit_refuses_review_policy_writes_as_kit_too_old_without_af_revie
         json!({"state":"unavailable","reason":"disabled"})
     );
     h.shutdown().await;
+}
+
+fn write_exec_file(path: &Path, bytes: &[u8]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn write_lock(state: &Path, af_path: &Path, sha256: &str, version: &str) {
+    fs::create_dir_all(state).unwrap();
+    fs::write(
+        state.join("tools.lock.json"),
+        json!({
+            "schema": 1,
+            "af": { "path": af_path, "sha256": sha256, "version": version }
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn pinned_af_resolution_enforces_isolation_and_fails_closed() {
+    let base = env::temp_dir().join(format!(
+        "af-pinned-resolution-{}-{}",
+        std::process::id(),
+        COPY_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(base.clone());
+    fs::create_dir_all(&base).unwrap();
+
+    let real_stage = base.join("real-stage");
+    let (real_pinned, real_digest, real_version) = verified_af(&real_stage);
+    assert_eq!(real_digest, PINNED_MACOS_ARM64_SHA256);
+    assert_eq!(real_version, PINNED_VERSION);
+    let real_bytes = fs::read(&real_pinned).unwrap();
+    let short = &PINNED_MACOS_ARM64_SHA256[..8];
+    let dev_bytes = b"#!/bin/sh\necho dev\n";
+    let dev_sha = sha256_hex(dev_bytes);
+
+    let missing_state = base.join("missing");
+    fs::create_dir_all(&missing_state).unwrap();
+    let err =
+        resolve_verified_af_in_state(&base.join("out-missing"), Some(&missing_state), None, None)
+            .unwrap_err();
+    assert!(err.contains("tools.lock.json missing"), "{err}");
+
+    let symlink_lock_state = base.join("symlink-lock");
+    fs::create_dir_all(&symlink_lock_state).unwrap();
+    let real_lock_target = base.join("real-lock.json");
+    fs::write(
+        &real_lock_target,
+        json!({
+            "schema": 1,
+            "af": { "path": real_pinned, "sha256": real_digest, "version": PINNED_VERSION }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        &real_lock_target,
+        symlink_lock_state.join("tools.lock.json"),
+    )
+    .unwrap();
+    let err = resolve_verified_af_in_state(
+        &base.join("out-sym-lock"),
+        Some(&symlink_lock_state),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("must not be a symlink"), "{err}");
+
+    let explicit_dev_state = base.join("explicit-dev");
+    let explicit_dev_bin = explicit_dev_state.join("install/2.0.0-alpha.2-dev/af");
+    write_exec_file(&explicit_dev_bin, dev_bytes);
+    write_lock(
+        &explicit_dev_state,
+        &explicit_dev_bin,
+        &dev_sha,
+        PINNED_VERSION,
+    );
+    write_exec_file(
+        &explicit_dev_state
+            .join("install")
+            .join(format!("{PINNED_VERSION}-{short}"))
+            .join("af"),
+        &real_bytes,
+    );
+    let err = resolve_verified_af_in_state(
+        &base.join("out-explicit-dev"),
+        Some(&explicit_dev_state),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("pinned macOS arm64 af digest mismatch"),
+        "{err}"
+    );
+
+    let explicit_symlink_dir_state = base.join("explicit-sym-dir");
+    let target_dir = base.join("explicit-real-dir");
+    let target_bin = target_dir.join("af");
+    write_exec_file(&target_bin, &real_bytes);
+    fs::create_dir_all(&explicit_symlink_dir_state).unwrap();
+    std::os::unix::fs::symlink(&target_dir, explicit_symlink_dir_state.join("linked")).unwrap();
+    write_lock(
+        &explicit_symlink_dir_state,
+        &explicit_symlink_dir_state.join("linked/af"),
+        PINNED_MACOS_ARM64_SHA256,
+        PINNED_VERSION,
+    );
+    let err = resolve_verified_af_in_state(
+        &base.join("out-explicit-sym-dir"),
+        Some(&explicit_symlink_dir_state),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("must not be a symlink"), "{err}");
+
+    let xdg_root = base.join("xdg");
+    let default_state = xdg_root.join("agent-flow");
+    let dev_bin = default_state.join("install/2.0.0-alpha.2-dev/af");
+    write_exec_file(&dev_bin, dev_bytes);
+    write_lock(&default_state, &dev_bin, &dev_sha, PINNED_VERSION);
+
+    let err = resolve_verified_af_in_state(
+        &base.join("out-fallback-missing"),
+        None,
+        Some(xdg_root.to_str().unwrap()),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("missing"), "{err}");
+
+    let pinned_dir = default_state
+        .join("install")
+        .join(format!("{PINNED_VERSION}-{short}"));
+    let pinned_bin = pinned_dir.join("af");
+    write_exec_file(&pinned_bin, b"#!/bin/sh\necho tampered\n");
+    let err = resolve_verified_af_in_state(
+        &base.join("out-fallback-tampered"),
+        None,
+        Some(xdg_root.to_str().unwrap()),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("pinned macOS arm64 af digest mismatch"),
+        "{err}"
+    );
+
+    fs::remove_file(&pinned_bin).unwrap();
+    std::os::unix::fs::symlink(&real_pinned, &pinned_bin).unwrap();
+    let err = resolve_verified_af_in_state(
+        &base.join("out-fallback-sym-bin"),
+        None,
+        Some(xdg_root.to_str().unwrap()),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("must not be a symlink"), "{err}");
+
+    fs::remove_dir_all(&pinned_dir).unwrap();
+    std::os::unix::fs::symlink(&target_dir, &pinned_dir).unwrap();
+    let err = resolve_verified_af_in_state(
+        &base.join("out-fallback-sym-dir"),
+        None,
+        Some(xdg_root.to_str().unwrap()),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("must not be a symlink"), "{err}");
+
+    fs::remove_file(&pinned_dir).unwrap();
+    let install_dir = default_state.join("install");
+    let real_install_dir = base.join("real-install");
+    write_exec_file(
+        &real_install_dir
+            .join(format!("{PINNED_VERSION}-{short}"))
+            .join("af"),
+        &real_bytes,
+    );
+    let sym_install_xdg = base.join("xdg-sym-install");
+    let sym_install_state = sym_install_xdg.join("agent-flow");
+    let sym_dev_bin = sym_install_state.join("dev/af");
+    write_exec_file(&sym_dev_bin, dev_bytes);
+    write_lock(&sym_install_state, &sym_dev_bin, &dev_sha, PINNED_VERSION);
+    std::os::unix::fs::symlink(&real_install_dir, sym_install_state.join("install")).unwrap();
+    let err = resolve_verified_af_in_state(
+        &base.join("out-fallback-sym-install"),
+        None,
+        Some(sym_install_xdg.to_str().unwrap()),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("must not be a symlink"), "{err}");
+
+    assert!(install_dir.is_dir());
+    write_exec_file(&pinned_bin, &real_bytes);
+
+    write_lock(&default_state, &dev_bin, &dev_sha, "2.0.0-alpha.99");
+    let err = resolve_verified_af_in_state(
+        &base.join("out-version-mismatch"),
+        None,
+        Some(xdg_root.to_str().unwrap()),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("unexpected locked af.version"), "{err}");
+
+    write_lock(
+        &default_state,
+        &dev_bin,
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        PINNED_VERSION,
+    );
+    let err = resolve_verified_af_in_state(
+        &base.join("out-tampered-dev-lock"),
+        None,
+        Some(xdg_root.to_str().unwrap()),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("tools.lock.json af digest mismatch"), "{err}");
+
+    write_lock(&default_state, &dev_bin, &dev_sha, PINNED_VERSION);
+    let fallback_out = base.join("out-fallback-ok");
+    let (copy, digest, version) =
+        resolve_verified_af_in_state(&fallback_out, None, Some(xdg_root.to_str().unwrap()), None)
+            .expect("valid fallback pinned af");
+    assert_eq!(copy, fallback_out.join("af"));
+    assert_eq!(digest, PINNED_MACOS_ARM64_SHA256);
+    assert_eq!(version, PINNED_VERSION);
+    assert!(
+        fallback_out
+            .join("pinned-af-state/tools.lock.json")
+            .is_file()
+    );
+    assert_eq!(
+        resolve_af_executable_with_env(&fallback_out.join("pinned-af-state"), None, None, None)
+            .unwrap(),
+        copy
+    );
 }
