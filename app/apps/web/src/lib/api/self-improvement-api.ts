@@ -1,4 +1,7 @@
 import {
+  type SelfImprovementAddedLesson,
+  type SelfImprovementAddLessonRequest,
+  SelfImprovementAddLessonResponse,
   SelfImprovementExport,
   type SelfImprovementProposal,
   SelfImprovementProposalEnvelope,
@@ -18,6 +21,10 @@ export interface SelfImprovementApi {
   ): Promise<SelfImprovementProposal>;
   dismiss(projectId: string, proposalId: string): Promise<SelfImprovementProposal>;
   exportDraft(projectId: string, proposalId: string): Promise<SelfImprovementExport>;
+  addLesson(
+    projectId: string,
+    input: SelfImprovementAddLessonRequest,
+  ): Promise<SelfImprovementAddedLesson>;
   forgetLesson(projectId: string, lessonId: string): Promise<void>;
 }
 
@@ -47,6 +54,15 @@ export function httpSelfImprovementApi(http: Fetcher): SelfImprovementApi {
         `${root(projectId)}/proposals/${enc(proposalId)}/export`,
         SelfImprovementExport.parse,
       ),
+    addLesson: (projectId, input) =>
+      http.post(
+        `${root(projectId)}/lessons`,
+        {
+          text: input.text,
+          ...(input.sourceRef ? { sourceRef: input.sourceRef } : {}),
+        },
+        (value) => SelfImprovementAddLessonResponse.parse(value).lesson,
+      ),
     forgetLesson: async (projectId, lessonId) => {
       await http.call(
         "DELETE",
@@ -70,6 +86,7 @@ export function mockSelfImprovementApi(): SelfImprovementApi {
     review: missing,
     dismiss: missing,
     exportDraft: missing,
+    addLesson: missing,
     forgetLesson: missing,
   };
 }

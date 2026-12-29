@@ -10,7 +10,8 @@ use super::{centered_scroll, gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::theme::{ThemePalette, space};
 use crate::ui_components::self_improvement::{
-    SELF_IMPROVEMENT_CAPTURE_TITLE, SELF_IMPROVEMENT_CARD_TITLE, SelfImprovementSectionActions,
+    SELF_IMPROVEMENT_CAPTURE_TITLE, SELF_IMPROVEMENT_CARD_TITLE, SelfImprovementLessonAddView,
+    SelfImprovementSectionActions, lesson_add_block_reason,
     render_self_improvement_project_section, render_self_improvement_settings_card,
 };
 
@@ -163,7 +164,11 @@ fn view(
         on_dismiss_proposal: Rc::new(|_, _, _| {}),
         on_copy_draft: Rc::new(|_, _, _| {}),
         on_forget_lesson: Rc::new(|_, _, _| {}),
+        on_toggle_lesson_add: Rc::new(|_, _| {}),
+        on_submit_lesson_add: Rc::new(|_, _| {}),
+        on_cancel_lesson_add: Rc::new(|_, _| {}),
     };
+    let lesson_block = lesson_add_block_reason(settings.as_ref(), error.is_some(), false, false);
     Box::new(move || {
         let stack = div()
             .w_full()
@@ -179,7 +184,20 @@ fn view(
                 |_, _, _| {},
             ))
             .child(render_self_improvement_project_section(
-                &state, palette, &actions,
+                &state,
+                SelfImprovementLessonAddView {
+                    open: false,
+                    busy: false,
+                    can_submit: false,
+                    char_count: 0,
+                    block_reason: lesson_block,
+                    error: None,
+                    notice: None,
+                    input: None,
+                    draft_preview: None,
+                },
+                palette,
+                &actions,
             ));
         centered_scroll("gallery-self-improvement-scroll", &scroll, theme, stack)
     })
