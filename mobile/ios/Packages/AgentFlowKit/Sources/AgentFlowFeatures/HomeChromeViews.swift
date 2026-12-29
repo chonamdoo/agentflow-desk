@@ -907,7 +907,19 @@ struct HomeQuickAccessSheet: View {
     @State private var pinnedExpanded = true
     @State private var seenPinnedIds: Set<String> = []
     @State private var groupsCache = HomeDrawerGroupsCacheBox()
+    @State private var drawerViewportHeight: CGFloat = 0
+    @State private var drawerContentFrame: CGRect = .zero
     @Environment(\.projectWorkspaceContext) private var workspaceContext
+
+    static func scrollEdgeFadeState(viewportHeight: CGFloat, contentFrame: CGRect) -> (showsTop: Bool, showsBottom: Bool) {
+        guard viewportHeight > 0, contentFrame.height > 0 else {
+            return (false, false)
+        }
+        return (
+            showsTop: contentFrame.minY < -1,
+            showsBottom: contentFrame.maxY > viewportHeight + 1
+        )
+    }
 
     private var matchingItems: [HomeQuickAccessItem] {
         items.filter { query.isEmpty || $0.title.localizedStandardContains(query) || $0.subtitle.localizedStandardContains(query) }
@@ -1227,10 +1239,26 @@ struct HomeQuickAccessSheet: View {
                     }
                 }
                 .padding(.bottom, AgentFlowSpace.u4)
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .named("home-drawer-scroll-space"))
+                } action: { frame in
+                    drawerContentFrame = frame
+                }
+            }
+            .coordinateSpace(name: "home-drawer-scroll-space")
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { height in
+                drawerViewportHeight = height
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .scrollDismissesKeyboard(.interactively)
-            .naraScrollEdgeFade(surface: drawerSurface, showsTop: false, showsBottom: true, bottomHeight: AgentFlowSpace.u4)
+            .naraScrollEdgeFade(
+                surface: drawerSurface,
+                showsTop: Self.scrollEdgeFadeState(viewportHeight: drawerViewportHeight, contentFrame: drawerContentFrame).showsTop,
+                showsBottom: Self.scrollEdgeFadeState(viewportHeight: drawerViewportHeight, contentFrame: drawerContentFrame).showsBottom,
+                bottomHeight: AgentFlowSpace.u4
+            )
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-drawer-scroll")
             Divider()

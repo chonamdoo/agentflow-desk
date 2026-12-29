@@ -730,11 +730,72 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
         XCTAssertEqual(orchestrator.state.composerText, "작성 중인 초안")
 
         router.selectedTab = .projects
+        router.projectDetailId = "proj-1"
+        router.push(.settings)
+        XCTAssertEqual(router.shellVisibility(layout: .phone, keyboardVisible: false), .hidden)
         router.isUsagePresented = true
         XCTAssertTrue(router.isUsagePresented)
         router.isUsagePresented = false
+        XCTAssertEqual(router.projectsPath, [.settings])
+        XCTAssertEqual(router.projectDetailId, "proj-1")
+        XCTAssertEqual(router.shellVisibility(layout: .phone, keyboardVisible: false), .hidden)
+
+        router.push(.usage)
+        XCTAssertEqual(router.shellVisibility(layout: .phone, keyboardVisible: false), .hidden)
+        router.pop()
+        XCTAssertEqual(router.projectsPath, [.settings])
+        router.closeSettings()
         XCTAssertEqual(router.selectedTab, .projects)
+        XCTAssertEqual(router.projectDetailId, "proj-1")
         XCTAssertEqual(orchestrator.state.composerText, "작성 중인 초안")
+    }
+
+    @MainActor
+    func testDrawerScrollEdgeFadeFollowsOverflowAndOffset() {
+        let unmeasured = HomeQuickAccessSheet.scrollEdgeFadeState(viewportHeight: 0, contentFrame: .zero)
+        XCTAssertFalse(unmeasured.showsTop)
+        XCTAssertFalse(unmeasured.showsBottom)
+
+        let fitting = HomeQuickAccessSheet.scrollEdgeFadeState(
+            viewportHeight: 600,
+            contentFrame: CGRect(x: 0, y: 0, width: 280, height: 420)
+        )
+        XCTAssertFalse(fitting.showsTop)
+        XCTAssertFalse(fitting.showsBottom)
+
+        let topOfOverflow = HomeQuickAccessSheet.scrollEdgeFadeState(
+            viewportHeight: 320,
+            contentFrame: CGRect(x: 0, y: 0, width: 280, height: 900)
+        )
+        XCTAssertFalse(topOfOverflow.showsTop)
+        XCTAssertTrue(topOfOverflow.showsBottom)
+
+        let middleOfOverflow = HomeQuickAccessSheet.scrollEdgeFadeState(
+            viewportHeight: 320,
+            contentFrame: CGRect(x: 0, y: -120, width: 280, height: 900)
+        )
+        XCTAssertTrue(middleOfOverflow.showsTop)
+        XCTAssertTrue(middleOfOverflow.showsBottom)
+
+        let bottomOfOverflow = HomeQuickAccessSheet.scrollEdgeFadeState(
+            viewportHeight: 320,
+            contentFrame: CGRect(x: 0, y: -580, width: 280, height: 900)
+        )
+        XCTAssertTrue(bottomOfOverflow.showsTop)
+        XCTAssertFalse(bottomOfOverflow.showsBottom)
+    }
+
+    @MainActor
+    func testTabBarBadgeOffsetClearsShieldForMultiDigitCounts() {
+        let one = AgentFlowTabBar.badgeHorizontalOffset(for: 3, isPhone: true)
+        let two = AgentFlowTabBar.badgeHorizontalOffset(for: 12, isPhone: true)
+        let three = AgentFlowTabBar.badgeHorizontalOffset(for: 120, isPhone: true)
+        XCTAssertLessThan(one, two)
+        XCTAssertLessThan(two, three)
+        XCTAssertLessThan(
+            AgentFlowTabBar.badgeHorizontalOffset(for: 3, isPhone: true),
+            AgentFlowTabBar.badgeHorizontalOffset(for: 3, isPhone: false)
+        )
     }
 
     #if os(macOS)

@@ -913,12 +913,14 @@ public struct NaraUsageLimitRow: View {
         )
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-            HStack(spacing: AgentFlowSpace.u2) {
+            HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
                 Text(verbatim: displayLabel)
                     .font(AgentFlowFont.ui)
                     .foregroundStyle(palette.fg)
-                    .lineLimit(1)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(2)
                     .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: AgentFlowSpace.u1)
                 if isLow {
                     HStack(spacing: AgentFlowSpace.u1) {
@@ -928,11 +930,15 @@ public struct NaraUsageLimitRow: View {
                     }
                     .font(AgentFlowFont.xxs.weight(.medium))
                     .foregroundStyle(palette.fg2)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 Text(remaining.map { "\($0)% 남음" } ?? (isOut ? "한도 도달" : "아직 몰라요"))
                     .font(AgentFlowFont.ui.weight(.semibold))
                     .monospacedDigit()
                     .foregroundStyle(isOut ? palette.failed : (remaining == nil ? palette.fg3 : palette.fg))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
             if let remaining {
@@ -1001,12 +1007,16 @@ public struct NaraUsageAccountAccordionRow: View {
                     Text(verbatim: account.accountLabel)
                         .font(AgentFlowFont.ui.weight(.medium))
                         .foregroundStyle(palette.fg)
-                        .lineLimit(1)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
                     if let hostLabel = account.hostLabel, !hostLabel.isEmpty {
                         Text(verbatim: hostLabel)
                             .font(AgentFlowFont.xxxs)
                             .foregroundStyle(palette.fg3)
-                            .lineLimit(1)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
                     }
                     if !isExpanded && isUnavailableEmpty {
                         Text(verbatim: NaraUsageGrouping.unavailableCopy(for: account.unavailableReason))
@@ -1021,11 +1031,15 @@ public struct NaraUsageAccountAccordionRow: View {
                         Text("결제 중단")
                             .font(AgentFlowFont.xxs.weight(.medium))
                             .foregroundStyle(palette.fg2)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     } else if let lowest {
                         if isOut {
                             Text("한도 도달")
                                 .font(AgentFlowFont.xxs.weight(.medium))
                                 .foregroundStyle(palette.failed)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         } else if isLow {
                             HStack(spacing: AgentFlowSpace.u1) {
                                 Image(systemName: "exclamationmark.triangle")
@@ -1034,15 +1048,21 @@ public struct NaraUsageAccountAccordionRow: View {
                             }
                             .font(AgentFlowFont.xxs.weight(.medium))
                             .foregroundStyle(palette.fg2)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                         Text("\(lowest)% 남음")
                             .font(AgentFlowFont.xxs)
                             .monospacedDigit()
                             .foregroundStyle(isOut ? palette.failed : palette.fg3)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     } else if isOut {
                         Text("한도 도달")
                             .font(AgentFlowFont.xxs.weight(.medium))
                             .foregroundStyle(palette.failed)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     } else if isLow {
                         HStack(spacing: AgentFlowSpace.u1) {
                             Image(systemName: "exclamationmark.triangle")
@@ -1051,14 +1071,20 @@ public struct NaraUsageAccountAccordionRow: View {
                         }
                         .font(AgentFlowFont.xxs.weight(.medium))
                         .foregroundStyle(palette.fg2)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     } else if isUnavailableEmpty {
                         Text(verbatim: NaraUsageGrouping.collapsedUnavailableLabel(for: account.unavailableReason))
                             .font(AgentFlowFont.xxs.weight(.medium))
                             .foregroundStyle(palette.fg3)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     } else {
                         Text("아직 몰라요")
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 Image(systemName: "chevron.down")

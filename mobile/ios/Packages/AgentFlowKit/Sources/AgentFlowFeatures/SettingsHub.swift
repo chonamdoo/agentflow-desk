@@ -371,7 +371,8 @@ struct SettingsHub: View {
             }
             .padding(.leading, AgentFlowSpace.u3)
             .padding(.trailing, query.isEmpty ? AgentFlowSpace.u3 : AgentFlowSpace.u1)
-            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, maxHeight: AgentFlowComponentSize.composerButton)
+            .padding(.vertical, AgentFlowSpace.u1)
+            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
             .background(palette.s1, in: Capsule(style: .continuous))
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u1)
@@ -597,14 +598,16 @@ struct SettingsHub: View {
                     .frame(width: AgentFlowComponentSize.iconLg, height: AgentFlowComponentSize.iconLg)
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text(title)
-                        .font(.system(size: AgentFlowLegacySpace.v15, weight: .regular))
+                        .font(AgentFlowFont.ui.weight(.regular))
                         .foregroundStyle(palette.fg2)
-                        .lineLimit(1)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(2)
                     if let cleanSubtitle, !cleanSubtitle.isEmpty {
                         Text(cleanSubtitle)
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
-                            .lineLimit(1)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(2)
                             .truncationMode(.tail)
                     }
                 }
@@ -618,6 +621,7 @@ struct SettingsHub: View {
             }
             .padding(.leading, AgentFlowSpace.u6)
             .padding(.trailing, AgentFlowSpace.u4)
+            .padding(.vertical, AgentFlowSpace.u2)
             .frame(maxWidth: .infinity, minHeight: cleanSubtitle?.isEmpty == false ? 56 : AgentFlowComponentSize.controlLg, alignment: .leading)
             .contentShape(Rectangle())
         }
