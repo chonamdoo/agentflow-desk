@@ -4314,6 +4314,7 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
         Some(db_auth_gen),
         chrono::Utc::now(),
     );
+    let is_subscription_cli = auth_mode == "subscription_cli";
     let isolated_dir =
         account.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
     let account_caps = crate::providers::account_capabilities_for_provider_id(provider_kind);
@@ -4325,11 +4326,21 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
             )
             .as_str()
         });
-    let verification_state = if isolated_dir
-        && (!account_caps.isolated_multi_profile || !account_caps.identity_verification)
-        && raw_verification_state == "verified"
+    let verification_state = if is_subscription_cli
+        && isolated_dir
+        && !account_caps.isolated_multi_profile
+        && matches!(raw_verification_state, "verified" | "unverified")
     {
         "unsupported"
+    } else if is_subscription_cli
+        && !account_caps.identity_verification
+        && raw_verification_state == "verified"
+    {
+        if isolated_dir {
+            "unsupported"
+        } else {
+            "unverified"
+        }
     } else {
         raw_verification_state
     };
@@ -4342,7 +4353,8 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
                 "unverified"
             }
         });
-    let isolation_status = if isolated_dir
+    let isolation_status = if is_subscription_cli
+        && isolated_dir
         && !account_caps.isolated_multi_profile
         && matches!(raw_isolation_status, "isolated_verified" | "unverified")
     {
@@ -4350,11 +4362,18 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
     } else {
         raw_isolation_status
     };
-    let identity_source = stored
-        .and_then(|s| s.identity_source.as_deref())
-        .unwrap_or("none");
-    let identity_subject = stored.and_then(|s| s.identity_subject.as_deref());
-    let identity_org = stored.and_then(|s| s.identity_org.as_deref());
+    let (identity_source, identity_subject, identity_org) =
+        if is_subscription_cli && !account_caps.identity_verification {
+            ("none", None, None)
+        } else {
+            (
+                stored
+                    .and_then(|s| s.identity_source.as_deref())
+                    .unwrap_or("none"),
+                stored.and_then(|s| s.identity_subject.as_deref()),
+                stored.and_then(|s| s.identity_org.as_deref()),
+            )
+        };
     let failure_class = stored.and_then(|s| s.failure_class.as_deref());
     let recheck_backoff = stored
         .and_then(|s| s.recheck_attempt)
@@ -9645,8 +9664,31 @@ exit 1
                 auth_state: "unknown".to_string(),
                 verification_state: Some("verified".to_string()),
                 isolation_status: Some("isolated_verified".to_string()),
-                identity_source: Some("none".to_string()),
+                identity_source: Some("cli_status".to_string()),
+                identity_subject: Some("stale@example.test".to_string()),
+                identity_org: Some("org-stale".to_string()),
                 quota_status: Some("manual_only".to_string()),
+                ..super::AccountProbeSnapshot::default()
+            },
+        );
+        probes_map.insert(
+            "agy-host-stale".to_string(),
+            super::AccountProbeSnapshot {
+                auth_state: "ready".to_string(),
+                verification_state: Some("verified".to_string()),
+                isolation_status: Some("host_shared".to_string()),
+                identity_source: Some("cli_status".to_string()),
+                identity_subject: Some("host@example.test".to_string()),
+                identity_org: Some("org-host".to_string()),
+                quota_status: Some("manual_only".to_string()),
+                ..super::AccountProbeSnapshot::default()
+            },
+        );
+        probes_map.insert(
+            "ollama-local".to_string(),
+            super::AccountProbeSnapshot {
+                auth_state: "ready".to_string(),
+                verification_state: Some("verified".to_string()),
                 ..super::AccountProbeSnapshot::default()
             },
         );
@@ -9671,6 +9713,9 @@ exit 1
         let wrapped = super::wrap_provider_account_with_status(account, &status_ctx);
         assert_eq!(wrapped["status"]["isolationStatus"], "unsupported");
         assert_eq!(wrapped["status"]["verificationState"], "unsupported");
+        assert_eq!(wrapped["status"]["identitySource"], "none");
+        assert!(wrapped["status"]["identitySubject"].is_null());
+        assert!(wrapped["status"]["identityOrg"].is_null());
         assert_eq!(
             wrapped["accountCapabilities"]["isolatedMultiProfile"],
             false
@@ -9685,6 +9730,21 @@ exit 1
             false
         );
 
+        let host_stale = json!({
+            "id": "agy-host-stale",
+            "providerKind": "agy",
+            "authMode": "subscription_cli",
+            "profileIsolation": "host_default",
+            "enabled": true,
+            "archivedAt": serde_json::Value::Null,
+        });
+        let wrapped_host = super::wrap_provider_account_with_status(host_stale, &status_ctx);
+        assert_eq!(wrapped_host["status"]["isolationStatus"], "host_shared");
+        assert_eq!(wrapped_host["status"]["verificationState"], "unverified");
+        assert_eq!(wrapped_host["status"]["identitySource"], "none");
+        assert!(wrapped_host["status"]["identitySubject"].is_null());
+        assert!(wrapped_host["status"]["identityOrg"].is_null());
+
         let unprobed = json!({
             "id": "agy-unprobed",
             "providerKind": "agy",
@@ -9696,5 +9756,21 @@ exit 1
         });
         let wrapped_unprobed = super::wrap_provider_account_with_status(unprobed, &status_ctx);
         assert_eq!(wrapped_unprobed["status"]["isolationStatus"], "unsupported");
+        assert_eq!(
+            wrapped_unprobed["status"]["verificationState"],
+            "unsupported"
+        );
+        assert_eq!(wrapped_unprobed["status"]["identitySource"], "none");
+
+        let ollama_local = json!({
+            "id": "ollama-local",
+            "providerKind": "ollama",
+            "authMode": "local_none",
+            "profileIsolation": "host_default",
+            "enabled": true,
+            "archivedAt": serde_json::Value::Null,
+        });
+        let wrapped_ollama = super::wrap_provider_account_with_status(ollama_local, &status_ctx);
+        assert_eq!(wrapped_ollama["status"]["verificationState"], "verified");
     }
 }
