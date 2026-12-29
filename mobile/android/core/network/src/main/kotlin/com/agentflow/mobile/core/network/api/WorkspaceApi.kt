@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.network.api
 
+import com.agentflow.mobile.core.network.dto.ConnectionsCapabilitiesResponseDto
 import com.agentflow.mobile.core.network.dto.DeskSettingsDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import com.agentflow.mobile.core.network.dto.ProjectDto
@@ -197,6 +198,9 @@ interface WorkspaceApi {
 
     @GET("/api/connectors")
     suspend fun connectors(@Tag host: HostBinding): Response<com.agentflow.mobile.core.network.dto.ConnectorsResponseDto>
+
+    @GET("/api/connections/capabilities")
+    suspend fun connectionsCapabilities(@Tag host: HostBinding): Response<ConnectionsCapabilitiesResponseDto>
 
     @GET("/api/channels/tickets")
     suspend fun tickets(@Tag host: HostBinding): Response<TicketListDto>

@@ -16,6 +16,7 @@ import com.agentflow.mobile.core.network.api.WorkspaceApi
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.ChannelPairingsMapper
+import com.agentflow.mobile.data.mapper.ConnectionsCapabilitiesMapper
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.mapper.SessionDerivedActionMapper
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
@@ -358,6 +359,26 @@ class WorkspaceRepository @Inject constructor(
         api.connectors(binding).value().connectors.filter { entry ->
             com.agentflow.mobile.core.model.ExternalConnectorKind.entries.any { it.wire == entry.kind.trim().lowercase(java.util.Locale.ROOT) }
         }.map(DeskMappers::mapConnectorHealth)
+    }
+
+    override suspend fun connectionsCapabilities(host: HostProfile) = request(host, write = false) { binding ->
+        fun checkActiveHost() {
+            val endpoint = registry.snapshot()
+            if (endpoint == null ||
+                endpoint.binding !== binding ||
+                endpoint.isRevoked ||
+                (endpoint.hostId != null && endpoint.hostId != host.id) ||
+                (endpoint.pairedAtEpochMs > 0L && host.pairedAtEpochMs > 0L && endpoint.pairedAtEpochMs != host.pairedAtEpochMs) ||
+                profiles.activeProfile.value != host ||
+                sessionExpiry.isExpired(host)
+            ) {
+                throw Rejected("연결된 기기가 바뀌었습니다.")
+            }
+        }
+        checkActiveHost()
+        val response = api.connectionsCapabilities(binding).value()
+        checkActiveHost()
+        ConnectionsCapabilitiesMapper.map(response)
     }
 
     override suspend fun tickets(host: HostProfile) = request(host) { binding ->

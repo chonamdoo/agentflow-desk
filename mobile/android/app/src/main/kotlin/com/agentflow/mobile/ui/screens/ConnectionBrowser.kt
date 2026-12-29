@@ -61,6 +61,8 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.ChannelCapabilityDescriptor
+import com.agentflow.mobile.core.model.ConnectionsCapabilities
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.ExternalConnectorKind
 import com.agentflow.mobile.core.model.ExternalConnectorState
@@ -91,6 +93,7 @@ internal data class ServiceEntry(
     val install: InstalledTool? = null,
     val account: ConnectorHealthSummary? = null,
     val kind: ExternalConnectorKind? = null,
+    val serverCapability: ChannelCapabilityDescriptor? = null,
 ) {
     val key = account?.let { "account:" + it.id }
         ?: install?.let { "install:" + it.id }
@@ -98,7 +101,7 @@ internal data class ServiceEntry(
         ?: "kind:" + kind?.name
 
     val resolvedKind: ExternalConnectorKind? = account?.kind ?: kind
-    val capability: ChannelCapability? = resolvedKind?.let { channelCapabilityFor(it, account) }
+    val capability: ChannelCapability? = resolvedKind?.let { channelCapabilityFor(it, account, serverCapability) }
     val authExpired: Boolean = isChannelAuthExpired(account)
     val preservedSettingsNote: String? = channelPreservedSettingsNote(account)
     val botScopeLabel: String? = install?.let { mcpBotScopeLabel(it.botCount) }
@@ -139,15 +142,27 @@ internal fun serviceEntries(
     tools: List<CatalogTool>,
     installs: List<InstalledTool>?,
     accounts: List<ConnectorHealthSummary>?,
+    capabilities: ConnectionsCapabilities? = null,
 ): List<ServiceEntry> = buildList {
     if (accounts != null) ExternalConnectorKind.entries.forEach { kind ->
         val group = when (kind) {
             ExternalConnectorKind.X, ExternalConnectorKind.THREADS, ExternalConnectorKind.LINKEDIN -> ServiceGroup.SOCIAL
             else -> ServiceGroup.MAIL
         }
+        val descriptor = capabilities?.channelForKind(kind)
         val matches = accounts.filter { it.kind == kind }
-        if (matches.isEmpty()) add(ServiceEntry(kind.labelKo, group, kind = kind))
-        matches.forEach { add(ServiceEntry(kind.labelKo + " · " + it.label, group, account = it, kind = kind)) }
+        if (matches.isEmpty()) add(ServiceEntry(kind.labelKo, group, kind = kind, serverCapability = descriptor))
+        matches.forEach {
+            add(
+                ServiceEntry(
+                    title = kind.labelKo + " · " + it.label,
+                    group = group,
+                    account = it,
+                    kind = kind,
+                    serverCapability = descriptor,
+                ),
+            )
+        }
     }
     installs?.forEach { install ->
         add(ServiceEntry(install.title, ServiceGroup.MCP, tools.firstOrNull { it.id == install.catalogId }, install))
@@ -308,6 +323,7 @@ private fun ConnectionRowCard(
     subtitle: String,
     statusText: String? = null,
     secondaryNote: String? = null,
+    secondaryNoteMaxLines: Int = 2,
     actionLabel: String? = null,
     onActionClick: (() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
@@ -370,7 +386,8 @@ private fun ConnectionRowCard(
                 text = secondaryNote,
                 style = MaterialTheme.typography.labelMedium,
                 color = tokens.fg3,
-                maxLines = 2,
+                maxLines = secondaryNoteMaxLines,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         if (actionLabel != null && onActionClick != null) {
@@ -447,6 +464,7 @@ internal fun ConnectionBrowser(
     var tools by remember(host, workspace, refresh) { mutableStateOf<Result<List<CatalogTool>>?>(null) }
     var installs by remember(host, workspace, refresh) { mutableStateOf<Result<List<InstalledTool>>?>(null) }
     var accounts by remember(host, workspace, refresh) { mutableStateOf<Result<List<ConnectorHealthSummary>>?>(null) }
+    var capabilities by remember(host, workspace, refresh) { mutableStateOf<Result<ConnectionsCapabilities>?>(null) }
     var tickets by remember(host, workspace, refresh) { mutableStateOf<Result<List<ChannelTicket>>?>(null) }
     var pairingsState by remember(host, workspace) {
         mutableStateOf<ChannelPairingsLoadState>(ChannelPairingsLoadState.Loading)
@@ -459,6 +477,12 @@ internal fun ConnectionBrowser(
         launch { accounts = workspace.connectors(host) }
         launch { tools = workspace.catalog(host) }
         launch { installs = workspace.installs(host) }
+        launch {
+            val result = workspace.connectionsCapabilities(host)
+            if (isActive && latestHost == host && latestWorkspace === workspace) {
+                capabilities = result
+            }
+        }
     }
     LaunchedEffect(host, workspace, refresh, subView) {
         if (subView == "승인 티켓") tickets = workspace.tickets(host)
@@ -483,8 +507,9 @@ internal fun ConnectionBrowser(
         )
     }
 
-    val entries = remember(accounts, tools, installs) {
-        serviceEntries(tools?.getOrNull().orEmpty(), installs?.getOrNull(), accounts?.getOrNull())
+    val loadedCapabilities = capabilities?.getOrNull()
+    val entries = remember(accounts, tools, installs, loadedCapabilities) {
+        serviceEntries(tools?.getOrNull().orEmpty(), installs?.getOrNull(), accounts?.getOrNull(), loadedCapabilities)
     }
     val detail = entries.firstOrNull { it.key == selected }
     LaunchedEffect(entries, selected, tools, accounts, installs) {
@@ -500,6 +525,7 @@ internal fun ConnectionBrowser(
             modifier = modifier,
             onCloseSettings = onCloseSettings,
             onOpenApprovals = onOpenApprovals,
+            onRetryCapabilities = { refresh++ },
         )
         return
     }
@@ -740,7 +766,7 @@ internal fun ConnectionBrowser(
                     item(key = "tools-manual-add") {
                         ConnectionRowCard(
                             title = "MCP 직접 추가",
-                            subtitle = "새 도구 설치는 Mac에서 진행할 수 있어요.",
+                            subtitle = mcpScopeModesSummaryKo(loadedCapabilities?.mcp),
                             statusText = "Mac 전용",
                             onClick = { manual = true },
                         )
@@ -774,6 +800,21 @@ internal fun ConnectionBrowser(
                                     onClick = { filter = filter.copy(state = value) },
                                 )
                             }
+                        }
+                    }
+                    val hasMissingChannelCapability = loadedCapabilities != null &&
+                        channelEntries.any { it.resolvedKind != null && it.serverCapability == null }
+                    if (capabilities?.isFailure == true || hasMissingChannelCapability) {
+                        item(key = "channels-capabilities-error") {
+                            ConnectionRowCard(
+                                title = ConnectionsCopy.CAPABILITIES_ERROR_TITLE,
+                                subtitle = ConnectionsCopy.CAPABILITIES_ERROR_SUBTITLE,
+                                statusText = "잠김",
+                                secondaryNote = capabilities?.exceptionOrNull()?.let(::connectionFailure),
+                                actionLabel = "다시 시도",
+                                onActionClick = { refresh++ },
+                                modifier = Modifier.testTag("connections-capabilities-error"),
+                            )
                         }
                     }
                     if (accounts?.isFailure == true) {
@@ -866,10 +907,25 @@ internal fun ConnectionBrowser(
                     }
                 }
                 ConnectionTab.EXTERNAL_BOTS -> {
+                    val externalBotCapabilities = loadedCapabilities?.externalBots
+                    if (capabilities?.isFailure == true) {
+                        item(key = "external-bots-capabilities-error") {
+                            ConnectionRowCard(
+                                title = ConnectionsCopy.CAPABILITIES_ERROR_TITLE,
+                                subtitle = connectionFailure(capabilities?.exceptionOrNull()),
+                                statusText = "오류",
+                                actionLabel = "다시 시도",
+                                onActionClick = { refresh++ },
+                                modifier = Modifier.testTag("connections-capabilities-error"),
+                            )
+                        }
+                    }
                     item(key = "external-bots-policy") {
                         ConnectionRowCard(
                             title = ConnectionsCopy.EXTERNAL_BOT_CAPABILITY,
                             subtitle = ConnectionsCopy.EXTERNAL_BOT_POLICY_BODY,
+                            secondaryNote = externalBotPolicyNoteKo(externalBotCapabilities),
+                            secondaryNoteMaxLines = Int.MAX_VALUE,
                             modifier = Modifier.testTag("connections-external-bot-policy"),
                         )
                     }
@@ -907,6 +963,20 @@ internal fun ConnectionBrowser(
                                     { revokeTarget = bot }
                                 } else null,
                                 modifier = Modifier.testTag("connections-external-bot-${bot.id}"),
+                            )
+                        }
+                    }
+                    val catalog = externalBotCapabilities?.catalog.orEmpty()
+                    if (catalog.isNotEmpty()) {
+                        item(key = "external-bots-catalog-label") {
+                            SectionLabel("${ConnectionsCopy.EXTERNAL_BOT_CATALOG_SECTION} · ${catalog.size}")
+                        }
+                        items(catalog, key = { "catalog:${it.id}" }) { entry ->
+                            ConnectionRowCard(
+                                title = externalBotCatalogNameKo(entry.id),
+                                subtitle = ConnectionsCopy.EXTERNAL_BOT_DESKTOP_ONLY_BODY,
+                                statusText = externalBotCatalogStatusKo(entry.status),
+                                modifier = Modifier.testTag("connections-external-bot-catalog-${entry.id}"),
                             )
                         }
                     }
@@ -948,6 +1018,7 @@ private fun ConnectionDetail(
     modifier: Modifier,
     onCloseSettings: (() -> Unit)?,
     onOpenApprovals: (() -> Unit)?,
+    onRetryCapabilities: () -> Unit,
 ) {
     var project by remember { mutableStateOf<String?>(null) }
     var bot by remember { mutableStateOf<String?>(null) }
@@ -1020,6 +1091,29 @@ private fun ConnectionDetail(
                         }
                     }
                 }
+                entry.resolvedKind != null && entry.serverCapability == null -> {
+                    item {
+                        ConnectionRowCard(
+                            title = ConnectionsCopy.CAPABILITIES_ERROR_TITLE,
+                            subtitle = ConnectionsCopy.CAPABILITIES_ERROR_SUBTITLE,
+                            actionLabel = "다시 시도",
+                            onActionClick = onRetryCapabilities,
+                            modifier = Modifier.testTag("connections-detail-capabilities-unverified"),
+                        )
+                    }
+                }
+                entry.account == null &&
+                    (entry.resolvedKind == ExternalConnectorKind.GMAIL || entry.resolvedKind == ExternalConnectorKind.THREADS) &&
+                    entry.serverCapability?.canSendAfterApproval == true &&
+                    entry.capability != null -> {
+                    item {
+                        ConnectionRowCard(
+                            title = entry.capability.summaryKo,
+                            subtitle = ConnectionsCopy.DESKTOP_ONLY_NOTICE,
+                            modifier = Modifier.testTag("connections-detail-unconnected"),
+                        )
+                    }
+                }
                 entry.resolvedKind == ExternalConnectorKind.GMAIL && entry.account != null && !entry.canApproveSend -> {
                     item {
                         ConnectionRowCard(
@@ -1029,18 +1123,27 @@ private fun ConnectionDetail(
                         )
                     }
                 }
-                entry.resolvedKind == ExternalConnectorKind.IMAP_SMTP -> {
+                entry.resolvedKind == ExternalConnectorKind.THREADS && entry.account != null && !entry.canApproveSend -> {
                     item {
                         ConnectionRowCard(
-                            title = ConnectionsCopy.IMAP_CAPABILITY,
+                            title = ConnectionsCopy.THREADS_READ_ONLY_CAPABILITY,
+                            subtitle = ConnectionsCopy.READ_ONLY_CHANNEL_HINT,
+                            modifier = Modifier.testTag("connections-detail-threads-readonly"),
+                        )
+                    }
+                }
+                entry.capability?.readOnlyMode == true -> {
+                    item {
+                        ConnectionRowCard(
+                            title = entry.capability.summaryKo,
                             subtitle = ConnectionsCopy.READ_ONLY_CHANNEL_HINT,
                         )
                     }
                 }
-                entry.resolvedKind == ExternalConnectorKind.THREADS -> {
+                entry.capability?.canDraft == true && !entry.capability.supportsOutboundSend -> {
                     item {
                         ConnectionRowCard(
-                            title = ConnectionsCopy.THREADS_CAPABILITY,
+                            title = entry.capability.summaryKo,
                             subtitle = ConnectionsCopy.DRAFT_ONLY_CHANNEL_HINT,
                         )
                     }

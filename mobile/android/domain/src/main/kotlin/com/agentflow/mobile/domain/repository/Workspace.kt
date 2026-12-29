@@ -193,6 +193,8 @@ interface Workspace {
     suspend fun catalog(host: HostProfile): Result<List<CatalogTool>>
     suspend fun installs(host: HostProfile): Result<List<InstalledTool>>
     suspend fun connectors(host: HostProfile): Result<List<com.agentflow.mobile.core.model.ConnectorHealthSummary>>
+    suspend fun connectionsCapabilities(host: HostProfile): Result<com.agentflow.mobile.core.model.ConnectionsCapabilities> =
+        Result.failure(UnsupportedOperationException("연결 기능 정보를 불러오지 못했습니다."))
     suspend fun tickets(host: HostProfile): Result<List<ChannelTicket>>
     suspend fun channelPairings(host: HostProfile): Result<ChannelPairingsOverview> =
         Result.success(ChannelPairingsOverview())

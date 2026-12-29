@@ -126,6 +126,8 @@ class WorkspaceViewModel @Inject constructor(
 
     suspend fun connectors(host: HostProfile) = repository.connectors(host)
 
+    suspend fun connectionsCapabilities(host: HostProfile) = repository.connectionsCapabilities(host)
+
     suspend fun tickets(host: HostProfile) = repository.tickets(host)
 
     suspend fun channelPairings(host: HostProfile) = repository.channelPairings(host)

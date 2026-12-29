@@ -77,6 +77,7 @@ import com.agentflow.mobile.core.model.journey.AndroidStateJourneyContract
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.ui.screens.ConnectionsCopy
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -220,7 +221,7 @@ class StateJourneyRealServerAvdTest {
                 composeRule.onNodeWithTag("connections-detail-revoke-mac-only").assertIsDisplayed()
                 composeRule.onNodeWithContentDescription("뒤로").assertIsDisplayed().performClick()
                 composeRule.onNodeWithTag("connections-tab-external-bots").performClick()
-                waitForText("연결된 외부 봇이 없어요", 10_000L)
+                waitForText(ConnectionsCopy.EXTERNAL_BOT_EMPTY_TITLE, 10_000L)
                 composeRule.onNodeWithContentDescription("뒤로").assertIsDisplayed().performClick()
             }
         } finally {
