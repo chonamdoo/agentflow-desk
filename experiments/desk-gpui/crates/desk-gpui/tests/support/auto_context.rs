@@ -1,5 +1,5 @@
 use super::*;
-use crate::routine_modal::RoutineField;
+use crate::routine_modal::{BotWorkflowsLoadState, RoutineField};
 use crate::settings_pane::settings_auto_context::AutoContext;
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -126,6 +126,20 @@ impl Screen<'_> {
         assert_eq!(initial[0]["paused"], true, "{initial:?}");
 
         self.open_new_schedule(cx).await;
+        wait_for(cx, "initial bot workflows fetched", WAIT, |cx| {
+            self.app
+                .read_with(cx, |app, cx| {
+                    matches!(
+                        app.routine_modal
+                            .read(cx)
+                            .state
+                            .workflows_state_for(self.bot_id),
+                        Some(BotWorkflowsLoadState::Loaded(_))
+                    )
+                })
+                .unwrap_or(false)
+        })
+        .await;
         self.app
             .update(cx, |app, cx| {
                 app.routine_modal.update(cx, |modal, cx| {

@@ -38,13 +38,13 @@ fn normalize_weekday_value(value: &Value) -> Option<String> {
         return None;
     }
     let normalized = match raw.as_str() {
-        "0" | "7" | "sun" | "sunday" => "sun",
-        "1" | "mon" | "monday" => "mon",
-        "2" | "tue" | "tuesday" => "tue",
-        "3" | "wed" | "wednesday" => "wed",
-        "4" | "thu" | "thursday" => "thu",
-        "5" | "fri" | "friday" => "fri",
-        "6" | "sat" | "saturday" => "sat",
+        "0" | "7" | "sun" | "sunday" | "일" | "일요일" => "sun",
+        "1" | "mon" | "monday" | "월" | "월요일" => "mon",
+        "2" | "tue" | "tuesday" | "화" | "화요일" => "tue",
+        "3" | "wed" | "wednesday" | "수" | "수요일" => "wed",
+        "4" | "thu" | "thursday" | "목" | "목요일" => "thu",
+        "5" | "fri" | "friday" | "금" | "금요일" => "fri",
+        "6" | "sat" | "saturday" | "토" | "토요일" => "sat",
         other => other,
     };
     Some(normalized.to_string())
@@ -4384,6 +4384,21 @@ mod tests {
                 "wed".to_string(),
                 "fri".to_string(),
                 "mon".to_string(),
+            ])
+        );
+
+        let korean: BotRoutineSummary = serde_json::from_value(serde_json::json!({
+            "routineId": "rt-ko",
+            "daysOfWeek": ["월", "수", "금", "일"],
+        }))
+        .expect("korean daysOfWeek");
+        assert_eq!(
+            korean.days_of_week,
+            Some(vec![
+                "mon".to_string(),
+                "wed".to_string(),
+                "fri".to_string(),
+                "sun".to_string(),
             ])
         );
 

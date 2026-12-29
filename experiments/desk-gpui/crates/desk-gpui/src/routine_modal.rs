@@ -219,6 +219,13 @@ struct RoutineEdit {
     workflow_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum BotWorkflowsLoadState {
+    Loading,
+    Loaded(Vec<WorkflowDefinitionRecord>),
+    Failed(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct RoutineModalState {
     pub bot_id: String,
@@ -240,7 +247,7 @@ pub struct RoutineModalState {
     pub critical: bool,
     pub selected_workflow_id: Option<String>,
     pub available_workflows: Vec<WorkflowDefinitionRecord>,
-    pub workflows_by_bot: BTreeMap<String, Vec<WorkflowDefinitionRecord>>,
+    pub workflows_by_bot: BTreeMap<String, BotWorkflowsLoadState>,
     pub host_mode: HostMode,
     pub estop_active: bool,
     pub submitting: bool,
@@ -298,8 +305,12 @@ impl RoutineModalState {
         estop_active: bool,
     ) {
         self.bot_id = bot_id;
-        self.workflows_by_bot
-            .insert(self.bot_id.clone(), workflows.clone());
+        if !workflows.is_empty() {
+            self.workflows_by_bot.insert(
+                self.bot_id.clone(),
+                BotWorkflowsLoadState::Loaded(workflows.clone()),
+            );
+        }
         self.available_workflows = workflows;
         self.host_mode = host_mode;
         self.estop_active = estop_active;
@@ -423,20 +434,20 @@ impl RoutineModalState {
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
             let weekly_days = if self.mode == SchedulePresetMode::Weekly {
-                routine
-                    .days_of_week
-                    .as_ref()
-                    .filter(|d| !d.is_empty())
-                    .map(|d| d.join(","))
-                    .or_else(|| {
-                        let mut fields = routine.cron.as_deref()?.split_whitespace();
-                        let days = fields.nth(4)?;
-                        fields.next().is_none().then(|| days.to_owned())
-                    })
-                    .or_else(|| {
-                        (routine.schedule_mode.as_deref() == Some("weekdays"))
-                            .then(|| "1,2,3,4,5".to_string())
-                    })
+                if routine.schedule_mode.as_deref() == Some("weekdays") {
+                    Some("1,2,3,4,5".to_string())
+                } else {
+                    routine
+                        .days_of_week
+                        .as_ref()
+                        .filter(|d| !d.is_empty())
+                        .map(|d| d.join(","))
+                        .or_else(|| {
+                            let mut fields = routine.cron.as_deref()?.split_whitespace();
+                            let days = fields.nth(4)?;
+                            fields.next().is_none().then(|| days.to_owned())
+                        })
+                }
             } else {
                 None
             };
@@ -516,9 +527,13 @@ impl RoutineModalState {
 
     pub fn set_workflows_by_bot(
         &mut self,
-        workflows_by_bot: BTreeMap<String, Vec<WorkflowDefinitionRecord>>,
+        workflows_by_bot: BTreeMap<String, BotWorkflowsLoadState>,
     ) {
         self.workflows_by_bot = workflows_by_bot;
+    }
+
+    pub fn workflows_state_for(&self, bot_id: &str) -> Option<&BotWorkflowsLoadState> {
+        self.workflows_by_bot.get(bot_id)
     }
 
     pub fn select_bot(&mut self, bot_id: String) {
@@ -527,11 +542,10 @@ impl RoutineModalState {
         }
         self.bot_id = bot_id;
         self.selected_workflow_id = None;
-        self.available_workflows = self
-            .workflows_by_bot
-            .get(&self.bot_id)
-            .cloned()
-            .unwrap_or_default();
+        self.available_workflows = match self.workflows_by_bot.get(&self.bot_id) {
+            Some(BotWorkflowsLoadState::Loaded(list)) => list.clone(),
+            _ => Vec::new(),
+        };
         if self.error_message.as_deref() == Some("선택된 봇이 없습니다.") {
             self.error_message = None;
         }
@@ -981,13 +995,13 @@ fn parse_preview_month(tok: &str) -> Option<u32> {
 
 fn parse_preview_dow(tok: &str) -> Option<u32> {
     match tok.to_ascii_lowercase().as_str() {
-        "sun" => Some(0),
-        "mon" => Some(1),
-        "tue" => Some(2),
-        "wed" => Some(3),
-        "thu" => Some(4),
-        "fri" => Some(5),
-        "sat" => Some(6),
+        "sun" | "sunday" | "일" | "일요일" => Some(0),
+        "mon" | "monday" | "월" | "월요일" => Some(1),
+        "tue" | "tuesday" | "화" | "화요일" => Some(2),
+        "wed" | "wednesday" | "수" | "수요일" => Some(3),
+        "thu" | "thursday" | "목" | "목요일" => Some(4),
+        "fri" | "friday" | "금" | "금요일" => Some(5),
+        "sat" | "saturday" | "토" | "토요일" => Some(6),
         other => other.parse::<u32>().ok(),
     }
 }
@@ -1229,8 +1243,11 @@ fn expand_next_cron_runs(
 
 pub type SubmitRoutineHandler = Arc<dyn Fn(RoutineSavePayload) + Send + Sync>;
 pub type CloseRoutineHandler = Arc<dyn Fn() + Send + Sync>;
-pub(crate) type LoadWorkflowsHandler =
-    Arc<dyn Fn(String, async_channel::Sender<Vec<WorkflowDefinitionRecord>>) + Send + Sync>;
+pub(crate) type LoadWorkflowsHandler = Arc<
+    dyn Fn(String, async_channel::Sender<Result<Vec<WorkflowDefinitionRecord>, String>>)
+        + Send
+        + Sync,
+>;
 
 pub struct RoutineModal {
     pub focus_handle: FocusHandle,
@@ -1254,6 +1271,7 @@ pub struct RoutineModal {
     on_close: CloseRoutineHandler,
     pub(crate) read_words: words::ReadWordsHandler,
     pub(crate) load_workflows: LoadWorkflowsHandler,
+    workflows_gen: u64,
 }
 
 impl RoutineModal {
@@ -1284,35 +1302,73 @@ impl RoutineModal {
             on_close,
             read_words: words::not_connected(),
             load_workflows: Arc::new(|_, _| {}),
+            workflows_gen: 0,
         }
+    }
+
+    pub(crate) fn ensure_initial_workflows_loaded(&mut self, cx: &mut Context<Self>) {
+        self.workflows_gen = self.workflows_gen.wrapping_add(1);
+        let bot_id = self.state.bot_id.clone();
+        if !bot_id.trim().is_empty() && self.state.workflows_by_bot.get(&bot_id).is_none() {
+            self.fetch_workflows_for_bot(bot_id, cx);
+        }
+    }
+
+    fn fetch_workflows_for_bot(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        if matches!(
+            self.state.workflows_by_bot.get(&bot_id),
+            Some(BotWorkflowsLoadState::Loading)
+        ) {
+            return;
+        }
+        self.state
+            .workflows_by_bot
+            .insert(bot_id.clone(), BotWorkflowsLoadState::Loading);
+        let request_gen = self.workflows_gen;
+        let (done, rx) = async_channel::bounded(1);
+        (self.load_workflows)(bot_id.clone(), done);
+        cx.spawn(async move |this, cx| {
+            let result = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("연결 흐름을 불러오지 못했습니다.".to_string()));
+            let _ = this.update(cx, |modal, cx| {
+                if modal.workflows_gen != request_gen {
+                    return;
+                }
+                match result {
+                    Ok(workflows) => {
+                        modal.state.workflows_by_bot.insert(
+                            bot_id.clone(),
+                            BotWorkflowsLoadState::Loaded(workflows.clone()),
+                        );
+                        if modal.state.bot_id == bot_id {
+                            modal.state.available_workflows = workflows;
+                        }
+                    }
+                    Err(err) => {
+                        modal
+                            .state
+                            .workflows_by_bot
+                            .insert(bot_id.clone(), BotWorkflowsLoadState::Failed(err));
+                        if modal.state.bot_id == bot_id {
+                            modal.state.available_workflows.clear();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn select_bot(&mut self, bot_id: String, cx: &mut Context<Self>) {
         if self.state.editing_routine_id.is_some() || self.state.bot_id == bot_id {
             return;
         }
-        let needs_fetch = !self.state.workflows_by_bot.contains_key(&bot_id);
         self.state.select_bot(bot_id.clone());
-        if needs_fetch {
-            let (done, rx) = async_channel::bounded(1);
-            (self.load_workflows)(bot_id.clone(), done);
-            cx.spawn(async move |this, cx| {
-                let Ok(workflows) = rx.recv().await else {
-                    return;
-                };
-                let _ = this.update(cx, |modal, cx| {
-                    if modal.state.editing_routine_id.is_some() || modal.state.bot_id != bot_id {
-                        return;
-                    }
-                    modal
-                        .state
-                        .workflows_by_bot
-                        .insert(bot_id, workflows.clone());
-                    modal.state.available_workflows = workflows;
-                    cx.notify();
-                });
-            })
-            .detach();
+        if self.state.workflows_by_bot.get(&bot_id).is_none() {
+            self.fetch_workflows_for_bot(bot_id, cx);
         }
         cx.notify();
     }
@@ -2595,7 +2651,70 @@ impl Render for RoutineModal {
                                 }))
                                 .child(format!("연결 흐름: {selected_wf_label}")),
                         )
-                    }),
+                    })
+                    .when(
+                        matches!(
+                            self.state.workflows_state_for(&self.state.bot_id),
+                            Some(BotWorkflowsLoadState::Loading)
+                        ),
+                        |d| {
+                            d.child(
+                                div()
+                                    .id("routine-workflow-loading")
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::S1U))
+                                    .rounded(px(radius::legacy::R8))
+                                    .bg(rgb(palette.sunk))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(type_scale::legacy::T12))
+                                    .text_color(rgb(palette.fg3))
+                                    .child("연결 흐름 불러오는 중…"),
+                            )
+                        },
+                    )
+                    .when_some(
+                        match self.state.workflows_state_for(&self.state.bot_id) {
+                            Some(BotWorkflowsLoadState::Failed(msg)) => Some(msg.clone()),
+                            _ => None,
+                        },
+                        |d, err| {
+                            let retry_bot = self.state.bot_id.clone();
+                            d.child(
+                                div()
+                                    .id("routine-workflow-failed")
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(space::S1_5U))
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::legacy::T12))
+                                            .text_color(danger_fg)
+                                            .child(format!("연결 흐름 조회 실패: {err}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("routine-workflow-retry")
+                                            .px(px(space::S2U))
+                                            .py(px(space::S1U))
+                                            .rounded(px(radius::legacy::R8))
+                                            .bg(rgb(palette.s2))
+                                            .hover(|s| s.bg(rgb(palette.s3)))
+                                            .border_1()
+                                            .border_color(rgba(palette.line2))
+                                            .text_size(px(type_scale::legacy::T12))
+                                            .text_color(rgb(palette.fg))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.fetch_workflows_for_bot(retry_bot.clone(), cx);
+                                                cx.notify();
+                                            }))
+                                            .child("다시 시도"),
+                                    ),
+                            )
+                        },
+                    ),
             );
 
         if let Some(err) = &self.state.error_message {
@@ -3145,8 +3264,14 @@ mod tests {
             ("bot-b".to_string(), "리뷰 봇".to_string()),
         ]);
         state.set_workflows_by_bot(BTreeMap::from([
-            ("bot-a".to_string(), vec![wf_a.clone()]),
-            ("bot-b".to_string(), vec![wf_b]),
+            (
+                "bot-a".to_string(),
+                BotWorkflowsLoadState::Loaded(vec![wf_a.clone()]),
+            ),
+            (
+                "bot-b".to_string(),
+                BotWorkflowsLoadState::Loaded(vec![wf_b]),
+            ),
         ]));
         state.reset_for_bot(
             "bot-a".to_string(),
@@ -3514,5 +3639,92 @@ mod tests {
 
         state.mode = SchedulePresetMode::Off;
         assert!(state.preview_next_runs(now_ms, 3).is_err());
+    }
+
+    #[test]
+    fn weekdays_ignores_stale_cron_dow_and_korean_weekdays_preview() {
+        let now_ms = 1_798_502_400_000_i64;
+        let stale_weekdays = BotRoutineSummary {
+            routine_id: "rt-wd-stale".to_string(),
+            schedule_mode: Some("weekdays".to_string()),
+            time_of_day: Some("09:00".to_string()),
+            days_of_week: Some(vec!["sat".to_string()]),
+            cron: Some("0 9 * * 6".to_string()),
+            timezone: Some("UTC".to_string()),
+            paused: Some(true),
+            ..Default::default()
+        };
+        let mut state = RoutineModalState::default();
+        state.reset_for_bot(
+            "bot".into(),
+            Some(&stale_weekdays),
+            vec![],
+            HostMode::Normal,
+            false,
+        );
+        assert_eq!(
+            state
+                .preview_next_runs(now_ms, 5)
+                .expect("weekdays ignores stale sat"),
+            vec![
+                "2026-12-29 (화) 09:00",
+                "2026-12-30 (수) 09:00",
+                "2026-12-31 (목) 09:00",
+                "2027-01-01 (금) 09:00",
+                "2027-01-04 (월) 09:00",
+            ]
+        );
+
+        let korean_weekly = BotRoutineSummary {
+            routine_id: "rt-ko-dow".to_string(),
+            schedule_mode: Some("weekly".to_string()),
+            time_of_day: Some("09:00".to_string()),
+            days_of_week: Some(vec!["월".to_string(), "수".to_string()]),
+            timezone: Some("UTC".to_string()),
+            paused: Some(true),
+            ..Default::default()
+        };
+        state.reset_for_bot(
+            "bot".into(),
+            Some(&korean_weekly),
+            vec![],
+            HostMode::Normal,
+            false,
+        );
+        assert_eq!(
+            state
+                .preview_next_runs(now_ms, 3)
+                .expect("korean dow preview"),
+            vec![
+                "2026-12-30 (수) 09:00",
+                "2027-01-04 (월) 09:00",
+                "2027-01-06 (수) 09:00",
+            ]
+        );
+    }
+
+    #[test]
+    fn uncached_empty_workflows_do_not_pin_not_loaded_state() {
+        let mut state = RoutineModalState::default();
+        state.reset_for_bot("bot-init".into(), None, vec![], HostMode::Normal, false);
+        assert!(state.workflows_state_for("bot-init").is_none());
+
+        state.set_workflows_by_bot(BTreeMap::from([(
+            "bot-empty".to_string(),
+            BotWorkflowsLoadState::Loaded(vec![]),
+        )]));
+        assert_eq!(
+            state.workflows_state_for("bot-empty"),
+            Some(&BotWorkflowsLoadState::Loaded(vec![]))
+        );
+
+        state.workflows_by_bot.insert(
+            "bot-fail".to_string(),
+            BotWorkflowsLoadState::Failed("timeout".to_string()),
+        );
+        assert_eq!(
+            state.workflows_state_for("bot-fail"),
+            Some(&BotWorkflowsLoadState::Failed("timeout".to_string()))
+        );
     }
 }
