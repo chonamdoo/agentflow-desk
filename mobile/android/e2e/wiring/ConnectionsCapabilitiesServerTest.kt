@@ -8,6 +8,7 @@ import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
@@ -83,14 +84,20 @@ class ConnectionsCapabilitiesServerTest : WiringServerCase() {
             assertTrue(threads.canSendAfterApproval)
 
             val telegram = requireNotNull(caps.channelForKind(ExternalConnectorKind.TELEGRAM))
+            assertFalse(telegram.canDraft)
             assertTrue(telegram.supportsAutoIngest)
+
+            val slack = requireNotNull(caps.channelForKind(ExternalConnectorKind.SLACK))
+            assertTrue(slack.canDraft)
 
             val x = requireNotNull(caps.channelForKind(ExternalConnectorKind.X))
             assertFalse(x.canReceive)
+            assertFalse(x.canDraft)
             assertTrue(x.canSendAfterApproval)
 
             val linkedin = requireNotNull(caps.channelForKind(ExternalConnectorKind.LINKEDIN))
             assertFalse(linkedin.canReceive)
+            assertFalse(linkedin.canDraft)
             assertTrue(linkedin.canSendAfterApproval)
 
             assertTrue(caps.mcp.desktopOnlyInstall)
@@ -128,13 +135,22 @@ class ConnectionsCapabilitiesServerTest : WiringServerCase() {
                 }
             }
         }
-        compose.waitForIdle()
-
+        await {
+            compose.onAllNodesWithTag("connections-tab-external-bots")
+                .fetchSemanticsNodes().isNotEmpty()
+        }
         compose.onNodeWithTag("connections-tab-external-bots").performClick()
-        compose.waitForIdle()
+        await {
+            compose.onAllNodesWithText("호스트 접근 차단", substring = true, useUnmergedTree = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
 
         compose.onNodeWithTag("connections-external-bot-empty", useUnmergedTree = true)
-            .assert(hasAnyDescendant(hasText(ConnectionsCopy.EXTERNAL_BOT_DESKTOP_ONLY_BODY)))
+            .assert(hasAnyDescendant(hasText(ConnectionsCopy.EXTERNAL_BOT_EMPTY_TITLE)))
+            .assert(hasAnyDescendant(hasText(ConnectionsCopy.EXTERNAL_BOT_EMPTY_BODY)))
+        compose.onAllNodesWithText("연결된 외부 봇이 없어요").fetchSemanticsNodes().let {
+            assertTrue(it.isEmpty())
+        }
         compose.onNode(hasScrollToIndexAction())
             .performScrollToNode(hasTestTag("connections-external-bot-catalog-muse_ai"))
         compose.onNodeWithTag("connections-external-bot-catalog-muse_ai", useUnmergedTree = true)

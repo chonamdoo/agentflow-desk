@@ -12,6 +12,9 @@ import kotlinx.serialization.SerializationException
 
 object ConnectionsCapabilitiesMapper {
     fun map(dto: ConnectionsCapabilitiesResponseDto): ConnectionsCapabilities {
+        if (dto.channels.isEmpty()) {
+            throw SerializationException("Channel capabilities must not be empty")
+        }
         val seenIds = HashSet<String>()
         val channels = dto.channels.map { entry ->
             val id = entry.id.trim().lowercase(Locale.ROOT)
@@ -33,18 +36,39 @@ object ConnectionsCapabilitiesMapper {
             )
         }.toImmutableList()
 
-        val scopeModes = dto.mcp.scopeModes
-            .map { it.trim().lowercase(Locale.ROOT) }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .toImmutableList()
+        if (dto.mcp.scopeModes.isEmpty()) {
+            throw SerializationException("MCP scopeModes must not be empty")
+        }
+        val seenScopeModes = HashSet<String>()
+        val scopeModes = dto.mcp.scopeModes.map { raw ->
+            val mode = raw.trim().lowercase(Locale.ROOT)
+            if (mode.isEmpty()) {
+                throw SerializationException("MCP scopeMode must not be blank")
+            }
+            if (!seenScopeModes.add(mode)) {
+                throw SerializationException("Duplicate MCP scopeMode: $mode")
+            }
+            mode
+        }.toImmutableList()
 
-        val fixedSecurityLocks = dto.externalBots.fixedSecurityLocks
-            .map { it.trim().lowercase(Locale.ROOT) }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .toImmutableList()
+        if (dto.externalBots.fixedSecurityLocks.isEmpty()) {
+            throw SerializationException("External bot fixedSecurityLocks must not be empty")
+        }
+        val seenLocks = HashSet<String>()
+        val fixedSecurityLocks = dto.externalBots.fixedSecurityLocks.map { raw ->
+            val lock = raw.trim().lowercase(Locale.ROOT)
+            if (lock.isEmpty()) {
+                throw SerializationException("External bot fixedSecurityLock must not be blank")
+            }
+            if (!seenLocks.add(lock)) {
+                throw SerializationException("Duplicate external bot fixedSecurityLock: $lock")
+            }
+            lock
+        }.toImmutableList()
 
+        if (dto.externalBots.catalog.isEmpty()) {
+            throw SerializationException("External bot catalog must not be empty")
+        }
         val seenCatalogIds = HashSet<String>()
         val catalog = dto.externalBots.catalog.map { item ->
             val id = item.id.trim().lowercase(Locale.ROOT)

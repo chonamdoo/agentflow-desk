@@ -69,12 +69,12 @@ class UnifiedConnections3TabTest {
         channels = persistentListOf(
             ChannelCapabilityDescriptor("gmail", true, true, true, false, false, true, false),
             ChannelCapabilityDescriptor("imap", true, false, false, false, true, true, false),
-            ChannelCapabilityDescriptor("telegram", true, true, true, false, false, true, true),
+            ChannelCapabilityDescriptor("telegram", true, false, true, false, false, true, true),
             ChannelCapabilityDescriptor("slack", true, true, true, false, false, true, false),
-            ChannelCapabilityDescriptor("discord", true, true, true, false, false, true, false),
-            ChannelCapabilityDescriptor("whatsapp", true, true, true, false, false, true, false),
-            ChannelCapabilityDescriptor("x", false, true, true, false, false, true, false),
-            ChannelCapabilityDescriptor("linkedin", false, true, true, false, false, true, false),
+            ChannelCapabilityDescriptor("discord", true, false, true, false, false, true, false),
+            ChannelCapabilityDescriptor("whatsapp", true, false, true, false, false, true, false),
+            ChannelCapabilityDescriptor("x", false, false, true, false, false, true, false),
+            ChannelCapabilityDescriptor("linkedin", false, false, true, false, false, true, false),
             ChannelCapabilityDescriptor("threads", true, false, true, false, false, true, false),
             ChannelCapabilityDescriptor("webhook", true, false, false, false, true, true, false),
             ChannelCapabilityDescriptor("personal_mail", true, true, true, false, false, true, false),
@@ -145,15 +145,18 @@ class UnifiedConnections3TabTest {
     @Test
     fun channelCapabilitiesDistinguishGmailScopesThreadsScopesImapSocialAndUnverifiedFailClosed() {
         val caps = serverCapabilitiesFixture()
+        assertFalse(gmailHasSendPermission(null))
         val gmail = channelCapabilityFor(ExternalConnectorKind.GMAIL, descriptor = caps.channelForKind(ExternalConnectorKind.GMAIL))
-        assertEquals("읽기 · 검색 · 승인 후 답장 발송", gmail.summaryKo)
+        assertEquals("읽기 · 검색 · 연결 후 발송 권한 확인", gmail.summaryKo)
         assertTrue(gmail.canRead)
         assertTrue(gmail.canReceive)
         assertTrue(gmail.canSearch)
-        assertTrue(gmail.canApproveSend)
-        assertTrue(gmail.supportsOutboundSend)
-        assertTrue(gmail.canSend)
+        assertFalse(gmail.canDraft)
+        assertFalse(gmail.canApproveSend)
+        assertFalse(gmail.supportsOutboundSend)
+        assertFalse(gmail.canSend)
         assertTrue(gmail.requiresApproval)
+        assertTrue(gmail.readOnlyMode)
 
         val gmailReadOnlyAccount = ConnectorHealthSummary(
             id = "gmail-ro",
@@ -262,12 +265,12 @@ class UnifiedConnections3TabTest {
 
         val threadsDesc = caps.channelForKind(ExternalConnectorKind.THREADS)
         val threads = channelCapabilityFor(ExternalConnectorKind.THREADS, descriptor = threadsDesc)
-        assertEquals("수신 · 승인 후 게시", threads.summaryKo)
+        assertEquals("수신 · 연결 후 게시 권한 확인", threads.summaryKo)
         assertTrue(threads.canRead)
         assertFalse(threads.canDraft)
-        assertTrue(threads.canApproveSend)
-        assertTrue(threads.supportsOutboundSend)
-        assertFalse(threads.readOnlyMode)
+        assertFalse(threads.canApproveSend)
+        assertFalse(threads.supportsOutboundSend)
+        assertTrue(threads.readOnlyMode)
 
         val threadsBasicAccount = ConnectorHealthSummary(
             id = "threads-ro",
@@ -299,20 +302,22 @@ class UnifiedConnections3TabTest {
 
         val telegram = channelCapabilityFor(ExternalConnectorKind.TELEGRAM, descriptor = caps.channelForKind(ExternalConnectorKind.TELEGRAM))
         assertEquals("수신 · 자동 수신 · 승인 후 발송", telegram.summaryKo)
+        assertFalse(telegram.canDraft)
         assertTrue(telegram.supportsAutoIngest)
         assertTrue(telegram.canApproveSend)
 
         val whatsapp = channelCapabilityFor(ExternalConnectorKind.WHATSAPP, descriptor = caps.channelForKind(ExternalConnectorKind.WHATSAPP))
         assertEquals("수신 · 승인 후 발송", whatsapp.summaryKo)
+        assertFalse(whatsapp.canDraft)
         assertFalse(whatsapp.supportsAutoIngest)
         assertTrue(whatsapp.canReceive)
         assertTrue(whatsapp.canSend)
 
         for (socialKind in listOf(ExternalConnectorKind.X, ExternalConnectorKind.LINKEDIN)) {
             val social = channelCapabilityFor(socialKind, descriptor = caps.channelForKind(socialKind))
-            assertEquals("초안 · 승인 후 게시", social.summaryKo)
+            assertEquals("승인 후 게시", social.summaryKo)
             assertFalse(social.canReceive)
-            assertTrue(social.canDraft)
+            assertFalse(social.canDraft)
             assertTrue(social.canApproveSend)
         }
 
@@ -837,7 +842,9 @@ class UnifiedConnections3TabTest {
         compose.onNodeWithTag("connections-external-bot-policy", useUnmergedTree = true)
             .assert(hasAnyDescendant(hasText("호스트 접근 차단", substring = true)))
         compose.onNodeWithTag("connections-external-bot-empty", useUnmergedTree = true)
-            .assert(hasAnyDescendant(hasText("외부 봇 연결·해제는 데스크톱(웹·Mac)에서 할 수 있어요.")))
+            .assert(hasAnyDescendant(hasText(ConnectionsCopy.EXTERNAL_BOT_EMPTY_TITLE)))
+            .assert(hasAnyDescendant(hasText(ConnectionsCopy.EXTERNAL_BOT_EMPTY_BODY)))
+        compose.onAllNodesWithText("연결된 외부 봇이 없어요").assertCountEquals(0)
         compose.onNode(hasScrollToIndexAction())
             .performScrollToNode(hasTestTag("connections-external-bot-catalog-muse_ai"))
         compose.onNodeWithTag("connections-external-bot-catalog-muse_ai", useUnmergedTree = true)
@@ -912,5 +919,71 @@ class UnifiedConnections3TabTest {
         compose.waitForIdle()
         compose.onNodeWithTag("connections-detail-send-approval").assertDoesNotExist()
         compose.onNodeWithTag("connections-detail-threads-readonly").assertIsDisplayed()
+    }
+
+    @Test
+    fun missingChannelCapabilityShowsRetryButtonAndImapHonorsServerCapability() {
+        val imapAccount = ConnectorHealthSummary(
+            id = "imap-live",
+            kind = ExternalConnectorKind.IMAP_SMTP,
+            label = "회사 메일",
+            transportMode = "imap_smtp",
+            state = ExternalConnectorState.CONNECTED,
+            hasCredentials = true,
+        )
+        val partialCaps = serverCapabilitiesFixture().copy(
+            channels = persistentListOf(
+                ChannelCapabilityDescriptor("gmail", true, true, true, false, false, true, false),
+            ),
+        )
+        val partialVm = WorkspaceViewModel(
+            FakeWorkspace(
+                connectorsList = listOf(imapAccount),
+                defaultCapabilities = partialCaps,
+            ),
+            DevicePrefs(RuntimeEnvironment.getApplication()),
+        )
+
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Surface(Modifier.fillMaxSize(), color = AgentFlowTokens.colors.bg) {
+                    ConnectionBrowser(
+                        host = hostProfile(),
+                        workspace = partialVm,
+                        projects = emptyList(),
+                        bots = emptyList(),
+                        pair = {},
+                        devices = {},
+                        close = {},
+                        modifier = Modifier.fillMaxSize(),
+                        initialTab = "채널",
+                        onOpenApprovals = {},
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("connections-capabilities-error").assertIsDisplayed()
+        compose.onNode(hasText("다시 시도") and hasAnyAncestor(hasTestTag("connections-capabilities-error")))
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+        compose.onNode(hasScrollToIndexAction())
+            .performScrollToNode(hasTestTag("connections-entry-account:imap-live"))
+        compose.onNodeWithTag("connections-entry-account:imap-live").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("connections-detail-capabilities-unverified").assertIsDisplayed()
+        compose.onNode(hasText("다시 시도") and hasAnyAncestor(hasTestTag("connections-detail-capabilities-unverified")))
+            .assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp)
+
+        val smtpEnabledImap = channelCapabilityFor(
+            ExternalConnectorKind.IMAP_SMTP,
+            imapAccount,
+            ChannelCapabilityDescriptor("imap", true, false, true, true, false, true, false),
+        )
+        assertEquals(ConnectionsCopy.MESSENGER_CAPABILITY, smtpEnabledImap.summaryKo)
+        assertTrue(smtpEnabledImap.canApproveSend)
+        assertFalse(smtpEnabledImap.readOnlyMode)
     }
 }

@@ -80,12 +80,12 @@ class ConnectionsCapabilitiesRepositoryTest {
           "channels": [
             {"id":"gmail","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false},
             {"id":"imap","canReceive":true,"canDraft":false,"canSendAfterApproval":false,"supportsSmtp":false,"readOnlyMode":true,"requiresDesktopSetup":true,"supportsAutoIngest":false},
-            {"id":"telegram","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":true},
+            {"id":"telegram","canReceive":true,"canDraft":false,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":true},
             {"id":"slack","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false},
-            {"id":"discord","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false},
-            {"id":"whatsapp","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false},
-            {"id":"x","canReceive":false,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false},
-            {"id":"linkedin","canReceive":false,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false},
+            {"id":"discord","canReceive":true,"canDraft":false,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false},
+            {"id":"whatsapp","canReceive":true,"canDraft":false,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false},
+            {"id":"x","canReceive":false,"canDraft":false,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false},
+            {"id":"linkedin","canReceive":false,"canDraft":false,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false},
             {"id":"threads","canReceive":true,"canDraft":false,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false},
             {"id":"webhook","canReceive":true,"canDraft":false,"canSendAfterApproval":false,"supportsSmtp":false,"readOnlyMode":true,"requiresDesktopSetup":true,"supportsAutoIngest":false},
             {"id":"personal_mail","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false},
@@ -166,21 +166,29 @@ class ConnectionsCapabilitiesRepositoryTest {
                 assertFalse(threads.readOnlyMode)
 
                 val telegram = requireNotNull(caps.channelForKind(ExternalConnectorKind.TELEGRAM))
+                assertFalse(telegram.canDraft)
                 assertTrue(telegram.supportsAutoIngest)
+
+                val slack = requireNotNull(caps.channelForKind(ExternalConnectorKind.SLACK))
+                assertTrue(slack.canDraft)
+
+                val discord = requireNotNull(caps.channelForKind(ExternalConnectorKind.DISCORD))
+                assertFalse(discord.canDraft)
 
                 val whatsapp = requireNotNull(caps.channelForKind(ExternalConnectorKind.WHATSAPP))
                 assertTrue(whatsapp.canReceive)
+                assertFalse(whatsapp.canDraft)
                 assertTrue(whatsapp.canSendAfterApproval)
                 assertFalse(whatsapp.supportsAutoIngest)
 
                 val x = requireNotNull(caps.channelForKind(ExternalConnectorKind.X))
                 assertFalse(x.canReceive)
-                assertTrue(x.canDraft)
+                assertFalse(x.canDraft)
                 assertTrue(x.canSendAfterApproval)
 
                 val linkedin = requireNotNull(caps.channelForKind(ExternalConnectorKind.LINKEDIN))
                 assertFalse(linkedin.canReceive)
-                assertTrue(linkedin.canDraft)
+                assertFalse(linkedin.canDraft)
                 assertTrue(linkedin.canSendAfterApproval)
 
                 assertNotNull(caps.channelById("webhook"))
@@ -342,11 +350,93 @@ class ConnectionsCapabilitiesRepositoryTest {
                 )
                 val res = repo.connectionsCapabilities(host)
                 assertTrue("expected failure for $token", res.isFailure)
-                assertFalse(res.exceptionOrNull()?.message.orEmpty().contains("internal_secret"))
+            assertFalse(res.exceptionOrNull()?.message.orEmpty().contains("internal_secret"))
             }
         } finally {
             allowResponse.countDown()
             server.shutdown()
         }
+    }
+
+    private fun runMapperRejectionCase(body: String, label: String) = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(body))
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val host = hostFor(baseUrl, id = "host-$label", scope = MobileScope.MOBILE_STANDARD.wire, pairedAt = 2000L)
+            val repo = buildRepository(
+                TestHostRepository(host),
+                ActiveHostRegistry().apply { update(baseUrl, "cds_$label", hostId = host.id, pairedAtEpochMs = host.pairedAtEpochMs) },
+            )
+            val result = repo.connectionsCapabilities(host)
+            assertTrue("expected rejection for $label", result.isFailure)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun rejectsEmptyChannelsCatalogScopeModesAndSecurityLocks() {
+        runMapperRejectionCase(
+            """
+            {
+              "channels": [],
+              "mcp": {"scopeModes":["all_allowed_bots"],"desktopOnlyInstall":true},
+              "externalBots": {"pairingSupported":false,"optInDefaultOff":true,"fixedSecurityLocks":["read_only"],"oneClickRevoke":true,"catalog":[{"id":"muse_ai","status":"planned"}]}
+            }
+            """.trimIndent(),
+            "empty_channels",
+        )
+        runMapperRejectionCase(
+            """
+            {
+              "channels": [{"id":"gmail","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false}],
+              "mcp": {"scopeModes":["all_allowed_bots"],"desktopOnlyInstall":true},
+              "externalBots": {"pairingSupported":false,"optInDefaultOff":true,"fixedSecurityLocks":["read_only"],"oneClickRevoke":true,"catalog":[]}
+            }
+            """.trimIndent(),
+            "empty_catalog",
+        )
+        runMapperRejectionCase(
+            """
+            {
+              "channels": [{"id":"gmail","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false}],
+              "mcp": {"scopeModes":[],"desktopOnlyInstall":true},
+              "externalBots": {"pairingSupported":false,"optInDefaultOff":true,"fixedSecurityLocks":["read_only"],"oneClickRevoke":true,"catalog":[{"id":"muse_ai","status":"planned"}]}
+            }
+            """.trimIndent(),
+            "empty_scope_modes",
+        )
+        runMapperRejectionCase(
+            """
+            {
+              "channels": [{"id":"gmail","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false}],
+              "mcp": {"scopeModes":["all_allowed_bots"," ALL_ALLOWED_BOTS "],"desktopOnlyInstall":true},
+              "externalBots": {"pairingSupported":false,"optInDefaultOff":true,"fixedSecurityLocks":["read_only"],"oneClickRevoke":true,"catalog":[{"id":"muse_ai","status":"planned"}]}
+            }
+            """.trimIndent(),
+            "dup_scope_modes",
+        )
+        runMapperRejectionCase(
+            """
+            {
+              "channels": [{"id":"gmail","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false}],
+              "mcp": {"scopeModes":["all_allowed_bots"],"desktopOnlyInstall":true},
+              "externalBots": {"pairingSupported":false,"optInDefaultOff":true,"fixedSecurityLocks":[],"oneClickRevoke":true,"catalog":[{"id":"muse_ai","status":"planned"}]}
+            }
+            """.trimIndent(),
+            "empty_locks",
+        )
+        runMapperRejectionCase(
+            """
+            {
+              "channels": [{"id":"gmail","canReceive":true,"canDraft":true,"canSendAfterApproval":true,"supportsSmtp":false,"readOnlyMode":false,"requiresDesktopSetup":true,"supportsAutoIngest":false}],
+              "mcp": {"scopeModes":["all_allowed_bots"],"desktopOnlyInstall":true},
+              "externalBots": {"pairingSupported":false,"optInDefaultOff":true,"fixedSecurityLocks":["read_only"," READ_ONLY "],"oneClickRevoke":true,"catalog":[{"id":"muse_ai","status":"planned"}]}
+            }
+            """.trimIndent(),
+            "dup_locks",
+        )
     }
 }

@@ -323,6 +323,7 @@ private fun ConnectionRowCard(
     subtitle: String,
     statusText: String? = null,
     secondaryNote: String? = null,
+    secondaryNoteMaxLines: Int = 2,
     actionLabel: String? = null,
     onActionClick: (() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
@@ -385,7 +386,8 @@ private fun ConnectionRowCard(
                 text = secondaryNote,
                 style = MaterialTheme.typography.labelMedium,
                 color = tokens.fg3,
-                maxLines = 2,
+                maxLines = secondaryNoteMaxLines,
+                overflow = TextOverflow.Ellipsis,
             )
         }
         if (actionLabel != null && onActionClick != null) {
@@ -523,6 +525,7 @@ internal fun ConnectionBrowser(
             modifier = modifier,
             onCloseSettings = onCloseSettings,
             onOpenApprovals = onOpenApprovals,
+            onRetryCapabilities = { refresh++ },
         )
         return
     }
@@ -799,13 +802,15 @@ internal fun ConnectionBrowser(
                             }
                         }
                     }
-                    if (capabilities?.isFailure == true) {
+                    val hasMissingChannelCapability = loadedCapabilities != null &&
+                        channelEntries.any { it.resolvedKind != null && it.serverCapability == null }
+                    if (capabilities?.isFailure == true || hasMissingChannelCapability) {
                         item(key = "channels-capabilities-error") {
                             ConnectionRowCard(
                                 title = ConnectionsCopy.CAPABILITIES_ERROR_TITLE,
                                 subtitle = ConnectionsCopy.CAPABILITIES_ERROR_SUBTITLE,
                                 statusText = "잠김",
-                                secondaryNote = connectionFailure(capabilities?.exceptionOrNull()),
+                                secondaryNote = capabilities?.exceptionOrNull()?.let(::connectionFailure),
                                 actionLabel = "다시 시도",
                                 onActionClick = { refresh++ },
                                 modifier = Modifier.testTag("connections-capabilities-error"),
@@ -920,6 +925,7 @@ internal fun ConnectionBrowser(
                             title = ConnectionsCopy.EXTERNAL_BOT_CAPABILITY,
                             subtitle = ConnectionsCopy.EXTERNAL_BOT_POLICY_BODY,
                             secondaryNote = externalBotPolicyNoteKo(externalBotCapabilities),
+                            secondaryNoteMaxLines = Int.MAX_VALUE,
                             modifier = Modifier.testTag("connections-external-bot-policy"),
                         )
                     }
@@ -1012,6 +1018,7 @@ private fun ConnectionDetail(
     modifier: Modifier,
     onCloseSettings: (() -> Unit)?,
     onOpenApprovals: (() -> Unit)?,
+    onRetryCapabilities: () -> Unit,
 ) {
     var project by remember { mutableStateOf<String?>(null) }
     var bot by remember { mutableStateOf<String?>(null) }
@@ -1089,7 +1096,21 @@ private fun ConnectionDetail(
                         ConnectionRowCard(
                             title = ConnectionsCopy.CAPABILITIES_ERROR_TITLE,
                             subtitle = ConnectionsCopy.CAPABILITIES_ERROR_SUBTITLE,
+                            actionLabel = "다시 시도",
+                            onActionClick = onRetryCapabilities,
                             modifier = Modifier.testTag("connections-detail-capabilities-unverified"),
+                        )
+                    }
+                }
+                entry.account == null &&
+                    (entry.resolvedKind == ExternalConnectorKind.GMAIL || entry.resolvedKind == ExternalConnectorKind.THREADS) &&
+                    entry.serverCapability?.canSendAfterApproval == true &&
+                    entry.capability != null -> {
+                    item {
+                        ConnectionRowCard(
+                            title = entry.capability.summaryKo,
+                            subtitle = ConnectionsCopy.DESKTOP_ONLY_NOTICE,
+                            modifier = Modifier.testTag("connections-detail-unconnected"),
                         )
                     }
                 }
@@ -1108,14 +1129,6 @@ private fun ConnectionDetail(
                             title = ConnectionsCopy.THREADS_READ_ONLY_CAPABILITY,
                             subtitle = ConnectionsCopy.READ_ONLY_CHANNEL_HINT,
                             modifier = Modifier.testTag("connections-detail-threads-readonly"),
-                        )
-                    }
-                }
-                entry.resolvedKind == ExternalConnectorKind.IMAP_SMTP -> {
-                    item {
-                        ConnectionRowCard(
-                            title = ConnectionsCopy.IMAP_CAPABILITY,
-                            subtitle = ConnectionsCopy.READ_ONLY_CHANNEL_HINT,
                         )
                     }
                 }

@@ -1,7 +1,6 @@
 package com.agentflow.mobile.ui.screens
 
 import com.agentflow.mobile.core.model.ChannelCapabilityDescriptor
-import com.agentflow.mobile.core.model.ConnectionsCapabilities
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.ExternalBotsCapabilities
 import com.agentflow.mobile.core.model.ExternalConnectorKind
@@ -22,9 +21,11 @@ internal object ConnectionsCopy {
     const val MCP_ALL_PERMITTED_BOTS = "모든 허용된 봇"
     const val MCP_SELECTED_BOTS_PREFIX = "선택한 봇만"
     const val GMAIL_CAPABILITY = "읽기 · 검색 · 승인 후 답장 발송"
+    const val GMAIL_UNCONNECTED_CAPABILITY = "읽기 · 검색 · 연결 후 발송 권한 확인"
     const val GMAIL_READ_ONLY_CAPABILITY = "읽기 · 검색 전용 · 발송 권한 없음"
     const val IMAP_CAPABILITY = "읽기 전용 · SMTP 발송 미지원"
     const val THREADS_CAPABILITY = "수신 · 승인 후 게시"
+    const val THREADS_UNCONNECTED_CAPABILITY = "수신 · 연결 후 게시 권한 확인"
     const val THREADS_READ_ONLY_CAPABILITY = "수신 전용 · 게시 권한 없음"
     const val MESSENGER_CAPABILITY = "수신 · 승인 후 발송"
     const val MESSENGER_AUTO_RECEIVE_CAPABILITY = "수신 · 자동 수신 · 승인 후 발송"
@@ -38,8 +39,8 @@ internal object ConnectionsCopy {
     const val EXTERNAL_BOT_CAPABILITY = "읽기 전용 · 도구 실행 꺼짐"
     const val EXTERNAL_BOT_POLICY_BODY = "외부 봇은 허용된 대화방의 메시지만 읽고 답장해요. 도구 실행과 파일 변경은 꺼져 있어요."
     const val EXTERNAL_BOT_DESKTOP_ONLY_BODY = "외부 봇 연결·해제는 데스크톱(웹·Mac)에서 할 수 있어요."
-    const val EXTERNAL_BOT_EMPTY_TITLE = "연결된 외부 봇이 없어요"
-    const val EXTERNAL_BOT_EMPTY_BODY = "외부 봇 연결·해제는 데스크톱(웹·Mac)에서 할 수 있어요."
+    const val EXTERNAL_BOT_EMPTY_TITLE = "외부 봇 목록은 데스크톱에서 확인해요"
+    const val EXTERNAL_BOT_EMPTY_BODY = "연결된 외부 봇 목록과 연결·해제는 데스크톱(웹·Mac)에서 확인할 수 있어요."
     const val EXTERNAL_BOT_CATALOG_SECTION = "외부 봇 카탈로그"
     const val EXTERNAL_BOT_CATALOG_PLANNED = "준비 중"
     const val EXTERNAL_BOT_OPT_IN_OFF = "기본 꺼짐"
@@ -108,7 +109,7 @@ private val threadsSendScopes = setOf(
 )
 
 internal fun gmailHasSendPermission(account: ConnectorHealthSummary?): Boolean {
-    if (account == null) return true
+    if (account == null) return false
     return account.scopes.any { scope ->
         scope.trim().lowercase(Locale.ROOT) in gmailSendScopes
     }
@@ -140,13 +141,15 @@ internal fun channelCapabilityFor(
 ): ChannelCapability {
     val server = descriptor ?: return unverifiedChannelCapability()
     val hasGmailSend = gmailHasSendPermission(account)
-    val hasThreadsSend = account == null || threadsHasSendPermission(account)
+    val hasThreadsSend = threadsHasSendPermission(account)
     return when (kind) {
         ExternalConnectorKind.GMAIL -> {
             val allowSend = server.canSendAfterApproval && hasGmailSend
             val allowDraft = server.canDraft && hasGmailSend
             val summary = when {
                 allowSend -> ConnectionsCopy.GMAIL_CAPABILITY
+                account == null && server.canReceive && server.canSendAfterApproval ->
+                    ConnectionsCopy.GMAIL_UNCONNECTED_CAPABILITY
                 server.canReceive -> ConnectionsCopy.GMAIL_READ_ONLY_CAPABILITY
                 else -> ConnectionsCopy.CHANNEL_CAPABILITY_READ_ONLY_FALLBACK
             }
@@ -188,6 +191,8 @@ internal fun channelCapabilityFor(
             val summary = when {
                 allowSend && server.canReceive -> ConnectionsCopy.THREADS_CAPABILITY
                 allowSend -> ConnectionsCopy.SOCIAL_SEND_CAPABILITY
+                account == null && server.canReceive && server.canSendAfterApproval ->
+                    ConnectionsCopy.THREADS_UNCONNECTED_CAPABILITY
                 server.canReceive -> ConnectionsCopy.THREADS_READ_ONLY_CAPABILITY
                 allowDraft -> ConnectionsCopy.CHANNEL_CAPABILITY_DRAFT_ONLY_FALLBACK
                 else -> ConnectionsCopy.CHANNEL_CAPABILITY_READ_ONLY_FALLBACK
@@ -254,16 +259,6 @@ internal fun channelCapabilityFor(
         }
     }
 }
-
-internal fun resolveChannelCapability(
-    kind: ExternalConnectorKind,
-    account: ConnectorHealthSummary?,
-    serverCapabilities: ConnectionsCapabilities?,
-): ChannelCapability = channelCapabilityFor(
-    kind = kind,
-    account = account,
-    descriptor = serverCapabilities?.channelForKind(kind),
-)
 
 internal fun externalBotLockLabelKo(lock: String): String? =
     when (lock.trim().lowercase(Locale.ROOT)) {
