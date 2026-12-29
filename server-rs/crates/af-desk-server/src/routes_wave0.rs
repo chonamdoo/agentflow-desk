@@ -247,6 +247,7 @@ impl HostModeHandle {
 pub struct HostRuntimeState {
     mode: Arc<RwLock<HostMode>>,
     resuming: AtomicBool,
+    host_id: Option<String>,
 }
 
 impl HostRuntimeState {
@@ -254,7 +255,18 @@ impl HostRuntimeState {
         Self {
             mode: Arc::new(RwLock::new(initial_mode)),
             resuming: AtomicBool::new(false),
+            host_id: None,
         }
+    }
+
+    pub fn with_host_id(mut self, host_id: String) -> Self {
+        let trimmed = host_id.trim();
+        self.host_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
+    }
+
+    pub fn host_id(&self) -> Option<&str> {
+        self.host_id.as_deref()
     }
 
     pub fn mode_handle(&self) -> HostModeHandle {
@@ -267,6 +279,7 @@ impl HostRuntimeState {
         Self {
             mode: handle.mode,
             resuming: AtomicBool::new(false),
+            host_id: None,
         }
     }
 

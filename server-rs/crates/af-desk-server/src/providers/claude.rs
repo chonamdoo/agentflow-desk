@@ -1230,6 +1230,9 @@ impl ProviderAdapter for ClaudeAdapter {
             },
             login_command: super::claude_auth::CLAUDE_OFFICIAL_LOGIN_COMMAND,
             login_args: super::claude_auth::CLAUDE_OFFICIAL_LOGIN_ARGS,
+            local_login_interaction: Some(
+                af_protocol::provider_login::ProviderLoginInteraction::HostBrowser,
+            ),
             remote_login_args: super::claude_auth::CLAUDE_REMOTE_LOGIN_ARGS,
             remote_login_interaction: Some(
                 af_protocol::provider_login::ProviderLoginInteraction::HostBrowser,
@@ -1564,6 +1567,10 @@ impl ProviderAdapter for ClaudeAdapter {
         );
     }
 
+    fn clear_account_state(&self, data_dir: &Path, account_id: &str) {
+        super::claude_auth::remove_claude_auth_record(data_dir, account_id);
+    }
+
     fn build_login_command_payload(
         &self,
         account_id: &str,
@@ -1629,9 +1636,7 @@ impl ProviderAdapter for ClaudeAdapter {
             .or_else(|| snap.account_email.clone());
         snap.identity_org = res.record.identity_org_id.clone();
         snap.failure_class = res.record.failure_class.map(|c| c.as_str().to_string());
-        if res.record.auth_generation > 0 {
-            snap.auth_generation = Some(res.record.auth_generation as i64);
-        }
+        snap.auth_generation = Some(ctx.auth_generation);
         let verification_state = match res.record.verification_state.as_str() {
             "verified" => crate::account_auth_runtime::AccountVerificationState::Verified,
             "needs_login" => crate::account_auth_runtime::AccountVerificationState::NeedsLogin,

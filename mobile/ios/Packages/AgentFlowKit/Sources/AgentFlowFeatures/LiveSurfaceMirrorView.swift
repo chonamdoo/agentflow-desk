@@ -61,6 +61,8 @@ public final class LiveSurfaceMirrorViewModel {
     public private(set) var pendingTextInputId: String?
     public private(set) var rotatedSurfaceIds: Set<String> = []
     public private(set) var stoppingSurfaceId: String?
+    public private(set) var pendingPowerOffSurface: LiveSurfaceSummary?
+    public private(set) var poweringOffSurfaceId: String?
 
     public var textInputDraft = ""
 
@@ -98,6 +100,7 @@ public final class LiveSurfaceMirrorViewModel {
     ]
 
     private static let idleSurfaceRemovalSeconds = 2.5
+    private static let controlReleaseGraceNanoseconds: UInt64 = 150_000_000
 
     private let reconnectSleep: @Sendable (Double) async -> Void
     private var activeSessionId: String?
@@ -111,6 +114,7 @@ public final class LiveSurfaceMirrorViewModel {
     private var socketGeneration: UInt64 = 0
     private var socketTask: Task<Void, Never>?
     private var webSocketTask: (any LiveSurfaceWebSocketTask)?
+    private var activeClient: (any LiveSurfaceClientProtocol)?
     private var inputCounter: UInt64 = 0
     private var droppedSinceLastAck: UInt64 = 0
     private var pendingControlClaimId: String?
@@ -139,6 +143,10 @@ public final class LiveSurfaceMirrorViewModel {
 
     public var isPresented: Bool {
         presentation != .hidden
+    }
+
+    public var closesToDevices: Bool {
+        returnsToDevices
     }
 
     public var canOpenDevices: Bool {
@@ -173,18 +181,19 @@ public final class LiveSurfaceMirrorViewModel {
 
     public func isActive(_ choice: LiveSurfaceChoice) -> Bool {
         guard choice.isOpen, let surface = activeSurface else { return false }
-        return choice.matches(surface)
+        return choice.matches(surface, in: deviceList)
     }
 
     public func statusText(of choice: LiveSurfaceChoice) -> String {
         if openingChoice?.id == choice.id { return "연결 중" }
         switch choice.availability {
         case .unavailable:
-            return "꺼짐"
+            return choice.targetId == nil ? "꺼짐" : "제한됨"
         case .closed:
-            return "눌러서 열기"
+            return choice.requiresBoot ? "꺼짐 · 켜기" : "눌러서 열기"
         case .open:
             guard let surface = surfaces.first(where: { $0.surfaceId == choice.surfaceId }) else { return "열림" }
+            if surface.state == .starting { return "켜는 중" }
             if surface.state == .reconnecting { return "연결 중" }
             if isReadonly || !surface.canControl { return "보기만" }
             switch surface.controlOwner {
@@ -223,7 +232,7 @@ public final class LiveSurfaceMirrorViewModel {
     public var statusDot: NaraLiveActivityDot {
         guard let surface = activeSurface else { return .disconnected }
         if surface.state.isTerminal { return .disconnected }
-        if surface.state == .reconnecting || isConnecting { return .reconnecting }
+        if surface.state == .starting || surface.state == .reconnecting || isConnecting { return .reconnecting }
         return .live
     }
 
@@ -251,7 +260,8 @@ public final class LiveSurfaceMirrorViewModel {
         guard !isReadonly,
               let client,
               let surface = activeSurface,
-              stoppingSurfaceId == nil else {
+              stoppingSurfaceId == nil,
+              poweringOffSurfaceId == nil else {
             return
         }
         let surfaceId = surface.surfaceId
@@ -290,12 +300,126 @@ public final class LiveSurfaceMirrorViewModel {
         finishStoppingSurface(surfaceId: surfaceId, expectedGeneration: generation, client: client)
     }
 
+    public func canPowerOffActiveDevice(client: (any LiveSurfaceClientProtocol)?) -> Bool {
+        guard !isReadonly,
+              client is any LiveSurfaceDevicePowerClientProtocol,
+              stoppingSurfaceId == nil,
+              poweringOffSurfaceId == nil,
+              let surface = activeSurface,
+              !surface.state.isTerminal,
+              surface.state != .starting,
+              let serial = deviceList.runningSerial(for: surface) else {
+            return false
+        }
+        return LiveSurfaceDevice.canShutdown(kind: surface.kind, deviceId: serial)
+    }
+
+    public var powerOffAlert: NaraAlertModel? {
+        guard let surface = pendingPowerOffSurface else { return nil }
+        let name = displayName(of: surface)
+        return NaraAlertModel(
+            id: "live-surface-power-off-\(surface.surfaceId)",
+            title: "\(name) 전원을 끌까요?",
+            message: "기기의 전원이 꺼지고 현재 미러링도 닫혀요. 대화 초안은 그대로 남아요.",
+            primaryLabel: "전원 끄기",
+            secondaryLabel: "취소"
+        )
+    }
+
+    public func requestPowerOffConfirmation(client: (any LiveSurfaceClientProtocol)?) {
+        guard canPowerOffActiveDevice(client: client), let surface = activeSurface else { return }
+        pendingPowerOffSurface = surface
+    }
+
+    public func cancelPowerOff() {
+        pendingPowerOffSurface = nil
+    }
+
+    public func confirmPowerOff(client: (any LiveSurfaceClientProtocol)?) async {
+        guard !isReadonly,
+              let surface = pendingPowerOffSurface,
+              let client,
+              let powerClient = client as? any LiveSurfaceDevicePowerClientProtocol,
+              stoppingSurfaceId == nil,
+              poweringOffSurfaceId == nil else {
+            pendingPowerOffSurface = nil
+            return
+        }
+        let surfaceId = surface.surfaceId
+        let generation = contextGeneration
+        let expectedSessionId = activeSessionId
+        pendingPowerOffSurface = nil
+        poweringOffSurfaceId = surfaceId
+        defer {
+            if poweringOffSurfaceId == surfaceId {
+                poweringOffSurfaceId = nil
+            }
+        }
+        await refreshDevices(client: client)
+        guard activeSessionId == expectedSessionId else { return }
+        guard let serial = deviceList.runningSerial(for: surface),
+              LiveSurfaceDevice.canShutdown(kind: surface.kind, deviceId: serial) else {
+            errorMessage = LiveSurfaceOpenCopy.powerOffFailed
+            return
+        }
+        do {
+            try await powerClient.shutdownDevice(platform: surface.kind, deviceId: serial)
+        } catch {
+            guard activeSessionId == expectedSessionId else { return }
+            if Self.isSessionAuthLostError(error) {
+                isAuthRevoked = true
+                disconnect()
+                surfaces = []
+                activeSurfaceId = nil
+                pendingPowerOffSurface = nil
+                resetSurfaceInteractionState()
+                latestGeometry = nil
+                errorMessage = "이 실행 화면을 볼 권한이 없어요."
+                leaveMirror()
+                return
+            }
+            if Self.isPowerOffPolicyDeniedError(error) {
+                errorMessage = LiveSurfaceOpenCopy.powerOffForbidden
+                return
+            }
+            errorMessage = LiveSurfaceOpenCopy.powerOffFailed
+            return
+        }
+        guard activeSessionId == expectedSessionId else { return }
+        do {
+            try await client.deleteSurface(surfaceId: surfaceId)
+        } catch where Self.isAlreadyClosedError(error) {
+        } catch {
+        }
+        guard activeSessionId == expectedSessionId else { return }
+        if contextGeneration == generation {
+            finishStoppingSurface(
+                surfaceId: surfaceId,
+                expectedGeneration: generation,
+                toast: LiveSurfaceOpenCopy.powerOffSucceeded,
+                client: client
+            )
+        } else {
+            rotatedSurfaceIds.remove(surfaceId)
+            surfaces.removeAll { $0.surfaceId == surfaceId }
+            if activeSurfaceId == surfaceId {
+                activeSurfaceId = surfaces.first?.surfaceId
+            }
+            statusToast = LiveSurfaceOpenCopy.powerOffSucceeded
+        }
+        await refreshDevices(client: client)
+    }
+
     private func finishStoppingSurface(
         surfaceId: String,
         expectedGeneration: UInt64,
+        toast: String = "미러링을 종료했어요",
         client: any LiveSurfaceClientProtocol
     ) {
         guard contextGeneration == expectedGeneration else { return }
+        if pendingPowerOffSurface?.surfaceId == surfaceId {
+            pendingPowerOffSurface = nil
+        }
         rotatedSurfaceIds.remove(surfaceId)
         surfaces.removeAll { $0.surfaceId == surfaceId }
         guard activeSurfaceId == nil || activeSurfaceId == surfaceId else { return }
@@ -303,7 +427,7 @@ public final class LiveSurfaceMirrorViewModel {
         activeSurfaceId = nil
         if let next = activeSurface {
             switchToSurface(next, resetRotation: true)
-            statusToast = "미러링을 종료했어요"
+            statusToast = toast
             if isShowingOverlay {
                 connect(surface: next, client: client)
             }
@@ -331,6 +455,7 @@ public final class LiveSurfaceMirrorViewModel {
     private func switchToSurface(_ surface: LiveSurfaceSummary, resetRotation: Bool) {
         disconnect()
         activeSurfaceId = surface.surfaceId
+        pendingPowerOffSurface = nil
         resetSurfaceInteractionState()
         if resetRotation {
             rotatedSurfaceIds.remove(surface.surfaceId)
@@ -400,6 +525,33 @@ public final class LiveSurfaceMirrorViewModel {
         return false
     }
 
+    private static func isSessionAuthLostError(_ error: Error) -> Bool {
+        if case DomainError.unauthorized = error {
+            return true
+        }
+        if case DomainError.serverRefused(let code, _) = error {
+            let lowered = code.lowercased()
+            return lowered == LiveSurfaceContract.errorUnauthorized
+                || lowered == "token_revoked"
+                || lowered == "sign_in_required"
+                || lowered == "http_401"
+                || lowered == "401"
+        }
+        return false
+    }
+
+    private static func isPowerOffPolicyDeniedError(_ error: Error) -> Bool {
+        if case DomainError.serverRefused(let code, _) = error {
+            let lowered = code.lowercased()
+            return lowered == LiveSurfaceContract.errorForbidden
+                || lowered == LiveSurfaceContract.errorMobileReadonly
+                || lowered == "readonly_forbidden"
+                || lowered == "http_403"
+                || lowered == "403"
+        }
+        return false
+    }
+
     private static func isAlreadyClosedError(_ error: Error) -> Bool {
         if case DomainError.serverRefused(let code, _) = error {
             let lowered = code.lowercased()
@@ -457,6 +609,9 @@ public final class LiveSurfaceMirrorViewModel {
         activeSessionId = nil
         rotatedSurfaceIds.removeAll()
         stoppingSurfaceId = nil
+        pendingPowerOffSurface = nil
+        poweringOffSurfaceId = nil
+        activeClient = nil
     }
 
     private func leaveMirror() {
@@ -487,6 +642,7 @@ public final class LiveSurfaceMirrorViewModel {
             capabilities = LiveSurfaceCapabilities()
             return
         }
+        activeClient = client
         activeContextKey = nextContextKey
         activeSessionId = sessionId
         do {
@@ -571,6 +727,10 @@ public final class LiveSurfaceMirrorViewModel {
         let streaming = hasLiveFeed ? activeSurface : nil
         surfaces = incoming.map { $0.surfaceId == streaming?.surfaceId ? streaming ?? $0 : $0 }
         let keepsActive = incoming.contains { $0.surfaceId == previousActiveId }
+        if let pendingId = pendingPowerOffSurface?.surfaceId,
+           !incoming.contains(where: { $0.surfaceId == pendingId && !$0.state.isTerminal }) {
+            pendingPowerOffSurface = nil
+        }
         if !keepsActive {
             activeSurfaceId = incoming.first?.surfaceId
             if previousActiveId != activeSurfaceId {
@@ -682,22 +842,55 @@ public final class LiveSurfaceMirrorViewModel {
             let list = try await client.listSurfaces(sessionId: sessionId)
             guard contextGeneration == generation else { return }
             applyRefreshedList(list.surfaces)
-            if let existing = surfaces.first(where: choice.matches) {
+            if choice.requiresBoot {
+                await refreshDevices(client: client)
+                guard contextGeneration == generation else { return }
+            }
+            var resolvedTargetId = choice.targetId
+            if choice.kind == .android,
+               let avdName = LiveSurfaceDevice.androidAvdName(choice.targetId),
+               let running = deviceList.runningDevice(forAvdName: avdName) {
+                resolvedTargetId = running.deviceId
+            }
+            if let existing = surfaces.first(where: { candidate in
+                if choice.matches(candidate, in: deviceList) {
+                    return true
+                }
+                guard let resolvedTargetId,
+                      candidate.kind == choice.kind,
+                      !candidate.state.isTerminal,
+                      choice.kind != .chrome else {
+                    return false
+                }
+                return candidate.displayName.caseInsensitiveCompare(resolvedTargetId) == .orderedSame
+            }) {
                 openingChoice = nil
-                show(existing, reopening: canReopen && !isReadonly ? choice : nil, client: client)
+                let isBootingAvd = existing.state == .starting
+                    && existing.kind == .android
+                    && LiveSurfaceDevice.isAndroidAvdId(existing.displayName)
+                show(existing, reopening: canReopen && !isReadonly && !isBootingAvd ? choice : nil, client: client)
                 return
             }
             guard !isReadonly else {
                 failOpening(LiveSurfaceOpenCopy.readonlyClosed)
                 return
             }
-            guard LiveSurfaceDevice.isVirtual(kind: choice.kind, deviceId: choice.targetId) else {
+            if choice.kind == .android,
+               LiveSurfaceDevice.isAndroidAvdId(resolvedTargetId),
+               let device = deviceList.devices.first(where: {
+                   $0.platform == .android && $0.deviceId == resolvedTargetId
+               }),
+               device.canBoot == false {
+                failOpening(LiveSurfaceOpenCopy.bootBlockedReason(device.bootBlockedReason))
+                return
+            }
+            guard LiveSurfaceDevice.isVirtual(kind: choice.kind, deviceId: resolvedTargetId) else {
                 failOpening(LiveSurfaceOpenCopy.noRunningDevice(choice.kind))
                 return
             }
             let created = try await client.createSurface(
                 sessionId: sessionId,
-                request: LiveSurfaceCreateRequest(kind: choice.kind, targetId: choice.targetId)
+                request: LiveSurfaceCreateRequest(kind: choice.kind, targetId: resolvedTargetId)
             )
             guard contextGeneration == generation else {
                 if !(isShowingOverlay && activeSurfaceId == created.surfaceId) {
@@ -723,6 +916,26 @@ public final class LiveSurfaceMirrorViewModel {
             }
             if case DomainError.unauthorized = error {
                 isAuthRevoked = true
+            }
+            if !isReadonly && Self.isPowerOffPolicyDeniedError(error) {
+                if case DomainError.serverRefused(_, let serverMessage) = error {
+                    if serverMessage.localizedCaseInsensitiveContains("explicit booted iOS simulator UDID") {
+                        failOpening(LiveSurfaceOpenCopy.explicitIosRequired)
+                        return
+                    }
+                    if serverMessage.localizedCaseInsensitiveContains("project-scoped mobile sessions cannot boot") {
+                        failOpening(LiveSurfaceOpenCopy.scopedBootForbidden)
+                        return
+                    }
+                }
+                if choice.requiresBoot || LiveSurfaceDevice.isAndroidAvdId(choice.targetId) {
+                    failOpening(LiveSurfaceOpenCopy.scopedBootForbidden)
+                    return
+                }
+                if choice.kind == .ios && choice.targetId == nil {
+                    failOpening(LiveSurfaceOpenCopy.explicitIosRequired)
+                    return
+                }
             }
             failOpening(LiveSurfaceOpenCopy.failure(kind: choice.kind, error: error, capabilities: capabilities))
         }
@@ -761,12 +974,13 @@ public final class LiveSurfaceMirrorViewModel {
         contextGeneration &+= 1
         openingChoice = nil
         stoppingSurfaceId = nil
+        pendingPowerOffSurface = nil
         leaveMirror()
         pausedForBackground = false
         statusToast = nil
-        disconnect()
+        let releaseTask = disconnectAndRelease()
         latestFrameData = nil
-        refreshAfterClose(client: client)
+        refreshAfterClose(client: client, waitingFor: releaseTask)
     }
 
     public func dismiss(client: (any LiveSurfaceClientProtocol)? = nil) {
@@ -777,10 +991,14 @@ public final class LiveSurfaceMirrorViewModel {
         errorMessage = nil
     }
 
-    private func refreshAfterClose(client: (any LiveSurfaceClientProtocol)?) {
+    private func refreshAfterClose(
+        client: (any LiveSurfaceClientProtocol)?,
+        waitingFor releaseTask: Task<Void, Never>? = nil
+    ) {
         guard let client else { return }
         let generation = contextGeneration
         Task { [weak self] in
+            await releaseTask?.value
             await self?.refreshSurfaces(client: client)
             if self?.presentation == .devices {
                 await self?.refreshDevices(client: client)
@@ -837,10 +1055,19 @@ public final class LiveSurfaceMirrorViewModel {
     }
 
     public func disconnect() {
+        _ = disconnectAndRelease()
+    }
+
+    @discardableResult
+    private func disconnectAndRelease() -> Task<Void, Never>? {
+        let releaseText: String? = holdsLocalControlLease
+            ? (localControlEpoch ?? activeSurface?.controlEpoch)
+                .flatMap(LiveSurfaceClientMessageEncoder.controlRelease(controlEpoch:))
+            : nil
+        let socketToClose = webSocketTask
         socketGeneration &+= 1
         socketTask?.cancel()
         socketTask = nil
-        webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
         isConnecting = false
         hasLiveFeed = false
@@ -848,6 +1075,26 @@ public final class LiveSurfaceMirrorViewModel {
         reopenChoice = nil
         clearLocalControlLease()
         pendingTextInputId = nil
+        guard let socketToClose else { return nil }
+        if let releaseText {
+            let grace = Self.controlReleaseGraceNanoseconds
+            return Task {
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        try? await socketToClose.send(.string(releaseText))
+                    }
+                    group.addTask {
+                        try? await Task.sleep(nanoseconds: grace)
+                    }
+                    await group.next()
+                    group.cancelAll()
+                }
+                socketToClose.cancel(with: .normalClosure, reason: nil)
+            }
+        } else {
+            socketToClose.cancel(with: .normalClosure, reason: nil)
+            return nil
+        }
     }
 
     private func handleTerminalDisconnect(
@@ -871,6 +1118,9 @@ public final class LiveSurfaceMirrorViewModel {
             isAuthRevoked = true
             surfaces = []
             activeSurfaceId = nil
+            pendingPowerOffSurface = nil
+        } else if pendingPowerOffSurface?.surfaceId == surfaceId {
+            pendingPowerOffSurface = nil
         }
         errorMessage = message
         leaveMirror()
@@ -883,6 +1133,7 @@ public final class LiveSurfaceMirrorViewModel {
     }
 
     public func connect(surface: LiveSurfaceSummary, client: any LiveSurfaceClientProtocol) {
+        activeClient = client
         disconnect()
         let surfaceId = surface.surfaceId
         isConnecting = true
@@ -941,11 +1192,16 @@ public final class LiveSurfaceMirrorViewModel {
                                 delaySeconds = 0.5
                             }
                             self.handleServerEvent(event)
-                            if case .ended(let endedId, _, _, let endMessage) = event, endedId == surfaceId {
+                            if case .ended(let endedId, _, let reasonCode, let endMessage) = event, endedId == surfaceId {
+                                let fallbackCode = reasonCode ?? self.surfaces.first { $0.surfaceId == endedId }?.reasonCode
+                                let priorError = self.activeSurfaceId == endedId ? self.errorMessage : nil
+                                let resolved = LiveSurfaceOpenCopy.reasonMessage(code: fallbackCode)
+                                    ?? priorError
+                                    ?? Self.localizedEndedMessage(endMessage)
                                 await self.handleTerminalDisconnect(
                                     surfaceId: surfaceId,
                                     authRevoked: false,
-                                    message: Self.localizedEndedMessage(endMessage),
+                                    message: resolved,
                                     client: client
                                 )
                                 return
@@ -986,7 +1242,19 @@ public final class LiveSurfaceMirrorViewModel {
                             await self.open(choice, client: client, canReopen: false)
                             return
                         }
-                        let message = revoked ? "이 실행 화면을 볼 권한이 없어요." : "실행 화면이 종료되었어요."
+                        let currentSurface = self.surfaces.first { $0.surfaceId == surfaceId }
+                        let message: String
+                        if revoked {
+                            message = "이 실행 화면을 볼 권한이 없어요."
+                        } else if let mapped = LiveSurfaceOpenCopy.reasonMessage(code: currentSurface?.reasonCode) {
+                            message = mapped
+                        } else if self.activeSurfaceId == surfaceId, let priorError = self.errorMessage, !priorError.isEmpty {
+                            message = priorError
+                        } else if currentSurface?.state == .starting && currentSurface?.kind == .android && LiveSurfaceDevice.isAndroidAvdId(currentSurface?.displayName) && Self.isAlreadyClosedError(error) {
+                            message = LiveSurfaceOpenCopy.bootFailed
+                        } else {
+                            message = "실행 화면이 종료되었어요."
+                        }
                         await self.handleTerminalDisconnect(
                             surfaceId: surfaceId,
                             authRevoked: revoked,
@@ -1110,12 +1378,28 @@ public final class LiveSurfaceMirrorViewModel {
                 message: nextState == .paused ? current.message : nil
             )
             if let geometry { latestGeometry = geometry }
+            if nextState == .live,
+               current.kind == .android,
+               LiveSurfaceDevice.isAndroidAvdId(current.displayName),
+               let client = activeClient {
+                Task { [weak self] in
+                    await self?.refreshDevices(client: client)
+                }
+            }
         case .state(let surfaceId, let state, let generation, let lastFrameAt, let pauseReason, let reasonCode, let message):
             guard let index = surfaces.firstIndex(where: { $0.surfaceId == surfaceId }) else { return }
             let current = surfaces[index]
+            let wasStarting = current.state == .starting
             let resolvedReason = reasonCode ?? (pauseReason == .sensitiveScreen ? LiveSurfaceContract.errorSensitiveScreen : (pauseReason == .deviceLocked ? LiveSurfaceContract.errorDeviceLocked : nil))
             if state.isTerminal {
                 clearFrameAndPendingState()
+                if pendingPowerOffSurface?.surfaceId == surfaceId {
+                    pendingPowerOffSurface = nil
+                }
+                if state == .error && surfaceId == activeSurfaceId {
+                    errorMessage = LiveSurfaceOpenCopy.reasonMessage(code: resolvedReason)
+                        ?? Self.koreanMessage(message, fallback: "연결이 끊겼어요.")
+                }
             } else if state == .paused {
                 holdForPause()
             }
@@ -1140,6 +1424,14 @@ public final class LiveSurfaceMirrorViewModel {
             )
             if state == .live, surfaceId == activeSurface?.surfaceId {
                 resumeIfNeeded()
+                if wasStarting,
+                   current.kind == .android,
+                   LiveSurfaceDevice.isAndroidAvdId(current.displayName),
+                   let client = activeClient {
+                    Task { [weak self] in
+                        await self?.refreshDevices(client: client)
+                    }
+                }
             }
         case .controlChanged(let surfaceId, let epoch, let owner, let label, let canControl, let previousEpoch):
             guard let index = surfaces.firstIndex(where: { $0.surfaceId == surfaceId }) else { return }
@@ -1202,6 +1494,10 @@ public final class LiveSurfaceMirrorViewModel {
                 markForcedPause(code)
             } else if code == LiveSurfaceContract.errorDeviceLocked {
                 markForcedPause(code)
+            } else if code == LiveSurfaceContract.errorDeviceBooting {
+                statusToast = LiveSurfaceOpenCopy.deviceBooting
+            } else if let mapped = LiveSurfaceOpenCopy.reasonMessage(code: code) {
+                statusToast = mapped
             } else if Self.authRevokedErrorCodes.contains(code.lowercased()) {
                 clearFrameAndPendingState()
                 isAuthRevoked = true
@@ -1210,8 +1506,19 @@ public final class LiveSurfaceMirrorViewModel {
                 statusToast = Self.koreanMessage(message, fallback: "요청을 처리하지 못했어요.")
             }
         case .ended(let surfaceId, _, let reasonCode, let message):
+            let prevReason = surfaces.first { $0.surfaceId == surfaceId }?.reasonCode
             clearFrameAndPendingState()
-            updateSurfaceState(surfaceId: surfaceId, state: .ended, reasonCode: reasonCode, message: message)
+            if pendingPowerOffSurface?.surfaceId == surfaceId {
+                pendingPowerOffSurface = nil
+            }
+            updateSurfaceState(surfaceId: surfaceId, state: .ended, reasonCode: reasonCode ?? prevReason, message: message)
+            if surfaceId == activeSurfaceId {
+                if let mapped = LiveSurfaceOpenCopy.reasonMessage(code: reasonCode) ?? LiveSurfaceOpenCopy.reasonMessage(code: prevReason) {
+                    errorMessage = mapped
+                } else if errorMessage == nil {
+                    errorMessage = Self.localizedEndedMessage(message)
+                }
+            }
         case .unknown:
             break
         }
@@ -1610,6 +1917,26 @@ public struct LiveSurfaceMirrorView: View {
             }
         }
         .background(palette.bg.ignoresSafeArea())
+        .overlay {
+            if let alert = viewModel.powerOffAlert {
+                ZStack {
+                    Color.black.opacity(AgentFlowOpacity.scrim)
+                        .ignoresSafeArea()
+                        .onTapGesture { viewModel.cancelPowerOff() }
+                    NaraAlert(
+                        model: alert,
+                        onPrimary: {
+                            Task { await viewModel.confirmPowerOff(client: client) }
+                        },
+                        onSecondary: {
+                            viewModel.cancelPowerOff()
+                        }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u6)
+                    .accessibilityIdentifier("live-surface-power-off-alert")
+                }
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("live-surface-mirror-overlay")
     }
@@ -1658,7 +1985,7 @@ public struct LiveSurfaceMirrorView: View {
                 ForEach(menuItems) { item in
                     if item.choices.isEmpty {
                         Button(
-                            role: item.id == "live-surface-menu-stop" ? .destructive : nil,
+                            role: (item.id == "live-surface-menu-stop" || item.id == "live-surface-menu-power-off") ? .destructive : nil,
                             action: item.action
                         ) {
                             Label(item.label, systemImage: item.systemImage)
@@ -1720,7 +2047,7 @@ public struct LiveSurfaceMirrorView: View {
         isReadonly: Bool,
         isDisconnected: Bool
     ) -> [NaraHeadAction] {
-        guard !isReadonly && !isDisconnected && surface.state != .paused else { return [] }
+        guard !isReadonly && !isDisconnected && surface.state != .paused && surface.state != .starting else { return [] }
         var list: [NaraHeadAction] = []
         if surface.actions.home {
             list.append(
@@ -1758,7 +2085,7 @@ public struct LiveSurfaceMirrorView: View {
                 action: { viewModel.toggleRotation() }
             )
         )
-        if !isReadonly && !isDisconnected && surface.state != .paused && surface.actions.swipe && (surface.kind == .android || surface.kind == .ios) {
+        if !isReadonly && !isDisconnected && surface.state != .paused && surface.state != .starting && surface.actions.swipe && (surface.kind == .android || surface.kind == .ios) {
             list.append(
                 NaraHeadAction(
                     id: "live-surface-menu-recents",
@@ -1768,7 +2095,7 @@ public struct LiveSurfaceMirrorView: View {
                 )
             )
         }
-        if !isReadonly && !isDisconnected && surface.state != .paused && surface.kind.supportsBackButton && surface.actions.back {
+        if !isReadonly && !isDisconnected && surface.state != .paused && surface.state != .starting && surface.kind.supportsBackButton && surface.actions.back {
             list.append(
                 NaraHeadAction(
                     id: "live-surface-key-back",
@@ -1794,7 +2121,7 @@ public struct LiveSurfaceMirrorView: View {
                 )
             )
         }
-        if !isReadonly && !isDisconnected && !surface.isForcedPaused && surface.actions.unicodeText {
+        if !isReadonly && !isDisconnected && surface.state != .starting && !surface.isForcedPaused && surface.actions.unicodeText {
             list.append(
                 NaraHeadAction(
                     id: "live-surface-open-text",
@@ -1819,12 +2146,23 @@ public struct LiveSurfaceMirrorView: View {
             list.append(
                 NaraHeadAction(
                     id: "live-surface-menu-stop",
-                    systemImage: "power",
-                    label: "기기 종료",
-                    isEnabled: client != nil && viewModel.stoppingSurfaceId == nil,
+                    systemImage: "stop.circle",
+                    label: "미러링 종료",
+                    isEnabled: client != nil && viewModel.stoppingSurfaceId == nil && viewModel.poweringOffSurfaceId == nil,
                     action: { Task { await viewModel.stopActiveSurface(client: client) } }
                 )
             )
+            if viewModel.canPowerOffActiveDevice(client: client) {
+                list.append(
+                    NaraHeadAction(
+                        id: "live-surface-menu-power-off",
+                        systemImage: "power",
+                        label: "전원 종료",
+                        isEnabled: client != nil && viewModel.poweringOffSurfaceId == nil,
+                        action: { viewModel.requestPowerOffConfirmation(client: client) }
+                    )
+                )
+            }
         }
         return list
     }
@@ -1835,11 +2173,21 @@ public struct LiveSurfaceMirrorView: View {
         let ordered = choices.filter(\.isOpen) + choices.filter { !$0.isOpen }
         return ordered.map { choice in
             let isActive = viewModel.isActive(choice)
+            let detail: String
+            if let reason = choice.unavailableReason {
+                detail = reason
+            } else if choice.isOpen {
+                detail = choice.kind.categoryKo
+            } else if choice.requiresBoot {
+                detail = "\(choice.kind.categoryKo) · 꺼짐 · 켜기"
+            } else {
+                detail = "\(choice.kind.categoryKo) · 열기"
+            }
             return NaraHeadAction(
                 id: "live-surface-switch-\(choice.id)",
                 systemImage: isActive ? "checkmark" : choice.kind.systemIconName,
                 label: choice.name,
-                detail: choice.unavailableReason ?? (choice.isOpen ? choice.kind.categoryKo : "\(choice.kind.categoryKo) · 열기"),
+                detail: detail,
                 isEnabled: choice.unavailableReason == nil && viewModel.openingChoice == nil,
                 action: { Task { await viewModel.open(choice, client: client) } }
             )
@@ -1947,17 +2295,28 @@ public struct LiveSurfaceMirrorView: View {
                     Image(systemName: isDisconnected ? "wifi.slash" : "arrow.triangle.2.circlepath")
                         .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
                         .foregroundStyle(palette.fg3)
-                    Text(isDisconnected ? "연결이 끊겼어요" : "다시 연결하는 중")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
+                    Text(
+                        isDisconnected
+                            ? (surface.state == .error || surface.state == .ended
+                                ? (surface.reasonCode == LiveSurfaceContract.errorBootTimeout
+                                    ? "부팅 시간이 초과됐어요"
+                                    : (surface.reasonCode == LiveSurfaceContract.errorBootFailed
+                                        ? "에뮬레이터를 켜지 못했어요"
+                                        : "연결이 끊겼어요"))
+                                : "연결이 끊겼어요")
+                            : "다시 연결하는 중"
+                    )
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
                 }
             } else if viewModel.latestFrameData == nil {
                 VStack(spacing: AgentFlowSpace.u2) {
                     ProgressView()
-                    Text("화면을 불러오는 중")
+                    Text(surface.state == .starting && surface.kind == .android ? "기기를 켜는 중" : "화면을 불러오는 중")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 }
+                .accessibilityIdentifier(surface.state == .starting ? "live-surface-booting-note" : "live-surface-loading-note")
             }
         }
         .aspectRatio(ratio, contentMode: .fit)
@@ -1994,6 +2353,7 @@ public struct LiveSurfaceMirrorView: View {
                     .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
             }
             .accessibilityLabel("글자 입력 닫기")
+            .accessibilityIdentifier("live-surface-text-close")
         }
     }
 
@@ -2014,21 +2374,33 @@ public struct LiveSurfaceMirrorView: View {
             isMissingControlTool: viewModel.isMissingControlTool
         )
         let needsReconnect = isDisconnected || isReconnecting
+        let isRemovedTerminal = surface.isTerminalBootFailure || surface.state == .ended
         let showControlAction = !needsReconnect && !isReadonly && surface.state != .paused
+        let actionTitle: String? = isRemovedTerminal
+            ? (viewModel.closesToDevices ? "기기 목록" : "닫기")
+            : (needsReconnect
+                ? "다시 연결"
+                : (showControlAction ? (viewModel.isControllingLocally ? "돌려주기" : (viewModel.isAwaitingControlClaim ? "넘겨받는 중" : "넘겨받기")) : nil))
+        let actionId = isRemovedTerminal
+            ? "live-surface-back-to-devices"
+            : (needsReconnect ? "live-surface-reconnect-button" : "live-surface-control-toggle")
+        let onAction: (() -> Void)? = isRemovedTerminal
+            ? { viewModel.closeOverlay(client: client) }
+            : (needsReconnect ? {
+                if let client {
+                    viewModel.connect(surface: surface, client: client)
+                }
+            } : (showControlAction ? { viewModel.toggleControl() } : nil))
         return NaraNote(
             message: title,
             reason: detail,
             tone: isDisconnected ? .failed : .neutral,
             systemImage: isReadonly && !needsReconnect && surface.state != .paused ? "shield" : nil,
-            actionTitle: needsReconnect ? "다시 연결" : (showControlAction ? (viewModel.isControllingLocally ? "돌려주기" : (viewModel.isAwaitingControlClaim ? "넘겨받는 중" : "넘겨받기")) : nil),
-            actionIdentifier: needsReconnect ? "live-surface-reconnect-button" : "live-surface-control-toggle",
-            onAction: needsReconnect ? {
-                if let client {
-                    viewModel.connect(surface: surface, client: client)
-                }
-            } : (showControlAction ? { viewModel.toggleControl() } : nil)
+            actionTitle: actionTitle,
+            actionIdentifier: actionId,
+            onAction: onAction
         )
-        .disabled(showControlAction && !needsReconnect && !viewModel.isControllingLocally && (viewModel.isAwaitingControlClaim || !viewModel.canControlActiveSurface()))
+        .disabled(!isRemovedTerminal && showControlAction && !needsReconnect && !viewModel.isControllingLocally && (viewModel.isAwaitingControlClaim || !viewModel.canControlActiveSurface()))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(needsReconnect ? "live-surface-disconnected-note" : "live-surface-control-footer")
     }

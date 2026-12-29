@@ -1,6 +1,6 @@
 # Nara 시안
 
-2026-12-29 검토안 · [화면과 피처맵](Nara-피처맵.html) · [동작 비교](Nara-설정-비교.html) · [코드 근거와 후속 이슈](SETTINGS-REVIEW.md). [승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/4272#issuecomment-8175943463)과 [후속 요청 #4306](https://github.com/chonamdoo/agentflow-desk/issues/4306)을 반영했습니다. 홈은 제외합니다.
+2026-12-29 검토안 · [지시 목록](REQUESTS.md) · [화면과 피처맵](Nara-피처맵.html) · [동작 비교](Nara-설정-비교.html) · [코드 근거와 후속 이슈](SETTINGS-REVIEW.md). [승인 기록](https://github.com/chonamdoo/agentflow-desk/issues/4272#issuecomment-8175943463)과 [후속 요청 #4306](https://github.com/chonamdoo/agentflow-desk/issues/4306)을 반영했습니다. 홈은 제외합니다.
 
 네 앱(웹, Mac, iPhone, Android)이 따를 유일한 화면 시안 기준입니다. [#3211](https://github.com/chonamdoo/agentflow-desk/issues/3211)에서 관리합니다. 모든 화면 기준은 이 폴더(`docs/design/nara/`)를 따릅니다. `index.html`을 브라우저로 열면 오프라인에서도 봅니다.
 
@@ -8,7 +8,8 @@
 
 | 파일 | 내용 |
 | --- | --- |
-| [index.html](index.html) | 시안. 앱 써 보기, 시나리오, 상황, 부품, 모든 화면, 기능 찾기 |
+| [index.html](index.html) | 최신 시안 639개, 피처맵 548행, 세부 동작 471개, 후속 지시와 이슈 |
+| `components.html` | 부품·시나리오 회귀 검사 전용 진입점. 아래 부품 시험과 코드 예시에서 사용한다. |
 | [PARTS.md](PARTS.md) | 공통 부품 21개의 규칙과 상태 |
 | [parts.js](parts.js), [kit.js](kit.js), [states.js](states.js) | 부품을 그리는 코드 |
 | [screens.js](screens.js)와 `screens-2.js`~`screens-4.js` | 화면 |
@@ -601,7 +602,7 @@ Android 에뮬레이터, iOS 시뮬레이터, 브라우저를 다섯 기기에�
 
 - 상태 점 옆에 작업 제목을 세 줄까지 보여 줍니다. 그 아래에 상태, 지난 시간, 프로바이더 그림, 브랜치를 한 줄로 표시합니다.
 - 줄이나 오른쪽 화살표를 누르면 같은 시트에서 전체 제목과 브랜치를 봅니다. 뒤로 가면 목록으로 돌아옵니다.
-- 정사각형 멈춤 버튼은 해당 작업만 멈춥니다. 완료·멈춤 상태는 전체 수에만 포함합니다. 네 개 중 하나를 멈추면 머리줄은 `3개 실행 중`, 캡슐은 `3/4`로 바뀝니다. 시안에서는 예시 데이터만 바뀝니다.
+- 에이전트 목록과 상세에는 개별 멈춤 버튼을 두지 않습니다. 완료·멈춤 상태는 전체 수에만 포함하고, 줄을 누르면 상세 제목과 브랜치를 확인합니다.
 
 ### 휴대폰의 세 화면
 
@@ -918,7 +919,7 @@ node docs/design/nara/check.mjs
 
 한 묶음만 볼 때는 이름을 붙입니다. 예: `node docs/design/nara/check.mjs host stack`. 묶음은 `v2Rubric`, `pins`, `scrollDock`, `ergonomics`, `scenarios`, `screens`, `spacing`, `geometry`, `stack`, `host`, `ux`, `mirror`, `vault`, `remote`, `composer`, `model`, `usage`, `question`, `tiers`, `lists`, `suggestions`, `load`입니다. 시안을 변경해 올리기 전에는 이름 없이 모두 실행합니다.
 
-`load`는 [PARTS.md](PARTS.md)의 부품 제목에 적은 ID 21개와 [data.js](data.js)의 `PARTS`를 대조합니다. 새 스크립트를 [index.html](index.html)에 연결할 때는 [로컬 QA](../../../tools/local-verification/qa-execute.mjs)의 `designFiles`에도 등록합니다. 로컬 QA의 검색·연결 검사는 시안 전체 검사와 별개입니다.
+`load`는 [PARTS.md](PARTS.md)의 부품 제목에 적은 ID 21개와 [data.js](data.js)의 `PARTS`를 대조합니다. 새 스크립트를 `components.html`에 연결할 때는 [로컬 QA](../../../tools/local-verification/qa-execute.mjs)의 `designFiles`에도 등록합니다. 로컬 QA의 검색·연결 검사는 시안 전체 검사와 별개입니다.
 
 시나리오를 Mac, 웹, iPhone, Android, 모바일 웹에서 끝까지 누르고, 모든 화면의 다크와 라이트에서 대비 4.5:1, 누르는 곳 크기(휴대폰 44, 컴퓨터 28), 잘린 글자, 없는 화면으로 가는 버튼, 눌러도 반응이 없는 버튼과 누른 뒤에 나온 버튼, 없는 아이콘, 걸리는 곳이 없는 휴대폰 잠금 규칙, 기능 찾기의 링크, 추천 문구의 키 동작, 지난 시간의 표기, 한도의 방향과 색, 끊겼을 때의 한 줄과 멈춘 표시를 봅니다.
 

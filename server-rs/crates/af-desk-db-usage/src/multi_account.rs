@@ -516,6 +516,11 @@ pub fn retire_rate_limit_windows_on_tx(
 
 pub trait MultiAccountExt {
     fn bump_provider_account_auth_generation(&self, id: &str) -> Result<i64, DbError>;
+    fn bump_provider_account_auth_generation_at_least(
+        &self,
+        id: &str,
+        min_generation: i64,
+    ) -> Result<i64, DbError>;
     fn clear_account_from_project_defaults(&self, account_id: &str) -> Result<usize, DbError>;
     fn has_pending_session_tool_approval(&self, session_id: &str) -> Result<bool, DbError>;
     fn get_session_account_version(&self, session_id: &str) -> Result<i64, DbError>;
@@ -599,6 +604,14 @@ pub fn assert_provider_account_idle_on_tx(
 
 impl MultiAccountExt for DbHandle {
     fn bump_provider_account_auth_generation(&self, id: &str) -> Result<i64, DbError> {
+        self.bump_provider_account_auth_generation_at_least(id, 0)
+    }
+
+    fn bump_provider_account_auth_generation_at_least(
+        &self,
+        id: &str,
+        min_generation: i64,
+    ) -> Result<i64, DbError> {
         let aid = id.to_string();
         let now = now_iso();
         self.with_conn(|conn| {
@@ -627,7 +640,11 @@ impl MultiAccountExt for DbHandle {
                 } else {
                     0
                 };
-                let next = cur.max(epoch).saturating_add(1).max(2);
+                let next = cur
+                    .max(epoch)
+                    .saturating_add(1)
+                    .max(2)
+                    .max(min_generation);
                 tx.execute(
                     "UPDATE provider_accounts SET auth_generation = ?1, updated_at = ?2 WHERE id = ?3",
                     params![next, now, aid],

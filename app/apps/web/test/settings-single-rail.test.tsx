@@ -6,6 +6,7 @@ import {
   createRoute,
   createRouter,
   RouterProvider,
+  useRouter,
 } from "@tanstack/react-router";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -34,6 +35,7 @@ function mockDesktopViewport(width = 1280) {
     (query: string) =>
       ({
         matches:
+          (query.includes("720px") && width <= 720) ||
           (query.includes("767.98px") && width < 768) ||
           (query.includes("1023.98px") && width < 1024) ||
           (query.includes("1279.98px") && width < 1280),
@@ -103,22 +105,31 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders strictly 1 <aside> on desktop /settings/* with breadcrumb, canonical H1, search filter, and exits cleanly back to workspace", async () => {
+  it("renders a centered desktop overlay dialog with single <nav>, canonical H1, search filter, and closes via button, scrim, or Escape with focus restored", async () => {
     mockDesktopViewport(1280);
     const { container } = await renderSettingsInShell(["/inbox", "/settings/about"]);
 
+    const shell = await screen.findByTestId("settings-shell");
+    expect(shell.getAttribute("role")).toBe("dialog");
+    expect(shell.getAttribute("aria-modal")).toBe("true");
+    expect(shell.getAttribute("data-mode")).toBe("overlay");
+    expect(screen.getByTestId("settings-scrim")).toBeTruthy();
+
     const rail = await screen.findByTestId("settings-rail");
+    expect(rail.tagName).toBe("NAV");
     expect(container.querySelectorAll("aside")).toHaveLength(1);
-    expect(container.querySelector("aside")).toBe(rail);
+    expect(rail.contains(container.querySelector("aside"))).toBe(false);
+    expect(container.querySelector("aside")?.closest("[inert]")).not.toBeNull();
     expect(rail.querySelectorAll('input[type="search"]')).toHaveLength(1);
-    expect(rail.querySelector("nav, .set-footer, [data-testid=sidebar-search-btn]")).toBeNull();
+    expect(rail.querySelector(".set-footer, [data-testid=sidebar-search-btn]")).toBeNull();
     expect(
       container.querySelector('[data-e810-shell="true"]')?.getAttribute("data-shell-chrome"),
     ).toBe("route-footer");
     expect(screen.queryByTestId("ambient-bar")).toBeNull();
     expect(screen.queryByTestId("ambient-footer")).toBeNull();
+    expect(screen.getAllByTestId("settings-section-heading")).toHaveLength(1);
     expect(screen.getByTestId("settings-section-heading").textContent).toBe("기기 · 업데이트");
-    expect(screen.getByTestId("settings-exit-btn").textContent).toContain("앱으로 돌아가기");
+    expect(screen.getByTestId("settings-exit-btn").getAttribute("aria-label")).toBe("설정 닫기");
 
     const usage = within(rail).getByTestId("settings-nav-usage");
     expect(usage.getAttribute("href")).toBe("/settings/usage");
@@ -150,11 +161,243 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     await waitFor(() =>
       expect(screen.getByTestId("settings-section-heading").textContent).toBe("권한 · 프로젝트"),
     );
+    fireEvent.click(within(rail).getByTestId("settings-nav-usage"));
+    await waitFor(() => expect(screen.getByTestId("settings-usage")).toBeTruthy());
+    expect(screen.queryByText("예산 및 알림")).toBeNull();
+    expect(screen.queryByText("구독 사용량")).toBeNull();
 
     fireEvent.click(screen.getByTestId("settings-exit-btn"));
     await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
     expect(screen.queryByTestId("ambient-bar")).toBeNull();
     expect(screen.queryByTestId("ambient-footer")).toBeNull();
+  });
+
+  it("closes desktop overlay on scrim click and Escape, and steps back from compact detail to list on Escape", async () => {
+    mockDesktopViewport(1280);
+    const first = await renderSettingsInShell(["/inbox", "/settings/general"]);
+    fireEvent.click(await screen.findByTestId("settings-scrim"));
+    await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
+    first.unmount();
+
+    const second = await renderSettingsInShell(["/inbox", "/settings/general"]);
+    await screen.findByTestId("settings-shell");
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
+    second.unmount();
+
+    mockDesktopViewport(360);
+    await renderSettingsInShell(["/inbox", "/settings/general"]);
+    const compactShell = await screen.findByTestId("settings-shell");
+    expect(compactShell.getAttribute("data-mode")).toBe("fullscreen");
+    expect(screen.queryByTestId("settings-scrim")).toBeNull();
+    expect(compactShell.hasAttribute("data-index-open")).toBe(false);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(compactShell.getAttribute("data-index-open")).toBe("true"));
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
+  });
+
+  it("restores focus to the element that opened settings after closing", async () => {
+    mockDesktopViewport(1280);
+    const client = createMockClient();
+    await client.updateSettings({ appearance: { language: "ko" } });
+    const root = createRootRoute({ component: AppShell });
+    const inboxRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/inbox",
+      component: function InboxWithSettingsLink() {
+        const router = useRouter();
+        return (
+          <button
+            type="button"
+            data-testid="opener-btn"
+            onClick={() => void router.navigate({ to: "/settings/general" })}
+          >
+            Open settings
+          </button>
+        );
+      },
+    });
+    const settingsIndexRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/settings",
+      component: () => <SettingsPage section="" isIndexRoute />,
+    });
+    const settingsRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/settings/$section",
+      component: function SettingsRoute() {
+        const { section } = settingsRoute.useParams();
+        return <SettingsPage section={section} />;
+      },
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([inboxRoute, settingsIndexRoute, settingsRoute]),
+      history: createMemoryHistory({ initialEntries: ["/inbox"], initialIndex: 0 }),
+    });
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        >
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    const opener = await screen.findByTestId("opener-btn");
+    opener.focus();
+    fireEvent.click(opener);
+    await screen.findByTestId("settings-shell");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      const nextOpener = screen.getByTestId("opener-btn");
+      expect(document.activeElement).toBe(nextOpener);
+    });
+  });
+
+  it("restores focus when opening settings by clicking an SVG icon child", async () => {
+    mockDesktopViewport(1280);
+    const client = createMockClient();
+    await client.updateSettings({ appearance: { language: "ko" } });
+    const root = createRootRoute({ component: AppShell });
+    const inboxRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/inbox",
+      component: function InboxWithSvgOpener() {
+        const router = useRouter();
+        return (
+          <button
+            type="button"
+            data-testid="svg-opener-btn"
+            onClick={() => void router.navigate({ to: "/settings/general" })}
+          >
+            <svg aria-hidden="true" data-testid="svg-opener-icon" viewBox="0 0 16 16">
+              <path d="M2 2h12v12H2z" />
+            </svg>
+          </button>
+        );
+      },
+    });
+    const settingsIndexRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/settings",
+      component: () => <SettingsPage section="" isIndexRoute />,
+    });
+    const settingsRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/settings/$section",
+      component: function SettingsRoute() {
+        const { section } = settingsRoute.useParams();
+        return <SettingsPage section={section} />;
+      },
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([inboxRoute, settingsIndexRoute, settingsRoute]),
+      history: createMemoryHistory({ initialEntries: ["/inbox"], initialIndex: 0 }),
+    });
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        >
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    const icon = await screen.findByTestId("svg-opener-icon");
+    fireEvent.pointerDown(icon);
+    fireEvent.click(icon);
+    await screen.findByTestId("settings-shell");
+
+    fireEvent.click(screen.getByTestId("settings-exit-btn"));
+    await waitFor(() => {
+      const nextOpener = screen.getByTestId("svg-opener-btn");
+      expect(document.activeElement).toBe(nextOpener);
+    });
+  });
+
+  it("closes settings in one step after following an internal updates-to-providers link", async () => {
+    mockDesktopViewport(1280);
+    await renderSettingsInShell(["/inbox", "/settings/updates"]);
+
+    fireEvent.click(await screen.findByTestId("updates-to-cli-updates-link"));
+    await waitFor(() =>
+      expect(screen.getByTestId("settings-section-heading").textContent).toBe("모델 · 계정"),
+    );
+
+    fireEvent.click(screen.getByTestId("settings-exit-btn"));
+    await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
+  });
+
+  it("keeps settings-overlay sheet guard ownership after mobile drawer unmounts", async () => {
+    mockDesktopViewport(360);
+    const client = createMockClient();
+    await client.updateSettings({ appearance: { language: "ko" } });
+    act(() => {
+      useUiStore.getState().setNavOpen(true);
+    });
+    const root = createRootRoute({ component: AppShell });
+    const inboxRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/inbox",
+      component: () => <div data-testid="workspace-surface">Inbox</div>,
+    });
+    const settingsIndexRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/settings",
+      component: () => <SettingsPage section="" isIndexRoute />,
+    });
+    const settingsRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/settings/$section",
+      component: function SettingsRoute() {
+        const { section } = settingsRoute.useParams();
+        return <SettingsPage section={section} />;
+      },
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([inboxRoute, settingsIndexRoute, settingsRoute]),
+      history: createMemoryHistory({ initialEntries: ["/inbox"], initialIndex: 0 }),
+    });
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        >
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    await screen.findByTestId("workspace-surface");
+    act(() => {
+      useUiStore.getState().setNavOpen(true);
+    });
+    const drawer = await screen.findByTestId("mobile-nav");
+    const settingsLink = within(drawer).getByRole("link", { name: "설정" });
+    fireEvent.click(settingsLink);
+    await screen.findByTestId("settings-shell");
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("mobile-nav")).toBeNull();
+    });
+    expect(screen.getByTestId("settings-shell").getAttribute("data-mode")).toBe("fullscreen");
+    act(() => {
+      useUiStore.getState().setUsageOverlayOpen(true);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("usage-overlay")).toBeNull();
+    });
   });
 
   it("keeps backup in the system group", async () => {

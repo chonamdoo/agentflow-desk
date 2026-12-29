@@ -72,6 +72,7 @@ import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNum
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPhoneLock
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPillSegmentedTabs
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -797,11 +798,17 @@ fun UsageScreen(
     onCloseSettings: (() -> Unit)? = null,
     saveScope: CoroutineScope = rememberCoroutineScope(),
     onBudgetSaveFailure: ((String) -> Unit)? = null,
+    isUnpaired: Boolean = false,
+    authExpired: Boolean = false,
+    isOffline: Boolean = false,
+    onOpenPairing: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var editing by rememberSaveable { mutableStateOf(false) }
     var budgetSaveError by remember { mutableStateOf<String?>(null) }
-    if (editing && onBudget != null) {
+    val isNetworkBlocked = isUnpaired || authExpired || isOffline
+    val canEditBudget = onBudget != null && !isNetworkBlocked
+    if (editing && canEditBudget) {
         BudgetDialog(
             close = { editing = false },
             onSaveFailure = { msg ->
@@ -818,6 +825,30 @@ fun UsageScreen(
     }
     SettingsLayerList(onCloseSettings, modifier, onBack, backLabel = "사용량") {
         item { ScreenTitle("사용량") }
+        when {
+            isUnpaired -> item(key = "usage-unpaired") {
+                NaraNote(
+                    title = "연결된 Nara가 없어요",
+                    reason = "기기를 연결하면 사용량과 한도를 확인할 수 있어요.",
+                    actionLabel = if (onOpenPairing != null) "기기 연결" else null,
+                    onAction = onOpenPairing,
+                )
+            }
+            authExpired -> item(key = "usage-auth-expired") {
+                NaraReconnectionNote(
+                    draftCleared = false,
+                    onReconnect = onOpenPairing ?: onRetry,
+                )
+            }
+            isOffline -> item(key = "usage-offline") {
+                NaraNote(
+                    title = "연결이 끊겼어요",
+                    reason = "다시 연결되면 최신 사용량을 보여 줘요.",
+                    actionLabel = "다시 시도",
+                    onAction = onRetry,
+                )
+            }
+        }
         budgetSaveError?.let { err ->
             item {
                 NaraNote(
@@ -829,11 +860,12 @@ fun UsageScreen(
                 )
             }
         }
-        when (state) {
-            Loadable.Idle, Loadable.Loading -> item {
+        when {
+            isNetworkBlocked && state !is Loadable.Loaded -> Unit
+            state is Loadable.Idle || state is Loadable.Loading -> item {
                 NaraNum(label = "사용량", value = null, state = NaraLoadState.LOADING)
             }
-            is Loadable.Failed -> {
+            state is Loadable.Failed -> {
                 item {
                     NaraNum(label = "사용량", value = null, state = NaraLoadState.FAILED)
                 }
@@ -847,7 +879,7 @@ fun UsageScreen(
                     )
                 }
             }
-            is Loadable.Loaded -> {
+            state is Loadable.Loaded -> {
                 val u = state.value
                 item {
                     NaraNum(
@@ -914,7 +946,7 @@ fun UsageScreen(
                     }
                 }
                 item { SectionLabel("예산") }
-                if (onBudget != null) item { NaraRow(title = "예산 알림", subtitle = "일일 한도 설정", onClick = { editing = true }) }
+                if (canEditBudget) item { NaraRow(title = "예산 알림", subtitle = "일일 한도 설정", onClick = { editing = true }) }
                 if (u.budgets.isEmpty()) {
                     item { NaraNote(title = "표시할 예산이 없습니다", reason = "설정과 연결 상태를 확인하세요.") }
                 }

@@ -18,6 +18,7 @@ import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -305,7 +306,7 @@ class UpdatesSettingsViewModelAndUiTest {
                 }
             }
         }
-        val tab = composeRule.onNode(isSelectable() and hasText("프로젝트"))
+        val tab = composeRule.onNode(isSelectable() and hasContentDescription("프로젝트"))
         if (start == ProjectStart.LIST) {
             composeRule.onNodeWithContentDescription("프로젝트 검색").assertIsDisplayed()
             composeRule.onNodeWithContentDescription("빠른 메뉴 열기").performClick()

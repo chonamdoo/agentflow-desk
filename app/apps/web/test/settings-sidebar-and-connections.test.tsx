@@ -18,8 +18,8 @@ import { AppShell } from "@/components/shell/app-shell";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
-import { SettingsPage } from "@/routes/settings";
 import { ChannelsPage } from "@/routes/channels";
+import { SettingsPage } from "@/routes/settings";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
@@ -415,10 +415,14 @@ describe("Dedicated Settings left sidebar and unified 3-tab Connections screen",
       </ClientProvider>,
     );
 
+    const shell = await screen.findByTestId("settings-shell");
     const rail = await screen.findByTestId("settings-rail");
-    expect(view.container.querySelectorAll("aside")).toHaveLength(1);
-    expect(screen.queryByTestId("app-sidebar")).toBeNull();
-    expect(within(rail).getByTestId("settings-exit-btn").textContent).toContain("앱으로 돌아가기");
+    expect(shell.getAttribute("role")).toBe("dialog");
+    expect(shell.getAttribute("data-mode")).toBe("overlay");
+    expect(rail.tagName).toBe("NAV");
+    expect(view.container.querySelectorAll('[data-testid="app-sidebar"]')).toHaveLength(1);
+    expect(screen.getByTestId("app-sidebar").closest("[inert]")).not.toBeNull();
+    expect(screen.getByTestId("settings-exit-btn").getAttribute("aria-label")).toBe("설정 닫기");
     expect(within(rail).getByTestId("settings-search-input").getAttribute("placeholder")).toBe(
       "설정 검색",
     );
@@ -427,9 +431,9 @@ describe("Dedicated Settings left sidebar and unified 3-tab Connections screen",
     );
     expect(await screen.findByTestId("connections-hub")).toBeTruthy();
 
-    fireEvent.click(within(rail).getByTestId("settings-exit-btn"));
+    fireEvent.click(screen.getByTestId("settings-exit-btn"));
     await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
-    expect(screen.getByTestId("app-sidebar")).toBeTruthy();
+    expect(screen.getByTestId("app-sidebar").closest("[inert]")).toBeNull();
   });
 
   it("renders all 3 tabs, honest MCP scope copy, Gmail approval lock, IMAP read-only without send button, Threads post-after-approval, and reconnect notice", async () => {
@@ -460,9 +464,9 @@ describe("Dedicated Settings left sidebar and unified 3-tab Connections screen",
     fireEvent.click(screen.getByTestId("connections-channel-row-gmail-primary"));
     const gmailPanel = screen.getByTestId("connections-channel-detail-panel");
     expect(gmailPanel.textContent).toContain("읽기 · 검색 · 초안 · 승인 후 답장 발송");
-    expect(within(gmailPanel).getByTestId("gmail-approval-locked-switch").getAttribute("aria-checked")).toBe(
-      "true",
-    );
+    expect(
+      within(gmailPanel).getByTestId("gmail-approval-locked-switch").getAttribute("aria-checked"),
+    ).toBe("true");
     const gmailCheckBtn = within(gmailPanel).getByTestId("connections-channel-check-btn");
     expect(gmailCheckBtn.textContent).toBe("연결 확인");
     expect(gmailPanel.textContent).not.toContain("테스트 발송");
@@ -623,7 +627,11 @@ describe("Dedicated Settings left sidebar and unified 3-tab Connections screen",
                   credentialFingerprint: "sha256:2",
                   accountLabel: "me@studio.kr",
                   scopes: [],
-                  allowlist: { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: true },
+                  allowlist: {
+                    allowlistedSenders: [],
+                    allowlistedChannels: [],
+                    ownerOnlyChat: true,
+                  },
                   boundBotCount: 0,
                   lastInboundAt: null,
                   lastOutboundAt: null,
@@ -1258,9 +1266,9 @@ describe("Dedicated Settings left sidebar and unified 3-tab Connections screen",
       client,
     );
     fireEvent.click(within(wizard.container).getByTestId("wizard-kind-telegram"));
-    expect((within(wizard.container).getByTestId("wizard-label-input") as HTMLInputElement).value).toBe(
-      "",
-    );
+    expect(
+      (within(wizard.container).getByTestId("wizard-label-input") as HTMLInputElement).value,
+    ).toBe("");
     fireEvent.change(within(wizard.container).getByTestId("wizard-bot-token"), {
       target: { value: "123456:TOKEN" },
     });
@@ -1287,7 +1295,9 @@ describe("Dedicated Settings left sidebar and unified 3-tab Connections screen",
 
   it("hides ExternalBotsTab disconnect button when callback is absent and updates selection when pairedBots arrives", () => {
     const { rerender } = renderWithClient(<ExternalBotsTab search="" pairedBots={[]} />);
-    expect(screen.getByTestId("external-bot-detail-panel").textContent).toContain("뮤즈봇 (muse.ai)");
+    expect(screen.getByTestId("external-bot-detail-panel").textContent).toContain(
+      "뮤즈봇 (muse.ai)",
+    );
 
     rerender(
       <ExternalBotsTab
@@ -1373,17 +1383,17 @@ describe("Dedicated Settings left sidebar and unified 3-tab Connections screen",
 
     fireEvent.click(within(wizard.container).getByTestId("wizard-oauth-connect-btn"));
     await waitFor(() =>
-      expect(
-        within(wizard.container).getByTestId("wizard-error-banner").textContent,
-      ).toContain("브라우저 연결 설정 상태를 확인하지 못했어요"),
+      expect(within(wizard.container).getByTestId("wizard-error-banner").textContent).toContain(
+        "브라우저 연결 설정 상태를 확인하지 못했어요",
+      ),
     );
     expect(startOAuthCalls).toHaveLength(0);
 
     fireEvent.click(within(wizard.container).getByTestId("wizard-oauth-connect-btn"));
     await waitFor(() => expect(refetchIndex).toBe(3));
-    expect(
-      within(wizard.container).getByTestId("wizard-error-banner").textContent,
-    ).toContain("브라우저 연결 설정 상태를 확인하지 못했어요");
+    expect(within(wizard.container).getByTestId("wizard-error-banner").textContent).toContain(
+      "브라우저 연결 설정 상태를 확인하지 못했어요",
+    );
     expect(startOAuthCalls).toHaveLength(0);
     wizard.unmount();
   });

@@ -23,6 +23,7 @@ import {
 } from "@/lib/shortcuts";
 import { useToggleRightPanel } from "@/lib/side-chat";
 import { useComposerStore } from "@/stores/composer";
+import { toggleSidebarRespectingMirror } from "@/stores/live-surface";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
 import { useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
@@ -45,7 +46,11 @@ export function useGlobalShortcuts() {
       palette: () => useUiStore.getState().setPaletteOpen(!useUiStore.getState().paletteOpen),
       help: () => useUiStore.getState().setShortcutsOpen(true),
       theme: () => useThemeStore.getState().toggle(),
-      settings: () => void navigate({ to: "/settings/$section", params: { section: "general" } }),
+      settings: () => {
+        const pathname = router?.state.location.pathname ?? window.location.pathname;
+        const replace = pathname === "/settings" || pathname.startsWith("/settings/");
+        void navigate({ to: "/settings/$section", params: { section: "general" }, replace });
+      },
       inbox: () => void navigate({ to: "/inbox" }),
       filterSidebar: () => {
         if (document.querySelector('[data-testid="app-sidebar"]')) {
@@ -81,7 +86,7 @@ export function useGlobalShortcuts() {
           layout.toggleSidebar();
         }
       },
-      sidebar: () => useLayoutStore.getState().toggleSidebar(),
+      sidebar: () => toggleSidebarRespectingMirror(useLayoutStore.getState().toggleSidebar),
       rightPanel: () => togglePanel(),
       focusComposer: () => useComposerStore.getState().focus(),
     };

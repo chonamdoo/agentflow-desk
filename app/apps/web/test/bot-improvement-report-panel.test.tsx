@@ -1,7 +1,10 @@
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotImprovementReportPanel } from "@/components/bots/bot-workspace";
-import { renderWithClient } from "./utils";
+import { ClientProvider } from "@/lib/api";
+import { createMockClient } from "@/lib/api/mock";
+import { snapshotKey } from "@/lib/queries";
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -19,19 +22,35 @@ function deferredResponse() {
 }
 
 function openPanel(initialProjectId = "proj-1", handoffSupported = false) {
-  const view = renderWithClient(
-    <BotImprovementReportPanel
-      botId="bot-1"
-      conversationId="conv-1"
-      initialProjectId={initialProjectId}
-      locked={false}
-      handoffSupported={handoffSupported}
-    />,
+  const client = createMockClient();
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  queryClient.setQueryData(snapshotKey, {
+    capabilities: {
+      schema: 1,
+      items: {
+        "bots.project_improvement_handoff": handoffSupported
+          ? { state: "available" }
+          : { state: "unavailable", reason: "disabled" },
+      },
+    },
+  });
+  const view = render(
+    <ClientProvider client={client}>
+      <QueryClientProvider client={queryClient}>
+        <BotImprovementReportPanel
+          botId="bot-1"
+          conversationId="conv-1"
+          initialProjectId={initialProjectId}
+          locked={false}
+          handoffSupported={handoffSupported}
+        />
+      </QueryClientProvider>
+    </ClientProvider>,
   );
   const details = screen.getByTestId("inspector-disclosure-project-improvement") as HTMLDetailsElement;
   details.open = true;
   fireEvent(details, new Event("toggle"));
-  return view;
+  return { ...view, client, queryClient };
 }
 
 const sampleReport = (projectId: string, reportId: string, target: string) => ({

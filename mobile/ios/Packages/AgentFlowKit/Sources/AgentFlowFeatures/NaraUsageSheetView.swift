@@ -34,10 +34,14 @@ public enum NaraUsageFormatters {
 
 public struct NaraUsageSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraIsCompactLandscape) private var isCompactLandscape
     private let store: UsageStore
     private let connection: ConnectionStore?
     private let isOnline: Bool
     private let onOpenBudgetSettings: (() -> Void)?
+    private let onPair: (() -> Void)?
+    private let onReconnect: (() -> Void)?
+    private let onRetryConnection: (() -> Void)?
     private let onClose: () -> Void
 
     @State private var selectedTab: NaraUsageTab = .limits
@@ -51,12 +55,18 @@ public struct NaraUsageSheetView: View {
         connection: ConnectionStore? = nil,
         isOnline: Bool = true,
         onOpenBudgetSettings: (() -> Void)? = nil,
+        onPair: (() -> Void)? = nil,
+        onReconnect: (() -> Void)? = nil,
+        onRetryConnection: (() -> Void)? = nil,
         onClose: @escaping () -> Void
     ) {
         self.store = store
         self.connection = connection
         self.isOnline = isOnline
         self.onOpenBudgetSettings = onOpenBudgetSettings
+        self.onPair = onPair
+        self.onReconnect = onReconnect
+        self.onRetryConnection = onRetryConnection
         self.onClose = onClose
     }
 
@@ -67,16 +77,25 @@ public struct NaraUsageSheetView: View {
         let hasActiveFilter = selectedHostId != nil || selectedProvider != nil
 
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                header(
-                    palette: palette,
-                    hasActiveFilter: hasActiveFilter,
-                    hostOptions: hostOptions,
-                    providerOptions: providerOptions
-                )
-                NaraUsageTabs(selection: $selectedTab, compact: false)
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, AgentFlowSpace.u3)
+            VStack(alignment: .leading, spacing: isCompactLandscape ? AgentFlowSpace.u1 : AgentFlowSpace.u2) {
+                if isCompactLandscape {
+                    compactLandscapeHeader(
+                        palette: palette,
+                        hasActiveFilter: hasActiveFilter,
+                        hostOptions: hostOptions,
+                        providerOptions: providerOptions
+                    )
+                } else {
+                    header(
+                        palette: palette,
+                        hasActiveFilter: hasActiveFilter,
+                        hostOptions: hostOptions,
+                        providerOptions: providerOptions
+                    )
+                    NaraUsageTabs(selection: $selectedTab, compact: false)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, AgentFlowSpace.u3)
+                }
                 if isFilterExpanded {
                     NaraUsageFilterChips(
                         hostOptions: hostOptions,
@@ -89,7 +108,7 @@ public struct NaraUsageSheetView: View {
             }
             .padding(.top, AgentFlowSpace.u1)
             .padding(.bottom, AgentFlowSpace.u1)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: isCompactLandscape ? 720 : .infinity, alignment: .leading)
             .background(palette.bg)
 
             ScrollView {
@@ -102,7 +121,11 @@ public struct NaraUsageSheetView: View {
                         selectedRange: $selectedRange,
                         selectedHostId: $selectedHostId,
                         selectedProvider: $selectedProvider,
-                        showsEmbeddedTabBar: false
+                        showsEmbeddedTabBar: false,
+                        hasShellConnectionBanner: false,
+                        onPair: onPair,
+                        onReconnect: onReconnect,
+                        onRetryConnection: onRetryConnection
                     )
                     if let onOpenBudgetSettings {
                         Button(action: onOpenBudgetSettings) {
@@ -133,11 +156,12 @@ public struct NaraUsageSheetView: View {
                 .padding(.horizontal, AgentFlowSpace.u4)
                 .padding(.top, AgentFlowSpace.u1)
                 .padding(.bottom, AgentFlowSpace.u6)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: isCompactLandscape ? 720 : .infinity, alignment: .leading)
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("nara-usage-sheet")
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.bg.ignoresSafeArea())
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
@@ -145,6 +169,44 @@ public struct NaraUsageSheetView: View {
         .onDisappear {
             isFilterExpanded = false
         }
+    }
+
+    @ViewBuilder
+    private func compactLandscapeHeader(
+        palette: AgentFlowPalette,
+        hasActiveFilter: Bool,
+        hostOptions: [NaraUsageFilterOption],
+        providerOptions: [NaraUsageFilterOption]
+    ) -> some View {
+        HStack(spacing: AgentFlowSpace.u2) {
+            Button(action: onClose) {
+                Image(systemName: "chevron.backward")
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                    .foregroundStyle(palette.fg)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("뒤로")
+            .accessibilityIdentifier("nara-usage-back")
+            Text("사용량")
+                .font(AgentFlowFont.title.weight(.semibold))
+                .foregroundStyle(palette.fg)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityAddTraits(.isHeader)
+            NaraUsageTabs(selection: $selectedTab, compact: true)
+                .frame(maxWidth: .infinity)
+            filterButton(
+                palette: palette,
+                hasActiveFilter: hasActiveFilter,
+                hostOptions: hostOptions,
+                providerOptions: providerOptions
+            )
+        }
+        .padding(.horizontal, AgentFlowSpace.u2)
+        .frame(minHeight: AgentFlowLayout.phoneHeaderHeight)
     }
 
     @ViewBuilder
@@ -269,6 +331,10 @@ public struct NaraUsageContentView: View {
     @Binding private var selectedHostId: String?
     @Binding private var selectedProvider: String?
     private let showsEmbeddedTabBar: Bool
+    private let hasShellConnectionBanner: Bool
+    private let onPair: (() -> Void)?
+    private let onReconnect: (() -> Void)?
+    private let onRetryConnection: (() -> Void)?
 
     @State private var expandedAccountIds: Set<String> = []
     @State private var cooldownUntil: Date?
@@ -281,7 +347,11 @@ public struct NaraUsageContentView: View {
         selectedRange: Binding<NaraUsageRange>,
         selectedHostId: Binding<String?>,
         selectedProvider: Binding<String?>,
-        showsEmbeddedTabBar: Bool = true
+        showsEmbeddedTabBar: Bool = true,
+        hasShellConnectionBanner: Bool = false,
+        onPair: (() -> Void)? = nil,
+        onReconnect: (() -> Void)? = nil,
+        onRetryConnection: (() -> Void)? = nil
     ) {
         self.store = store
         self.connection = connection
@@ -291,6 +361,10 @@ public struct NaraUsageContentView: View {
         self._selectedHostId = selectedHostId
         self._selectedProvider = selectedProvider
         self.showsEmbeddedTabBar = showsEmbeddedTabBar
+        self.hasShellConnectionBanner = hasShellConnectionBanner
+        self.onPair = onPair
+        self.onReconnect = onReconnect
+        self.onRetryConnection = onRetryConnection
     }
 
     public var body: some View {
@@ -298,38 +372,81 @@ public struct NaraUsageContentView: View {
         let activeHostId = connection?.state.activeProfile?.id
         let activeHostLabel = connection?.state.activeProfile?.label
         let hostMatchesFilter = selectedHostId == nil || selectedHostId == activeHostId
+        let isUnpaired = connection != nil && connection?.state.activeProfile == nil
+        let requiresRepair = !isUnpaired && connection?.state.requiresRepair == true
+        let canRefresh = isOnline && !isUnpaired && !requiresRepair && !state.isLoading
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             if showsEmbeddedTabBar {
                 NaraUsageTabs(selection: $selectedTab)
             }
-            if !isOnline {
+            if isUnpaired {
                 NaraNote(
-                    message: "연결이 끊겨서 마지막으로 받은 값을 보여 줘요.",
-                    reason: "연결되면 다시 잴 수 있어요.",
-                    tone: .offline
+                    message: "연결된 Nara가 없습니다",
+                    reason: "기기를 연결하면 사용량을 볼 수 있어요.",
+                    tone: .neutral,
+                    actionTitle: onPair != nil ? "기기 연결" : nil,
+                    actionIdentifier: "nara-usage-pair-button",
+                    onAction: onPair
                 )
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("nara-usage-unpaired-note")
+            } else if !hasShellConnectionBanner {
+                if requiresRepair {
+                    NaraNote(
+                        message: NaraCopy.connectionExpired,
+                        tone: .failed,
+                        actionTitle: onReconnect != nil ? NaraCopy.reconnect : nil,
+                        actionIdentifier: "nara-usage-reconnect-button",
+                        onAction: onReconnect
+                    )
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("nara-usage-connection-expired")
+                } else if !isOnline {
+                    let hasCachedOverview = state.overview != nil
+                    let retryAction: () -> Void = {
+                        onRetryConnection?()
+                        store.send(.load)
+                    }
+                    NaraNote(
+                        message: hasCachedOverview
+                            ? "연결이 끊겨서 마지막으로 받은 값을 보여 줘요."
+                            : "연결이 끊겨서 사용량을 불러오지 못했어요.",
+                        reason: hasCachedOverview
+                            ? "연결되면 다시 잴 수 있어요."
+                            : "연결을 확인한 뒤 다시 시도해 주세요.",
+                        tone: .offline,
+                        actionTitle: NaraCopy.retryAction,
+                        actionIdentifier: "usage-retry-button",
+                        onAction: retryAction
+                    )
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("nara-usage-offline-note")
+                }
             }
-            if state.overview == nil, state.isLoading {
+            if state.overview == nil, state.isLoading, !isUnpaired {
                 ProgressView()
                     .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg * 2)
             } else if state.overview == nil, let error = state.errorMessage {
-                NaraNote(
-                    message: "사용량을 불러오지 못했어요",
-                    reason: error,
-                    tone: .failed,
-                    actionTitle: NaraCopy.retryAction,
-                    actionIdentifier: "usage-retry-button",
-                    onAction: { store.send(.load) }
-                )
-            } else if let overview = state.overview {
+                if !isUnpaired && !requiresRepair && isOnline && !hasShellConnectionBanner {
+                    NaraNote(
+                        message: "사용량을 불러오지 못했어요",
+                        reason: error,
+                        tone: .failed,
+                        actionTitle: NaraCopy.retryAction,
+                        actionIdentifier: "usage-retry-button",
+                        onAction: { store.send(.load) }
+                    )
+                }
+            } else if let overview = state.overview, !isUnpaired {
+                let showRefreshError = state.errorMessage != nil && !requiresRepair && isOnline && !hasShellConnectionBanner
                 switch selectedTab {
                 case .limits:
                     limitsContent(
                         overview: overview,
                         hostLabel: activeHostLabel,
                         hostMatchesFilter: hostMatchesFilter,
-                        hasRefreshError: state.errorMessage != nil
+                        hasRefreshError: showRefreshError
                     )
                 case .cost:
                     metricsContent(
@@ -337,7 +454,7 @@ public struct NaraUsageContentView: View {
                         isTokens: false,
                         hostLabel: activeHostLabel,
                         hostMatchesFilter: hostMatchesFilter,
-                        hasRefreshError: state.errorMessage != nil
+                        hasRefreshError: showRefreshError
                     )
                 case .tokens:
                     metricsContent(
@@ -345,11 +462,11 @@ public struct NaraUsageContentView: View {
                         isTokens: true,
                         hostLabel: activeHostLabel,
                         hostMatchesFilter: hostMatchesFilter,
-                        hasRefreshError: state.errorMessage != nil
+                        hasRefreshError: showRefreshError
                     )
                 }
-                refreshRow(overview: overview, isLoading: state.isLoading)
-            } else {
+                refreshRow(overview: overview, isLoading: state.isLoading, canRefresh: canRefresh)
+            } else if !isUnpaired && !requiresRepair && isOnline && !hasShellConnectionBanner {
                 NaraNote(
                     message: "아직 확인된 사용량이 없어요",
                     reason: "연결된 컴퓨터에서 사용량 정보를 받으면 여기에 보여 줘요.",
@@ -825,6 +942,13 @@ public struct NaraUsageContentView: View {
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 }
+                if Dictionary(grouping: overview.providerSummaries, by: { $0.provider.lowercased() })
+                    .values.contains(where: { Set($0.map(\.accountId)).count > 1 }) {
+                    Text("계정별 토큰·비용 집계는 아직 서버에서 제공되지 않아요.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityIdentifier("nara-usage-account-breakdown-unavailable")
+                }
                 if !isTokens && overview.billedBySubscription {
                     Text("구독은 API 값으로 셈했어요.")
                         .font(AgentFlowFont.xxs)
@@ -857,14 +981,14 @@ public struct NaraUsageContentView: View {
         }
     }
 
-    private func refreshRow(overview: UsageOverview, isLoading: Bool) -> some View {
+    private func refreshRow(overview: UsageOverview, isLoading: Bool, canRefresh: Bool) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let visibleSummaries = overview.providerSummaries.filter { summary in
             selectedProvider == nil || summary.provider.lowercased() == selectedProvider
         }
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
             Button {
-                guard isOnline, !isLoading else { return }
+                guard canRefresh else { return }
                 let now = Date()
                 if let waitSeconds = NaraUsageCooldown.minimumRemainingSeconds(
                     summaries: visibleSummaries,
@@ -883,12 +1007,12 @@ public struct NaraUsageContentView: View {
                     } else {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
-                            .foregroundStyle(isOnline ? palette.fg2 : palette.fg4)
+                            .foregroundStyle(canRefresh ? palette.fg2 : palette.fg4)
                             .frame(width: AgentFlowComponentSize.iconLg, height: AgentFlowComponentSize.iconLg)
                     }
                     Text(isLoading ? "다시 재는 중" : "다시 재기")
                         .font(AgentFlowFont.ui.weight(.medium))
-                        .foregroundStyle(isOnline ? palette.fg : palette.fg4)
+                        .foregroundStyle(canRefresh ? palette.fg : palette.fg4)
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, AgentFlowSpace.u3)
@@ -899,7 +1023,7 @@ public struct NaraUsageContentView: View {
                 )
             }
             .buttonStyle(.plain)
-            .disabled(!isOnline || isLoading)
+            .disabled(!canRefresh)
             .accessibilityIdentifier("nara-usage-refresh")
 
             if let cooldownUntil {
@@ -948,19 +1072,49 @@ public struct UsageSheetHostView: View {
     private let store: UsageStore
     private let connection: ConnectionStore
     private let isOnline: Bool
+    private let onRetryConnection: (() -> Void)?
     @State private var presentsSheet = false
     @State private var pendingOpenBudgetSettings = false
+    @State private var pendingOpenPairing = false
 
     public init(
         router: AppRouter,
         store: UsageStore,
         connection: ConnectionStore,
-        isOnline: Bool
+        isOnline: Bool,
+        onRetryConnection: (() -> Void)? = nil
     ) {
         self.router = router
         self.store = store
         self.connection = connection
         self.isOnline = isOnline
+        self.onRetryConnection = onRetryConnection
+    }
+
+    private func openPairingAfterDismiss() {
+        pendingOpenBudgetSettings = false
+        pendingOpenPairing = true
+        presentsSheet = false
+        sheetCoordinator?.dismissSheet(id: Self.sheetId)
+        router.isUsagePresented = false
+    }
+
+    private func handleSheetDismiss() {
+        sheetCoordinator?.dismissSheet(id: Self.sheetId)
+        if router.isUsagePresented {
+            router.isUsagePresented = false
+        }
+        if pendingOpenPairing {
+            pendingOpenPairing = false
+            Task { @MainActor in
+                router.isPairingPresented = true
+            }
+        } else if pendingOpenBudgetSettings {
+            pendingOpenBudgetSettings = false
+            Task { @MainActor in
+                router.push(.usage)
+            }
+        }
     }
 
     public var body: some View {
@@ -970,6 +1124,7 @@ public struct UsageSheetHostView: View {
             .onChange(of: router.isUsagePresented, initial: true) { _, isOpen in
                 if isOpen {
                     pendingOpenBudgetSettings = false
+                    pendingOpenPairing = false
                     if let sheetCoordinator {
                         if sheetCoordinator.activeSheetId == Self.sheetId || sheetCoordinator.presentSheet(id: Self.sheetId) {
                             presentsSheet = true
@@ -987,30 +1142,24 @@ public struct UsageSheetHostView: View {
                 }
             }
             #if os(iOS)
-            .fullScreenCover(isPresented: $presentsSheet, onDismiss: {
-                sheetCoordinator?.dismissSheet(id: Self.sheetId)
-                if router.isUsagePresented {
-                    router.isUsagePresented = false
-                }
-                if pendingOpenBudgetSettings {
-                    pendingOpenBudgetSettings = false
-                    Task { @MainActor in
-                        router.push(.usage)
-                    }
-                }
-            }) {
+            .fullScreenCover(isPresented: $presentsSheet, onDismiss: handleSheetDismiss) {
                 NaraUsageSheetView(
                     store: store,
                     connection: connection,
                     isOnline: isOnline,
                     onOpenBudgetSettings: {
+                        pendingOpenPairing = false
                         pendingOpenBudgetSettings = true
                         presentsSheet = false
                         sheetCoordinator?.dismissSheet(id: Self.sheetId)
                         router.isUsagePresented = false
                     },
+                    onPair: openPairingAfterDismiss,
+                    onReconnect: openPairingAfterDismiss,
+                    onRetryConnection: onRetryConnection,
                     onClose: {
                         pendingOpenBudgetSettings = false
+                        pendingOpenPairing = false
                         presentsSheet = false
                         sheetCoordinator?.dismissSheet(id: Self.sheetId)
                         router.isUsagePresented = false
@@ -1018,30 +1167,24 @@ public struct UsageSheetHostView: View {
                 )
             }
             #else
-            .sheet(isPresented: $presentsSheet, onDismiss: {
-                sheetCoordinator?.dismissSheet(id: Self.sheetId)
-                if router.isUsagePresented {
-                    router.isUsagePresented = false
-                }
-                if pendingOpenBudgetSettings {
-                    pendingOpenBudgetSettings = false
-                    Task { @MainActor in
-                        router.push(.usage)
-                    }
-                }
-            }) {
+            .sheet(isPresented: $presentsSheet, onDismiss: handleSheetDismiss) {
                 NaraUsageSheetView(
                     store: store,
                     connection: connection,
                     isOnline: isOnline,
                     onOpenBudgetSettings: {
+                        pendingOpenPairing = false
                         pendingOpenBudgetSettings = true
                         presentsSheet = false
                         sheetCoordinator?.dismissSheet(id: Self.sheetId)
                         router.isUsagePresented = false
                     },
+                    onPair: openPairingAfterDismiss,
+                    onReconnect: openPairingAfterDismiss,
+                    onRetryConnection: onRetryConnection,
                     onClose: {
                         pendingOpenBudgetSettings = false
+                        pendingOpenPairing = false
                         presentsSheet = false
                         sheetCoordinator?.dismissSheet(id: Self.sheetId)
                         router.isUsagePresented = false

@@ -240,11 +240,21 @@ export function QaLocalSessionsPanel({ projectId, canMutate }: QaLocalSessionsPa
                   <div className="font-mono text-3xs text-muted-foreground">
                     {device.deviceId} · {device.state}
                   </div>
+                  {device.canBoot === false && device.bootBlockedReason && (
+                    <div
+                      data-testid={`qa-local-device-boot-blocked-${device.platform}-${device.deviceId}`}
+                      className="mt-0.5 text-3xs text-[var(--needs)]"
+                    >
+                      {device.bootBlockedReason}
+                    </div>
+                  )}
                 </div>
                 <span className="font-mono text-3xs text-muted-foreground">
-                  {device.canTouch && (device.platform !== "ios" || iosInputCap)
-                    ? "touch:ready"
-                    : `touch:blocked${device.touchBlockedReason ? ` (${device.touchBlockedReason})` : ""}`}
+                  {device.canBoot === false
+                    ? "boot:blocked"
+                    : device.canTouch && (device.platform !== "ios" || iosInputCap)
+                      ? "touch:ready"
+                      : `touch:blocked${device.touchBlockedReason ? ` (${device.touchBlockedReason})` : ""}`}
                 </span>
               </li>
             ))}
