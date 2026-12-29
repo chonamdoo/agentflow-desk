@@ -196,18 +196,11 @@ export function UsageSettings() {
     "nara-row nara-focus-inset inline-flex min-h-[var(--sz-control-lg)]! w-auto gap-[var(--s1u)] font-semibold text-[var(--fg2)]";
   return (
     <section className="min-w-0" data-testid="settings-usage">
-      <h2 className="text-ui font-semibold text-[var(--tile-fg)]">
-        {t("settings.usage.subscription")}
-      </h2>
       <Link to="/reports" className={linkClass}>
         {t("subscriptions.reports")}
         <ChevronRight aria-hidden="true" className="size-[var(--sz-icon-md)]" />
       </Link>
       <SubscriptionUsage />
-      <Link to="/reports" hash="usage-budgets" className={linkClass}>
-        {t("settings.usage.budget")}
-        <ChevronRight aria-hidden="true" className="size-[var(--sz-icon-md)]" />
-      </Link>
     </section>
   );
 }

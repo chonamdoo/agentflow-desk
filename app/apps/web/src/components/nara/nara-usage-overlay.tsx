@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   ArrowLeft,
   BarChart3,
-  Bell,
   Check,
   ChevronDown,
   ChevronRight,
@@ -827,7 +826,9 @@ export function NaraUsageOverlay({
       aria-label={lang === "ko" ? "사용량 보기" : "Usage view"}
       className={cn(
         "flex gap-1 rounded-[var(--r-md)] p-1",
-        isMobile ? "h-[52px] w-full items-center rounded-[var(--r-pill)] bg-[var(--lift)]" : "shrink-0 bg-[var(--sunk)]",
+        isMobile
+          ? "h-[52px] w-full items-center rounded-[var(--r-pill)] bg-[var(--lift)]"
+          : "shrink-0 bg-[var(--sunk)]",
       )}
     >
       <button
@@ -1265,10 +1266,7 @@ export function NaraUsageOverlay({
         )}
       >
         <header
-          className={cn(
-            "flex shrink-0 items-center gap-1 px-2",
-            isMobile ? "h-12 pb-0" : "pb-3",
-          )}
+          className={cn("flex shrink-0 items-center gap-1 px-2", isMobile ? "h-12 pb-0" : "pb-3")}
         >
           {isMobile && (
             <button
@@ -1416,30 +1414,17 @@ export function NaraUsageOverlay({
               </button>
             )}
             {onNavigate && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => onNavigate("/reports")}
-                  className="nara-focus-inset flex min-h-11 w-full items-center gap-3 rounded-[var(--r-md)] px-2 text-left text-[length:var(--t-body)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)] max-md:min-h-12"
-                >
-                  <BarChart3 className="size-5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
-                  <span className="min-w-0 flex-1">
-                    {lang === "ko" ? "어디에 썼나요" : "Breakdown"}
-                  </span>
-                  <ChevronRight className="size-4 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigate("/settings/usage")}
-                  className="nara-focus-inset flex min-h-11 w-full items-center gap-3 rounded-[var(--r-md)] px-2 text-left text-[length:var(--t-body)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)] max-md:min-h-12"
-                >
-                  <Bell className="size-5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
-                  <span className="min-w-0 flex-1">
-                    {lang === "ko" ? "한도와 경고" : "Limits & alerts"}
-                  </span>
-                  <ChevronRight className="size-4 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={() => onNavigate("/reports")}
+                className="nara-focus-inset flex min-h-11 w-full items-center gap-3 rounded-[var(--r-md)] px-2 text-left text-[length:var(--t-body)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)] max-md:min-h-12"
+              >
+                <BarChart3 className="size-5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+                <span className="min-w-0 flex-1">
+                  {lang === "ko" ? "어디에 썼나요" : "Breakdown"}
+                </span>
+                <ChevronRight className="size-4 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
+              </button>
             )}
           </div>
         </div>

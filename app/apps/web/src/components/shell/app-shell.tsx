@@ -1,6 +1,13 @@
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { PanelRight } from "lucide-react";
-import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useNow } from "@/components/factory-view/hooks";
 import {
@@ -145,6 +152,67 @@ function Workspace() {
   const { session: pmSession, starterProject: pmProject } = usePmWorkspace(pmProjectId);
   const sessionId = params.sessionId ?? (pmProjectId ? pmSession?.id : undefined);
   const isSettingsRoute = pathname === "/settings" || pathname.startsWith("/settings/");
+  const isSettingsRouteRef = useRef(isSettingsRoute);
+  isSettingsRouteRef.current = isSettingsRoute;
+  const lastWorkspaceFocusRef = useRef<{
+    el: HTMLElement | null;
+    id: string | null;
+    testId: string | null;
+    href: string | null;
+  } | null>(null);
+  const settingsOpenerRef = useRef<{
+    el: HTMLElement | null;
+    id: string | null;
+    testId: string | null;
+    href: string | null;
+  } | null>(null);
+  const wasSettingsRouteRef = useRef(isSettingsRoute);
+  useLayoutEffect(() => {
+    const wasSettings = wasSettingsRouteRef.current;
+    wasSettingsRouteRef.current = isSettingsRoute;
+    if (!wasSettings && isSettingsRoute) {
+      settingsOpenerRef.current = lastWorkspaceFocusRef.current;
+      return;
+    }
+    if (!wasSettings || isSettingsRoute) return;
+    const opener = settingsOpenerRef.current;
+    settingsOpenerRef.current = null;
+    if (!opener) return;
+    if (opener.el?.isConnected) {
+      opener.el.focus({ preventScroll: true });
+      return;
+    }
+    const selector = opener.id
+      ? `#${CSS.escape(opener.id)}`
+      : opener.testId
+        ? `[data-testid="${opener.testId.replaceAll('"', '\\"')}"]`
+        : opener.href
+          ? `a[href="${opener.href.replaceAll('"', '\\"')}"]`
+          : null;
+    if (!selector) return;
+    let cancelled = false;
+    const restore = () => {
+      if (cancelled) return true;
+      const target = document.querySelector<HTMLElement>(selector);
+      if (target) {
+        target.focus({ preventScroll: true });
+        return true;
+      }
+      return false;
+    };
+    if (!restore()) {
+      queueMicrotask(() => {
+        if (!restore()) {
+          requestAnimationFrame(() => {
+            restore();
+          });
+        }
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [isSettingsRoute]);
   const isAuditedCleanRoute = isAuditedCleanShellPath(pathname);
   const currentSession = useSession(sessionId);
   const shellChrome = useShellChromeMode(currentSession);
@@ -225,7 +293,28 @@ function Workspace() {
     (node: HTMLDivElement | null) => {
       if (!node) return;
       const releaseFold = bindResponsiveFold(node);
+      const recordTarget = (raw: EventTarget | null) => {
+        if (isSettingsRouteRef.current || !(raw instanceof HTMLElement)) return;
+        if (raw === document.body || raw === document.documentElement) return;
+        if (raw.closest('[data-testid="settings-shell"]')) return;
+        const interactive =
+          raw.closest<HTMLElement>(
+            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ) ?? raw;
+        lastWorkspaceFocusRef.current = {
+          el: interactive,
+          id: interactive.id || null,
+          testId: interactive.getAttribute("data-testid"),
+          href: interactive.getAttribute("href"),
+        };
+      };
+      const onFocusIn = (event: FocusEvent) => recordTarget(event.target);
+      const onPointerDown = (event: PointerEvent) => recordTarget(event.target);
+      document.addEventListener("focusin", onFocusIn, true);
+      document.addEventListener("pointerdown", onPointerDown, true);
       return () => {
+        document.removeEventListener("focusin", onFocusIn, true);
+        document.removeEventListener("pointerdown", onPointerDown, true);
         releaseFold?.();
         layout.setShellSessionId(null);
       };
@@ -234,7 +323,7 @@ function Workspace() {
   );
   useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();
-  const inlineSidebar = !viewport.drawerNav && !isSettingsRoute;
+  const inlineSidebar = !viewport.drawerNav;
   const collapsed = viewport.railNav || layout.sidebarCollapsed;
   const sidebarWidth = resolveSidebarWidth(layout.sidebarWidth, viewportWidth);
   const rightPanelLayout = resolveRightPanelLayout({
@@ -304,7 +393,12 @@ function Workspace() {
       className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--fg)]"
     >
       {inlineSidebar ? (
-        <div key="shell-sidebar" className="flex shrink-0">
+        <div
+          key="shell-sidebar"
+          className="flex shrink-0"
+          inert={isSettingsRoute || undefined}
+          aria-hidden={isSettingsRoute || undefined}
+        >
           {collapsed ? (
             <SidebarRail onExpand={viewport.railNav ? () => setNavOpen(true) : undefined} />
           ) : (
@@ -320,7 +414,7 @@ function Workspace() {
           direction={1}
           onResize={layout.setSidebarWidth}
           onReset={() => layout.setSidebarWidth(null)}
-          className="-ml-[var(--shell-stroke)]"
+          className={cn("-ml-[var(--shell-stroke)]", isSettingsRoute && "pointer-events-none")}
         />
       ) : (
         <div key="shell-sidebar-divider" className="w-px shrink-0" />
@@ -359,18 +453,24 @@ function Workspace() {
               isAuditedCleanRoute ? null : (
               <AmbientTopBar key="shell-top-bar" />
             )}
-            <HostDisconnectBanner />
-            <HostModeBanner />
-            <HostResourcesBar
-              rightOverviewVisible={rightOverviewVisible}
-              inlineDockOpen={inlineDockOpen}
-              sessionId={panel}
-              currentProjectId={activeHostProjectId}
-              hasWorkbench={hasWorkbench}
-            />
-            <UpdateBanner />
-            <AfHoldBanner globalOnly />
-            <AfUnregisteredScopesBanner />
+            <div
+              className="contents"
+              inert={isSettingsRoute || undefined}
+              aria-hidden={isSettingsRoute || undefined}
+            >
+              <HostDisconnectBanner />
+              <HostModeBanner />
+              <HostResourcesBar
+                rightOverviewVisible={rightOverviewVisible}
+                inlineDockOpen={inlineDockOpen}
+                sessionId={panel}
+                currentProjectId={activeHostProjectId}
+                hasWorkbench={hasWorkbench}
+              />
+              <UpdateBanner />
+              <AfHoldBanner globalOnly />
+              <AfUnregisteredScopesBanner />
+            </div>
             <div
               key="shell-outlet"
               data-nara-stack-host={
