@@ -146,6 +146,7 @@ export const enPages = {
   "turnRail.rangeText": "{start}–{end} · {rep}",
   "turnRail.rangeAria": "Turns {start} to {end} of {total}",
   "turnRail.mobileOpen": "Open turn jump list ({index} of {total})",
+  "turnRail.mobileLabel": "Jump",
   "turnRail.close": "Close turn jump list",
   "turnRail.filterBookmarked": "Bookmarked only",
   "turnRail.filterEmpty": "No bookmarked turns yet.",

@@ -1,4 +1,4 @@
-import { Bookmark, ChevronLeft, ListOrdered, X } from "lucide-react";
+import { Bookmark, ChevronDown, ChevronLeft, List, X } from "lucide-react";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
@@ -966,10 +966,19 @@ function TurnJumpRailInner({
             aria-controls={drawerId}
             onClick={() => setMobileOpen((prev) => !prev)}
           >
-            <ListOrdered className="size-4" aria-hidden="true" />
-            <span className="tabular-nums">
-              {activeValueIndex + 1}/{items.length}
+            <List className="size-4 shrink-0" aria-hidden="true" />
+            <span>{t("turnRail.mobileLabel")}</span>
+            <span className="turn-rail-mobile-trigger-count tabular-nums">
+              {activeValueIndex + 1} / {items.length}
             </span>
+            <ChevronDown
+              className={
+                mobileOpen
+                  ? "turn-rail-mobile-trigger-chevron rotate-180"
+                  : "turn-rail-mobile-trigger-chevron"
+              }
+              aria-hidden="true"
+            />
           </button>
           {mobileOpen &&
             typeof document !== "undefined" &&
