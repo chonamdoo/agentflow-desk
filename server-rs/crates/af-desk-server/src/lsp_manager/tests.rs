@@ -2190,7 +2190,7 @@ async fn routes_block_mobile_readonly_boot_hold_estop_and_non_lsp_prefix() {
     };
     let decision = crate::auth::authorize_request_with_verifiers_and_mode(
         &parts,
-        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
         &auth_cfg,
         false,
         crate::auth::AuthVerifiers {

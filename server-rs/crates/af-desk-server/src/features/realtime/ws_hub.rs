@@ -157,7 +157,7 @@ pub async fn serve_socket(
 ) {
     match path.as_str() {
         "/ws" => {
-            run_main_ws(ws, db, realtime, server_version, socket).await;
+            run_main_ws(ws, db, realtime, server_version, socket, None).await;
         }
         "/ws/pty" => {
             super::pty_session::run_pty_ws(ws, db, realtime, raw_query, socket.data_dir).await
@@ -168,6 +168,19 @@ pub async fn serve_socket(
     }
 }
 
+pub(crate) async fn serve_main_ws_io<S>(
+    ws: &mut WebSocketStream<S>,
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    server_version: String,
+    socket: SocketContext,
+    initial_from_seq: Option<i64>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    run_main_ws(ws, db, realtime, server_version, socket, initial_from_seq).await;
+}
+
 struct DrainWsContext<'a> {
     db: &'a Arc<DeskDb>,
     data_dir: Option<&'a PathBuf>,
@@ -176,14 +189,17 @@ struct DrainWsContext<'a> {
     viewer: crate::mobile_project_scope::WsEventViewer,
 }
 
-async fn drain_ws_events_to_head(
-    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+async fn drain_ws_events_to_head<S>(
+    ws: &mut WebSocketStream<S>,
     ctx: &DrainWsContext<'_>,
     cursor_seq: &mut i64,
     progress_gate: &mut TerminalProgressGate,
     is_replay: bool,
     window_hint: Option<(i64, Option<i64>)>,
-) -> Result<(), ()> {
+) -> Result<(), ()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
     let (target, min_seq) = if let Some((hint_target, hint_min)) = window_hint
         && hint_target >= *cursor_seq
     {
@@ -372,13 +388,16 @@ async fn drain_ws_events_to_head(
     Ok(())
 }
 
-async fn run_main_ws(
-    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+async fn run_main_ws<S>(
+    ws: &mut WebSocketStream<S>,
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
     server_version: String,
     socket: SocketContext,
-) {
+    initial_from_seq: Option<i64>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
     let SocketContext {
         data_dir,
         mut personal,
@@ -431,6 +450,23 @@ async fn run_main_ws(
         project_scope: &project_scope,
         viewer,
     };
+
+    if let Some(from_seq) = initial_from_seq {
+        cursor_seq = from_seq.max(0);
+        if drain_ws_events_to_head(
+            ws,
+            &drain_ctx,
+            &mut cursor_seq,
+            &mut progress_gate,
+            true,
+            None,
+        )
+        .await
+        .is_err()
+        {
+            return;
+        }
+    }
 
     loop {
         tokio::select! {

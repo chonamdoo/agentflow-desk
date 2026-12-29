@@ -89,6 +89,7 @@ pub struct AfHttpContext<'a> {
     pub db: &'a Arc<DeskDb>,
     pub actor: &'a str,
     pub bearer_token: Option<&'a str>,
+    pub recall_scope_override: Option<crate::recall_scope::RecallProjectScope>,
     pub data_dir: &'a Path,
     pub version: &'a str,
     pub install_token: &'a str,
@@ -148,11 +149,14 @@ impl<'a> AfHttpContext<'a> {
             host_mode: self.host_state.current_mode(),
             raw_query: self.raw_query,
             capability_probe: ProbeCtx::default(),
-            recall_scope: crate::approved_recall::recall_scope_for_bearer(
-                self.actor,
-                self.bearer_token,
-                |token| self.mobile_tokens.verify_cds_token(token),
-            ),
+            recall_scope: match self.recall_scope_override.clone() {
+                Some(scope) => Ok(scope),
+                None => crate::approved_recall::recall_scope_for_bearer(
+                    self.actor,
+                    self.bearer_token,
+                    |token| self.mobile_tokens.verify_cds_token(token),
+                ),
+            },
             subagent_control: None,
             work_tasks: None,
         }

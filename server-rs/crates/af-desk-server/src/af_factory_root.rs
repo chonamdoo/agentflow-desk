@@ -40,6 +40,7 @@ pub use af_desk_sessions::decision_metrics;
 pub use af_desk_sessions::direct_api;
 pub use af_desk_sessions::disk_guard;
 pub use af_desk_sessions::durable_json;
+pub use af_desk_sessions::encrypted_remote_ingress;
 pub use af_desk_sessions::event_hub;
 pub mod factory;
 pub use af_desk_sessions::fair_limits;

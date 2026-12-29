@@ -378,6 +378,7 @@ pub enum RemoteErrorCode {
     StaleGeneration,
     RekeyRequired,
     DeviceRevoked,
+    SessionClosed,
     HostQuarantined,
     HostBootHold,
     RateLimited,

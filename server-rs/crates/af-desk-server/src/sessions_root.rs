@@ -14,6 +14,7 @@ pub mod approved_recall;
 pub use af_desk_providers::artifact_security;
 pub use af_desk_providers::auth;
 pub use af_desk_providers::automation_scope;
+pub use af_desk_providers::encrypted_remote_ingress;
 pub mod batch1_context;
 pub use af_desk_providers::body_limit;
 pub use af_desk_providers::boot_hold;

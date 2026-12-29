@@ -1471,6 +1471,12 @@ impl<'a> Batch2RequestContext<'a> {
             db: self.db,
             actor: self.actor,
             bearer_token: self.bearer_token,
+            recall_scope_override: match self.ingress_mode {
+                crate::auth::IngressMode::EncryptedRemote { session } => {
+                    Some(session.recall_project_scope())
+                }
+                _ => None,
+            },
             data_dir: self.data_dir,
             version: self.version,
             install_token: self.install_token,
@@ -1513,7 +1519,8 @@ impl<'a> Batch2RequestContext<'a> {
             host_mode: self.host_state.current_mode(),
             raw_query: self.raw_query,
             capability_probe: crate::capability::ProbeCtx::default(),
-            recall_scope: crate::approved_recall::recall_scope_for_bearer(
+            recall_scope: crate::mobile_project_guard::ingress_session_scope(
+                self.ingress_mode,
                 self.actor,
                 self.bearer_token,
                 |token| self.state.verify_cds_token(token),

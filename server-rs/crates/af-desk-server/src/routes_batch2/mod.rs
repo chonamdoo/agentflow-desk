@@ -74,6 +74,12 @@ impl<'a> Batch2Context<'a> {
             db: self.db,
             actor: self.actor,
             bearer_token: self.bearer_token,
+            recall_scope_override: match self.ingress_mode {
+                crate::auth::IngressMode::EncryptedRemote { session } => {
+                    Some(session.recall_project_scope())
+                }
+                _ => None,
+            },
             data_dir: self.data_dir,
             version: self.version,
             install_token: self.install_token,

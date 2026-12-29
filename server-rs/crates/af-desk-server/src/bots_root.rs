@@ -13,6 +13,7 @@ pub use af_desk_factory::agy_sandbox_support;
 pub use af_desk_factory::approved_recall;
 pub use af_desk_factory::artifact_security;
 pub use af_desk_factory::auth;
+pub use af_desk_factory::encrypted_remote_ingress;
 pub mod automation_engine;
 pub use af_desk_factory::automation_scope;
 pub mod automations_catalog;
