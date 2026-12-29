@@ -276,6 +276,7 @@ export function LiveSurfaceMirrorPanel({
   const imgRef = useRef<HTMLImageElement | null>(null);
   const menuRef = useRef<HTMLFieldSetElement | null>(null);
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const expandBtnRef = useRef<HTMLButtonElement | null>(null);
   const switchBtnRef = useRef<HTMLButtonElement | null>(null);
   const currentSurfaceIdRef = useRef(activeSurface.surfaceId);
   currentSurfaceIdRef.current = activeSurface.surfaceId;
@@ -494,12 +495,15 @@ export function LiveSurfaceMirrorPanel({
     powerOffError ?? (suppressDuplicateConnectionError ? null : snapshot.lastErrorMessage);
 
   const isFullscreen = mode === "fullscreen";
+  const isDesktopExpanded = !isFullscreen && expanded;
   const showSwitcher = surfaces.length > 1;
   const panelClassName = cn(
     "relative flex min-h-0 flex-col overflow-hidden bg-[var(--bg)] text-[var(--fg)]",
     isFullscreen
       ? "fixed inset-0 z-50 h-dvh w-screen pt-[env(safe-area-inset-top)]"
-      : "h-full w-full min-w-0 border-l border-[var(--line)] bg-[var(--s1)]",
+      : isDesktopExpanded
+        ? "h-full w-full min-w-0 border-t border-[var(--line)] bg-[var(--s1)]"
+        : "h-full w-full min-w-0 border-l border-[var(--line)] bg-[var(--s1)]",
   );
   const processEscapeKey = (
     event: Pick<KeyboardEvent, "preventDefault" | "stopPropagation" | "isComposing" | "keyCode">,
@@ -528,6 +532,15 @@ export function LiveSurfaceMirrorPanel({
       event.stopPropagation();
       setTextBarOpen(false);
       setTextNotice(null);
+      return;
+    }
+    if (canToggleExpand && expanded && onToggleExpand) {
+      event.preventDefault();
+      event.stopPropagation();
+      onToggleExpand();
+      requestAnimationFrame(() => {
+        expandBtnRef.current?.focus({ preventScroll: true });
+      });
       return;
     }
     event.preventDefault();
@@ -1034,6 +1047,7 @@ export function LiveSurfaceMirrorPanel({
           )}
           {canToggleExpand && (
             <Button
+              ref={expandBtnRef}
               type="button"
               variant="ghost"
               size="icon"
@@ -1101,7 +1115,9 @@ export function LiveSurfaceMirrorPanel({
             className={cn(
               "nara-mirror-menu absolute z-50 max-h-[calc(100%-112px)] w-[min(248px,calc(100%-24px))] overflow-y-auto rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--card)] p-1.5 shadow-[var(--lift-2)]",
               menuOpenedFrom === "switch" && menuMode === "switch"
-                ? "left-2 top-[52px]"
+                ? isFullscreen
+                  ? "left-2 top-[calc(env(safe-area-inset-top)+52px)]"
+                  : "left-2 top-[52px]"
                 : isFullscreen
                   ? "bottom-[calc(env(safe-area-inset-bottom)+56px)] right-3"
                   : "bottom-[56px] right-2",
@@ -1135,9 +1151,7 @@ export function LiveSurfaceMirrorPanel({
                   className="nara-focus-inset flex min-h-11 w-full items-center gap-2.5 rounded-[var(--r-md)] px-3 text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)]"
                 >
                   <RefreshCw className="size-4 shrink-0 text-[var(--fg2)]" aria-hidden="true" />
-                  <span className="min-w-0 flex-1 truncate">
-                    {effectiveKind === "chrome" ? "페이지 새로고침" : "스트림 새로고침"}
-                  </span>
+                  <span className="min-w-0 flex-1 truncate">스트림 새로고침</span>
                 </button>
                 {!readOnly && !disconnected && !sensitiveRedacted && !deviceLocked && rotateSupported && (
                   <button
@@ -1983,7 +1997,7 @@ export function LiveSurfaceMirrorHost({
 
   return (
     <>
-      {mode === "docked" && onResize && (
+      {mode === "docked" && !expanded && onResize && (
         <ResizeHandle
           key="live-surface-resize-handle"
           testId="live-surface-resize-handle"
@@ -2000,8 +2014,15 @@ export function LiveSurfaceMirrorHost({
       <div
         key="live-surface-panel-slot"
         data-testid="live-surface-dock-slot"
-        className={mode === "fullscreen" ? "contents" : "flex h-full min-h-0 shrink-0"}
-        style={mode === "fullscreen" ? undefined : { width: resolvedWidth }}
+        data-expanded={mode === "docked" && expanded ? "true" : undefined}
+        className={
+          mode === "fullscreen"
+            ? "contents"
+            : expanded
+              ? "absolute inset-x-0 bottom-0 top-[52px] z-40 flex min-h-0"
+              : "flex h-full min-h-0 shrink-0"
+        }
+        style={mode === "fullscreen" || expanded ? undefined : { width: resolvedWidth }}
       >
         {panel}
       </div>

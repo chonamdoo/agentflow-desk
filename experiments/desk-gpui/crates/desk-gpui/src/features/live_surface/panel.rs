@@ -40,6 +40,12 @@ const SWIPE_DURATION_MS: u32 = 250;
 pub type PanelOpenHandler = Arc<dyn Fn() + Send + Sync>;
 pub type PanelCloseHandler = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingMirrorAction {
+    Key(LiveSurfaceKey),
+    OpenTextInput,
+}
+
 const DEVICE_TEXT_HINT: &str = "기기에 보낼 텍스트";
 const DEVICE_TEXT_HINT_EN: &str = "Text to send to the device";
 
@@ -79,6 +85,7 @@ pub struct LiveSurfacePanel {
     menu_open: bool,
     switch_menu_open: bool,
     text_field_open: bool,
+    pending_control_action: Option<PendingMirrorAction>,
     drag_start: Option<LiveSurfaceNormalizedPoint>,
 }
 
@@ -118,6 +125,7 @@ impl LiveSurfacePanel {
             menu_open: false,
             switch_menu_open: false,
             text_field_open: false,
+            pending_control_action: None,
             drag_start: None,
         }
     }
@@ -224,6 +232,7 @@ impl LiveSurfacePanel {
         self.menu_open = false;
         self.switch_menu_open = false;
         self.text_field_open = false;
+        self.pending_control_action = None;
         self.state.text_notice = None;
         self.text_field
             .update(cx, |field, cx| field.set_text("", cx));
@@ -295,6 +304,7 @@ impl LiveSurfacePanel {
 
     fn clear_device_input_and_confirm(&mut self, cx: &mut Context<Self>) {
         self.text_field_open = false;
+        self.pending_control_action = None;
         self.drag_start = None;
         self.state.text_notice = None;
         self.state.cancel_delete_confirmation();
@@ -675,10 +685,38 @@ impl LiveSurfacePanel {
                 ) {
                     self.reconnect_attempts = 0;
                 }
+                let is_control_changed = matches!(
+                    msg,
+                    desk_protocol::live_surface::LiveSurfaceServerMessage::ControlChanged(_)
+                );
                 let effect = self.state.apply_server_event(msg);
                 if effect.discard_frame {
                     self.clear_frame(cx);
                     self.clear_device_input_and_confirm(cx);
+                }
+                if is_control_changed {
+                    if self.state.holds_local_control_lease {
+                        if let Some(pending) = self.pending_control_action.take() {
+                            match pending {
+                                PendingMirrorAction::Key(key) => {
+                                    let input_id = self.next_input_id("key");
+                                    if let Some(input) = self.state.build_key_input(key, input_id)
+                                        && let Some(stream) = &self.stream
+                                    {
+                                        let _ = stream.send_input(input);
+                                    }
+                                }
+                                PendingMirrorAction::OpenTextInput => {
+                                    if self.state.actions.unicode_text {
+                                        self.text_field_open = true;
+                                        self.state.text_notice = None;
+                                    }
+                                }
+                            }
+                        }
+                    } else if !self.state.pending_claim_request {
+                        self.pending_control_action = None;
+                    }
                 }
                 if effect.disconnect {
                     self.connect_abort = None;
@@ -912,6 +950,7 @@ impl LiveSurfacePanel {
             let epoch = self.state.control_epoch;
             self.state.holds_local_control_lease = false;
             self.state.pending_claim_request = false;
+            self.pending_control_action = None;
             if let Some(stream) = &self.stream {
                 let _ = stream.release_control(epoch);
             }
@@ -1034,6 +1073,13 @@ impl LiveSurfacePanel {
     }
 
     fn send_key(&mut self, key: LiveSurfaceKey, cx: &mut Context<Self>) {
+        if !self.state.can_send_input() {
+            if self.state.can_claim_control() {
+                self.pending_control_action = Some(PendingMirrorAction::Key(key));
+                self.claim_control_if_needed(cx);
+            }
+            return;
+        }
         let input_id = self.next_input_id("key");
         if let Some(input) = self.state.build_key_input(key, input_id)
             && let Some(stream) = &self.stream
@@ -1041,6 +1087,21 @@ impl LiveSurfacePanel {
             let _ = stream.send_input(input);
         }
         cx.notify();
+    }
+
+    fn claim_control_if_needed(&mut self, cx: &mut Context<Self>) {
+        if self.state.holds_local_control_lease || self.state.pending_claim_request {
+            return;
+        }
+        if self.state.can_claim_control() {
+            let req_id = self.next_input_id("ctrl");
+            let expected = Some(self.state.control_epoch);
+            self.state.pending_claim_request = true;
+            if let Some(stream) = &self.stream {
+                let _ = stream.claim_control(&req_id, expected);
+            }
+            cx.notify();
+        }
     }
 
     fn send_text_from_field(&mut self, cx: &mut Context<Self>) {
@@ -1599,26 +1660,22 @@ impl LiveSurfacePanel {
             .gap(px(space::S1U))
             .when(show_back, |row| {
                 row.child(
-                    icon_button("live-surface-key-back", IconName::ArrowLeft, palette)
-                        .when(!can_keys, |el| el.opacity(opacity::DISABLED))
-                        .when(can_keys, |el| {
-                            el.on_click(cx.listener(|this, _, _, cx| {
-                                this.menu_open = false;
-                                this.send_key(LiveSurfaceKey::Back, cx);
-                            }))
+                    icon_button("live-surface-key-back", IconName::ArrowLeft, palette).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.menu_open = false;
+                            this.send_key(LiveSurfaceKey::Back, cx);
                         }),
+                    ),
                 )
             })
             .when(show_home, |row| {
                 row.child(
-                    icon_button("live-surface-key-home", IconName::Home, palette)
-                        .when(!can_keys, |el| el.opacity(opacity::DISABLED))
-                        .when(can_keys, |el| {
-                            el.on_click(cx.listener(|this, _, _, cx| {
-                                this.menu_open = false;
-                                this.send_key(LiveSurfaceKey::Home, cx);
-                            }))
+                    icon_button("live-surface-key-home", IconName::Home, palette).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.menu_open = false;
+                            this.send_key(LiveSurfaceKey::Home, cx);
                         }),
+                    ),
                 )
             })
             .when(has_nav_group && has_tool_group, |row| {
@@ -1636,9 +1693,17 @@ impl LiveSurfacePanel {
                         .when(self.text_field_open, |el| el.bg(rgba(palette.sel)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.menu_open = false;
-                            this.text_field_open = !this.text_field_open;
-                            if !this.text_field_open {
+                            if this.text_field_open {
+                                this.text_field_open = false;
+                                this.pending_control_action = None;
                                 this.state.text_notice = None;
+                            } else if this.state.can_send_input() {
+                                this.text_field_open = true;
+                                this.state.text_notice = None;
+                            } else if this.state.can_claim_control() {
+                                this.pending_control_action =
+                                    Some(PendingMirrorAction::OpenTextInput);
+                                this.claim_control_if_needed(cx);
                             }
                             cx.notify();
                         })),
@@ -1727,11 +1792,7 @@ impl LiveSurfacePanel {
             menu = menu.child(
                 menu_action_row(
                     "live-surface-reconnect",
-                    if self.state.kind == desk_protocol::live_surface::LiveSurfaceKind::Chrome {
-                        lang.text("페이지 새로고침", "Refresh page")
-                    } else {
-                        lang.text("스트림 새로고침", "Refresh stream")
-                    },
+                    lang.text("스트림 새로고침", "Refresh stream"),
                     None,
                     true,
                     false,

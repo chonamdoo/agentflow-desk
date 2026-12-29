@@ -1911,4 +1911,98 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
       }),
     ).toMatchObject({ rightOpen: false, rightSheetOpen: false });
   });
+
+  it("handles R1 fixes: desktop expand Escape restores before close, Chrome reload label, and fullscreen switcher safe-area", () => {
+    const chrome = makeSurface({
+      surfaceId: "surf-chrome-r1",
+      kind: "chrome",
+      displayName: "Chrome",
+    });
+    const android = makeSurface({
+      surfaceId: "surf-and-r1",
+      kind: "android",
+      displayName: "Pixel 10",
+    });
+    const onClose = vi.fn();
+    const onToggleExpand = vi.fn();
+    const snapshot = {
+      surfaceId: chrome.surfaceId,
+      kind: "chrome" as const,
+      state: "live" as const,
+      generation: 1,
+      controlEpoch: 2,
+      controlOwner: "user" as const,
+      controlOwnerLabel: "You",
+      canControl: true,
+      holdsLocalControlLease: true,
+      actions: chrome.actions,
+      geometry: chrome.geometry ?? null,
+      frameUrl: null,
+      frameHeader: null,
+      lastFrameAt: null,
+      reasonCode: null,
+      message: null,
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      lastTextAck: null,
+      connected: true,
+    };
+
+    const { rerender } = render(
+      <LiveSurfaceMirrorPanel
+        mode="docked"
+        expanded
+        canExpand
+        onToggleExpand={onToggleExpand}
+        surfaces={[chrome, android]}
+        activeSurface={chrome}
+        snapshot={snapshot}
+        readOnly={false}
+        onClose={onClose}
+        onSelectSurface={() => {}}
+        onClaimControl={() => {}}
+        onReleaseControl={() => {}}
+        onTap={() => {}}
+        onSwipe={() => {}}
+        onScroll={() => {}}
+        onKey={() => {}}
+        onSendText={() => null}
+        onReconnect={() => {}}
+      />,
+    );
+
+    const panel = screen.getByTestId("live-surface-panel");
+    expect(panel.className).not.toContain("fixed inset-0");
+    fireEvent.click(screen.getByTestId("live-surface-more"));
+    expect(screen.getByTestId("live-surface-reload").textContent).toContain("스트림 새로고침");
+    fireEvent.keyDown(panel, { key: "Escape" });
+    fireEvent.keyDown(panel, { key: "Escape" });
+    expect(onToggleExpand).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+
+    rerender(
+      <LiveSurfaceMirrorPanel
+        mode="fullscreen"
+        surfaces={[chrome, android]}
+        activeSurface={chrome}
+        snapshot={snapshot}
+        readOnly={false}
+        onClose={onClose}
+        onSelectSurface={() => {}}
+        onClaimControl={() => {}}
+        onReleaseControl={() => {}}
+        onTap={() => {}}
+        onSwipe={() => {}}
+        onScroll={() => {}}
+        onKey={() => {}}
+        onSendText={() => null}
+        onReconnect={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("live-surface-switcher"));
+    expect(screen.getByTestId("live-surface-options-menu").className).toContain(
+      "env(safe-area-inset-top)+52px",
+    );
+  });
 });

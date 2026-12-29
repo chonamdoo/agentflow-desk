@@ -117,8 +117,14 @@ public final class LiveSurfaceMirrorViewModel {
     private var activeClient: (any LiveSurfaceClientProtocol)?
     private var inputCounter: UInt64 = 0
     private var droppedSinceLastAck: UInt64 = 0
+    private enum PendingControlAction: Equatable {
+        case key(LiveSurfaceKey)
+        case openTextInput
+    }
+
     private var pendingControlClaimId: String?
     private var pendingControlClaimPrevEpoch: UInt64?
+    private var pendingControlAction: PendingControlAction?
     private var localControlEpoch: UInt64?
     private var pausedForBackground = false
 
@@ -464,7 +470,7 @@ public final class LiveSurfaceMirrorViewModel {
     }
 
     public var canCaptureCurrentFrame: Bool {
-        guard let surface = activeSurface, latestFrameData != nil, !isInputLocked else { return false }
+        guard !isReadonly, let surface = activeSurface, latestFrameData != nil, !isInputLocked else { return false }
         return surface.state == .live
     }
 
@@ -496,6 +502,7 @@ public final class LiveSurfaceMirrorViewModel {
         holdsLocalControlLease = false
         pendingControlClaimId = nil
         pendingControlClaimPrevEpoch = nil
+        pendingControlAction = nil
         localControlEpoch = nil
     }
 
@@ -1436,6 +1443,7 @@ public final class LiveSurfaceMirrorViewModel {
         case .controlChanged(let surfaceId, let epoch, let owner, let label, let canControl, let previousEpoch):
             guard let index = surfaces.firstIndex(where: { $0.surfaceId == surfaceId }) else { return }
             let current = surfaces[index]
+            var grantedAction: PendingControlAction?
             if !canControl || owner != .user {
                 clearLocalControlLease()
             } else if surfaceId == activeSurfaceId {
@@ -1444,12 +1452,14 @@ public final class LiveSurfaceMirrorViewModel {
                 if claimMatched {
                     holdsLocalControlLease = true
                     localControlEpoch = epoch
+                    grantedAction = pendingControlAction
                 } else {
                     holdsLocalControlLease = false
                     localControlEpoch = nil
                 }
                 pendingControlClaimId = nil
                 pendingControlClaimPrevEpoch = nil
+                pendingControlAction = nil
             }
             surfaces[index] = LiveSurfaceSummary(
                 surfaceId: current.surfaceId,
@@ -1470,6 +1480,14 @@ public final class LiveSurfaceMirrorViewModel {
                 reasonCode: current.reasonCode,
                 message: current.message
             )
+            if let grantedAction {
+                switch grantedAction {
+                case .key(let key):
+                    sendKey(key)
+                case .openTextInput:
+                    openTextInput()
+                }
+            }
         case .geometry(let surfaceId, _, let geometry):
             if surfaceId == activeSurface?.surfaceId {
                 latestGeometry = geometry
@@ -1648,13 +1666,14 @@ public final class LiveSurfaceMirrorViewModel {
             statusToast = blockedControlMessage(surface)
             return
         }
-        guard isControllingLocally else {
-            statusToast = "넘겨받기를 누르면 직접 다룰 수 있어요"
-            return
-        }
         if key == .home && !surface.actions.home { return }
         if key == .back && !(surface.kind.supportsBackButton && surface.actions.back) { return }
         if key == .enter && !surface.actions.enter { return }
+        guard isControllingLocally else {
+            pendingControlAction = .key(key)
+            toggleControl()
+            return
+        }
         let epoch = localControlEpoch ?? surface.controlEpoch
         inputCounter &+= 1
         if let text = LiveSurfaceClientMessageEncoder.key(
@@ -1672,18 +1691,22 @@ public final class LiveSurfaceMirrorViewModel {
             statusToast = blockedControlMessage(surface)
             return
         }
-        guard isControllingLocally else {
-            statusToast = "넘겨받기를 누르면 직접 다룰 수 있어요"
-            return
-        }
         guard surface.actions.unicodeText else {
             statusToast = "이 화면에서는 글자 입력을 지원하지 않아요"
+            return
+        }
+        guard isControllingLocally else {
+            pendingControlAction = .openTextInput
+            toggleControl()
             return
         }
         isShowingTextInput = true
     }
 
     public func closeTextInput() {
+        if pendingControlAction == .openTextInput {
+            pendingControlAction = nil
+        }
         isShowingTextInput = false
     }
 
@@ -2076,7 +2099,7 @@ public struct LiveSurfaceMirrorView: View {
         let menuItems = overflowActions(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected)
         let canUseTools = !isReadonly && !isDisconnected && surface.state != .paused && surface.state != .starting
         let showText = canUseTools && surface.actions.unicodeText
-        let showCapture = viewModel.canCaptureCurrentFrame && onCaptureScreenshot != nil
+        let showCapture = !isReadonly && viewModel.canCaptureCurrentFrame && onCaptureScreenshot != nil
         let hasNavGroup = !actions.isEmpty
         let hasToolGroup = showText || showCapture
         return HStack(spacing: AgentFlowSpace.u1) {
@@ -2236,7 +2259,7 @@ public struct LiveSurfaceMirrorView: View {
             NaraHeadAction(
                 id: "live-surface-menu-reload",
                 systemImage: "arrow.clockwise",
-                label: surface.kind == .chrome ? "페이지 새로고침" : "스트림 새로고침",
+                label: "스트림 새로고침",
                 isEnabled: client != nil,
                 action: { viewModel.reloadStream(client: client) }
             )

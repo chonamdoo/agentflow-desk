@@ -394,12 +394,17 @@ final class LiveSurfaceTests: XCTestCase {
 
         vm.handleServerEvent(.ready(surfaceId: "surf-1", kind: .android, state: .live, generation: 1, controlEpoch: 2, controlOwner: .agent, canControl: true, actions: agentOwned.actions, geometry: nil))
         vm.sendKey(.home)
-        XCTAssertEqual(vm.statusToast, "넘겨받기를 누르면 직접 다룰 수 있어요")
+        XCTAssertFalse(vm.isAwaitingControlClaim)
         XCTAssertTrue(socket.sent.isEmpty)
+
+        vm.handleServerEvent(.ready(surfaceId: "surf-1", kind: .android, state: .live, generation: 1, controlEpoch: 2, controlOwner: .agent, canControl: true, actions: LiveSurfaceActionCapabilities(tap: true, swipe: true, unicodeText: true, home: true, back: true, enter: true), geometry: nil))
+        vm.sendKey(.home)
+        XCTAssertTrue(vm.isAwaitingControlClaim)
 
         vm.textInputDraft = "유지할 글"
         let blocked = await vm.submitTextInput()
         XCTAssertFalse(blocked)
+        XCTAssertEqual(vm.statusToast, "넘겨받기를 누르면 직접 다룰 수 있어요")
         XCTAssertEqual(vm.textInputDraft, "유지할 글")
         vm.disconnect()
     }

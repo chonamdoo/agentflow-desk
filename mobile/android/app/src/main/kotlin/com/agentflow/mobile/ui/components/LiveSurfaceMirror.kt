@@ -854,7 +854,7 @@ internal fun LiveSurfaceMirrorContent(
                             DropdownMenuItem(
                                 text = {
                                     Text(
-                                        if (active.kind == LiveSurfaceKind.CHROME) "페이지 새로고침" else "스트림 새로고침",
+                                        "스트림 새로고침",
                                         color = tokens.fg,
                                     )
                                 },

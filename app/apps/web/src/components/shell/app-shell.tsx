@@ -427,11 +427,9 @@ function Workspace() {
   const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
   const inlineDockOpen = Boolean(panel && rightPanelLayout.mode === "inline" && layout.rightOpen);
   const canExpandLiveMirror = liveMirrorLayout.mode === "docked";
-  const effectiveLiveMirrorMode: "docked" | "fullscreen" =
-    liveMirrorLayout.mode === "fullscreen" || (canExpandLiveMirror && liveMirrorExpanded)
-      ? "fullscreen"
-      : "docked";
-  const fullscreenLiveMirrorOpen = liveMirrorActive && effectiveLiveMirrorMode === "fullscreen";
+  const desktopExpandedLiveMirror = liveMirrorActive && canExpandLiveMirror && liveMirrorExpanded;
+  const mobileFullscreenLiveMirror = liveMirrorActive && liveMirrorLayout.mode === "fullscreen";
+  const fullscreenLiveMirrorOpen = mobileFullscreenLiveMirror;
   const showRightStack = Boolean(panel && !inlineDockOpen && !viewport.phone);
   const rightOverviewVisible = Boolean(showRightStack && responsive.showRightOverview);
   const syncAutoCollapsedRef = useCallback(
@@ -519,7 +517,7 @@ function Workspace() {
         <div key="shell-sidebar-divider" className="w-px shrink-0" />
       )}
 
-      <div className="flex min-h-0 min-w-0 flex-1">
+      <div className="relative flex min-h-0 min-w-0 flex-1">
         <main
           key="shell-main"
           inert={fullscreenLiveMirrorOpen || undefined}
@@ -646,20 +644,32 @@ function Workspace() {
         )}
         <LiveSurfaceMirrorHost
           sessionId={liveSurfaceSessionId}
-          mode={effectiveLiveMirrorMode}
-          expanded={canExpandLiveMirror && liveMirrorExpanded}
+          mode={liveMirrorLayout.mode}
+          expanded={desktopExpandedLiveMirror}
           canExpand={canExpandLiveMirror}
           onToggleExpand={canExpandLiveMirror ? toggleLiveMirrorExpanded : undefined}
-          width={effectiveLiveMirrorMode === "docked" && liveMirrorLayout.mode === "docked" ? liveMirrorLayout.width : undefined}
-          minWidth={effectiveLiveMirrorMode === "docked" && liveMirrorLayout.mode === "docked" ? liveMirrorLayout.minWidth : undefined}
-          maxWidth={effectiveLiveMirrorMode === "docked" && liveMirrorLayout.mode === "docked" ? liveMirrorLayout.maxWidth : undefined}
+          width={
+            !desktopExpandedLiveMirror && liveMirrorLayout.mode === "docked"
+              ? liveMirrorLayout.width
+              : undefined
+          }
+          minWidth={
+            !desktopExpandedLiveMirror && liveMirrorLayout.mode === "docked"
+              ? liveMirrorLayout.minWidth
+              : undefined
+          }
+          maxWidth={
+            !desktopExpandedLiveMirror && liveMirrorLayout.mode === "docked"
+              ? liveMirrorLayout.maxWidth
+              : undefined
+          }
           onResize={
-            effectiveLiveMirrorMode === "docked" && liveMirrorLayout.mode === "docked"
+            !desktopExpandedLiveMirror && liveMirrorLayout.mode === "docked"
               ? (next) => setLiveMirrorWidth(Math.min(next, liveMirrorLayout.maxWidth))
               : undefined
           }
           onResetWidth={
-            effectiveLiveMirrorMode === "docked" && liveMirrorLayout.mode === "docked"
+            !desktopExpandedLiveMirror && liveMirrorLayout.mode === "docked"
               ? () => setLiveMirrorWidth(null)
               : undefined
           }

@@ -30627,9 +30627,29 @@ impl DeskApp {
                 self.workspace_rail_width_for_viewport(viewport_width, viewport_height)
                     + overview_w,
             );
-            let with_mirror = if fold_tier != ui_components::nara::NaraDesktopTier::Wide
-                || mirror_expanded
-            {
+            let with_mirror = if mirror_expanded {
+                self.live_surface_resize_drag = None;
+                div()
+                    .relative()
+                    .size_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(center)
+                    .child(
+                        gpui::deferred(
+                            div()
+                                .id("live-surface-expanded-overlay")
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .bg(rgb(palette.s1))
+                                .overflow_hidden()
+                                .occlude()
+                                .child(panel),
+                        )
+                        .with_priority(1),
+                    )
+            } else if fold_tier != ui_components::nara::NaraDesktopTier::Wide {
                 self.live_surface_resize_drag = None;
                 Self::render_overlay_right_drawer(center, panel, fold_tier, viewport_width, palette)
             } else {
