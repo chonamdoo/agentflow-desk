@@ -132,7 +132,7 @@ const DEFAULT_CAPABILITIES_RESPONSE = {
       supportsSmtp: false,
       readOnlyMode: false,
       requiresDesktopSetup: true,
-      supportsAutoIngest: true,
+      supportsAutoIngest: false,
     },
     {
       id: "discord",

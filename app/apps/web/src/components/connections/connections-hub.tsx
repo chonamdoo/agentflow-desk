@@ -1374,6 +1374,7 @@ export function ConnectionsHub({
             <TelegramReceiveSwitches
               connectors={unifiedConnectors}
               gate={gate}
+              blocked={gateBlocked}
               onReload={refreshChannels}
             />
 
@@ -1857,9 +1858,13 @@ export function ConnectionsHub({
                         data-testid="channel-receive-unsupported-notice"
                         className="rounded-[var(--r-md)] bg-[var(--s2)] px-3 py-2.5 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg2)]"
                       >
-                        {def.canDraft
-                          ? "메시지 수신 미지원 · 초안 작성과 승인 후 게시만 가능해요."
-                          : "메시지 수신 미지원 · 승인 후 게시만 가능해요."}
+                        {!def.canSendAfterApproval
+                          ? def.canDraft
+                            ? "메시지 수신 미지원 · 초안 작성만 가능해요."
+                            : "메시지 수신 미지원 · 게시 기능을 쓸 수 없어요."
+                          : def.canDraft
+                            ? "메시지 수신 미지원 · 초안 작성과 승인 후 게시만 가능해요."
+                            : "메시지 수신 미지원 · 승인 후 게시만 가능해요."}
                       </div>
                     ) : null}
 

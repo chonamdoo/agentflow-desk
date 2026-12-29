@@ -130,6 +130,7 @@ export function ExternalBotsTab({
   const [pairDisplayName, setPairDisplayName] = useState("");
   const [pairRole, setPairRole] = useState("보조");
   const [pairProviderId, setPairProviderId] = useState("muse_ai");
+  const [pairEndpointUrl, setPairEndpointUrl] = useState("");
   const [pairingBusy, setPairingBusy] = useState(false);
   const [pairingError, setPairingError] = useState<string | null>(null);
   const [pairingNotice, setPairingNotice] = useState<string | null>(null);
@@ -200,12 +201,14 @@ export function ExternalBotsTab({
     setIssuedCode(null);
     setPairCodeInput("");
     setPairTargetBotId("");
+    setPairProviderId("muse_ai");
+    setPairEndpointUrl("");
     setCopiedCodeValue(null);
     setPairingError(null);
   };
 
   const openReconnectPairing = (bot: ExternalBotEntry) => {
-    if (!pairingAllowed || anyActionBusy) return;
+    if (!pairingAllowed || anyActionBusy || bot.status !== "disconnected") return;
     mintSeqRef.current += 1;
     copySeqRef.current += 1;
     setIssuedCode(null);
@@ -217,6 +220,8 @@ export function ExternalBotsTab({
     setPairBotId(bot.botId);
     setPairDisplayName(bot.displayName);
     setPairRole(bot.summary);
+    setPairProviderId(bot.providerId ?? "muse_ai");
+    setPairEndpointUrl(bot.endpointUrl ?? "");
     setRoomIdsInput(bot.rooms.map((room) => room.roomId).join(", "));
     setPairingOpen(true);
   };
@@ -279,6 +284,7 @@ export function ExternalBotsTab({
       setPairingError("연결 코드, 봇 ID, 이름, 역할을 모두 입력해 주세요.");
       return;
     }
+    const trimmedEndpointUrl = pairEndpointUrl.trim();
     const seq = ++pairSeqRef.current;
     setPairingBusy(true);
     setPairingError(null);
@@ -291,6 +297,7 @@ export function ExternalBotsTab({
         displayName: trimmedName,
         role: trimmedRole,
         providerId: pairProviderId,
+        ...(trimmedEndpointUrl ? { endpointUrl: trimmedEndpointUrl } : {}),
       });
       if (!mountedRef.current || pairSeqRef.current !== seq) return;
       copySeqRef.current += 1;
@@ -299,6 +306,8 @@ export function ExternalBotsTab({
       setPairTargetBotId("");
       setPairBotId("");
       setPairDisplayName("");
+      setPairProviderId("muse_ai");
+      setPairEndpointUrl("");
       setCopiedCodeValue(null);
       setPairingOpen(false);
       setSelection({ kind: "paired", botId: paired.botId });
@@ -641,9 +650,28 @@ export function ExternalBotsTab({
                     <option value="muse_ai">뮤즈 스튜디오</option>
                     <option value="pickle">피클</option>
                     <option value="external_paired">외부 연결</option>
+                    {pairProviderId !== "muse_ai" &&
+                    pairProviderId !== "pickle" &&
+                    pairProviderId !== "external_paired" ? (
+                      <option value={pairProviderId}>{pairProviderId}</option>
+                    ) : null}
                   </select>
                 </label>
               </div>
+              <label className="flex flex-col gap-1">
+                <span className="text-[length:var(--t-2xs)] font-medium text-[var(--fg2)]">
+                  연결 주소 (선택)
+                </span>
+                <input
+                  type="url"
+                  value={pairEndpointUrl}
+                  onChange={(event) => setPairEndpointUrl(event.target.value)}
+                  placeholder="https://example.com/bot"
+                  autoComplete="off"
+                  data-testid="external-bot-pair-endpoint-input"
+                  className="min-h-9 rounded-[var(--r-md)] bg-[var(--s2)] px-3 text-[length:var(--t-ui)] text-[var(--fg)] outline-none placeholder:text-[var(--fg3)]"
+                />
+              </label>
               <label className="flex flex-col gap-1">
                 <span className="text-[length:var(--t-2xs)] font-medium text-[var(--fg2)]">
                   1회용 연결 코드
@@ -928,8 +956,7 @@ export function ExternalBotsTab({
               </button>
               {onIssuePairingCode &&
               onPairBot &&
-              (selectedPaired.status === "auth_expired" ||
-                selectedPaired.status === "disconnected") ? (
+              selectedPaired.status === "disconnected" ? (
                 <button
                   type="button"
                   disabled={!pairingAllowed || anyActionBusy}

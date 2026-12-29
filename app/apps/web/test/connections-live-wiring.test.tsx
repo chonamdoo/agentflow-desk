@@ -64,7 +64,7 @@ const SERVER_CAPABILITIES_FIXTURE = {
       supportsSmtp: false,
       readOnlyMode: false,
       requiresDesktopSetup: true,
-      supportsAutoIngest: true,
+      supportsAutoIngest: false,
     },
     {
       id: "discord",
@@ -1045,22 +1045,32 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
   });
 
   it("fails closed for missing server channels, empty connected scopes, and keeps X/LinkedIn copy consistent", async () => {
-    const missingDef = resolveEffectiveChannelDef(
+    const missingGmailDef = resolveEffectiveChannelDef(
       channelDefinitionById("gmail"),
       undefined,
       ["https://www.googleapis.com/auth/gmail.send"],
       true,
     );
-    expect(missingDef.canSendAfterApproval).toBe(false);
-    expect(missingDef.canReceive).toBe(false);
-    expect(missingDef.readOnlyMode).toBe(true);
+    expect(missingGmailDef.canSendAfterApproval).toBe(false);
+    expect(missingGmailDef.canReceive).toBe(false);
+    expect(missingGmailDef.readOnlyMode).toBe(true);
+    expect(missingGmailDef.supportsSync).toBe(false);
 
+    const missingImapDef = resolveEffectiveChannelDef(
+      channelDefinitionById("imap_smtp"),
+      undefined,
+      [],
+      true,
+    );
+    expect(missingImapDef.supportsSync).toBe(false);
+
+    let capabilitiesPayload = SERVER_CAPABILITIES_FIXTURE;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
         const url = typeof input === "string" ? input : input.toString();
         if (url.includes("/api/connections/capabilities")) {
-          return jsonResponse(SERVER_CAPABILITIES_FIXTURE);
+          return jsonResponse(capabilitiesPayload);
         }
         if (url.includes("/api/connectors")) {
           return jsonResponse({
@@ -1074,6 +1084,23 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
                 hasCredentials: true,
                 credentialFingerprint: "sha256:g0",
                 accountLabel: "empty@studio.kr",
+                scopes: [],
+                allowlist: { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: true },
+                boundBotCount: 0,
+                lastInboundAt: null,
+                lastOutboundAt: null,
+                lastError: null,
+                updatedAt: "2026-12-29T00:00:00.000Z",
+              },
+              {
+                id: "imap-omitted",
+                kind: "imap_smtp",
+                label: "누락 IMAP",
+                transportMode: "imap_smtp",
+                state: "connected",
+                hasCredentials: true,
+                credentialFingerprint: "sha256:i0",
+                accountLabel: "imap0@studio.kr",
                 scopes: [],
                 allowlist: { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: true },
                 boundBotCount: 0,
@@ -1112,7 +1139,7 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
       }),
     );
 
-    renderWithClient(<ConnectionsHub initialTab="channels" />, makeClient());
+    const view = renderWithClient(<ConnectionsHub initialTab="channels" />, makeClient());
 
     fireEvent.click(await screen.findByTestId("connections-channel-row-gmail-empty-scope"));
     let detail = screen.getByTestId("connections-channel-detail-panel");
@@ -1129,6 +1156,31 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
     detail = screen.getByTestId("connections-channel-detail-panel");
     expect(detail.textContent).toContain("승인 후 게시");
     expect(detail.textContent).not.toContain("초안 작성");
+    view.unmount();
+
+    capabilitiesPayload = {
+      ...SERVER_CAPABILITIES_FIXTURE,
+      channels: SERVER_CAPABILITIES_FIXTURE.channels.filter(
+        (ch) => ch.id !== "gmail" && ch.id !== "imap" && ch.id !== "x" && ch.id !== "linkedin",
+      ),
+    };
+    const omittedView = renderWithClient(<ConnectionsHub initialTab="channels" />, makeClient());
+
+    fireEvent.click(await screen.findByTestId("connections-channel-row-gmail-empty-scope"));
+    detail = screen.getByTestId("connections-channel-detail-panel");
+    expect(within(detail).queryByRole("button", { name: "동기화" })).toBeNull();
+
+    fireEvent.click(screen.getByTestId("connections-channel-row-imap-omitted"));
+    detail = screen.getByTestId("connections-channel-detail-panel");
+    expect(within(detail).queryByRole("button", { name: "동기화" })).toBeNull();
+
+    fireEvent.click(screen.getByTestId("connections-channel-row-linkedin"));
+    detail = screen.getByTestId("connections-channel-detail-panel");
+    expect(within(detail).getByTestId("channel-receive-unsupported-notice").textContent).toBe(
+      "메시지 수신 미지원 · 게시 기능을 쓸 수 없어요.",
+    );
+    expect(detail.textContent).not.toContain("승인 후 게시");
+    omittedView.unmount();
   });
 
   it("gates advanced settings mutate and send controls when capabilities fetch fails (500)", async () => {
@@ -1141,7 +1193,27 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
         }
         if (url.includes("/api/connectors")) {
           return jsonResponse({
-            connectors: [],
+            connectors: [
+              {
+                id: "tg-1",
+                kind: "telegram",
+                label: "텔레그램 운영",
+                transportMode: "polling",
+                state: "connected",
+                hasCredentials: true,
+                credentialFingerprint: "sha256:tg",
+                accountLabel: "@ops",
+                scopes: [],
+                allowlist: { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: true },
+                boundBotCount: 1,
+                lastInboundAt: null,
+                lastOutboundAt: null,
+                lastError: null,
+                updatedAt: "2026-12-29T00:00:00.000Z",
+                autoReceive: true,
+                pollingActive: true,
+              },
+            ],
             mcpConnectors: [],
             oauthConfiguredProviders: [],
             gate: { blocked: false, code: null, hostMode: "normal", estop: false },
@@ -1219,6 +1291,9 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
 
     expect(await screen.findByTestId("connections-capabilities-error")).toBeTruthy();
     expect(
+      (await screen.findByTestId("telegram-receive-switch-tg-1") as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
       (await screen.findByTestId("connector-configure-btn-telegram") as HTMLButtonElement).disabled,
     ).toBe(true);
     expect(
@@ -1249,10 +1324,21 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
       },
     };
     const authExpiredBot = makeBotFixture({
-      botId: "reconn-bot",
+      botId: "auth-expired-bot",
       displayName: "만료 봇",
       availability: { status: "auth_expired" },
       statusCode: "auth_expired",
+    });
+    const revokedBot = makeBotFixture({
+      botId: "reconn-bot",
+      displayName: "해제된 재연결 봇",
+      providerId: "pickle",
+      endpointUrl: "https://revoked.example.invalid/hook",
+      status: "revoked",
+      removed: true,
+      availability: { status: "revoked" },
+      statusCode: "revoked",
+      revokedAtMs: Date.now() - 10_000,
     });
 
     vi.stubGlobal(
@@ -1263,7 +1349,7 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
           return jsonResponse(capDisabledRevoke);
         }
         if (url.endsWith("/api/external-bots")) {
-          return jsonResponse({ bots: [authExpiredBot] });
+          return jsonResponse({ bots: [authExpiredBot, revokedBot] });
         }
         if (url.includes("/api/connectors")) {
           return jsonResponse({
@@ -1294,6 +1380,8 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
     lockedView.unmount();
 
     const capturedMintBodies: unknown[] = [];
+    const capturedPairBodies: unknown[] = [];
+    let mintCount = 0;
     let resolveRevoke: (() => void) | null = null;
     vi.stubGlobal(
       "fetch",
@@ -1311,22 +1399,62 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
           });
         }
         if (url.endsWith("/api/external-bots/pairing-codes") && init?.method === "POST") {
+          mintCount += 1;
           capturedMintBodies.push(JSON.parse(String(init.body ?? "{}")));
+          if (mintCount === 1) {
+            return jsonResponse(
+              {
+                codeId: "code-expired-1",
+                code: "pb_code_expired_value_1234",
+                grantType: "urn:nara:bot-pairing",
+                targetBotId: "reconn-bot",
+                codeChallengeS256: null,
+                allowedRoomIds: ["room-1"],
+                issuedAtMs: Date.now() - 10_000,
+                expiresAtMs: Date.now() - 1_000,
+              },
+              201,
+            );
+          }
           return jsonResponse(
             {
-              codeId: "code-expired-1",
-              code: "pb_code_expired_value_1234",
+              codeId: "code-fresh-2",
+              code: "pb_code_fresh_reconnect_5678",
               grantType: "urn:nara:bot-pairing",
               targetBotId: "reconn-bot",
               codeChallengeS256: null,
               allowedRoomIds: ["room-1"],
-              issuedAtMs: Date.now() - 10_000,
-              expiresAtMs: Date.now() - 1_000,
+              issuedAtMs: Date.now(),
+              expiresAtMs: Date.now() + 300_000,
             },
             201,
           );
         }
-        if (url.endsWith("/api/external-bots/reconn-bot/revoke") && init?.method === "POST") {
+        if (url.endsWith("/api/external-bots/pair") && init?.method === "POST") {
+          const payload = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+          capturedPairBodies.push(payload);
+          return jsonResponse({
+            botId: String(payload.botId),
+            pairingEpoch: 2,
+            tokenFamilyId: "fam-reconn",
+            accessToken: "pb_at_reconn",
+            accessExpiresAtMs: Date.now() + 900_000,
+            refreshToken: "pb_rt_reconn",
+            refreshExpiresAtMs: Date.now() + 86_400_000,
+            writeMode: "read_only",
+            toolPolicy: "no_tools",
+            hostAccess: "no_host_access",
+            securityLocks: {
+              readOnly: true,
+              noTools: true,
+              noHostAccess: true,
+              writeMode: "read_only",
+              toolPolicy: "no_tools",
+              hostAccess: "no_host_access",
+            },
+          });
+        }
+        if (url.endsWith("/api/external-bots/auth-expired-bot/revoke") && init?.method === "POST") {
           await new Promise<void>((resolve) => {
             resolveRevoke = resolve;
           });
@@ -1342,7 +1470,7 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
           });
         }
         if (url.endsWith("/api/external-bots")) {
-          return jsonResponse({ bots: [authExpiredBot] });
+          return jsonResponse({ bots: [authExpiredBot, revokedBot] });
         }
         if (url.includes("/api/connectors")) {
           return jsonResponse({
@@ -1360,10 +1488,32 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
     );
 
     renderWithClient(<ConnectionsHub initialTab="external-bots" />, makeClient());
-    fireEvent.click(await screen.findByTestId("external-bot-reconnect-btn"));
+    fireEvent.click(await screen.findByTestId("external-bot-row-auth-expired-bot"));
+    expect(screen.queryByTestId("external-bot-reconnect-btn")).toBeNull();
+    expect(screen.getByTestId("external-bot-detail-panel").textContent).toContain("연결을 끊은 뒤");
+    expect(screen.getByTestId("external-bot-disconnect-btn")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("external-bot-open-pairing-btn"));
+    fireEvent.change(screen.getByTestId("external-bot-pair-provider-select"), {
+      target: { value: "external_paired" },
+    });
+    fireEvent.change(screen.getByTestId("external-bot-pair-endpoint-input"), {
+      target: { value: "https://other.example.invalid/old" },
+    });
+    fireEvent.click(screen.getByTestId("external-bot-close-pairing-btn"));
+
+    fireEvent.click(screen.getByTestId("external-bot-row-reconn-bot"));
+    fireEvent.click(screen.getByTestId("external-bot-reconnect-btn"));
     expect((screen.getByTestId("external-bot-target-id-input") as HTMLInputElement).value).toBe(
       "reconn-bot",
     );
+    expect(
+      (screen.getByTestId("external-bot-pair-provider-select") as HTMLSelectElement).value,
+    ).toBe("pickle");
+    expect(
+      (screen.getByTestId("external-bot-pair-endpoint-input") as HTMLInputElement).value,
+    ).toBe("https://revoked.example.invalid/hook");
+
     fireEvent.click(screen.getByTestId("external-bot-mint-code-btn"));
     await screen.findByTestId("external-bot-issued-code");
     expect(capturedMintBodies[0]).toMatchObject({ botId: "reconn-bot", allowedRoomIds: ["room-1"] });
@@ -1378,13 +1528,39 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
       false,
     );
 
+    fireEvent.click(screen.getByTestId("external-bot-mint-code-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("external-bot-issued-code").textContent).toBe(
+        "pb_code_fresh_reconnect_5678",
+      ),
+    );
+    fireEvent.click(screen.getByTestId("external-bot-pair-submit-btn"));
+    await waitFor(() => expect(capturedPairBodies).toHaveLength(1));
+    expect(capturedPairBodies[0]).toMatchObject({
+      grantType: "urn:nara:bot-pairing",
+      code: "pb_code_fresh_reconnect_5678",
+      botId: "reconn-bot",
+      displayName: "해제된 재연결 봇",
+      providerId: "pickle",
+      endpointUrl: "https://revoked.example.invalid/hook",
+    });
+
+    fireEvent.click(screen.getByTestId("external-bot-row-reconn-bot"));
+    fireEvent.click(screen.getByTestId("external-bot-reconnect-btn"));
     fireEvent.click(screen.getByTestId("external-bot-cancel-pairing-btn"));
     expect(screen.queryByTestId("external-bot-pairing-section")).toBeNull();
     fireEvent.click(screen.getByTestId("external-bot-open-pairing-btn"));
     expect(screen.queryByTestId("external-bot-issued-code")).toBeNull();
     expect((screen.getByTestId("external-bot-pair-code-input") as HTMLInputElement).value).toBe("");
+    expect(
+      (screen.getByTestId("external-bot-pair-provider-select") as HTMLSelectElement).value,
+    ).toBe("muse_ai");
+    expect(
+      (screen.getByTestId("external-bot-pair-endpoint-input") as HTMLInputElement).value,
+    ).toBe("");
     fireEvent.click(screen.getByTestId("external-bot-close-pairing-btn"));
 
+    fireEvent.click(screen.getByTestId("external-bot-row-auth-expired-bot"));
     fireEvent.click(screen.getByTestId("external-bot-disconnect-btn"));
     fireEvent.click(screen.getByTestId("external-bot-disconnect-confirm"));
     fireEvent.click(screen.getByTestId("connections-tab-channels"));

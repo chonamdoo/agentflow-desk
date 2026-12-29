@@ -26,7 +26,9 @@ export interface ExternalBotRoom {
 export interface ExternalBotEntry {
   readonly botId: string;
   readonly displayName: string;
+  readonly providerId?: string;
   readonly providerLabel: string;
+  readonly endpointUrl?: string | null;
   readonly summary: string;
   readonly status: ExternalBotStatus;
   readonly retryAfterMs?: number | null;
@@ -122,7 +124,9 @@ export function mapExternalPairedBotToEntry(bot: ExternalPairedBot): ExternalBot
   return {
     botId: bot.botId,
     displayName: bot.displayName,
+    providerId: bot.providerId,
     providerLabel: externalBotProviderLabel(bot.providerId),
+    endpointUrl: bot.endpointUrl,
     summary: bot.role,
     status,
     retryAfterMs: bot.retryAfterMs,
@@ -188,7 +192,8 @@ export function externalBotStatusMeta(
       label: "다시 로그인 필요",
       shortLabel: "다시 로그인 필요",
       tone: "error",
-      guidance: "허락한 방 목록은 그대로 지켜요. 다시 로그인하면 바로 이어서 참여해요.",
+      guidance:
+        "허락한 방 목록은 그대로 지켜요. 다시 연결하려면 연결을 끊은 뒤 새 코드를 발급하거나, 외부 서비스에서 다시 로그인해 주세요.",
     };
   }
   return {
@@ -308,6 +313,7 @@ export function resolveEffectiveChannelDef(
       shortSummary: "서버 지원 정보 없음 · 읽기 전용",
       detailScope: "서버 지원 정보를 확인하지 못해 전송을 막았어요",
       supportsSendTest: false,
+      supportsSync: false,
       canReceive: false,
       canDraft: false,
       canSendAfterApproval: false,
