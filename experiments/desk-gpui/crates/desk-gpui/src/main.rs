@@ -6549,7 +6549,6 @@ impl DeskApp {
         let backend_sched_reload = backend.clone();
         let backend_sched_edit = backend.clone();
         let backend_sched_run = backend.clone();
-        let backend_sched_pause = backend.clone();
         let backend_sched_delete = backend.clone();
         let backend_hs_refresh = backend.clone();
         let hs_client_slot = client_slot.clone();
@@ -6610,17 +6609,6 @@ impl DeskApp {
                     }),
                     on_run_routine: Arc::new(move |bot_id, routine_id| {
                         backend_sched_run.run_bot_routine(bot_id, routine_id);
-                    }),
-                    on_toggle_pause: Arc::new(move |bot_id, routine_id, paused| {
-                        backend_sched_pause.patch_bot_routine(
-                            bot_id,
-                            routine_id,
-                            desk_protocol::PatchBotRoutineRequest {
-                                paused: Some(paused),
-                                ..Default::default()
-                            },
-                            false,
-                        );
                     }),
                     on_delete_routine: Arc::new(move |bot_id, routine_id| {
                         backend_sched_delete.delete_bot_routine(bot_id, routine_id, false);
@@ -18483,11 +18471,13 @@ impl DeskApp {
                     workflows.unwrap_or_else(|| self.bots_pane.read(cx).workflows_for_bot(&bot_id));
                 let host_mode = self.surface_state.host_mode.mode;
                 let estop_active = self.bots_pane.read(cx).estop_active();
+                let bot_options = self.bot_options.clone();
                 self.show_routine_modal = true;
                 self.pending_routine_focus = true;
                 self.pending_thread_focus = false;
                 self.pending_bot_focus = false;
                 self.routine_modal.update(cx, |modal, cx| {
+                    modal.state.set_bot_options(bot_options);
                     modal.state.reset_for_bot(
                         bot_id,
                         routine.as_ref(),
@@ -29448,14 +29438,31 @@ impl DeskApp {
                 body.child(self.render_factory_settings_card(palette, cx))
                     .child(self.render_self_improvement_settings_card(palette, cx))
                     .child(
-                        ui_components::render_secondary_button(
-                            "settings-automations",
-                            lang.text("자동화와 예약 작업", "Automations and schedules"),
-                            palette,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_session_submode(CenterMode::Automations, window, cx);
-                        })),
+                        ui_components::render_wrap_row_tight()
+                            .child(
+                                ui_components::render_secondary_button(
+                                    "settings-schedule",
+                                    lang.text("예약 일정 열기", "Open schedules"),
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_session_submode(CenterMode::Schedule, window, cx);
+                                })),
+                            )
+                            .child(
+                                ui_components::render_secondary_button(
+                                    "settings-automations",
+                                    lang.text("자동화와 예약 작업", "Automations and schedules"),
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_session_submode(
+                                        CenterMode::Automations,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                            ),
                     )
             })
             .when(
