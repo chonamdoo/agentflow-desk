@@ -17,6 +17,7 @@ import { DisconnectButton } from "./disconnect-button";
 
 export interface ConnectorCardsProps {
   readonly disconnectLocked: boolean;
+  readonly gateBlocked?: boolean;
   readonly connectors: readonly MessengerAdapterStatus[];
   readonly initialEditingProvider?: MessengerProvider | null;
   readonly onConfigure: (
@@ -113,6 +114,7 @@ function buildConfigPayload(
 
 export function ConnectorCards({
   disconnectLocked,
+  gateBlocked = false,
   connectors,
   initialEditingProvider = null,
   onConfigure,
@@ -121,6 +123,7 @@ export function ConnectorCards({
 }: ConnectorCardsProps) {
   const { lang, t } = useI18n();
   const isKo = lang === "ko";
+  const actionsLocked = disconnectLocked || gateBlocked;
   const [editingProvider, setEditingProvider] = useState<MessengerProvider | null>(
     initialEditingProvider,
   );
@@ -144,6 +147,7 @@ export function ConnectorCards({
   };
 
   const handleSave = async (provider: MessengerProvider, connectorId: string | null) => {
+    if (actionsLocked) return;
     if (provider === "whatsapp") {
       if (!draft.accessToken.trim() || !draft.phoneNumberId.trim() || !draft.appSecret.trim()) {
         setCardError(
@@ -171,6 +175,7 @@ export function ConnectorCards({
   };
 
   const handleDisconnect = async (provider: MessengerProvider, connectorId: string) => {
+    if (actionsLocked) return;
     setCardError(null);
     setBusyProvider(provider);
     try {
@@ -185,6 +190,7 @@ export function ConnectorCards({
   };
 
   const handleTest = async (provider: MessengerProvider) => {
+    if (actionsLocked) return;
     const channelId = testChannelId.trim();
     if (!channelId) {
       setCardError("Enter a target channel ID to run a delivery check");
@@ -274,7 +280,7 @@ export function ConnectorCards({
                     onClick={() =>
                       isEditing ? setEditingProvider(null) : openEditor(connector.provider)
                     }
-                    disabled={isBusy}
+                    disabled={isBusy || actionsLocked}
                   >
                     <Plug className="mr-1 size-3.5" />
                     {isEditing
@@ -293,7 +299,7 @@ export function ConnectorCards({
                       connector={connector}
                       title={MESSENGER_PROVIDER_LABELS[connector.provider]}
                       Icon={Plug}
-                      disabled={disconnectLocked || busyProvider !== null}
+                      disabled={actionsLocked || busyProvider !== null}
                       onManage={() => openEditor(connector.provider)}
                       onDisconnect={(id) => handleDisconnect(connector.provider, id)}
                     />
@@ -379,6 +385,7 @@ export function ConnectorCards({
                     size="xs"
                     variant="secondary"
                     data-testid={`connector-test-toggle-${connector.provider}`}
+                    disabled={actionsLocked}
                     onClick={() => {
                       setTestingProvider(isTesting ? null : connector.provider);
                       setTestResult(null);
@@ -412,7 +419,7 @@ export function ConnectorCards({
                       variant="outline"
                       data-testid={`connector-dryrun-btn-${connector.provider}`}
                       onClick={() => void handleTest(connector.provider)}
-                      disabled={isBusy}
+                      disabled={isBusy || actionsLocked}
                     >
                       Dry-Run
                     </Button>
@@ -668,7 +675,7 @@ export function ConnectorCards({
                       size="sm"
                       data-testid={`connector-save-btn-${connector.provider}`}
                       onClick={() => void handleSave(connector.provider, connector.connectorId)}
-                      disabled={isBusy}
+                      disabled={isBusy || actionsLocked}
                     >
                       Save Credentials
                     </Button>

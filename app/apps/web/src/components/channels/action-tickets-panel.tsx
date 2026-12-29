@@ -14,6 +14,7 @@ import type {
 } from "./channels-api";
 
 export interface ActionTicketsPanelProps {
+  readonly gateBlocked?: boolean;
   readonly tickets: readonly ChannelActionTicket[];
   readonly pairings: readonly PairedChannelRecord[];
   readonly connectors: readonly MessengerAdapterStatus[];
@@ -38,6 +39,7 @@ export interface ActionTicketsPanelProps {
 const MESSENGER_SET = new Set<string>(["telegram", "slack", "discord", "whatsapp"]);
 
 export function ActionTicketsPanel({
+  gateBlocked = false,
   tickets,
   pairings,
   connectors,
@@ -68,6 +70,7 @@ export function ActionTicketsPanel({
   );
 
   const handleIssue = async () => {
+    if (gateBlocked) return;
     const targetRecord = activePairings.find(
       (item) => item.id === (recordId || activePairings[0]?.id),
     );
@@ -103,6 +106,7 @@ export function ActionTicketsPanel({
   };
 
   const handleDeliver = async (ticket: ChannelActionTicket) => {
+    if (gateBlocked) return;
     if (!MESSENGER_SET.has(ticket.provider)) return;
     setError(null);
     setNotice(null);
@@ -122,6 +126,7 @@ export function ActionTicketsPanel({
   };
 
   const handleRevoke = async (actionId: string) => {
+    if (gateBlocked) return;
     setError(null);
     setNotice(null);
     setBusy(true);
@@ -250,7 +255,7 @@ export function ActionTicketsPanel({
                       size="sm"
                       data-testid="ticket-deliver-card-btn"
                       onClick={() => void handleDeliver(selectedTicket)}
-                      disabled={busy}
+                      disabled={busy || gateBlocked}
                       className="border-0 bg-action text-action-ink hover:opacity-90"
                     >
                       <Send className="mr-1 size-3.5" />
@@ -263,7 +268,7 @@ export function ActionTicketsPanel({
                     variant="outline"
                     data-testid="ticket-revoke-btn"
                     onClick={() => void handleRevoke(selectedTicket.actionId)}
-                    disabled={busy}
+                    disabled={busy || gateBlocked}
                   >
                     <Trash2 className="mr-1 size-3.5 text-[var(--failed)]" />
                     Revoke Ticket
@@ -394,7 +399,7 @@ export function ActionTicketsPanel({
             size="sm"
             data-testid="ticket-issue-submit"
             onClick={() => void handleIssue()}
-            disabled={busy || activePairings.length === 0}
+            disabled={busy || gateBlocked || activePairings.length === 0}
           >
             Issue ActionTicket
           </Button>

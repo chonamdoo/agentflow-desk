@@ -42,8 +42,80 @@ export const ChannelCapabilitiesSchema = z.strictObject({
 });
 export type ChannelCapabilities = z.infer<typeof ChannelCapabilitiesSchema>;
 
+const EXTERNAL_PAIRED_BOT_RESERVED_ID_SET = new Set(["owner", "all", "system"]);
+const PKCE_CODE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
+const PKCE_CODE_CHALLENGE_S256_RE = /^[A-Za-z0-9_-]{43}$/;
+const REMOTE_ID_RE = /^[A-Za-z0-9\-_.:]+$/;
+const CONTROL_CHAR_RE = /\p{Cc}/u;
+
+function unicodeLength(value: string): number {
+  return Array.from(value).length;
+}
+
+function hasUniqueNormalizedIds(items: readonly string[]): boolean {
+  const seen = new Set<string>();
+  for (const item of items) {
+    const key = item.trim().toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+  }
+  return true;
+}
+
+function boundedTextSchema(maxChars: number) {
+  return z
+    .string()
+    .min(1)
+    .refine(
+      (value) =>
+        value.trim() === value &&
+        !CONTROL_CHAR_RE.test(value) &&
+        unicodeLength(value) <= maxChars,
+      { message: `Text must be trimmed, control-free, and at most ${maxChars} characters` },
+    );
+}
+
+const ExternalBotIdSchema = z
+  .string()
+  .min(2)
+  .max(32)
+  .regex(/^[a-z][a-z0-9_-]*$/)
+  .refine((value) => !EXTERNAL_PAIRED_BOT_RESERVED_ID_SET.has(value), {
+    message: "Reserved bot ID",
+  });
+
+const ExternalBotRoomIdSchema = z.string().min(1).max(128).regex(REMOTE_ID_RE);
+
+const ExternalBotEndpointUrlSchema = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine(
+    (value) => {
+      if (value.trim() !== value || CONTROL_CHAR_RE.test(value)) return false;
+      try {
+        const parsed = new URL(value);
+        return (
+          parsed.protocol === "https:" &&
+          parsed.username === "" &&
+          parsed.password === "" &&
+          parsed.hostname.length > 0
+        );
+      } catch {
+        return false;
+      }
+    },
+    { message: "Endpoint URL must be HTTPS without embedded credentials" },
+  );
+
+const PkceCodeVerifierSchema = z.string().regex(PKCE_CODE_VERIFIER_RE);
+const PkceCodeChallengeS256Schema = z.string().regex(PKCE_CODE_CHALLENGE_S256_RE);
+
 export const McpConnectionsCapabilitiesSchema = z.strictObject({
-  scopeModes: z.array(McpScopeModeSchema),
+  scopeModes: z
+    .array(McpScopeModeSchema)
+    .min(1)
+    .refine(hasUniqueNormalizedIds, { message: "Duplicate MCP scope mode" }),
   desktopOnlyInstall: z.boolean(),
 });
 export type McpConnectionsCapabilities = z.infer<typeof McpConnectionsCapabilitiesSchema>;
@@ -57,14 +129,36 @@ export type ExternalBotCatalogCapability = z.infer<typeof ExternalBotCatalogCapa
 export const ExternalBotsCapabilitiesSchema = z.strictObject({
   pairingSupported: z.boolean(),
   optInDefaultOff: z.boolean(),
-  fixedSecurityLocks: z.array(ExternalBotSecurityLockSchema),
+  fixedSecurityLocks: z
+    .array(ExternalBotSecurityLockSchema)
+    .min(1)
+    .refine(hasUniqueNormalizedIds, { message: "Duplicate external bot security lock" }),
   oneClickRevoke: z.boolean(),
-  catalog: z.array(ExternalBotCatalogCapabilitySchema),
+  catalog: z
+    .array(ExternalBotCatalogCapabilitySchema)
+    .superRefine((items, ctx) => {
+      if (!hasUniqueNormalizedIds(items.map((item) => item.id))) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Duplicate external bot catalog id",
+        });
+      }
+    }),
 });
 export type ExternalBotsCapabilities = z.infer<typeof ExternalBotsCapabilitiesSchema>;
 
 export const ConnectionsCapabilitiesResponseSchema = z.strictObject({
-  channels: z.array(ChannelCapabilitiesSchema),
+  channels: z
+    .array(ChannelCapabilitiesSchema)
+    .min(1)
+    .superRefine((items, ctx) => {
+      if (!hasUniqueNormalizedIds(items.map((item) => item.id))) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Duplicate channel capability id",
+        });
+      }
+    }),
   mcp: McpConnectionsCapabilitiesSchema,
   externalBots: ExternalBotsCapabilitiesSchema,
 });
@@ -98,7 +192,7 @@ export const ExternalPairedBotAvailabilitySchema = z.discriminatedUnion("status"
   }),
   z.strictObject({
     status: z.literal("subscription_suspended"),
-    reason: z.string().min(1).max(256),
+    reason: boundedTextSchema(256),
   }),
   z.strictObject({ status: z.literal("auth_expired") }),
   z.strictObject({ status: z.literal("revoked") }),
@@ -117,13 +211,13 @@ export type ExternalPairedBotSecurityLocks = z.infer<typeof ExternalPairedBotSec
 
 export const ExternalPairedBotSchema = z.strictObject({
   botId: z.string().min(2).max(32),
-  displayName: z.string().min(1).max(64),
-  role: z.string().min(1).max(64),
-  avatar: z.string().min(1).max(128).nullable(),
+  displayName: boundedTextSchema(64),
+  role: boundedTextSchema(64),
+  avatar: boundedTextSchema(128).nullable(),
   color: z.string().min(1).max(16).nullable(),
   providerId: z.string().min(1).max(64),
-  endpointUrl: z.string().min(1).max(512).nullable(),
-  allowedRoomIds: z.array(z.string().min(1).max(160)).max(64),
+  endpointUrl: ExternalBotEndpointUrlSchema.nullable(),
+  allowedRoomIds: z.array(ExternalBotRoomIdSchema).max(64),
   pairingEpoch: z.number().int().positive(),
   status: z.enum(["active", "revoked"]),
   removed: z.boolean(),
@@ -148,9 +242,9 @@ export const ExternalPairedBotsListResponseSchema = z.strictObject({
 export type ExternalPairedBotsListResponse = z.infer<typeof ExternalPairedBotsListResponseSchema>;
 
 export const IssueExternalBotPairingCodeRequestSchema = z.strictObject({
-  allowedRoomIds: z.array(z.string().min(1).max(160)).max(64).default([]),
-  botId: z.string().min(2).max(32).optional(),
-  codeChallengeS256: z.string().length(43).optional(),
+  allowedRoomIds: z.array(ExternalBotRoomIdSchema).max(64).default([]),
+  botId: ExternalBotIdSchema.optional(),
+  codeChallengeS256: PkceCodeChallengeS256Schema.optional(),
   ttlMs: z.number().int().positive().max(86_400_000).optional(),
 });
 export type IssueExternalBotPairingCodeRequest = z.infer<
@@ -161,9 +255,9 @@ export const IssueExternalBotPairingCodeResponseSchema = z.strictObject({
   codeId: z.string().min(1),
   code: z.string().min(1).max(256),
   grantType: ExternalPairedBotGrantTypeSchema,
-  targetBotId: z.string().min(2).max(32).nullable(),
-  codeChallengeS256: z.string().length(43).nullable(),
-  allowedRoomIds: z.array(z.string().min(1).max(160)).max(64),
+  targetBotId: ExternalBotIdSchema.nullable(),
+  codeChallengeS256: PkceCodeChallengeS256Schema.nullable(),
+  allowedRoomIds: z.array(ExternalBotRoomIdSchema).max(64),
   issuedAtMs: z.number().int().nonnegative(),
   expiresAtMs: z.number().int().nonnegative(),
 });
@@ -171,17 +265,12 @@ export type IssueExternalBotPairingCodeResponse = z.infer<
   typeof IssueExternalBotPairingCodeResponseSchema
 >;
 
-export const PairExternalBotRequestSchema = z.strictObject({
-  grantType: z.literal(EXTERNAL_PAIRED_BOT_GRANT_PAIRING),
+const PairExternalBotCommonFields = {
   code: z.string().min(1).max(256),
-  botId: z
-    .string()
-    .min(2)
-    .max(32)
-    .regex(/^[a-z][a-z0-9_-]*$/),
-  displayName: z.string().min(1).max(64),
-  role: z.string().min(1).max(64),
-  avatar: z.string().min(1).max(128).optional(),
+  botId: ExternalBotIdSchema,
+  displayName: boundedTextSchema(64),
+  role: boundedTextSchema(64),
+  avatar: boundedTextSchema(128).optional(),
   color: z
     .string()
     .regex(/^#[0-9a-fA-F]{6}$/)
@@ -192,8 +281,21 @@ export const PairExternalBotRequestSchema = z.strictObject({
     .max(64)
     .regex(/^[a-z0-9_-]+$/)
     .optional(),
-  endpointUrl: z.string().min(1).max(512).optional(),
-});
+  endpointUrl: ExternalBotEndpointUrlSchema.optional(),
+};
+
+export const PairExternalBotRequestSchema = z.discriminatedUnion("grantType", [
+  z.strictObject({
+    grantType: z.literal(EXTERNAL_PAIRED_BOT_GRANT_PAIRING),
+    ...PairExternalBotCommonFields,
+  }),
+  z.strictObject({
+    grantType: z.literal("authorization_code"),
+    ...PairExternalBotCommonFields,
+    codeVerifier: PkceCodeVerifierSchema,
+    codeChallengeS256: PkceCodeChallengeS256Schema.optional(),
+  }),
+]);
 export type PairExternalBotRequest = z.infer<typeof PairExternalBotRequestSchema>;
 
 export const PairExternalBotResponseSchema = z.strictObject({

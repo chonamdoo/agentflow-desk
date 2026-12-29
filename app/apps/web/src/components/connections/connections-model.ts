@@ -214,10 +214,18 @@ export function formatExternalBotErrorKo(err: unknown): string {
         return "이미 사용한 연결 코드예요. 새 코드를 발급해 주세요.";
       case "too_many_attempts":
         return "시도 횟수가 너무 많아요. 잠시 뒤 새 코드로 다시 시도해 주세요.";
+      case "pkce_invalid":
+        return "보안 검증 값(PKCE)이 올바르지 않아요. 다시 시도해 주세요.";
       case "bot_id_taken":
         return "이미 같은 ID로 연결된 외부 봇이 있어요.";
       case "bot_not_found":
         return "연결된 외부 봇을 찾을 수 없어요.";
+      case "bot_revoked":
+        return "이미 연결이 해제된 외부 봇이에요. 다시 연결하려면 새 코드를 발급해 주세요.";
+      case "bot_id_mismatch":
+        return "연결 코드에 지정된 봇 ID와 입력한 봇 ID가 달라요.";
+      case "cache_full":
+        return "대기 중인 연결 요청이 너무 많아요. 잠시 뒤 다시 시도해 주세요.";
       case "secret_leak_detected":
         return "허용되지 않는 주소나 민감한 정보가 들어 있어 요청을 막았어요.";
       case "validation_failed":
@@ -291,9 +299,27 @@ export function resolveEffectiveChannelDef(
   def: ChannelDefinition,
   capability: ChannelCapabilities | undefined,
   scopes: readonly string[] | undefined,
+  hasServerCapabilities = capability !== undefined,
 ): EffectiveChannelDefinition {
+  if (hasServerCapabilities && !capability) {
+    return {
+      ...def,
+      sendMode: def.id === "signed_webhook" ? "inbound_only" : "read_only",
+      shortSummary: "서버 지원 정보 없음 · 읽기 전용",
+      detailScope: "서버 지원 정보를 확인하지 못해 전송을 막았어요",
+      supportsSendTest: false,
+      canReceive: false,
+      canDraft: false,
+      canSendAfterApproval: false,
+      supportsSmtp: false,
+      readOnlyMode: true,
+      supportsAutoIngest: false,
+      accountSendDenied: false,
+    };
+  }
+
   const canReceive = capability ? capability.canReceive : def.id !== "x" && def.id !== "linkedin";
-  const canDraft = capability ? capability.canDraft : def.id === "gmail";
+  const canDraft = capability ? capability.canDraft : def.id === "gmail" || def.id === "slack";
   const serverCanSendAfterApproval = capability
     ? capability.canSendAfterApproval && !capability.readOnlyMode
     : def.sendMode === "approval_send";
@@ -301,11 +327,11 @@ export function resolveEffectiveChannelDef(
   const supportsAutoIngest = capability ? capability.supportsAutoIngest : false;
 
   const requiredSendScope = SEND_SCOPE_BY_CHANNEL[def.id];
-  const hasScopedInfo = Array.isArray(scopes) && scopes.length > 0;
+  const isConnectedAccountScopeList = Array.isArray(scopes);
   const accountSendDenied = Boolean(
     serverCanSendAfterApproval &&
       requiredSendScope &&
-      hasScopedInfo &&
+      isConnectedAccountScopeList &&
       !scopes.includes(requiredSendScope),
   );
 
@@ -322,13 +348,21 @@ export function resolveEffectiveChannelDef(
   if (def.id === "gmail") {
     if (accountSendDenied || readOnlyMode) {
       sendMode = "read_only";
-      shortSummary = "읽기 · 검색 전용 (보내기 권한 없음)";
-      detailScope = "읽기 · 검색 전용 · 답장 발송 권한 없음";
+      shortSummary = canDraft
+        ? "읽기 · 검색 · 초안 전용 (보내기 권한 없음)"
+        : "읽기 · 검색 전용 (보내기 권한 없음)";
+      detailScope = canDraft
+        ? "읽기 · 검색 · 초안 전용 · 답장 발송 권한 없음"
+        : "읽기 · 검색 전용 · 답장 발송 권한 없음";
       supportsSendTest = false;
     } else if (canSendAfterApproval) {
       sendMode = "approval_send";
-      shortSummary = "읽기 · 검색 · 초안 · 승인 후 답장 발송";
-      detailScope = "읽기 · 검색 · 초안 · 승인 후 답장 발송";
+      shortSummary = canDraft
+        ? "읽기 · 검색 · 초안 · 승인 후 답장 발송"
+        : "읽기 · 검색 · 승인 후 답장 발송";
+      detailScope = canDraft
+        ? "읽기 · 검색 · 초안 · 승인 후 답장 발송"
+        : "읽기 · 검색 · 승인 후 답장 발송";
     }
   } else if (def.id === "imap_smtp") {
     if (!supportsSmtp || readOnlyMode) {
@@ -345,8 +379,8 @@ export function resolveEffectiveChannelDef(
       supportsSendTest = false;
     } else if (canSendAfterApproval) {
       sendMode = "approval_send";
-      shortSummary = "초안 작성 · 승인 후 게시";
-      detailScope = "초안 작성 · 승인 후 게시";
+      shortSummary = canDraft ? "초안 작성 · 승인 후 게시" : "승인 후 게시";
+      detailScope = canDraft ? "초안 작성 · 승인 후 게시" : "승인 후 게시";
     }
   } else if (def.id === "x" || def.id === "linkedin") {
     if (accountSendDenied) {
@@ -358,8 +392,16 @@ export function resolveEffectiveChannelDef(
       supportsSendTest = false;
     } else if (!canReceive && canSendAfterApproval) {
       sendMode = "approval_send";
-      shortSummary = "초안 작성 · 승인 후 게시 (수신 미지원)";
-      detailScope = "초안 작성 · 승인 후 게시 · 메시지 수신 미지원";
+      shortSummary = canDraft
+        ? "초안 작성 · 승인 후 게시 (수신 미지원)"
+        : "승인 후 게시 (수신 미지원)";
+      detailScope = canDraft
+        ? "초안 작성 · 승인 후 게시 · 메시지 수신 미지원"
+        : "승인 후 게시 · 메시지 수신 미지원";
+    } else if (canReceive && canSendAfterApproval) {
+      sendMode = "approval_send";
+      shortSummary = canDraft ? "초안 작성 · 승인 후 게시" : "승인 후 게시";
+      detailScope = canDraft ? "초안 작성 · 승인 후 게시" : "승인 후 게시";
     }
   } else if (def.id === "signed_webhook") {
     sendMode = "inbound_only";
@@ -461,8 +503,8 @@ export const CHANNEL_DEFINITIONS: readonly ChannelDefinition[] = [
   {
     id: "x",
     title: "X",
-    shortSummary: "초안 작성 · 승인 후 게시",
-    detailScope: "초안 작성 · 승인 후 게시",
+    shortSummary: "승인 후 게시 (수신 미지원)",
+    detailScope: "승인 후 게시 · 메시지 수신 미지원",
     category: "social",
     sendMode: "approval_send",
     supportsSendTest: false,
@@ -473,8 +515,8 @@ export const CHANNEL_DEFINITIONS: readonly ChannelDefinition[] = [
   {
     id: "linkedin",
     title: "LinkedIn",
-    shortSummary: "초안 작성 · 승인 후 게시",
-    detailScope: "초안 작성 · 승인 후 게시",
+    shortSummary: "승인 후 게시 (수신 미지원)",
+    detailScope: "승인 후 게시 · 메시지 수신 미지원",
     category: "social",
     sendMode: "approval_send",
     supportsSendTest: false,
@@ -485,8 +527,8 @@ export const CHANNEL_DEFINITIONS: readonly ChannelDefinition[] = [
   {
     id: "threads",
     title: "Threads",
-    shortSummary: "초안 작성 · 승인 후 게시",
-    detailScope: "초안 작성 · 승인 후 게시",
+    shortSummary: "승인 후 게시",
+    detailScope: "승인 후 게시",
     category: "social",
     sendMode: "approval_send",
     supportsSendTest: false,

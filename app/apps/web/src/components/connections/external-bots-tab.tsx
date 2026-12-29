@@ -5,7 +5,7 @@ import {
   type PairExternalBotRequest,
 } from "@codeden/contracts";
 import { Bot, Check, Copy, Lock, MessageSquare, Plus, RefreshCw, Users, X } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { copyText } from "@/lib/clipboard";
 import { useSecondClock } from "@/lib/second-clock";
 import { cn } from "@/lib/utils";
@@ -42,11 +42,13 @@ export interface ExternalBotsTabProps {
   readonly loadState?: ExternalBotsLoadState;
   readonly loadMessage?: string | null;
   readonly capabilities?: ExternalBotsCapabilities | null;
+  readonly capabilitiesPending?: boolean;
   readonly capabilitiesError?: boolean;
   readonly revokingBotId?: string | null;
   readonly onRetryLoad?: () => void;
   readonly onIssuePairingCode?: (input: {
     allowedRoomIds: string[];
+    botId?: string;
   }) => Promise<IssueExternalBotPairingCodeResponse>;
   readonly onPairBot?: (input: PairExternalBotRequest) => Promise<PairExternalBotSummary>;
   readonly onDisconnectBot?: (botId: string) => void | Promise<void>;
@@ -96,6 +98,7 @@ export function ExternalBotsTab({
   loadState = "idle",
   loadMessage = null,
   capabilities = null,
+  capabilitiesPending = false,
   capabilitiesError = false,
   revokingBotId = null,
   onRetryLoad,
@@ -104,13 +107,23 @@ export function ExternalBotsTab({
   onDisconnectBot,
   onOpenRoom,
 }: ExternalBotsTabProps) {
+  const mountedRef = useRef(true);
+  const panelMountRef = useCallback((node: HTMLDivElement | null) => {
+    mountedRef.current = node !== null;
+  }, []);
+  const mintSeqRef = useRef(0);
+  const pairSeqRef = useRef(0);
+  const copySeqRef = useRef(0);
+  const revokeSeqRef = useRef(0);
+
   const [selection, setSelection] = useState<ExternalBotSelection | "closed">(null);
   const [confirmDisconnectId, setConfirmDisconnectId] = useState<string | null>(null);
   const [localRevokingId, setLocalRevokingId] = useState<string | null>(null);
   const [pairingOpen, setPairingOpen] = useState(false);
   const [roomIdsInput, setRoomIdsInput] = useState("");
+  const [pairTargetBotId, setPairTargetBotId] = useState("");
   const [issuedCode, setIssuedCode] = useState<IssueExternalBotPairingCodeResponse | null>(null);
-  const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedCodeValue, setCopiedCodeValue] = useState<string | null>(null);
   const [minting, setMinting] = useState(false);
   const [pairCodeInput, setPairCodeInput] = useState("");
   const [pairBotId, setPairBotId] = useState("");
@@ -123,16 +136,21 @@ export function ExternalBotsTab({
 
   const nowMs = useSecondClock(issuedCode !== null);
   const codeExpired = issuedCode !== null && issuedCode.expiresAtMs <= nowMs;
+  const isSubmittedCodeExpired = Boolean(
+    issuedCode && codeExpired && pairCodeInput.trim() === issuedCode.code,
+  );
+  const copiedCode = issuedCode !== null && copiedCodeValue === issuedCode.code;
   const activeRevokingId = revokingBotId ?? localRevokingId;
-  const canManageLive =
-    !capabilitiesError &&
-    loadState !== "feature_disabled" &&
-    loadState !== "owner_required" &&
-    loadState !== "unavailable" &&
-    loadState !== "error" &&
-    loadState !== "loading";
+  const anyActionBusy = minting || pairingBusy || activeRevokingId !== null;
+  const capabilitiesResolved = !capabilitiesPending && !capabilitiesError && capabilities !== null;
+  const canMintOrPair =
+    capabilitiesResolved && capabilities.pairingSupported === true && loadState === "ok";
+  const canRevoke =
+    capabilitiesResolved && capabilities.oneClickRevoke === true && loadState === "ok";
   const pairingAllowed =
-    canManageLive && Boolean(onIssuePairingCode) && Boolean(onPairBot);
+    canMintOrPair && Boolean(onIssuePairingCode) && Boolean(onPairBot);
+  const showPairingDisabledNotice =
+    capabilitiesResolved && capabilities.pairingSupported === false && loadState !== "feature_disabled";
 
   const securityTitle = securityTitleFromCapabilities(capabilities);
   const query = search.trim().normalize("NFC").toLowerCase();
@@ -175,31 +193,76 @@ export function ExternalBotsTab({
       ? (catalog.find((item) => item.id === effectiveSelection.id) ?? null)
       : null;
 
+  const closePairingPanel = () => {
+    mintSeqRef.current += 1;
+    copySeqRef.current += 1;
+    setPairingOpen(false);
+    setIssuedCode(null);
+    setPairCodeInput("");
+    setPairTargetBotId("");
+    setCopiedCodeValue(null);
+    setPairingError(null);
+  };
+
+  const openReconnectPairing = (bot: ExternalBotEntry) => {
+    if (!pairingAllowed || anyActionBusy) return;
+    mintSeqRef.current += 1;
+    copySeqRef.current += 1;
+    setIssuedCode(null);
+    setPairCodeInput("");
+    setCopiedCodeValue(null);
+    setPairingError(null);
+    setPairingNotice(null);
+    setPairTargetBotId(bot.botId);
+    setPairBotId(bot.botId);
+    setPairDisplayName(bot.displayName);
+    setPairRole(bot.summary);
+    setRoomIdsInput(bot.rooms.map((room) => room.roomId).join(", "));
+    setPairingOpen(true);
+  };
+
   const handleMintCode = async () => {
-    if (!onIssuePairingCode || !pairingAllowed || minting) return;
+    if (!onIssuePairingCode || !pairingAllowed || anyActionBusy) return;
+    const seq = ++mintSeqRef.current;
+    copySeqRef.current += 1;
+    const targetBotId = pairTargetBotId.trim();
     setMinting(true);
     setPairingError(null);
     setPairingNotice(null);
-    setCopiedCode(false);
+    setCopiedCodeValue(null);
     try {
-      const issued = await onIssuePairingCode({ allowedRoomIds: parseRoomIds(roomIdsInput) });
+      const issued = await onIssuePairingCode({
+        allowedRoomIds: parseRoomIds(roomIdsInput),
+        ...(targetBotId ? { botId: targetBotId } : {}),
+      });
+      if (!mountedRef.current || mintSeqRef.current !== seq) return;
       setIssuedCode(issued);
       setPairCodeInput(issued.code);
+      if (issued.targetBotId) {
+        setPairBotId(issued.targetBotId);
+      }
       setPairingNotice("1회용 연결 코드를 발급했어요. 제한 시간 안에 연결을 마쳐 주세요.");
     } catch (err) {
+      if (!mountedRef.current || mintSeqRef.current !== seq) return;
       setIssuedCode(null);
       setPairingError(formatExternalBotErrorKo(err));
     } finally {
-      setMinting(false);
+      if (mountedRef.current && mintSeqRef.current === seq) {
+        setMinting(false);
+      }
     }
   };
 
   const handleCopyCode = () => {
     if (!issuedCode || codeExpired) return;
-    void copyText(issuedCode.code).then((ok) => {
+    const seq = ++copySeqRef.current;
+    const codeSnapshot = issuedCode.code;
+    void copyText(codeSnapshot).then((ok) => {
+      if (!mountedRef.current || copySeqRef.current !== seq) return;
       if (ok) {
-        setCopiedCode(true);
+        setCopiedCodeValue(codeSnapshot);
       } else {
+        setCopiedCodeValue(null);
         setPairingError("클립보드에 복사하지 못했어요. 코드를 직접 선택해 복사해 주세요.");
       }
     });
@@ -207,7 +270,7 @@ export function ExternalBotsTab({
 
   const handlePairSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!onPairBot || !pairingAllowed || pairingBusy || codeExpired) return;
+    if (!onPairBot || !pairingAllowed || anyActionBusy || isSubmittedCodeExpired) return;
     const trimmedCode = pairCodeInput.trim();
     const trimmedBotId = pairBotId.trim();
     const trimmedName = pairDisplayName.trim();
@@ -216,6 +279,7 @@ export function ExternalBotsTab({
       setPairingError("연결 코드, 봇 ID, 이름, 역할을 모두 입력해 주세요.");
       return;
     }
+    const seq = ++pairSeqRef.current;
     setPairingBusy(true);
     setPairingError(null);
     setPairingNotice(null);
@@ -228,38 +292,50 @@ export function ExternalBotsTab({
         role: trimmedRole,
         providerId: pairProviderId,
       });
+      if (!mountedRef.current || pairSeqRef.current !== seq) return;
+      copySeqRef.current += 1;
       setIssuedCode(null);
       setPairCodeInput("");
+      setPairTargetBotId("");
       setPairBotId("");
       setPairDisplayName("");
-      setCopiedCode(false);
+      setCopiedCodeValue(null);
       setPairingOpen(false);
       setSelection({ kind: "paired", botId: paired.botId });
       setPairingNotice(`${trimmedName} 연결을 마쳤어요.`);
     } catch (err) {
+      if (!mountedRef.current || pairSeqRef.current !== seq) return;
       setPairingError(formatExternalBotErrorKo(err));
     } finally {
-      setPairingBusy(false);
+      if (mountedRef.current && pairSeqRef.current === seq) {
+        setPairingBusy(false);
+      }
     }
   };
 
   const handleConfirmRevoke = async (botId: string) => {
-    if (!onDisconnectBot || !canManageLive || activeRevokingId !== null) return;
+    if (!onDisconnectBot || !canRevoke || anyActionBusy) return;
+    const seq = ++revokeSeqRef.current;
     setLocalRevokingId(botId);
     setPairingError(null);
     setPairingNotice(null);
     try {
       await onDisconnectBot(botId);
+      if (!mountedRef.current || revokeSeqRef.current !== seq) return;
       setConfirmDisconnectId(null);
     } catch (err) {
+      if (!mountedRef.current || revokeSeqRef.current !== seq) return;
       setPairingError(formatExternalBotErrorKo(err));
     } finally {
-      setLocalRevokingId(null);
+      if (mountedRef.current && revokeSeqRef.current === seq) {
+        setLocalRevokingId(null);
+      }
     }
   };
 
   return (
     <div
+      ref={panelMountRef}
       className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_320px]"
       data-testid="connections-external-bots-panel"
     >
@@ -282,11 +358,15 @@ export function ExternalBotsTab({
           {onIssuePairingCode && onPairBot ? (
             <button
               type="button"
-              disabled={!pairingAllowed}
+              disabled={!pairingAllowed || anyActionBusy}
               data-testid="external-bot-open-pairing-btn"
               onClick={() => {
-                setPairingOpen((prev) => !prev);
-                setPairingError(null);
+                if (pairingOpen) {
+                  closePairingPanel();
+                } else {
+                  setPairingOpen(true);
+                  setPairingError(null);
+                }
               }}
               className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-[var(--r-md)] bg-[var(--action)] px-3 text-[length:var(--t-2xs)] font-semibold text-[var(--action-ink)] disabled:bg-[var(--s2)] disabled:text-[var(--fg3)]"
             >
@@ -296,12 +376,30 @@ export function ExternalBotsTab({
           ) : null}
         </div>
 
+        {capabilitiesPending ? (
+          <div
+            data-testid="external-bots-capabilities-pending"
+            className="rounded-[var(--r-md)] bg-[var(--s1)] px-4 py-3 text-[length:var(--t-2xs)] text-[var(--fg3)]"
+          >
+            연결 가능 기능 상태를 확인하는 중이에요. 확인될 때까지 연결 변경을 잠시 멈춰요.
+          </div>
+        ) : null}
+
         {capabilitiesError ? (
           <div
             data-testid="external-bots-capabilities-error"
             className="rounded-[var(--r-md)] bg-[var(--s1)] px-4 py-3 text-[length:var(--t-ui)] text-[var(--failed)]"
           >
             연결 가능 기능 상태를 확인하지 못했어요. 확인될 때까지 외부 봇 연결 변경을 멈춰요.
+          </div>
+        ) : null}
+
+        {showPairingDisabledNotice ? (
+          <div
+            data-testid="external-bots-pairing-disabled-notice"
+            className="rounded-[var(--r-md)] bg-[var(--s1)] px-4 py-3 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg2)]"
+          >
+            서버 정책상 외부 봇 연결 코드 발급이 지금은 꺼져 있어요. 서버에서 허용하면 새 봇을 연결할 수 있어요.
           </div>
         ) : null}
 
@@ -398,14 +496,30 @@ export function ExternalBotsTab({
               <button
                 type="button"
                 aria-label="연결 창 닫기"
-                onClick={() => setPairingOpen(false)}
-                className="grid size-7 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+                disabled={anyActionBusy}
+                data-testid="external-bot-close-pairing-btn"
+                onClick={closePairingPanel}
+                className="grid size-7 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:opacity-50"
               >
                 <X className="size-4" aria-hidden="true" />
               </button>
             </div>
 
             <div className="flex flex-col gap-2 rounded-[var(--r-md)] bg-[var(--s2)] p-3">
+              <label className="flex flex-col gap-1">
+                <span className="text-[length:var(--t-2xs)] font-medium text-[var(--fg2)]">
+                  다시 연결할 봇 ID (선택)
+                </span>
+                <input
+                  type="text"
+                  value={pairTargetBotId}
+                  onChange={(event) => setPairTargetBotId(event.target.value)}
+                  placeholder="기존 봇을 다시 연결할 때만 입력해요"
+                  autoComplete="off"
+                  data-testid="external-bot-target-id-input"
+                  className="min-h-9 rounded-[var(--r-md)] bg-[var(--s1)] px-3 text-[length:var(--t-ui)] text-[var(--fg)] outline-none placeholder:text-[var(--fg3)]"
+                />
+              </label>
               <label className="flex flex-col gap-1">
                 <span className="text-[length:var(--t-2xs)] font-medium text-[var(--fg2)]">
                   허용할 방 ID (쉼표로 구분, 비워도 돼요)
@@ -425,7 +539,7 @@ export function ExternalBotsTab({
                 </span>
                 <button
                   type="button"
-                  disabled={minting}
+                  disabled={anyActionBusy}
                   data-testid="external-bot-mint-code-btn"
                   onClick={() => void handleMintCode()}
                   className="min-h-8 shrink-0 rounded-[var(--r-md)] bg-[var(--action)] px-3 text-[length:var(--t-2xs)] font-semibold text-[var(--action-ink)] disabled:opacity-50"
@@ -547,14 +661,16 @@ export function ExternalBotsTab({
               <div className="flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setPairingOpen(false)}
-                  className="min-h-9 rounded-[var(--r-md)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg3)] hover:text-[var(--fg)]"
+                  disabled={anyActionBusy}
+                  data-testid="external-bot-cancel-pairing-btn"
+                  onClick={closePairingPanel}
+                  className="min-h-9 rounded-[var(--r-md)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg3)] hover:text-[var(--fg)] disabled:opacity-50"
                 >
                   취소
                 </button>
                 <button
                   type="submit"
-                  disabled={pairingBusy || codeExpired}
+                  disabled={anyActionBusy || isSubmittedCodeExpired}
                   data-testid="external-bot-pair-submit-btn"
                   className="min-h-9 rounded-[var(--r-md)] bg-[var(--action)] px-4 text-[length:var(--t-ui)] font-semibold text-[var(--action-ink)] disabled:bg-[var(--s2)] disabled:text-[var(--fg3)]"
                 >
@@ -780,7 +896,7 @@ export function ExternalBotsTab({
               <div className="flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  disabled={activeRevokingId === selectedPaired.botId}
+                  disabled={anyActionBusy}
                   onClick={() => setConfirmDisconnectId(null)}
                   className="min-h-8 rounded-[var(--r-md)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg3)] hover:text-[var(--fg)] disabled:opacity-50"
                 >
@@ -788,7 +904,7 @@ export function ExternalBotsTab({
                 </button>
                 <button
                   type="button"
-                  disabled={!canManageLive || activeRevokingId === selectedPaired.botId}
+                  disabled={!canRevoke || anyActionBusy}
                   data-testid="external-bot-disconnect-confirm"
                   onClick={() => void handleConfirmRevoke(selectedPaired.botId)}
                   className="min-h-8 rounded-[var(--r-md)] bg-[var(--action)] px-3 text-[length:var(--t-2xs)] font-semibold text-[var(--action-ink)] disabled:opacity-50"
@@ -798,7 +914,7 @@ export function ExternalBotsTab({
               </div>
             </div>
           ) : (
-            <div className="flex items-center gap-2 border-t border-[var(--line)] pt-4">
+            <div className="flex flex-wrap items-center gap-2 border-t border-[var(--line)] pt-4">
               <button
                 type="button"
                 disabled={selectedPaired.rooms.length === 0 || !onOpenRoom}
@@ -810,10 +926,24 @@ export function ExternalBotsTab({
               >
                 대화 열기
               </button>
+              {onIssuePairingCode &&
+              onPairBot &&
+              (selectedPaired.status === "auth_expired" ||
+                selectedPaired.status === "disconnected") ? (
+                <button
+                  type="button"
+                  disabled={!pairingAllowed || anyActionBusy}
+                  data-testid="external-bot-reconnect-btn"
+                  onClick={() => openReconnectPairing(selectedPaired)}
+                  className="min-h-9 rounded-[var(--r-md)] bg-[var(--s2)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg2)] hover:bg-[var(--s3)] hover:text-[var(--fg)] disabled:opacity-50"
+                >
+                  다시 연결
+                </button>
+              ) : null}
               {onDisconnectBot && selectedPaired.status !== "disconnected" ? (
                 <button
                   type="button"
-                  disabled={!canManageLive || activeRevokingId === selectedPaired.botId}
+                  disabled={!canRevoke || anyActionBusy}
                   data-testid="external-bot-disconnect-btn"
                   onClick={() => setConfirmDisconnectId(selectedPaired.botId)}
                   className="min-h-9 rounded-[var(--r-md)] px-3 text-[length:var(--t-ui)] font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:opacity-50"

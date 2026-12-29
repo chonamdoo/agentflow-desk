@@ -154,7 +154,15 @@ async function fetchExternalPairedBots(
 export async function issueExternalBotPairingCode(
   input: IssueExternalBotPairingCodeRequest,
 ): Promise<IssueExternalBotPairingCodeResponse> {
-  const body = IssueExternalBotPairingCodeRequestSchema.parse(input);
+  const req = IssueExternalBotPairingCodeRequestSchema.safeParse(input);
+  if (!req.success) {
+    throw new ConnectionsApiError(
+      400,
+      "validation_failed",
+      req.error.issues[0]?.message ?? "Invalid pairing code request",
+    );
+  }
+  const body = req.data;
   const res = await fetch(`${serverOrigin}/api/external-bots/pairing-codes`, {
     method: "POST",
     credentials: "include",
@@ -180,7 +188,15 @@ export async function issueExternalBotPairingCode(
 export async function pairExternalBot(
   input: PairExternalBotRequest,
 ): Promise<PairExternalBotSummary> {
-  const body = PairExternalBotRequestSchema.parse(input);
+  const req = PairExternalBotRequestSchema.safeParse(input);
+  if (!req.success) {
+    throw new ConnectionsApiError(
+      400,
+      "validation_failed",
+      req.error.issues[0]?.message ?? "Invalid pairing request",
+    );
+  }
+  const body = req.data;
   const res = await fetch(`${serverOrigin}/api/external-bots/pair`, {
     method: "POST",
     credentials: "include",
