@@ -1,4 +1,5 @@
 export { NARA_DOCK_WIDTH, NaraDock, type NaraDockState } from "./dock-panel";
+export { CompactionStatusBar, type CompactionStatusBarProps } from "./compaction-status-bar";
 export {
   AgentsSheet,
   type AgentsSheetProps,

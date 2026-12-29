@@ -22,6 +22,7 @@ import {
   classifyRespondError,
   clearQuestionExpressRetryId,
   clearQuestionOutcome,
+  CompactionStatusBar,
   decisionBlockKey,
   endQuestionOutcomeCheck,
   endQuestionSubmission,
@@ -60,6 +61,7 @@ import {
   createClientMessageId,
   shouldPreserveClientMessageIdOnError,
 } from "@/lib/client-message-id";
+import { useCompactSession } from "@/lib/compact-session";
 import { useI18n } from "@/lib/i18n";
 import {
   createOfflineApiError,
@@ -81,7 +83,15 @@ import { checksRunning } from "@/lib/transcript/checks";
 import { activeTurn, hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { latestFollowups } from "@/lib/transcript/timeline";
 import { useReadOnlyReason } from "@/lib/view-only";
+import { useViewport } from "@/lib/viewport";
+import {
+  isCompactionRetryAllowed,
+  resolveEffectiveCompactionStatus,
+  useCompactionStatusStore,
+} from "@/stores/compaction-status";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
+import { useLiveSurfaceStore } from "@/stores/live-surface";
 import { useNewSessionStore } from "@/stores/new-session";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useUiStore } from "@/stores/ui";
@@ -241,6 +251,45 @@ function QuestionFollowUpComposer({
   );
 }
 
+function SessionCompactionStatusDock({
+  session,
+  phase,
+  error,
+  focus,
+  offline,
+  viewOnly,
+  readOnlyReason,
+}: {
+  session: Session;
+  phase: ReturnType<typeof resolveEffectiveCompactionStatus>["phase"];
+  error: string | null;
+  focus: string | null;
+  offline: boolean;
+  viewOnly: boolean;
+  readOnlyReason: string | null;
+}) {
+  const { lang } = useI18n();
+  const compactAction = useCompactSession(session);
+  const canRetry = isCompactionRetryAllowed({
+    phase,
+    offline,
+    viewOnly,
+    blockedReason: compactAction.blocked,
+    supported: compactAction.supported,
+  });
+  return (
+    <CompactionStatusBar
+      phase={phase}
+      error={error}
+      canRetry={canRetry}
+      retryBlockedReason={
+        offline ? offlineActionErrorMessage(lang) : (readOnlyReason ?? compactAction.blocked)
+      }
+      onRetry={() => compactAction.compact(focus)}
+    />
+  );
+}
+
 function useFollowupSender({
   sessionId,
   accountId,
@@ -389,6 +438,12 @@ export function ThreadView({
   const queryClient = useQueryClient();
   const offline = useClientDisconnected();
   const readOnlyReason = useReadOnlyReason();
+  const viewport = useViewport();
+  const liveMirrorOpen = useLiveSurfaceStore((s) => s.open);
+  const liveMirrorExpanded = useLiveSurfaceStore((s) => s.expanded);
+  const liveMirrorSessionId = useLiveSurfaceStore((s) => s.sessionId);
+  const desktopMirrorExpanded =
+    !viewport.phone && liveMirrorOpen && liveMirrorExpanded && liveMirrorSessionId === sessionId;
   const {
     pendingQuestion,
     hasPendingApproval,
@@ -538,7 +593,24 @@ export function ThreadView({
     readonly away: boolean;
   }>({ sessionId, away: false });
   const awayFromEnd = awayState.sessionId === sessionId && awayState.away;
+  const [newResponseState, setNewResponseState] = useState<{
+    readonly sessionId: string;
+    readonly hasNew: boolean;
+  }>({ sessionId, hasNew: false });
+  const hasNewResponse = newResponseState.sessionId === sessionId && newResponseState.hasNew;
   const scrollToEndRef = useRef<(() => void) | null>(null);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const compactEntry = useCompactionStatusStore((s) => s.bySession[sessionId]);
+  const compactionStatus = useMemo(
+    () =>
+      resolveEffectiveCompactionStatus(
+        compactEntry,
+        visibleTranscript ?? undefined,
+        threadId,
+        offline,
+      ),
+    [compactEntry, offline, threadId, visibleTranscript],
+  );
   const liveSurfaces = useLiveSurfaceSession(sessionId);
   const [syncedSessionId, setSyncedSessionId] = useState(sessionId);
   const [closedRequestIds, setClosedRequestIds] = useState<ReadonlySet<string>>(new Set());
@@ -970,6 +1042,11 @@ export function ThreadView({
         hideProjectMenu={hideProjectMenu}
         headerEnd={headerEnd}
       />
+      <div
+        data-testid="thread-body-below-header"
+        inert={desktopMirrorExpanded || undefined}
+        className="flex min-h-0 flex-1 flex-col"
+      >
       {belowHeader}
       <McpNotice session={session} />
       <WorktreeConflictNotice
@@ -1018,6 +1095,16 @@ export function ThreadView({
               ? (away) =>
                   setAwayState((prev) =>
                     prev.sessionId === sessionId && prev.away === away ? prev : { sessionId, away },
+                  )
+              : undefined
+          }
+          onHasNewResponseChange={
+            !history && !isArchivedRole(session)
+              ? (hasNew) =>
+                  setNewResponseState((prev) =>
+                    prev.sessionId === sessionId && prev.hasNew === hasNew
+                      ? prev
+                      : { sessionId, hasNew },
                   )
               : undefined
           }
@@ -1074,9 +1161,21 @@ export function ThreadView({
                     awayFromEnd &&
                     !suppressFollowups,
                 )}
+                hasNewResponse={hasNewResponse}
                 onScrollToBottom={() => scrollToEndRef.current?.()}
                 hidden={Boolean(dockedPayload && questionExpanded)}
               />
+              {!(dockedPayload && questionExpanded) && (
+                <SessionCompactionStatusDock
+                  session={session}
+                  phase={compactionStatus.phase}
+                  error={compactionStatus.error}
+                  focus={compactionStatus.focus}
+                  offline={offline}
+                  viewOnly={viewOnly}
+                  readOnlyReason={readOnlyReason}
+                />
+              )}
               <AgentsSheet
                 open={agentsSheetOpen}
                 sessionId={sessionId}
@@ -1249,6 +1348,7 @@ export function ThreadView({
             </div>
           </>
         ))}
+      </div>
     </div>
   );
 }

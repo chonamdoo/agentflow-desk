@@ -27,22 +27,23 @@ try {
       errors: errors.length,
     }));
   } else {
-    const { rows, screens, requestsCount } = await index.evaluate(() => ({
+    const { rows, screens, coverage, requestsCount } = await index.evaluate(() => ({
       rows: map,
-      screens: [...shots, ...steps].map(r => [r[3], address(r)]),
+      screens: [...shots, ...steps, ...details].map(r => [r[3], address(r)]),
       requestsCount: requests.length,
+      coverage: audit,
     }));
     assert.equal(rows.length, 548);
-    assert.equal(requestsCount, 25);
+    assert.equal(requestsCount, 35);
     const tabs = index.locator("#tabs button");
-    assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈"]);
+    assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈", "동작 대조"]);
     for (const button of await tabs.all()) {
       await button.click();
       assert.ok(await index.locator("article").first().isVisible(), await button.innerText());
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1110);
+    assert.equal(screens.length, 1711);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -50,12 +51,16 @@ try {
     }
     const seen = new Set();
     const jobs = [];
-    for (const [label, title, , refs, , state, result, href] of rows) {
+    for (const [label, title, criteria, refs, , state, result, href] of rows) {
       const line = Number(label.match(/(\d+)행$/)?.[1]);
       const section = source.slice(0, line).reverse().find(s => /^#+ [0-9]/.test(s))?.split(" ")[1];
       assert.equal(label.split(" · ")[1], section, label);
       assert.ok(!seen.has(line) && /^\| [^ |:-].*\|$/.test(source[line - 1]), label);
       assert.ok(!/^\|[ :|-]+$/.test(source[line]), label);
+      if ([56, 58, 65, 67, 221, 229, 580, 583, 645, 691, 704, 832, 893, 894, 916, 942, 949, 950].includes(line)) {
+        const cell = source[line - 1].split("|").at(-2).trim().replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+        assert.equal(criteria, cell, label);
+      }
       seen.add(line);
       assert.ok(title && result, label);
       assert.ok(refs.every(id => ids.has(id)), label);
@@ -129,7 +134,7 @@ try {
         assert.ok(await action.isDisabled(), id);
       }
     }
-    for (const [path, expected] of [["dev=iPhone&sheet=model", "action694"], ["dev=Android&at=set", "prefs"], ["dev=iPhone&at=ask", "pairedConfirm"]]) {
+    for (const [path, expected] of [["dev=iPhone&at=chat&sheet=model", "action694"], ["dev=iPhone&at=chat", "paired"], ["dev=Android&at=set", "prefs"], ["dev=iPhone&at=ask", "pairedConfirm"]]) {
       await index.goto(new URL("index.html?" + path, catalog).href);
       await index.waitForURL(url => url.searchParams.get("screen") === expected);
       assert.equal(await index.locator("#screen").inputValue(), expected);
@@ -156,19 +161,322 @@ try {
     await desk.getByTestId("live-surface-close").click();
     await rail.getByText("할 일 추가", { exact: true }).waitFor();
     assert.equal(await mirror.count(), 0);
-    const pending = jobs.slice();
+    const pending = [];
+    const legacy = (id, dev) => {
+      const url = new URL("index.html", catalog);
+      url.searchParams.set(id.startsWith("=") ? "example" : "at", id.replace(/^=/, ""));
+      if (dev) url.searchParams.set("dev", dev);
+      return url.href;
+    };
+    for (const id of ["term", "tools"]) {
+      await index.goto(legacy(id, "iPhone"));
+      await index.waitForURL(url => url.pathname === catalog.pathname && decodeURIComponent(url.hash) === "#동작 대조");
+    }
+    for (const alias of ["set", "review", "chat", "model"]) {
+      await index.goto(legacy(alias, "웹"));
+      await index.waitForURL(url => url.searchParams.get("platform") === "web");
+      assert.equal(await index.locator("#platform").inputValue(), "web", alias);
+    }
+    for (const [alias, screen] of [["ask_q", "answerTask"], ["=252", "answerChoices"]]) {
+      for (const [dev, platform] of [["Mac", "mac"], ["웹", "web"], ["Android", "phone"]]) {
+        await index.goto(legacy(alias, dev));
+        await index.waitForURL(url => url.searchParams.get("platform") === platform && url.searchParams.get("screen") === screen);
+        assert.equal(await index.locator("#platform").inputValue(), platform, alias);
+        await index.frameLocator("iframe").locator(".replyDock").waitFor();
+      }
+    }
+    for (const size of ["320x568", "568x320"]) {
+      for (const theme of themes) {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerTask", platform: "phone", device: "web", layout: "b", size, theme }).toString();
+        await index.goto(url.href);
+        const dock = index.frameLocator("iframe").locator(".replyDock");
+        await dock.getByRole("button", { name: "작업 보기" }).click();
+        await dock.getByText(/호환 범위 확인 중/).waitFor();
+        const options = dock.getByRole("radio");
+        await options.first().press("ArrowUp");
+        assert.ok(await options.last().evaluate(el => el.ownerDocument.activeElement === el), size);
+        await options.last().press("ArrowDown");
+        assert.ok(await options.first().evaluate(el => el.ownerDocument.activeElement === el), size);
+      }
+    }
+    await index.goto(legacy("st_pair", "Mac"));
+    await index.waitForURL(url => url.searchParams.get("platform") === "phone");
+    await index.frameLocator("iframe").locator(".phone").waitFor();
+    assert.equal(coverage.length, 589);
+    assert.equal(new Set(coverage.map(row => row[7])).size, coverage.length);
+    assert.equal(coverage.filter(row => row[5] === "제외").length, 12);
+    assert.equal(coverage.filter(row => row[6].length).length, 478);
+    const byId = new Map(screens);
+    for (const [, label, , refs, number, state, steps, alias] of coverage) {
+      if (state === "제외") {
+        assert.deepEqual(refs, []);
+        await index.goto(legacy(alias));
+        await index.waitForURL(url => url.pathname === catalog.pathname && decodeURIComponent(url.hash) === "#동작 대조");
+        continue;
+      }
+      assert.equal(refs.length, 1, label);
+      assert.ok(byId.has(refs[0]), label);
+      const link = new URL(byId.get(refs[0]), catalog);
+      if (steps.length) assert.equal(refs[0], ({165: "+browser-answerTask", 552: "+browser-answerChoices"})[number] ?? "+detail" + number, label);
+      const platform = link.searchParams.get("platform");
+      if ([126, 277, 278, 507, 508, 509, 514, 515, 516, 541, 543].includes(number)) assert.equal(platform, "phone", label);
+      for (const theme of themes) {
+        link.searchParams.set("theme", theme);
+        const url = theme === "dark" ? legacy(alias) : link.href;
+        pending.push({ label, url, platform, target: link.searchParams.get("screen"), theme, steps });
+      }
+    }
+    const scenes = ["answerOne", "answerMany", "answerWrite", "answerLong", "answerSolo", "answerTask", "answerFold", "answerChoices", "answerDone", "answerClosed", "jump", "reading", "rendered", "packing", "packingError", "packed",
+      "schedule", "schedulePaused", "scheduleNew", "scheduleDetail",
+      "updateEntry", "updates", "updateTools", "updateApp", "updateUnknown", "updateQuiet", "updateConfirm"];
+    const features = [];
+    for (const prefix of ["", "browser-", "ios-", "android-", "web-"]) {
+      for (const target of scenes) {
+        const phone = ["ios-", "android-", "web-"].includes(prefix);
+        if (phone && target === "updateConfirm") continue;
+        const label = "+" + prefix + target;
+        const link = new URL(byId.get(label), catalog);
+        assert.equal(link.searchParams.get("screen"), target, label);
+        if (target.startsWith("update")) {
+          for (const line of [221, 229, 704]) assert.ok(rows.find(row => row[0].endsWith(" " + line + "행"))[3].includes(label), label);
+        }
+        for (const theme of themes) {
+          link.searchParams.set("theme", theme);
+          features.push({ label, url: link.href, target, theme, phone });
+        }
+      }
+    }
+    assert.equal(features.length, 264);
+    pending.unshift(...features);
+    pending.push(...jobs);
     async function verify() {
       const page = await context.newPage();
       page.setDefaultTimeout(9000);
       while (pending.length) {
-        const { label, url, target, theme } = pending.shift();
+        const { label, url, target, theme, steps, platform, phone } = pending.shift();
         await page.goto(url, { waitUntil: "domcontentloaded" });
+        if (platform) {
+          await page.waitForURL(link => link.searchParams.get("platform") === platform);
+          assert.equal(await page.locator("#platform").inputValue(), platform, label);
+        }
         assert.equal(await page.locator("#screen").inputValue(), target, label);
         assert.equal(await page.locator("iframe").count(), 1, label);
         const frame = page.frameLocator("iframe");
-        const selector = target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : ".stage,.phone";
+        const press = name => frame.getByRole("button", { name, exact: typeof name === "string" }).first().click();
+        const drop = () => frame.locator("body").evaluate(el => el.ownerDocument.defaultView.dispatchEvent(new Event("nara-drop")));
+        if (target === "sideChat") await frame.getByPlaceholder("질문 입력", { exact: true }).waitFor();
+        if (phone !== undefined) {
+          if (target === "updateEntry") {
+            const dot = frame.locator(".releaseDot:visible");
+            await dot.first().waitFor();
+            assert.equal(await dot.count(), 1, label);
+            await dot.click();
+            await dot.click();
+          }
+          if (target.startsWith("update")) {
+            await frame.locator(".releaseCenter").waitFor();
+            assert.equal(await frame.locator(".releaseDot:visible").count(), 0, label);
+            const expected = { updateQuiet: 0, updateUnknown: 0, updateTools: 1, updateApp: 1 }[target] ?? 2;
+            assert.equal(await frame.locator(".releaseNew").count(), expected, label);
+            if (target === "updateUnknown") assert.equal(await frame.getByText("최신", { exact: true }).count(), 0, label);
+            if (target === "updateConfirm") await press("취소");
+            if (target === "updates") {
+              await press(/^Codex/);
+              assert.equal(await frame.getByRole("button", { name: "지금 업데이트" }).count(), phone ? 0 : 1, label);
+              await press("나중에");
+              await press("알림 다시 표시");
+              await drop();
+              if (!phone) assert.ok(await frame.getByRole("button", { name: "지금 업데이트" }).isDisabled(), label);
+            }
+          } else if (target === "answerDone" || target === "answerClosed") {
+            await frame.locator(target === "answerDone" ? ".replySent" : ".replyClosed").waitFor();
+            assert.equal(await frame.locator(".replyDock").count(), 0, label);
+            assert.equal(await frame.getByLabel("메시지", { exact: true }).inputValue(), "검색 결과를 표로 정리해 줘.", label);
+          } else if (target === "answerTask" || target === "answerSolo" || target === "answerChoices") {
+            const card = frame.locator(".replyDock");
+            await card.waitFor();
+            assert.equal(await card.getByRole("button", { name: /이전|다음/ }).count(), 0, label);
+            const send = card.getByRole("button", { name: "보내기" });
+            assert.ok(await send.isDisabled(), label);
+            if (target === "answerChoices") assert.ok(await card.locator("kbd").count() <= 9);
+            if (target === "answerTask") {
+              await card.getByRole("button", { name: "작업 보기" }).click();
+              await card.getByText(/호환 범위 확인 중/).waitFor();
+            }
+            await card.getByRole("radio").last().click();
+            await send.click();
+            await frame.locator(".replySent").waitFor();
+            assert.equal(await card.count(), 0, label);
+          } else if (target.startsWith("answer")) {
+            const card = frame.getByRole("region", { name: "질문에 답하기" });
+            const action = name => card.getByRole("button", { name, exact: true });
+            if (target === "answerFold") await action("질문 펼치기").click();
+            const input = card.getByRole("textbox", { name: "기타 답변", exact: true });
+            await card.waitFor();
+            const message = frame.getByLabel("메시지", { exact: true });
+            await message.waitFor();
+            const draft = await message.inputValue();
+            const cardBox = await card.boundingBox();
+            const messageBox = await message.boundingBox();
+            assert.ok(cardBox.y + cardBox.height <= messageBox.y, label);
+            assert.equal(await input.getAttribute("placeholder"), "기타 답변", label);
+            assert.equal(await card.getByText("기타 답변", { exact: true }).count(), 0, label);
+            const original = await input.inputValue();
+            if (target === "answerLong") {
+              assert.ok(original.split("\n").length >= 5, label);
+              await input.fill(original + "\n" + "긴답변".repeat(80));
+              assert.ok(await input.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth), label);
+              await input.fill(original);
+              await action("다음").click();
+              await action("이전").click();
+              assert.equal(await input.inputValue(), original, label);
+            } else if (target === "answerMany") {
+              await action("이전").click();
+            } else if (target === "answerOne" || target === "answerFold") {
+              assert.equal(await action("이전").count(), 0, label);
+              assert.ok(await action("다음").isDisabled(), label);
+              await card.getByRole("radio").first().click();
+              await input.fill("다른 기기");
+              assert.equal(await card.getByRole("radio", { checked: true }).count(), 0, label);
+              await input.fill("");
+              assert.equal(await card.getByRole("radio", { checked: true }).count(), 1, label);
+            } else {
+              assert.equal(await input.inputValue(), "태블릿", label);
+            }
+            await action("다음").click();
+            if (target !== "answerMany") {
+              await card.getByRole("checkbox").nth(0).click();
+              await card.getByRole("checkbox").nth(1).click();
+            }
+            assert.equal(await input.inputValue(), "", label);
+            await input.fill("알림 내역");
+            assert.equal(await card.getByText("기타 답변", { exact: true }).count(), 0, label);
+            const followup = "두 선택지는 어떻게 달라요?";
+            await message.fill(followup);
+            await frame.getByRole("button", { name: "메시지 보내기", exact: true }).click();
+            const question = frame.locator(".historyLog .mine").filter({ hasText: followup });
+            await question.waitFor();
+            assert.equal(await question.count(), 1, label);
+            assert.equal(await message.inputValue(), "", label);
+            assert.equal(await frame.locator(".replySent").count(), 0, label);
+            assert.equal(await input.inputValue(), "알림 내역", label);
+            assert.equal(await card.getByRole("checkbox", { checked: true }).count(), 2, label);
+            await message.fill(draft || "설명을 더 듣고 싶어요.");
+            await action("질문 접기").click();
+            assert.ok(await message.isVisible(), label);
+            await press("대화 바로가기");
+            await frame.locator(".jumpIndex").getByRole("button", { name: /답변 대기/ }).click();
+            assert.equal(await input.inputValue(), "알림 내역", label);
+            assert.equal(await card.getByRole("checkbox", { checked: true }).count(), 2, label);
+            await action("다음").click();
+            assert.equal(await action("다음").count(), 0, label);
+            await card.getByRole("radio").last().click();
+            await action("답변 보내기").click();
+            const sent = frame.locator(".replySent");
+            await sent.waitFor();
+            assert.match(await sent.innerText(), /대화, 확인, 알림 내역/);
+            assert.ok((await sent.innerText()).includes(target === "answerLong" ? original : target === "answerWrite" ? "태블릿" : "웹"), label);
+            assert.equal(await sent.count(), 1, label);
+            assert.equal(await card.count(), 0, label);
+            assert.equal(await message.inputValue(), draft || "설명을 더 듣고 싶어요.", label);
+            assert.equal(await question.count(), 1, label);
+            const entries = await frame.locator(".historyLog .mine").allInnerTexts();
+            assert.equal(entries.at(-2), followup, label);
+            assert.equal(entries.at(-1), await sent.innerText(), label);
+          } else if (target === "rendered") {
+            await press("원문");
+            await frame.locator(".htmlResult pre").waitFor();
+            await press("HTML 확대");
+            await frame.locator(".previewLarge").waitFor();
+            await page.keyboard.press("Escape");
+            await frame.locator(".previewLarge").waitFor({ state: "hidden" });
+          } else if (target === "reading") {
+            if (phone) {
+              const dock = frame.locator(".activityRow");
+              const latest = dock.getByRole("button", { name: /맨 아래로/ });
+              const group = dock.locator(".mirDock");
+              await latest.waitFor();
+              assert.ok(await group.isVisible(), label);
+              const middle = await group.evaluate(el => el.getBoundingClientRect().left);
+              await latest.click();
+              await latest.waitFor({ state: "hidden" });
+              await group.evaluate(el => Promise.all(el.parentElement.getAnimations({ subtree: true }).map(a => a.finished)));
+              assert.ok(await group.evaluate(el => el.getBoundingClientRect().left) > middle, label);
+              await frame.locator(".historyLog").evaluate(el => { el.scrollTop = 0; });
+              await dock.getByRole("button", { name: "맨 아래로 이동", exact: true }).waitFor();
+              assert.equal(await frame.locator(".toLatest").count(), 0, label);
+            } else {
+              await press(/맨 아래로/);
+              await frame.locator(".toLatest").waitFor({ state: "hidden" });
+            }
+          } else if (target.startsWith("pack")) {
+            await frame.locator(".packing [role=status]").waitFor();
+            if (target === "packingError") {
+              if (theme === "dark") {
+                await drop();
+                await frame.locator(".packing button:disabled").waitFor();
+              } else {
+                await press("다시 시도");
+                await frame.getByText("대화 압축 중", { exact: true }).waitFor();
+              }
+            } else await press("압축 설명");
+          } else if (target === "jump") {
+            if (!phone) await press("대화 바로가기");
+            await frame.locator(".indexedQuestion").nth(4).locator("button").first().click();
+            await press("원래 위치");
+          } else if (target === "schedule" || target === "scheduleNew") {
+            if (target === "schedule") await press("새 일정");
+            await frame.getByLabel("일정 이름").fill("새 이슈 정리");
+            await frame.getByLabel("실행할 작업").fill("이슈를 날짜순으로 정리해 줘.");
+            await press("일정 만들기");
+            await frame.getByText("일시정지됨", { exact: true }).waitFor();
+          } else {
+            await press(target === "schedulePaused" ? "다시 켜기" : "일시정지");
+            await frame.getByText(target === "schedulePaused" ? "예약 실행 켜짐" : "일시정지됨", { exact: true }).waitFor();
+          }
+        }
+        if (steps?.length && target.startsWith("answer")) {
+          const card = frame.locator(".replyDock");
+          for (const [operation, name, value] of steps) {
+            if (operation === "fill") await card.getByPlaceholder(name, { exact: true }).fill(value);
+            else if (operation === "see") await frame.locator(".replySent").filter({ hasText: name }).waitFor();
+            else await card.getByText(name, { exact: false }).first().click();
+          }
+          assert.equal(await card.count(), 0, label);
+        } else if (steps?.length) {
+          const area = frame.locator('[data-detail="' + target.slice(6) + '"]');
+          const start = await area.innerText();
+          let previous = start;
+          for (const [operation, name, value] of steps) {
+            const control = role => area.getByRole(role, { name, exact: true });
+            if (operation !== "see") previous = await area.innerText();
+            if (operation === "click") {
+              await control("button").click();
+            } else if (operation === "select") {
+              await control("combobox").selectOption({ label: value });
+            } else if (operation === "fill") {
+              await control("textbox").fill(value);
+            } else {
+              assert.equal(operation, "see");
+              await area.filter({ hasText: name }).waitFor();
+            }
+          }
+          assert.notEqual(await area.innerText(), start, label);
+          assert.ok(!previous.includes(steps.at(-1)[1]), label);
+          if (["detail17", "detail102", "detail448", "detail515", "detail516", "detail523"].includes(target)) {
+            assert.equal(await area.getByRole("button", { name: /^(모델마다 비교하기|놓친 것 모음|평가 문제 고치기|승인하기|말 보내기|Pixel 10 켜기|직접 조작|화면 누르기|글 입력)$/ }).count(), 0);
+          }
+          await drop();
+          await frame.locator(".flowScroll[inert]").waitFor();
+          assert.equal(await frame.locator(".netline:visible").count(), 1, label);
+        }
+        const selector = steps?.length && !target.startsWith("answer") ? '[data-detail="' + target.slice(6) + '"]'
+          : target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : ".stage,.phone";
         const content = frame.locator(selector).first();
-        await content.waitFor();
+        await content.waitFor().catch(error => {
+          throw new Error([label, target, theme, error.message].join(" · "), { cause: error });
+        });
         assert.equal(await content.evaluate(() => document.documentElement.classList.contains("light")), theme === "light", label);
         assert.ok((await content.innerText()).trim(), label);
         assert.ok(await content.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), label);
@@ -177,7 +485,7 @@ try {
     }
     await Promise.all(Array.from({ length: 4 }, verify));
     assert.deepEqual(errors, []);
-    const checks = { rows: seen.size, links: jobs.length, screens: ids.size, requests: requestsCount };
+    const checks = { rows: seen.size, links: jobs.length, screens: ids.size, requests: requestsCount, coverage: coverage.length, features: features.length };
     console.log(JSON.stringify(mode === "focused" ? { checks, failures: [] } : checks));
   }
 } finally {

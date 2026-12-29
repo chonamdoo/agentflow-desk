@@ -312,8 +312,9 @@ class LiveSurfacePickerUiTest {
         compose.onAllNodesWithText("avd:Pixel_Mirror", substring = true).assertCountEquals(0)
         compose.onNodeWithText("가상 기기를 창 없이 켜는 중…").assertIsDisplayed()
         compose.onAllNodesWithTag("live-surface-home").assertCountEquals(0)
-        compose.onNodeWithTag("live-surface-control-toggle").assertIsNotEnabled()
+        compose.onAllNodesWithTag("live-surface-control-toggle").assertCountEquals(0)
         compose.onNodeWithTag("live-surface-more").performClick()
+        compose.onAllNodesWithTag("live-surface-control-toggle").assertCountEquals(0)
         compose.onAllNodesWithTag("live-surface-action-power-off").assertCountEquals(0)
 
         val bootFailed = booting.copy(state = LiveSurfaceState.ERROR, reasonCode = "boot_timeout")

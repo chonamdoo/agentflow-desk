@@ -33,7 +33,7 @@ const LONG_TITLE: &str =
 pub const CHAT_ENTRIES: &[GalleryEntry] = gallery_entries!(NaraChat, CHAT_SOURCES;
     "typical", Typical, chat_typical, || sv(&["변경 내용을 정리했어요.", "1/3", "읽기 전용", "먼저 묻기", "자동", "전체 허용"]), None;
     "empty", Empty, chat_empty, || sv(&["새 대화", "테스트 결과를 요약해 줘"]), None;
-    "dense", Dense, chat_dense, || sv(&["지금 보내기", "끝난 뒤", "취소", "1/3", "영향 안내 · 되돌릴 수 있음 · 2건 충돌 없음"]), None;
+    "dense", Dense, chat_dense, || sv(&["지금 보내기", "!text:끝난 뒤", "취소", "1/3", "영향 안내 · 되돌릴 수 있음 · 2건 충돌 없음"]), None;
     "long-text", LongText, chat_long_text, || sv(&[LONG_TITLE, "전체 허용"]), None;
     "blocked", Blocked, chat_blocked, || sv(&["프로바이더 로그인이 만료되었습니다.", "다시 로그인", "멈춘 이유: 진행이 없어서 멈췄어요. 다음에 할 일: 컴퓨터에서 작업을 확인한 뒤 다시 붙이기를 눌러 주세요.", "닫기"]), None;
     "busy", Busy, chat_busy, || sv(&["멈추기", "Nara · 테스트 실행 중"]), None;

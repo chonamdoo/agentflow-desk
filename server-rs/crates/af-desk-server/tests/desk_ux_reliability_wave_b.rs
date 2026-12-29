@@ -785,7 +785,10 @@ async fn o10_agy_accounts_login_command_reorder_active_env_sessions_and_pty() {
             "review"
         ])
     );
-    assert_eq!(login_cmd["envKeys"], json!(["AGY_HOME"]));
+    assert_eq!(
+        login_cmd["envKeys"],
+        json!(["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_HOME", "HOME"])
+    );
     assert_eq!(
         login_cmd["env"]["AGY_HOME"],
         agy_isolated.display().to_string()
@@ -954,7 +957,14 @@ async fn g17_isolated_cli_accounts_create_profile_dir_and_login_command_for_all_
         } else {
             assert_eq!(login_cmd["command"], expected_cmd);
         }
-        assert_eq!(login_cmd["envKeys"], json!([env_key]));
+        if provider == "agy" {
+            assert_eq!(
+                login_cmd["envKeys"],
+                json!(["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_HOME", "HOME"])
+            );
+        } else {
+            assert_eq!(login_cmd["envKeys"], json!([env_key]));
+        }
         assert_eq!(login_cmd["env"][env_key], expected_abs_str);
         assert_eq!(login_cmd["cwd"], expected_abs_str);
         assert_eq!(login_cmd["profileDir"], expected_abs_str);

@@ -481,10 +481,9 @@ class LiveSurfaceViewModelAndUiTest {
             }
         }
         compose.onNodeWithTag("live-surface-home").assertIsEnabled()
-        compose.onNodeWithTag("live-surface-more").performClick()
         compose.onNodeWithTag("live-surface-back").assertIsEnabled()
         compose.onNodeWithTag("live-surface-error-notice").assertExists()
-        compose.onNodeWithText("다른 기기에서 다루는 중").assertExists()
+        compose.onNodeWithText("다른 기기").assertExists()
     }
 
     @Test

@@ -33,6 +33,16 @@ use crate::config::HostMode;
 use crate::recall_scope::RecallProjectScope;
 use crate::routes_wave0::json_error_opts;
 
+pub use crate::recall_scope::RecallProjectScope as RemoteRecallProjectScope;
+pub use af_remote_secure::{
+    DeviceApprovalRegistry as RemoteDeviceApprovalRegistry, HostPin, HostRelaySigningKey,
+    IdentityKeypair, IdentityPublicKey as RemoteIdentityPublicKey, NoiseInitiator,
+    NoiseStaticKeypair as RemoteNoiseStaticKeypair, RELAY_ED25519_SEED_LEN,
+    RekeyPolicy as RemoteRekeyPolicy, ResumptionTicketIssuer as RemoteResumptionTicketIssuer,
+    ResumptionTicketKey as RemoteResumptionTicketKey, SecureTransport as RemoteSecureTransport,
+    auth_signing_transcript as remote_auth_signing_transcript, build_relay_host_proof_message,
+};
+
 pub const ENCRYPTED_REMOTE_CAPABILITY_ID: &str = "remote.encrypted";
 pub const ENCRYPTED_REMOTE_DISABLED_CODE: &str = "encrypted_remote_disabled";
 pub const ENCRYPTED_REMOTE_HOST_QUARANTINED_CODE: &str = "host_quarantined";
@@ -1706,6 +1716,10 @@ impl EncryptedRemoteSessionHub {
             .map(HandoverCoordinator::active_generation)
     }
 
+    pub fn next_expected_generation(&self, device_id: &str) -> u64 {
+        self.allocate_next_generation(device_id)
+    }
+
     pub fn seed_approved_device(
         &mut self,
         record: af_protocol::ApprovedDeviceRecord,
@@ -2521,6 +2535,13 @@ impl EncryptedRemoteSessionHub {
             .map_or(0, ActiveSessionEntry::open_stream_count)
     }
 
+    pub fn close_tunnel_stream(&mut self, connection_id: &str, stream_id: u32) -> bool {
+        let Some(entry) = self.sessions.get_mut(connection_id) else {
+            return false;
+        };
+        entry.close_stream(stream_id, None).is_ok()
+    }
+
     #[cfg(feature = "test-support")]
     pub fn narrow_session_projects_for_test(
         &mut self,
@@ -2791,6 +2812,12 @@ impl EncryptedRemoteSessionHub {
             }
             RemoteFrameKind::Cancel | RemoteFrameKind::End => {
                 entry.close_stream(stream_id, None)?;
+                Ok(ValidatedTunnelFrame::StreamControl {
+                    stream_id,
+                    kind: frame.header.kind,
+                })
+            }
+            RemoteFrameKind::Ping | RemoteFrameKind::GoAway => {
                 Ok(ValidatedTunnelFrame::StreamControl {
                     stream_id,
                     kind: frame.header.kind,
@@ -4042,6 +4069,95 @@ impl EncryptedRemoteSessionHub {
             server_abort_requested: true,
             device_revoked: false,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteRelayConnectionState {
+    Disabled,
+    BlockedHostMode,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Rejected,
+    Stopped,
+}
+
+impl RemoteRelayConnectionState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::BlockedHostMode => "blocked_host_mode",
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Reconnecting => "reconnecting",
+            Self::Rejected => "rejected",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRelayStatusSnapshot {
+    pub enabled: bool,
+    pub connected: bool,
+    pub state: RemoteRelayConnectionState,
+    pub active_sessions: usize,
+    pub reconnect_count: u64,
+    pub supports_host_mode: bool,
+    pub kr_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
+}
+
+impl RemoteRelayStatusSnapshot {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            connected: false,
+            state: RemoteRelayConnectionState::Disabled,
+            active_sessions: 0,
+            reconnect_count: 0,
+            supports_host_mode: false,
+            kr_only: true,
+            last_error_code: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RemoteRelayStatusHandle {
+    inner: Arc<Mutex<RemoteRelayStatusSnapshot>>,
+}
+
+impl Default for RemoteRelayStatusHandle {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl RemoteRelayStatusHandle {
+    pub fn disabled() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RemoteRelayStatusSnapshot::disabled())),
+        }
+    }
+
+    pub fn snapshot(&self) -> RemoteRelayStatusSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    pub fn update<F>(&self, f: F)
+    where
+        F: FnOnce(&mut RemoteRelayStatusSnapshot),
+    {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        f(&mut guard);
     }
 }
 

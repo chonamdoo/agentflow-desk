@@ -84,6 +84,7 @@ import { snapshotKey, useSnapshot } from "@/lib/queries";
 import { activeSessions, type SessionView, sessionCounts } from "@/lib/session-filter";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
+import { useConnectionStore } from "@/stores/connection";
 import { PmPage } from "./pm";
 
 export type ProjectTab = "chat" | "work" | "overview" | "github" | "settings";
@@ -181,6 +182,7 @@ export function ProjectPage({
   const generalProject = isGeneralProject(project, data?.capabilities);
   const { work } = useProjectStatus(projectId, Boolean(data) && !generalProject);
   const { disconnected, mutationsLocked } = useHostControlLocks();
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId ?? "");
   const readOnly = mutationsLocked && !disconnected;
   const sessionsRef = useRef<HTMLElement>(null);
   const workPaneRef = useRef<HTMLDivElement>(null);
@@ -941,7 +943,12 @@ export function ProjectPage({
             </div>
             <ProjectSettings project={project} />
             <ProjectExecution project={project} />
-            <SelfImprovementSection projectId={project.id} />
+            <SelfImprovementSection
+              key={`${hostInstanceId}:${project.id}`}
+              projectId={project.id}
+              readOnly={readOnly}
+              archived={Boolean(project.archivedAt)}
+            />
             <section id="automations">
               <div className="mb-2 flex items-center gap-2">
                 <SectionLabel>{t("project.schedules")}</SectionLabel>

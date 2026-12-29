@@ -47,12 +47,14 @@ export function observeScrollEnd({
   content,
   distanceToEnd,
   isFollowing,
+  hasNewResponse,
   onChange,
 }: {
   scroller: HTMLElement;
   content: HTMLElement;
   distanceToEnd: () => number;
   isFollowing: () => boolean;
+  hasNewResponse?: () => boolean;
   onChange: (visible: boolean) => void;
 }): () => void {
   let visible = false;
@@ -63,12 +65,14 @@ export function observeScrollEnd({
   const update = (allowFollowingDistance = false) => {
     const distance = distanceToEnd();
     const following = isFollowing();
+    const hasNew = Boolean(hasNewResponse?.());
     if (!following || distance <= HIDE_DISTANCE_PX) {
       allowFollowingWhileFar = false;
     } else if (allowFollowingDistance && (visible || distance >= SHOW_DISTANCE_PX)) {
       allowFollowingWhileFar = true;
     }
-    const far = visible ? distance > HIDE_DISTANCE_PX : distance >= SHOW_DISTANCE_PX;
+    const far =
+      visible || hasNew ? distance > HIDE_DISTANCE_PX : distance >= SHOW_DISTANCE_PX;
     const next =
       far &&
       (allowFollowingWhileFar || !following) &&

@@ -54,6 +54,8 @@ public struct ProjectSessionView: View {
     private let secretRequestRepository: (any SecretRequestRepository)?
     @FocusState private var composerFocused: Bool
     @State private var scrollToEnd = ScrollToEndTracker()
+    @State private var lastSeenMessageScope: String = ""
+    @State private var lastSeenMessageId: String? = nil
     @FocusState private var sideChatFieldFocused: Bool
     @State private var isRealtimeStreamOpen = false
 
@@ -761,6 +763,7 @@ public struct ProjectSessionView: View {
                 NaraLiveActivityScrollDock(
                     state: liveActivityState,
                     isScrolledUp: activeScrollToEnd.isShown,
+                    hasNewResponse: activeScrollToEnd.hasNewResponse,
                     isKeyboardVisible: isKeyboardVisible,
                     isHiddenByDock: hidesAuxForDock,
                     onOpenDevices: {
@@ -775,6 +778,7 @@ public struct ProjectSessionView: View {
                         openDetailSheet(.subagents)
                     },
                     onScrollToBottom: {
+                        activeScrollToEnd.clearNewResponse()
                         if let jump = activeScrollToEnd.jump {
                             jump()
                         } else if reduceMotion {
@@ -792,6 +796,18 @@ public struct ProjectSessionView: View {
         }
         .onChange(of: !state.messages.isEmpty, initial: true) { _, enabled in
             activeScrollToEnd.setEnabled(enabled)
+        }
+        .onChange(of: state.messages.last?.id, initial: true) { _, latestId in
+            if lastSeenMessageScope != state.sessionId {
+                lastSeenMessageScope = state.sessionId
+                lastSeenMessageId = latestId
+                activeScrollToEnd.clearNewResponse()
+                return
+            }
+            if let latestId, latestId != lastSeenMessageId {
+                lastSeenMessageId = latestId
+                activeScrollToEnd.markNewResponse()
+            }
         }
         .environment(activeScrollToEnd)
         .refreshable {
@@ -1359,6 +1375,36 @@ public struct ProjectSessionView: View {
             && !state.accessState.isUnavailable
             && !state.isDeleted
             && session?.isArchived != true
+    }
+
+    nonisolated private static func mappedCompactionPhase(
+        for state: ProjectSessionState,
+        isTurnInFlight: Bool,
+        disconnected: Bool
+    ) -> NaraCompactionPhase? {
+        if let entry = state.compactionStatusBySessionId[state.sessionId] {
+            switch entry.phase {
+            case .idle:
+                return nil
+            case .busy:
+                return disconnected ? .interrupted(message: nil) : .busy
+            case .done:
+                if let anchorId = entry.anchorMessageId,
+                   let latestId = state.messages.last?.id,
+                   latestId != anchorId {
+                    return nil
+                }
+                return isTurnInFlight ? nil : .done
+            case .failed(let message):
+                return .failed(message: message)
+            case .interrupted(let message):
+                return .interrupted(message: message)
+            }
+        }
+        if state.compactedSessionId == state.sessionId, !isTurnInFlight {
+            return .done
+        }
+        return nil
     }
 
     nonisolated public static func turnStateCaption(
@@ -3104,13 +3150,27 @@ public struct ProjectSessionView: View {
                         onDismiss: { store.send(.dismissFollowupSuggestion) }
                     )
                 }
-                if state.compactedSessionId == state.sessionId, !isTurnInFlight {
-                    Text("문맥 압축을 요청했습니다. 다음 턴부터 압축된 문맥을 사용합니다.")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, AgentFlowSpace.u4)
-                        .accessibilityIdentifier("project-composer-compacted-notice")
+                if let compactionPhase = Self.mappedCompactionPhase(
+                    for: state,
+                    isTurnInFlight: isTurnInFlight,
+                    disconnected: disconnected
+                ) {
+                    let canRetryCompact = !disconnected
+                        && canCompose
+                        && !isReadonlyScope
+                        && !isTurnInFlight
+                        && !state.isSendBusy
+                        && session?.isArchived != true
+                    NaraCompactionStatusBar(
+                        phase: compactionPhase,
+                        canRetry: canRetryCompact,
+                        retryBlockedReason: disconnected
+                            ? "연결이 끊겨 지금은 다시 시도할 수 없어요."
+                            : (isReadonlyScope ? "보기 전용 연결에서는 다시 시도할 수 없어요." : nil),
+                        onRetry: {
+                            store.send(.retryCompaction)
+                        }
+                    )
                 }
                 if let questionFollowUpNotice, activeDockPayload != nil {
                     Text(questionFollowUpNotice)

@@ -172,6 +172,7 @@ pub struct ServerState {
     pub ssh_attach: Arc<SshAttachManager>,
     pub encrypted_remote_hub:
         Arc<std::sync::Mutex<crate::encrypted_remote_ingress::EncryptedRemoteSessionHub>>,
+    pub remote_relay_egress: Arc<crate::remote_relay_egress::RemoteRelayEgressManager>,
     #[cfg(feature = "skills-sync")]
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     pub af_attach: Option<Arc<AfAttachSupervisor>>,
@@ -817,6 +818,8 @@ impl ServerState {
             Some(db) if config.legacy_upstream.is_none() => db.advance_work_board_epoch()?,
             _ => 0,
         };
+        let remote_relay_status =
+            crate::encrypted_remote_ingress::RemoteRelayStatusHandle::disabled();
         let batch3_state = Arc::new(Batch3State {
             personal_workflow_server,
             work_board_epoch,
@@ -825,6 +828,7 @@ impl ServerState {
             external_paired_bots: Arc::new(
                 crate::external_paired_bot::ExternalPairedBotRuntime::from_env(),
             ),
+            remote_relay_status: remote_relay_status.clone(),
             ..Batch3State::assemble(Arc::new(session))
         });
         if let Some(host) = &report_mcp_host {
@@ -1314,6 +1318,14 @@ impl ServerState {
             )
             .map_err(|err| std::io::Error::other(err.to_string()))?,
         ));
+        let remote_relay_egress = Arc::new(
+            crate::remote_relay_egress::RemoteRelayEgressManager::from_env(
+                remote_relay_status,
+                encrypted_remote_host_id,
+                config.host_mode,
+                upstream.is_some(),
+            ),
+        );
         Ok(Self {
             config,
             auth,
@@ -1336,6 +1348,7 @@ impl ServerState {
             vault,
             ssh_attach,
             encrypted_remote_hub,
+            remote_relay_egress,
             #[cfg(feature = "skills-sync")]
             skills_sync,
             af_attach: None,
@@ -1359,6 +1372,7 @@ impl ServerState {
     pub async fn start_ingresses(state: &Arc<Self>) -> Result<(), std::io::Error> {
         Self::start_ssh_attach(state).await?;
         Self::spawn_tailscale_desired_restore(state);
+        state.remote_relay_egress.start(state);
         if let Some(projector) = &state.af_projector {
             projector.start();
         }
@@ -2789,6 +2803,7 @@ async fn spawn_server_inner(
         if let Some(projector) = &state.af_projector {
             projector.shutdown().await;
         }
+        state.remote_relay_egress.shutdown().await;
         state.ssh_attach.shutdown().await;
         state.tailscale_serve.shutdown().await;
         state.release_lock();
@@ -2960,6 +2975,7 @@ where
         .provider_login_sessions
         .shutdown_async()
         .await;
+    state.remote_relay_egress.shutdown().await;
     state.ssh_attach.shutdown().await;
     state.tailscale_serve.shutdown().await;
     state.release_lock();

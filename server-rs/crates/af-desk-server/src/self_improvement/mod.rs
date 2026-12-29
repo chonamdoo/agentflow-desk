@@ -1162,8 +1162,16 @@ pub async fn handle_project_route(
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
             let pid_check = pid.clone();
-            if let Err(err) = run_db(ctx.db, move |db| db.get_project(&pid_check)).await {
-                return Some(db_error_response(err, &b1));
+            let project = match run_db(ctx.db, move |db| db.get_project(&pid_check)).await {
+                Ok(p) => p,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            if project.archived_at.is_some() {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "project_archived",
+                    "The project is archived",
+                ));
             }
             let pid_w = pid.clone();
             let created = match run_db(ctx.db, move |db| {

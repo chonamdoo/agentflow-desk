@@ -1201,3 +1201,44 @@ async fn client_receives_pong_under_sustained_outbound_flood() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn rejects_absolute_uri_and_connect_method() {
+    let (_kp, pubkey) = make_ed25519_keypair();
+    let mut allowlist = HashMap::new();
+    allowlist.insert("host-1".to_string(), pubkey);
+    let server = RelayServer::start(dev_ed25519_config(allowlist))
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+
+    let mut abs_stream = TcpStream::connect(addr).await.unwrap();
+    abs_stream
+        .write_all(
+            b"GET http://evil.example/v1/relay/host HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut abs_buf = Vec::new();
+    abs_stream.read_to_end(&mut abs_buf).await.unwrap();
+    let abs_resp = String::from_utf8_lossy(&abs_buf);
+    assert!(abs_resp.starts_with("HTTP/1.1 400"), "{abs_resp}");
+
+    let mut connect_stream = TcpStream::connect(addr).await.unwrap();
+    connect_stream
+        .write_all(
+            b"CONNECT 127.0.0.1:4317 HTTP/1.1\r\nHost: 127.0.0.1:4317\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut connect_buf = Vec::new();
+    connect_stream.read_to_end(&mut connect_buf).await.unwrap();
+    let connect_resp = String::from_utf8_lossy(&connect_buf);
+    assert!(
+        connect_resp.starts_with("HTTP/1.1 400") || connect_resp.starts_with("HTTP/1.1 404"),
+        "{connect_resp}"
+    );
+    assert!(server.metrics().snapshot().rejected_auth >= 1);
+
+    server.shutdown().await;
+}
