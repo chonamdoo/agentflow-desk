@@ -5916,10 +5916,19 @@
 
   @media (max-height: 479.98px) {
     [data-e810-shell="true"]:has([data-testid="thread-body-below-header"])
-      [data-thread-empty-scroll="true"],
+      [data-thread-empty-scroll="true"] {
+      min-height: 0;
+    }
+
     [data-e810-shell="true"]:has([data-testid="role-chat-start"])
       [data-testid="role-chat-starters"] {
-      min-height: 0;
+      min-height: var(--sz-control-lg);
+      scroll-padding-block: 0;
+      overscroll-behavior-y: auto;
+    }
+
+    [data-e810-shell="true"] [data-testid="role-chat-start"] > .message-dock.voice-composer {
+      flex-shrink: 0;
     }
   }
 
