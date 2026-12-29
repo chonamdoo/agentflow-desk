@@ -882,6 +882,7 @@ struct HomeQuickAccessSheet: View {
     var onDismissPinError: (() -> Void)?
     var installedVersion: String = InstalledAppIdentity.current().version
     var availableUpdateVersion: String?
+    var hasUpdateNotice: Bool?
     var onOpenAppUpdates: (() -> Void)?
     var selectedAccount: String?
     var workspaceAvailable = false
@@ -1181,7 +1182,7 @@ struct HomeQuickAccessSheet: View {
                                                 .foregroundStyle(palette.fg3)
                                                 .lineLimit(1)
                                             Spacer()
-                                            Text(availableUpdateVersion.map { "새 버전 \($0)" } ?? "v\(installedVersion)")
+                                            Text("v\(installedVersion)")
                                                 .font(AgentFlowFont.xxs)
                                                 .foregroundStyle(palette.fg3)
                                                 .lineLimit(1)
@@ -1236,6 +1237,12 @@ struct HomeQuickAccessSheet: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 0)
+                    if (hasUpdateNotice ?? (availableUpdateVersion != nil)) {
+                        NaraUpdateNoticeDot(
+                            label: "확인된 새 버전 업데이트 있음",
+                            identifier: "home-drawer-settings-update-dot"
+                        )
+                    }
                 }
                 .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
                 .contentShape(Rectangle())

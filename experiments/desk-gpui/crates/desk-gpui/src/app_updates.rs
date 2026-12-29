@@ -702,75 +702,180 @@ fn render_release_button(
         .child(label.into())
 }
 
-fn release_notice_button(
-    version: &str,
-    palette: &'static ThemePalette,
-    on_open: impl Fn() + Send + Sync + 'static,
-    lang: NaraDisplayLang,
-) -> Stateful<Div> {
-    let label = lang_format!(lang, "새 버전 {version}", "New version {version}");
-    release_button_control("sidebar-update-notice", palette)
-        .w_full()
-        .min_h(px(button_min_height()))
-        .px(px(space::S3U - border::HAIRLINE))
-        .rounded(px(radius::LG))
-        .bg(rgb(palette.brand_tile_bg))
-        .hover(|s| s.bg(rgb(palette.surface_popover)))
-        .flex()
-        .items_center()
-        .gap(px(space::S2U))
-        .text_size(px(type_scale::BODY))
-        .line_height(px(type_scale::LH_BODY))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(palette.brand_amber))
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .on_click(move |_, _, _| on_open())
-        .child(icon_svg(
-            IconName::Download,
-            space::S5U,
-            Hsla::from(rgb(palette.brand_amber)),
-        ))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .whitespace_nowrap()
-                .child(label),
-        )
-        .child(icon_svg(
-            IconName::ChevronRight,
-            space::S5U,
-            Hsla::from(rgb(palette.brand_amber)),
-        ))
+pub fn render_update_notice_dot(id: &'static str, palette: &'static ThemePalette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(space::S1_5U))
+        .flex_shrink_0()
+        .rounded(px(radius::PILL))
+        .bg(rgb(palette.amb))
 }
 
-pub fn render_sidebar_update_notice(
-    version: &str,
-    palette: &'static ThemePalette,
-    probe: Option<AppUpdateLayoutProbe>,
-    on_open: impl Fn() + Send + Sync + 'static,
+pub fn confirmed_cli_update_version(
+    summary_items: &[desk_protocol::ProviderCliUpdateSummaryItem],
+    deferred_by_provider: &BTreeMap<String, String>,
+) -> Option<String> {
+    for item in summary_items {
+        if item.display_state
+            != desk_protocol::ProviderCliUpdateSummaryDisplayState::UpdateAvailable
+        {
+            continue;
+        }
+        let provider_key = item.provider.trim().to_ascii_lowercase();
+        if let Some(latest) = item.latest_version.as_deref().map(str::trim)
+            && !latest.is_empty()
+        {
+            if deferred_by_provider.get(&provider_key).map(String::as_str) == Some(latest) {
+                continue;
+            }
+            return Some(latest.to_string());
+        }
+    }
+    None
+}
+
+pub fn cli_summary_state_label(
+    state: desk_protocol::ProviderCliUpdateSummaryDisplayState,
+    latest_version: Option<&str>,
     lang: NaraDisplayLang,
-) -> Div {
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(space::S3U))
-        .pt(px(space::S1U))
-        .pb(px(space::S2U))
-        .when_some(probe, |el, p| {
-            el.on_children_prepainted(move |children, _, _| {
-                if let Ok(mut map) = p.lock()
-                    && let Some(bounds) = children.first().copied()
-                {
-                    map.insert("sidebar-update-notice", bounds);
+) -> String {
+    match state {
+        desk_protocol::ProviderCliUpdateSummaryDisplayState::UpToDate => {
+            lang.text("최신", "Up to date").to_string()
+        }
+        desk_protocol::ProviderCliUpdateSummaryDisplayState::UpdateAvailable => {
+            match latest_version.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(ver) => lang_format!(lang, "새 버전 {}", "New version {}", ver),
+                None => lang.text("새 버전 있음", "Update available").to_string(),
+            }
+        }
+        desk_protocol::ProviderCliUpdateSummaryDisplayState::Unavailable => {
+            lang.text("새 판 확인 불가", "Can't check").to_string()
+        }
+        desk_protocol::ProviderCliUpdateSummaryDisplayState::UnsupportedInstallMethod => lang
+            .text("설치 방식 미지원", "Install method unsupported")
+            .to_string(),
+        desk_protocol::ProviderCliUpdateSummaryDisplayState::Updating => {
+            lang.text("업데이트 중", "Updating").to_string()
+        }
+        desk_protocol::ProviderCliUpdateSummaryDisplayState::Unknown => {
+            lang.text("미확인", "Unverified").to_string()
+        }
+    }
+}
+
+pub fn render_cli_summary_rows(
+    summary_items: &[desk_protocol::ProviderCliUpdateSummaryItem],
+    deferred_by_provider: &BTreeMap<String, String>,
+    on_toggle_defer: Arc<dyn Fn(String, String, &mut gpui::App) + Send + Sync>,
+    palette: &'static ThemePalette,
+    lang: NaraDisplayLang,
+) -> Vec<Div> {
+    summary_items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let state_text =
+                cli_summary_state_label(item.display_state, item.latest_version.as_deref(), lang);
+            let current_text = item
+                .current_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-");
+            let state_color = match item.display_state {
+                desk_protocol::ProviderCliUpdateSummaryDisplayState::UpdateAvailable => {
+                    rgb(palette.amb)
                 }
-            })
+                desk_protocol::ProviderCliUpdateSummaryDisplayState::UpToDate => rgb(palette.done),
+                _ => rgb(palette.fg3),
+            };
+            let provider_key = item.provider.trim().to_ascii_lowercase();
+            let latest_ver = item
+                .latest_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let defer_btn = if item.display_state
+                == desk_protocol::ProviderCliUpdateSummaryDisplayState::UpdateAvailable
+                && let Some(ver) = latest_ver
+            {
+                let is_deferred = deferred_by_provider.get(&provider_key).map(String::as_str)
+                    == Some(ver.as_str());
+                let cb = on_toggle_defer.clone();
+                let pk = provider_key.clone();
+                let ver_clone = ver.clone();
+                Some(
+                    div()
+                        .id(("cli-summary-defer-btn", idx))
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::MD))
+                        .cursor_pointer()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .hover(|s| s.bg(rgba(palette.hov)))
+                        .on_click(move |_, _, cx| cb(pk.clone(), ver_clone.clone(), cx))
+                        .child(if is_deferred {
+                            lang.text("알림 다시 켜기", "Show notice again")
+                        } else {
+                            lang.text("나중에", "Later")
+                        }),
+                )
+            } else {
+                None
+            };
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .py(px(space::S2U))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .truncate()
+                                .text_size(px(type_scale::BODY))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg))
+                                .child(item.provider.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(current_text.to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(state_color)
+                                .child(state_text),
+                        )
+                        .children(defer_btn),
+                )
         })
-        .child(release_notice_button(version, palette, on_open, lang))
+        .collect()
 }
 
 pub struct MacUpdateCardCallbacks {

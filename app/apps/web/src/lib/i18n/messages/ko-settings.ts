@@ -456,7 +456,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.updates.checkingLabel": "확인 중…",
   "settings.updates.deferredCopy": "이번에 앱을 사용하는 동안 알림을 숨겼어요.",
   "settings.updates.noticeToggleLabel": "새 버전 알림",
-  "settings.updates.noticeToggleHelp": "새 버전이 나오면 설정 위에 표시합니다.",
+  "settings.updates.noticeToggleHelp": "새 버전이 확인되면 설정 옆에 점 하나로 표시합니다.",
   "settings.updates.guideTitle": "웹 업데이트",
   "settings.updates.guideChannel": "웹 브라우저 · {version}",
   "settings.updates.guideStep1": "작성 중인 내용을 보관하고 진행 중인 작업을 확인하세요.",

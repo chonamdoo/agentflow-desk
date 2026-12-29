@@ -2311,6 +2311,7 @@ impl TaskListPane {
             current: None,
             palette,
         };
+        let settings_probe = self.layout_probe.clone();
         let settings = render_primary_sidebar_row(
             "sidebar-footer-settings",
             IconName::Settings,
@@ -2319,6 +2320,24 @@ impl TaskListPane {
             None,
             palette,
         )
+        .when_some(self.update_notice_version.as_deref(), |el, _version| {
+            let dot =
+                crate::app_updates::render_update_notice_dot("sidebar-update-notice", palette);
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .when_some(settings_probe, |wrap, probe| {
+                        wrap.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock()
+                                && let Some(bounds) = children.first().copied()
+                            {
+                                map.insert("sidebar-update-notice", bounds);
+                            }
+                        })
+                    })
+                    .child(dot),
+            )
+        })
         .tab_index(0)
         .on_click(move |_, _, _| on_settings());
         let usage = subscription.map(|footer| footer.usage);
@@ -2366,25 +2385,11 @@ impl TaskListPane {
             })
             .child(footer_cell(false, settings.into_any_element()));
 
-        let update_notice = self.update_notice_version.as_deref().map(|version| {
-            let on_open_notice = self
-                .on_open_update_notice
-                .clone()
-                .unwrap_or_else(|| self.callbacks.on_select_settings.clone());
-            crate::app_updates::render_sidebar_update_notice(
-                version,
-                palette,
-                self.layout_probe.clone(),
-                move || on_open_notice(),
-                self.display_lang,
-            )
-        });
         let footer = div()
             .w_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .children(update_notice)
             .child(footer);
 
         let body_layout = sidebar_body_layout(self.sidebar_body_measure.get());

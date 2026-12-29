@@ -734,6 +734,14 @@ export function ComposerInlineEditor({
     if (disabled || readOnly || composingRef.current) return;
     const native = event.nativeEvent as InputEvent;
     if (native.isComposing) return;
+    const editor = event.currentTarget;
+    if (
+      native.inputType?.startsWith("delete") &&
+      editor.childNodes.length === 1 &&
+      editor.firstElementChild?.tagName === "BR"
+    ) {
+      editor.firstElementChild.setAttribute("data-composer-sentinel", "");
+    }
     if (justEndedCompositionRef.current) {
       justEndedCompositionRef.current = false;
       const root = internalRef.current;

@@ -68,10 +68,13 @@ import { SkillEvaluationSettings } from "@/components/settings/skill-evaluation"
 import { UpdateCheck } from "@/components/settings/update-check";
 import { UsageSettings } from "@/components/settings/usage-settings";
 import { WebUpdateSection } from "@/components/settings/web-update-card";
+import { ProviderCliUpdatePanel } from "@/components/setup/provider-cli-update-panel";
 import { HostDisconnectBanner } from "@/components/shell/host-mode-banner";
 import { Logo } from "@/components/shell/logo";
 import { LIVE_BOTS, useSidebarBots } from "@/components/shell/sidebar/sidebar-bots";
+import { useConfirmedUpdateNotice } from "@/components/shell/sidebar/sidebar-update-notice";
 import { Button } from "@/components/ui/button";
+import { UpdateNoticeDot } from "@/components/ui/design-system";
 import { isMockMode } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
@@ -417,28 +420,8 @@ const SECTIONS: SettingsSectionDef[] = [
     icon: RefreshCw,
     render: () => (
       <>
-        <SettingsSection
-          rows
-          title="CLI 업데이트"
-          description="공식 CLI 버전과 자동 업데이트 설정은 모델 · 계정 화면에서 통합 관리합니다."
-        >
-          <SettingRow
-            label="도구별 CLI 업데이트"
-            help="설정 → 모델 · 계정 → CLI 업데이트 화면으로 바로 이동합니다."
-          >
-            <Button asChild variant="field" size="sm" data-testid="updates-to-cli-updates-link">
-              <Link
-                to="/settings/$section"
-                params={{ section: "providers" }}
-                search={{ tab: "cli-updates" }}
-                replace
-              >
-                도구별 버전 보기
-              </Link>
-            </Button>
-          </SettingRow>
-        </SettingsSection>
         <WebUpdateSection />
+        <ProviderCliUpdatePanel />
         <ServerDeploymentSection />
         <NetworkSettings />
         <McpRemoteRegistryHostsSettings />
@@ -597,6 +580,7 @@ export function SettingsPage({
         ? "notifications"
         : section || "general";
   const active = visibleSections.find((s) => s.id === resolvedSectionId) ?? visibleSections[0];
+  const updateNotice = useConfirmedUpdateNotice();
   const [searchQuery, setSearchQuery] = useState("");
   const navigate = useNavigate();
   const router = useRouter({ warn: false });
@@ -869,6 +853,15 @@ export function SettingsPage({
                               {t(s.descKey)}
                             </small>
                           </span>
+                          {s.id === "updates" &&
+                            !current &&
+                            updateNotice.hasUpdate &&
+                            updateNotice.accessibleLabel && (
+                              <UpdateNoticeDot
+                                label={updateNotice.accessibleLabel}
+                                testId="settings-nav-updates-dot"
+                              />
+                            )}
                           <ChevronRight className="hidden size-[var(--sz-icon-md)] shrink-0 compact-navigation:block" />
                         </>
                       );

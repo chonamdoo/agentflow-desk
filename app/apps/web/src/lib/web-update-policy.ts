@@ -5,6 +5,7 @@ import type { UpdatesApi } from "@/lib/api/updates-api";
 import { useBrowserOnline } from "@/lib/browser-online";
 import type { BotDraftEntry } from "@/stores/bot-drafts";
 import type { Draft } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 
 export { useBrowserOnline };
 
@@ -68,13 +69,65 @@ export interface WebUpdateEvaluation {
   readonly upstreamDependency: typeof UPSTREAM_UPDATE_POLICY_DEPENDENCY;
 }
 
+const DEFERRED_UPDATES_STORAGE_PREFIX = "af.update-notice.deferred.v1:";
+
+function resolveDeferredStorageKey(
+  hostKey: string,
+  conn: {
+    readonly auth: string;
+    readonly accountScope: string | null;
+  } = useConnectionStore.getState(),
+): string | null {
+  if (conn.auth === "unauthorized") return null;
+  const account = conn.accountScope ?? "default";
+  return `${DEFERRED_UPDATES_STORAGE_PREFIX}${encodeURIComponent(serverOrigin)}|${encodeURIComponent(hostKey)}|${encodeURIComponent(account)}`;
+}
+
+function readDeferredByItem(storageKey: string | null): Record<string, string> {
+  if (!storageKey || typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === "string" && value.trim().length > 0) {
+        out[key] = value;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeDeferredByItem(storageKey: string | null, items: Record<string, string>): void {
+  if (!storageKey || typeof window === "undefined") return;
+  try {
+    if (Object.keys(items).length === 0) {
+      window.localStorage.removeItem(storageKey);
+    } else {
+      window.localStorage.setItem(storageKey, JSON.stringify(items));
+    }
+  } catch {
+    return;
+  }
+}
+
 interface UpdateNoticeState {
+  activeHostKey: string | null;
+  activeStorageKey: string | null;
   deferredVersion: string | null;
+  deferredByItem: Record<string, string>;
   lastSuccess: WebUpdateLastSuccess | null;
   checkFailure: WebUpdateCheckFailure | null;
   sidebarNoticeOwners: number;
+  ensureHost: (hostKey: string) => void;
   deferVersion: (version: string) => void;
   clearDeferral: () => void;
+  deferItem: (itemKey: string, version: string) => void;
+  clearItemDeferral: (itemKey: string) => void;
   recordSuccess: (entry: WebUpdateLastSuccess) => void;
   recordFailure: (message: string, atCheckedAt: string | null) => void;
   clearFailure: () => void;
@@ -82,12 +135,79 @@ interface UpdateNoticeState {
 }
 
 export const useUpdateNoticeStore = create<UpdateNoticeState>()((set) => ({
+  activeHostKey: null,
+  activeStorageKey: null,
   deferredVersion: null,
+  deferredByItem: {},
   lastSuccess: null,
   checkFailure: null,
   sidebarNoticeOwners: 0,
-  deferVersion: (version) => set({ deferredVersion: version }),
-  clearDeferral: () => set({ deferredVersion: null }),
+  ensureHost: (hostKey) =>
+    set((s) => {
+      const storageKey = resolveDeferredStorageKey(hostKey);
+      if (s.activeHostKey === hostKey && s.activeStorageKey === storageKey) return s;
+      const restored = readDeferredByItem(storageKey);
+      return {
+        activeHostKey: hostKey,
+        activeStorageKey: storageKey,
+        deferredVersion: restored.app ?? restored[`${hostKey}|app`] ?? null,
+        deferredByItem: restored,
+        lastSuccess: null,
+        checkFailure: null,
+      };
+    }),
+  deferVersion: (version) =>
+    set((s) => {
+      const hostKey = s.activeHostKey ?? useConnectionStore.getState().hostInstanceId ?? "local";
+      const storageKey = resolveDeferredStorageKey(hostKey);
+      if (!storageKey) return s;
+      const next = { ...s.deferredByItem, app: version, [`${hostKey}|app`]: version };
+      writeDeferredByItem(storageKey, next);
+      return {
+        activeHostKey: hostKey,
+        activeStorageKey: storageKey,
+        deferredVersion: version,
+        deferredByItem: next,
+      };
+    }),
+  clearDeferral: () =>
+    set((s) => {
+      const hostKey = s.activeHostKey ?? useConnectionStore.getState().hostInstanceId ?? "local";
+      const storageKey = resolveDeferredStorageKey(hostKey);
+      const next = { ...s.deferredByItem };
+      delete next.app;
+      delete next[`${hostKey}|app`];
+      writeDeferredByItem(storageKey, next);
+      return { deferredVersion: null, deferredByItem: next };
+    }),
+  deferItem: (itemKey, version) =>
+    set((s) => {
+      const hostKey = s.activeHostKey ?? useConnectionStore.getState().hostInstanceId ?? "local";
+      const storageKey = resolveDeferredStorageKey(hostKey);
+      if (!storageKey) return s;
+      const next = { ...s.deferredByItem, [itemKey]: version };
+      writeDeferredByItem(storageKey, next);
+      return {
+        activeHostKey: hostKey,
+        activeStorageKey: storageKey,
+        deferredVersion:
+          itemKey === "app" || itemKey === `${hostKey}|app` ? version : s.deferredVersion,
+        deferredByItem: next,
+      };
+    }),
+  clearItemDeferral: (itemKey) =>
+    set((s) => {
+      const hostKey = s.activeHostKey ?? useConnectionStore.getState().hostInstanceId ?? "local";
+      const storageKey = resolveDeferredStorageKey(hostKey);
+      const next = { ...s.deferredByItem };
+      delete next[itemKey];
+      writeDeferredByItem(storageKey, next);
+      return {
+        deferredVersion:
+          itemKey === "app" || itemKey === `${hostKey}|app` ? null : s.deferredVersion,
+        deferredByItem: next,
+      };
+    }),
   recordSuccess: (entry) =>
     set({
       lastSuccess: {
@@ -105,6 +225,19 @@ export const useUpdateNoticeStore = create<UpdateNoticeState>()((set) => ({
     };
   },
 }));
+
+useUpdateNoticeStore.getState().ensureHost(useConnectionStore.getState().hostInstanceId ?? "local");
+useConnectionStore.subscribe((state, prev) => {
+  const nextHost = state.hostInstanceId ?? "local";
+  const prevHost = prev.hostInstanceId ?? "local";
+  if (
+    nextHost !== prevHost ||
+    state.accountScope !== prev.accountScope ||
+    state.auth !== prev.auth
+  ) {
+    useUpdateNoticeStore.getState().ensureHost(nextHost);
+  }
+});
 
 function resolveActiveCheckError(
   checkError: string | null | undefined,
@@ -219,7 +352,7 @@ export function evaluateWebUpdate(input: WebUpdateEvaluationInput): WebUpdateEva
     };
   }
 
-  if (input.noticesEnabled === false || (status && (!status.enabled || status.mode === "off"))) {
+  if (status && (!status.enabled || status.mode === "off")) {
     return {
       ...base,
       phase: "disabled",
@@ -510,4 +643,72 @@ export function summarizeUnsavedWork(
     attachmentCount,
     hasUnsavedWork: draftCount > 0 || attachmentCount > 0,
   };
+}
+
+export interface ConfirmedToolUpdateEntry {
+  readonly itemKey: string;
+  readonly provider: string;
+  readonly latestVersion: string;
+  readonly executablePath?: string | null;
+}
+
+export interface ConfirmedUpdateNoticeSummary {
+  readonly hasUpdate: boolean;
+  readonly appVersion: string | null;
+  readonly toolUpdates: readonly ConfirmedToolUpdateEntry[];
+  readonly accessibleLabel: string | null;
+}
+
+export function collectConfirmedToolUpdates(
+  summaryItems: UpdateStatus["cliUpdateSummary"],
+  deferredByItem: Record<string, string>,
+  hostKey = "local",
+): ConfirmedToolUpdateEntry[] {
+  if (!summaryItems || summaryItems.length === 0) return [];
+  const seenProviders = new Set<string>();
+  const out: ConfirmedToolUpdateEntry[] = [];
+  for (const item of summaryItems) {
+    if (item.displayState !== "update_available") continue;
+    const latest = item.latestVersion?.trim();
+    if (!latest) continue;
+    const providerKey = item.provider.trim().toLowerCase();
+    if (!providerKey || seenProviders.has(providerKey)) continue;
+    const itemKey = `cli:${providerKey}`;
+    const scopedKey = `${hostKey}|${itemKey}`;
+    if (deferredByItem[scopedKey] === latest || deferredByItem[itemKey] === latest) continue;
+    seenProviders.add(providerKey);
+    out.push({
+      itemKey,
+      provider: item.provider,
+      latestVersion: latest,
+    });
+  }
+  return out;
+}
+
+export function summarizeConfirmedUpdateNotice(input: {
+  readonly evaluation: WebUpdateEvaluation;
+  readonly status: UpdateStatus | undefined;
+  readonly deferredByItem: Record<string, string>;
+  readonly hostKey?: string;
+  readonly noticesEnabled: boolean;
+  readonly online: boolean;
+  readonly isKo?: boolean;
+}): ConfirmedUpdateNoticeSummary {
+  if (!input.noticesEnabled || !input.online) {
+    return { hasUpdate: false, appVersion: null, toolUpdates: [], accessibleLabel: null };
+  }
+  const appVersion = input.evaluation.canShowSidebarNotice ? input.evaluation.targetVersion : null;
+  const toolUpdates = collectConfirmedToolUpdates(
+    input.status?.cliUpdateSummary,
+    input.deferredByItem,
+    input.hostKey ?? "local",
+  );
+  const hasUpdate = appVersion !== null || toolUpdates.length > 0;
+  if (!hasUpdate) {
+    return { hasUpdate: false, appVersion: null, toolUpdates: [], accessibleLabel: null };
+  }
+  const isKo = input.isKo ?? true;
+  const accessibleLabel = isKo ? "확인된 새 버전 업데이트 있음" : "Confirmed update available";
+  return { hasUpdate: true, appVersion, toolUpdates, accessibleLabel };
 }

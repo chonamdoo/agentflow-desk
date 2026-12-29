@@ -86,7 +86,6 @@ import com.agentflow.mobile.ui.components.executionHostLabel
 import com.agentflow.mobile.ui.components.normalizeServiceTierId
 import com.agentflow.mobile.ui.screens.AccountManagementBinding
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
-import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.ui.screens.ApprovalScreen
 import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
@@ -254,6 +253,7 @@ fun AgentFlowAppShell(
     val healthStudioViewModel: HealthStudioViewModel = hiltViewModel()
     val schedulesViewModel: SchedulesViewModel = hiltViewModel()
     val appReleaseUpdateViewModel: AppReleaseUpdateViewModel = hiltViewModel()
+    val updatesViewModel: com.agentflow.mobile.viewmodel.UpdatesViewModel = hiltViewModel()
     val personalAssistantViewModel: PersonalAssistantViewModel = hiltViewModel()
     val botParityViewModel: BotParityViewModel = hiltViewModel()
     val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
@@ -332,6 +332,7 @@ fun AgentFlowAppShell(
     val healthStudioState by healthStudioViewModel.state.collectAsStateWithLifecycle()
     val schedulesState by schedulesViewModel.state.collectAsStateWithLifecycle()
     val appReleaseUpdateState by appReleaseUpdateViewModel.state.collectAsStateWithLifecycle()
+    val hostUpdatesState by updatesViewModel.state.collectAsStateWithLifecycle()
 
     val nowMs by produceState(System.currentTimeMillis()) {
         while (true) {
@@ -342,13 +343,14 @@ fun AgentFlowAppShell(
     val speaker = rememberSpeaker()
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle, homeViewModel, qaViewModel, hostResourcesViewModel) {
+    DisposableEffect(lifecycle, homeViewModel, qaViewModel, hostResourcesViewModel, updatesViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
                     homeViewModel.setForeground(true)
                     qaViewModel.reloadOnForegroundResume()
                     hostResourcesViewModel.refresh()
+                    updatesViewModel.load(refresh = false)
                 }
                 Lifecycle.Event.ON_STOP -> homeViewModel.setForeground(false)
                 else -> Unit
@@ -1116,6 +1118,39 @@ fun AgentFlowAppShell(
         },
     ) { splitProjects ->
         Box(Modifier.fillMaxSize()) {
+            LaunchedEffect(
+                activeHost?.id,
+                activeHost?.baseUrl,
+                activeHost?.pairedAtEpochMs,
+                homeState.isHostOffline,
+                homeState.connectionLost,
+                homeState.authExpired,
+            ) {
+                if (activeHost != null && !homeState.isHostOffline && !homeState.connectionLost && !homeState.authExpired) {
+                    updatesViewModel.load(refresh = false)
+                }
+            }
+            val hostUpdateStatus = hostUpdatesState.overview.serverUpdate
+            val hostUpdatesModeEnabled = hostUpdateStatus?.mode != com.agentflow.mobile.core.model.ServerUpdateMode.OFF &&
+                hostUpdateStatus?.checkEnabled != false
+            val hasHostCliUpdate = appReleaseUpdateState.alertsEnabled &&
+                hostUpdatesModeEnabled &&
+                activeHost != null &&
+                !homeState.isHostOffline &&
+                !homeState.connectionLost &&
+                !homeState.authExpired &&
+                hostUpdatesState.overview.providerCliTools.any {
+                    it.checkStatus == com.agentflow.mobile.core.model.CliUpdateCheckStatus.UPDATE_AVAILABLE &&
+                        !it.latestVersion.isNullOrBlank()
+                }
+            val hasConfirmedAppUpdate = !homeState.isHostOffline &&
+                appReleaseUpdateState.shouldShowHomeNotice &&
+                appReleaseUpdateState.availableRelease != null
+            val updateNoticeLabel = if (hasConfirmedAppUpdate || hasHostCliUpdate) {
+                "확인된 새 버전 업데이트 있음"
+            } else {
+                null
+            }
             androidx.compose.runtime.CompositionLocalProvider(
                 LocalNaraMotionPaused provides homeState.isHostOffline,
                 LocalTurnJumpBookmarkStore provides turnJumpBookmarkStore,
@@ -1131,6 +1166,7 @@ fun AgentFlowAppShell(
                     onProjectTool = { push(AppDestination.Projects(it)) },
                     onSettingsTool = { push(AppDestination.Settings(it)) },
                     readLimits = usageViewModel::subscriptionLimits,
+                    updateNoticeLabel = updateNoticeLabel,
                 ),
                 com.agentflow.mobile.ui.components.LocalComposerUsage provides activeHost?.let { host ->
                     com.agentflow.mobile.ui.components.ComposerUsageSource(
@@ -1183,16 +1219,7 @@ fun AgentFlowAppShell(
                             homeViewModel.refresh()
                         }
                     }
-                    val homeUpdateRelease = appReleaseUpdateState.availableRelease
                     Column(modifier = Modifier.fillMaxSize()) {
-                        if (appReleaseUpdateState.shouldShowHomeNotice && homeUpdateRelease != null) {
-                            AppUpdateHomeNoticeBanner(
-                                versionName = homeUpdateRelease.versionName,
-                                onOpenUpdates = { push(AppDestination.AppUpdates) },
-                                modifier = Modifier
-                                    .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
-                            )
-                        }
                         BriefingScreen(
                             home = homeState,
                             state = briefingState,
@@ -2961,6 +2988,9 @@ fun AgentFlowAppShell(
                         onToggleDefer = { appReleaseUpdateViewModel.toggleDeferCurrentVersion() },
                         onToggleAlerts = appReleaseUpdateViewModel::toggleAlertsEnabled,
                         onBack = ::pop,
+                        host = activeHost,
+                        updatesState = hostUpdatesState,
+                        onRefreshUpdates = { updatesViewModel.load(refresh = true) },
                     )
                 }
                 entry<AppDestination.Pairing> {

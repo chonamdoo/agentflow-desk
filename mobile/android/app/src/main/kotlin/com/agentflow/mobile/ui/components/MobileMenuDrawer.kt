@@ -169,6 +169,7 @@ internal fun MobileMenuDrawer(
                                         DsIcons.Settings,
                                         modifier = Modifier.testTag("drawer-settings-row"),
                                         compact = true,
+                                        trailingDotLabel = actions?.updateNoticeLabel,
                                         onClick = onSettings,
                                     )
                                 }

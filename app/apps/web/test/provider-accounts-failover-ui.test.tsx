@@ -637,8 +637,8 @@ describe("Multi-account & session settings UI (#1989)", () => {
       </QueryClientProvider>,
     );
 
-    const cliLink = await screen.findByTestId("updates-to-cli-updates-link");
-    expect(cliLink.getAttribute("href")).toBe("/settings/providers?tab=cli-updates");
+    expect(await screen.findByTestId("web-update-section")).toBeTruthy();
+    expect(screen.getByTestId("provider-cli-updates-panel")).toBeTruthy();
   });
 
   it("gates multi-profile registration on provider capabilities and never asks for personal/work", async () => {

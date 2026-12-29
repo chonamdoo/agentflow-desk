@@ -277,6 +277,9 @@ fun AppReleaseUpdateScreen(
     onToggleAlerts: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    host: com.agentflow.mobile.core.model.HostProfile? = null,
+    updatesState: com.agentflow.mobile.core.model.UpdatesUiState? = null,
+    onRefreshUpdates: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
 
@@ -313,6 +316,15 @@ fun AppReleaseUpdateScreen(
                 alertsEnabled = state.alertsEnabled,
                 onToggleAlerts = onToggleAlerts,
             )
+            if (updatesState != null) {
+                Spacer(modifier = Modifier.size(AgentFlowSpacing.s5u))
+                ProviderCliUpdatesReadOnlySection(
+                    host = host,
+                    updatesState = updatesState,
+                    onRefreshUpdates = onRefreshUpdates ?: {},
+                    showRefreshButton = host != null,
+                )
+            }
         }
     }
 

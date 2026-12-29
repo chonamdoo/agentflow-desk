@@ -242,6 +242,9 @@ enum SettingsHubDetailNavigation {
 struct SettingsHub: View {
     let settings: SettingsView
     let router: AppRouter
+    let appUpdates: AppUpdateStore?
+    let isOnline: Bool
+    let hasHostCliUpdate: Bool
     @State private var query = ""
     @State private var page: DeskPreference?
     @State private var secondaryPage: DeskPreference?
@@ -253,11 +256,27 @@ struct SettingsHub: View {
 
     private let initialPage: DeskPreference?
 
-    init(settings: SettingsView, router: AppRouter, initialPage: DeskPreference? = nil) {
+    init(
+        settings: SettingsView,
+        router: AppRouter,
+        initialPage: DeskPreference? = nil,
+        appUpdates: AppUpdateStore? = nil,
+        isOnline: Bool = true,
+        hasHostCliUpdate: Bool = false
+    ) {
         self.settings = settings
         self.router = router
+        self.appUpdates = appUpdates
+        self.isOnline = isOnline
+        self.hasHostCliUpdate = hasHostCliUpdate
         self.initialPage = initialPage
         _page = State(initialValue: initialPage)
+    }
+
+    private var deviceUpdateDotLabel: String? {
+        guard isOnline, page != .device, appUpdates?.state.alertsEnabled == true else { return nil }
+        let hasAppUpdate = appUpdates?.state.showsHomeNotice == true
+        return (hasAppUpdate || hasHostCliUpdate) ? "확인된 새 버전 업데이트 있음" : nil
     }
 
     var body: some View {
@@ -386,6 +405,7 @@ struct SettingsHub: View {
                                                 title: item.title(utilityModelAvailable: images.utilityModelAvailable),
                                                 subtitle: item.detail,
                                                 symbolName: item.symbolName,
+                                                updateDotLabel: item == .device ? deviceUpdateDotLabel : nil,
                                                 palette: palette,
                                                 action: { select(item) }
                                             )
@@ -546,10 +566,12 @@ struct SettingsHub: View {
                 .accessibilityAddTraits(.isHeader)
             VStack(spacing: 0) {
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    let updateDotLabel = row.0 == "기기" ? deviceUpdateDotLabel : nil
                     settingsHubRow(
                         title: row.0,
                         subtitle: row.1,
                         symbolName: row.2,
+                        updateDotLabel: updateDotLabel,
                         palette: palette,
                         action: row.3
                     )
@@ -562,6 +584,7 @@ struct SettingsHub: View {
         title: String,
         subtitle: String?,
         symbolName: String,
+        updateDotLabel: String? = nil,
         palette: AgentFlowPalette,
         action: @escaping () -> Void
     ) -> some View {
@@ -586,6 +609,12 @@ struct SettingsHub: View {
                     }
                 }
                 Spacer(minLength: 0)
+                if let updateDotLabel {
+                    NaraUpdateNoticeDot(
+                        label: updateDotLabel,
+                        identifier: "settings-hub-device-update-dot"
+                    )
+                }
             }
             .padding(.leading, AgentFlowSpace.u6)
             .padding(.trailing, AgentFlowSpace.u4)

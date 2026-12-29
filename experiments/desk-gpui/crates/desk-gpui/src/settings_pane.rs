@@ -1366,6 +1366,8 @@ pub struct SettingsPane {
     pub updates: Option<UpdateStatusResponse>,
     pub update_notes: Option<UpdateNotesResponse>,
     pub app_update: crate::app_updates::MacAppUpdateState,
+    pub pending_updates_recheck: bool,
+    pub deferred_cli_versions: std::collections::BTreeMap<String, String>,
     pub app_update_layout_probe: Option<crate::app_updates::AppUpdateLayoutProbe>,
     pub render_inline_guide_modal: bool,
     on_app_update_notice_changed: Option<Arc<dyn Fn(Option<String>) + Send + Sync>>,
@@ -1449,6 +1451,8 @@ impl SettingsPane {
             updates: None,
             update_notes: None,
             app_update: crate::app_updates::MacAppUpdateState::detect_on_launch(),
+            pending_updates_recheck: false,
+            deferred_cli_versions: std::collections::BTreeMap::new(),
             app_update_layout_probe: None,
             render_inline_guide_modal: true,
             on_app_update_notice_changed: None,
@@ -2294,7 +2298,18 @@ impl SettingsPane {
 
     pub fn current_sidebar_update_notice(&self) -> Option<String> {
         let notice_enabled = self.settings.updates.effective_mode() != UpdateMode::Off;
-        self.app_update.sidebar_notice_version(notice_enabled)
+        if let Some(app_ver) = self.app_update.sidebar_notice_version(notice_enabled) {
+            return Some(app_ver);
+        }
+        if !notice_enabled {
+            return None;
+        }
+        self.updates.as_ref().and_then(|u| {
+            crate::app_updates::confirmed_cli_update_version(
+                &u.cli_update_summary,
+                &self.deferred_cli_versions,
+            )
+        })
     }
 
     pub fn notify_sidebar_update_notice(&self) {
@@ -2319,6 +2334,14 @@ impl SettingsPane {
         true
     }
 
+    pub fn request_settled_updates_recheck(&mut self, cx: &mut Context<Self>) {
+        if self.app_update.checking {
+            self.pending_updates_recheck = true;
+            return;
+        }
+        let _ = self.trigger_app_update_check(false, cx);
+    }
+
     pub fn apply_app_update_status(
         &mut self,
         generation: u64,
@@ -2337,10 +2360,14 @@ impl SettingsPane {
                 self.updates = Some(status);
             }
             Err(err) => {
+                self.updates = None;
                 self.notice = Some((err, true));
             }
         }
         self.notify_sidebar_update_notice();
+        if std::mem::take(&mut self.pending_updates_recheck) {
+            let _ = self.trigger_app_update_check(false, cx);
+        }
         cx.notify();
     }
 
@@ -2355,9 +2382,16 @@ impl SettingsPane {
         let had_any = self.capabilities.is_some();
         let had_block = self.personal.is_capability_blocked();
         self.capabilities = None;
+        self.updates = None;
+        self.update_notes = None;
+        self.pending_updates_recheck = false;
+        self.deferred_cli_versions.clear();
+        self.app_update
+            .reset_for_connection(self.app_update.connection_generation.wrapping_add(1));
         self.personal.clear_capability_block();
         self.reset_personal_style();
         self.image_test_busy = false;
+        self.notify_sidebar_update_notice();
         if had_any || had_block {
             cx.notify();
         }
@@ -7314,15 +7348,67 @@ this.spawn_computer_action(cx, async move {
             ));
         col = col.child(app_update_section);
 
-        let cli_updates_entry = Self::render_section_card(
+        let mut cli_updates_entry = Self::render_section_card(
             palette,
-            lang.text("CLI 업데이트", "CLI updates"),
-            Some(lang.text("공식 CLI 버전과 자동 업데이트 설정은 모델 · 계정 화면에서 통합 관리합니다.", "Manage official CLI versions and automatic updates together on the Models & Accounts screen.")),
-        )
-        .child(Self::render_setting_row(
+            lang.text("개발 도구 CLI 업데이트", "Developer tool CLI updates"),
+            Some(lang.text("나라 앱 업데이트와 별도로 표시합니다. 설치와 재시작 영향은 도구별 화면에서 확인한 뒤 실행합니다.", "Shown separately from Nara app updates. Review install and restart impact on the tool screen before running.")),
+        );
+        if let Some(summary) = self
+            .updates
+            .as_ref()
+            .map(|u| u.cli_update_summary.as_slice())
+            .filter(|items| !items.is_empty())
+        {
+            let pane_for_defer = cx.entity().clone();
+            let toggle_cb = Arc::new(
+                move |provider_key: String, version: String, app: &mut gpui::App| {
+                    pane_for_defer.update(app, |this, cx| {
+                        if this
+                            .deferred_cli_versions
+                            .get(&provider_key)
+                            .map(String::as_str)
+                            == Some(version.as_str())
+                        {
+                            this.deferred_cli_versions.remove(&provider_key);
+                        } else {
+                            this.deferred_cli_versions.insert(provider_key, version);
+                        }
+                        this.notify_sidebar_update_notice();
+                        cx.notify();
+                    });
+                },
+            );
+            for row in crate::app_updates::render_cli_summary_rows(
+                summary,
+                &self.deferred_cli_versions,
+                toggle_cb,
+                palette,
+                lang,
+            ) {
+                cli_updates_entry = cli_updates_entry.child(row);
+            }
+        } else {
+            cli_updates_entry = cli_updates_entry.child(
+                div()
+                    .py(px(space::S1U))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(lang.text(
+                        "캐시된 CLI 버전 정보가 아직 없습니다. 도구별 화면에서 확인하세요.",
+                        "No cached CLI version info yet. Check on the tools screen.",
+                    )),
+            );
+        }
+        let cli_updates_entry = cli_updates_entry.child(Self::render_setting_row(
             palette,
             lang.text("도구별 CLI 업데이트", "CLI updates by tool"),
-            Some(lang.text("설정 → 모델 · 계정 → CLI 업데이트 화면으로 바로 이동합니다.", "Go straight to Settings → Models & Accounts → CLI updates.").to_string()),
+            Some(
+                lang.text(
+                    "설정 → 모델 · 계정 → CLI 업데이트 화면으로 바로 이동합니다.",
+                    "Go straight to Settings → Models & Accounts → CLI updates.",
+                )
+                .to_string(),
+            ),
             Self::render_action_button(
                 "settings-updates-open-cli-updates",
                 lang.text("도구별 버전 보기", "View tool versions"),
@@ -8135,7 +8221,10 @@ this.spawn_update_action(cx, async move {
                 continue;
             }
             let active = self.active_tab == tab;
-            tabs_bar = tabs_bar.child(Self::render_pill_button(
+            let show_updates_dot = tab == SettingsTab::UpdatesNetwork
+                && !active
+                && self.current_sidebar_update_notice().is_some();
+            let pill = Self::render_pill_button(
                 format!("settings-tab-{tab:?}"),
                 tab.label(self.display_lang),
                 active,
@@ -8148,7 +8237,22 @@ this.spawn_update_action(cx, async move {
                     cx.notify();
                 },
                 cx,
-            ));
+            );
+            tabs_bar = if show_updates_dot {
+                tabs_bar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1U))
+                        .child(pill)
+                        .child(crate::app_updates::render_update_notice_dot(
+                            "settings-tab-updates-dot",
+                            palette,
+                        )),
+                )
+            } else {
+                tabs_bar.child(pill)
+            };
         }
 
         let notice_banner = self.notice.as_ref().map(|(msg, is_err)| {

@@ -2,6 +2,37 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
+private struct HostCliUpdateAvailableKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private struct IsHostReachableOnlineKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var hostCliUpdateAvailable: Bool {
+        get { self[HostCliUpdateAvailableKey.self] }
+        set { self[HostCliUpdateAvailableKey.self] = newValue }
+    }
+
+    var isHostReachableOnline: Bool {
+        get { self[IsHostReachableOnlineKey.self] }
+        set { self[IsHostReachableOnlineKey.self] = newValue }
+    }
+}
+
+struct UpdateNoticeEnvironmentModifier: ViewModifier {
+    let hostCliUpdateAvailable: Bool
+    let isHostReachableOnline: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.hostCliUpdateAvailable, hostCliUpdateAvailable)
+            .environment(\.isHostReachableOnline, isHostReachableOnline)
+    }
+}
+
 struct WorkspaceDrawer: ViewModifier {
     @Binding var quickAccessPresented: Bool
     @Binding var searching: Bool
@@ -33,6 +64,8 @@ struct WorkspaceDrawer: ViewModifier {
     let onPair: () -> Void
     var bots: [BotSummary] = []
     var confirmationsCount = 0
+    var isOnline = true
+    var hasHostCliUpdate = false
     var onOpenBot: ((BotSummary) -> Void)?
     var onCreateBot: (() -> Void)?
     var onCreateGroup: (() -> Void)?
@@ -46,6 +79,8 @@ struct WorkspaceDrawer: ViewModifier {
 
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @Environment(\.projectWorkspaceContext) private var workspaceContext
+    @Environment(\.hostCliUpdateAvailable) private var envHostCliUpdateAvailable
+    @Environment(\.isHostReachableOnline) private var envIsHostReachableOnline
     @State private var choosingFor: ProjectAction?
     @State private var pendingOpenUpdatesAfterQuickAccess = false
     @State private var pendingQuickAccessAction: HomeQuickAccessAction?
@@ -53,6 +88,7 @@ struct WorkspaceDrawer: ViewModifier {
 
     func body(content: Content) -> some View {
         let state = orchestrator.state
+        let effectiveOnline = isOnline && envIsHostReachableOnline
         content
             .accessibilityHidden(quickAccessPresented)
             .mobileDrawer(isPresented: $quickAccessPresented, onDismiss: executePendingQuickAccess) {
@@ -95,7 +131,10 @@ struct WorkspaceDrawer: ViewModifier {
                     pinErrorMessage: pinErrorMessage,
                     onDismissPinError: { pinErrorMessage = nil },
                     installedVersion: appUpdates?.state.installed.version ?? InstalledAppIdentity.current().version,
-                    availableUpdateVersion: appUpdates?.state.availableSnapshot?.latestVersion,
+                    availableUpdateVersion: effectiveOnline && appUpdates?.state.showsHomeNotice == true
+                        ? appUpdates?.state.availableSnapshot?.latestVersion
+                        : nil,
+                    hasUpdateNotice: effectiveOnline && (appUpdates?.state.alertsEnabled == true) && (appUpdates?.state.showsHomeNotice == true || hasHostCliUpdate || envHostCliUpdateAvailable),
                     onOpenAppUpdates: {
                         pendingOpenUpdatesAfterQuickAccess = true
                         quickAccessPresented = false

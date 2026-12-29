@@ -2214,9 +2214,9 @@ fn verify_mac_app_update_layout_and_flows(window: &mut Window, cx: &mut App) -> 
             nw,
             nh
         );
-        if nh < 44.0 - 0.5 {
+        if nh < 6.0 - 0.5 || nh > 12.0 + 0.5 {
             return Err(format!(
-                "1440-{theme_tag}-notice: sidebar-update-notice height {nh:.1} < 44.0"
+                "1440-{theme_tag}-notice: sidebar-update-notice dot height {nh:.1} outside 6.0..=12.0"
             ));
         }
 

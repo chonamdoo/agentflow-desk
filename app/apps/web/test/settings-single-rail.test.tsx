@@ -325,14 +325,12 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     });
   });
 
-  it("closes settings in one step after following an internal updates-to-providers link", async () => {
+  it("renders app and CLI update sections separately inside updates settings and closes in one step", async () => {
     mockDesktopViewport(1280);
     await renderSettingsInShell(["/inbox", "/settings/updates"]);
 
-    fireEvent.click(await screen.findByTestId("updates-to-cli-updates-link"));
-    await waitFor(() =>
-      expect(screen.getByTestId("settings-section-heading").textContent).toBe("모델 · 계정"),
-    );
+    expect(await screen.findByTestId("web-update-section")).toBeTruthy();
+    expect(screen.getByTestId("provider-cli-updates-panel")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("settings-exit-btn"));
     await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
