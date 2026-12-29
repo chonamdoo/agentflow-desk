@@ -24,7 +24,7 @@ export interface SessionReadScopeInput {
     readonly accountScope: string | null;
   } | null;
   readonly accountScope: string | null;
-  readonly hostInstanceId: string | null;
+  readonly identitySettled?: boolean;
 }
 
 export function resolveSessionReadScope(state: SessionReadScopeInput): string | null {
@@ -33,10 +33,10 @@ export function resolveSessionReadScope(state: SessionReadScopeInput): string | 
     const base = `${state.draftScope.origin}::${state.draftScope.hostEnvironmentId}`;
     return account ? `${base}::${account}` : base;
   }
-  if (!state.hostInstanceId) return null;
-  return state.accountScope
-    ? `${state.hostInstanceId}::${state.accountScope}`
-    : state.hostInstanceId;
+  if (!state.identitySettled) return null;
+  const origin = typeof window !== "undefined" ? window.location?.origin : "";
+  if (!origin) return null;
+  return state.accountScope ? `${origin}::${state.accountScope}` : origin;
 }
 
 function emptyReadState(): PersistedReadState {

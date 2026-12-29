@@ -4,6 +4,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodeDenClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
+import { createHttpClient } from "@/lib/api/http-client";
 import { MockWorld } from "@/lib/api/mock/world";
 import {
   resolveClientMessageId,
@@ -355,7 +356,21 @@ describe("cross-device and multi-server session continuity (#4293)", () => {
     stopRealtime = startRealtime(client, queryClient);
     await expect.poll(() => subscribe.mock.calls.length).toBe(1);
 
-    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a" });
+    const scopeA = {
+      origin: "http://host-a.local:4317",
+      hostEnvironmentId: "env-a",
+      accountScope: null,
+      deviceId: "dev-1",
+    };
+    const scopeB = {
+      origin: "http://host-b.local:4317",
+      hostEnvironmentId: "env-b",
+      accountScope: null,
+      deviceId: "dev-1",
+    };
+    const keyA = resolveSessionReadScope({ draftScope: scopeA, accountScope: null }) ?? "";
+    const keyB = resolveSessionReadScope({ draftScope: scopeB, accountScope: null }) ?? "";
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a", draftScope: scopeA });
     useTranscriptsStore.getState().load(
       makeSnapshot({
         sessionId: "s-live",
@@ -372,13 +387,17 @@ describe("cross-device and multi-server session continuity (#4293)", () => {
       .syncSnapshot(
         [{ ...BASE_SNAPSHOT.session, id: "s-live", updatedAt: at(10) }],
         "s-live",
-        "host-a",
+        keyA,
       );
 
     useConnectionStore.getState().markDisconnected(1_000);
     expect(useTranscriptsStore.getState().byId["s-live"]?.seq).toBe(10);
 
-    useConnectionStore.setState({ hostInstanceId: "host-b", disconnected: false });
+    useConnectionStore.setState({
+      hostInstanceId: "host-b",
+      draftScope: scopeB,
+      disconnected: false,
+    });
     expect(useTranscriptsStore.getState().byId["s-live"]).toBeUndefined();
     expect(useSessionReadStore.getState().seenUpdatedAt).toEqual({});
 
@@ -419,8 +438,8 @@ describe("cross-device and multi-server session continuity (#4293)", () => {
 
     useConnectionStore.getState().setAuth("unauthorized");
     expect(useTranscriptsStore.getState().byId).toEqual({});
-    expect(useSessionReadStore.getState().byHost["host-b"]).toBeUndefined();
-    expect(useSessionReadStore.getState().byHost["host-a"]?.seenUpdatedAt["s-live"]).toBe(at(10));
+    expect(useSessionReadStore.getState().byHost[keyB]).toBeUndefined();
+    expect(useSessionReadStore.getState().byHost[keyA]?.seenUpdatedAt["s-live"]).toBe(at(10));
   });
 
   it("preserves clientMessageId on lost response and rejects reuse on conflict or unauthorized", () => {
@@ -547,6 +566,21 @@ describe("cross-device and multi-server session continuity (#4293)", () => {
   });
 
   it("keeps read state across server restarts, migrates v1 once, and clears only active host on 401", () => {
+    expect(
+      resolveSessionReadScope({
+        draftScope: null,
+        accountScope: null,
+        identitySettled: false,
+      }),
+    ).toBeNull();
+
+    const settledOriginScope = resolveSessionReadScope({
+      draftScope: null,
+      accountScope: null,
+      identitySettled: true,
+    });
+    expect(settledOriginScope).toBe(window.location.origin);
+
     const scopeBoot1 = resolveSessionReadScope({
       draftScope: {
         origin: "http://127.0.0.1:4317",
@@ -554,7 +588,7 @@ describe("cross-device and multi-server session continuity (#4293)", () => {
         accountScope: null,
       },
       accountScope: null,
-      hostInstanceId: "boot-1",
+      identitySettled: true,
     });
     const scopeBoot2 = resolveSessionReadScope({
       draftScope: {
@@ -563,7 +597,7 @@ describe("cross-device and multi-server session continuity (#4293)", () => {
         accountScope: null,
       },
       accountScope: null,
-      hostInstanceId: "boot-2",
+      identitySettled: true,
     });
     const scopeHostB = resolveSessionReadScope({
       draftScope: {
@@ -572,7 +606,7 @@ describe("cross-device and multi-server session continuity (#4293)", () => {
         accountScope: null,
       },
       accountScope: null,
-      hostInstanceId: "boot-b",
+      identitySettled: true,
     });
     expect(scopeBoot1).toBe(scopeBoot2);
     expect(scopeBoot1).not.toBe(scopeHostB);
@@ -656,5 +690,149 @@ describe("cross-device and multi-server session continuity (#4293)", () => {
     expect(getSnapshotHost(queryClient)).toBeNull();
     expect(queryClient.getQueryData(snapshotKey)).toBeUndefined();
     expect(queryClient.getQueryData(["session", "s-live", 20, null, "host-a"])).toBeUndefined();
+  });
+
+  it("evicts query caches on 401 and null-mediated resetHostConnection, then refetches on ok recovery", async () => {
+    const { snapshot, client } = await liveClient();
+    const queryClient = new QueryClient();
+    const subscribe = vi.spyOn(client, "subscribe");
+    stopRealtime = startRealtime(client, queryClient);
+    await expect.poll(() => subscribe.mock.calls.length).toBe(1);
+
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a" });
+    setSnapshotHost(queryClient, "host-a");
+    queryClient.setQueryData(snapshotKey, snapshot);
+    queryClient.setQueryData(
+      ["session", "s-live", 20, null, "host-a"],
+      makeSnapshot({
+        sessionId: "s-live",
+        projectId: "proj-1",
+        seq: 1,
+        title: "Old",
+        textPrefix: "old",
+        turns: [1],
+      }),
+    );
+    queryClient.setQueryData(["session-record", "s-live"], BASE_SNAPSHOT.session);
+
+    useConnectionStore.getState().setAuth("unauthorized");
+    expect(getSnapshotHost(queryClient)).toBeNull();
+    expect(queryClient.getQueryData(snapshotKey)).toBeUndefined();
+    expect(queryClient.getQueryData(["session", "s-live", 20, null, "host-a"])).toBeUndefined();
+    expect(queryClient.getQueryData(["session-record", "s-live"])).toBeUndefined();
+
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a" });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: snapshotKey });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["session"] });
+
+    setSnapshotHost(queryClient, "host-a");
+    queryClient.setQueryData(snapshotKey, snapshot);
+    queryClient.setQueryData(
+      ["session", "s-live", 20, null, "host-a"],
+      makeSnapshot({
+        sessionId: "s-live",
+        projectId: "proj-1",
+        seq: 2,
+        title: "BeforeReset",
+        textPrefix: "before",
+        turns: [1],
+      }),
+    );
+    queryClient.setQueryData(["session-record", "s-live"], BASE_SNAPSHOT.session);
+
+    useConnectionStore.getState().resetHostConnection();
+    expect(useConnectionStore.getState().hostInstanceId).toBeNull();
+    expect(getSnapshotHost(queryClient)).toBeNull();
+    expect(queryClient.getQueryData(snapshotKey)).toBeUndefined();
+    expect(queryClient.getQueryData(["session", "s-live", 20, null, "host-a"])).toBeUndefined();
+    expect(queryClient.getQueryData(["session-record", "s-live"])).toBeUndefined();
+  });
+
+  it("guards recoverRestart against host switches mid-flight and updates snapshotHost when host matches", async () => {
+    const { snapshot, client, push } = await liveClient();
+    let resolveRestartSnapshot: ((value: typeof snapshot) => void) | undefined;
+    let calls = 0;
+    client.getSnapshot = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) return snapshot;
+      return new Promise<typeof snapshot>((resolve) => {
+        resolveRestartSnapshot = resolve;
+      });
+    });
+    const queryClient = new QueryClient();
+    const subscribe = vi.spyOn(client, "subscribe");
+    stopRealtime = startRealtime(client, queryClient);
+    await expect.poll(() => subscribe.mock.calls.length).toBe(1);
+
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a" });
+    setSnapshotHost(queryClient, null);
+    push({ type: "resync", reason: "server_restarted", seq: snapshot.seq + 1 });
+    await expect.poll(() => resolveRestartSnapshot).toBeDefined();
+
+    useConnectionStore.setState({ hostInstanceId: "host-b" });
+    resolveRestartSnapshot?.({ ...snapshot, seq: snapshot.seq + 50 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(queryClient.getQueryData(snapshotKey)).toBeUndefined();
+    expect(getSnapshotHost(queryClient)).toBeNull();
+
+    stopRealtime();
+    stopRealtime = undefined;
+
+    let resolveMatchingSnapshot: ((value: typeof snapshot) => void) | undefined;
+    calls = 0;
+    client.getSnapshot = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) return snapshot;
+      return new Promise<typeof snapshot>((resolve) => {
+        resolveMatchingSnapshot = resolve;
+      });
+    });
+    const queryClient2 = new QueryClient();
+    const subscribe2 = vi.spyOn(client, "subscribe");
+    stopRealtime = startRealtime(client, queryClient2);
+    await expect.poll(() => subscribe2.mock.calls.length).toBe(2);
+
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-c" });
+    setSnapshotHost(queryClient2, null);
+    push({ type: "resync", reason: "server_restarted", seq: snapshot.seq + 1 });
+    await expect.poll(() => resolveMatchingSnapshot).toBeDefined();
+
+    resolveMatchingSnapshot?.({ ...snapshot, seq: snapshot.seq + 5 });
+    await expect.poll(() => getSnapshotHost(queryClient2)).toBe("host-c");
+    expect(queryClient2.getQueryData<typeof snapshot>(snapshotKey)?.seq).toBe(snapshot.seq + 5);
+  });
+
+  it("clears transcript and active read state when diagnostics probe receives 401", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ error: { code: "unauthorized", message: "revoked" } }), {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          }),
+      ),
+    );
+    const httpClient = createHttpClient("http://127.0.0.1:4317");
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a" });
+    useTranscriptsStore.getState().load(
+      makeSnapshot({
+        sessionId: "s-diag",
+        projectId: "proj-1",
+        seq: 5,
+        title: "Diag",
+        textPrefix: "diag",
+        turns: [1],
+      }),
+      { hostInstanceId: "host-a" },
+    );
+    useSessionReadStore.getState().setHostScope("host-a");
+    useSessionReadStore.getState().markSeen("s-diag", at(10));
+
+    await expect(httpClient.diagnostics.getRunnerStatus()).rejects.toMatchObject({ status: 401 });
+    expect(useTranscriptsStore.getState().byId).toEqual({});
+    expect(useSessionReadStore.getState().byHost["host-a"]).toBeUndefined();
+    vi.unstubAllGlobals();
   });
 });

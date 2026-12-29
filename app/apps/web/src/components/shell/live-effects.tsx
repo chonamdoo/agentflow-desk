@@ -63,6 +63,8 @@ export function LiveEffects() {
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
   const draftScope = useConnectionStore((s) => s.draftScope);
   const accountScope = useConnectionStore((s) => s.accountScope);
+  const auth = useConnectionStore((s) => s.auth);
+  const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
   const syncSessionRead = useSessionReadStore((s) => s.syncSnapshot);
   const openCount = data?.inbox.filter((i) => i.status === "open").length ?? 0;
   const serverLanguage = data?.settings.appearance.language;
@@ -74,8 +76,12 @@ export function LiveEffects() {
   useEffect(() => {
     if (data?.sessions) {
       const snapshotHost = getSnapshotHost(queryClient);
-      if (snapshotHost === undefined || snapshotHost === hostInstanceId) {
-        const readScope = resolveSessionReadScope({ draftScope, accountScope, hostInstanceId });
+      const readScope = resolveSessionReadScope({
+        draftScope,
+        accountScope,
+        identitySettled: auth === "ok" && !checkingDrafts,
+      });
+      if (readScope !== null && (snapshotHost === undefined || snapshotHost === hostInstanceId)) {
         syncSessionRead(data.sessions, activeSessionId ?? undefined, readScope);
       }
     }
@@ -105,6 +111,8 @@ export function LiveEffects() {
     hostInstanceId,
     draftScope,
     accountScope,
+    auth,
+    checkingDrafts,
     syncSessionRead,
     serverLanguage,
     serverTheme,

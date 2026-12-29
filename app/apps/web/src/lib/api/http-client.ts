@@ -224,20 +224,21 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     string,
     { at: number; epoch: number; accountScope: string | null; list: SessionFileList }
   >();
+  const handleAuthLoss = (status: 401 | 403) => {
+    fileCache.clear();
+    clearSnapshotCoalesce(client);
+    socket?.clearConnectionId();
+    if (status === 401) {
+      useTranscriptsStore.getState().clearAll();
+      useSessionReadStore.getState().clearForAuthLoss();
+    } else {
+      useTranscriptsStore.getState().clearSubagentControls();
+    }
+  };
   const http = createFetcher(origin, {
     onUnauthorized: opts.onUnauthorized,
     getConnectionId: () => socket?.getConnectionId() ?? null,
-    onAuthLoss: (status) => {
-      fileCache.clear();
-      clearSnapshotCoalesce(client);
-      socket?.clearConnectionId();
-      if (status === 401) {
-        useTranscriptsStore.getState().clearAll();
-        useSessionReadStore.getState().clearForAuthLoss();
-      } else {
-        useTranscriptsStore.getState().clearSubagentControls();
-      }
-    },
+    onAuthLoss: handleAuthLoss,
   });
   const { get, post, call } = http;
   const wsBase = origin.replace(/^http/, "ws");
@@ -735,11 +736,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       (signal) => probeTicketedRealtimeConnection(origin, signal),
       {
         onUnauthorized: opts.onUnauthorized,
-        onAuthLoss: () => {
-          fileCache.clear();
-          liveSocket.clearConnectionId();
-          useTranscriptsStore.getState().clearSubagentControls();
-        },
+        onAuthLoss: handleAuthLoss,
       },
     ),
 

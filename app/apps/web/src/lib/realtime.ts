@@ -486,6 +486,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   const offSuggestionAuthEpoch = useComposerDraftAuthEpoch.subscribe(() => {
     if (!stopped) clearSuggestionQueries();
   });
+  const clearHostQueries = () => {
+    setSnapshotHost(queryClient, null);
+    queryClient.removeQueries({ queryKey: ["session"] });
+    queryClient.removeQueries({ queryKey: ["session-record"] });
+    queryClient.removeQueries({ queryKey: snapshotKey });
+  };
   const offPersonalConnection = useConnectionStore.subscribe((next, prev) => {
     if (stopped) return;
     const prevAccount = prev.draftScope?.accountScope ?? prev.accountScope ?? null;
@@ -501,35 +507,47 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       prev.hostInstanceId !== null &&
       next.hostInstanceId !== null &&
       prev.hostInstanceId !== next.hostInstanceId;
-    const prevReadScope = resolveSessionReadScope(prev);
-    const nextReadScope = resolveSessionReadScope(next);
+    const hostInstanceCleared = prev.hostInstanceId !== null && next.hostInstanceId === null;
+    const authRevoked = next.auth === "unauthorized" && prev.auth !== "unauthorized";
+    const accountChanged = prev.accountScope !== next.accountScope;
+    const prevReadScope = resolveSessionReadScope({
+      draftScope: prev.draftScope,
+      accountScope: prev.accountScope,
+      identitySettled: prev.auth === "ok" && !prev.checkingDrafts,
+    });
+    const nextReadScope = resolveSessionReadScope({
+      draftScope: next.draftScope,
+      accountScope: next.accountScope,
+      identitySettled: next.auth === "ok" && !next.checkingDrafts,
+    });
     if (next.hostInstanceId !== prev.hostInstanceId) {
       useTranscriptsStore.getState().setHostScope(next.hostInstanceId);
     }
-    if (hostInstanceChanged) {
-      setSnapshotHost(queryClient, null);
-      queryClient.removeQueries({ queryKey: ["session"] });
-      queryClient.removeQueries({ queryKey: ["session-record"] });
-      queryClient.removeQueries({ queryKey: snapshotKey });
+    if (hostInstanceChanged || hostInstanceCleared || authRevoked || accountChanged) {
+      clearHostQueries();
     }
-    if (next.auth === "unauthorized" && prev.auth !== "unauthorized") {
+    if (authRevoked) {
       useTranscriptsStore.getState().clearAll();
       useSessionReadStore.getState().clearForAuthLoss();
-    } else if (prev.accountScope !== next.accountScope) {
+    } else if (accountChanged) {
       useTranscriptsStore.getState().clearAll();
       useSessionReadStore.getState().clearForAuthLoss();
-      if (nextReadScope !== prevReadScope) {
+      if (nextReadScope !== null && nextReadScope !== prevReadScope) {
         useSessionReadStore.getState().setHostScope(nextReadScope);
       }
-    } else if (nextReadScope !== prevReadScope) {
+    } else if (nextReadScope !== null && nextReadScope !== prevReadScope) {
       useSessionReadStore.getState().setHostScope(nextReadScope);
     }
     if (
       hostInstanceChanged ||
-      prev.accountScope !== next.accountScope ||
+      accountChanged ||
       (prev.auth === "unauthorized" && next.auth === "ok")
     ) {
       for (const queryKey of serverStateViews()) void queryClient.invalidateQueries({ queryKey });
+    }
+    if (prev.auth === "unauthorized" && next.auth === "ok") {
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      void queryClient.invalidateQueries({ queryKey: ["session"] });
     }
     if (
       (prev.auth === "ok" && next.auth !== "ok") ||
@@ -924,13 +942,20 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   const recoverRestart = async () => {
     useSessionLimitsStore.getState().clear();
     const epoch = getComposerDraftAuthEpoch();
+    const requestedHost = conn().hostInstanceId;
     const read = snapshotReadGuard(queryClient);
     const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
     try {
       clearSnapshotCoalesce(client);
       const snap = await coalesceSnapshotRequest(client, () => client.getSnapshot());
-      if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized")
+      if (
+        stopped ||
+        epoch !== getComposerDraftAuthEpoch() ||
+        conn().auth === "unauthorized" ||
+        conn().hostInstanceId !== requestedHost
+      ) {
         return;
+      }
       const guardedSnap = isPersonalAssistEpochCurrent(refetchEpoch)
         ? snap
         : withoutPersonalReplyStyleCapability(snap);
@@ -942,6 +967,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         true,
       );
       advanceSnapshotEpoch(queryClient);
+      setSnapshotHost(queryClient, requestedHost);
       queryClient.setQueryData(snapshotKey, next);
       if (isPersonalAssistEpochCurrent(refetchEpoch)) {
         settlePersonalAssistCapabilityRefetch(
