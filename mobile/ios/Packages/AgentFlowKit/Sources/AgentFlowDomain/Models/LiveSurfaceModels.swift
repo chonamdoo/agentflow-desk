@@ -47,6 +47,9 @@ public enum LiveSurfaceContract {
     public static let errorBootFailed = "boot_failed"
     public static let errorDeviceBooting = "device_booting"
     public static let errorInvalidTargetId = "invalid_target_id"
+    public static let errorAmbiguousDevice = "ambiguous_device"
+    public static let errorDeviceIdentityUnknown = "device_identity_unknown"
+    public static let errorDeviceShuttingDown = "device_shutting_down"
 }
 
 public enum LiveSurfaceKind: String, Codable, Sendable, Equatable, Hashable {

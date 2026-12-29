@@ -188,7 +188,7 @@ public final class LiveSurfaceMirrorViewModel {
         if openingChoice?.id == choice.id { return "연결 중" }
         switch choice.availability {
         case .unavailable:
-            return "꺼짐"
+            return choice.targetId == nil ? "꺼짐" : "제한됨"
         case .closed:
             return choice.requiresBoot ? "꺼짐 · 켜기" : "눌러서 열기"
         case .open:
@@ -870,6 +870,15 @@ public final class LiveSurfaceMirrorViewModel {
             }
             guard !isReadonly else {
                 failOpening(LiveSurfaceOpenCopy.readonlyClosed)
+                return
+            }
+            if choice.kind == .android,
+               LiveSurfaceDevice.isAndroidAvdId(resolvedTargetId),
+               let device = deviceList.devices.first(where: {
+                   $0.platform == .android && $0.deviceId == resolvedTargetId
+               }),
+               device.canBoot == false {
+                failOpening(LiveSurfaceOpenCopy.bootBlockedReason(device.bootBlockedReason))
                 return
             }
             guard LiveSurfaceDevice.isVirtual(kind: choice.kind, deviceId: resolvedTargetId) else {

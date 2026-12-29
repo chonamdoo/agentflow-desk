@@ -989,5 +989,48 @@ final class LiveSurfaceDevicesTests: XCTestCase {
         XCTAssertFalse(model.surfaces.contains { $0.surfaceId == "s-a" })
         model.close()
     }
+
+    func testCanBootMetadataBlocksScopedStoppedAvdAndDecodesMissingCompatibly() async throws {
+        let json = """
+        [
+          {"platform":"android","deviceId":"emulator-5554","name":"Pixel 10","state":"device"},
+          {"platform":"android","deviceId":"avd:Tablet_Off","name":"Tablet_Off","state":"stopped","canBoot":false,"bootBlockedReason":"Project-scoped mobile sessions cannot boot or shut down shared host devices."},
+          {"platform":"android","deviceId":"avd:Tablet_On","name":"Tablet_On","state":"stopped","canBoot":true}
+        ]
+        """
+        let decoded = try JSONDecoder().decode([LiveSurfaceDevice].self, from: Data(json.utf8))
+        XCTAssertNil(decoded[0].canBoot)
+        XCTAssertEqual(decoded[1].canBoot, false)
+        XCTAssertNotNil(decoded[1].bootBlockedReason)
+        XCTAssertEqual(decoded[2].canBoot, true)
+
+        let stub = DeskStub(deviceEntries: decoded)
+        let model = await loaded(stub)
+        let offChoice = try XCTUnwrap(model.choices.first { $0.targetId == "avd:Tablet_Off" })
+        let onChoice = try XCTUnwrap(model.choices.first { $0.targetId == "avd:Tablet_On" })
+        XCTAssertEqual(offChoice.availability, .unavailable(reason: LiveSurfaceOpenCopy.scopedBootForbidden))
+        XCTAssertFalse(offChoice.requiresBoot)
+        XCTAssertEqual(model.statusText(of: offChoice), "제한됨")
+        XCTAssertTrue(onChoice.requiresBoot)
+        XCTAssertEqual(model.statusText(of: onChoice), "꺼짐 · 켜기")
+
+        let listScreen = HostedScreen(LiveSurfaceStageView(viewModel: model, client: stub), width: 390, height: 700)
+        defer { listScreen.close() }
+        XCTAssertFalse(listScreen.isEnabled("live-surface-device-android-avd:Tablet_Off"))
+        XCTAssertNotNil(listScreen.element("live-surface-reason-android-avd:Tablet_Off"))
+        XCTAssertTrue(listScreen.texts().contains { $0.contains("켜진 기기만 연결할 수 있어요") }, "\(listScreen.texts())")
+
+        await model.open(offChoice, client: stub)
+        XCTAssertTrue(stub.requests.isEmpty)
+        let forced = LiveSurfaceChoice(kind: .android, targetId: "avd:Tablet_Off", name: "Tablet_Off", availability: .closed)
+        await model.open(forced, client: stub)
+        XCTAssertTrue(stub.requests.isEmpty)
+        XCTAssertEqual(model.errorMessage, LiveSurfaceOpenCopy.scopedBootForbidden)
+
+        let runningChoice = try XCTUnwrap(model.choices.first { $0.targetId == "emulator-5554" })
+        await model.open(runningChoice, client: stub)
+        XCTAssertEqual(stub.requests, [LiveSurfaceCreateRequest(kind: .android, targetId: "emulator-5554")])
+        model.close()
+    }
 }
 #endif

@@ -68,7 +68,12 @@ private struct DeviceTools {
 
     let folder: URL
 
-    init(installed: Bool = true, avdState: String = "running", avdBootBehavior: String = "succeed") throws {
+    init(
+        installed: Bool = true,
+        avdState: String = "running",
+        avdBootBehavior: String = "succeed",
+        extraStoppedAvds: [String] = []
+    ) throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("af-live-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         guard installed else {
@@ -87,9 +92,10 @@ private struct DeviceTools {
         try Data([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x02, 0x00, 0x01, 0x00]
             + [0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xD9])
             .write(to: folder.appendingPathComponent("screen.jpg"))
+        let avdList = (["Pixel_10"] + extraStoppedAvds).joined(separator: "\\n") + "\\n"
         try script("emulator", """
         if [ "$1" = "-list-avds" ]; then
-          printf 'Pixel_10\\n'
+          printf '\(avdList)'
           exit 0
         fi
         printf '%s\\n' "$*" >> "\(emuLog.path)"
@@ -179,9 +185,15 @@ final class LiveSurfaceRealServerTests: XCTestCase {
         installed: Bool = true,
         avdState: String = "running",
         avdBootBehavior: String = "succeed",
+        extraStoppedAvds: [String] = [],
         _ body: @MainActor (LiveDesk, DeviceTools) async throws -> Void
     ) async throws {
-        let tools = try DeviceTools(installed: installed, avdState: avdState, avdBootBehavior: avdBootBehavior)
+        let tools = try DeviceTools(
+            installed: installed,
+            avdState: avdState,
+            avdBootBehavior: avdBootBehavior,
+            extraStoppedAvds: extraStoppedAvds
+        )
         defer { tools.remove() }
         try await LiveDesk.run(extraEnvironment: tools.environment) { try await body($0, tools) }
     }
@@ -702,6 +714,51 @@ final class LiveSurfaceRealServerTests: XCTestCase {
 
             model.closeOverlay(client: client)
             XCTAssertEqual(model.presentation, .devices)
+            model.close()
+        }
+    }
+
+    func testProjectScopedPhoneBlocksStoppedAvdWithReasonAndKeepsRunningConnection() async throws {
+        try await run(avdState: "running", extraStoppedAvds: ["Tablet_Off"]) { desk, tools in
+            let (projectId, sessionId) = try await makeProjectAndSession(on: desk, suffix: "scoped-canboot")
+            let client = liveClient(try await desk.pair(.standard, projectIds: [projectId]))
+            try await desk.wait("서버 능력 확인") { try await client.fetchCapabilities().android }
+
+            let listed = try await client.listDevices()
+            let stopped = try XCTUnwrap(listed.first { $0.deviceId == "avd:Tablet_Off" })
+            XCTAssertEqual(stopped.canBoot, false)
+            XCTAssertNotNil(stopped.bootBlockedReason)
+
+            let model = LiveSurfaceMirrorViewModel()
+            await model.load(sessionId: sessionId, scope: .standard, client: client)
+            await model.openDevices(client: client)
+            let blockedChoice = try XCTUnwrap(model.choices.first { $0.targetId == "avd:Tablet_Off" })
+            XCTAssertEqual(blockedChoice.availability, .unavailable(reason: LiveSurfaceOpenCopy.scopedBootForbidden))
+            XCTAssertFalse(blockedChoice.requiresBoot)
+            XCTAssertEqual(model.statusText(of: blockedChoice), "제한됨")
+
+            await model.open(blockedChoice, client: client)
+            let forced = LiveSurfaceChoice(kind: .android, targetId: "avd:Tablet_Off", name: "Tablet_Off", availability: .closed)
+            await model.open(forced, client: client)
+            XCTAssertEqual(model.errorMessage, LiveSurfaceOpenCopy.scopedBootForbidden)
+            XCTAssertTrue(tools.emulatorLog.isEmpty)
+
+            let running = try XCTUnwrap(model.choices.first { $0.targetId == DeviceTools.emulatorId })
+            await model.open(running, client: client)
+            try await desk.wait("실행 중 기기 연결 유지") { model.isShowingOverlay && model.latestFrameData != nil }
+            model.textInputDraft = "유지 초안"
+            model.requestPowerOffConfirmation(client: client)
+            await model.confirmPowerOff(client: client)
+            XCTAssertFalse(model.isAuthRevoked)
+            XCTAssertTrue(model.isShowingOverlay)
+            XCTAssertEqual(model.textInputDraft, "유지 초안")
+            XCTAssertEqual(model.errorMessage, LiveSurfaceOpenCopy.powerOffForbidden)
+            XCTAssertFalse(tools.adbLog.contains("emu kill"))
+            XCTAssertTrue(tools.emulatorLog.isEmpty)
+
+            model.closeOverlay(client: client)
+            XCTAssertEqual(model.presentation, .devices)
+            XCTAssertEqual(model.textInputDraft, "유지 초안")
             model.close()
         }
     }

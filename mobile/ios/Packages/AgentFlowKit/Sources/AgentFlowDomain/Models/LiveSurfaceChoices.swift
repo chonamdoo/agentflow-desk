@@ -5,12 +5,23 @@ public struct LiveSurfaceDevice: Decodable, Sendable, Equatable, Hashable {
     public let deviceId: String
     public let name: String
     public let state: String
+    public let canBoot: Bool?
+    public let bootBlockedReason: String?
 
-    public init(platform: LiveSurfaceKind, deviceId: String, name: String, state: String) {
+    public init(
+        platform: LiveSurfaceKind,
+        deviceId: String,
+        name: String,
+        state: String,
+        canBoot: Bool? = nil,
+        bootBlockedReason: String? = nil
+    ) {
         self.platform = platform
         self.deviceId = deviceId
         self.name = name
         self.state = state
+        self.canBoot = canBoot
+        self.bootBlockedReason = bootBlockedReason
     }
 
     public var isRunning: Bool {
@@ -282,11 +293,21 @@ public struct LiveSurfaceChoice: Identifiable, Sendable, Equatable {
                         let alreadyRunning = running.contains { $0.name == avdName }
                         return !alreadyOpen && !alreadyRunning
                     }
-                    .map {
-                        LiveSurfaceChoice(
+                    .map { device -> LiveSurfaceChoice in
+                        if device.canBoot == false {
+                            return LiveSurfaceChoice(
+                                kind: .android,
+                                targetId: device.deviceId,
+                                name: device.name,
+                                availability: .unavailable(
+                                    reason: LiveSurfaceOpenCopy.bootBlockedReason(device.bootBlockedReason)
+                                )
+                            )
+                        }
+                        return LiveSurfaceChoice(
                             kind: .android,
-                            targetId: $0.deviceId,
-                            name: $0.name,
+                            targetId: device.deviceId,
+                            name: device.name,
                             availability: .closed,
                             requiresBoot: true
                         )
@@ -322,6 +343,19 @@ public enum LiveSurfaceOpenCopy {
     public static let powerOffSucceeded = "기기의 전원을 껐어요."
     public static let powerOffForbidden = "이 연결에서는 기기 전원을 끌 수 없어요."
     public static let scopedBootForbidden = "이 연결에서는 꺼진 기기를 켤 수 없어요. 이미 켜진 기기만 연결할 수 있어요."
+    public static let ambiguousDevice = "이름이 같은 Android 에뮬레이터가 여러 대예요. 목록을 새로 고쳐 기기를 직접 골라 주세요."
+    public static let deviceIdentityUnknown = "실행 중인 Android 에뮬레이터를 확인하지 못했어요. 목록을 새로 고쳐 주세요."
+    public static let deviceShuttingDown = "Android 에뮬레이터의 전원을 끄는 중이에요. 잠시 후 다시 시도해 주세요."
+
+    public static func bootBlockedReason(_ raw: String?) -> String {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return scopedBootForbidden
+        }
+        let hasHangul = trimmed.unicodeScalars.contains { scalar in
+            (0xAC00...0xD7AF).contains(scalar.value)
+        }
+        return hasHangul ? trimmed : scopedBootForbidden
+    }
 
     public static func noRunningDevice(_ kind: LiveSurfaceKind) -> String {
         "켜진 \(kind.labelKo)가 없어요. 컴퓨터에서 먼저 켜 주세요."
@@ -344,6 +378,12 @@ public enum LiveSurfaceOpenCopy {
             return deviceBooting
         case LiveSurfaceContract.errorInvalidTargetId:
             return "선택한 기기를 확인할 수 없어요. 목록을 새로 고쳐 주세요."
+        case LiveSurfaceContract.errorAmbiguousDevice:
+            return ambiguousDevice
+        case LiveSurfaceContract.errorDeviceIdentityUnknown:
+            return deviceIdentityUnknown
+        case LiveSurfaceContract.errorDeviceShuttingDown:
+            return deviceShuttingDown
         default:
             return nil
         }
@@ -399,6 +439,12 @@ public enum LiveSurfaceOpenCopy {
                 return readonlyClosed
             case LiveSurfaceContract.errorInvalidTargetId:
                 return reasonMessage(code: code) ?? openFailed
+            case LiveSurfaceContract.errorAmbiguousDevice:
+                return ambiguousDevice
+            case LiveSurfaceContract.errorDeviceIdentityUnknown:
+                return deviceIdentityUnknown
+            case LiveSurfaceContract.errorDeviceShuttingDown:
+                return deviceShuttingDown
             case LiveSurfaceContract.errorInvalidInput where kind != .chrome:
                 return noRunningDevice(kind)
             default:
