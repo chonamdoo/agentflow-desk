@@ -222,6 +222,19 @@ impl Batch3State {
         &self.work_tasks
     }
 
+    pub fn external_paired_bots(
+        &self,
+    ) -> &Arc<crate::external_paired_bot::ExternalPairedBotRuntime> {
+        &self.external_paired_bots
+    }
+
+    pub fn paired_bot_turn_bridge<'a>(
+        &'a self,
+        db: Option<&'a DeskDb>,
+    ) -> crate::external_paired_bot::PairedBotTurnBridge<'a> {
+        crate::external_paired_bot::PairedBotTurnBridge::new(&self.external_paired_bots, db)
+    }
+
     /// Returns the per-session async mutex used to serialize turn state transitions and CLI spawn/cancel.
     pub fn session_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.session.session_lock(session_id)

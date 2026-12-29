@@ -171,6 +171,16 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::DeniedForMobile,
     ),
     route_policy(
+        "/api/external-bots",
+        "/api/external-bots",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
+        "/api/external-bots/**",
+        "/api/external-bots/muse-ai",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
         "/api/files",
         "/api/files",
         MobileReadScopePolicy::DeniedForMobile,

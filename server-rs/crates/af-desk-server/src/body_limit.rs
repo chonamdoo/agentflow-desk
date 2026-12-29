@@ -1,5 +1,6 @@
 use http::Method;
 
+pub const EXTERNAL_PAIRED_BOT_API_BODY_LIMIT_BYTES: usize = 64 * 1024;
 pub const DEFAULT_API_BODY_LIMIT_BYTES: usize = 1024 * 1024;
 pub const MCP_BODY_LIMIT_BYTES: usize = 1024 * 1024;
 pub const AUTOMATION_IMPORT_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
@@ -60,6 +61,10 @@ pub fn resolve_api_body_limit(method: &Method, pathname: &str) -> usize {
     let segments: Vec<&str> = rest.split('/').collect();
     if segments.iter().any(|s| s.is_empty()) {
         return DEFAULT_API_BODY_LIMIT_BYTES;
+    }
+
+    if segments.first().copied() == Some("external-bots") {
+        return EXTERNAL_PAIRED_BOT_API_BODY_LIMIT_BYTES;
     }
 
     if *method == Method::POST && segments.as_slice() == ["stt"] {

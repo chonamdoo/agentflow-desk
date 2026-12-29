@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::sync::Mutex;
 
 use af_desk_db::external_paired_bots::{
@@ -21,7 +22,7 @@ pub use af_remote_secure::{
     StoredPairingCodeSnapshot, StoredTokenSnapshot,
 };
 use bytes::Bytes;
-use http::header::CACHE_CONTROL;
+use http::header::{ALLOW, CACHE_CONTROL};
 use http::{HeaderValue, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
@@ -35,6 +36,7 @@ use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 pub const EXTERNAL_PAIRED_BOTS_ENV_VAR: &str = "AFDESK_EXTERNAL_PAIRED_BOTS";
+pub const MAX_EXTERNAL_BOT_REQUEST_BODY_BYTES: usize = 64 * 1024;
 const MAX_ENDPOINT_URL_LEN: usize = 512;
 const MAX_PROVIDER_ID_LEN: usize = 64;
 
@@ -129,20 +131,21 @@ impl ExternalPairedBotRuntime {
         Ok(())
     }
 
-    fn current_config(&self) -> PairedBotConfig {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .config
-            .clone()
-    }
-
     pub fn reload_from_db(&self, db: &DeskDb) -> Result<(), String> {
-        let config = self.current_config();
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let config = guard.config.clone();
         let db_snap = db
             .load_external_paired_bot_snapshot()
             .map_err(|e| e.to_string())?;
+        hydrate_state_from_snapshot(&mut guard, config, db_snap).map_err(|e| e.to_string())
+    }
+
+    pub fn reload_from_db_at(&self, db: &DeskDb, now_ms: u64) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let config = guard.config.clone();
+        let db_snap = db
+            .load_external_paired_bot_snapshot_at(now_ms)
+            .map_err(|e| e.to_string())?;
         hydrate_state_from_snapshot(&mut guard, config, db_snap).map_err(|e| e.to_string())
     }
 
@@ -163,22 +166,33 @@ impl ExternalPairedBotRuntime {
         guard: &mut ExternalPairedBotState,
         now_ms: u64,
     ) -> Result<ExternalPairedBotSnapshot, PairedBotError> {
-        let reg = guard
+        let effective_now = {
+            let reg = guard
+                .registry
+                .as_mut()
+                .ok_or(PairedBotError::InternalState)?;
+            let next_now = guard.high_water_now_ms.max(now_ms);
+            reg.prune_expired(next_now);
+            next_now
+        };
+        let snap = guard
             .registry
             .as_ref()
-            .ok_or(PairedBotError::InternalState)?;
-        let snap = reg.export_snapshot();
+            .ok_or(PairedBotError::InternalState)?
+            .export_snapshot();
         guard.high_water_now_ms = guard
             .high_water_now_ms
             .max(snap.high_water_now_ms)
-            .max(now_ms);
+            .max(effective_now);
         let mut bots = Vec::with_capacity(snap.bots.len());
+        let mut live_bot_ids = BTreeSet::new();
         for b in snap.bots {
+            live_bot_ids.insert(b.bot_id.clone());
             let meta = guard.bot_meta.get(&b.bot_id);
             let created_at_ms = *guard
                 .bot_created_at_ms
                 .entry(b.bot_id.clone())
-                .or_insert(now_ms);
+                .or_insert(effective_now);
             let (status, availability, availability_reason, retry_after_ms) =
                 encode_availability(&b.availability, b.removed);
             bots.push(ExternalPairedBotRow {
@@ -200,12 +214,14 @@ impl ExternalPairedBotRuntime {
                 retry_after_ms,
                 revoked_at_ms: b.revoked_at_ms,
                 created_at_ms,
-                updated_at_ms: now_ms.max(created_at_ms),
+                updated_at_ms: effective_now.max(created_at_ms),
             });
         }
         let mut codes = Vec::with_capacity(snap.codes.len());
+        let mut live_code_hashes = BTreeSet::new();
         for c in snap.codes {
             let code_hash = hex_encode(&c.code_hash);
+            live_code_hashes.insert(code_hash.clone());
             let code_id = guard
                 .code_ids
                 .entry(code_hash.clone())
@@ -225,12 +241,14 @@ impl ExternalPairedBotRuntime {
             });
         }
         let mut tokens = Vec::with_capacity(snap.access_tokens.len() + snap.refresh_tokens.len());
+        let mut live_token_hashes = BTreeSet::new();
         for t in snap.access_tokens {
             let token_hash = hex_encode(&t.token_hash);
+            live_token_hashes.insert(token_hash.clone());
             let created_at_ms = *guard
                 .token_created_at_ms
                 .entry(token_hash.clone())
-                .or_insert(now_ms);
+                .or_insert(effective_now);
             tokens.push(ExternalPairedBotTokenRow {
                 token_hash,
                 token_kind: EXTERNAL_PAIRED_BOT_TOKEN_ACCESS.to_owned(),
@@ -245,10 +263,11 @@ impl ExternalPairedBotRuntime {
         }
         for t in snap.refresh_tokens {
             let token_hash = hex_encode(&t.token_hash);
+            live_token_hashes.insert(token_hash.clone());
             let created_at_ms = *guard
                 .token_created_at_ms
                 .entry(token_hash.clone())
-                .or_insert(now_ms);
+                .or_insert(effective_now);
             tokens.push(ExternalPairedBotTokenRow {
                 token_hash,
                 token_kind: EXTERNAL_PAIRED_BOT_TOKEN_REFRESH.to_owned(),
@@ -261,6 +280,14 @@ impl ExternalPairedBotRuntime {
                 created_at_ms,
             });
         }
+        guard.code_ids.retain(|k, _| live_code_hashes.contains(k));
+        guard
+            .token_created_at_ms
+            .retain(|k, _| live_token_hashes.contains(k));
+        guard.bot_meta.retain(|k, _| live_bot_ids.contains(k));
+        guard
+            .bot_created_at_ms
+            .retain(|k, _| live_bot_ids.contains(k));
         Ok(ExternalPairedBotSnapshot {
             bots,
             codes,
@@ -268,7 +295,30 @@ impl ExternalPairedBotRuntime {
         })
     }
 
+    fn persist_snapshot_or_clear_cache(
+        guard: &mut ExternalPairedBotState,
+        db: &DeskDb,
+        now_ms: u64,
+    ) -> Result<(), PairedBotError> {
+        let snap = match Self::export_db_snapshot_locked(guard, now_ms) {
+            Ok(snap) => snap,
+            Err(err) => {
+                guard.clear_cache();
+                return Err(err);
+            }
+        };
+        if db.persist_external_paired_bot_snapshot(&snap).is_err() {
+            guard.clear_cache();
+            return Err(PairedBotError::InternalState);
+        }
+        Ok(())
+    }
+
     pub fn list_bots(&self, db: &DeskDb) -> Result<Vec<Value>, PairedBotError> {
+        self.list_bots_at(db, current_epoch_ms())
+    }
+
+    pub fn list_bots_at(&self, db: &DeskDb, now_ms: u64) -> Result<Vec<Value>, PairedBotError> {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if !guard.config.enabled {
             return Err(PairedBotError::FeatureDisabled);
@@ -283,7 +333,7 @@ impl ExternalPairedBotRuntime {
             .ok_or(PairedBotError::InternalState)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            out.push(format_bot_row_json(reg, &row));
+            out.push(format_bot_row_json(reg, &row, now_ms));
         }
         Ok(out)
     }
@@ -324,9 +374,7 @@ impl ExternalPairedBotRuntime {
         };
         let code_hash_hex = hex_encode(&PairedBotRegistry::code_hash_for(issued.code.expose()));
         guard.code_ids.insert(code_hash_hex, issued.code_id.clone());
-        let snap = Self::export_db_snapshot_locked(&mut guard, now_ms)?;
-        db.persist_external_paired_bot_snapshot(&snap)
-            .map_err(|_| PairedBotError::InternalState)?;
+        Self::persist_snapshot_or_clear_cache(&mut guard, db, now_ms)?;
         Ok(issued)
     }
 
@@ -369,9 +417,7 @@ impl ExternalPairedBotRuntime {
                 .entry(req.bot_id.clone())
                 .or_insert(now_ms);
         }
-        let snap = Self::export_db_snapshot_locked(&mut guard, now_ms)?;
-        db.persist_external_paired_bot_snapshot(&snap)
-            .map_err(|_| PairedBotError::InternalState)?;
+        Self::persist_snapshot_or_clear_cache(&mut guard, db, now_ms)?;
         result
     }
 
@@ -394,9 +440,7 @@ impl ExternalPairedBotRuntime {
                 .ok_or(PairedBotError::InternalState)?;
             reg_mut.refresh_token(bot_id, refresh_token, now_ms)
         };
-        let snap = Self::export_db_snapshot_locked(&mut guard, now_ms)?;
-        db.persist_external_paired_bot_snapshot(&snap)
-            .map_err(|_| PairedBotError::InternalState)?;
+        Self::persist_snapshot_or_clear_cache(&mut guard, db, now_ms)?;
         result
     }
 
@@ -412,21 +456,16 @@ impl ExternalPairedBotRuntime {
             return Err(PairedBotError::FeatureDisabled);
         }
         Self::ensure_hydrated_locked(&mut guard, db)?;
+        let effective_now = now_ms.max(guard.high_water_now_ms);
         let entry = {
             let reg_mut = guard
                 .registry
                 .as_mut()
                 .ok_or(PairedBotError::InternalState)?;
-            reg_mut.revoke_paired_bot(bot_id)?
+            reg_mut.revoke_paired_bot_at(bot_id, effective_now)?
         };
-        let effective_now = now_ms.max(guard.high_water_now_ms);
         guard.high_water_now_ms = effective_now;
-        let _ = db
-            .revoke_external_paired_bot_row(bot_id, entry.pairing_epoch, effective_now)
-            .map_err(|_| PairedBotError::InternalState)?;
-        let snap = Self::export_db_snapshot_locked(&mut guard, effective_now)?;
-        db.persist_external_paired_bot_snapshot(&snap)
-            .map_err(|_| PairedBotError::InternalState)?;
+        Self::persist_snapshot_or_clear_cache(&mut guard, db, effective_now)?;
         let reg = guard
             .registry
             .as_ref()
@@ -435,7 +474,7 @@ impl ExternalPairedBotRuntime {
             .get_external_paired_bot(bot_id)
             .map_err(|_| PairedBotError::InternalState)?;
         match row {
-            Some(row) => Ok(format_bot_row_json(reg, &row)),
+            Some(row) => Ok(format_bot_row_json(reg, &row, effective_now)),
             None => Ok(format_roster_entry_json(reg, &entry, effective_now)),
         }
     }
@@ -452,30 +491,20 @@ impl ExternalPairedBotRuntime {
             return Err(PairedBotError::FeatureDisabled);
         }
         Self::ensure_hydrated_locked(&mut guard, db)?;
+        let effective_now = now_ms.max(guard.high_water_now_ms);
         let entry = {
             let reg_mut = guard
                 .registry
                 .as_mut()
                 .ok_or(PairedBotError::InternalState)?;
-            reg_mut.update_availability(bot_id, availability.clone())?
+            if availability == PairedBotAvailability::Revoked {
+                reg_mut.revoke_paired_bot_at(bot_id, effective_now)?
+            } else {
+                reg_mut.update_availability(bot_id, availability)?
+            }
         };
-        let (status, avail_str, reason, retry_after_ms) =
-            encode_availability(&entry.availability, entry.removed);
-        let _ = status;
-        let effective_now = now_ms.max(guard.high_water_now_ms);
         guard.high_water_now_ms = effective_now;
-        let _ = db
-            .update_external_paired_bot_availability(
-                bot_id,
-                avail_str,
-                reason.as_deref(),
-                retry_after_ms,
-                effective_now,
-            )
-            .map_err(|_| PairedBotError::InternalState)?;
-        let snap = Self::export_db_snapshot_locked(&mut guard, effective_now)?;
-        db.persist_external_paired_bot_snapshot(&snap)
-            .map_err(|_| PairedBotError::InternalState)?;
+        Self::persist_snapshot_or_clear_cache(&mut guard, db, effective_now)?;
         Ok(entry)
     }
 
@@ -488,6 +517,7 @@ impl ExternalPairedBotRuntime {
         if let Some(reg) = guard.registry.as_ref() {
             reg.check_public_text(text, active_access_token)
         } else if PairedBotRegistry::contains_loopback(text)
+            || PairedBotRegistry::contains_secret_prefix(text)
             || active_access_token.is_some_and(|tok| !tok.is_empty() && text.contains(tok))
         {
             Err(PairedBotError::SecretLeakDetected)
@@ -497,13 +527,28 @@ impl ExternalPairedBotRuntime {
     }
 
     pub fn sanitize_error_message(&self, msg: &str, active_access_token: Option<&str>) -> String {
+        match active_access_token {
+            Some(tok) => self.sanitize_error_message_many(msg, &[tok]),
+            None => self.sanitize_error_message_many(msg, &[]),
+        }
+    }
+
+    pub fn sanitize_error_message_many(&self, msg: &str, sensitives: &[&str]) -> String {
+        if PairedBotRegistry::contains_loopback(msg)
+            || PairedBotRegistry::contains_secret_prefix(msg)
+            || sensitives
+                .iter()
+                .any(|secret| !secret.is_empty() && msg.contains(secret))
+        {
+            return "redacted sensitive paired bot error".to_owned();
+        }
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(reg) = guard.registry.as_ref() {
-            reg.sanitize_public_error_message(msg, active_access_token)
-        } else if PairedBotRegistry::contains_loopback(msg)
-            || active_access_token.is_some_and(|tok| !tok.is_empty() && msg.contains(tok))
-        {
-            "redacted sensitive paired bot error".to_owned()
+            if reg.check_public_text(msg, None).is_err() {
+                "redacted sensitive paired bot error".to_owned()
+            } else {
+                msg.to_owned()
+            }
         } else {
             msg.to_owned()
         }
@@ -516,6 +561,103 @@ impl ExternalPairedBotRuntime {
         input: &PairedBotBridgeInput,
         mut now_ms_fn: F,
     ) -> PairedBotTurnOutcome {
+        let request = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if !guard.config.enabled {
+                return make_skip_outcome(
+                    input.scope,
+                    PairedBotFaultReason::FeatureDisabled,
+                    None,
+                    "외부 연결 봇 기능이 꺼져 있어요.",
+                );
+            }
+            if let Some(db) = db
+                && Self::ensure_hydrated_locked(&mut guard, db).is_err()
+            {
+                return make_skip_outcome(
+                    input.scope,
+                    PairedBotFaultReason::TransportError,
+                    None,
+                    "외부 연결 봇 상태를 불러오지 못했어요.",
+                );
+            }
+            let now_start = now_ms_fn();
+            let active_token = Some(input.access_token.as_str());
+            {
+                let Some(reg) = guard.registry.as_ref() else {
+                    return make_skip_outcome(
+                        input.scope,
+                        PairedBotFaultReason::TransportError,
+                        None,
+                        "외부 연결 봇 저장소가 준비되지 않았어요.",
+                    );
+                };
+                if reg.check_public_text(&input.room_id, active_token).is_err()
+                    || reg.check_public_text(&input.bot_id, active_token).is_err()
+                    || reg.check_public_text(&input.turn_id, active_token).is_err()
+                    || input.allowed_messages.iter().any(|m| {
+                        reg.check_public_text(&m.text, active_token).is_err()
+                            || reg.check_public_text(&m.sender_id, active_token).is_err()
+                            || reg.check_public_text(&m.message_id, active_token).is_err()
+                    })
+                {
+                    return make_skip_outcome(
+                        input.scope,
+                        PairedBotFaultReason::SecretLeakDetected,
+                        None,
+                        "보안상 허용되지 않은 주소나 인증 정보가 포함되어 요청을 차단했어요.",
+                    );
+                }
+            }
+            let request = {
+                let Some(reg) = guard.registry.as_mut() else {
+                    return make_skip_outcome(
+                        input.scope,
+                        PairedBotFaultReason::TransportError,
+                        None,
+                        "외부 연결 봇 저장소가 준비되지 않았어요.",
+                    );
+                };
+                match reg.prepare_turn_request(
+                    &input.bot_id,
+                    input.turn_id.clone(),
+                    input.room_id.clone(),
+                    input.allowed_messages.clone(),
+                    now_start,
+                ) {
+                    Ok(req) => req,
+                    Err(err) => {
+                        return map_error_to_skip(input.scope, &err, now_start);
+                    }
+                }
+            };
+            if let Some(expected_epoch) = input.expected_pairing_epoch
+                && request.pairing_epoch != expected_epoch
+            {
+                return make_skip_outcome(
+                    input.scope,
+                    PairedBotFaultReason::StalePairingEpoch,
+                    None,
+                    "연결 세대가 변경되어 이전 요청을 중단했어요.",
+                );
+            }
+            let Some(reg) = guard.registry.as_mut() else {
+                return make_skip_outcome(
+                    input.scope,
+                    PairedBotFaultReason::TransportError,
+                    None,
+                    "외부 연결 봇 저장소가 준비되지 않았어요.",
+                );
+            };
+            if let Err(err) = reg.preflight_turn_dispatch(&input.access_token, &request, now_start)
+            {
+                return map_error_to_skip(input.scope, &err, now_start);
+            }
+            request
+        };
+
+        let send_result = transport.send_turn(&request);
+
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if !guard.config.enabled {
             return make_skip_outcome(
@@ -535,79 +677,44 @@ impl ExternalPairedBotRuntime {
                 "외부 연결 봇 상태를 불러오지 못했어요.",
             );
         }
-        let now_start = now_ms_fn();
-        let active_token = Some(input.access_token.as_str());
-        {
-            let Some(reg) = guard.registry.as_ref() else {
-                return make_skip_outcome(
-                    input.scope,
-                    PairedBotFaultReason::TransportError,
-                    None,
-                    "외부 연결 봇 저장소가 준비되지 않았어요.",
-                );
-            };
-            if reg.check_public_text(&input.room_id, active_token).is_err()
-                || reg.check_public_text(&input.bot_id, active_token).is_err()
-                || reg.check_public_text(&input.turn_id, active_token).is_err()
-                || input.allowed_messages.iter().any(|m| {
-                    reg.check_public_text(&m.text, active_token).is_err()
-                        || reg.check_public_text(&m.sender_id, active_token).is_err()
-                        || reg.check_public_text(&m.message_id, active_token).is_err()
-                })
-            {
-                return make_skip_outcome(
-                    input.scope,
-                    PairedBotFaultReason::SecretLeakDetected,
-                    None,
-                    "보안상 허용되지 않은 주소나 인증 정보가 포함되어 요청을 차단했어요.",
-                );
-            }
-        }
-        let request = {
-            let Some(reg) = guard.registry.as_mut() else {
-                return make_skip_outcome(
-                    input.scope,
-                    PairedBotFaultReason::TransportError,
-                    None,
-                    "외부 연결 봇 저장소가 준비되지 않았어요.",
-                );
-            };
-            match reg.prepare_turn_request(
-                &input.bot_id,
-                input.turn_id.clone(),
-                input.room_id.clone(),
-                input.allowed_messages.clone(),
-                now_start,
-            ) {
-                Ok(req) => req,
-                Err(err) => {
-                    return map_error_to_skip(input.scope, &err, now_start);
-                }
-            }
-        };
-        if let Some(expected_epoch) = input.expected_pairing_epoch
-            && request.pairing_epoch != expected_epoch
-        {
-            return make_skip_outcome(
-                input.scope,
-                PairedBotFaultReason::StalePairingEpoch,
-                None,
-                "연결 세대가 변경되어 이전 요청을 중단했어요.",
-            );
-        }
-        let dispatch_res = {
-            let Some(reg) = guard.registry.as_mut() else {
-                return make_skip_outcome(
-                    input.scope,
-                    PairedBotFaultReason::TransportError,
-                    None,
-                    "외부 연결 봇 저장소가 준비되지 않았어요.",
-                );
-            };
-            reg.dispatch_turn(transport, &input.access_token, &request, &mut now_ms_fn)
-        };
-        match dispatch_res {
+        let now_end = now_ms_fn();
+        match send_result {
             Ok(resp) => {
+                if let Some(entry) = guard
+                    .registry
+                    .as_ref()
+                    .and_then(|reg| reg.get_roster_entry(&input.bot_id))
+                {
+                    if entry.removed {
+                        return make_skip_outcome(
+                            input.scope,
+                            PairedBotFaultReason::Revoked,
+                            None,
+                            "외부 봇 연결이 해제됐어요.",
+                        );
+                    }
+                    if entry.pairing_epoch != request.pairing_epoch {
+                        return make_skip_outcome(
+                            input.scope,
+                            PairedBotFaultReason::StalePairingEpoch,
+                            None,
+                            "연결 세대가 변경되어 이전 요청을 중단했어요.",
+                        );
+                    }
+                }
+                let Some(reg) = guard.registry.as_mut() else {
+                    return make_skip_outcome(
+                        input.scope,
+                        PairedBotFaultReason::TransportError,
+                        None,
+                        "외부 연결 봇 저장소가 준비되지 않았어요.",
+                    );
+                };
+                if let Err(err) =
+                    reg.validate_turn_response(&request, &input.access_token, &resp, now_end)
+                {
+                    return map_error_to_skip(input.scope, &err, now_end);
+                }
                 let usage = resp.usage.map(|mut u| {
                     u.trust = PairedBotUsageTrust::Unverified;
                     u
@@ -628,23 +735,76 @@ impl ExternalPairedBotRuntime {
                 }
             }
             Err(err) => {
-                let now_end = now_ms_fn();
                 if let PairedBotError::BotUnavailable(avail) = &err
                     && !matches!(avail, PairedBotAvailability::Ready)
                 {
-                    if let Some(reg) = guard.registry.as_mut() {
-                        let _ = reg.update_availability(&input.bot_id, avail.clone());
-                    }
-                    if let Some(db) = db {
-                        let (_, avail_str, reason, retry_after_ms) =
-                            encode_availability(avail, false);
-                        let _ = db.update_external_paired_bot_availability(
-                            &input.bot_id,
-                            avail_str,
-                            reason.as_deref(),
-                            retry_after_ms,
-                            now_end,
-                        );
+                    let same_active_epoch = guard
+                        .registry
+                        .as_ref()
+                        .and_then(|reg| reg.get_roster_entry(&input.bot_id))
+                        .is_some_and(|entry| {
+                            !entry.removed && entry.pairing_epoch == request.pairing_epoch
+                        });
+                    if same_active_epoch {
+                        let effective_now = now_end.max(guard.high_water_now_ms);
+                        if let PairedBotAvailability::SubscriptionSuspended { reason } = avail
+                            && (PairedBotRegistry::contains_loopback(reason)
+                                || PairedBotRegistry::contains_secret_prefix(reason)
+                                || reason.contains(&input.access_token))
+                        {
+                            return make_skip_outcome(
+                                input.scope,
+                                PairedBotFaultReason::SecretLeakDetected,
+                                None,
+                                "보안상 허용되지 않은 주소나 인증 정보가 포함되어 차단했어요.",
+                            );
+                        }
+                        let update_res = {
+                            let Some(reg) = guard.registry.as_mut() else {
+                                return make_skip_outcome(
+                                    input.scope,
+                                    PairedBotFaultReason::TransportError,
+                                    None,
+                                    "외부 연결 봇 저장소가 준비되지 않았어요.",
+                                );
+                            };
+                            if matches!(avail, PairedBotAvailability::Revoked) {
+                                reg.revoke_paired_bot_at(&input.bot_id, effective_now)
+                            } else {
+                                reg.update_availability(&input.bot_id, avail.clone())
+                            }
+                        };
+                        if let Err(update_err) = update_res {
+                            return map_error_to_skip(input.scope, &update_err, effective_now);
+                        }
+                        guard.high_water_now_ms = effective_now;
+                        if let Some(db) = db
+                            && let Err(persist_err) =
+                                Self::persist_snapshot_or_clear_cache(&mut guard, db, effective_now)
+                        {
+                            return map_error_to_skip(input.scope, &persist_err, effective_now);
+                        }
+                    } else if let Some(entry) = guard
+                        .registry
+                        .as_ref()
+                        .and_then(|reg| reg.get_roster_entry(&input.bot_id))
+                    {
+                        if entry.removed {
+                            return make_skip_outcome(
+                                input.scope,
+                                PairedBotFaultReason::Revoked,
+                                None,
+                                "외부 봇 연결이 해제됐어요.",
+                            );
+                        }
+                        if entry.pairing_epoch != request.pairing_epoch {
+                            return make_skip_outcome(
+                                input.scope,
+                                PairedBotFaultReason::StalePairingEpoch,
+                                None,
+                                "연결 세대가 변경되어 이전 요청을 중단했어요.",
+                            );
+                        }
                     }
                 }
                 map_error_to_skip(input.scope, &err, now_end)
@@ -884,7 +1044,7 @@ fn security_locks_json() -> Value {
     })
 }
 
-fn format_bot_row_json(reg: &PairedBotRegistry, row: &ExternalPairedBotRow) -> Value {
+fn format_bot_row_json(reg: &PairedBotRegistry, row: &ExternalPairedBotRow, now_ms: u64) -> Value {
     let availability_obj = match row.availability.as_str() {
         "quota_cooldown" => json!({
             "status": "quota_cooldown",
@@ -905,6 +1065,7 @@ fn format_bot_row_json(reg: &PairedBotRegistry, row: &ExternalPairedBotRow) -> V
         .as_deref()
         .filter(|url| reg.check_public_text(url, None).is_ok());
     let removed = row.status == EXTERNAL_PAIRED_BOT_STATUS_REVOKED || row.availability == "revoked";
+    let retry_after_ms = row.retry_after_ms.map(|ts| ts.saturating_sub(now_ms));
     json!({
         "botId": row.bot_id,
         "displayName": reg.sanitize_public_error_message(&row.display_name, None),
@@ -920,7 +1081,8 @@ fn format_bot_row_json(reg: &PairedBotRegistry, row: &ExternalPairedBotRow) -> V
         "availability": availability_obj,
         "statusCode": row.availability,
         "statusLabelKo": status_label_ko(&row.availability),
-        "retryAfterMs": row.retry_after_ms,
+        "retryAfterMs": retry_after_ms,
+        "resetsAtMs": row.retry_after_ms,
         "revokedAtMs": row.revoked_at_ms,
         "createdAtMs": row.created_at_ms,
         "updatedAtMs": row.updated_at_ms,
@@ -936,10 +1098,10 @@ fn format_roster_entry_json(
     entry: &PairedBotRosterEntry,
     now_ms: u64,
 ) -> Value {
-    let (status, availability, reason, retry_after_ms) =
+    let (status, availability, reason, resets_at_ms) =
         encode_availability(&entry.availability, entry.removed);
     let availability_obj = match availability {
-        "quota_cooldown" => json!({ "status": "quota_cooldown", "resetsAtMs": retry_after_ms }),
+        "quota_cooldown" => json!({ "status": "quota_cooldown", "resetsAtMs": resets_at_ms }),
         "subscription_suspended" => json!({
             "status": "subscription_suspended",
             "reason": reason
@@ -949,6 +1111,7 @@ fn format_roster_entry_json(
         }),
         other => json!({ "status": other }),
     };
+    let retry_after_ms = resets_at_ms.map(|ts| ts.saturating_sub(now_ms));
     json!({
         "botId": entry.bot_id,
         "displayName": reg.sanitize_public_error_message(&entry.display_name, None),
@@ -965,6 +1128,7 @@ fn format_roster_entry_json(
         "statusCode": availability,
         "statusLabelKo": status_label_ko(availability),
         "retryAfterMs": retry_after_ms,
+        "resetsAtMs": resets_at_ms,
         "revokedAtMs": entry.removed.then_some(now_ms),
         "writeMode": PAIRED_BOT_WRITE_MODE_READ_ONLY,
         "toolPolicy": PAIRED_BOT_TOOL_POLICY_NO_TOOLS,
@@ -1064,7 +1228,7 @@ impl PairedBotFaultReason {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PairedBotBridgeInput {
     pub bot_id: String,
     pub turn_id: String,
@@ -1073,6 +1237,20 @@ pub struct PairedBotBridgeInput {
     pub access_token: String,
     pub allowed_messages: Vec<PairedBotMessage>,
     pub expected_pairing_epoch: Option<u64>,
+}
+
+impl fmt::Debug for PairedBotBridgeInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairedBotBridgeInput")
+            .field("bot_id", &self.bot_id)
+            .field("turn_id", &self.turn_id)
+            .field("room_id", &self.room_id)
+            .field("scope", &self.scope)
+            .field("access_token", &"[REDACTED]")
+            .field("allowed_messages_len", &self.allowed_messages.len())
+            .field("expected_pairing_epoch", &self.expected_pairing_epoch)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1305,7 +1483,7 @@ struct IssuePairingCodeBody {
     ttl_ms: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PairBotBody {
     grant_type: PairedBotGrantType,
@@ -1332,11 +1510,40 @@ struct PairBotBody {
     endpoint_url: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+impl fmt::Debug for PairBotBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairBotBody")
+            .field("grant_type", &self.grant_type)
+            .field("code", &self.code.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("bot_id", &self.bot_id)
+            .field(
+                "code_verifier",
+                &self.code_verifier.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("provider_id", &self.provider_id)
+            .field("endpoint_url", &self.endpoint_url)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RefreshTokenBody {
     bot_id: String,
     refresh_token: String,
+}
+
+impl fmt::Debug for RefreshTokenBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefreshTokenBody")
+            .field("bot_id", &self.bot_id)
+            .field("refresh_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 fn require_local_owner(ctx: &Batch3Context<'_>) -> Result<(), Box<Response<Full<Bytes>>>> {
@@ -1396,16 +1603,50 @@ fn error_resp(
     err: &PairedBotError,
     sensitive: Option<&str>,
 ) -> Response<Full<Bytes>> {
+    match sensitive {
+        Some(secret) => error_resp_many(ctx, err, &[secret]),
+        None => error_resp_many(ctx, err, &[]),
+    }
+}
+
+fn error_resp_many(
+    ctx: &Batch3Context<'_>,
+    err: &PairedBotError,
+    sensitives: &[&str],
+) -> Response<Full<Bytes>> {
     let status =
         StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let sanitized = ctx
         .state
         .external_paired_bots
-        .sanitize_error_message(&err.to_string(), sensitive);
+        .sanitize_error_message_many(&err.to_string(), sensitives);
     no_store(json_error_opts(
         status,
         paired_bot_error_code(err),
         &sanitized,
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
+}
+
+fn method_not_allowed_resp(ctx: &Batch3Context<'_>, allow: &'static str) -> Response<Full<Bytes>> {
+    let mut resp = no_store(json_error_opts(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "Method not allowed",
+        ctx.csp_host,
+        ctx.skip_csp,
+    ));
+    resp.headers_mut()
+        .insert(ALLOW, HeaderValue::from_static(allow));
+    resp
+}
+
+fn not_found_resp(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    no_store(json_error_opts(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "External paired bot route not found",
         ctx.csp_host,
         ctx.skip_csp,
     ))
@@ -1418,15 +1659,20 @@ fn ok_resp(ctx: &Batch3Context<'_>, status: StatusCode, body: &Value) -> Respons
 fn parse_strict_json<T: for<'de> Deserialize<'de>>(
     ctx: &Batch3Context<'_>,
 ) -> Result<T, Box<Response<Full<Bytes>>>> {
-    serde_json::from_slice::<T>(ctx.body).map_err(|err| {
-        let safe = ctx
-            .state
-            .external_paired_bots
-            .sanitize_error_message(&err.to_string(), None);
+    if ctx.body.len() > MAX_EXTERNAL_BOT_REQUEST_BODY_BYTES {
+        return Err(Box::new(no_store(json_error_opts(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "Request body exceeds maximum allowed size",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ))));
+    }
+    serde_json::from_slice::<T>(ctx.body).map_err(|_| {
         Box::new(no_store(json_error_opts(
             StatusCode::BAD_REQUEST,
             "invalid_json",
-            &safe,
+            "Invalid request payload",
             ctx.csp_host,
             ctx.skip_csp,
         )))
@@ -1456,11 +1702,26 @@ pub async fn try_handle(
     if !ctx.state.external_paired_bots.is_enabled() {
         return Some(error_resp(ctx, &PairedBotError::FeatureDisabled, None));
     }
+    if ctx.body.len() > MAX_EXTERNAL_BOT_REQUEST_BODY_BYTES {
+        return Some(no_store(json_error_opts(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "Request body exceeds maximum allowed size",
+            ctx.csp_host,
+            ctx.skip_csp,
+        )));
+    }
     let runtime = std::sync::Arc::clone(&ctx.state.external_paired_bots);
     let now_ms = current_epoch_ms();
 
-    if *method == Method::GET && trimmed == "/external-bots" {
-        let res = run_db(ctx.db, move |db| Ok::<_, DbError>(runtime.list_bots(db))).await;
+    if trimmed == "/external-bots" {
+        if *method != Method::GET {
+            return Some(method_not_allowed_resp(ctx, "GET"));
+        }
+        let res = run_db(ctx.db, move |db| {
+            Ok::<_, DbError>(runtime.list_bots_at(db, now_ms))
+        })
+        .await;
         return match res {
             Ok(Ok(bots)) => Some(ok_resp(ctx, StatusCode::OK, &json!({ "bots": bots }))),
             Ok(Err(err)) => Some(error_resp(ctx, &err, None)),
@@ -1468,7 +1729,10 @@ pub async fn try_handle(
         };
     }
 
-    if *method == Method::POST && trimmed == "/external-bots/pairing-codes" {
+    if trimmed == "/external-bots/pairing-codes" {
+        if *method != Method::POST {
+            return Some(method_not_allowed_resp(ctx, "POST"));
+        }
         let body: IssuePairingCodeBody = match parse_strict_json(ctx) {
             Ok(b) => b,
             Err(resp) => return Some(*resp),
@@ -1504,16 +1768,24 @@ pub async fn try_handle(
         };
     }
 
-    if *method == Method::POST && trimmed == "/external-bots/pair" {
+    if trimmed == "/external-bots/pair" {
+        if *method != Method::POST {
+            return Some(method_not_allowed_resp(ctx, "POST"));
+        }
         let body: PairBotBody = match parse_strict_json(ctx) {
             Ok(b) => b,
             Err(resp) => return Some(*resp),
         };
-        let sensitive = body
-            .code
-            .clone()
-            .or_else(|| body.refresh_token.clone())
-            .or_else(|| body.code_verifier.clone());
+        let mut sensitives = Vec::new();
+        if let Some(ref s) = body.code {
+            sensitives.push(s.clone());
+        }
+        if let Some(ref s) = body.refresh_token {
+            sensitives.push(s.clone());
+        }
+        if let Some(ref s) = body.code_verifier {
+            sensitives.push(s.clone());
+        }
         let req = PairedBotPairingRequest {
             grant_type: body.grant_type,
             code: body.code,
@@ -1532,6 +1804,7 @@ pub async fn try_handle(
             Ok::<_, DbError>(runtime.pair_bot(db, &req, provider_id, endpoint_url, now_ms))
         })
         .await;
+        let sensitive_refs: Vec<&str> = sensitives.iter().map(String::as_str).collect();
         return match res {
             Ok(Ok(pair)) => Some(ok_resp(
                 ctx,
@@ -1550,16 +1823,19 @@ pub async fn try_handle(
                     "securityLocks": security_locks_json(),
                 }),
             )),
-            Ok(Err(err)) => Some(error_resp(ctx, &err, sensitive.as_deref())),
-            Err(err) => Some(error_resp(
+            Ok(Err(err)) => Some(error_resp_many(ctx, &err, &sensitive_refs)),
+            Err(err) => Some(error_resp_many(
                 ctx,
                 &db_err_to_paired(err),
-                sensitive.as_deref(),
+                &sensitive_refs,
             )),
         };
     }
 
-    if *method == Method::POST && trimmed == "/external-bots/token/refresh" {
+    if trimmed == "/external-bots/token/refresh" {
+        if *method != Method::POST {
+            return Some(method_not_allowed_resp(ctx, "POST"));
+        }
         let body: RefreshTokenBody = match parse_strict_json(ctx) {
             Ok(b) => b,
             Err(resp) => return Some(*resp),
@@ -1596,13 +1872,15 @@ pub async fn try_handle(
         };
     }
 
-    if *method == Method::POST
-        && let Some(bot_id) = trimmed
-            .strip_prefix("/external-bots/")
-            .and_then(|tail| tail.strip_suffix("/revoke"))
+    if let Some(bot_id) = trimmed
+        .strip_prefix("/external-bots/")
+        .and_then(|tail| tail.strip_suffix("/revoke"))
         && !bot_id.is_empty()
         && !bot_id.contains('/')
     {
+        if *method != Method::POST {
+            return Some(method_not_allowed_resp(ctx, "POST"));
+        }
         let bot_id_owned = bot_id.to_owned();
         let res = run_db(ctx.db, move |db| {
             Ok::<_, DbError>(runtime.revoke_bot(db, &bot_id_owned, now_ms))
@@ -1615,5 +1893,5 @@ pub async fn try_handle(
         };
     }
 
-    None
+    Some(not_found_resp(ctx))
 }

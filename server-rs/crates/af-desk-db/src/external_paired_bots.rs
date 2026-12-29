@@ -1,5 +1,7 @@
+use std::collections::HashSet;
+
 use af_desk_db_core::{DbError, with_write_tx};
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::migrate::DeskDb;
@@ -320,37 +322,78 @@ impl DeskDb {
     }
 
     pub fn load_external_paired_bot_snapshot(&self) -> Result<ExternalPairedBotSnapshot, DbError> {
+        self.load_external_paired_bot_snapshot_inner(None)
+    }
+
+    pub fn load_external_paired_bot_snapshot_at(
+        &self,
+        now_ms: u64,
+    ) -> Result<ExternalPairedBotSnapshot, DbError> {
+        self.load_external_paired_bot_snapshot_inner(Some(now_ms))
+    }
+
+    fn load_external_paired_bot_snapshot_inner(
+        &self,
+        now_ms: Option<u64>,
+    ) -> Result<ExternalPairedBotSnapshot, DbError> {
+        let now_i64 = to_opt_i64(now_ms, "now_ms")?;
         self.with_read_conn(|conn| {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
             let bot_sql = format!(
                 "SELECT {SELECT_BOT_COLS} FROM external_paired_bots ORDER BY created_at_ms ASC, bot_id ASC"
             );
-            let mut bot_stmt = conn.prepare(&bot_sql)?;
+            let mut bot_stmt = tx.prepare(&bot_sql)?;
             let mut bot_rows = bot_stmt.query([])?;
             let mut bots = Vec::new();
             while let Some(row) = bot_rows.next()? {
                 bots.push(map_bot_row(row)?);
             }
+            drop(bot_rows);
+            drop(bot_stmt);
 
-            let code_sql = format!(
-                "SELECT {SELECT_CODE_COLS} FROM external_paired_bot_codes ORDER BY issued_at_ms ASC, code_id ASC"
-            );
-            let mut code_stmt = conn.prepare(&code_sql)?;
-            let mut code_rows = code_stmt.query([])?;
             let mut codes = Vec::new();
-            while let Some(row) = code_rows.next()? {
-                codes.push(map_code_row(row)?);
+            if let Some(ts) = now_i64 {
+                let code_sql = format!(
+                    "SELECT {SELECT_CODE_COLS} FROM external_paired_bot_codes WHERE expires_at_ms > ?1 ORDER BY issued_at_ms ASC, code_id ASC"
+                );
+                let mut code_stmt = tx.prepare(&code_sql)?;
+                let mut code_rows = code_stmt.query(params![ts])?;
+                while let Some(row) = code_rows.next()? {
+                    codes.push(map_code_row(row)?);
+                }
+            } else {
+                let code_sql = format!(
+                    "SELECT {SELECT_CODE_COLS} FROM external_paired_bot_codes ORDER BY issued_at_ms ASC, code_id ASC"
+                );
+                let mut code_stmt = tx.prepare(&code_sql)?;
+                let mut code_rows = code_stmt.query([])?;
+                while let Some(row) = code_rows.next()? {
+                    codes.push(map_code_row(row)?);
+                }
             }
 
-            let token_sql = format!(
-                "SELECT {SELECT_TOKEN_COLS} FROM external_paired_bot_tokens ORDER BY created_at_ms ASC, token_hash ASC"
-            );
-            let mut token_stmt = conn.prepare(&token_sql)?;
-            let mut token_rows = token_stmt.query([])?;
             let mut tokens = Vec::new();
-            while let Some(row) = token_rows.next()? {
-                tokens.push(map_token_row(row)?);
+            if let Some(ts) = now_i64 {
+                let token_sql = format!(
+                    "SELECT {SELECT_TOKEN_COLS} FROM external_paired_bot_tokens WHERE expires_at_ms > ?1 ORDER BY created_at_ms ASC, token_hash ASC"
+                );
+                let mut token_stmt = tx.prepare(&token_sql)?;
+                let mut token_rows = token_stmt.query(params![ts])?;
+                while let Some(row) = token_rows.next()? {
+                    tokens.push(map_token_row(row)?);
+                }
+            } else {
+                let token_sql = format!(
+                    "SELECT {SELECT_TOKEN_COLS} FROM external_paired_bot_tokens ORDER BY created_at_ms ASC, token_hash ASC"
+                );
+                let mut token_stmt = tx.prepare(&token_sql)?;
+                let mut token_rows = token_stmt.query([])?;
+                while let Some(row) = token_rows.next()? {
+                    tokens.push(map_token_row(row)?);
+                }
             }
 
+            tx.commit()?;
             Ok(ExternalPairedBotSnapshot {
                 bots,
                 codes,
@@ -372,6 +415,16 @@ impl DeskDb {
         for token in &snapshot.tokens {
             validate_token_row(token)?;
         }
+        let kept_code_hashes: HashSet<&str> = snapshot
+            .codes
+            .iter()
+            .map(|c| c.code_hash.as_str())
+            .collect();
+        let kept_token_hashes: HashSet<&str> = snapshot
+            .tokens
+            .iter()
+            .map(|t| t.token_hash.as_str())
+            .collect();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 for bot in &snapshot.bots {
@@ -388,7 +441,7 @@ impl DeskDb {
                             avatar = excluded.avatar,
                             color = excluded.color,
                             provider_id = excluded.provider_id,
-                            endpoint_url = COALESCE(excluded.endpoint_url, external_paired_bots.endpoint_url),
+                            endpoint_url = excluded.endpoint_url,
                             allowed_room_ids_json = excluded.allowed_room_ids_json,
                             pairing_epoch = excluded.pairing_epoch,
                             status = excluded.status,
@@ -396,7 +449,11 @@ impl DeskDb {
                             availability_reason = excluded.availability_reason,
                             retry_after_ms = excluded.retry_after_ms,
                             revoked_at_ms = excluded.revoked_at_ms,
-                            updated_at_ms = excluded.updated_at_ms",
+                            updated_at_ms = MAX(external_paired_bots.updated_at_ms, excluded.updated_at_ms)
+                        WHERE excluded.pairing_epoch > external_paired_bots.pairing_epoch
+                           OR (excluded.pairing_epoch = external_paired_bots.pairing_epoch
+                               AND (external_paired_bots.status != 'revoked'
+                                    OR excluded.status = 'revoked'))",
                         params![
                             bot.bot_id,
                             bot.display_name,
@@ -418,6 +475,24 @@ impl DeskDb {
                     )?;
                 }
 
+                let existing_code_hashes: Vec<String> = {
+                    let mut stmt = tx.prepare("SELECT code_hash FROM external_paired_bot_codes")?;
+                    let mut rows = stmt.query([])?;
+                    let mut hashes = Vec::new();
+                    while let Some(row) = rows.next()? {
+                        hashes.push(row.get(0)?);
+                    }
+                    hashes
+                };
+                for hash in existing_code_hashes {
+                    if !kept_code_hashes.contains(hash.as_str()) {
+                        tx.execute(
+                            "DELETE FROM external_paired_bot_codes WHERE code_hash = ?1",
+                            params![hash],
+                        )?;
+                    }
+                }
+
                 for code in &snapshot.codes {
                     let rooms_json = encode_rooms_json(&code.allowed_room_ids)?;
                     tx.execute(
@@ -426,8 +501,8 @@ impl DeskDb {
                             allowed_room_ids_json, issued_at_ms, expires_at_ms, attempts, consumed
                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                         ON CONFLICT(code_hash) DO UPDATE SET
-                            attempts = excluded.attempts,
-                            consumed = excluded.consumed",
+                            attempts = MAX(external_paired_bot_codes.attempts, excluded.attempts),
+                            consumed = MAX(external_paired_bot_codes.consumed, excluded.consumed)",
                         params![
                             code.code_hash,
                             code.code_id,
@@ -443,6 +518,24 @@ impl DeskDb {
                     )?;
                 }
 
+                let existing_token_hashes: Vec<String> = {
+                    let mut stmt = tx.prepare("SELECT token_hash FROM external_paired_bot_tokens")?;
+                    let mut rows = stmt.query([])?;
+                    let mut hashes = Vec::new();
+                    while let Some(row) = rows.next()? {
+                        hashes.push(row.get(0)?);
+                    }
+                    hashes
+                };
+                for hash in existing_token_hashes {
+                    if !kept_token_hashes.contains(hash.as_str()) {
+                        tx.execute(
+                            "DELETE FROM external_paired_bot_tokens WHERE token_hash = ?1",
+                            params![hash],
+                        )?;
+                    }
+                }
+
                 for token in &snapshot.tokens {
                     tx.execute(
                         "INSERT INTO external_paired_bot_tokens (
@@ -450,8 +543,8 @@ impl DeskDb {
                             expires_at_ms, consumed, revoked, created_at_ms
                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                         ON CONFLICT(token_hash) DO UPDATE SET
-                            consumed = excluded.consumed,
-                            revoked = excluded.revoked",
+                            consumed = MAX(external_paired_bot_tokens.consumed, excluded.consumed),
+                            revoked = MAX(external_paired_bot_tokens.revoked, excluded.revoked)",
                         params![
                             token.token_hash,
                             token.token_kind,
@@ -545,8 +638,9 @@ impl DeskDb {
                          availability_reason = ?3,
                          retry_after_ms = ?4,
                          revoked_at_ms = CASE WHEN ?2 = 'revoked' THEN ?5 ELSE revoked_at_ms END,
-                         updated_at_ms = ?5
-                     WHERE bot_id = ?6",
+                         pairing_epoch = CASE WHEN ?2 = 'revoked' THEN pairing_epoch + 1 ELSE pairing_epoch END,
+                         updated_at_ms = MAX(updated_at_ms, ?5)
+                     WHERE bot_id = ?6 AND status != 'revoked'",
                     params![
                         status,
                         availability,
@@ -672,10 +766,7 @@ mod tests {
             .expect("exists");
         assert_eq!(reloaded_bot.created_at_ms, 1_000);
         assert_eq!(reloaded_bot.updated_at_ms, 2_000);
-        assert_eq!(
-            reloaded_bot.endpoint_url.as_deref(),
-            Some("https://external.example.invalid/bot")
-        );
+        assert_eq!(reloaded_bot.endpoint_url, None);
 
         let updated = db
             .update_external_paired_bot_availability(
@@ -692,6 +783,22 @@ mod tests {
             .revoke_external_paired_bot_row("muse-ai", 2, 3_000)
             .expect("revoke bot");
         assert!(revoked);
+
+        let resurrected = db
+            .update_external_paired_bot_availability("muse-ai", "ready", None, None, 3_500)
+            .expect("update after revoke must not resurrect");
+        assert!(!resurrected);
+
+        let mut stale_snap = snap.clone();
+        stale_snap.bots[0].pairing_epoch = 1;
+        stale_snap.bots[0].status = EXTERNAL_PAIRED_BOT_STATUS_ACTIVE.to_owned();
+        stale_snap.bots[0].availability = "ready".to_owned();
+        stale_snap.codes[0].consumed = false;
+        stale_snap.codes[0].attempts = 0;
+        stale_snap.tokens[0].revoked = false;
+        db.persist_external_paired_bot_snapshot(&stale_snap)
+            .expect("stale persist guarded");
+
         db.close().expect("close db");
 
         let reopened = DeskDb::open(&db_path, Some(&migs)).expect("reopen db");
@@ -708,8 +815,51 @@ mod tests {
         assert_eq!(loaded.codes[0].attempts, 3);
         assert!(loaded.codes[0].consumed);
         assert!(loaded.tokens.iter().all(|t| t.revoked));
+
+        let mut pruned_snap = loaded.clone();
+        pruned_snap.codes.clear();
+        pruned_snap.tokens.truncate(1);
+        reopened
+            .persist_external_paired_bot_snapshot(&pruned_snap)
+            .expect("prune snapshot");
+        let after_prune = reopened
+            .load_external_paired_bot_snapshot()
+            .expect("load after prune");
+        assert!(after_prune.codes.is_empty());
+        assert_eq!(after_prune.tokens.len(), 1);
+
+        let filtered = reopened
+            .load_external_paired_bot_snapshot_at(after_prune.tokens[0].expires_at_ms)
+            .expect("load filtered");
+        assert!(filtered.tokens.is_empty());
+
         reopened.close().expect("close reopened");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_paired_bot_sql_check_rejects_uppercase_or_short_hashes() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open mem db");
+        let upper_code: String = std::iter::repeat_n('A', 64).collect();
+        let res = db.with_conn(|conn| {
+            Ok(conn.execute(
+                "INSERT INTO external_paired_bot_codes (
+                    code_hash, code_id, grant_type, allowed_room_ids_json, issued_at_ms, expires_at_ms
+                ) VALUES (?1, 'c1', 'urn:nara:bot-pairing', '[]', 1, 2)",
+                params![upper_code],
+            )?)
+        });
+        assert!(res.is_err());
+        let short_code = "abcd";
+        let res2 = db.with_conn(|conn| {
+            Ok(conn.execute(
+                "INSERT INTO external_paired_bot_codes (
+                    code_hash, code_id, grant_type, allowed_room_ids_json, issued_at_ms, expires_at_ms
+                ) VALUES (?1, 'c2', 'urn:nara:bot-pairing', '[]', 1, 2)",
+                params![short_code],
+            )?)
+        });
+        assert!(res2.is_err());
     }
 
     #[test]

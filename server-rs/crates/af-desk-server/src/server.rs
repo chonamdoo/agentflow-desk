@@ -1704,6 +1704,18 @@ impl RunningServer {
         &self.state.batch3_state
     }
 
+    pub fn external_paired_bots(
+        &self,
+    ) -> &Arc<crate::external_paired_bot::ExternalPairedBotRuntime> {
+        self.state.batch3_state.external_paired_bots()
+    }
+
+    pub fn paired_bot_turn_bridge(&self) -> crate::external_paired_bot::PairedBotTurnBridge<'_> {
+        self.state
+            .batch3_state
+            .paired_bot_turn_bridge(self.state.db.as_deref())
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_secret_request_deps(
         &self,

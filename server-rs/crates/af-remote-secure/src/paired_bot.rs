@@ -510,6 +510,18 @@ impl PairedBotRegistry {
         contains_loopback_address(text)
     }
 
+    pub fn contains_secret_prefix(text: &str) -> bool {
+        text.contains(PAIRING_CODE_PREFIX)
+            || text.contains(ACCESS_TOKEN_PREFIX)
+            || text.contains(REFRESH_TOKEN_PREFIX)
+    }
+
+    pub fn prune_expired(&mut self, now_ms: u64) {
+        let effective_now = self.advance_clock(now_ms);
+        self.prune_expired_codes(effective_now);
+        self.prune_tokens(effective_now);
+    }
+
     pub fn code_hash_for(code: &str) -> [u8; REMOTE_SHA256_LEN] {
         *hash_with_domain(PAIRING_CODE_HASH_DOMAIN, code.as_bytes())
     }
@@ -1117,6 +1129,15 @@ impl PairedBotRegistry {
         bot_id: &str,
     ) -> Result<PairedBotRosterEntry, PairedBotError> {
         let revoked_at_ms = self.high_water_now_ms;
+        self.revoke_paired_bot_at(bot_id, revoked_at_ms)
+    }
+
+    pub fn revoke_paired_bot_at(
+        &mut self,
+        bot_id: &str,
+        now_ms: u64,
+    ) -> Result<PairedBotRosterEntry, PairedBotError> {
+        let revoked_at_ms = self.advance_clock(now_ms);
         let entry = {
             let bot = self
                 .bots
@@ -1285,16 +1306,15 @@ impl PairedBotRegistry {
         Ok(())
     }
 
-    pub fn dispatch_turn<T: PairedBotTransport, F: FnMut() -> u64>(
+    pub fn preflight_turn_dispatch(
         &mut self,
-        transport: &mut T,
         access_token: &str,
         request: &PairedBotTurnRequest,
-        mut now_ms_fn: F,
-    ) -> Result<PairedBotTurnResponse, PairedBotError> {
+        now_ms: u64,
+    ) -> Result<(), PairedBotError> {
         self.require_enabled()?;
         request.validate()?;
-        let effective_now = self.advance_clock(now_ms_fn());
+        let effective_now = self.advance_clock(now_ms);
         self.verify_active_access_token(&request.bot_id, access_token, effective_now)?;
         let bot = self
             .bots
@@ -1312,6 +1332,18 @@ impl PairedBotRegistry {
         if !bot.allowed_room_ids.iter().any(|r| r == &request.room_id) {
             return Err(PairedBotError::RoomNotAllowed);
         }
+        Ok(())
+    }
+
+    pub fn dispatch_turn<T: PairedBotTransport, F: FnMut() -> u64>(
+        &mut self,
+        transport: &mut T,
+        access_token: &str,
+        request: &PairedBotTurnRequest,
+        mut now_ms_fn: F,
+    ) -> Result<PairedBotTurnResponse, PairedBotError> {
+        self.require_enabled()?;
+        self.preflight_turn_dispatch(access_token, request, now_ms_fn())?;
         let response = transport.send_turn(request)?;
         let receive_now = now_ms_fn();
         self.validate_turn_response(request, access_token, &response, receive_now)?;

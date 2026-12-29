@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS `external_paired_bot_codes` (
 	CONSTRAINT `external_paired_bot_codes_grant_chk` CHECK(`grant_type` IN ('urn:nara:bot-pairing', 'authorization_code')),
 	CONSTRAINT `external_paired_bot_codes_consumed_chk` CHECK(`consumed` IN (0, 1)),
 	CONSTRAINT `external_paired_bot_codes_attempts_chk` CHECK(`attempts` >= 0),
-	CONSTRAINT `external_paired_bot_codes_rooms_json_chk` CHECK(json_valid(`allowed_room_ids_json`))
+	CONSTRAINT `external_paired_bot_codes_rooms_json_chk` CHECK(json_valid(`allowed_room_ids_json`)),
+	CONSTRAINT `external_paired_bot_codes_hash_hex_chk` CHECK(length(`code_hash`) = 64 AND `code_hash` NOT GLOB '*[^0-9a-f]*')
 );
 --> statement-breakpoint
 CREATE TABLE IF NOT EXISTS `external_paired_bot_tokens` (
@@ -52,7 +53,8 @@ CREATE TABLE IF NOT EXISTS `external_paired_bot_tokens` (
 	CONSTRAINT `external_paired_bot_tokens_kind_chk` CHECK(`token_kind` IN ('access', 'refresh')),
 	CONSTRAINT `external_paired_bot_tokens_epoch_chk` CHECK(`pairing_epoch` >= 1),
 	CONSTRAINT `external_paired_bot_tokens_consumed_chk` CHECK(`consumed` IN (0, 1)),
-	CONSTRAINT `external_paired_bot_tokens_revoked_chk` CHECK(`revoked` IN (0, 1))
+	CONSTRAINT `external_paired_bot_tokens_revoked_chk` CHECK(`revoked` IN (0, 1)),
+	CONSTRAINT `external_paired_bot_tokens_hash_hex_chk` CHECK(length(`token_hash`) = 64 AND `token_hash` NOT GLOB '*[^0-9a-f]*')
 );
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS `idx_external_paired_bot_tokens_bot_epoch` ON `external_paired_bot_tokens` (`bot_id`, `pairing_epoch`);

@@ -950,3 +950,476 @@ fn external_paired_bot_turn_bridge_direct_and_group_room_faults() {
         }
     ));
 }
+
+#[test]
+fn external_paired_bot_concurrent_revoke_during_inflight_turn_does_not_block_and_rejects_stale() {
+    let root = TestDir::new("concurrent-revoke");
+    let db = Arc::new(
+        DeskDb::open(
+            &root.0.join("desk.sqlite"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db"),
+    );
+    let runtime = Arc::new(
+        ExternalPairedBotRuntime::new(PairedBotConfig {
+            enabled: true,
+            ..PairedBotConfig::default()
+        })
+        .expect("runtime"),
+    );
+    let code = runtime
+        .issue_code(&db, vec!["room-1".to_owned()], None, None, None, 1_000)
+        .expect("issue code");
+    let pair = runtime
+        .pair_bot(
+            &db,
+            &af_protocol::PairedBotPairingRequest {
+                grant_type: af_protocol::PairedBotGrantType::Pairing,
+                code: Some(code.code.expose().to_owned()),
+                refresh_token: None,
+                bot_id: "muse-ai".to_owned(),
+                display_name: Some("Muse External".to_owned()),
+                role: Some("reviewer".to_owned()),
+                avatar: None,
+                color: None,
+                code_verifier: None,
+                code_challenge_s256: None,
+            },
+            None,
+            None,
+            1_100,
+        )
+        .expect("pair");
+
+    struct BlockingTransport {
+        entered_tx: std::sync::mpsc::Sender<()>,
+        release_rx: std::sync::mpsc::Receiver<()>,
+    }
+    impl PairedBotTransport for BlockingTransport {
+        fn send_turn(
+            &mut self,
+            request: &PairedBotTurnRequest,
+        ) -> Result<PairedBotTurnResponse, PairedBotError> {
+            self.entered_tx.send(()).expect("signal entered");
+            self.release_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("wait for revoke release");
+            Ok(sample_turn_response(
+                &request.turn_id,
+                &request.bot_id,
+                &request.room_id,
+                request.pairing_epoch,
+                "stale ok",
+            ))
+        }
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let runtime_bg = Arc::clone(&runtime);
+    let db_bg = Arc::clone(&db);
+    let token = pair.access_token.expose().to_owned();
+    let handle = std::thread::spawn(move || {
+        let mut transport = BlockingTransport {
+            entered_tx,
+            release_rx,
+        };
+        let input = PairedBotBridgeInput {
+            bot_id: "muse-ai".to_owned(),
+            turn_id: "turn-inflight".to_owned(),
+            room_id: "room-1".to_owned(),
+            scope: PairedBotChatScope::Direct,
+            access_token: token,
+            allowed_messages: Vec::new(),
+            expected_pairing_epoch: Some(1),
+        };
+        runtime_bg.dispatch_turn(Some(&db_bg), &mut transport, &input, || 1_200)
+    });
+
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("turn entered send_turn");
+    let revoked = runtime
+        .revoke_bot(&db, "muse-ai", 2_000)
+        .expect("concurrent revoke must not block on in-flight turn");
+    assert_eq!(revoked["status"], "revoked");
+    assert_eq!(revoked["pairingEpoch"], 2);
+    assert_eq!(revoked["revokedAtMs"], 2_000);
+    release_tx.send(()).expect("release transport");
+
+    let outcome = handle.join().expect("join turn thread");
+    assert!(
+        matches!(
+            outcome,
+            PairedBotTurnOutcome::Skipped {
+                executed: false,
+                reason: PairedBotFaultReason::StalePairingEpoch | PairedBotFaultReason::Revoked,
+                ..
+            }
+        ),
+        "unexpected outcome: {outcome:?}"
+    );
+}
+
+#[test]
+fn external_paired_bot_prunes_past_8192_mints_and_rehydrates_cleanly() {
+    let root = TestDir::new("prune-8192");
+    let db = DeskDb::open(
+        &root.0.join("desk.sqlite"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    let cfg = PairedBotConfig {
+        enabled: true,
+        access_token_ttl_ms: 100,
+        refresh_token_ttl_ms: 200,
+        ..PairedBotConfig::default()
+    };
+    let mut reg =
+        crate::external_paired_bot::PairedBotRegistry::new(cfg.clone()).expect("registry");
+    let code = reg
+        .issue_pairing_code(vec!["room-1".to_owned()], None, 1_000)
+        .expect("issue code");
+    let mut pair = reg
+        .exchange_pairing_code(
+            &af_protocol::PairedBotPairingRequest {
+                grant_type: af_protocol::PairedBotGrantType::Pairing,
+                code: Some(code.code.expose().to_owned()),
+                refresh_token: None,
+                bot_id: "muse-ai".to_owned(),
+                display_name: Some("Muse".to_owned()),
+                role: Some("reviewer".to_owned()),
+                avatar: None,
+                color: None,
+                code_verifier: None,
+                code_challenge_s256: None,
+            },
+            1_000,
+        )
+        .expect("pair");
+    let mut now = 1_000u64;
+    for _ in 0..8_250 {
+        now += 150;
+        let next = reg
+            .refresh_token("muse-ai", pair.refresh_token.expose(), now)
+            .expect("refresh");
+        pair = next;
+    }
+    let snap = reg.export_snapshot();
+    assert!(snap.access_tokens.len() <= 8_192);
+    assert!(snap.refresh_tokens.len() <= 8_192);
+
+    let db_snap = af_desk_db::external_paired_bots::ExternalPairedBotSnapshot {
+        bots: vec![af_desk_db::external_paired_bots::ExternalPairedBotRow {
+            bot_id: "muse-ai".to_owned(),
+            display_name: "Muse".to_owned(),
+            role: "reviewer".to_owned(),
+            avatar: None,
+            color: None,
+            provider_id: "external_paired".to_owned(),
+            endpoint_url: None,
+            allowed_room_ids: vec!["room-1".to_owned()],
+            pairing_epoch: 1,
+            status: "active".to_owned(),
+            availability: "ready".to_owned(),
+            availability_reason: None,
+            retry_after_ms: None,
+            revoked_at_ms: None,
+            created_at_ms: 1_000,
+            updated_at_ms: now,
+        }],
+        codes: Vec::new(),
+        tokens: snap
+            .refresh_tokens
+            .iter()
+            .map(|t| {
+                let mut hash = String::with_capacity(64);
+                for b in t.token_hash {
+                    hash.push_str(&format!("{b:02x}"));
+                }
+                af_desk_db::external_paired_bots::ExternalPairedBotTokenRow {
+                    token_hash: hash,
+                    token_kind: "refresh".to_owned(),
+                    bot_id: t.bot_id.clone(),
+                    pairing_epoch: t.pairing_epoch,
+                    token_family_id: t.token_family_id.clone(),
+                    expires_at_ms: t.expires_at_ms,
+                    consumed: t.consumed,
+                    revoked: t.revoked,
+                    created_at_ms: now,
+                }
+            })
+            .collect(),
+    };
+    db.persist_external_paired_bot_snapshot(&db_snap)
+        .expect("persist bounded snapshot");
+
+    let runtime = ExternalPairedBotRuntime::new(cfg).expect("runtime");
+    runtime
+        .reload_from_db_at(&db, now)
+        .expect("rehydrate cleanly after >8192 mints");
+    let next = runtime
+        .refresh_token(&db, "muse-ai", pair.refresh_token.expose(), now + 10)
+        .expect("refresh works after rehydrate");
+    assert_eq!(next.bot_id, "muse-ai");
+}
+
+#[test]
+fn external_paired_bot_db_failure_clears_cache_and_unsafe_reason_not_persisted() {
+    let root = TestDir::new("cache-clear");
+    let db = DeskDb::open(
+        &root.0.join("desk.sqlite"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    let runtime = ExternalPairedBotRuntime::new(PairedBotConfig {
+        enabled: true,
+        ..PairedBotConfig::default()
+    })
+    .expect("runtime");
+    let code = runtime
+        .issue_code(&db, vec!["room-1".to_owned()], None, None, None, 1_000)
+        .expect("code");
+    let pair = runtime
+        .pair_bot(
+            &db,
+            &af_protocol::PairedBotPairingRequest {
+                grant_type: af_protocol::PairedBotGrantType::Pairing,
+                code: Some(code.code.expose().to_owned()),
+                refresh_token: None,
+                bot_id: "muse-ai".to_owned(),
+                display_name: Some("Muse".to_owned()),
+                role: Some("reviewer".to_owned()),
+                avatar: None,
+                color: None,
+                code_verifier: None,
+                code_challenge_s256: None,
+            },
+            None,
+            None,
+            1_100,
+        )
+        .expect("pair");
+
+    let mut transport = MapTransport::new();
+    transport.set_err(
+        "muse-ai",
+        PairedBotError::BotUnavailable(PairedBotAvailability::SubscriptionSuspended {
+            reason: format!("leaked {}", pair.access_token.expose()),
+        }),
+    );
+    let outcome = runtime.dispatch_turn(
+        Some(&db),
+        &mut transport,
+        &PairedBotBridgeInput {
+            bot_id: "muse-ai".to_owned(),
+            turn_id: "turn-unsafe".to_owned(),
+            room_id: "room-1".to_owned(),
+            scope: PairedBotChatScope::Direct,
+            access_token: pair.access_token.expose().to_owned(),
+            allowed_messages: Vec::new(),
+            expected_pairing_epoch: Some(1),
+        },
+        || 1_200,
+    );
+    assert!(matches!(
+        outcome,
+        PairedBotTurnOutcome::Skipped {
+            reason: PairedBotFaultReason::SecretLeakDetected,
+            ..
+        }
+    ));
+    let row = db
+        .get_external_paired_bot("muse-ai")
+        .expect("get bot")
+        .expect("exists");
+    assert_eq!(row.availability, "ready");
+    assert!(row.availability_reason.is_none());
+
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER block_ext_bot_update BEFORE UPDATE ON external_paired_bots
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )?)
+    })
+    .expect("install trigger");
+    let err = runtime
+        .revoke_bot(&db, "muse-ai", 1_500)
+        .expect_err("revoke fails when db fails");
+    assert_eq!(err, PairedBotError::InternalState);
+    db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER block_ext_bot_update;")?))
+        .expect("drop trigger");
+
+    let row_after = db
+        .get_external_paired_bot("muse-ai")
+        .expect("get bot")
+        .expect("exists");
+    assert_eq!(row_after.status, "active");
+    let bots = runtime.list_bots(&db).expect("rehydrates from db");
+    assert_eq!(bots[0]["status"], "active");
+}
+
+#[tokio::test]
+async fn external_paired_bot_http_405_404_413_redaction_retry_after_and_b3_bridge() {
+    let harness = TestHarness::new("http-guards", true);
+
+    let (st_405_list, _, cc_405_list) = harness
+        .call(
+            Method::POST,
+            "/api/external-bots",
+            IngressMode::Local,
+            LOCAL_OWNER,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(st_405_list, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(cc_405_list.as_deref(), Some("no-store"));
+
+    let (st_405_pair, _, cc_405_pair) = harness
+        .call(
+            Method::GET,
+            "/api/external-bots/pair",
+            IngressMode::Local,
+            LOCAL_OWNER,
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(st_405_pair, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(cc_405_pair.as_deref(), Some("no-store"));
+
+    let (st_404, _, cc_404) = harness
+        .call(
+            Method::GET,
+            "/api/external-bots/unknown/subpath",
+            IngressMode::Local,
+            LOCAL_OWNER,
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(st_404, StatusCode::NOT_FOUND);
+    assert_eq!(cc_404.as_deref(), Some("no-store"));
+
+    let oversized = json!({ "padding": "x".repeat(70 * 1024) });
+    let (st_413, _, cc_413) = harness
+        .call(
+            Method::POST,
+            "/api/external-bots/pair",
+            IngressMode::Local,
+            LOCAL_OWNER,
+            &oversized,
+        )
+        .await;
+    assert_eq!(st_413, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(cc_413.as_deref(), Some("no-store"));
+
+    let raw_unhydrated = ExternalPairedBotRuntime::new(PairedBotConfig {
+        enabled: true,
+        ..PairedBotConfig::default()
+    })
+    .expect("runtime");
+    assert_eq!(
+        raw_unhydrated.sanitize_error_message_many("err pb_at_secret123", &[]),
+        "redacted sensitive paired bot error"
+    );
+    assert_eq!(
+        raw_unhydrated
+            .sanitize_error_message_many("err my_verifier_val", &["code", "my_verifier_val"]),
+        "redacted sensitive paired bot error"
+    );
+
+    let input = PairedBotBridgeInput {
+        bot_id: "muse-ai".to_owned(),
+        turn_id: "t1".to_owned(),
+        room_id: "room-1".to_owned(),
+        scope: PairedBotChatScope::Direct,
+        access_token: "pb_at_super_secret_token".to_owned(),
+        allowed_messages: Vec::new(),
+        expected_pairing_epoch: Some(1),
+    };
+    let dbg = format!("{input:?}");
+    assert!(!dbg.contains("pb_at_super_secret_token"));
+    assert!(dbg.contains("[REDACTED]"));
+
+    let (st_code, code_resp, _) = harness
+        .call(
+            Method::POST,
+            "/api/external-bots/pairing-codes",
+            IngressMode::Local,
+            LOCAL_OWNER,
+            &json!({ "allowedRoomIds": ["room-1"] }),
+        )
+        .await;
+    assert_eq!(st_code, StatusCode::CREATED);
+    let code = code_resp["code"].as_str().expect("code");
+    let (st_pair, pair_resp, _) = harness
+        .call(
+            Method::POST,
+            "/api/external-bots/pair",
+            IngressMode::Local,
+            LOCAL_OWNER,
+            &json!({
+                "grantType": "urn:nara:bot-pairing",
+                "code": code,
+                "botId": "muse-ai",
+                "displayName": "Muse",
+                "role": "reviewer"
+            }),
+        )
+        .await;
+    assert_eq!(st_pair, StatusCode::OK);
+    let access_token = pair_resp["accessToken"].as_str().expect("accessToken");
+
+    harness
+        .b3
+        .external_paired_bots()
+        .update_availability(
+            &harness.db,
+            "muse-ai",
+            PairedBotAvailability::QuotaCooldown {
+                resets_at_ms: Some(10_500),
+            },
+            1_000,
+        )
+        .expect("set cooldown");
+    let bots = harness
+        .b3
+        .external_paired_bots()
+        .list_bots_at(&harness.db, 2_000)
+        .expect("list");
+    assert_eq!(bots[0]["resetsAtMs"], 10_500);
+    assert_eq!(bots[0]["retryAfterMs"], 8_500);
+
+    harness
+        .b3
+        .external_paired_bots()
+        .update_availability(&harness.db, "muse-ai", PairedBotAvailability::Ready, 2_100)
+        .expect("restore ready");
+    let mut transport = MapTransport::new();
+    transport.set_ok(
+        "muse-ai",
+        sample_turn_response("t-b3", "muse-ai", "room-1", 1, "hello from b3"),
+    );
+    let bridge = harness.b3.paired_bot_turn_bridge(Some(&harness.db));
+    let outcome = bridge.dispatch(
+        &mut transport,
+        &PairedBotBridgeInput {
+            bot_id: "muse-ai".to_owned(),
+            turn_id: "t-b3".to_owned(),
+            room_id: "room-1".to_owned(),
+            scope: PairedBotChatScope::Direct,
+            access_token: access_token.to_owned(),
+            allowed_messages: Vec::new(),
+            expected_pairing_epoch: Some(1),
+        },
+        || 2_200,
+    );
+    assert!(matches!(
+        outcome,
+        PairedBotTurnOutcome::Executed {
+            executed: true,
+            ref text,
+            ..
+        } if text == "hello from b3"
+    ));
+}
