@@ -58,7 +58,6 @@ import { ComposerSubmitButton, ComposerToolsMenu } from "@/components/composer/c
 import { ComposerContextToolsButton } from "@/components/composer/context-window";
 import { DictationToolbar } from "@/components/composer/dictation-strip";
 import { ComposerInlineEditor, setDomSelection } from "@/components/composer/inline-chip-editor";
-import { ComposerOfflineNotice } from "@/components/composer/offline-notice";
 import { useDictation } from "@/components/composer/use-dictation";
 import { MaterialDraftBanner } from "@/components/project-materials-panel";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
@@ -1442,6 +1441,9 @@ export function BotImprovementReportPanel({
   readonly handoffSupported?: boolean;
 }) {
   const { t } = useI18n();
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const handoffAvailable =
+    handoffSupported && isCapabilityAvailable(capabilities, "bots.project_improvement_handoff");
   const [open, setOpen] = useState(false);
   const [projectId, setProjectId] = useState(initialProjectId);
   const [reportId, setReportId] = useState("");
@@ -1614,7 +1616,7 @@ export function BotImprovementReportPanel({
   };
 
   const requestSelection = async (candidateId: string) => {
-    if (!report || locked || !handoffSupported) return;
+    if (!report || locked || !handoffAvailable) return;
     const targetProjectId = report.projectId;
     const targetReportId = report.reportId;
     const targetRevision = report.revision;
@@ -1878,7 +1880,7 @@ export function BotImprovementReportPanel({
                             ? t("bots.improvement.refuting")
                             : t("bots.improvement.refute")}
                         </Button>
-                        {handoffSupported &&
+                        {handoffAvailable &&
                         cand.verdict === "proceed" &&
                         !cand.approvalId &&
                         !hasSelectedCandidate ? (
@@ -6422,9 +6424,6 @@ export function BotWorkspace({
             </div>
           </div>
         ) : null}
-        {disconnected && !promptLocked && (
-          <ComposerOfflineNotice hasDraft={Boolean(runPrompt || botFiles?.length)} />
-        )}
         <ComposerVoiceSlot
           enabled={!runPromptInputDisabled && Boolean(activeHandle) && canEditRunPrompt()}
           baseText={runPrompt}
@@ -7565,11 +7564,6 @@ export function BotWorkspace({
               ) : null}
 
               <div className="mt-auto flex min-w-0 flex-col gap-1.5 md:gap-1">
-                {disconnected && !promptLocked && (
-                  <ComposerOfflineNotice
-                    hasDraft={Boolean(activeRoomPrompt || activeRoomAttachments.length)}
-                  />
-                )}
                 <form
                   ref={attachRoomComposerForm}
                   data-testid="room-composer-form"

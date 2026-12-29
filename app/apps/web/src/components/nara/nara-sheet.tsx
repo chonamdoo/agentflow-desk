@@ -15,7 +15,7 @@ const openDialogStack: string[] = [];
 
 interface NaraSheetGuardValue {
   activeSheetId: string | null;
-  claimSheet: (id: string) => boolean;
+  claimSheet: (id: string, takeoverFrom?: readonly string[]) => boolean;
   releaseSheet: (id: string) => void;
 }
 
@@ -28,10 +28,10 @@ const NaraSheetGuardContext = createContext<NaraSheetGuardValue>({
 export function NaraSheetGuardProvider({ children }: { children: ReactNode }) {
   const [activeSheetId, setActiveSheetId] = useState<string | null>(null);
 
-  const claimSheet = useCallback((id: string) => {
+  const claimSheet = useCallback((id: string, takeoverFrom?: readonly string[]) => {
     let accepted = false;
     setActiveSheetId((current) => {
-      if (current === null || current === id) {
+      if (current === null || current === id || takeoverFrom?.includes(current)) {
         accepted = true;
         return id;
       }
@@ -51,17 +51,24 @@ export function NaraSheetGuardProvider({ children }: { children: ReactNode }) {
   );
 }
 
-export function useNaraSheetGuard(open: boolean, id: string, bypass = false) {
+export function useNaraSheetGuard(
+  open: boolean,
+  id: string,
+  bypass = false,
+  options?: { takeoverFrom?: readonly string[] },
+) {
+  const takeoverFrom = options?.takeoverFrom;
   const { activeSheetId, claimSheet, releaseSheet } = useContext(NaraSheetGuardContext);
-  const blocked = !bypass && open && activeSheetId !== null && activeSheetId !== id;
+  const canTakeover = activeSheetId !== null && Boolean(takeoverFrom?.includes(activeSheetId));
+  const blocked = !bypass && open && activeSheetId !== null && activeSheetId !== id && !canTakeover;
 
   const bindRef = useCallback(
     (node: HTMLElement | null) => {
       if (!node || !open || bypass) return;
-      claimSheet(id);
+      claimSheet(id, takeoverFrom);
       return () => releaseSheet(id);
     },
-    [open, id, bypass, claimSheet, releaseSheet],
+    [open, id, bypass, claimSheet, releaseSheet, takeoverFrom],
   );
 
   return { blocked, activeSheetId, bindRef };

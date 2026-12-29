@@ -1074,13 +1074,45 @@ pub struct UsageBucket {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UsageAccountBucket {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    pub provider: String,
+    pub account_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_source: Option<String>,
+    pub totals: TokenCountsSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageDailyAccountRow {
+    pub date: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    pub provider: String,
+    pub account_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_source: Option<String>,
+    pub totals: TokenCountsSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UsageQueryEcho {
     pub from: String,
     pub to: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1094,6 +1126,12 @@ pub struct UsageQueryEcho {
 pub struct UsageSeriesRecord {
     pub key: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_source: Option<String>,
     pub cost_usd: f64,
     #[serde(default)]
     pub resolved_cost_usd: Option<f64>,
@@ -1119,6 +1157,8 @@ pub struct UsageSessionRowRecord {
     pub project_id: Option<String>,
     pub project_name: Option<String>,
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     pub model: String,
     pub role: String,
     pub source: String,
@@ -1189,18 +1229,26 @@ pub struct UsageAveragesSummary {
 pub struct UsageReportResponse {
     pub from: String,
     pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub query: UsageQueryEcho,
     pub timezone: String,
     pub days: Vec<String>,
     pub totals: TokenCountsSummary,
     pub previous_totals: TokenCountsSummary,
     pub series: BTreeMap<String, Vec<UsageSeriesRecord>>,
+    #[serde(default)]
+    pub account_series: Vec<UsageSeriesRecord>,
     pub top_sessions: Vec<UsageSessionRowRecord>,
     pub automations: UsageAutomationsSummary,
     pub averages: UsageAveragesSummary,
     pub billing: BTreeMap<String, String>,
     pub by_day: Vec<UsageBucket>,
     pub by_provider: Vec<UsageBucket>,
+    #[serde(default)]
+    pub by_account: Vec<UsageAccountBucket>,
+    #[serde(default)]
+    pub daily_by_account: Vec<UsageDailyAccountRow>,
     pub by_model: Vec<UsageBucket>,
     pub by_project: Vec<UsageBucket>,
     pub by_initiator_kind: Vec<UsageBucket>,

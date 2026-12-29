@@ -308,6 +308,7 @@ pub struct UsageReportFilters<'a> {
     pub project_id: Option<&'a str>,
     pub allowed_project_ids: Option<&'a [String]>,
     pub provider: Option<&'a str>,
+    pub account_id: Option<&'a str>,
     pub model: Option<&'a str>,
     pub role: Option<&'a str>,
     pub source: Option<&'a str>,
@@ -316,6 +317,7 @@ pub struct UsageReportFilters<'a> {
 pub struct LedgerReportRow {
     pub session_id: String,
     pub provider: String,
+    pub account_id: String,
     pub model: String,
     pub project_id: Option<String>,
     pub role: String,
@@ -391,6 +393,9 @@ pub fn classify_cost_state(
 
 pub struct SeriesAccumulator {
     label: String,
+    provider: Option<String>,
+    account_id: Option<String>,
+    account_source: Option<String>,
     cost_usd: f64,
     estimated_cost_usd: f64,
     has_estimated: bool,
@@ -418,6 +423,7 @@ pub struct SeriesSampleInput<'a> {
 pub struct SessionRowAccumulator {
     pub project_id: Option<String>,
     pub provider: String,
+    pub account_id: String,
     pub model: String,
     pub role: String,
     pub source: String,
@@ -598,6 +604,70 @@ pub fn normalize_usage_provider_id(raw: &str) -> String {
     }
 }
 
+pub fn normalize_usage_account_id(norm_provider: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return format!("default:{norm_provider}");
+    }
+    if trimmed.eq_ignore_ascii_case("host") {
+        return format!("host:{norm_provider}");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(suffix) = lower.strip_prefix("default:") {
+        let norm_suffix = normalize_usage_provider_id(suffix);
+        if norm_suffix == norm_provider {
+            return format!("default:{norm_provider}");
+        }
+        return format!("default:{norm_suffix}");
+    }
+    if let Some(suffix) = lower.strip_prefix("host:") {
+        let norm_suffix = normalize_usage_provider_id(suffix);
+        if norm_suffix == norm_provider {
+            return format!("host:{norm_provider}");
+        }
+        return format!("host:{norm_suffix}");
+    }
+    trimmed.to_string()
+}
+
+pub fn resolve_usage_account_id(
+    norm_provider: &str,
+    raw: &str,
+    registered_exact_match: bool,
+) -> String {
+    let trimmed = raw.trim();
+    if registered_exact_match && !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if af_protocol::providers::ProviderId::resolve(norm_provider).is_some_and(|provider| {
+        provider
+            .registration()
+            .legacy_account_aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(trimmed))
+    }) {
+        return format!("default:{norm_provider}");
+    }
+    normalize_usage_account_id(norm_provider, raw)
+}
+
+pub fn usage_account_source(
+    norm_provider: &str,
+    account_id: &str,
+    registered_match: bool,
+) -> &'static str {
+    if registered_match {
+        af_protocol::providers::AccountSource::Registered.as_str()
+    } else if account_id == format!("default:{norm_provider}")
+        || account_id == format!("host:{norm_provider}")
+        || af_protocol::providers::is_host_login_account_id(account_id)
+    {
+        af_protocol::providers::AccountSource::HostLogin.as_str()
+    } else {
+        af_protocol::providers::AccountSource::Registered.as_str()
+    }
+}
+
 pub fn normalize_usage_role(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "orchestrator" => "orchestrator",
@@ -686,20 +756,20 @@ pub fn resolve_report_calendar_bounds(
     range: &UsageDateRange,
 ) -> (NaiveDate, NaiveDate) {
     let today = Utc::now().with_timezone(&range.offset).date_naive();
-    let parse_prefix_date = |raw: &str| {
+    let parse_date_only = |raw: &str| {
         let trimmed = raw.trim();
-        (trimmed.len() >= 10)
-            .then(|| NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d").ok())
+        (trimmed.len() == 10 && !trimmed.contains(['T', 't', ' ']))
+            .then(|| NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok())
             .flatten()
     };
-    let from_date = parse_prefix_date(from)
+    let from_date = parse_date_only(from)
         .or_else(|| {
             range
                 .start_utc
                 .map(|dt| dt.with_timezone(&range.offset).date_naive())
         })
         .unwrap_or(today);
-    let to_date = parse_prefix_date(to)
+    let to_date = parse_date_only(to)
         .or_else(|| {
             range.end_utc.map(|(dt, exclusive)| {
                 let d = dt.with_timezone(&range.offset).date_naive();
@@ -737,10 +807,25 @@ pub fn record_series_sample(
     label: &str,
     sample: &SeriesSampleInput<'_>,
 ) {
+    record_series_sample_with_meta(map, key, label, None, None, None, sample);
+}
+
+pub fn record_series_sample_with_meta(
+    map: &mut HashMap<String, SeriesAccumulator>,
+    key: &str,
+    label: &str,
+    provider: Option<&str>,
+    account_id: Option<&str>,
+    account_source: Option<&str>,
+    sample: &SeriesSampleInput<'_>,
+) {
     let entry = map
         .entry(key.to_string())
         .or_insert_with(|| SeriesAccumulator {
             label: label.to_string(),
+            provider: provider.map(ToString::to_string),
+            account_id: account_id.map(ToString::to_string),
+            account_source: account_source.map(ToString::to_string),
             cost_usd: 0.0,
             estimated_cost_usd: 0.0,
             has_estimated: false,
@@ -802,6 +887,9 @@ pub fn finalize_series(map: HashMap<String, SeriesAccumulator>) -> Vec<UsageSeri
             UsageSeriesRecord {
                 key,
                 label: acc.label,
+                provider: acc.provider,
+                account_id: acc.account_id,
+                account_source: acc.account_source,
                 cost_usd: round_usd(acc.cost_usd),
                 resolved_cost_usd,
                 cost_status,
@@ -859,6 +947,13 @@ pub fn row_matches_filters(
             return false;
         }
     }
+    if let Some(account_id) = filters.account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let row_account = resolve_usage_account_id(norm_provider, &row.account_id, false);
+        let want_account = resolve_usage_account_id(norm_provider, account_id, false);
+        if row_account != want_account {
+            return false;
+        }
+    }
     if let Some(m) = filters.model.map(str::trim).filter(|s| !s.is_empty())
         && row.model != m
     {
@@ -885,7 +980,7 @@ pub fn load_ledger_report_rows(
     let (where_sql, args) =
         build_usage_where(range, filters.project_id, filters.allowed_project_ids);
     let sql = format!(
-        "SELECT session_id, provider, model, project_id, role, source, automation_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, initiator_kind
+        "SELECT session_id, provider, COALESCE(account_id, ''), model, project_id, role, source, automation_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, initiator_kind
          FROM usage_ledger{where_sql} ORDER BY ts ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -893,21 +988,22 @@ pub fn load_ledger_report_rows(
         Ok(LedgerReportRow {
             session_id: r.get(0)?,
             provider: r.get(1)?,
-            model: r.get(2)?,
-            project_id: r.get(3)?,
-            role: r.get(4)?,
-            source: r.get(5)?,
-            automation_id: r.get(6)?,
-            input_tokens: r.get(7)?,
-            output_tokens: r.get(8)?,
-            cache_read_tokens: r.get(9)?,
-            cache_write_tokens: r.get(10)?,
-            reasoning_tokens: r.get(11)?,
-            reported_cost_usd: r.get(12)?,
-            ts: r.get(13)?,
-            cache_write_5m_tokens: r.get(14)?,
-            cache_write_1h_tokens: r.get(15)?,
-            initiator_kind: r.get(16)?,
+            account_id: r.get(2)?,
+            model: r.get(3)?,
+            project_id: r.get(4)?,
+            role: r.get(5)?,
+            source: r.get(6)?,
+            automation_id: r.get(7)?,
+            input_tokens: r.get(8)?,
+            output_tokens: r.get(9)?,
+            cache_read_tokens: r.get(10)?,
+            cache_write_tokens: r.get(11)?,
+            reasoning_tokens: r.get(12)?,
+            reported_cost_usd: r.get(13)?,
+            ts: r.get(14)?,
+            cache_write_5m_tokens: r.get(15)?,
+            cache_write_1h_tokens: r.get(16)?,
+            initiator_kind: r.get(17)?,
         })
     })?;
     let mut out = Vec::new();
@@ -990,6 +1086,7 @@ pub struct UsageAccount {
     pub provider: String,
     pub label: String,
     pub auth_mode: String,
+    pub profile_isolation: String,
     pub active: bool,
 }
 
@@ -1013,8 +1110,7 @@ pub fn load_provider_account_metadata(
     let mut labels = HashMap::new();
     let mut billing: BTreeMap<String, String> = BTreeMap::new();
     let mut scopes = HashMap::new();
-    let mut stmt =
-        conn.prepare("SELECT id, provider_kind, label, auth_mode, enabled, archived_at IS NULL, auth_generation FROM provider_accounts ORDER BY priority, created_at, id")?;
+    let mut stmt = conn.prepare("SELECT id, provider_kind, label, auth_mode, enabled, archived_at IS NULL, auth_generation, profile_isolation FROM provider_accounts ORDER BY priority, created_at, id")?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -1024,10 +1120,20 @@ pub fn load_provider_account_metadata(
             r.get::<_, i64>(4)?,
             r.get::<_, bool>(5)?,
             r.get::<_, i64>(6)?,
+            r.get::<_, String>(7)?,
         ))
     })?;
     for row in rows {
-        let (id, provider_kind, label, auth_mode, enabled, current, auth_generation) = row?;
+        let (
+            id,
+            provider_kind,
+            label,
+            auth_mode,
+            enabled,
+            current,
+            auth_generation,
+            profile_isolation,
+        ) = row?;
         let norm_provider = normalize_usage_provider_id(&provider_kind);
         scopes.insert(
             id.clone(),
@@ -1042,6 +1148,7 @@ pub fn load_provider_account_metadata(
             provider: normalize_provider_id(&provider_kind.to_ascii_lowercase()).to_owned(),
             label: label.trim().to_string(),
             auth_mode: auth_mode.clone(),
+            profile_isolation,
             active: enabled != 0 && current,
         });
         let trimmed_label = label.trim();
@@ -1437,9 +1544,34 @@ pub fn usage_row_matches_filters(
     norm_source: &str,
     filters: &UsageReportFilters<'_>,
 ) -> bool {
+    usage_row_matches_filters_with_account(
+        model,
+        norm_provider,
+        "",
+        norm_role,
+        norm_source,
+        filters,
+    )
+}
+
+pub fn usage_row_matches_filters_with_account(
+    model: &str,
+    norm_provider: &str,
+    account_id: &str,
+    norm_role: &str,
+    norm_source: &str,
+    filters: &UsageReportFilters<'_>,
+) -> bool {
     if let Some(p) = filters.provider.map(str::trim).filter(|s| !s.is_empty()) {
         let want = normalize_usage_provider_id(p);
         if norm_provider != want {
+            return false;
+        }
+    }
+    if let Some(want_account) = filters.account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let row_account = resolve_usage_account_id(norm_provider, account_id, false);
+        let want_norm = resolve_usage_account_id(norm_provider, want_account, false);
+        if row_account != want_norm {
             return false;
         }
     }
@@ -1735,9 +1867,12 @@ pub fn resolve_turn_cost_details(
     let cw_1h = input.cache_write_1h_tokens.max(0);
     let cw_total = input.cache_write_tokens.max(0);
     let cw_5m = if cw_1h > 0 {
-        cw_total
-            .saturating_sub(cw_1h)
-            .max(input.cache_write_5m_tokens.max(0))
+        let explicit_5m = input.cache_write_5m_tokens.max(0);
+        if cw_total >= cw_1h && explicit_5m.saturating_add(cw_1h) > cw_total {
+            cw_total.saturating_sub(cw_1h)
+        } else {
+            cw_total.saturating_sub(cw_1h).max(explicit_5m)
+        }
     } else {
         cw_total
     };

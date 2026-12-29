@@ -64,6 +64,7 @@ function SortableProject({
   position,
   fixedOrder,
   forceExpand,
+  inDrawer,
 }: {
   project: Project;
   sessions: Session[];
@@ -72,6 +73,7 @@ function SortableProject({
   position: GroupPosition;
   fixedOrder: boolean;
   forceExpand?: boolean;
+  inDrawer?: boolean;
 }) {
   const sortable = useSortable({ id: project.id, disabled: fixedOrder });
   const drag = {
@@ -94,6 +96,7 @@ function SortableProject({
       drag={fixedOrder ? undefined : drag}
       position={position}
       forceExpand={forceExpand}
+      inDrawer={inDrawer}
     />
   );
 }
@@ -111,6 +114,7 @@ export function SortableProjectGroup({
   fixedOrder = false,
   visible,
   forceExpand = false,
+  inDrawer = false,
 }: {
   projects: Project[];
   visible?: (project: Project, index: number) => boolean;
@@ -120,6 +124,7 @@ export function SortableProjectGroup({
   label: string;
   fixedOrder?: boolean;
   forceExpand?: boolean;
+  inDrawer?: boolean;
 }) {
   const actions = useProjectActions();
   const inbox = useSnapshotData((s) => s.inbox, NO_INBOX);
@@ -188,6 +193,7 @@ export function SortableProjectGroup({
               position={{ index, count: projects.length }}
               fixedOrder={fixedOrder}
               forceExpand={forceExpand}
+              inDrawer={inDrawer}
             />
           );
         })}

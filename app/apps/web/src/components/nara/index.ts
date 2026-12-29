@@ -5,7 +5,7 @@ export {
   LiveActivityPill,
   type LiveActivityPillProps,
 } from "./live-activity-pill";
-export { NaraAsk, type NaraAskImpact, type NaraAskState } from "./nara-ask";
+export { AskCheckFirstButton, NaraAsk, type NaraAskImpact, type NaraAskState } from "./nara-ask";
 export { NaraCal, type NaraCalDay, type NaraCalDayTone, type NaraCalItem } from "./nara-cal";
 export { NaraFlow, type NaraFlowStep, type NaraFlowStepState } from "./nara-flow";
 export { NaraForm, type NaraFormField } from "./nara-form";
@@ -37,18 +37,27 @@ export {
   countUnansweredQuestions,
   decisionBlockKey,
   effectiveQuestionAnswer,
+  evaluateExpressReplyInSnapshots,
   findFirstUnansweredIndex,
+  findUserQuestionInSnapshots,
   formatA2UiMessagesReply,
   formatQuestionCollapsedSummary,
   fromUserQuestionItem,
   getQuestionFormatError,
   initialSelectionsFromA2Ui,
+  isUncertainQuestionOutcomeError,
   matchesA2UiExpressReply,
   parseA2UiExpressQuestionCard,
+  QUESTION_CHECK_FAILED_NOTICE,
+  QUESTION_CHECKING_NOTICE,
+  QUESTION_STILL_OPEN_NOTICE,
+  QUESTION_UNKNOWN_OUTCOME_NOTICE,
   type QuestionAnswerMap,
+  type QuestionCheckFirstState,
   type QuestionDockItem,
   type QuestionDockOption,
   type QuestionDockPayload,
+  type QuestionOutcomeCheckResult,
   type QuestionShortcutContext,
   type QuestionShortcutEventLike,
   type QuestionTextMap,
@@ -57,6 +66,29 @@ export {
   shouldHandleQuestionShortcut,
   stripRecommendedLabel,
 } from "./question-dock-model";
+export {
+  beginQuestionOutcomeCheck,
+  beginQuestionSubmission,
+  clearQuestionExpressRetryId,
+  clearQuestionOutcome,
+  endQuestionOutcomeCheck,
+  endQuestionSubmission,
+  type ExpressRetryRecord,
+  getQuestionExpressRetryId,
+  getQuestionOutcomeEntry,
+  isQuestionSubmissionPending,
+  markQuestionOutcomeUncertain,
+  patchInboxRequestStatus,
+  type QuestionOutcomeEntry,
+  questionOutcomeKey,
+  recheckExpressQuestionOutcome,
+  recheckRespondQuestionOutcome,
+  resetQuestionOutcomeStoreForTests,
+  setQuestionExpressRetryId,
+  updateQuestionOutcomeEntry,
+  useQuestionOutcomeEntry,
+  useQuestionSubmissionPending,
+} from "./question-outcome-check";
 export { NaraRow, type NaraRowState } from "./nara-row";
 export { NaraRun, type NaraRunState, type NaraRunSubtask } from "./nara-run";
 export { NaraSent, type NaraSentItem, type NaraSentStatus } from "./nara-sent";
