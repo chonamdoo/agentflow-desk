@@ -555,8 +555,9 @@ final class SessionHtmlArtifactsTests: XCTestCase {
         XCTAssertEqual(model.errorsByArtifactId[cappedArtifact.id], .conflict(code: "preview_changed"))
         model.retryPreview(cappedArtifact.id)
         XCTAssertNil(model.errorsByArtifactId[cappedArtifact.id])
+        let cappedPreview = makePreview(artifactId: artCap, title: "capped.html")
         await model.loadPreview(for: cappedArtifact, scope: scope, itemId: "m1") { _, _, _ in
-            makePreview(artifactId: artCap, title: "capped.html")
+            cappedPreview
         }
         XCTAssertEqual(model.previewsByArtifactId[cappedArtifact.id]?.title, "capped.html")
 
@@ -577,17 +578,29 @@ final class SessionHtmlArtifactsTests: XCTestCase {
         XCTAssertNil(model.expandedArtifactId)
         XCTAssertTrue(model.rawModeArtifactIds.isEmpty)
 
-        var extraRequestsAfterRevoke = 0
+        final class RequestCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var stored = 0
+
+            func increment() {
+                lock.withLock { stored += 1 }
+            }
+
+            var value: Int {
+                lock.withLock { stored }
+            }
+        }
+        let extraRequestsAfterRevoke = RequestCounter()
         await model.loadList(scope: scope, refreshToken: 102, force: true) { _ in
-            extraRequestsAfterRevoke += 1
+            extraRequestsAfterRevoke.increment()
             return [okArtifact]
         }
         model.retryList()
         await model.loadPreview(for: okArtifact, scope: scope, itemId: "m1") { _, _, _ in
-            extraRequestsAfterRevoke += 1
+            extraRequestsAfterRevoke.increment()
             return okPreview
         }
-        XCTAssertEqual(extraRequestsAfterRevoke, 0)
+        XCTAssertEqual(extraRequestsAfterRevoke.value, 0)
         XCTAssertTrue(model.groupedByItem.isEmpty)
         XCTAssertTrue(model.previewsByArtifactId.isEmpty)
 
@@ -664,12 +677,13 @@ final class SessionHtmlArtifactsTests: XCTestCase {
         lastHandledRetryNonce = model.listRetryNonce
         XCTAssertFalse(model.isAuthRevoked(for: sessionSwitchScope))
         await model.loadList(scope: sessionSwitchScope, refreshToken: 0, force: true) { _ in [sessionSwitchArtifact] }
+        let sessionSwitchPreview = makePreview(artifactId: art3, sessionId: "s2", title: "huge.html")
         let pendingPreview = Task { @MainActor in
             await model.loadPreview(for: sessionSwitchArtifact, scope: sessionSwitchScope, itemId: "m1") { _, _, _ in
                 lateAfterRevoke.continuation.yield(())
                 lateAfterRevoke.continuation.finish()
                 for await _ in lateAfterRevokeRelease.stream { break }
-                return makePreview(artifactId: art3, sessionId: "s2", title: "huge.html")
+                return sessionSwitchPreview
             }
         }
         for await _ in lateAfterRevoke.stream { break }
